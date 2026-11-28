@@ -70,13 +70,18 @@ impl Splitter<'_> {
     /// https://github.com/postgres/postgres/blob/REL_18_6/src/fe_utils/psqlscan.l#L1080
     ///
     /// The statements of a `BEGIN ATOMIC` body hold no blocks, and neither does an expression, so
-    /// a `begin` there is a column name, as `begin` is an unreserved keyword.
+    /// a `begin` there is a column name, as `begin` is an unreserved keyword. Each of its
+    /// statements ends with a `;`, so outside a `CASE` its `END` follows a `;` or `ATOMIC`: after
+    /// anything else, `end` is a column label without `AS`, e.g. `SELECT t end;`.
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8859
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17259
     ///
     /// The depth is a counter, so nesting costs neither stack nor memory, and every iteration
     /// moves by one token.
     fn block(&mut self) -> SplitterResult {
         let begin = self.current() == SyntaxKind::BEGIN_KW;
-        let begin_opens = begin && self.look_ahead() != SyntaxKind::ATOMIC_KW;
+        let atomic = begin && self.look_ahead() == SyntaxKind::ATOMIC_KW;
+        let begin_opens = begin && !atomic;
         self.advance()?;
 
         let mut depth: usize = 1;
@@ -85,7 +90,15 @@ impl Splitter<'_> {
             match self.current() {
                 SyntaxKind::BEGIN_KW if begin_opens && !self.at_label() => depth += 1,
                 SyntaxKind::CASE_KW if !self.at_label() => depth += 1,
-                SyntaxKind::END_KW if !self.at_label() => {
+                SyntaxKind::END_KW
+                    if !self.at_label()
+                        && (!atomic
+                            || depth > 1
+                            || matches!(
+                                self.look_back(),
+                                Some(SyntaxKind::SEMICOLON | SyntaxKind::ATOMIC_KW)
+                            )) =>
+                {
                     self.advance()?;
                     // `END CASE` closes a PL/pgSQL `CASE` statement, the `CASE` does not open
                     // another level.

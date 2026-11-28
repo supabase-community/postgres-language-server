@@ -699,6 +699,21 @@ END;";
             .expect_statements(vec!["SELECT 1 AS case, t.end FROM t;", "SELECT 2;"]);
     }
 
+    /// `end` is a column label without `AS` too, after an expression. Found by the
+    /// `splitter_vs_parser` fuzz target.
+    #[test]
+    fn begin_atomic_end_as_a_bare_label() {
+        for function in [
+            "CREATE FUNCTION e() BEGIN ATOMIC\nSELECT t end;END",
+            "CREATE FUNCTION e() BEGIN ATOMIC SELECT CASE WHEN a THEN b END end; END;",
+            "CREATE FUNCTION e() BEGIN ATOMIC END;",
+        ] {
+            Tester::from(format!("{function}\nSELECT 1;").as_str())
+                .assert_no_errors()
+                .expect_statements(vec![function, "SELECT 1;"]);
+        }
+    }
+
     #[test]
     fn nested_case() {
         Tester::from(
