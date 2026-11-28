@@ -51,7 +51,7 @@ use pgls_lsp::{DebounceDurations, ServerFactory};
 use pgls_workspace::DynRef;
 use pgls_workspace::workspace::server::{BackoffDurations, WorkspaceServer};
 use proptest::prelude::*;
-use proptest::test_runner::{Config, TestRunner};
+use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
 use serde_json::{Value, from_value, json};
 use sqlx::postgres::{PgConnectOptions, PgConnection};
 use sqlx::{Connection as _, Executor, PgPool};
@@ -914,8 +914,14 @@ impl Simulation {
             .ok()
             .and_then(|cases| cases.parse().ok())
             .unwrap_or(cases);
+        // The failing sessions are saved next to this file, and run first the next time. A test
+        // outside `src` needs `WithSource`.
         let mut runner = TestRunner::new(Config {
             cases,
+            source_file: Some(file!()),
+            failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
+                "proptest-regressions",
+            ))),
             ..Config::default()
         });
         let sessions = prop::collection::vec(Action::strategy(database.is_some()), 1..ACTIONS_MAX);
