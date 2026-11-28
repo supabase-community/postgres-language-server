@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
-use std::sync::atomic::{AtomicBool, AtomicU8};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::sync::OnceCell;
@@ -148,10 +148,10 @@ pub(crate) struct Session {
     /// refreshing the diagnostics of all open documents.
     ///
     /// Two transitions really can run at the same time — the server runs on a multi-threaded
-    /// runtime and tower-lsp handles several messages concurrently — and that matters for two
-    /// things. An older transition's diagnostics refresh could publish after a newer one, leaving the client with diagnostics computed under superseded settings; the staleness
-    /// check does not catch that, because the document version is unchanged. And a burst of client
-    /// requests would otherwise run one full reload and one type check pass per message.
+    /// runtime and tower-lsp handles several messages concurrently — and a burst of client
+    /// requests would otherwise run one full reload and one type check pass per message. That an
+    /// older transition's diagnostics never replace a newer one's holds either way, see
+    /// [`Document::publishes_run`].
     ///
     /// What it is *not* needed for is the applied layer itself: that is read immediately before the
     /// synchronous `update_settings` call, so the transition that writes last always writes the
@@ -184,6 +184,9 @@ pub(crate) struct Session {
     /// is closed and its diagnostics cleared. Without it, a run that found its document current
     /// could publish after a newer run or after the close.
     publishing: tokio::sync::Mutex<()>,
+
+    /// The number of the last diagnostics run that started, see [`Document::publishes_run`].
+    diagnostics_runs: AtomicU64,
 
     /// The work in flight, which tests wait for.
     pub(crate) activity: Activity,
@@ -305,6 +308,7 @@ impl Session {
             checked_without_database: AtomicBool::new(false),
             debounce,
             publishing: tokio::sync::Mutex::new(()),
+            diagnostics_runs: AtomicU64::new(0),
             activity: Activity::default(),
         }
     }
@@ -563,6 +567,7 @@ impl Session {
         let pgls_path = self.file_path(&url)?;
         let doc = self.document(&url)?;
         let captured_version = doc.version;
+        let run = self.next_diagnostics_run();
         if self.configuration_status().is_error() && !self.notified_broken_configuration() {
             self.set_notified_broken_configuration();
             self.client
@@ -627,19 +632,9 @@ impl Session {
                 .collect()
         };
 
-        // A change, or closing and opening the document again, which can reset its version to
-        // the same or a lower number, makes the diagnostics outdated.
-        let publishing = self.publishing.lock().await;
-        if !self.is_current_document(&url, &doc) {
-            debug!(
-                "discarding stale diagnostics for {}: computed for version {captured_version}",
-                url.as_str(),
-            );
+        if !self.publish_run(url, &doc, run, diagnostics).await {
             return Ok(());
         }
-        self.publish_diagnostics(url, diagnostics, Some(captured_version))
-            .await;
-        drop(publishing);
 
         // A run skips the checks against a database it can't reach, and only an edit, a save or
         // a configuration change would run them again. A failed connection is backed off, so the
@@ -661,6 +656,38 @@ impl Session {
         }
 
         Ok(())
+    }
+
+    /// The number of a diagnostics run that starts now, see [`Document::publishes_run`]. It is
+    /// taken before the run reads the settings: a run that starts after a settings change
+    /// acquires the number of every run before it, so a newer number never has older settings.
+    pub(crate) fn next_diagnostics_run(&self) -> u64 {
+        self.diagnostics_runs.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Publishes the diagnostics that the run `run` computed for `doc`, and returns whether it
+    /// did. They are outdated if a change, or closing and opening the document again, which can
+    /// reset its version to the same or a lower number, replaced `doc`, or if a newer run
+    /// published already.
+    pub(crate) async fn publish_run(
+        &self,
+        url: ls_types::Uri,
+        doc: &Arc<Document>,
+        run: u64,
+        diagnostics: Vec<ls_types::Diagnostic>,
+    ) -> bool {
+        let _publishing = self.publishing.lock().await;
+        if !self.is_current_document(&url, doc) || !doc.publishes_run(run) {
+            debug!(
+                "discarding stale diagnostics of run {run} for version {} of {}",
+                doc.version,
+                url.as_str(),
+            );
+            return false;
+        }
+        self.publish_diagnostics(url, diagnostics, Some(doc.version))
+            .await;
+        true
     }
 
     /// Forgets the document `url` and clears its diagnostics in the client.

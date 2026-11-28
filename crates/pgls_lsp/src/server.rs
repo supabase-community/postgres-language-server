@@ -609,6 +609,7 @@ mod tests {
     use futures::StreamExt;
     use pgls_configuration::PartialConfiguration;
     use pgls_fs::{ConfigName, OsFileSystem, PgLSPath};
+    use pgls_workspace::features::diagnostics::DatabaseChecks;
     use pgls_workspace::workspace::{IsPathIgnoredParams, OpenFileParams};
     use serde_json::json;
     use std::future::ready;
@@ -679,6 +680,48 @@ mod tests {
 
         session.insert_document(url.clone(), Document::new(1, "select 1;"));
         assert!(!session.is_current_document(&url, &opened));
+    }
+
+    /// A diagnostics run that finishes after a newer one doesn't replace its diagnostics, e.g. one
+    /// that started before the linter was disabled and publishes after the refresh without it.
+    /// The document is the same, so only the order the runs started in tells them apart.
+    #[tokio::test]
+    async fn older_diagnostics_runs_dont_replace_newer_ones() {
+        let working_directory = tempfile::tempdir().unwrap();
+        let (_service, session, socket) = session_in(working_directory.path());
+        let (stream, _sink) = socket.split();
+        tokio::spawn(stream.for_each(|_| ready(())));
+        let path = working_directory.path().join("document.sql");
+        let url = Uri::from_file_path(&path).expect("a file url");
+        session
+            .workspace
+            .open_file(OpenFileParams {
+                project_key: session.project_key(&path),
+                path: PgLSPath::new(&path),
+                version: 0,
+                content: "drop table t;".to_string(),
+            })
+            .expect("open_file");
+        session.insert_document(url.clone(), Document::new(0, "drop table t;"));
+        let document = session.document(&url).expect("the document is open");
+
+        let older = session.next_diagnostics_run();
+        session
+            .update_diagnostics(url.clone(), DatabaseChecks::Reuse)
+            .await
+            .expect("the newer run publishes");
+        assert!(
+            !session
+                .publish_run(url.clone(), &document, older, Vec::new())
+                .await,
+            "the older run replaced the diagnostics of the newer one"
+        );
+        assert!(
+            session
+                .publish_run(url, &document, session.next_diagnostics_run(), Vec::new())
+                .await,
+            "a run that starts after them publishes"
+        );
     }
 
     /// Clearing an override has to restore the baseline. The configuration file is `{}` and there is
