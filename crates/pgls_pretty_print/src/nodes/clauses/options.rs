@@ -1,5 +1,5 @@
 //! Options written as a list of `DefElem`s: `WITH (...)` storage parameters, `OPTIONS (...)` of
-//! foreign data wrappers, and the options of sequences and roles.
+//! foreign data wrappers, and the options of databases, sequences and roles.
 
 use pgls_query::protobuf::{DefElem, DefElemAction};
 
@@ -10,6 +10,21 @@ pub(crate) fn emit_with_options(e: &mut EventEmitter, options: &[Node]) {
     e.token(TokenKind::WITH_KW);
     e.space();
     emit_parenthesized_list(e, options, emit_node);
+}
+
+/// Emits an option of `CREATE DATABASE` or `ALTER DATABASE`: `name value`, or `name = DEFAULT`,
+/// which has no value (`createdb_opt_name opt_equal DEFAULT`).
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11414
+pub(crate) fn emit_createdb_option(e: &mut EventEmitter, n: &Node) {
+    emit_node(e, n);
+    if let Some(NodeEnum::DefElem(def)) = n.node.as_ref()
+        && def.arg.is_none()
+    {
+        e.space();
+        e.token(TokenKind::IDENT("=".to_string()));
+        e.space();
+        e.token(TokenKind::DEFAULT_KW);
+    }
 }
 
 /// Emits an option of `EXPLAIN (...)`, `VACUUM (...)`, `CLUSTER (...)` or `REINDEX (...)`:
