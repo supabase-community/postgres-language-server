@@ -73,6 +73,9 @@ static NEEDS_OPERAND: &[SyntaxKind] = &[
     SyntaxKind::COLON_EQUALS,
     SyntaxKind::OPERATOR,
     SyntaxKind::SELECT_KW,
+    // Followed by the table, also one named `update`, e.g. `UPDATE update t SET ...`. It ends a
+    // statement only in a lock, `FOR UPDATE`.
+    SyntaxKind::UPDATE_KW,
     SyntaxKind::DISTINCT_KW,
     SyntaxKind::FROM_KW,
     SyntaxKind::JOIN_KW,
