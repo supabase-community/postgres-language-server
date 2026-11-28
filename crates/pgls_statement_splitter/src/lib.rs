@@ -1815,6 +1815,20 @@ VALUES
             .assert_no_errors();
     }
 
+    /// A statement keyword after `OVER` is the name of a window. Found by the
+    /// `splitter_vs_parser` fuzz target.
+    #[test]
+    fn statement_keywords_as_window_names() {
+        for sql in [
+            "select count(*) over delete from t window delete as ();",
+            "select count(*) over update from t;",
+        ] {
+            Tester::from(sql)
+                .expect_statements(vec![sql])
+                .assert_no_errors();
+        }
+    }
+
     /// If the statement doesn't parse with the keyword, but a statement starting at the keyword
     /// does, a `;` is missing before it.
     #[test]
