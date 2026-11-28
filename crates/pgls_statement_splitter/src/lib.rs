@@ -1782,6 +1782,24 @@ VALUES
             .assert_no_errors();
     }
 
+    /// A statement keyword after `UPDATE` is its table, e.g. a table named `update`. Found by
+    /// the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn statement_keywords_as_the_table_of_an_update() {
+        for sql in [
+            "UPDATE UPDATE t SET a = 1;",
+            "update update set a = 1;",
+            "update update as u set a = 1 where current of c;",
+        ] {
+            Tester::from(sql)
+                .expect_statements(vec![sql])
+                .assert_no_errors();
+        }
+        Tester::from("select * from t for update\nupdate t set a = 1;")
+            .expect_statements(vec!["select * from t for update", "update t set a = 1;"])
+            .assert_no_errors();
+    }
+
     /// If the statement doesn't parse with the keyword, but a statement starting at the keyword
     /// does, a `;` is missing before it.
     #[test]
