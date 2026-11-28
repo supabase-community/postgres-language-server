@@ -369,6 +369,14 @@ fn identifiers_longer_than_postgres_keeps_are_written_in_full() {
         format(&format!("SELECT {table}()")),
         format!("select {table}();")
     );
+
+    // Found by the `formatter_roundtrip` fuzz target: an option name was cut down, but its value
+    // wasn't, so the second pass couldn't tell which of the two spellings was written.
+    let option = "an_option_name_that_is_definitely_way_too_long_for_anything_postgre";
+    assert_eq!(
+        format(&format!("VACUUM(G {option},{option})")),
+        format!("vacuum (\n  g {option},\n  {option}\n);")
+    );
 }
 
 // Found by the format round-trip oracle of the corpus check (`pgls_cli/tests/corpus.rs`): the

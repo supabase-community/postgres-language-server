@@ -94,11 +94,15 @@ pub(crate) fn emit_type_identifier_maybe_quoted(e: &mut EventEmitter, value: &st
 }
 
 /// Emits a word the grammar reads case-insensitively in the keyword case. It need not be a
-/// keyword: option and privilege names such as `usage` are plain words.
+/// keyword: option and privilege names such as `usage` are plain words, which the parser cuts
+/// down to 63 bytes like any identifier.
 pub(crate) fn emit_keyword(e: &mut EventEmitter, word: &str) {
     match TokenKind::from_keyword(word) {
         Some(keyword) => e.token(keyword),
-        None => e.token(TokenKind::WORD(word.to_string())),
+        None => {
+            let word = e.source_identifier(word).to_string();
+            e.token(TokenKind::WORD(word));
+        }
     }
 }
 
