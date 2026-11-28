@@ -2667,6 +2667,15 @@ async fn test_format_sql_function_bodies_with_quotes_and_atomic_bodies() {
     assert_eq!(format_content(&formatted), formatted);
 }
 
+/// A `RETURN` body next to an `AS` string, which only execution rejects: the formatted `RETURN`
+/// body doesn't go into the string. Found by the `formatter_roundtrip` fuzz target.
+#[tokio::test]
+async fn test_format_keeps_string_body_next_to_return_body() {
+    let formatted = format_content("CREATE FUNCTION n()AS $$$$RETURN 3");
+    assert_eq!(formatted, "create function n()\nas $$$$\nreturn 3;");
+    assert_eq!(format_content(&formatted), formatted);
+}
+
 #[tokio::test]
 async fn test_format_continued_string_body_is_idempotent() {
     // The two strings are one, `'select 1'`.
