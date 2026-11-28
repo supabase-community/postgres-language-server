@@ -22,7 +22,9 @@ fn sql_fn_body_mut(ast: &mut pgls_query::NodeEnum) -> Option<&mut String> {
         return None;
     };
 
-    if Language::of(create_fn) != Some(Language::Sql) {
+    // The statements of a `BEGIN ATOMIC` or `RETURN` body are in the tree, not in a string. The
+    // parser accepts an `AS` string next to such a body, which only execution rejects.
+    if Language::of(create_fn) != Some(Language::Sql) || create_fn.sql_body.is_some() {
         return None;
     }
 
