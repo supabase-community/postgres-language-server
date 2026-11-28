@@ -66,14 +66,22 @@ pub(crate) fn emit_label_maybe_quoted(e: &mut EventEmitter, value: &str) {
 /// a `SET` value (`var_value`). It is a word only if it needs no quotes and fits in an identifier:
 /// the parser cuts a longer word down to 63 bytes, but keeps a string constant whole.
 /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L1092
+///
+/// A word that the parser cut down is written as it was, unless that spelling needs quotes, like
+/// one whose cut-off end holds a `$`: then it's written as the parser cut it, which reads the same.
 pub(crate) fn emit_word_or_string(e: &mut EventEmitter, value: &str) {
-    let word = e.source_identifier(value).to_string();
-    if value.len() > Identifier::NAME_BYTES_MAX || NamePosition::NonReservedWord.needs_quotes(&word)
+    if value.len() > Identifier::NAME_BYTES_MAX || NamePosition::NonReservedWord.needs_quotes(value)
     {
         emit_single_quoted_str(e, value);
-    } else {
-        e.token(TokenKind::IDENT(word));
+        return;
     }
+    let word = e.source_identifier(value);
+    let word = if NamePosition::NonReservedWord.needs_quotes(word) {
+        value
+    } else {
+        word
+    };
+    e.token(TokenKind::IDENT(word.to_string()));
 }
 
 /// Emits a type name part, honouring `type_case` when the name can be written unquoted.

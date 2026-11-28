@@ -370,6 +370,14 @@ fn identifiers_longer_than_postgres_keeps_are_written_in_full() {
         format!("select {table}();")
     );
 
+    // Found by the `formatter_roundtrip` fuzz target: the parser cuts the `$` off the value, whose
+    // spelling as written would need quotes. As a string, it would be a word in the next pass.
+    let value = format!("{}_$", "w".repeat(62));
+    assert_eq!(
+        format(&format!("VACUUM(C {value})")),
+        format!("vacuum (c {});", &value[..63])
+    );
+
     // Found by the `formatter_roundtrip` fuzz target: an option name was cut down, but its value
     // wasn't, so the second pass couldn't tell which of the two spellings was written.
     let option = "an_option_name_that_is_definitely_way_too_long_for_anything_postgre";
