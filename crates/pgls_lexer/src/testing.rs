@@ -6,33 +6,59 @@ use pgls_tokenizer::CharClass;
 
 use crate::{Lexed, SyntaxKind};
 
+/// Why [`Lexed::scanner_difference`] doesn't compare a text with the scanner's tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Uncompared {
+    /// The scanner reads a C string, which ends at the first NUL.
+    Nul,
+    /// A psql meta-command, which the scanner reads as SQL.
+    MetaCommand,
+    /// COPY data, which the scanner reads as SQL.
+    CopyData,
+    /// A psql variable (`:name`, `:'name'`, ...), which the scanner reads as SQL.
+    PsqlVariable,
+    /// An `@name` right after an operator, whose `@` the scanner reads into the operator.
+    AtParamAfterOperator,
+}
+
 impl Lexed<'_> {
-    /// Where the tokens first differ from those of Postgres' scanner (`pgls_query::scan`), or
-    /// `None` if they agree, the scanner rejects the text, or the text has psql meta-commands,
-    /// psql variables (`:name`, `:'name'`, ...) or COPY data, which the scanner reads as SQL.
-    /// Whitespace isn't compared. The other named parameters (`@name`, `$name`) are compared as
-    /// their prefix and their name, which the scanner reads as two tokens. A text with an `@name`
-    /// right after an operator isn't compared either: the scanner reads the `@` into the
-    /// operator.
-    pub fn scanner_difference(&self) -> Option<TextSize> {
+    /// Why [`Lexed::scanner_difference`] doesn't compare the text, or `None` if it does.
+    pub fn uncompared(&self) -> Option<Uncompared> {
         let sql = self.text;
-        let at_param_after_operator = |index| {
-            self.text(index).starts_with('@')
-                && sql
+        if sql.contains('\0') {
+            return Some(Uncompared::Nul);
+        }
+        if self.kind.contains(&SyntaxKind::META_COMMAND) {
+            return Some(Uncompared::MetaCommand);
+        }
+        if !self.copy_data.is_empty() {
+            return Some(Uncompared::CopyData);
+        }
+        (0..self.len())
+            .filter(|&index| self.kind(index) == SyntaxKind::NAMED_PARAM)
+            .find_map(|index| {
+                let text = self.text(index);
+                if text.starts_with(':') {
+                    return Some(Uncompared::PsqlVariable);
+                }
+                let after_operator = sql
                     .get(..usize::from(self.range(index).start()))
-                    .is_some_and(|before| before.ends_with(|c| CharClass::OpChar.contains(c)))
-        };
-        // The scanner reads a C string, which ends at the first NUL.
-        if sql.contains('\0')
-            || self.kind.contains(&SyntaxKind::META_COMMAND)
-            || !self.copy_data.is_empty()
-            || (0..self.len()).any(|index| {
-                self.kind(index) == SyntaxKind::NAMED_PARAM
-                    && (self.text(index).starts_with(':') || at_param_after_operator(index))
+                    .is_some_and(|before| before.ends_with(|c| CharClass::OpChar.contains(c)));
+                (text.starts_with('@') && after_operator)
+                    .then_some(Uncompared::AtParamAfterOperator)
             })
-        {
+    }
+
+    /// Where the tokens first differ from those of Postgres' scanner (`pgls_query::scan`), or
+    /// `None` if they agree, the scanner rejects the text, or the text isn't compared
+    /// ([`Lexed::uncompared`]). Whitespace isn't compared. The named parameters `@name` and
+    /// `$name` are compared as their prefix and their name, which the scanner reads as two
+    /// tokens.
+    pub fn scanner_difference(&self) -> Option<TextSize> {
+        if self.uncompared().is_some() {
             return None;
         }
+        let sql = self.text;
         let scanned = pgls_query::scan(sql).ok()?;
         let compared = |range: &TextRange| !sql[*range].trim().is_empty();
         let scanner = scanned

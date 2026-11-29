@@ -4,6 +4,8 @@
 //!
 //! An input with a `%` or a `{` is also formatted as a Go printf and a Rust fmt template, through
 //! the workspace like `format` does, see [`TemplateFormat`].
+//!
+//! The inputs that an oracle skips are counted (`Skips`).
 
 #![no_main]
 
@@ -12,6 +14,7 @@ use std::sync::OnceLock;
 use libfuzzer_sys::fuzz_target;
 use pgls_configuration::PartialConfiguration;
 use pgls_fs::PgLSPath;
+use pgls_fuzz::{Skip, Skips};
 use pgls_pretty_print::{
     FormatConfig, FormatError, FormatStatementParams, NormalizedStatements, format_statement,
 };
@@ -28,7 +31,25 @@ use pgls_workspace::{
 /// Longer inputs mostly cost time; a statement's layout doesn't need them.
 const INPUT_LEN_MAX: usize = 2000;
 
-fuzz_target!(|data: &[u8]| {
+static RENDER_ERROR: Skip = Skip::new("the formatter can't render the statement");
+static UNPLACEABLE_COMMENT: Skip = Skip::new("the formatter can't place a comment");
+static COMMENT_LAYOUT_CYCLE: Skip = Skip::new("the formatter's comment layout doesn't stabilize");
+static TEMPLATE_SPLIT: Skip =
+    Skip::new("template: the splitter cuts the rendered text where Postgres doesn't");
+static TEMPLATE_UNREADABLE: Skip =
+    Skip::new("template: the analysis can't read a placeholder (#1425)");
+static SKIPS: Skips = Skips::new(
+    "formatter_roundtrip",
+    &[
+        &RENDER_ERROR,
+        &UNPLACEABLE_COMMENT,
+        &COMMENT_LAYOUT_CYCLE,
+        &TEMPLATE_SPLIT,
+        &TEMPLATE_UNREADABLE,
+    ],
+);
+
+fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
     let Ok(sql) = std::str::from_utf8(data) else {
         return;
     };
@@ -55,7 +76,9 @@ fuzz_target!(|data: &[u8]| {
         Err(e @ (FormatError::ParseError { .. } | FormatError::BetaUnsupported { .. })) => {
             panic!("formatter_roundtrip: the output doesn't round-trip: {e}\n{sql}")
         }
-        Err(_) => {}
+        Err(FormatError::RenderError { .. }) => RENDER_ERROR.count(),
+        Err(FormatError::UnplaceableComment { .. }) => UNPLACEABLE_COMMENT.count(),
+        Err(FormatError::NonIdempotentCommentLayout { .. }) => COMMENT_LAYOUT_CYCLE.count(),
     }
 });
 
@@ -92,6 +115,7 @@ impl TemplateFormat {
         // a template. `splitter_vs_parser` checks that the two agree.
         let statements = pgls_query::parse(&rendered).map_or(0, |parsed| parsed.stmts().len());
         if pgls_statement_splitter::split(&rendered).ranges.len() != statements {
+            TEMPLATE_SPLIT.count();
             return;
         }
         // A placeholder where the analysis can't read one, like the schema of the typed literal
@@ -101,6 +125,7 @@ impl TemplateFormat {
         if pgls_query::parse(analysed).is_err()
             && pgls_statement_splitter::split(analysed).ranges.len() != statements
         {
+            TEMPLATE_UNREADABLE.count();
             return;
         }
         let formatted = self.format(sql);
