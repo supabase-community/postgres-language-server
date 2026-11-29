@@ -15,6 +15,9 @@ pub(crate) struct SplitResult {
     pub errors: Vec<SplitError>,
     /// The statement keywords after a token that needs an operand, see [`Splitter::at_operand`].
     pub operand_keywords: OperandKeywords,
+    /// The statement keywords after a statement that doesn't parse, see
+    /// [`Splitter::after_unfinished_statement`].
+    pub unfinished_keywords: OperandKeywords,
 }
 
 /// The offsets of the statement keywords after a token that needs an operand, in order, see
@@ -129,6 +132,15 @@ static OPERATOR_CHARS: &[SyntaxKind] = &[
     SyntaxKind::EQ,
 ];
 
+/// The longest statement before a statement keyword that [`Splitter::after_unfinished_statement`]
+/// parses, in bytes. A statement is rarely longer; beyond it, the keyword starts a statement.
+const UNFINISHED_STATEMENT_LEN_MAX: usize = 8 * 1024;
+
+/// The most times [`Splitter::after_unfinished_statement`] parses the start of one statement. A
+/// statement rarely has more than one statement keyword as a name; the limit bounds the parses of
+/// a long run of them without a `;`, after which a keyword starts a statement.
+const UNFINISHED_STATEMENT_PARSES_MAX: usize = 4;
+
 /// Internal error type used during splitting
 #[derive(Debug, Clone)]
 pub struct SplitError {
@@ -150,6 +162,11 @@ pub(crate) struct Splitter<'a> {
     hold_back_statement_starts: bool,
     /// The tokens of the statement keywords after a token that needs an operand.
     operand_keywords: Vec<usize>,
+    /// The tokens of the statement keywords after a statement that doesn't parse.
+    unfinished_keywords: Vec<usize>,
+    /// How often [`Splitter::after_unfinished_statement`] parsed the start of the current
+    /// statement.
+    unfinished_statement_parses: usize,
 }
 
 impl<'a> Splitter<'a> {
@@ -172,6 +189,8 @@ impl<'a> Splitter<'a> {
             blank_line_is_boundary,
             hold_back_statement_starts,
             operand_keywords: Vec::new(),
+            unfinished_keywords: Vec::new(),
+            unfinished_statement_parses: 0,
         }
     }
 
@@ -186,29 +205,64 @@ impl<'a> Splitter<'a> {
             })
             .collect();
 
-        let operand_keywords = OperandKeywords(
-            self.operand_keywords
-                .iter()
-                .map(|&token| self.lexed.range(token).start())
-                .collect(),
-        );
+        let offsets = |tokens: &[usize]| {
+            OperandKeywords(
+                tokens
+                    .iter()
+                    .map(|&token| self.lexed.range(token).start())
+                    .collect(),
+            )
+        };
+        let operand_keywords = offsets(&self.operand_keywords);
+        let unfinished_keywords = offsets(&self.unfinished_keywords);
 
         SplitResult {
             ranges,
             errors: self.errors,
             operand_keywords,
+            unfinished_keywords,
         }
     }
 
     /// Whether the statement keyword at the current token is an operand or a name: a reserved
     /// one only as a column label, see [`Splitter::at_label`], and an unreserved one after a
     /// token that needs an operand, see [`Splitter::needs_operand`].
-    fn at_operand(&self) -> bool {
+    pub(crate) fn at_operand(&self) -> bool {
         if self.current().keyword_category() == Some(KeywordCategory::Reserved) {
             return self.at_label();
         }
         self.prev_non_trivia(self.current_pos)
             .is_some_and(|prev| self.needs_operand(prev))
+    }
+
+    /// Whether the statement before the statement keyword at the current token doesn't parse:
+    /// a statement starts at the keyword only after a finished one, so the keyword may be a
+    /// name in it, like the cursor in `DECLARE update CURSOR ...`, the table in `COPY delete
+    /// FROM stdin` or the type in `ADD COLUMN c update`. Wherever the grammar takes a name, the
+    /// tokens before it don't make a statement. If the statement with the keyword parses, it's
+    /// one statement, see [`crate::split`].
+    ///
+    /// Cost: a parse of the statement up to the keyword, at most
+    /// [`UNFINISHED_STATEMENT_PARSES_MAX`] times per statement and only if it's at most
+    /// [`UNFINISHED_STATEMENT_LEN_MAX`] bytes long; otherwise the keyword starts a statement.
+    pub(crate) fn after_unfinished_statement(&mut self) -> bool {
+        let Some(start) = self.current_stmt_start else {
+            return false;
+        };
+        let statement = self.lexed.text_between(start, self.current_pos);
+        if statement.len() > UNFINISHED_STATEMENT_LEN_MAX
+            || self.unfinished_statement_parses == UNFINISHED_STATEMENT_PARSES_MAX
+        {
+            tracing::debug!(
+                "splitter: a statement keyword after {} bytes of a statement starts a statement \
+                 without a parse, beyond {UNFINISHED_STATEMENT_PARSES_MAX} parses or \
+                 {UNFINISHED_STATEMENT_LEN_MAX} bytes",
+                statement.len()
+            );
+            return false;
+        }
+        self.unfinished_statement_parses += 1;
+        !crate::parses(statement)
     }
 
     /// Whether the token at `idx` needs an operand after it, see [`NEEDS_OPERAND`] and
@@ -250,6 +304,7 @@ impl<'a> Splitter<'a> {
             "cannot start statement within statement",
         );
         self.current_stmt_start = Some(self.current_pos);
+        self.unfinished_statement_parses = 0;
     }
 
     pub(crate) fn close_stmt(&mut self) {

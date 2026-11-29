@@ -12,6 +12,8 @@ pub use crate::params::{
     NamedParameterConversion, convert_to_positional_params,
     convert_to_positional_params_with_metadata,
 };
+#[cfg(feature = "testing")]
+pub use crate::testing::Uncompared;
 pub use pgls_tokenizer::KeywordCategory;
 
 /// Lex the input string into tokens and diagnostics

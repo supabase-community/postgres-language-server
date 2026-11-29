@@ -54,7 +54,7 @@ select b.f1 from box_tbl as b where cast('(0,0,3,3)' as box) @> b.f1;
 
 select b.f1 from box_tbl as b where cast('(1,1,3,3)' as box) ~= b.f1;
 
-select @@b1.f1 as p from box_tbl as b1;
+select @@ b1.f1 as p from box_tbl as b1;
 
 select
   b1.*,
