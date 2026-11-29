@@ -77,6 +77,9 @@ static NEEDS_OPERAND: &[SyntaxKind] = &[
     // statement only in a lock, `FOR UPDATE`.
     SyntaxKind::UPDATE_KW,
     SyntaxKind::DISTINCT_KW,
+    // Followed by a window, also one named `delete`, e.g. `count(*) OVER delete`.
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L16397
+    SyntaxKind::OVER_KW,
     SyntaxKind::FROM_KW,
     SyntaxKind::JOIN_KW,
     SyntaxKind::ON_KW,
