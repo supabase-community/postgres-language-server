@@ -271,7 +271,9 @@ pub(crate) enum OperandSide {
 pub(crate) fn node_operator_info(node: &Node) -> Option<OperatorInfo> {
     match node.node.as_ref()? {
         NodeEnum::AExpr(expr) => OperatorInfo::of_aexpr(expr),
-        NodeEnum::NullTest(_) | NodeEnum::BooleanTest(_) => Some(OperatorInfo::IS),
+        NodeEnum::NullTest(_) | NodeEnum::BooleanTest(_) | NodeEnum::JsonIsPredicate(_) => {
+            Some(OperatorInfo::IS)
+        }
         NodeEnum::SubLink(sub_link) => OperatorInfo::of_sub_link(sub_link),
         // Boolean expressions (AND/OR) need parens when nested in comparison
         // Use a low precedence so they get wrapped
