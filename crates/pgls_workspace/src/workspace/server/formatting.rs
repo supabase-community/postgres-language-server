@@ -403,9 +403,19 @@ fn restore_named_parameters(
     }
 
     // A string placeholder that the printer joined with the strings that continue it isn't
-    // restored, but parses the same, so the placeholders are compared as well.
+    // restored, but parses the same, so the placeholders are compared as well. So is a value
+    // placeholder that ran into the name before it, like the `$2` of `t$2` for psql's `T:f`,
+    // which the printer writes as the name `"t$2"`. Values are compared by their text in any
+    // order, since the printer may move a clause.
     let reconverted = pgls_lexer::convert_to_positional_params_with_metadata(&restored);
-    if reconverted.string_replacements != conversion.string_replacements {
+    let values = |conversion: &pgls_lexer::NamedParameterConversion| {
+        let mut values: Vec<String> = conversion.value_replacements.values().cloned().collect();
+        values.sort_unstable();
+        values
+    };
+    if reconverted.string_replacements != conversion.string_replacements
+        || values(&reconverted) != values(&conversion)
+    {
         return None;
     }
     let reparsed = pgls_query::parse(&reconverted.sql).ok()?;

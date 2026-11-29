@@ -1008,6 +1008,16 @@ fn format_keeps_an_at_right_after_a_keyword() {
     );
 }
 
+/// psql's `:f` right after a name runs into it, `T:f` is `t$1` once converted, which the printer
+/// writes as the name `"t$1"`. The statement stays as written. Found by the `formatter_roundtrip`
+/// fuzz target.
+#[test]
+fn format_keeps_a_parameter_that_runs_into_a_name() {
+    for content in ["select 1 T:f;\n", "select +%c T:f;\n"] {
+        assert_eq!(format_content(content), content);
+    }
+}
+
 #[tokio::test]
 async fn correctly_ignores_files() {
     let mut conf = PartialConfiguration::init();
