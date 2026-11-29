@@ -22,10 +22,11 @@
 //! - the diagnostics of a document never go back to an older version, and nothing is published
 //!   for a document after the server published its close.
 //!
-//! At the end, the database is repaired and the backoffs expire, and the session waits until the
-//! server is idle ([`Server::wait_until_idle`]). Then the server published the close of every
-//! document the client closed, and the last diagnostics of every open document are for its
-//! current version and equal those of a fresh server that opens the final texts.
+//! At the end, and at the session's [`Action::Settle`]s, the database is repaired and the
+//! backoffs expire, and the session waits until the server is idle ([`Server::wait_until_idle`]).
+//! Then the server published the close of every document the client closed, and the last
+//! diagnostics of every open document are for its current version and equal those of a fresh
+//! server that opens the current texts.
 //!
 //! The database faults use the real test database: a closed port refuses the connection, a role
 //! that may not read `pg_proc` fails the snapshot with 42501, and `pg_terminate_backend` kills
@@ -437,11 +438,11 @@ enum Action {
         slot: usize,
         text: String,
     },
-    /// Replaces the characters `start..end`.
+    /// Replaces the `length` characters at `start`, as typing does.
     Edit {
         document: usize,
         start: usize,
-        end: usize,
+        length: usize,
         text: String,
     },
     Replace {
@@ -479,6 +480,8 @@ enum Action {
     },
     /// Tells the server that the configuration file changed.
     ReloadConfiguration,
+    /// Checks the server as the end of the session does, see [`Simulation::settle`].
+    Settle,
     /// Points the server at a database with the fault, through the client's overrides.
     SetDatabase(DatabaseFault),
     /// Kills the connections to the test database, which the server opens again.
@@ -486,8 +489,13 @@ enum Action {
 }
 
 impl Action {
-    /// The actions without a database and their weights, see [`Action::generate`].
-    const EDITOR_WEIGHTS: [u32; 10] = [3, 8, 1, 1, 1, 1, 6, 2, 1, 1];
+    /// The actions without a database and their weights, see [`Action::generate`]. Waits,
+    /// configuration changes and settles are frequent: the server's concurrent work interleaves
+    /// at them, and a settle checks the result before later actions replace it.
+    const EDITOR_WEIGHTS: [u32; 11] = [3, 8, 1, 1, 1, 1, 6, 4, 3, 2, 2];
+
+    /// The most characters an edit replaces.
+    const EDIT_LENGTH_MAX: usize = 4;
 
     /// The weight of the database faults against all of [`Action::EDITOR_WEIGHTS`].
     const DATABASE_WEIGHTS: [u32; 3] = [20, 2, 1];
@@ -545,7 +553,7 @@ impl Action {
             1 => Action::Edit {
                 document: index(u)?,
                 start: character(u)?,
-                end: character(u)?,
+                length: u.int_in_range(0..=Self::EDIT_LENGTH_MAX)?,
                 text: Self::snippet(u)?,
             },
             2 => Action::Replace {
@@ -577,7 +585,8 @@ impl Action {
             8 => Action::SetLinter {
                 enabled: u.arbitrary()?,
             },
-            _ => Action::ReloadConfiguration,
+            9 => Action::ReloadConfiguration,
+            _ => Action::Settle,
         })
     }
 }
@@ -1090,16 +1099,16 @@ impl Simulation {
             Action::Edit {
                 document,
                 start,
-                end,
+                length,
                 text,
             } => {
                 let Some(index) = self.pick(document) else {
                     return;
                 };
                 let current = self.text(index);
-                let chars = current.char_count() + 1;
-                let (start, end) = (start % chars, end % chars);
-                let (range, edited) = current.edit(start.min(end), start.max(end), &text);
+                let chars = current.char_count();
+                let start = start % (chars + 1);
+                let (range, edited) = current.edit(start, (start + length).min(chars), &text);
                 let version = self.documents[index].open_mut().unwrap().push(Some(edited));
                 let change = TextDocumentContentChangeEvent {
                     range: Some(range),
@@ -1251,6 +1260,7 @@ impl Simulation {
                     database.terminate_backends().await;
                 }
             }
+            Action::Settle => self.settle().await,
         }
         while let Some(params) = self.connection.try_next_diagnostics() {
             self.check_published(params);
@@ -1266,10 +1276,18 @@ impl Simulation {
         self.documents[index].check_published(index, params);
     }
 
-    /// Repairs the database, waits until the server is idle, and checks that the last diagnostics
-    /// of every open document are for its current version, and equal those of a fresh server that
-    /// opens the final texts.
+    /// Settles the server and stops it, see [`Simulation::settle`].
     async fn finish(mut self) {
+        self.settle().await;
+        self.connection.stop().await;
+    }
+
+    /// Repairs the database, waits until the server is idle, and checks that it published the
+    /// close of every document the client closed, and that the last diagnostics of every open
+    /// document are for its current version and equal those of a fresh server that opens the
+    /// current texts. A session settles at its end, and also in between, so that a wrong result
+    /// is caught before a later action replaces it.
+    async fn settle(&mut self) {
         if self.database.is_some() {
             self.overrides.database = DatabaseFault::None;
             self.connection
@@ -1335,6 +1353,5 @@ impl Simulation {
             );
         }
         self.check_panics();
-        self.connection.stop().await;
     }
 }
