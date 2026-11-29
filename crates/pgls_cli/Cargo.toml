@@ -58,9 +58,12 @@ tikv-jemallocator = "0.6.0"
 assert_cmd              = "2.1.2"
 insta                   = { workspace = true, features = ["yaml"] }
 pgls_lexer              = { workspace = true, features = ["testing"] }
+pgls_postgres_regress   = { workspace = true, features = ["testing"] }
 pgls_pretty_print       = { workspace = true, features = ["testing"] }
 pgls_statement_splitter = { workspace = true, features = ["testing"] }
+pgls_templating         = { workspace = true }
 pgls_test_utils         = { workspace = true }
+pgls_workspace          = { workspace = true, features = ["testing"] }
 pgls_text_size          = { workspace = true }
 sqlx                    = { workspace = true }
 tempfile                = "3.15.0"

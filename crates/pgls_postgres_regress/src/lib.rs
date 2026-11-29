@@ -28,6 +28,11 @@ use std::{
 
 use pgls_text_size::{TextRange, TextSize};
 
+#[cfg(feature = "testing")]
+mod variants;
+#[cfg(feature = "testing")]
+pub use variants::Variant;
+
 /// What Postgres did with a statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
