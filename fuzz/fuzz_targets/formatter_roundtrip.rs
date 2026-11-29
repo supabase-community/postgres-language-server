@@ -2,6 +2,9 @@
 //! doesn't refuse because its output doesn't parse back to the same AST, and its output formats to
 //! itself (`FormatResult::formats_to_itself`). The same oracle as the corpus test.
 //!
+//! Every input is also formatted as a file without a template, whole and in a range, through the
+//! workspace like `format` does, see [`TemplateFormat::check_file`].
+//!
 //! An input with a `%` or a `{` is also formatted as a Go printf and a Rust fmt template, through
 //! the workspace like `format` does, see [`TemplateFormat`].
 
@@ -39,6 +42,7 @@ fuzz_target!(|data: &[u8]| {
         TemplateFormat::GO_PRINTF.check(sql);
         TemplateFormat::RUST_FMT.check(sql);
     }
+    TemplateFormat::NONE.check_file(sql);
     let Some(ast) = pgls_query::parse(sql).ok().and_then(|x| x.into_root()) else {
         return;
     };
@@ -78,6 +82,10 @@ impl TemplateFormat {
         template: Template::RustFmt,
         workspace: &RUST_FMT_WORKSPACE,
     };
+    const NONE: Self = Self {
+        template: Template::None,
+        workspace: &NONE_WORKSPACE,
+    };
 
     fn check(&self, sql: &str) {
         let Some(preprocessed) = self.template.read(sql) else {
@@ -103,7 +111,7 @@ impl TemplateFormat {
         {
             return;
         }
-        let formatted = self.format(sql);
+        let formatted = self.format(sql, None);
         assert_eq!(
             NormalizedStatements::of(&self.template.render(&formatted)).as_ref(),
             Some(&expected),
@@ -112,8 +120,56 @@ impl TemplateFormat {
         );
     }
 
-    /// `sql` formatted as a file of the template.
-    fn format(&self, sql: &str) -> String {
+    /// A file without directives, formatted whole and in a range that `sql` picks, has the same
+    /// statements as written, if it parses, and with its named parameters, like `@name` or
+    /// `:name`, converted to positional ones like the formatter reads them, if that parses.
+    fn check_file(&self, sql: &str) {
+        let as_written = NormalizedStatements::of(sql);
+        let converted = NormalizedStatements::of(&pgls_lexer::convert_to_positional_params(sql));
+        if as_written.is_none() && converted.is_none() {
+            return;
+        }
+        // Where the splitter cuts a statement that Postgres reads as one, the formatter ends it
+        // with a `;` of its own, see `check`.
+        let statements = pgls_query::parse(sql)
+            .or_else(|_| pgls_query::parse(&pgls_lexer::convert_to_positional_params(sql)))
+            .map_or(0, |parsed| parsed.stmts().len());
+        if pgls_statement_splitter::split(sql).ranges.len() != statements {
+            return;
+        }
+        // Any range, from the bytes of the input, at character boundaries.
+        let hash = sql.bytes().fold(0u64, |hash, byte| {
+            hash.wrapping_mul(0x100_0000_01b3) ^ u64::from(byte)
+        });
+        let start = sql.floor_char_boundary((hash % (sql.len() as u64 + 1)) as usize);
+        let len = ((hash >> 32) % ((sql.len() - start) as u64 + 1)) as usize;
+        let end = sql.floor_char_boundary(start + len);
+        let range = pgls_text_size::TextRange::new(
+            pgls_text_size::TextSize::new(start as u32),
+            pgls_text_size::TextSize::new(end as u32),
+        );
+        for range in [None, Some(range)] {
+            let formatted = self.format(sql, range);
+            let converted_formatted = pgls_lexer::convert_to_positional_params(&formatted);
+            if let Some(expected) = &as_written {
+                assert_eq!(
+                    NormalizedStatements::of(&formatted).as_ref(),
+                    Some(expected),
+                    "formatter_roundtrip: formatting the file {range:?} changed its statements\n{sql}\n---\n{formatted}"
+                );
+            }
+            if let Some(expected) = &converted {
+                assert_eq!(
+                    NormalizedStatements::of(&converted_formatted).as_ref(),
+                    Some(expected),
+                    "formatter_roundtrip: formatting the file {range:?} changed its statements with named parameters\n{sql}\n---\n{formatted}"
+                );
+            }
+        }
+    }
+
+    /// `sql` formatted as a file of the template, or only the statements in `range`.
+    fn format(&self, sql: &str, range: Option<pgls_text_size::TextRange>) -> String {
         let (workspace, project_key) = self.workspace.get_or_init(|| {
             let workspace = WorkspaceServer::new();
             let project_key = workspace
@@ -157,7 +213,7 @@ impl TemplateFormat {
             .pull_file_formatting(PullFileFormattingParams {
                 project_key: *project_key,
                 path,
-                range: None,
+                range,
             })
             .expect("formatting")
             .formatted
@@ -166,3 +222,4 @@ impl TemplateFormat {
 
 static GO_PRINTF_WORKSPACE: OnceLock<(WorkspaceServer, ProjectKey)> = OnceLock::new();
 static RUST_FMT_WORKSPACE: OnceLock<(WorkspaceServer, ProjectKey)> = OnceLock::new();
+static NONE_WORKSPACE: OnceLock<(WorkspaceServer, ProjectKey)> = OnceLock::new();
