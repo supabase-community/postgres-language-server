@@ -22,7 +22,8 @@ pub(super) fn emit_create_event_trig_stmt(e: &mut EventEmitter, n: &CreateEventT
         e.line(LineType::SoftOrSpace);
         e.token(TokenKind::ON_KW);
         e.space();
-        e.token(TokenKind::IDENT(n.eventname.clone()));
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L6264
+        emit_label_maybe_quoted(e, &n.eventname);
     }
 
     // WHEN clause (optional)
@@ -39,8 +40,9 @@ pub(super) fn emit_create_event_trig_stmt(e: &mut EventEmitter, n: &CreateEventT
             }
             // Each when clause is a DefElem with defname=tag and arg=List of values
             if let Some(pgls_query::NodeEnum::DefElem(def_elem)) = when.node.as_ref() {
-                // Emit TAG name
-                emit_keyword(e, &def_elem.defname);
+                // The variable, `tag`, is a `ColId`.
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L6297
+                emit_keyword_or_quoted(e, &def_elem.defname, NamePosition::ColId);
                 e.space();
                 e.token(TokenKind::IN_KW);
                 e.space();
