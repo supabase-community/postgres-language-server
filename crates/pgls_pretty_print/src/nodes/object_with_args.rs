@@ -1,4 +1,5 @@
 use pgls_query::protobuf::ObjectWithArgs;
+use pgls_tokenizer::CharClass;
 
 use super::prelude::*;
 
@@ -106,6 +107,11 @@ fn emit_object_name(e: &mut EventEmitter, items: &[Node]) {
     }
 }
 
+/// Whether `name` is an operator, which is written as is: it's made of Postgres' operator
+/// characters. Any other name, like the function `")"`, is written like a name, quoted if it needs
+/// quotes.
+///
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L367
 fn is_operator_symbol(name: &str) -> bool {
-    !name.is_empty() && name.chars().all(|c| !c.is_ascii_alphanumeric() && c != '_')
+    !name.is_empty() && name.chars().all(|c| CharClass::OpChar.contains(c))
 }

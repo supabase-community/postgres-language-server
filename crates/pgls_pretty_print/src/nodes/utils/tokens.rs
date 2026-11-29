@@ -114,6 +114,17 @@ pub(crate) fn emit_keyword(e: &mut EventEmitter, word: &str) {
     }
 }
 
+/// Emits a word that the grammar reads as a name in `position`, like an option or a privilege
+/// name, in the keyword case like [`emit_keyword`], or quoted if it needs quotes there, like
+/// `")"`.
+pub(crate) fn emit_keyword_or_quoted(e: &mut EventEmitter, word: &str, position: NamePosition) {
+    if position.needs_quotes(word) {
+        emit_identifier(e, word);
+    } else {
+        emit_keyword(e, word);
+    }
+}
+
 /// Emits words separated by spaces, such as `ACCESS EXCLUSIVE`, in the keyword case.
 pub(crate) fn emit_keywords(e: &mut EventEmitter, words: &str) {
     for (index, word) in words.split(' ').enumerate() {

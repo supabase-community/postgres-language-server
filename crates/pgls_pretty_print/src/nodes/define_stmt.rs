@@ -143,7 +143,8 @@ pub(super) fn emit_define_stmt(e: &mut EventEmitter, n: &DefineStmt) {
 }
 
 fn emit_operator_def_elem(e: &mut EventEmitter, def: &DefElem) {
-    emit_keyword(e, &def.defname);
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L6529
+    emit_keyword_or_quoted(e, &def.defname, NamePosition::ColLabel);
 
     if let Some(ref arg) = def.arg {
         e.space();

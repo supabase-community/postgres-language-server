@@ -111,6 +111,35 @@ impl FormatResult {
     }
 }
 
+#[cfg(feature = "testing")]
+impl FormatConfig {
+    /// Why formatting `sql` fails the round trip, if it parses as one statement and does:
+    /// [`format_statement`] refuses it because its output doesn't parse back to the same
+    /// statement, or its output doesn't format to itself, see [`FormatResult::formats_to_itself`].
+    /// Any other refusal is returned as the error: the statement stays as written, so nothing is
+    /// checked. The oracle of the corpus test, the fuzz target `formatter_roundtrip` and the sweep
+    /// over the grammar positions of the regression statements.
+    pub fn round_trip_failure(&self, sql: &str) -> Result<Option<String>, FormatError> {
+        let Some(ast) = pgls_query::parse(sql)
+            .ok()
+            .and_then(|parsed| parsed.into_root())
+        else {
+            return Ok(None);
+        };
+        match format_statement(FormatStatementParams::new(&ast, sql, self)) {
+            Ok(result) if !result.formats_to_itself(self) => Ok(Some(format!(
+                "formatting isn't idempotent\n{sql}\n---\n{}",
+                result.formatted
+            ))),
+            Ok(_) => Ok(None),
+            Err(e @ (FormatError::ParseError { .. } | FormatError::BetaUnsupported { .. })) => {
+                Ok(Some(format!("the output doesn't round-trip: {e}\n{sql}")))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// The statements of a text as the round trip of the formatter compares them: normalized, see
 /// [`normalize_ast`], and with the body of a function that parses as SQL in its deparsed form,
 /// since the formatter reformats SQL function bodies. Two texts with the same statements are the
