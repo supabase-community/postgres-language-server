@@ -198,6 +198,11 @@ impl Preprocessed {
                     return None;
                 }
                 if Tagged::is_string(kind) {
+                    // The tag has no prefix like the `U&` of `U&'%s'`, so a space keeps it apart
+                    // from what comes before: `u&U&'%s'` would read as `u&'pgls_k0'`.
+                    if !text.starts_with(['\'', '$']) {
+                        tagged.text.push(' ');
+                    }
                     tagged
                         .text
                         .push_str(&format!("'{}{}'", Tagged::STRING_TAG, tagged.kept.len()));
@@ -263,6 +268,18 @@ mod tests {
         assert_eq!(
             tagged(Template::GoPrintf, "select+%%%t.select $$$$::j"),
             None
+        );
+    }
+
+    /// A string with a prefix, like `U&'%c'`, gets a tag that doesn't run into what comes before
+    /// it. Found by the `formatter_roundtrip` fuzz target.
+    #[test]
+    fn the_tag_of_a_prefixed_string_stays_apart() {
+        let tagged = tagged(Template::GoPrintf, "select U&U&'%c'").unwrap();
+        assert_eq!(tagged.text, "select U& 'pgls_k0'");
+        assert_eq!(
+            tagged.restore("select u & 'pgls_k0'").as_deref(),
+            Some("select u & U&'%c'")
         );
     }
 
