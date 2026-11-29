@@ -84,9 +84,16 @@ impl Variant {
 
         // `sql` with `text` in place of `range`; the lexer's ranges are on char boundaries.
         let splice = |range: std::ops::Range<usize>, text: &str| {
-            Some(format!("{}{text}{}", sql.get(..range.start)?, sql.get(range.end..)?))
+            Some(format!(
+                "{}{text}{}",
+                sql.get(..range.start)?,
+                sql.get(range.end..)?
+            ))
         };
-        let replacements = keywords.iter().map(String::as_str).chain(NAMES.iter().copied());
+        let replacements = keywords
+            .iter()
+            .map(String::as_str)
+            .chain(NAMES.iter().copied());
         let named = names.iter().flat_map(|range| {
             replacements.clone().filter_map(move |name| {
                 Some(Variant {

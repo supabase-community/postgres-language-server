@@ -122,7 +122,9 @@ impl Sweep {
                         .expect("a thread")
                 })
                 .collect();
-            let mut workers = workers.into_iter().map(|worker| worker.join().expect("a sweep"));
+            let mut workers = workers
+                .into_iter()
+                .map(|worker| worker.join().expect("a sweep"));
             let mut sweep = workers.next().expect("a thread");
             for other in workers {
                 sweep.variants += other.variants;

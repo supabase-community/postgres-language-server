@@ -160,13 +160,10 @@ impl SplitResult {
         let fragment = Lexer::new(&sql[range]).lex();
         let pass = split_pass(&fragment, blank_line_is_boundary, false);
         // Each statement keyword the pass didn't hold back starts a statement.
-        let starts_statement = pass
-            .ranges
-            .iter()
-            .any(|piece| {
-                pass.unfinished_keywords.start(*piece)
-                    || (pass.operand_keywords.start(*piece) && parses(&sql[*piece + offset]))
-            });
+        let starts_statement = pass.ranges.iter().any(|piece| {
+            pass.unfinished_keywords.start(*piece)
+                || (pass.operand_keywords.start(*piece) && parses(&sql[*piece + offset]))
+        });
         if !starts_statement {
             return false;
         }
