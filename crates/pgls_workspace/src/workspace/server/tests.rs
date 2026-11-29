@@ -1013,7 +1013,12 @@ fn format_keeps_an_at_right_after_a_keyword() {
 /// fuzz target.
 #[test]
 fn format_keeps_a_parameter_that_runs_into_a_name() {
-    for content in ["select 1 T:f;\n", "select +%c T:f;\n"] {
+    for content in [
+        "select 1 T:f;\n",
+        "select +%c T:f;\n",
+        "select 1 @ :text @ x:text;\n",
+        "select 1 < $2 - $u;\n",
+    ] {
         assert_eq!(format_content(content), content);
     }
 }

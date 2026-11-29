@@ -1,7 +1,10 @@
 //! Formatting of a document. Each statement is printed on its own, and the text between the
 //! statements is kept, since the parser drops comments.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use pgls_analyser::STOP_CHECK_INTERVAL;
 use pgls_diagnostics::{DiagnosticExt, serde::Diagnostic as SDiagnostic};
@@ -403,18 +406,36 @@ fn restore_named_parameters(
     }
 
     // A string placeholder that the printer joined with the strings that continue it isn't
-    // restored, but parses the same, so the placeholders are compared as well. So is a value
-    // placeholder that ran into the name before it, like the `$2` of `t$2` for psql's `T:f`,
-    // which the printer writes as the name `"t$2"`. Values are compared by their text in any
-    // order, since the printer may move a clause.
+    // restored, but parses the same, so the placeholders are compared as well. So are the
+    // parameters as written: one that ran into the name before it, like psql's `:f` in `T:f`,
+    // converted to the name `T$1`, which the printer writes as `"t$1"`, or a `$2` of the text in
+    // `$2 - $u`, where `$u` is converted to `$2` too and put back in its place. They are compared
+    // by their text, in any order, since the printer may move a clause.
     let reconverted = pgls_lexer::convert_to_positional_params_with_metadata(&restored);
-    let values = |conversion: &pgls_lexer::NamedParameterConversion| {
-        let mut values: Vec<String> = conversion.value_replacements.values().cloned().collect();
-        values.sort_unstable();
-        values
+    // An `@name` that the conversion reads as the operator `@`, like in `a @b`, isn't one.
+    let converted: HashSet<&str> = conversion
+        .value_replacements
+        .values()
+        .chain(conversion.identifier_replacements.values())
+        .map(String::as_str)
+        .collect();
+    let parameters = |text: &str| {
+        let lexed = lex(text);
+        let mut parameters: Vec<String> = lexed
+            .tokens()
+            .enumerate()
+            .filter(|(idx, kind)| match kind {
+                SyntaxKind::POSITIONAL_PARAM => true,
+                SyntaxKind::NAMED_PARAM => converted.contains(lexed.text(*idx)),
+                _ => false,
+            })
+            .map(|(idx, _)| lexed.text(idx).to_string())
+            .collect();
+        parameters.sort_unstable();
+        parameters
     };
     if reconverted.string_replacements != conversion.string_replacements
-        || values(&reconverted) != values(&conversion)
+        || parameters(&restored) != parameters(original)
     {
         return None;
     }
