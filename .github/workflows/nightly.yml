@@ -61,7 +61,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [splitter_vs_parser, formatter_roundtrip, lexer_vs_scan, lsp_messages]
+        target: [splitter_vs_parser, formatter_roundtrip, lexer_vs_scan, lsp_messages, lsp_sessions]
     steps:
       - uses: actions/checkout@v4
         with:

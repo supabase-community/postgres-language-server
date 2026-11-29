@@ -100,7 +100,7 @@ test-doc:
 corpus:
 	cargo test -p pgls_cli --release --test corpus -- --ignored
 
-# Fuzzes a target of fuzz/ (splitter_vs_parser, formatter_roundtrip, lexer_vs_scan, lsp_messages) for the given seconds, with debug assertions, e.g. just fuzz splitter_vs_parser 600.
+# Fuzzes a target of fuzz/ (splitter_vs_parser, formatter_roundtrip, lexer_vs_scan, lsp_messages, lsp_sessions) for the given seconds, with debug assertions, e.g. just fuzz splitter_vs_parser 600.
 # With CC=$PWD/fuzz/asan-cc RUSTFLAGS="-Clinker=clang -Clink-arg=-fsanitize=address", libpg_query and the tree-sitter grammar run under AddressSanitizer.
 # Seeded from the regression SQL and the corpus test's sources if fetched (target/tmp/corpus), with Postgres' keywords as the dictionary; extra arguments go to libFuzzer. A crash is saved in fuzz/artifacts/<target>/ and reruns with
 # cargo fuzz run --fuzz-dir fuzz -s none -a <target> <file>. The target is the host's: a prebuilt cargo-fuzz builds for its own (musl) otherwise.

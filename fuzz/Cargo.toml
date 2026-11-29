@@ -62,3 +62,10 @@ doc   = false
 name  = "lsp_messages"
 path  = "fuzz_targets/lsp_messages.rs"
 test  = false
+
+[[bin]]
+bench = false
+doc   = false
+name  = "lsp_sessions"
+path  = "fuzz_targets/lsp_sessions.rs"
+test  = false
