@@ -44,30 +44,49 @@ impl Preprocessed {
         // known one as its text, to find the tokens that the expansions are part of.
         let mut filled = String::with_capacity(text.len());
         let mut end = 0;
-        for expansion in expansions {
+        let mut rest = expansions.iter().peekable();
+        while let Some(expansion) = rest.next() {
             let range = std::ops::Range::<usize>::from(expansion.range);
             filled.push_str(&text[end..range.start]);
-            match expansion.value {
-                Value::Unknown { .. } => filled.extend(std::iter::repeat_n('x', range.len())),
-                Value::Known(written) => {
-                    debug_assert!(written.len() <= range.len());
-                    let padding =
-                        std::iter::repeat_n(' ', range.len().saturating_sub(written.len()));
-                    // An operator character after it continues the operator that the host
-                    // writes, like the `%++` of `%%++`, so the padding goes before it.
-                    if text
-                        .get(range.end..)
-                        .is_some_and(|after| after.starts_with(Self::OPERATOR_CHARS))
-                    {
-                        filled.extend(padding);
-                        filled.push_str(written);
-                    } else {
-                        filled.push_str(written);
-                        filled.extend(padding);
-                    }
+            end = range.end;
+            let Value::Known(written) = expansion.value else {
+                filled.extend(std::iter::repeat_n('x', range.len()));
+                continue;
+            };
+            // The known values written next to each other, like the two `%%` of Go's `%%%%`,
+            // with the length of their text.
+            let mut run = vec![(range.len(), written)];
+            while let Some(next) = rest.next_if(|next| {
+                usize::from(next.range.start()) == end && matches!(next.value, Value::Known(_))
+            }) {
+                if let Value::Known(written) = next.value {
+                    run.push((usize::from(next.range.len()), written));
+                }
+                end = usize::from(next.range.end());
+            }
+            debug_assert!(run.iter().all(|(len, written)| written.len() <= *len));
+            // An operator character after them continues the operator that the host writes,
+            // like the `%++` of `%%++` or the `%%%` of `%%%%%`, so all of their padding goes
+            // before them. A directive right after them is a value, like the `%d` of `%%%d`.
+            let operator_follows = rest
+                .peek()
+                .is_none_or(|next| usize::from(next.range.start()) != end)
+                && text
+                    .get(end..)
+                    .is_some_and(|after| after.starts_with(Self::OPERATOR_CHARS));
+            if operator_follows {
+                let padding = run
+                    .iter()
+                    .map(|(len, written)| len.saturating_sub(written.len()))
+                    .sum();
+                filled.extend(std::iter::repeat_n(' ', padding));
+                run.iter().for_each(|(_, written)| filled.push_str(written));
+            } else {
+                for (len, written) in run {
+                    filled.push_str(written);
+                    filled.extend(std::iter::repeat_n(' ', len.saturating_sub(written.len())));
                 }
             }
-            end = range.end;
         }
         filled.push_str(&text[end..]);
         let lexed = pgls_lexer::lex(&filled);
@@ -80,11 +99,12 @@ impl Preprocessed {
         // The token before the current one, without trivia.
         let mut previous: Option<(SyntaxKind, TextRange)> = None;
         for (index, kind) in lexed.tokens().enumerate() {
-            if kind.is_trivia() || kind == SyntaxKind::EOF {
+            // A space holds no expansion, but the padding of known values next to each other,
+            // like that of the first `%%` of `%%%%%^`, which the text holds as filled in.
+            if (kind.is_trivia() && kind != SyntaxKind::SPACE) || kind == SyntaxKind::EOF {
                 continue;
             }
             let token = lexed.range(index);
-            let before = previous.replace((kind, token));
             let first =
                 expansions.partition_point(|expansion| expansion.range.end() <= token.start());
             let in_token = expansions
@@ -94,6 +114,13 @@ impl Preprocessed {
                 .take_while(|expansion| expansion.range.start() < token.end())
                 .count();
             let in_token = first..first + in_token;
+            if kind == SyntaxKind::SPACE {
+                for place in places.get_mut(in_token).unwrap_or_default() {
+                    *place = Place::Written;
+                }
+                continue;
+            }
+            let before = previous.replace((kind, token));
             if kind != SyntaxKind::IDENT {
                 let in_string = matches!(
                     kind,

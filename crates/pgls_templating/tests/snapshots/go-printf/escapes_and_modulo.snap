@@ -9,6 +9,12 @@ source: crates/pgls_templating/tests/readers.rs
   5 | -- before an operator character, the padding goes first: Go writes `%++`, one operator
   6 | select a%%++c;
     | select a %++c;
+  7 | -- escapes next to each other before an operator character: all their padding goes first
+  8 | select a%%%%%^b;
+    | select a  %%%^b;
+  9 | -- a directive right after an escape is a value, not an operator character
+ 10 | select a+%%%d;
+    | select a+% $b;
 
 placeholders:
       9..11 `%%` -> `% ` written as `%`
@@ -16,3 +22,7 @@ placeholders:
      26..28 `%%` -> `% ` written as `%`
      29..31 `%d` -> `$a` value
    285..287 `%%` -> ` %` written as ` %`
+   389..391 `%%` -> `  ` written as ``
+   391..393 `%%` -> `%%` as written
+   482..484 `%%` -> `% ` written as `%`
+   484..486 `%d` -> `$b` value
