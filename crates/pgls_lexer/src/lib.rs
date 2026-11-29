@@ -254,6 +254,20 @@ mod tests {
         }
     }
 
+    /// The scanner reads a text up to its first NUL, so that is what's compared: what comes after
+    /// it doesn't make the text uncompared, and what comes before it still does.
+    #[test]
+    fn text_with_a_nul_is_compared_up_to_it() {
+        for sql in ["select 1\0 :a \\gset", "\0select", "select 'a', b\0'"] {
+            assert_eq!(lex(sql).uncompared(), None, "{sql:?}");
+            assert_eq!(lex(sql).scanner_difference(), None, "{sql:?}");
+        }
+        assert_eq!(
+            lex("select :a\0").uncompared(),
+            Some(Uncompared::PsqlVariable)
+        );
+    }
+
     #[test]
     fn finds_lex_errors() {
         // Test with unterminated block comment

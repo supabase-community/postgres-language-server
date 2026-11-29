@@ -1,5 +1,9 @@
 //! The lexer compared with Postgres' scanner, for the lexer's tests, the corpus check and the fuzz
 //! target `lexer_vs_scan`.
+//!
+//! The scanner reads a C string, which ends at the first NUL. The lexer reads on past it, since an
+//! editor's text may hold one, so a text with a NUL is compared up to the NUL, lexed on its own:
+//! the text Postgres reads.
 
 use pgls_text_size::{TextRange, TextSize};
 use pgls_tokenizer::CharClass;
@@ -9,8 +13,6 @@ use crate::{Lexed, SyntaxKind};
 /// Why [`Lexed::scanner_difference`] doesn't compare a text with the scanner's tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Uncompared {
-    /// The scanner reads a C string, which ends at the first NUL.
-    Nul,
     /// A psql meta-command, which the scanner reads as SQL.
     MetaCommand,
     /// COPY data, which the scanner reads as SQL.
@@ -22,11 +24,12 @@ pub enum Uncompared {
 }
 
 impl Lexed<'_> {
-    /// Why [`Lexed::scanner_difference`] doesn't compare the text, or `None` if it does.
+    /// Why [`Lexed::scanner_difference`] doesn't compare the text, or `None` if it does. Of a
+    /// text with a NUL, the text before it.
     pub fn uncompared(&self) -> Option<Uncompared> {
         let sql = self.text;
-        if sql.contains('\0') {
-            return Some(Uncompared::Nul);
+        if let Some(nul) = sql.find('\0') {
+            return crate::lex(&sql[..nul]).uncompared();
         }
         if self.kind.contains(&SyntaxKind::META_COMMAND) {
             return Some(Uncompared::MetaCommand);
@@ -53,8 +56,11 @@ impl Lexed<'_> {
     /// `None` if they agree, the scanner rejects the text, or the text isn't compared
     /// ([`Lexed::uncompared`]). Whitespace isn't compared. The named parameters `@name` and
     /// `$name` are compared as their prefix and their name, which the scanner reads as two
-    /// tokens.
+    /// tokens. Of a text with a NUL, the text before it is compared.
     pub fn scanner_difference(&self) -> Option<TextSize> {
+        if let Some(nul) = self.text.find('\0') {
+            return crate::lex(&self.text[..nul]).scanner_difference();
+        }
         if self.uncompared().is_some() {
             return None;
         }
