@@ -27,7 +27,7 @@ serde_json              = "1"
 tokio                   = { version = "1", features = ["rt-multi-thread", "time"] }
 
 [dev-dependencies]
-pgls_postgres_regress = { path = "../crates/pgls_postgres_regress" }
+pgls_postgres_regress = { path = "../crates/pgls_postgres_regress", features = ["testing"] }
 
 [workspace]
 members = ["."]
