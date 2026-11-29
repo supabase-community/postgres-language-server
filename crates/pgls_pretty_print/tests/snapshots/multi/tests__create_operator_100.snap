@@ -238,13 +238,13 @@ create operator === (leftarg = int, rightarg = int, procedure = int4eq, commutat
 create operator === (leftarg = int, rightarg = int, procedure = int4eq, negator = <>);
 
 create operator === (
-  leftarg = box,
-  rightarg = box,
-  procedure = area_equal_function,
-  commutator = ===,
-  negator = !==,
-  restrict = area_restriction_function,
-  join = area_join_function,
-  hashes,
-  merges
+  "Leftarg" = box,
+  "Rightarg" = box,
+  "Procedure" = area_equal_function,
+  "Commutator" = ===,
+  "Negator" = !==,
+  "Restrict" = area_restriction_function,
+  "Join" = area_join_function,
+  "Hashes",
+  "Merges"
 );

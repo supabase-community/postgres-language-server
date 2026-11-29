@@ -178,8 +178,10 @@ pub(crate) fn format_function_option(e: &mut EventEmitter, d: &pgls_query::proto
             e.token(TokenKind::PARALLEL_KW);
             e.space();
             if let Some(ref arg) = d.arg {
+                // `PARALLEL ColId`.
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8793
                 if let Some(pgls_query::NodeEnum::String(s)) = &arg.node {
-                    emit_keyword(e, &s.sval);
+                    emit_keyword_or_quoted(e, &s.sval, NamePosition::ColId);
                 } else {
                     emit_node(e, arg);
                 }
