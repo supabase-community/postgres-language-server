@@ -107,7 +107,6 @@ impl Template {
 
     /// `text` as the host would write it, with a sample value for each directive, see
     /// [`Expansion::render`].
-    #[cfg(feature = "testing")]
     pub fn render(self, text: &str) -> String {
         Expansion::render(text, &self.directives(text))
     }
@@ -171,13 +170,13 @@ pub struct Expansion<'a> {
     pub value: Value<'a>,
 }
 
-#[cfg(feature = "testing")]
 impl Expansion<'_> {
     /// `text` as the host would write it with sample values for `expansions`, which are in file
     /// order: a distinct identifier per positional argument, like `a0`, or a distinct integer
     /// for Go's numeric verbs, like `1000`; `v_NAME` for a named argument or variable; the text
     /// of a known value, like `%` for `%%`. Two texts that render to the same tree are the same
-    /// program to the host, which tests of the formatter check.
+    /// program to the host, which tests of the formatter check. The formatter tells by it where
+    /// the host's program has other statements than the text with placeholders.
     pub fn render(text: &str, expansions: &[Expansion]) -> String {
         let mut rendered = String::with_capacity(text.len());
         let mut end = 0;

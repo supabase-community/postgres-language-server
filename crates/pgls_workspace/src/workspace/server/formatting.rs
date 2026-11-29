@@ -188,6 +188,23 @@ pub(super) fn format_document(
             formatted_output.push_str(written);
             continue;
         }
+        // A statement that the splitter cut from the ones before it where the program that the
+        // template renders has one statement stays as written, like they do, since they end
+        // without a `;`.
+        if let Some(cut) = doc.unreadable_cut(stmt_range) {
+            diagnostics.push(SDiagnostic::new(
+                pgls_diagnostics::Error::from(WorkspaceError::format_error(
+                    "A template placeholder can't be read here: with the placeholders, the \
+                     statements split differently than in the text the template renders, so they \
+                     were left untouched"
+                        .to_string(),
+                ))
+                .with_file_path(path)
+                .with_file_span(cut),
+            ));
+            formatted_output.push_str(written);
+            continue;
+        }
 
         match &**ast_result {
             Ok(ast) => {

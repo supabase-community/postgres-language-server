@@ -1,0 +1,13 @@
+---
+source: crates/pgls_workspace/tests/template_formatting.rs
+---
+-- found by the fuzzer: Go writes `select+%a0.SELECT ''::j`, a typed literal of the type `a0.select`.
+-- The text with placeholders doesn't parse, and the splitter cuts it at `.SELECT`: the statements
+-- stay as written
+select+%%%t.SELECT $$$$::j;
+select 1;
+
+---
+diagnostics:
+  `select+%%%t.`: Invalid statement: syntax error at or near "%"
+  `select+%%%t.SELECT $$$$::j;`: Format error: A template placeholder can't be read here: with the placeholders, the statements split differently than in the text the template renders, so they were left untouched

@@ -29,8 +29,6 @@ doctest = false
 
 [features]
 schema = ["dep:schemars"]
-# `Template::render` and `Expansion::render`, the oracle of the tests of the formatter.
-testing = []
 
 [lints]
 workspace = true

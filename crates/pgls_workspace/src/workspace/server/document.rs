@@ -506,6 +506,52 @@ impl Document {
         }
     }
 
+    /// The text from the first of the statements before the one in `range` that the splitter
+    /// ended without a `;` to the end of `range`, if the program that the template renders has
+    /// fewer statements there. A placeholder that the analysis can't read where it is, like the
+    /// schema of the typed literal `%s.select ''`, leaves a text that doesn't parse, which the
+    /// splitter cuts at a statement keyword, like that `select`. The formatter keeps the
+    /// statements as written, since it would format a part of one of the host's on its own.
+    ///
+    /// Looks back over at most [`CUT_STATEMENTS_MAX`] statements.
+    ///
+    /// Cost: nothing for a statement after a `;`. Otherwise the gaps of the statements before it
+    /// are lexed, and their text parsed, rendered and split: at most once per statement, for a
+    /// file of a template that runs statements together. 20k statements of `select 1` without
+    /// a `;` look back over 8 each, lexing 160k gaps of a byte.
+    pub(crate) fn unreadable_cut(&self, range: TextRange) -> Option<TextRange> {
+        if self.template == Template::None {
+            return None;
+        }
+        let ranges = &self.split.ranges;
+        let index = ranges.partition_point(|other| other.start() < range.start());
+        let mut first = index;
+        while let Some(previous) = first.checked_sub(1).and_then(|before| ranges.get(before)) {
+            if self.terminator(*previous).is_some() {
+                break;
+            }
+            if index - first == CUT_STATEMENTS_MAX {
+                tracing::debug!(
+                    "more than {CUT_STATEMENTS_MAX} statements without a `;` before {range:?}"
+                );
+                break;
+            }
+            first -= 1;
+        }
+        let cut = TextRange::new(ranges.get(first)?.start(), range.end());
+        if first == index || !self.touches_placeholder(cut) {
+            return None;
+        }
+        let analysed = self.text().get(std::ops::Range::<usize>::from(cut))?;
+        if pgls_query::parse(analysed).is_ok() {
+            return None;
+        }
+        let rendered = self
+            .template
+            .render(self.content.get(std::ops::Range::<usize>::from(cut))?);
+        (pgls_statement_splitter::split(&rendered).ranges.len() < index + 1 - first).then_some(cut)
+    }
+
     /// Whether `range` overlaps a value that the migration tool replaces, but that the text
     /// holds as written, like a goose `ENVSUB` expansion in a string literal.
     fn touches_unknown_value(&self, range: TextRange) -> bool {
@@ -806,6 +852,9 @@ impl DocumentStatement {
 }
 
 /// See [`Document::text`].
+/// The most statements without a `;` that [`Document::unreadable_cut`] looks back over.
+const CUT_STATEMENTS_MAX: usize = 8;
+
 fn text<'a>(content: &'a str, preprocessed: Option<&'a Preprocessed>) -> &'a str {
     preprocessed.map_or(content, |preprocessed| &preprocessed.text)
 }
