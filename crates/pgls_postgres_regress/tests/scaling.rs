@@ -4,10 +4,10 @@
 //! comments, and wide statements.
 //!
 //! Each input is built with `n` repeats and with `SCALE * n`, where `n` is the smallest power of
-//! two at which a run takes `CALIBRATED_TIME_MIN`. With linear time, the larger input takes
-//! `SCALE` times as long, with quadratic `SCALE²`. The check allows `RATIO_MAX`, three times the
-//! linear ratio, and takes the fastest of `TIMED_RUNS` runs, so a noisy CI machine doesn't fail
-//! it, while a quadratic loop does.
+//! two at which the fastest of `TIMED_RUNS` runs takes `CALIBRATED_TIME_MIN`. With linear time,
+//! the larger input takes `SCALE` times as long, with quadratic `SCALE²`. The check allows
+//! `RATIO_MAX`, three times the linear ratio, and takes the fastest of `TIMED_RUNS` runs, so a
+//! noisy CI machine doesn't fail it, while a quadratic loop does.
 
 #![allow(
     clippy::unwrap_used,
@@ -204,13 +204,14 @@ impl Workload {
     /// Asserts that `component` takes at most `RATIO_MAX` times as long on `SCALE` times the
     /// repeats.
     fn assert_linear(&self, component: Component) {
+        // The fastest of the timed runs calibrates: a single slow run would stop at an input so
+        // small that the overhead and the noise dominate.
         let mut repeats = 1;
-        while repeats < REPEATS_MAX
-            && component.time(&(self.input)(repeats), 1) < CALIBRATED_TIME_MIN
-        {
+        let mut small = component.time(&(self.input)(repeats), TIMED_RUNS);
+        while repeats < REPEATS_MAX && small < CALIBRATED_TIME_MIN {
             repeats *= 2;
+            small = component.time(&(self.input)(repeats), TIMED_RUNS);
         }
-        let small = component.time(&(self.input)(repeats), TIMED_RUNS);
         let large = component.time(&(self.input)(repeats * SCALE), TIMED_RUNS);
         let ratio = large.as_secs_f64() / small.as_secs_f64().max(f64::EPSILON);
         assert!(
@@ -221,3 +222,4 @@ impl Workload {
         );
     }
 }
+
