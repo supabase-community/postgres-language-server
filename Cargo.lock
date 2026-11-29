@@ -2344,9 +2344,11 @@ dependencies = [
  "pgls_line_index",
  "pgls_lsp",
  "pgls_migrations",
+ "pgls_postgres_regress",
  "pgls_pretty_print",
  "pgls_query",
  "pgls_statement_splitter",
+ "pgls_templating",
  "pgls_test_utils",
  "pgls_text_edit",
  "pgls_text_size",
@@ -2674,8 +2676,10 @@ dependencies = [
  "flate2",
  "insta",
  "pgls_catalog",
+ "pgls_lexer",
  "pgls_query",
  "pgls_statement_splitter",
+ "pgls_templating",
  "pgls_text_size",
  "serde_json",
  "sqlx",
@@ -2804,6 +2808,7 @@ dependencies = [
  "pgls_pretty_print",
  "pgls_query",
  "pgls_text_size",
+ "tracing",
 ]
 
 [[package]]

@@ -75,7 +75,8 @@ pub fn split(sql: &str) -> SplitResult {
                 .peek()
                 .is_some_and(|blank_line| range.contains_range(*blank_line))
         });
-        let holds_back = coarse.operand_keywords.any_in(range);
+        let holds_back =
+            coarse.operand_keywords.any_in(range) || coarse.unfinished_keywords.any_in(range);
 
         // The two passes differ only in how they treat a blank line, so a
         // fragment without one would come back from the recovery pass
@@ -115,7 +116,8 @@ pub fn split(sql: &str) -> SplitResult {
         // replacing the errors of the recovery pass in it.
         let mut split_again = Vec::new();
         for piece in recovered.ranges {
-            if recovered.operand_keywords.any_in(piece)
+            if (recovered.operand_keywords.any_in(piece)
+                || recovered.unfinished_keywords.any_in(piece))
                 && result.push_split_at_operand_keywords(sql, piece + offset, true)
             {
                 split_again.push(piece);
@@ -140,9 +142,11 @@ impl SplitResult {
     /// Splits `range` of `sql` at the statement keywords it holds back, e.g. the `update` after
     /// `where`, if PostgreSQL can't parse the range as a whole but a statement that starts at
     /// one of them: that is what a `;` missing before it looks like, as when a statement is
-    /// typed above another one. Pushes the statements and their errors, and returns whether it
-    /// did. A range that stays whole is one statement, finished or not, like `where update = `
-    /// while typing.
+    /// typed above another one. A keyword after a statement that doesn't parse, like the
+    /// `insert` after `randomness`, starts a statement if the range doesn't parse, whether the
+    /// statement after it does or not. Pushes the statements and their errors, and returns
+    /// whether it did. A range that stays whole is one statement, finished or not, like `where
+    /// update = ` while typing.
     fn push_split_at_operand_keywords(
         &mut self,
         sql: &str,
@@ -156,10 +160,10 @@ impl SplitResult {
         let fragment = Lexer::new(&sql[range]).lex();
         let pass = split_pass(&fragment, blank_line_is_boundary, false);
         // Each statement keyword the pass didn't hold back starts a statement.
-        let starts_statement = pass
-            .ranges
-            .iter()
-            .any(|piece| pass.operand_keywords.start(*piece) && parses(&sql[*piece + offset]));
+        let starts_statement = pass.ranges.iter().any(|piece| {
+            pass.unfinished_keywords.start(*piece)
+                || (pass.operand_keywords.start(*piece) && parses(&sql[*piece + offset]))
+        });
         if !starts_statement {
             return false;
         }
@@ -1827,6 +1831,30 @@ VALUES
                 .expect_statements(vec![sql])
                 .assert_no_errors();
         }
+    }
+
+    /// A statement keyword where the grammar takes a name, after the start of a statement that
+    /// doesn't parse on its own, is the name. Found by the sweep over the grammar positions of
+    /// the regression statements.
+    #[test]
+    fn statement_keywords_as_names_after_unfinished_statements() {
+        for sql in [
+            "DECLARE update SCROLL CURSOR FOR SELECT 1;",
+            "create function f() returns update strict language internal as 'f';",
+            "COPY delete FROM stdin;",
+            "SET CONSTRAINTS update DEFERRED;",
+            "TRUNCATE update RESTART IDENTITY;",
+            "ALTER TABLE t ADD COLUMN c update GENERATED ALWAYS AS (1) STORED;",
+            "CREATE EVENT TRIGGER e ON create EXECUTE PROCEDURE f();",
+            "ALTER TEXT SEARCH CONFIGURATION update ALTER MAPPING FOR word WITH ispell;",
+        ] {
+            Tester::from(sql)
+                .expect_statements(vec![sql])
+                .assert_no_errors();
+        }
+        // Where the text doesn't parse as a whole, the keyword starts a statement as before.
+        Tester::from("alter table t add column c\nupdate t set a = 1;")
+            .expect_statements(vec!["alter table t add column c", "update t set a = 1;"]);
     }
 
     /// If the statement doesn't parse with the keyword, but a statement starting at the keyword

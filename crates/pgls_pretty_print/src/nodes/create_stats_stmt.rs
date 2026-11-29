@@ -23,8 +23,9 @@ pub(super) fn emit_create_stats_stmt(e: &mut EventEmitter, n: &CreateStatsStmt) 
     if !n.stat_types.is_empty() {
         e.line(LineType::SoftOrSpace);
         emit_parenthesized_list(e, &n.stat_types, |e, node| {
+            // The kinds are a `name_list`.
             if let Some(NodeEnum::String(s)) = &node.node {
-                e.token(TokenKind::IDENT(s.sval.clone()));
+                emit_identifier_maybe_quoted(e, &s.sval);
             }
         });
     }

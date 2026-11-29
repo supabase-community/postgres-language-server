@@ -23,7 +23,13 @@ pub(super) fn emit_column_def(e: &mut EventEmitter, n: &ColumnDef) {
         e.space();
         e.token(TokenKind::STORAGE_KW);
         e.space();
-        e.token(TokenKind::IDENT(n.storage_name.clone()));
+        // `STORAGE ColId` or `STORAGE DEFAULT`, which parse to the same name.
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L3889
+        if n.storage_name == "default" {
+            e.token(TokenKind::DEFAULT_KW);
+        } else {
+            emit_identifier_maybe_quoted(e, &n.storage_name);
+        }
     }
 
     // Add compression clause if specified

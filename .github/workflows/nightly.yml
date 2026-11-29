@@ -48,6 +48,33 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: cargo test -p pgls_cli --test corpus -- --ignored --exact corpus_sources
 
+  # Runs the fuzzers' oracles on the variants of the Postgres regression statements that put a
+  # statement keyword, a name that needs quotes or one around the 63-byte limit in each name
+  # position, and a template directive or a parameter at each token boundary
+  # (crates/pgls_cli/tests/grammar_positions.rs). The pull requests check a sample of it.
+  grammar-positions:
+    name: Grammar Positions
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Free Disk Space
+        uses: ./.github/actions/free-disk-space
+      - name: Install toolchain
+        uses: moonrepo/setup-rust@v1
+        with:
+          cache-base: main
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Setup tree-sitter
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.25.9
+      - name: Sweep
+        run: cargo test -p pgls_cli --release --test grammar_positions -- --ignored --exact grammar_positions
+
   # Runs each target of fuzz/ for 10 minutes with debug assertions, seeded from the regression SQL
   # and the corpus sources, and with AddressSanitizer in libpg_query and the tree-sitter grammar
   # (fuzz/asan-cc). The corpus a run finds is kept in the Actions cache for the next one; a crash
