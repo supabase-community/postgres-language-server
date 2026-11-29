@@ -80,9 +80,9 @@ impl TemplateFormat {
     };
 
     fn check(&self, sql: &str) {
-        if self.template.read(sql).is_none() {
+        let Some(preprocessed) = self.template.read(sql) else {
             return;
-        }
+        };
         let rendered = self.template.render(sql);
         let Some(expected) = NormalizedStatements::of(&rendered) else {
             return;
@@ -92,6 +92,14 @@ impl TemplateFormat {
         // a template. `splitter_vs_parser` checks that the two agree.
         let statements = pgls_query::parse(&rendered).map_or(0, |parsed| parsed.stmts().len());
         if pgls_statement_splitter::split(&rendered).ranges.len() != statements {
+            return;
+        }
+        // A placeholder where the analysis can't read one, like the schema of the typed literal
+        // `%s.select ''`, leaves a text that doesn't parse, which the splitter may cut at a
+        // statement keyword, like that `select`. The formatter then formats the rest on its own.
+        if pgls_query::parse(&preprocessed.text).is_err()
+            && pgls_statement_splitter::split(&preprocessed.text).ranges.len() != statements
+        {
             return;
         }
         let formatted = self.format(sql);
