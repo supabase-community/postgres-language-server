@@ -89,6 +89,19 @@ impl Lexed<'_> {
         self.text_range(idx)
     }
 
+    /// Whether the token at `idx` is an `@name` right after an operator character, like the `@a`
+    /// of `@@a`: Postgres' scanner reads the `@` into the operator, so it's no parameter.
+    pub fn is_at_param_after_operator(&self, idx: usize) -> bool {
+        self.kind(idx) == SyntaxKind::NAMED_PARAM
+            && self.text(idx).starts_with('@')
+            && self
+                .text
+                .get(..usize::from(self.range(idx).start()))
+                .is_some_and(|before| {
+                    before.ends_with(|c| pgls_tokenizer::CharClass::OpChar.contains(c))
+                })
+    }
+
     /// Returns the text of token at the given index, empty for `EOF` and past the last token
     pub fn text(&self, idx: usize) -> &str {
         let range = self.text_range(idx);
