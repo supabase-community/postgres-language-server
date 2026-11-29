@@ -995,6 +995,19 @@ fn format_keeps_the_meaning_of_an_at_read_as_an_operator() {
     );
 }
 
+/// `@name` right after a keyword is the operator `@`, also in a SQL function body: as a
+/// parameter, `left@n` would become the identifier `left$1`. `left` is a keyword, so the
+/// statement doesn't parse and stays as written. Found by the `formatter_roundtrip` fuzz target.
+#[test]
+fn format_keeps_an_at_right_after_a_keyword() {
+    let content = "select @e+left@n;\ncreate function n() language sql as $$select @e+left@n$$;\n";
+
+    assert_eq!(
+        format_content(content),
+        "select @e+left@n;\ncreate function n()\nlanguage sql\nas $$select @e+left@n$$;\n"
+    );
+}
+
 #[tokio::test]
 async fn correctly_ignores_files() {
     let mut conf = PartialConfiguration::init();
