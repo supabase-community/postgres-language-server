@@ -579,6 +579,15 @@ mod tests {
             })
             .unwrap();
 
+        // Open the connections one after the other first. The test runs on a single thread, where
+        // the client's side of the password exchange of 14 connects at once can take longer than
+        // the timeout on a loaded machine, though each connect alone takes a fraction of it.
+        let mut connections = Vec::new();
+        for _ in 0..Snapshot::QUERIES {
+            connections.push(pool.acquire().await.unwrap());
+        }
+        drop(connections);
+
         futures::future::try_join_all(
             (0..Snapshot::QUERIES).map(|_| sqlx::query("select pg_sleep(1.5)").execute(&pool)),
         )
