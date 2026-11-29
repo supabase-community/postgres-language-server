@@ -4,11 +4,12 @@
 //!
 //! A session is a list of the editor's actions: it opens, edits, replaces, saves and closes
 //! documents, sends requests and cancels some of them, waits, and changes the configuration. With
-//! a database, it also breaks the database and repairs it. [`Session::generate`] reads a session
-//! from bytes, so that proptest ([`Simulation::run_random`]) and libFuzzer can both generate and
-//! shrink one. The actions are
-//! interpreted leniently, so that any list is a session: an action picks its document by index
-//! modulo the open ones, and is skipped if there is none.
+//! a database, it also breaks the database and repairs it. The session also seeds random delays
+//! of the server at its await points ([`Schedule`]), so that it reaches interleavings of the
+//! server's concurrent work that the real clock rarely produces. [`Session::generate`] reads a
+//! session from bytes, so that proptest ([`Simulation::run_random`]) and libFuzzer can both
+//! generate and shrink one. The actions are interpreted leniently, so that any list is a session:
+//! an action picks its document by index modulo the open ones, and is skipped if there is none.
 //!
 //! The server runs in process on a multi-threaded runtime, with short debounces and backoffs, on
 //! the real clock. Its notifications are read after every action, in the order the server sent
@@ -69,7 +70,7 @@ use tower_lsp_server::ls_types::{
 };
 
 use super::{Client, Server, ServerNotification};
-use crate::{DebounceDurations, ServerFactory};
+use crate::{DebounceDurations, Schedule, ServerFactory};
 
 /// The longest session.
 const ACTIONS_MAX: usize = 60;
@@ -581,19 +582,45 @@ impl Action {
     }
 }
 
-/// The actions of a session.
+/// The actions of a session, and the delays of the server at its await points.
 #[derive(Clone, Debug)]
-pub struct Session(Vec<Action>);
+pub struct Session {
+    /// The seed of the server's [`Schedule`].
+    seed: u64,
+    /// The longest delay of the server's [`Schedule`]; zero without delays.
+    delay_max: Duration,
+    actions: Vec<Action>,
+}
 
 impl Session {
-    /// Reads a session from `u`, with the database faults if `database`: actions until the data
-    /// ends, at most [`ACTIONS_MAX`].
+    /// The longest delays of the server's schedule that a session picks from. They are around
+    /// the debounces and the waits of the session, so that a delay can move work past an action
+    /// or another debounce.
+    const DELAYS_MAX: [Duration; 4] = [
+        Duration::ZERO,
+        Duration::from_millis(2),
+        Duration::from_millis(10),
+        Duration::from_millis(50),
+    ];
+
+    /// Reads a session from `u`, with the database faults if `database`: the server's schedule,
+    /// then actions until the data ends, at most [`ACTIONS_MAX`].
     pub fn generate(u: &mut Unstructured, database: bool) -> arbitrary::Result<Session> {
+        let seed = u.arbitrary()?;
+        let delay_max = *u.choose(&Self::DELAYS_MAX)?;
         let mut actions = Vec::new();
         while actions.len() < ACTIONS_MAX && !u.is_empty() {
             actions.push(Action::generate(u, database)?);
         }
-        Ok(Session(actions))
+        Ok(Session {
+            seed,
+            delay_max,
+            actions,
+        })
+    }
+
+    fn schedule(&self) -> Schedule {
+        Schedule::new(self.seed, self.delay_max)
     }
 }
 
@@ -822,15 +849,23 @@ struct Connection {
 
 impl Connection {
     /// Starts a server on the current runtime with short debounces and backoffs, connected to
-    /// `database` or with the database connection disabled, and sets `overrides`.
-    async fn start(database: Option<&TestDatabase>, overrides: Overrides) -> Self {
-        let factory = ServerFactory::default()
+    /// `database` or with the database connection disabled, delayed as `schedule` says, and sets
+    /// `overrides`.
+    async fn start(
+        database: Option<&TestDatabase>,
+        overrides: Overrides,
+        schedule: Option<Schedule>,
+    ) -> Self {
+        let mut factory = ServerFactory::default()
             .with_workspace(std::sync::Arc::new(WorkspaceServer::with_backoff(BACKOFF)))
             .with_debounce(DebounceDurations {
                 diagnostics: DEBOUNCE,
                 database_checks: DEBOUNCE,
                 configuration_reload: DEBOUNCE,
             });
+        if let Some(schedule) = schedule {
+            factory = factory.with_schedule(schedule);
+        }
         let mut configuration = PartialConfiguration::init();
         configuration.merge_with(PartialConfiguration {
             db: Some(match database {
@@ -974,8 +1009,8 @@ impl Simulation {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let mut simulation = Self::start(database).await;
-            for action in session.0 {
+            let mut simulation = Self::start(database, session.schedule()).await;
+            for action in session.actions {
                 simulation.act(action).await;
                 simulation.check_panics();
             }
@@ -1003,8 +1038,9 @@ impl Simulation {
         );
     }
 
-    async fn start(database: Option<TestDatabase>) -> Self {
-        let connection = Connection::start(database.as_ref(), Overrides::default()).await;
+    async fn start(database: Option<TestDatabase>, schedule: Schedule) -> Self {
+        let connection =
+            Connection::start(database.as_ref(), Overrides::default(), Some(schedule)).await;
         Self {
             connection,
             database,
@@ -1252,7 +1288,8 @@ impl Simulation {
             self.check_published(params);
         }
 
-        let mut fresh = Connection::start(self.database.as_ref(), self.overrides).await;
+        // The fresh server is the reference, without delays.
+        let mut fresh = Connection::start(self.database.as_ref(), self.overrides, None).await;
         for (index, slot) in self.documents.iter().enumerate() {
             if let Some(document) = slot.open() {
                 fresh
