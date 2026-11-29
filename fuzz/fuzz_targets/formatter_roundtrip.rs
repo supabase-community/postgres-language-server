@@ -97,8 +97,9 @@ impl TemplateFormat {
         // A placeholder where the analysis can't read one, like the schema of the typed literal
         // `%s.select ''`, leaves a text that doesn't parse, which the splitter may cut at a
         // statement keyword, like that `select`. The formatter then formats the rest on its own.
-        if pgls_query::parse(&preprocessed.text).is_err()
-            && pgls_statement_splitter::split(&preprocessed.text).ranges.len() != statements
+        let analysed = &preprocessed.text;
+        if pgls_query::parse(analysed).is_err()
+            && pgls_statement_splitter::split(analysed).ranges.len() != statements
         {
             return;
         }
