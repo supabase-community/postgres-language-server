@@ -9,8 +9,10 @@ use super::prelude::*;
 pub(super) fn emit_json_is_predicate(e: &mut EventEmitter, n: &JsonIsPredicate) {
     e.group_start();
 
+    // `IS JSON` binds like `IS NULL`: `x IS NOT JSON` is `NOT (x IS JSON)`, which needs its
+    // parentheses as the operand of another `IS JSON`.
     if let Some(ref expr) = n.expr {
-        emit_node(e, expr);
+        emit_operand_with_parens(e, expr, Some(OperatorInfo::IS), OperandSide::Left);
     }
 
     e.space();

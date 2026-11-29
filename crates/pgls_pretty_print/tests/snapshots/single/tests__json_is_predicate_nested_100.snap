@@ -1,0 +1,5 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/single/json_is_predicate_nested.sql
+---
+select not (not '[]' is json scalar) is json scalar, a = (b is json), (c is json) is not null;
