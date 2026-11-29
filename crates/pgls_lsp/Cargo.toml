@@ -13,6 +13,7 @@ version              = "0.0.0"
 
 [dependencies]
 anyhow                   = { workspace = true }
+arbitrary                = { workspace = true, optional = true }
 futures                  = "0.3.31"
 parking_lot              = "0.12.3"
 pgls_analyse             = { workspace = true }
@@ -25,9 +26,11 @@ pgls_line_index          = { workspace = true }
 pgls_text_edit           = { workspace = true }
 pgls_text_size.workspace = true
 pgls_workspace           = { workspace = true }
+proptest                 = { workspace = true, optional = true }
 rustc-hash               = { workspace = true }
 serde                    = { workspace = true, features = ["derive"] }
 serde_json               = { workspace = true }
+sqlx                     = { workspace = true, optional = true }
 strum                    = { workspace = true }
 tokio                    = { workspace = true, features = ["rt", "io-std", "sync"] }
 tower                    = { version = "0.5.3", features = ["timeout", "util"], optional = true }
@@ -37,15 +40,15 @@ tracing                  = { workspace = true, features = ["attributes"] }
 [dev-dependencies]
 pgls_lsp        = { workspace = true, features = ["testing"] }
 pgls_test_utils = { workspace = true }
-proptest        = { workspace = true }
 sqlx            = { workspace = true }
 tempfile        = "3.15.0"
 tokio           = { workspace = true, features = ["macros"] }
 
 [features]
 # Counts what the server is doing, so that a test can wait until it's idle (see `Activity`), and
-# the client of `pgls_lsp::testing`, for tests that talk to the server in the same process.
-testing = ["dep:tower"]
+# the client of `pgls_lsp::testing`, for tests that talk to the server in the same process, and
+# the simulated editor sessions of the simulation test and the `lsp_sessions` fuzz target.
+testing = ["dep:arbitrary", "dep:proptest", "dep:sqlx", "dep:tower"]
 
 [lib]
 doctest = false

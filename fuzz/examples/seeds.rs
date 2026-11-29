@@ -1,16 +1,24 @@
 //! Writes the seeds of the fuzz targets to `fuzz/seeds/inputs/`, which `just fuzz` runs first:
 //! every statement of Postgres' regression suite of every recorded version, and runs of
-//! consecutive statements with the text between them, for the splitter. The `.sql` and `.pg` files
-//! under the directories given as arguments, e.g. the corpus test's sources in
-//! `target/tmp/corpus`, are cut into statements by the splitter and added the same way; a
-//! directory that doesn't exist is skipped. Nothing of it is committed: the regression SQL is in
-//! the repository already.
+//! consecutive statements with the text between them, for the splitter. For a sample of the
+//! statements, their variants with a statement keyword or an odd name in place of a name, or a
+//! template directive or a parameter at a token boundary (`pgls_postgres_regress::Variant`), so
+//! the fuzzers mutate from the rare grammar positions where our copies of the grammar go wrong.
+//! The `.sql` and `.pg` files under the directories given as arguments, e.g. the corpus test's
+//! sources in `target/tmp/corpus`, are cut into statements by the splitter and added the same
+//! way; a directory that doesn't exist is skipped. Nothing of it is committed: the regression SQL
+//! is in the repository already.
 //!
 //! Also writes a libFuzzer dictionary per target to `fuzz/seeds/<target>.dict`, see
 //! [`Dictionary`].
 
-use std::{collections::HashSet, fs, path::Path};
+use std::{
+    collections::{BTreeSet, HashSet},
+    fs,
+    path::Path,
+};
 
+use pgls_postgres_regress::Variant;
 use pgls_text_size::TextRange;
 use pgls_tokenizer::Keyword;
 
@@ -20,6 +28,13 @@ const RUN_LEN_MAX: usize = 2000;
 
 /// The most files read from the directories given as arguments.
 const FILES_MAX: usize = 20_000;
+
+/// How many regression statements have their variants written as seeds, spread evenly over the
+/// distinct statements in sorted order.
+const VARIANT_STATEMENTS: usize = 400;
+
+/// The most variants of one statement written as seeds, spread evenly over its positions.
+const VARIANTS_PER_STATEMENT: usize = 25;
 
 fn main() {
     let seeds_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds");
@@ -33,11 +48,27 @@ fn main() {
     }
 
     let mut seeds = Seeds::default();
+    let mut statements = BTreeSet::new();
     for version in pgls_postgres_regress::versions() {
         for file in version.files() {
             seeds.add(&file.source, file.statements.iter().map(|s| s.range));
+            statements.extend(file.statements.iter().map(|s| file.sql(s).to_owned()));
         }
     }
+    let before_variants = seeds.0.len();
+    let step = (statements.len() / VARIANT_STATEMENTS).max(1);
+    for sql in statements.iter().step_by(step) {
+        let variants = Variant::of(sql);
+        let step = (variants.len() / VARIANTS_PER_STATEMENT).max(1);
+        seeds.0.extend(
+            variants
+                .into_iter()
+                .step_by(step)
+                .take(VARIANTS_PER_STATEMENT)
+                .map(|variant| variant.sql),
+        );
+    }
+    let variants = seeds.0.len() - before_variants;
     let mut dirs = std::env::args().skip(1).map(Into::into).collect::<Vec<_>>();
     let mut files = 0;
     while let Some(dir) = dirs.pop() {
@@ -75,7 +106,7 @@ fn main() {
     }
 
     println!(
-        "{} seeds ({files} extra files) in {}",
+        "{} seeds ({variants} variants, {files} extra files) in {}",
         seeds.len(),
         inputs.display()
     );

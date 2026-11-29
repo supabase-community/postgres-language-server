@@ -8,6 +8,8 @@ pub mod configuration;
 pub mod diagnostics;
 pub mod features;
 pub mod settings;
+#[cfg(feature = "testing")]
+pub mod testing;
 pub mod workspace;
 
 #[cfg(feature = "schema")]

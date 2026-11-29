@@ -5,6 +5,9 @@
 //!
 //! [Server::wait_until_idle] waits until the server handled every notification the client sent
 //! and finished the work they started, see [Activity].
+//!
+//! [simulation] drives the server through generated editor sessions and checks what it answers
+//! and publishes.
 
 #![allow(
     clippy::unwrap_used,
@@ -39,6 +42,8 @@ use tower_lsp_server::ls_types::{
 
 use crate::LSPServer;
 use crate::activity::{Activity, Progress};
+
+pub mod simulation;
 
 /// The client's side of a connection: it sends requests and notifications to the server.
 pub struct Server {

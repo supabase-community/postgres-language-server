@@ -109,25 +109,30 @@ pub fn convert_to_positional_params_with_metadata(text: &str) -> NamedParameterC
         if matches!(kind, SyntaxKind::NAMED_PARAM) {
             let flavor = NamedParamFlavor::from_text(token_text);
             let previous = previous_non_trivia_kind(&lexed, token_idx);
-            // An `@` after an operand is an operator, like in `a @b` or `jsonb_@path`.
+            // An `@` after an operand is an operator, like in `a @b` or `jsonb_@path`. So is one
+            // right after a keyword, like in `left@n`: a parameter there would run into it,
+            // `left$1`, one identifier.
             let is_operator = flavor == Some(NamedParamFlavor::AtPrefix)
-                && previous.is_some_and(|kind| {
-                    matches!(
-                        kind,
-                        SyntaxKind::IDENT
-                            | SyntaxKind::INT_NUMBER
-                            | SyntaxKind::FLOAT_NUMBER
-                            | SyntaxKind::STRING
-                            | SyntaxKind::ESC_STRING
-                            | SyntaxKind::BYTE_STRING
-                            | SyntaxKind::BIT_STRING
-                            | SyntaxKind::DOLLAR_QUOTED_STRING
-                            | SyntaxKind::POSITIONAL_PARAM
-                            | SyntaxKind::NAMED_PARAM
-                            | SyntaxKind::R_PAREN
-                            | SyntaxKind::R_BRACK
-                    )
-                });
+                && (token_idx
+                    .checked_sub(1)
+                    .is_some_and(|before| lexed.kind(before).is_keyword())
+                    || previous.is_some_and(|kind| {
+                        matches!(
+                            kind,
+                            SyntaxKind::IDENT
+                                | SyntaxKind::INT_NUMBER
+                                | SyntaxKind::FLOAT_NUMBER
+                                | SyntaxKind::STRING
+                                | SyntaxKind::ESC_STRING
+                                | SyntaxKind::BYTE_STRING
+                                | SyntaxKind::BIT_STRING
+                                | SyntaxKind::DOLLAR_QUOTED_STRING
+                                | SyntaxKind::POSITIONAL_PARAM
+                                | SyntaxKind::NAMED_PARAM
+                                | SyntaxKind::R_PAREN
+                                | SyntaxKind::R_BRACK
+                        )
+                    }));
             if is_operator || flavor == Some(NamedParamFlavor::ColonRaw) && bracket_depth > 0 {
                 result.push_str(token_text);
                 continue;
@@ -485,6 +490,9 @@ mod tests {
             "select jsonb_@path_matci('{}', '$')",
             "select a @b from t",
             "select 1 @b, (a) @b, a[1] @b, 'x' @b",
+            // Found by the `formatter_roundtrip` fuzz target.
+            "select 1+left@n",
+            "select@a",
         ] {
             let conversion = convert_to_positional_params_with_metadata(input);
             assert_eq!(conversion.sql, input);

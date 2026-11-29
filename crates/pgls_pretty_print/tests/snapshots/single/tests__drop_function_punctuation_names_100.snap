@@ -1,0 +1,5 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/single/drop_function_punctuation_names.sql
+---
+drop function ")"(int), "("(), ";"."["(text);
