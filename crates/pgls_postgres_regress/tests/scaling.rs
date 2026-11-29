@@ -222,4 +222,3 @@ impl Workload {
         );
     }
 }
-
