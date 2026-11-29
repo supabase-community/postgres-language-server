@@ -213,6 +213,9 @@ impl Preprocessed {
                     .push_str(&format!("{}{}", Tagged::TAG, tagged.named.len()));
                 tagged.named.push(written.to_string());
             } else if placeholder.start() == token.start()
+                // Not the padding before what the host writes, like the space of ` %` for the
+                // `%%` of `%%^`: the `%` is part of the operator after it, and can't be put back.
+                && !kind.is_trivia()
                 && text != written
                 // Not a placeholder that the text holds as written, like the `%c` of the
                 // parameter `@mpo%ca`, whose `%` would read as the `%` of `%%`.
@@ -250,6 +253,17 @@ mod tests {
         template
             .read(text)?
             .tag(text, TextRange::up_to(TextSize::of(text)))
+    }
+
+    /// Go writes `%^` for `%%^`, one operator, which the text that is analysed holds as ` %^`.
+    /// Found by the `formatter_roundtrip` fuzz target.
+    #[test]
+    fn an_escape_in_an_operator_is_not_tagged() {
+        assert_eq!(tagged(Template::GoPrintf, "select%%^t"), None);
+        assert_eq!(
+            tagged(Template::GoPrintf, "select+%%%t.select $$$$::j"),
+            None
+        );
     }
 
     #[test]
