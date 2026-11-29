@@ -171,6 +171,15 @@ static STATEMENT_STARTS: &[StatementStart] = &[
     },
 ];
 
+#[cfg(feature = "testing")]
+impl crate::SplitResult {
+    /// The keywords at which the splitter starts a statement, see [`STATEMENT_STARTS`], for
+    /// tests that put them where Postgres reads a name.
+    pub fn statement_keywords() -> impl Iterator<Item = SyntaxKind> {
+        STATEMENT_STARTS.iter().map(|start| start.kind)
+    }
+}
+
 impl StatementStart {
     /// Whether the keyword continues the statement after the token `prev`, or as the query after
     /// CTEs if `cte_query`.

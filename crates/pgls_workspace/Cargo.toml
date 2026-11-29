@@ -87,6 +87,8 @@ schema = [
   "pgls_completions/schema",
   "pgls_text_edit/schema",
 ]
+# `testing::TemplateFormat`, for tests that check that formatting a file keeps its program.
+testing = ["pgls_pretty_print/testing", "pgls_templating/testing"]
 
 [dev-dependencies]
 dir-test          = { workspace = true }
