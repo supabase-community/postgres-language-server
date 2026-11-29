@@ -69,6 +69,20 @@ pub(super) fn emit_xml_expr(e: &mut EventEmitter, n: &XmlExpr) {
             if let Some(first) = n.args.first() {
                 emit_node(e, first);
             }
+            // `PRESERVE WHITESPACE` is the second argument, `true`:
+            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L16073
+            if matches!(
+                n.args.get(1).and_then(|arg| arg.node.as_ref()),
+                Some(NodeEnum::AConst(pgls_query::protobuf::AConst {
+                    val: Some(pgls_query::protobuf::a_const::Val::Boolval(preserve)),
+                    ..
+                })) if preserve.boolval
+            ) {
+                e.space();
+                e.token(TokenKind::PRESERVE_KW);
+                e.space();
+                e.token(TokenKind::WHITESPACE_KW);
+            }
             close_call_arguments(e);
         }
         5 => {
