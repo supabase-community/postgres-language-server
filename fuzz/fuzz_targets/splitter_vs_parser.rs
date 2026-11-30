@@ -5,18 +5,23 @@
 //!
 //! One kind of cut is by design: where a `;` is missing, the splitter starts a statement at a
 //! statement keyword, even where Postgres reads it as a bare column label (`select 1 select;`,
-//! `select x abort`). Inputs with such a cut are skipped.
+//! `select x abort`). Inputs with such a cut are skipped (`SplitResult::has_bare_label_cut`),
+//! and counted (`Skips`).
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use pgls_fuzz::{Skip, Skips};
 use pgls_statement_splitter::SplitResult;
 use pgls_text_size::TextSize;
 
 /// Longer inputs mostly cost time; the splitter's decisions are local.
 const INPUT_LEN_MAX: usize = 3000;
 
-fuzz_target!(|data: &[u8]| {
+static BARE_LABEL_CUT: Skip = Skip::new("a cut without `;` before a keyword (by design)");
+static SKIPS: Skips = Skips::new("splitter_vs_parser", &[&BARE_LABEL_CUT]);
+
+fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
     let Ok(sql) = std::str::from_utf8(data) else {
         return;
     };
@@ -42,9 +47,11 @@ fuzz_target!(|data: &[u8]| {
         );
         end = range.end();
     }
-    if let Some(offset) = split.result.parser_difference(sql)
-        && !split.has_bare_label_cut()
-    {
+    if let Some(offset) = split.result.parser_difference(sql) {
+        if split.result.has_bare_label_cut(sql) {
+            BARE_LABEL_CUT.count();
+            return;
+        }
         panic!(
             "splitter_vs_parser: the statements differ from the input's at {offset:?}\n\
              statements: {:?}\ninput: {sql:?}",
@@ -59,24 +66,6 @@ struct Split<'a> {
 }
 
 impl Split<'_> {
-    /// Whether the splitter cut without a `;` where a complete statement is followed by one
-    /// starting with a keyword: the missing-semicolon recovery that is by design.
-    fn has_bare_label_cut(&self) -> bool {
-        self.result.ranges.windows(2).any(|pair| {
-            let [before, after] = pair else {
-                return false;
-            };
-            let (before, after) = (&self.sql[*before], &self.sql[*after]);
-            let word = after
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .next()
-                .unwrap_or_default();
-            !before.ends_with(';')
-                && pgls_lexer::KeywordCategory::of(&word.to_ascii_lowercase()).is_some()
-                && pgls_query::parse(before).is_ok()
-        })
-    }
-
     fn texts(&self) -> Vec<&str> {
         self.result
             .ranges

@@ -1,6 +1,7 @@
-//! The splitter compared with Postgres' parser, for the corpus check and the fuzz target
-//! `splitter_vs_parser`.
+//! The splitter compared with Postgres' parser, for the corpus check, the fuzz target
+//! `splitter_vs_parser` and the sweep over the grammar positions of the regression statements.
 
+use pgls_lexer::KeywordCategory;
 use pgls_pretty_print::normalize_ast;
 use pgls_query::NodeEnum;
 use pgls_text_size::TextSize;
@@ -43,5 +44,30 @@ impl SplitResult {
             }
         }
         whole.next().map(|_| TextSize::of(sql))
+    }
+
+    /// Whether the splitter cut `sql` without a `;` where a complete statement is followed by one
+    /// starting with a keyword: the missing-semicolon recovery that is by design, even where
+    /// Postgres reads the keyword as a bare column label, like in `select 1 select;` or `select x
+    /// abort`. [`SplitResult::parser_difference`] reports such a cut.
+    pub fn has_bare_label_cut(&self, sql: &str) -> bool {
+        self.ranges.windows(2).any(|pair| {
+            let [before, after] = pair else {
+                return false;
+            };
+            let (Some(before), Some(after)) = (
+                sql.get(std::ops::Range::<usize>::from(*before)),
+                sql.get(std::ops::Range::<usize>::from(*after)),
+            ) else {
+                return false;
+            };
+            let word = after
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or_default();
+            !before.ends_with(';')
+                && KeywordCategory::of(&word.to_ascii_lowercase()).is_some()
+                && pgls_query::parse(before).is_ok()
+        })
     }
 }

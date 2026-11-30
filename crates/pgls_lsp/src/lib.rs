@@ -12,6 +12,6 @@ mod utils;
 
 pub use crate::activity::Activity;
 #[cfg(feature = "testing")]
-pub use crate::activity::Progress;
+pub use crate::activity::{Progress, Schedule};
 pub use crate::server::{LSPServer, ServerConnection, ServerFactory};
 pub use crate::session::DebounceDurations;

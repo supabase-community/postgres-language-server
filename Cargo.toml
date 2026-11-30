@@ -32,6 +32,7 @@ unimplemented           = "deny"
 [workspace.dependencies]
 # supporting crates unrelated to postgres
 anyhow              = "1.0.92"
+arbitrary           = "1.4.1"
 bpaf                = { version = "0.9.15", features = ["derive"] }
 criterion           = "0.5"
 crossbeam           = "0.8.4"
