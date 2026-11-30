@@ -25,8 +25,10 @@ sqlx            = { workspace = true, optional = true }
 tokio           = { workspace = true, optional = true }
 
 [dev-dependencies]
-insta.workspace      = true
-pgls_query.workspace = true
+insta.workspace             = true
+pgls_lexer.workspace        = true
+pgls_pretty_print.workspace = true
+pgls_query.workspace        = true
 
 [features]
 # `Variant`, the regression statements with a name or a placeholder in each grammar position, for
