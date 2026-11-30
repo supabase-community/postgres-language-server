@@ -97,6 +97,7 @@ pgls_migrations   = { workspace = true, features = ["testing"] }
 pgls_pretty_print = { workspace = true, features = ["testing"] }
 pgls_templating   = { workspace = true, features = ["testing"] }
 pgls_test_utils   = { workspace = true }
+pgls_workspace    = { workspace = true, features = ["testing"] }
 proptest          = { workspace = true }
 sqlx              = { workspace = true }
 tempfile          = "3.15.0"
