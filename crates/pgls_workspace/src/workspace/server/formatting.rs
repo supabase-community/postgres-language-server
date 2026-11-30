@@ -9,7 +9,7 @@ use std::{
 use pgls_analyser::STOP_CHECK_INTERVAL;
 use pgls_diagnostics::{DiagnosticExt, serde::Diagnostic as SDiagnostic};
 use pgls_pretty_print::{FormatConfig, FormatStatementParams};
-use pgls_text_size::TextRange;
+use pgls_text_size::{TextRange, TextSize};
 
 use pgls_query_ext::diagnostics::SyntaxDiagnostic;
 use pgls_templating::Template;
@@ -321,12 +321,34 @@ pub(super) fn format_document(
 }
 
 /// Keeps at most one blank line in `text`, which only holds whitespace and comments. `\n` only:
-/// the formatter writes its output with `\n`.
+/// the formatter writes its output with `\n`. The lines of a block comment stay as written, also
+/// one that runs to the end of the text.
 fn collapse_blank_lines(text: &str) -> String {
+    let lexed = pgls_lexer::lex(text);
+    let block_comments: Vec<TextRange> = lexed
+        .tokens()
+        .enumerate()
+        .filter(|(idx, kind)| {
+            *kind == pgls_lexer::SyntaxKind::COMMENT && lexed.text(*idx).starts_with("/*")
+        })
+        .map(|(idx, _)| lexed.range(idx))
+        .collect();
     let mut result = String::with_capacity(text.len());
     // Line breaks since the last text that is not whitespace. Two make a blank line.
     let mut line_breaks = 0;
+    let mut start = TextSize::from(0);
     for line in text.split_inclusive('\n') {
+        let line_start = start;
+        start += TextSize::of(line);
+        let first = block_comments.partition_point(|comment| comment.end() <= line_start);
+        if block_comments
+            .get(first)
+            .is_some_and(|comment| comment.start() < line_start)
+        {
+            result.push_str(line);
+            line_breaks = usize::from(line.ends_with('\n'));
+            continue;
+        }
         let is_blank = line.trim().is_empty();
         let ends_line = line.ends_with('\n');
         if is_blank && ends_line {

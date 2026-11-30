@@ -675,3 +675,14 @@ fn comments_between_rows_stay_in_place_with_leading_commas() {
         format_idempotently(sql, &config);
     }
 }
+
+/// A `\r` ends a line comment for Postgres, so the comment after it, `--}\r--`, starts a line of
+/// its own. Read as one line, it trailed `select -` and was printed where it changed what the
+/// statement parses to. Found by the `formatter_roundtrip` fuzz target.
+#[test]
+fn a_carriage_return_ends_a_line_comment() {
+    assert_eq!(
+        format_idempotently("select-\t--}\r--\np", &FormatConfig::default()),
+        "select\n  -\n  --\n  p --}\n;"
+    );
+}

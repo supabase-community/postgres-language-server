@@ -55,6 +55,7 @@ use pgls_fs::MemoryFileSystem;
 use pgls_workspace::DynRef;
 use pgls_workspace::workspace::server::{BackoffDurations, WorkspaceServer};
 use proptest::prelude::*;
+use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, FileFailurePersistence, TestCaseError, TestRunner};
 use serde_json::{Value, from_value, json};
 use sqlx::postgres::{PgConnectOptions, PgConnection};
@@ -628,6 +629,22 @@ impl Session {
         })
     }
 
+    /// The bytes that [`Session::generate`] reads a session from, as [`Simulation::run_random`]
+    /// draws them: uniformly random, up to [`SESSION_BYTES_MAX`].
+    fn bytes() -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(any::<u8>(), 0..SESSION_BYTES_MAX)
+    }
+
+    /// `count` new random inputs of [`Session::generate`], drawn like those of
+    /// [`Simulation::run_random`]: the seeds of the `lsp_sessions` fuzz target.
+    pub fn random_inputs(count: usize) -> Vec<Vec<u8>> {
+        let mut runner = TestRunner::default();
+        let bytes = Self::bytes();
+        (0..count)
+            .map(|_| bytes.new_tree(&mut runner).unwrap().current())
+            .collect()
+    }
+
     fn schedule(&self) -> Schedule {
         Schedule::new(self.seed, self.delay_max)
     }
@@ -991,8 +1008,7 @@ impl Simulation {
             ))),
             ..Config::default()
         });
-        let bytes = prop::collection::vec(any::<u8>(), 0..SESSION_BYTES_MAX);
-        let result = runner.run(&bytes, |bytes| {
+        let result = runner.run(&Session::bytes(), |bytes| {
             if deadline.is_some_and(|deadline| Instant::now() > deadline) {
                 return Ok(());
             }

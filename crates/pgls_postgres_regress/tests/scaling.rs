@@ -1,13 +1,7 @@
 //! Checks that the lexer, the splitter and the formatter take time linear in the size of their
 //! input, on the regression SQL repeated and on repeats that are pathological for a hand-written
 //! scanner: long runs of operator characters (#1373), deep nesting, unterminated quotes and
-//! comments, and wide statements.
-//!
-//! Each input is built with `n` repeats and with `SCALE * n`, where `n` is the smallest power of
-//! two at which the fastest of `TIMED_RUNS` runs takes `CALIBRATED_TIME_MIN`. With linear time,
-//! the larger input takes `SCALE` times as long, with quadratic `SCALE²`. The check allows
-//! `RATIO_MAX`, three times the linear ratio, and takes the fastest of `TIMED_RUNS` runs, so a
-//! noisy CI machine doesn't fail it, while a quadratic loop does.
+//! comments, and wide statements. [`LinearTime`] says how.
 
 #![allow(
     clippy::unwrap_used,
@@ -15,25 +9,10 @@
     reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
 )]
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use pgls_pretty_print::{FormatConfig, FormatStatementParams, format_statement};
-
-/// How many times larger the second input is.
-const SCALE: usize = 8;
-
-/// The most the second input may take, as a multiple of the first.
-const RATIO_MAX: f64 = 3.0 * SCALE as f64;
-
-/// How long a run of the first input takes at least, so that the timer and the noise don't
-/// dominate.
-const CALIBRATED_TIME_MIN: Duration = Duration::from_millis(3);
-
-/// The most repeats the calibration tries; an input this large is linear in any case.
-const REPEATS_MAX: usize = 1 << 16;
-
-/// How many runs of each input are timed; the fastest counts.
-const TIMED_RUNS: usize = 3;
+use pgls_test_utils::scaling::LinearTime;
 
 /// The most bytes of the regression SQL in one repeat.
 const REGRESS_UNIT_BYTES_MAX: usize = 32 * 1024;
@@ -135,18 +114,6 @@ impl Component {
             }
         }
     }
-
-    /// The fastest of `runs` runs on `sql`.
-    fn time(self, sql: &str, runs: usize) -> Duration {
-        (0..runs)
-            .map(|_| {
-                let start = Instant::now();
-                self.run(sql);
-                start.elapsed()
-            })
-            .min()
-            .unwrap_or_default()
-    }
 }
 
 /// An input that grows with a number of repeats.
@@ -201,24 +168,14 @@ impl Workload {
         unit
     }
 
-    /// Asserts that `component` takes at most `RATIO_MAX` times as long on `SCALE` times the
-    /// repeats.
+    /// Asserts that `component` takes time linear in the repeats.
     fn assert_linear(&self, component: Component) {
-        // The fastest of the timed runs calibrates: a single slow run would stop at an input so
-        // small that the overhead and the noise dominate.
-        let mut repeats = 1;
-        let mut small = component.time(&(self.input)(repeats), TIMED_RUNS);
-        while repeats < REPEATS_MAX && small < CALIBRATED_TIME_MIN {
-            repeats *= 2;
-            small = component.time(&(self.input)(repeats), TIMED_RUNS);
-        }
-        let large = component.time(&(self.input)(repeats * SCALE), TIMED_RUNS);
-        let ratio = large.as_secs_f64() / small.as_secs_f64().max(f64::EPSILON);
-        assert!(
-            ratio <= RATIO_MAX,
-            "{component:?} on {}: {SCALE} times the input ({repeats} repeats) takes {ratio:.1} \
-             times as long ({small:?} → {large:?}), at most {RATIO_MAX} is linear",
-            self.name
-        );
+        LinearTime::new(format!("{component:?} on {}", self.name), |repeats| {
+            let sql = (self.input)(repeats);
+            let start = Instant::now();
+            component.run(&sql);
+            start.elapsed()
+        })
+        .assert();
     }
 }

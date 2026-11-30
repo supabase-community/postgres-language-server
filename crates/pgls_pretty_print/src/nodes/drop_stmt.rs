@@ -48,14 +48,15 @@ pub(super) fn emit_drop_stmt(e: &mut EventEmitter, n: &DropStmt) {
                 // DROP RULE/TRIGGER/POLICY uses: name ON table_name
                 emit_comma_separated_list(e, &n.objects, emit_drop_on_object);
             }
-            ObjectType::ObjectAggregate => {
-                // DROP AGGREGATE needs (*) for "any argument types"
+            ObjectType::ObjectAggregate | ObjectType::ObjectOperator => {
+                // DROP AGGREGATE needs (*) for "any argument types", DROP OPERATOR writes the
+                // operator as is
                 emit_comma_separated_list(e, &n.objects, |e, node| {
                     if let Some(pgls_query::NodeEnum::ObjectWithArgs(owa)) = node.node.as_ref() {
                         super::emit_object_with_args_as(
                             e,
                             owa,
-                            super::ObjectArguments::AggregateSignature,
+                            super::ObjectArguments::of(object_type),
                         );
                     } else {
                         emit_node(e, node);

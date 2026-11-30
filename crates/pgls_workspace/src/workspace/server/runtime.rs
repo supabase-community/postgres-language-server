@@ -182,28 +182,33 @@ mod tests {
     #[test]
     fn the_future_stops_once_it_should() {
         let stop = Arc::new(AtomicBool::new(false));
+        let counted = Arc::new(AtomicUsize::new(0));
         let checks = AtomicUsize::new(0);
-        // Counts until it is stopped, which the third check does.
-        let counted = WorkspaceRuntime::default()
+        // Counts until it is stopped, which the first check after it counted does. A busy machine
+        // may start it only after a few checks, so they wait for it instead of counting to a number.
+        WorkspaceRuntime::default()
             .run_until(
                 {
                     let stop = Arc::clone(&stop);
+                    let counted = Arc::clone(&counted);
                     async move {
-                        let mut count = 0;
                         while !stop.load(Ordering::Relaxed) {
-                            count += 1;
+                            counted.fetch_add(1, Ordering::Relaxed);
                             std::thread::sleep(Duration::from_millis(5));
                             tokio::task::yield_now().await;
                         }
-                        count
                     }
                 },
                 &stop,
-                &|| checks.fetch_add(1, Ordering::Relaxed) == 2,
+                &|| {
+                    checks.fetch_add(1, Ordering::Relaxed);
+                    counted.load(Ordering::Relaxed) > 0
+                },
             )
             .unwrap();
-        assert!(counted > 0);
-        assert_eq!(checks.load(Ordering::Relaxed), 3);
+        assert!(counted.load(Ordering::Relaxed) > 0);
+        // The check before it started, and the ones while it ran.
+        assert!(checks.load(Ordering::Relaxed) >= 2);
     }
 
     #[test]

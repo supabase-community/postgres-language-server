@@ -207,8 +207,9 @@ pub fn split_edited(old: &str, previous: &SplitResult, new: &str) -> SplitResult
 ///    `new`. Give up if it touches a quote, a comment or a psql command.
 /// 2. Pick the region: the statements of `previous` that the change touches, plus
 ///    [`EDIT_CONTEXT_STATEMENTS`] on each side, and split that part of `new` alone.
-/// 3. Check that the context statements come out of the region as before. If they don't, the
-///    change reaches beyond the region, or the region's start isn't a statement start.
+/// 3. Check that the context statements come out of the region as before, with the same errors.
+///    If they don't, the change reaches beyond the region, or the region's start isn't a
+///    statement start, or their errors depend on the text before the region.
 /// 4. Put the result together: `previous` before the region, the region, and `previous` after
 ///    the region, shifted by the change in length. The errors are combined the same way.
 fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitResult> {
@@ -348,6 +349,42 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
     } else {
         ranges.len()
     };
+
+    // The context statements taken from the region have to keep their errors too. Their ranges
+    // can come out as before while their errors depend on the text before the region: `with x`
+    // is an incomplete WITH after `-select a comment`, but not after `select a comment`.
+    let same_errors = |context: &[TextRange], moved: &dyn Fn(TextRange) -> Option<TextRange>| {
+        let (Some(first), Some(last)) = (context.first(), context.last()) else {
+            return Some(true);
+        };
+        let old_span = first.cover(*last);
+        let new_span = moved(old_span)?;
+        let old_errors = previous
+            .errors
+            .iter()
+            .filter(|error| {
+                error
+                    .span()
+                    .is_some_and(|span| old_span.contains_range(span))
+            })
+            .map(|error| Some(error.clone().with_span(moved(error.span()?)?)))
+            .collect::<Option<Vec<_>>>()?;
+        let region_errors = region
+            .errors
+            .iter()
+            .filter_map(|error| Some(error.clone().with_span(error.span()? + offset)))
+            .filter(|error| {
+                error
+                    .span()
+                    .is_some_and(|span| new_span.contains_range(span))
+            });
+        Some(region_errors.eq(old_errors))
+    };
+    if !same_errors(ranges.get(kept_before.min(touched)..touched)?, &Some)?
+        || !same_errors(ranges.get(after..kept_after)?, &shift)?
+    {
+        return None;
+    }
 
     let mut result_ranges = Vec::with_capacity(ranges.len() + region_ranges.len());
     result_ranges.extend_from_slice(ranges.get(..kept_before)?);
@@ -2190,6 +2227,17 @@ VALUES
         ] {
             assert_eq!(split_edited(old, &previous, &new), split(&new), "{new}");
         }
+    }
+
+    /// The errors of a statement can depend on the statements before the region even where its
+    /// range doesn't: `with x` is an incomplete WITH after `-select a comment`, but not after
+    /// `select a comment`, where the region starts.
+    #[test]
+    fn split_edited_keeps_the_errors_of_the_context() {
+        let old = "select 1;\n-select a comment with x\n";
+        let previous = split(old);
+        let new = format!("{old}\n");
+        assert_eq!(split_edited(old, &previous, &new), split(&new));
     }
 
     #[test]
