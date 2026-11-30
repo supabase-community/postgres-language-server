@@ -43,7 +43,7 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use arbitrary::Unstructured;
@@ -970,12 +970,17 @@ pub struct Simulation {
 impl Simulation {
     /// Runs `cases` random sessions, or `PROPTEST_CASES`, with `database` if set, and panics with
     /// the shortest failing session that proptest finds. proptest generates the bytes that
-    /// [`Session::generate`] reads a session from.
+    /// [`Session::generate`] reads a session from. `SIMULATION_SECONDS` bounds the time for a
+    /// long run: the sessions after it pass without running.
     pub fn run_random(database: Option<TestDatabase>, cases: u32) {
         let cases = std::env::var("PROPTEST_CASES")
             .ok()
             .and_then(|cases| cases.parse().ok())
             .unwrap_or(cases);
+        let deadline = std::env::var("SIMULATION_SECONDS")
+            .ok()
+            .and_then(|seconds| seconds.parse().ok())
+            .map(|seconds| Instant::now() + Duration::from_secs(seconds));
         // The failing sessions are saved next to this file, and run first the next time. A file
         // outside the test's crate root needs `WithSource`.
         let mut runner = TestRunner::new(Config {
@@ -988,6 +993,9 @@ impl Simulation {
         });
         let bytes = prop::collection::vec(any::<u8>(), 0..SESSION_BYTES_MAX);
         let result = runner.run(&bytes, |bytes| {
+            if deadline.is_some_and(|deadline| Instant::now() > deadline) {
+                return Ok(());
+            }
             let session = Session::generate(&mut Unstructured::new(&bytes), database.is_some())
                 .map_err(|error| TestCaseError::reject(error.to_string()))?;
             // The bytes don't tell what the session did, so the failure shows it.

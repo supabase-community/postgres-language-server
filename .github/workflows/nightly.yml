@@ -75,6 +75,39 @@ jobs:
       - name: Sweep
         run: cargo test -p pgls_cli --release --test grammar_positions -- --ignored --exact grammar_positions
 
+  # Runs the LSP simulation (crates/pgls_lsp/tests/simulation.rs) for 10 minutes of random editor
+  # sessions with random delays of the server, where the pull requests run 64 sessions. It is
+  # built unoptimized like the tests, which keeps the server's work slow enough for the races of
+  # its concurrent work to show; the lsp_sessions fuzz target runs the same sessions optimized.
+  simulation:
+    name: LSP Simulation
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Free Disk Space
+        uses: ./.github/actions/free-disk-space
+      - name: Install toolchain
+        uses: moonrepo/setup-rust@v1
+        with:
+          cache-base: main
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Setup tree-sitter
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.25.9
+      - name: Build
+        run: cargo test -p pgls_lsp --test simulation --no-run
+      - name: Simulate
+        run: cargo test -p pgls_lsp --test simulation -- --exact simulated_sessions
+        env:
+          PROPTEST_CASES: 1000000
+          SIMULATION_SECONDS: 600
+
   # Runs each target of fuzz/ for 10 minutes with debug assertions, seeded from the regression SQL
   # and the corpus sources, and with AddressSanitizer in libpg_query and the tree-sitter grammar
   # (fuzz/asan-cc). The corpus a run finds is kept in the Actions cache for the next one; a crash
