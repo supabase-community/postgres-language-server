@@ -87,8 +87,11 @@ pub(crate) fn attach_comments(source: &Source<'_>, ast: &NodeEnum) -> AttachedCo
     let mut group_placements = HashMap::new();
 
     for mut source_comment in comments {
+        // A `\r` ends a line for Postgres too, like the line comment `--}` of `--}\r--`, so
+        // the `--` after it starts a line of its own.
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L210
         let line_start = sql[..source_comment.start]
-            .rfind('\n')
+            .rfind(['\n', '\r'])
             .map_or(0, |offset| offset + 1);
         let line_prefix = &sql[line_start..source_comment.start];
         source_comment.comment.own_line = line_prefix.trim().is_empty();
