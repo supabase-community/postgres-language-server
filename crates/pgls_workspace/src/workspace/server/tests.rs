@@ -980,6 +980,16 @@ async fn format_restores_psql_string_variables_and_defined_tests() {
     );
 }
 
+/// A parameter that runs into the next one, like `$x:i`, is one name to psql. The conversion pads
+/// `$x` with a space, `J.x $1`, which reads as a cast, and the formatter wrote
+/// `cast(:i as j.$x)`. The statement stays as written. Found by the `formatter_roundtrip` fuzz
+/// target.
+#[test]
+fn format_keeps_a_parameter_that_runs_into_the_next_one() {
+    let content = "select J.$x:i;\n";
+    assert_eq!(format_content(content), content);
+}
+
 /// Postgres reads `@a::int` as the prefix operator `@` applied to `a::int`, so formatting the
 /// `@name` parameter's cast as `cast(@a as int)` would change what it runs.
 #[test]
@@ -1006,6 +1016,34 @@ fn format_keeps_an_at_right_after_a_keyword() {
         format_content(content),
         "select @e+left@n;\ncreate function n()\nlanguage sql\nas $$select @e+left@n$$;\n"
     );
+}
+
+/// psql's `:f` right after a name runs into it, `T:f` is `t$1` once converted, which the printer
+/// writes as the name `"t$1"`. The statement stays as written. Found by the `formatter_roundtrip`
+/// fuzz target.
+#[test]
+fn format_keeps_a_parameter_that_runs_into_a_name() {
+    for content in [
+        "select 1 T:f;\n",
+        "select +%c T:f;\n",
+        "select 1 @ :text @ x:text;\n",
+        "select 1 < $2 - $u;\n",
+    ] {
+        assert_eq!(format_content(content), content);
+    }
+}
+
+/// `@name` right after an operator is part of it: Postgres reads `a@@b` as `a @@ b`. As a
+/// parameter, `@select` made `a@@select` parse, as `a @ $1`, and the formatter wrote
+/// `a @ @select`. Found by the `formatter_roundtrip` fuzz target.
+#[test]
+fn format_keeps_an_at_right_after_an_operator() {
+    assert_eq!(
+        format_content("select a@@b, 1+@j;\n"),
+        "select a @@ b, 1 +@ j;\n"
+    );
+    let content = "select a@@select;\n";
+    assert_eq!(format_content(content), content);
 }
 
 #[tokio::test]

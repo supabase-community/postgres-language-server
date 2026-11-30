@@ -19,14 +19,16 @@ pub(super) fn emit_alter_stats_stmt(e: &mut EventEmitter, n: &AlterStatsStmt) {
     // Statistics name
     emit_dot_separated_list(e, &n.defnames);
 
-    // SET STATISTICS target
-    if let Some(ref target) = n.stxstattarget {
-        e.line(LineType::SoftOrSpace);
-        e.token(TokenKind::SET_KW);
-        e.space();
-        e.token(TokenKind::STATISTICS_KW);
-        e.space();
-        emit_node(e, target);
+    e.line(LineType::SoftOrSpace);
+    e.token(TokenKind::SET_KW);
+    e.space();
+    e.token(TokenKind::STATISTICS_KW);
+    e.space();
+    match n.stxstattarget.as_deref() {
+        Some(target) => emit_node(e, target),
+        // `DEFAULT` parses to no target:
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L3135
+        None => e.token(TokenKind::DEFAULT_KW),
     }
 
     e.group_end();

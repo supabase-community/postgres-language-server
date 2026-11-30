@@ -1,0 +1,11 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/single/json_output_format.sql
+---
+select
+  json_serialize(js returning bytea format json),
+  json_arrayagg(v absent on null returning bytea format json),
+  json_objectagg(k : v null on null returning bytea format json),
+  json_array(select 1 returning bytea format json)
+from
+  t;
