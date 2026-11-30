@@ -14,4 +14,5 @@ pub(crate) mod operator_class;
 pub(crate) mod operators;
 pub(crate) mod options;
 pub(crate) mod set_clause;
+pub(crate) mod transform;
 pub(crate) mod window_frame;

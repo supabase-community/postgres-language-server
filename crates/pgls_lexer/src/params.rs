@@ -111,11 +111,12 @@ pub fn convert_to_positional_params_with_metadata(text: &str) -> NamedParameterC
             let previous = previous_non_trivia_kind(&lexed, token_idx);
             // An `@` after an operand is an operator, like in `a @b` or `jsonb_@path`. So is one
             // right after a keyword, like in `left@n`: a parameter there would run into it,
-            // `left$1`, one identifier.
+            // `left$1`, one identifier. Right after an operator, like in `@@a`, it is part of it.
             let is_operator = flavor == Some(NamedParamFlavor::AtPrefix)
                 && (token_idx
                     .checked_sub(1)
                     .is_some_and(|before| lexed.kind(before).is_keyword())
+                    || lexed.is_at_param_after_operator(token_idx)
                     || previous.is_some_and(|kind| {
                         matches!(
                             kind,
@@ -198,6 +199,20 @@ pub fn convert_to_positional_params_with_metadata(text: &str) -> NamedParameterC
                 format!("${index}")
             };
 
+            // The padding of a shorter replacement separates it from a name or a parameter right
+            // after it, like the `:R` of `$t:R`, which the parameter runs into as written: the
+            // conversion reads two tokens where psql writes one name, and can't be undone.
+            let runs_into_next = matches!(
+                lexed.kind(token_idx + 1),
+                SyntaxKind::IDENT
+                    | SyntaxKind::INT_NUMBER
+                    | SyntaxKind::FLOAT_NUMBER
+                    | SyntaxKind::NAMED_PARAM
+                    | SyntaxKind::POSITIONAL_PARAM
+            ) || lexed.kind(token_idx + 1).is_keyword();
+            if replacement.len() < token_text.len() && runs_into_next {
+                restorable = false;
+            }
             push_padded_replacement(&mut result, &replacement, token_text.len());
         } else {
             result.push_str(token_text);
@@ -493,6 +508,7 @@ mod tests {
             // Found by the `formatter_roundtrip` fuzz target.
             "select 1+left@n",
             "select@a",
+            "select @@a@@t, 1+@j",
         ] {
             let conversion = convert_to_positional_params_with_metadata(input);
             assert_eq!(conversion.sql, input);
@@ -650,6 +666,24 @@ mod tests {
         let conversion = convert_to_positional_params_with_metadata("SELECT ':a', :'a'");
 
         assert!(!conversion.restorable);
+    }
+
+    /// A shorter replacement is padded with spaces, which would separate it from what the
+    /// parameter runs into as written. Found by the `formatter_roundtrip` fuzz target.
+    #[test]
+    fn a_parameter_running_into_the_next_token_is_not_restorable() {
+        for input in ["select J.$x:i", "select :ab:c"] {
+            assert!(
+                !convert_to_positional_params_with_metadata(input).restorable,
+                "{input}"
+            );
+        }
+        for input in ["select :a::int", "select :a, :b", "select J.$x, :i"] {
+            assert!(
+                convert_to_positional_params_with_metadata(input).restorable,
+                "{input}"
+            );
+        }
     }
 
     #[test]
