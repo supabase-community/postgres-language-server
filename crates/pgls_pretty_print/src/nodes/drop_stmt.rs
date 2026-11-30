@@ -42,23 +42,7 @@ pub(super) fn emit_drop_stmt(e: &mut EventEmitter, n: &DropStmt) {
                 });
             }
             ObjectType::ObjectTransform => {
-                // DROP TRANSFORM FOR type LANGUAGE lang, stored as [type, lang]
-                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L9276
-                emit_comma_separated_list(e, &n.objects, |e, object| {
-                    if let Some(NodeEnum::List(list)) = object.node.as_ref()
-                        && let [type_name, language] = list.items.as_slice()
-                    {
-                        e.token(TokenKind::FOR_KW);
-                        e.space();
-                        emit_node(e, type_name);
-                        e.space();
-                        e.token(TokenKind::LANGUAGE_KW);
-                        e.space();
-                        emit_node(e, language);
-                    } else {
-                        emit_node(e, object);
-                    }
-                });
+                emit_comma_separated_list(e, &n.objects, emit_transform_object);
             }
             ObjectType::ObjectRule | ObjectType::ObjectTrigger | ObjectType::ObjectPolicy => {
                 // DROP RULE/TRIGGER/POLICY uses: name ON table_name
