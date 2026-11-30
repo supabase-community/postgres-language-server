@@ -173,10 +173,14 @@ static STATEMENT_STARTS: &[StatementStart] = &[
 
 #[cfg(feature = "testing")]
 impl crate::SplitResult {
-    /// The keywords at which the splitter starts a statement, see [`STATEMENT_STARTS`], for
-    /// tests that put them where Postgres reads a name.
+    /// The keywords at which the splitter starts a statement, see [`STATEMENT_STARTS`], and those
+    /// of the blocks it skips, see [`Splitter::block`], for tests that put them where Postgres
+    /// reads a name.
     pub fn statement_keywords() -> impl Iterator<Item = SyntaxKind> {
-        STATEMENT_STARTS.iter().map(|start| start.kind)
+        STATEMENT_STARTS
+            .iter()
+            .map(|start| start.kind)
+            .chain(Splitter::BLOCK_KEYWORDS)
     }
 }
 

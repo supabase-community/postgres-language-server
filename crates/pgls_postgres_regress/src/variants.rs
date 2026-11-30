@@ -6,7 +6,7 @@
 //! position, which byte-level fuzzing reaches rarely. The regression statements cover the
 //! grammar; the variants put the rare tokens into each of its positions.
 
-use pgls_lexer::SyntaxKind;
+use pgls_lexer::{KeywordCategory, SyntaxKind};
 use pgls_statement_splitter::SplitResult;
 use pgls_templating::Template;
 
@@ -75,7 +75,10 @@ impl Variant {
                 continue;
             }
             let range = std::ops::Range::<usize>::from(lexed.range(index));
-            if kind == SyntaxKind::IDENT {
+            // An unreserved keyword may be a name, e.g. the column in `select name from t`.
+            if kind == SyntaxKind::IDENT
+                || kind.keyword_category() == Some(KeywordCategory::Unreserved)
+            {
                 names.push(range.clone());
             }
             boundaries.extend([range.start, range.end]);
