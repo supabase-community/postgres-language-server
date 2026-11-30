@@ -6,13 +6,13 @@
 //! position, which byte-level fuzzing reaches rarely. The regression statements cover the
 //! grammar; the variants put the rare tokens into each of its positions.
 
-use pgls_lexer::SyntaxKind;
+use pgls_lexer::{KeywordCategory, SyntaxKind};
 use pgls_statement_splitter::SplitResult;
 use pgls_templating::Template;
 
-/// The names put in place of each name of a statement, next to the statement keywords of the
-/// splitter: names that need quotes, and names around the 63-byte limit of an identifier, one with
-/// a two-byte character across the limit, which the parser cuts before it.
+/// The names put in place of each name of a statement, next to the statement and block keywords
+/// of the splitter: names that need quotes, and names around the 63-byte limit of an identifier,
+/// one with a two-byte character across the limit, which the parser cuts before it.
 const NAMES: &[&str] = &[
     "\")\"",
     "\"MixedCase\"",
@@ -45,25 +45,20 @@ pub struct Variant {
 }
 
 impl Variant {
-    /// The longest statement whose variants are made, in bytes. Below the input limit of the
-    /// fuzz targets; longer statements mostly cost time.
-    pub const STATEMENT_LEN_MAX: usize = 2000;
+    /// The most candidates of one statement that are parsed, and so the most variants. A
+    /// statement with more has every n-th of its name positions and token boundaries varied,
+    /// spread evenly over it.
+    pub const CANDIDATES_MAX: usize = 10_000;
 
-    /// The most variants of one statement, in the order of their positions.
-    pub const PER_STATEMENT_MAX: usize = 3000;
-
-    /// The variants of the statement `sql` that Postgres' parser reads: with each name replaced
-    /// by each statement keyword of the splitter and each of [`NAMES`], and with each of
-    /// [`PLACEHOLDERS`] at the start and the end of each token. A variant with a placeholder is
-    /// kept if it parses once rendered with its template's sample values, or, for a parameter,
-    /// with its named parameters converted.
+    /// The variants of the statement `sql` that Postgres' parser reads: with each name, or
+    /// unreserved keyword that may be one, replaced by each statement and block keyword of the
+    /// splitter and each of [`NAMES`], and with each of [`PLACEHOLDERS`] at the start and the end
+    /// of each token. A variant with a placeholder is kept if it parses once rendered with its
+    /// template's sample values, or, for a parameter, with its named parameters converted.
     ///
-    /// Empty for a statement longer than [`Variant::STATEMENT_LEN_MAX`]; at most
-    /// [`Variant::PER_STATEMENT_MAX`]. Cost: a parse per candidate, about 20 per token.
+    /// At most [`Variant::CANDIDATES_MAX`]. Cost: a parse of `sql` per candidate, about 20 per
+    /// token.
     pub fn of(sql: &str) -> Vec<Variant> {
-        if sql.len() > Self::STATEMENT_LEN_MAX {
-            return Vec::new();
-        }
         let keywords: Vec<String> = SplitResult::statement_keywords()
             .map(|kind| kind.description().trim_matches('"').to_ascii_lowercase())
             .collect();
@@ -75,7 +70,10 @@ impl Variant {
                 continue;
             }
             let range = std::ops::Range::<usize>::from(lexed.range(index));
-            if kind == SyntaxKind::IDENT {
+            // An unreserved keyword may be a name, e.g. the column in `select name from t`.
+            if kind == SyntaxKind::IDENT
+                || kind.keyword_category() == Some(KeywordCategory::Unreserved)
+            {
                 names.push(range.clone());
             }
             boundaries.extend([range.start, range.end]);
@@ -94,7 +92,17 @@ impl Variant {
             .iter()
             .map(String::as_str)
             .chain(NAMES.iter().copied());
-        let named = names.iter().flat_map(|range| {
+        let candidates =
+            names.len() * replacements.clone().count() + boundaries.len() * PLACEHOLDERS.len();
+        let step = candidates.div_ceil(Self::CANDIDATES_MAX).max(1);
+        if step > 1 {
+            eprintln!(
+                "variants: varied one in {step} positions of a statement of {} bytes with \
+                 {candidates} candidates",
+                sql.len()
+            );
+        }
+        let named = names.iter().step_by(step).flat_map(|range| {
             replacements.clone().filter_map(move |name| {
                 Some(Variant {
                     sql: splice(range.clone(), name)?,
@@ -102,7 +110,7 @@ impl Variant {
                 })
             })
         });
-        let placed = boundaries.iter().flat_map(|&at| {
+        let placed = boundaries.iter().step_by(step).flat_map(|&at| {
             PLACEHOLDERS
                 .iter()
                 .filter_map(move |&(placeholder, template)| {
@@ -112,20 +120,12 @@ impl Variant {
                     })
                 })
         });
-        let mut variants: Vec<Variant> = named
+        // `step_by` rounds the positions up, which may go over the limit by a position.
+        named
             .chain(placed)
+            .take(Self::CANDIDATES_MAX)
             .filter(Variant::parses)
-            .take(Self::PER_STATEMENT_MAX + 1)
-            .collect();
-        if variants.len() > Self::PER_STATEMENT_MAX {
-            eprintln!(
-                "variants: kept the first {} variants of a statement of {} bytes",
-                Self::PER_STATEMENT_MAX,
-                sql.len()
-            );
-            variants.truncate(Self::PER_STATEMENT_MAX);
-        }
-        variants
+            .collect()
     }
 
     /// Whether Postgres' parser reads the variant, see [`Variant::of`].
