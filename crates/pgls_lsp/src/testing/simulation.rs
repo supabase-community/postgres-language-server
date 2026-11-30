@@ -4,11 +4,12 @@
 //!
 //! A session is a list of the editor's actions: it opens, edits, replaces, saves and closes
 //! documents, sends requests and cancels some of them, waits, and changes the configuration. With
-//! a database, it also breaks the database and repairs it. [`Session::generate`] reads a session
-//! from bytes, so that proptest ([`Simulation::run_random`]) and libFuzzer can both generate and
-//! shrink one. The actions are
-//! interpreted leniently, so that any list is a session: an action picks its document by index
-//! modulo the open ones, and is skipped if there is none.
+//! a database, it also breaks the database and repairs it. The session also seeds random delays
+//! of the server at its await points ([`Schedule`]), so that it reaches interleavings of the
+//! server's concurrent work that the real clock rarely produces. [`Session::generate`] reads a
+//! session from bytes, so that proptest ([`Simulation::run_random`]) and libFuzzer can both
+//! generate and shrink one. The actions are interpreted leniently, so that any list is a session:
+//! an action picks its document by index modulo the open ones, and is skipped if there is none.
 //!
 //! The server runs in process on a multi-threaded runtime, with short debounces and backoffs, on
 //! the real clock. Its notifications are read after every action, in the order the server sent
@@ -21,10 +22,11 @@
 //! - the diagnostics of a document never go back to an older version, and nothing is published
 //!   for a document after the server published its close.
 //!
-//! At the end, the database is repaired and the backoffs expire, and the session waits until the
-//! server is idle ([`Server::wait_until_idle`]). Then the server published the close of every
-//! document the client closed, and the last diagnostics of every open document are for its
-//! current version and equal those of a fresh server that opens the final texts.
+//! At the end, and at the session's [`Action::Settle`]s, the database is repaired and the
+//! backoffs expire, and the session waits until the server is idle ([`Server::wait_until_idle`]).
+//! Then the server published the close of every document the client closed, and the last
+//! diagnostics of every open document are for its current version and equal those of a fresh
+//! server that opens the current texts.
 //!
 //! The database faults use the real test database: a closed port refuses the connection, a role
 //! that may not read `pg_proc` fails the snapshot with 42501, and `pg_terminate_backend` kills
@@ -41,7 +43,7 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use arbitrary::Unstructured;
@@ -69,7 +71,7 @@ use tower_lsp_server::ls_types::{
 };
 
 use super::{Client, Server, ServerNotification};
-use crate::{DebounceDurations, ServerFactory};
+use crate::{DebounceDurations, Schedule, ServerFactory};
 
 /// The longest session.
 const ACTIONS_MAX: usize = 60;
@@ -436,11 +438,11 @@ enum Action {
         slot: usize,
         text: String,
     },
-    /// Replaces the characters `start..end`.
+    /// Replaces the `length` characters at `start`, as typing does.
     Edit {
         document: usize,
         start: usize,
-        end: usize,
+        length: usize,
         text: String,
     },
     Replace {
@@ -478,6 +480,8 @@ enum Action {
     },
     /// Tells the server that the configuration file changed.
     ReloadConfiguration,
+    /// Checks the server as the end of the session does, see [`Simulation::settle`].
+    Settle,
     /// Points the server at a database with the fault, through the client's overrides.
     SetDatabase(DatabaseFault),
     /// Kills the connections to the test database, which the server opens again.
@@ -485,8 +489,13 @@ enum Action {
 }
 
 impl Action {
-    /// The actions without a database and their weights, see [`Action::generate`].
-    const EDITOR_WEIGHTS: [u32; 10] = [3, 8, 1, 1, 1, 1, 6, 2, 1, 1];
+    /// The actions without a database and their weights, see [`Action::generate`]. Waits,
+    /// configuration changes and settles are frequent: the server's concurrent work interleaves
+    /// at them, and a settle checks the result before later actions replace it.
+    const EDITOR_WEIGHTS: [u32; 11] = [3, 8, 1, 1, 1, 1, 6, 4, 3, 2, 2];
+
+    /// The most characters an edit replaces.
+    const EDIT_LENGTH_MAX: usize = 4;
 
     /// The weight of the database faults against all of [`Action::EDITOR_WEIGHTS`].
     const DATABASE_WEIGHTS: [u32; 3] = [20, 2, 1];
@@ -544,7 +553,7 @@ impl Action {
             1 => Action::Edit {
                 document: index(u)?,
                 start: character(u)?,
-                end: character(u)?,
+                length: u.int_in_range(0..=Self::EDIT_LENGTH_MAX)?,
                 text: Self::snippet(u)?,
             },
             2 => Action::Replace {
@@ -576,24 +585,51 @@ impl Action {
             8 => Action::SetLinter {
                 enabled: u.arbitrary()?,
             },
-            _ => Action::ReloadConfiguration,
+            9 => Action::ReloadConfiguration,
+            _ => Action::Settle,
         })
     }
 }
 
-/// The actions of a session.
+/// The actions of a session, and the delays of the server at its await points.
 #[derive(Clone, Debug)]
-pub struct Session(Vec<Action>);
+pub struct Session {
+    /// The seed of the server's [`Schedule`].
+    seed: u64,
+    /// The longest delay of the server's [`Schedule`]; zero without delays.
+    delay_max: Duration,
+    actions: Vec<Action>,
+}
 
 impl Session {
-    /// Reads a session from `u`, with the database faults if `database`: actions until the data
-    /// ends, at most [`ACTIONS_MAX`].
+    /// The longest delays of the server's schedule that a session picks from. They are around
+    /// the debounces and the waits of the session, so that a delay can move work past an action
+    /// or another debounce.
+    const DELAYS_MAX: [Duration; 4] = [
+        Duration::ZERO,
+        Duration::from_millis(2),
+        Duration::from_millis(10),
+        Duration::from_millis(50),
+    ];
+
+    /// Reads a session from `u`, with the database faults if `database`: the server's schedule,
+    /// then actions until the data ends, at most [`ACTIONS_MAX`].
     pub fn generate(u: &mut Unstructured, database: bool) -> arbitrary::Result<Session> {
+        let seed = u.arbitrary()?;
+        let delay_max = *u.choose(&Self::DELAYS_MAX)?;
         let mut actions = Vec::new();
         while actions.len() < ACTIONS_MAX && !u.is_empty() {
             actions.push(Action::generate(u, database)?);
         }
-        Ok(Session(actions))
+        Ok(Session {
+            seed,
+            delay_max,
+            actions,
+        })
+    }
+
+    fn schedule(&self) -> Schedule {
+        Schedule::new(self.seed, self.delay_max)
     }
 }
 
@@ -822,15 +858,23 @@ struct Connection {
 
 impl Connection {
     /// Starts a server on the current runtime with short debounces and backoffs, connected to
-    /// `database` or with the database connection disabled, and sets `overrides`.
-    async fn start(database: Option<&TestDatabase>, overrides: Overrides) -> Self {
-        let factory = ServerFactory::default()
+    /// `database` or with the database connection disabled, delayed as `schedule` says, and sets
+    /// `overrides`.
+    async fn start(
+        database: Option<&TestDatabase>,
+        overrides: Overrides,
+        schedule: Option<Schedule>,
+    ) -> Self {
+        let mut factory = ServerFactory::default()
             .with_workspace(std::sync::Arc::new(WorkspaceServer::with_backoff(BACKOFF)))
             .with_debounce(DebounceDurations {
                 diagnostics: DEBOUNCE,
                 database_checks: DEBOUNCE,
                 configuration_reload: DEBOUNCE,
             });
+        if let Some(schedule) = schedule {
+            factory = factory.with_schedule(schedule);
+        }
         let mut configuration = PartialConfiguration::init();
         configuration.merge_with(PartialConfiguration {
             db: Some(match database {
@@ -926,12 +970,17 @@ pub struct Simulation {
 impl Simulation {
     /// Runs `cases` random sessions, or `PROPTEST_CASES`, with `database` if set, and panics with
     /// the shortest failing session that proptest finds. proptest generates the bytes that
-    /// [`Session::generate`] reads a session from.
+    /// [`Session::generate`] reads a session from. `SIMULATION_SECONDS` bounds the time for a
+    /// long run: the sessions after it pass without running.
     pub fn run_random(database: Option<TestDatabase>, cases: u32) {
         let cases = std::env::var("PROPTEST_CASES")
             .ok()
             .and_then(|cases| cases.parse().ok())
             .unwrap_or(cases);
+        let deadline = std::env::var("SIMULATION_SECONDS")
+            .ok()
+            .and_then(|seconds| seconds.parse().ok())
+            .map(|seconds| Instant::now() + Duration::from_secs(seconds));
         // The failing sessions are saved next to this file, and run first the next time. A file
         // outside the test's crate root needs `WithSource`.
         let mut runner = TestRunner::new(Config {
@@ -944,6 +993,9 @@ impl Simulation {
         });
         let bytes = prop::collection::vec(any::<u8>(), 0..SESSION_BYTES_MAX);
         let result = runner.run(&bytes, |bytes| {
+            if deadline.is_some_and(|deadline| Instant::now() > deadline) {
+                return Ok(());
+            }
             let session = Session::generate(&mut Unstructured::new(&bytes), database.is_some())
                 .map_err(|error| TestCaseError::reject(error.to_string()))?;
             // The bytes don't tell what the session did, so the failure shows it.
@@ -974,8 +1026,8 @@ impl Simulation {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let mut simulation = Self::start(database).await;
-            for action in session.0 {
+            let mut simulation = Self::start(database, session.schedule()).await;
+            for action in session.actions {
                 simulation.act(action).await;
                 simulation.check_panics();
             }
@@ -1003,8 +1055,9 @@ impl Simulation {
         );
     }
 
-    async fn start(database: Option<TestDatabase>) -> Self {
-        let connection = Connection::start(database.as_ref(), Overrides::default()).await;
+    async fn start(database: Option<TestDatabase>, schedule: Schedule) -> Self {
+        let connection =
+            Connection::start(database.as_ref(), Overrides::default(), Some(schedule)).await;
         Self {
             connection,
             database,
@@ -1054,16 +1107,16 @@ impl Simulation {
             Action::Edit {
                 document,
                 start,
-                end,
+                length,
                 text,
             } => {
                 let Some(index) = self.pick(document) else {
                     return;
                 };
                 let current = self.text(index);
-                let chars = current.char_count() + 1;
-                let (start, end) = (start % chars, end % chars);
-                let (range, edited) = current.edit(start.min(end), start.max(end), &text);
+                let chars = current.char_count();
+                let start = start % (chars + 1);
+                let (range, edited) = current.edit(start, (start + length).min(chars), &text);
                 let version = self.documents[index].open_mut().unwrap().push(Some(edited));
                 let change = TextDocumentContentChangeEvent {
                     range: Some(range),
@@ -1215,6 +1268,7 @@ impl Simulation {
                     database.terminate_backends().await;
                 }
             }
+            Action::Settle => self.settle().await,
         }
         while let Some(params) = self.connection.try_next_diagnostics() {
             self.check_published(params);
@@ -1230,10 +1284,18 @@ impl Simulation {
         self.documents[index].check_published(index, params);
     }
 
-    /// Repairs the database, waits until the server is idle, and checks that the last diagnostics
-    /// of every open document are for its current version, and equal those of a fresh server that
-    /// opens the final texts.
+    /// Settles the server and stops it, see [`Simulation::settle`].
     async fn finish(mut self) {
+        self.settle().await;
+        self.connection.stop().await;
+    }
+
+    /// Repairs the database, waits until the server is idle, and checks that it published the
+    /// close of every document the client closed, and that the last diagnostics of every open
+    /// document are for its current version and equal those of a fresh server that opens the
+    /// current texts. A session settles at its end, and also in between, so that a wrong result
+    /// is caught before a later action replaces it.
+    async fn settle(&mut self) {
         if self.database.is_some() {
             self.overrides.database = DatabaseFault::None;
             self.connection
@@ -1252,7 +1314,8 @@ impl Simulation {
             self.check_published(params);
         }
 
-        let mut fresh = Connection::start(self.database.as_ref(), self.overrides).await;
+        // The fresh server is the reference, without delays.
+        let mut fresh = Connection::start(self.database.as_ref(), self.overrides, None).await;
         for (index, slot) in self.documents.iter().enumerate() {
             if let Some(document) = slot.open() {
                 fresh
@@ -1298,6 +1361,5 @@ impl Simulation {
             );
         }
         self.check_panics();
-        self.connection.stop().await;
     }
 }
