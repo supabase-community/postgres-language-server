@@ -28,7 +28,7 @@
 )]
 
 use pgls_line_index::LineIndex;
-use pgls_pretty_print::{FormatConfig, FormatError, FormatStatementParams, format_statement};
+use pgls_pretty_print::FormatConfig;
 use pgls_text_size::TextSize;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -518,23 +518,8 @@ impl Summary {
             let split = pgls_statement_splitter::split(&sql);
             for &range in &split.ranges {
                 let statement = &sql[range];
-                // Text that doesn't parse as one statement, and refusals other than a failed round
-                // trip, pass.
-                let round_trips = catch_unwind(|| {
-                    let Some(ast) = pgls_query::parse(statement)
-                        .ok()
-                        .and_then(|parsed| parsed.into_root())
-                    else {
-                        return true;
-                    };
-                    match format_statement(FormatStatementParams::new(&ast, statement, &config)) {
-                        Ok(result) => result.formats_to_itself(&config),
-                        Err(
-                            FormatError::ParseError { .. } | FormatError::BetaUnsupported { .. },
-                        ) => false,
-                        Err(_) => true,
-                    }
-                });
+                let round_trips =
+                    catch_unwind(|| !matches!(config.round_trip_failure(statement), Ok(Some(_))));
                 if !round_trips.unwrap_or(false) {
                     self.oracles.format.push(at(range.start()));
                 }

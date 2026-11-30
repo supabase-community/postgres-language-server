@@ -1,0 +1,8 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/single/table_like_clause_including_all_excluding.sql
+---
+create table t (
+  like u including all excluding comments excluding statistics,
+  like v including indexes
+);

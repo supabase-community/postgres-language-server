@@ -16,10 +16,13 @@ flate2.workspace                  = true
 pgls_statement_splitter.workspace = true
 pgls_text_size.workspace          = true
 
-pgls_catalog = { workspace = true, features = ["db"], optional = true }
-serde_json   = { workspace = true, optional = true }
-sqlx         = { workspace = true, optional = true }
-tokio        = { workspace = true, optional = true }
+pgls_catalog    = { workspace = true, features = ["db"], optional = true }
+pgls_lexer      = { workspace = true, optional = true }
+pgls_query      = { workspace = true, optional = true }
+pgls_templating = { workspace = true, features = ["testing"], optional = true }
+serde_json      = { workspace = true, optional = true }
+sqlx            = { workspace = true, optional = true }
+tokio           = { workspace = true, optional = true }
 
 [dev-dependencies]
 insta.workspace             = true
@@ -28,6 +31,9 @@ pgls_pretty_print.workspace = true
 pgls_query.workspace        = true
 
 [features]
+# `Variant`, the regression statements with a name or a placeholder in each grammar position, for
+# the sweep in `pgls_cli/tests/grammar_positions.rs` and the seeds of the fuzz targets.
+testing = ["dep:pgls_lexer", "dep:pgls_query", "dep:pgls_templating", "pgls_statement_splitter/testing"]
 # Dependencies of the recorder, which needs Docker and the network.
 record = ["dep:pgls_catalog", "dep:serde_json", "dep:sqlx", "dep:tokio"]
 

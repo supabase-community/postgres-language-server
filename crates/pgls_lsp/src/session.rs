@@ -1,4 +1,4 @@
-use crate::activity::Activity;
+use crate::activity::{Activity, AwaitPoint};
 use crate::adapters::negotiated_encoding;
 use crate::diagnostics::LspError;
 use crate::documents::Document;
@@ -632,6 +632,7 @@ impl Session {
                 .collect()
         };
 
+        self.activity.pause(AwaitPoint::Publish).await;
         if !self.publish_run(url, &doc, run, diagnostics).await {
             return Ok(());
         }
@@ -692,6 +693,7 @@ impl Session {
 
     /// Forgets the document `url` and clears its diagnostics in the client.
     pub(crate) async fn close_document(&self, url: ls_types::Uri) {
+        self.activity.pause(AwaitPoint::Close).await;
         let _publishing = self.publishing.lock().await;
         self.remove_document(&url);
         self.publish_diagnostics(url, Vec::new(), None).await;
@@ -718,8 +720,10 @@ impl Session {
         R: Send + 'static,
     {
         let job = self.activity.job();
+        let activity = self.activity.clone();
         tokio::task::spawn_blocking(move || {
             let _job = job;
+            activity.pause_blocking(AwaitPoint::Blocking);
             work()
         })
     }
@@ -801,6 +805,7 @@ impl Session {
         let join_handle = tokio::spawn(async move {
             let _job = job;
             tokio::time::sleep(delay).await;
+            session.activity.pause(AwaitPoint::Debounce).await;
             // Remove our own entry so stale handles don't accumulate.
             session.diagnostic_debounce.lock().remove(&url_clone);
             if let Err(err) = session.update_diagnostics(url_clone, database_checks).await {
@@ -834,6 +839,7 @@ impl Session {
         // that again.
         self.checked_without_database
             .store(false, Ordering::Relaxed);
+        self.activity.pause(AwaitPoint::Refresh).await;
         let mut futures: FuturesUnordered<_> = self
             .documents
             .read()
@@ -1004,6 +1010,7 @@ impl Session {
         };
 
         self.set_configuration_status(ConfigurationStatus::Loading);
+        self.activity.pause(AwaitPoint::ConfigurationReload).await;
         let previous_files = std::mem::take(&mut *self.configuration_files.write());
         let mut status = ConfigurationStatus::Loaded;
         let mut projects = Vec::new();
