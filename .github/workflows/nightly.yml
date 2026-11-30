@@ -75,7 +75,7 @@ jobs:
       - name: Sweep
         run: cargo test -p pgls_cli --release --test grammar_positions -- --ignored --exact grammar_positions
 
-  # Runs each target of fuzz/ for 10 minutes with debug assertions, seeded from the regression SQL
+  # Runs each target of fuzz/ for its seconds with debug assertions, seeded from the regression SQL
   # and the corpus sources, and with AddressSanitizer in libpg_query and the tree-sitter grammar
   # (fuzz/asan-cc). The corpus a run finds is kept in the Actions cache for the next one; a crash
   # fails the job and is uploaded as an artifact. On a pull request, it only replays the seeds and the
@@ -87,8 +87,18 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
+      # 40 minutes in all. lexer_vs_scan and lsp_messages found nothing in 24 local rounds, so most
+      # of their time goes to the targets that find bugs, the most to the slowest,
+      # formatter_roundtrip, and to lsp_sessions, which runs a few sessions a second. The
+      # grammar-positions job checks the positions where splitter_vs_parser and formatter_roundtrip
+      # found most of their bugs.
       matrix:
-        target: [splitter_vs_parser, formatter_roundtrip, lexer_vs_scan, lsp_messages, lsp_sessions]
+        include:
+          - { target: splitter_vs_parser, seconds: 600 }
+          - { target: formatter_roundtrip, seconds: 840 }
+          - { target: lexer_vs_scan, seconds: 120 }
+          - { target: lsp_messages, seconds: 240 }
+          - { target: lsp_sessions, seconds: 600 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -122,7 +132,7 @@ jobs:
           path: target/tmp/corpus
           key: corpus-sources-${{ hashFiles('crates/pgls_cli/tests/corpus.toml') }}
       - name: Fuzz
-        run: just fuzz ${{ matrix.target }} ${{ github.event_name == 'pull_request' && '0 -runs=0' || 600 }}
+        run: just fuzz ${{ matrix.target }} ${{ github.event_name == 'pull_request' && '0 -runs=0' || matrix.seconds }}
         env:
           CC: ${{ github.workspace }}/fuzz/asan-cc
           RUSTFLAGS: -Clinker=clang -Clink-arg=-fsanitize=address
