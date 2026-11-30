@@ -183,7 +183,8 @@ jobs:
       # edges bounds it: from 640 inputs after two runs to 337, in 48 s.
       - name: Minimize the corpus
         if: github.event_name != 'pull_request' && matrix.target == 'lsp_sessions'
-        run: cargo fuzz cmin --fuzz-dir fuzz -s none -a --target "$(rustc -vV | sed -n 's/^host: //p')" lsp_sessions fuzz/corpus/lsp_sessions -- -use_counters=0 -len_control=0 -max_len=4096 -timeout=30
+        run: |
+          cargo fuzz cmin --fuzz-dir fuzz -s none -a --target "$(rustc -vV | sed -n 's/^host: //p')" lsp_sessions fuzz/corpus/lsp_sessions -- -use_counters=0 -len_control=0 -max_len=4096 -timeout=30
         env:
           CC: ${{ github.workspace }}/fuzz/asan-cc
           RUSTFLAGS: -Clinker=clang -Clink-arg=-fsanitize=address
