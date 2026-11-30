@@ -235,9 +235,21 @@ fn clear_location(node: &mut NodeEnum) {
             }
             NodeMut::JsonAggConstructor(n) => {
                 (*n).location = 0;
+                if let Some(output) = (*n).output.as_mut()
+                    && let Some(returning) = output.returning.as_mut()
+                    && let Some(format) = returning.format.as_mut()
+                {
+                    format.location = 0;
+                }
             }
             NodeMut::JsonArrayQueryConstructor(n) => {
                 (*n).location = 0;
+                if let Some(output) = (*n).output.as_mut()
+                    && let Some(returning) = output.returning.as_mut()
+                    && let Some(format) = returning.format.as_mut()
+                {
+                    format.location = 0;
+                }
                 if let Some(format) = (*n).format.as_mut() {
                     format.location = 0;
                 }
@@ -398,6 +410,12 @@ fn clear_location(node: &mut NodeEnum) {
             }
             NodeMut::JsonSerializeExpr(n) => {
                 (*n).location = 0;
+                if let Some(output) = (*n).output.as_mut()
+                    && let Some(returning) = output.returning.as_mut()
+                    && let Some(format) = returning.format.as_mut()
+                {
+                    format.location = 0;
+                }
             }
             NodeMut::CopyStmt(n) => {
                 // Normalize boolean options in COPY statement options

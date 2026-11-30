@@ -13,17 +13,17 @@ create operator @#@ (rightarg = int8, procedure = factorial);
 
 create operator #%# (leftarg = int8, procedure = factorial);
 
-select @#@24;
+select @#@ 24;
 
-select @@##@@24;
+select @@##@@ 24;
 
 set search_path to pg_catalog;
 
-select @#@24;
+select @#@ 24;
 
 reset search_path;
 
-select @#@24.0;
+select @#@ 24.0;
 
 comment on operator ###### (none, int4) is 'bad prefix';
 
