@@ -5,36 +5,63 @@
 //! Every input is also formatted as a file without a template, whole and in a range picked from
 //! its bytes, and an input with a `%` or a `{` as a Go printf and a Rust fmt template, through the
 //! workspace like `format` does. Each must keep its program (`TemplateFormat::changed_program`).
+//!
+//! The inputs that an oracle skips are counted (`Skips`).
 
 #![no_main]
 
 use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
-use pgls_pretty_print::FormatConfig;
+use pgls_fuzz::{Skip, Skips};
+use pgls_pretty_print::{FormatConfig, FormatError};
 use pgls_templating::Template;
 use pgls_text_size::{TextRange, TextSize};
-use pgls_workspace::testing::TemplateFormat;
+use pgls_workspace::testing::{TemplateFormat, UncheckedProgram};
 
 /// Longer inputs mostly cost time; a statement's layout doesn't need them.
 const INPUT_LEN_MAX: usize = 2000;
 
-fuzz_target!(|data: &[u8]| {
+static RENDER_ERROR: Skip = Skip::new("the formatter can't render the statement");
+static UNPLACEABLE_COMMENT: Skip = Skip::new("the formatter can't place a comment");
+static COMMENT_LAYOUT_CYCLE: Skip = Skip::new("the formatter's comment layout doesn't stabilize");
+static SPLITTER_CUT: Skip =
+    Skip::new("file or template: the splitter cuts the rendered text where Postgres doesn't");
+static UNREADABLE_PLACEHOLDER: Skip =
+    Skip::new("template: the analysis can't read a placeholder (#1425)");
+static SKIPS: Skips = Skips::new(
+    "formatter_roundtrip",
+    &[
+        &RENDER_ERROR,
+        &UNPLACEABLE_COMMENT,
+        &COMMENT_LAYOUT_CYCLE,
+        &SPLITTER_CUT,
+        &UNREADABLE_PLACEHOLDER,
+    ],
+);
+
+fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
     let Ok(sql) = std::str::from_utf8(data) else {
         return;
     };
     if sql.len() > INPUT_LEN_MAX {
         return;
     }
+    let skip = |unchecked| match unchecked {
+        UncheckedProgram::SplitterCut => SPLITTER_CUT.count(),
+        UncheckedProgram::UnreadablePlaceholder => UNREADABLE_PLACEHOLDER.count(),
+    };
     if sql.contains(['%', '{']) {
         for (template, format) in [
             (Template::GoPrintf, &*GO_PRINTF),
             (Template::RustFmt, &*RUST_FMT),
         ] {
-            if let Some(formatted) = format.changed_program(sql, None) {
-                panic!(
+            match format.changed_program(sql, None) {
+                Ok(None) => {}
+                Ok(Some(formatted)) => panic!(
                     "formatter_roundtrip: formatting the {template:?} template changed the program\n{sql}\n---\n{formatted}"
-                );
+                ),
+                Err(unchecked) => skip(unchecked),
             }
         }
     }
@@ -47,18 +74,30 @@ fuzz_target!(|data: &[u8]| {
     let end = sql.floor_char_boundary(start + len);
     let range = TextRange::new(TextSize::new(start as u32), TextSize::new(end as u32));
     for range in [None, Some(range)] {
-        if let Some(formatted) = PLAIN.changed_program(sql, range) {
-            panic!(
+        match PLAIN.changed_program(sql, range) {
+            Ok(None) => {}
+            Ok(Some(formatted)) => panic!(
                 "formatter_roundtrip: formatting the file {range:?} changed its statements\n{sql}\n---\n{formatted}"
-            );
+            ),
+            // The range is checked for the same reasons as the whole file.
+            Err(unchecked) => {
+                skip(unchecked);
+                break;
+            }
         }
     }
     let config = FormatConfig {
         line_width: 80,
         ..Default::default()
     };
-    if let Some(failure) = config.round_trip_failure(sql) {
-        panic!("formatter_roundtrip: {failure}");
+    match config.round_trip_failure(sql) {
+        Ok(None) => {}
+        Ok(Some(failure)) => panic!("formatter_roundtrip: {failure}"),
+        Err(FormatError::RenderError { .. }) => RENDER_ERROR.count(),
+        Err(FormatError::UnplaceableComment { .. }) => UNPLACEABLE_COMMENT.count(),
+        Err(FormatError::NonIdempotentCommentLayout { .. }) => COMMENT_LAYOUT_CYCLE.count(),
+        // `round_trip_failure` reports these as failures.
+        Err(FormatError::ParseError { .. } | FormatError::BetaUnsupported { .. }) => {}
     }
 });
 

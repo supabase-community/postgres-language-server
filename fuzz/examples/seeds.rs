@@ -8,6 +8,10 @@
 //! sources in `target/tmp/corpus`, are cut into statements by the splitter and added the same
 //! way; a directory that doesn't exist is skipped. Nothing of it is committed: the regression SQL
 //! is in the repository already.
+//!
+//! Also writes a libFuzzer dictionary per target to `fuzz/seeds/<target>.dict`, see
+//! [`Dictionary`].
+
 use std::{
     collections::{BTreeSet, HashSet},
     fs,
@@ -16,6 +20,7 @@ use std::{
 
 use pgls_postgres_regress::Variant;
 use pgls_text_size::TextRange;
+use pgls_tokenizer::Keyword;
 
 /// The longest run of consecutive statements written as one seed, in bytes. Below the targets'
 /// input limit.
@@ -32,11 +37,15 @@ const VARIANT_STATEMENTS: usize = 400;
 const VARIANTS_PER_STATEMENT: usize = 25;
 
 fn main() {
-    let inputs = Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds/inputs");
+    let seeds_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds");
+    let inputs = seeds_dir.join("inputs");
     if inputs.exists() {
         fs::remove_dir_all(&inputs).expect("remove the old seeds");
     }
     fs::create_dir_all(&inputs).expect("create the seed directory");
+    for dictionary in Dictionary::ALL {
+        dictionary.write(&seeds_dir);
+    }
 
     let mut seeds = Seeds::default();
     let mut statements = BTreeSet::new();
@@ -127,5 +136,73 @@ impl Seeds {
         if let Some(run) = run {
             self.0.insert(source[run].to_owned());
         }
+    }
+}
+
+/// The dictionary of a fuzz target: tokens that libFuzzer inserts into its inputs, which byte
+/// mutations rarely build on their own. Every target gets Postgres' keywords, from `kwlist.h` of the
+/// libpg_query submodule (`Keyword::ALL`), so they follow an upgrade.
+struct Dictionary {
+    target: &'static str,
+    tokens: &'static [&'static [&'static str]],
+}
+
+impl Dictionary {
+    const ALL: [Self; 4] = [
+        Self {
+            target: "splitter_vs_parser",
+            tokens: &[Self::SQL],
+        },
+        Self {
+            target: "formatter_roundtrip",
+            tokens: &[Self::SQL, Self::TEMPLATES],
+        },
+        Self {
+            target: "lexer_vs_scan",
+            tokens: &[Self::SQL],
+        },
+        Self {
+            target: "lsp_messages",
+            tokens: &[Self::SQL],
+        },
+    ];
+
+    /// Tokens of SQL and the syntax around it that the lexer reads: quotes with their prefixes,
+    /// dollar quotes, comments, parameters, psql variables and operators.
+    const SQL: &[&str] = &[
+        ";", "(", ")", "[", "]", ",", ".", ".*", "'", "\"", "''", "E'", "e'", "U&'", "U&\"", "B'",
+        "X'", "N'", "\\", "$$", "$a$", "$_$", "--", "/*", "*/", "$1", "$2", "?", "@p", ":p",
+        ":'p'", ":\"p\"", ":{?p}", "\\gset", "\\.", "::", ":=", "=>", "<>", "!=", "<=", ">=", "||",
+        "->", "->>", "#>", "#>>", "@>", "<@", "&&", "~~", "!~~", "~*", "-|-", "?|", "@@", "+-",
+        "-+", "*/*", "1e", "0x", "0b", "0o", "1_000", ".5",
+    ];
+
+    /// The directives of the templates the formatter reads: Go's printf verbs and Rust's fmt
+    /// arguments.
+    const TEMPLATES: &[&str] = &[
+        "%s", "%d", "%v", "%q", "%%", "%[1]s", "%-5d", "%.2f", "%*d", "{}", "{{", "}}", "{0}",
+        "{name}", "{:?}", "{0:>5}",
+    ];
+
+    /// Writes the dictionary to `<dir>/<target>.dict`.
+    fn write(&self, dir: &Path) {
+        let mut dict = String::new();
+        let mut entries = 0;
+        let keywords = Keyword::ALL.iter().map(|keyword| keyword.name);
+        for token in keywords.chain(self.tokens.iter().flat_map(|tokens| tokens.iter().copied())) {
+            // An entry is a C string literal; every token is ASCII.
+            dict.push('"');
+            for c in token.chars() {
+                if matches!(c, '"' | '\\') {
+                    dict.push('\\');
+                }
+                dict.push(c);
+            }
+            dict.push_str("\"\n");
+            entries += 1;
+        }
+        let path = dir.join(format!("{}.dict", self.target));
+        fs::write(&path, dict).expect("write a dictionary");
+        println!("{entries} tokens in {}", path.display());
     }
 }

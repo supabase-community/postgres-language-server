@@ -22,6 +22,19 @@ use crate::{
     },
 };
 
+/// Why [`TemplateFormat::changed_program`] doesn't check a text that renders to SQL that parses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UncheckedProgram {
+    /// The splitter cuts the rendered text where Postgres doesn't, like before a `SET` after a
+    /// `;` in a comment. The formatter then ends a statement with a `;` of its own, with or
+    /// without a template; `splitter_vs_parser` checks that the two agree.
+    SplitterCut,
+    /// A placeholder where the analysis can't read one, like the schema of the typed literal
+    /// `%s.select ''`, leaves a text that doesn't parse, which the splitter may cut at a statement
+    /// keyword, like that `select`. The formatter then formats the rest on its own.
+    UnreadablePlaceholder,
+}
+
 /// A workspace that formats the files of a template syntax like `format` does.
 pub struct TemplateFormat {
     template: Template,
@@ -75,11 +88,16 @@ impl TemplateFormat {
     ///
     /// Where the rendered text doesn't parse but does with its named parameters converted, like
     /// `:name` of psql, the statements of the converted texts are compared, which checks that the
-    /// formatter put the parameters back where they were.
-    pub fn changed_program(&self, sql: &str, range: Option<TextRange>) -> Option<String> {
+    /// formatter put the parameters back where they were. A text that renders to SQL that
+    /// parses, but isn't checked, returns why.
+    pub fn changed_program(
+        &self,
+        sql: &str,
+        range: Option<TextRange>,
+    ) -> Result<Option<String>, UncheckedProgram> {
         let preprocessed = self.template.read(sql);
         if preprocessed.is_none() && self.template != Template::None {
-            return None;
+            return Ok(None);
         }
         let rendered = self.template.render(sql);
         let converted = NormalizedStatements::of(&rendered).is_none();
@@ -90,29 +108,25 @@ impl TemplateFormat {
                 text.to_string()
             }
         };
-        let expected = NormalizedStatements::of(&program(&rendered))?;
-        // Where the splitter cuts a statement that Postgres reads as one, like before a `SET`
-        // after a `;` in a comment, the formatter ends it with a `;` of its own, with or without
-        // a template. `splitter_vs_parser` checks that the two agree.
+        let Some(expected) = NormalizedStatements::of(&program(&rendered)) else {
+            return Ok(None);
+        };
         let statements =
             pgls_query::parse(&program(&rendered)).map_or(0, |parsed| parsed.stmts().len());
         if pgls_statement_splitter::split(&rendered).ranges.len() != statements {
-            return None;
+            return Err(UncheckedProgram::SplitterCut);
         }
-        // A placeholder where the analysis can't read one, like the schema of the typed literal
-        // `%s.select ''`, leaves a text that doesn't parse, which the splitter may cut at a
-        // statement keyword, like that `select`. The formatter then formats the rest on its own.
         if let Some(preprocessed) = preprocessed {
             let analysed = &preprocessed.text;
             if pgls_query::parse(analysed).is_err()
                 && pgls_statement_splitter::split(analysed).ranges.len() != statements
             {
-                return None;
+                return Err(UncheckedProgram::UnreadablePlaceholder);
             }
         }
         let formatted = self.format(sql, range);
         let actual = NormalizedStatements::of(&program(&self.template.render(&formatted)));
-        (actual.as_ref() != Some(&expected)).then_some(formatted)
+        Ok((actual.as_ref() != Some(&expected)).then_some(formatted))
     }
 
     /// `sql` formatted as a file of the template, or only the statements in `range`.
