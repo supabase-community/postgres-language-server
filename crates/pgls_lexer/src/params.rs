@@ -198,6 +198,20 @@ pub fn convert_to_positional_params_with_metadata(text: &str) -> NamedParameterC
                 format!("${index}")
             };
 
+            // The padding of a shorter replacement separates it from a name or a parameter right
+            // after it, like the `:R` of `$t:R`, which the parameter runs into as written: the
+            // conversion reads two tokens where psql writes one name, and can't be undone.
+            let runs_into_next = matches!(
+                lexed.kind(token_idx + 1),
+                SyntaxKind::IDENT
+                    | SyntaxKind::INT_NUMBER
+                    | SyntaxKind::FLOAT_NUMBER
+                    | SyntaxKind::NAMED_PARAM
+                    | SyntaxKind::POSITIONAL_PARAM
+            ) || lexed.kind(token_idx + 1).is_keyword();
+            if replacement.len() < token_text.len() && runs_into_next {
+                restorable = false;
+            }
             push_padded_replacement(&mut result, &replacement, token_text.len());
         } else {
             result.push_str(token_text);
@@ -650,6 +664,24 @@ mod tests {
         let conversion = convert_to_positional_params_with_metadata("SELECT ':a', :'a'");
 
         assert!(!conversion.restorable);
+    }
+
+    /// A shorter replacement is padded with spaces, which would separate it from what the
+    /// parameter runs into as written. Found by the `formatter_roundtrip` fuzz target.
+    #[test]
+    fn a_parameter_running_into_the_next_token_is_not_restorable() {
+        for input in ["select J.$x:i", "select :ab:c"] {
+            assert!(
+                !convert_to_positional_params_with_metadata(input).restorable,
+                "{input}"
+            );
+        }
+        for input in ["select :a::int", "select :a, :b", "select J.$x, :i"] {
+            assert!(
+                convert_to_positional_params_with_metadata(input).restorable,
+                "{input}"
+            );
+        }
     }
 
     #[test]
