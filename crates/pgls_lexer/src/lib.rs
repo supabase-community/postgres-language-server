@@ -193,7 +193,7 @@ mod tests {
             // nested block comments
             "/* /* */ */ SELECT /**/ 1 /*/**/*/ /* a /*/ b */ */",
         ] {
-            assert_eq!(lex(sql).scanner_difference(), None, "{sql:?}");
+            assert_eq!(lex(sql).scanner_difference(), Ok(None), "{sql:?}");
         }
     }
 
@@ -242,15 +242,16 @@ mod tests {
     }
 
     /// The scanner reads meta-commands, psql variables and COPY data as SQL, so a text with them
-    /// isn't compared.
+    /// isn't compared, and neither is a text the scanner rejects.
     #[test]
-    fn psql_input_is_not_compared_with_the_scanner() {
-        for sql in [
-            "select 1 \\gset\n\\echo 'a'",
-            "select :a$b, :1.5, :'v'\n'w'",
-            "copy t from stdin;\n1\t'a\n\\.\n",
+    fn psql_input_and_rejected_text_are_not_compared_with_the_scanner() {
+        for (sql, uncompared) in [
+            ("select 1 \\gset\n\\echo 'a'", Uncompared::MetaCommand),
+            ("select :a$b, :1.5, :'v'\n'w'", Uncompared::PsqlVariable),
+            ("copy t from stdin;\n1\t'a\n\\.\n", Uncompared::CopyData),
+            ("select 'a", Uncompared::Rejected),
         ] {
-            assert_eq!(lex(sql).scanner_difference(), None, "{sql:?}");
+            assert_eq!(lex(sql).scanner_difference(), Err(uncompared), "{sql:?}");
         }
     }
 
@@ -259,12 +260,11 @@ mod tests {
     #[test]
     fn text_with_a_nul_is_compared_up_to_it() {
         for sql in ["select 1\0 :a \\gset", "\0select", "select 'a', b\0'"] {
-            assert_eq!(lex(sql).uncompared(), None, "{sql:?}");
-            assert_eq!(lex(sql).scanner_difference(), None, "{sql:?}");
+            assert_eq!(lex(sql).scanner_difference(), Ok(None), "{sql:?}");
         }
         assert_eq!(
-            lex("select :a\0").uncompared(),
-            Some(Uncompared::PsqlVariable)
+            lex("select :a\0").scanner_difference(),
+            Err(Uncompared::PsqlVariable)
         );
     }
 

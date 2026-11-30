@@ -529,7 +529,7 @@ impl Summary {
                 self.oracles.split.push(at(offset));
             }
             let lex = catch_unwind(|| pgls_lexer::lex(&sql).scanner_difference());
-            if let Some(offset) = lex.unwrap_or(Some(TextSize::from(0))) {
+            if let Ok(Some(offset)) = lex.unwrap_or(Ok(Some(TextSize::from(0)))) {
                 self.oracles.lex.push(at(offset));
             }
         }

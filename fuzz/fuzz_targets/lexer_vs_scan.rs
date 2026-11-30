@@ -12,6 +12,7 @@ static META_COMMAND: Skip = Skip::new("a psql meta-command");
 static COPY_DATA: Skip = Skip::new("COPY data");
 static PSQL_VARIABLE: Skip = Skip::new("a psql variable");
 static AT_PARAM_AFTER_OPERATOR: Skip = Skip::new("an `@name` right after an operator");
+static REJECTED: Skip = Skip::new("the scanner rejects the text");
 static SKIPS: Skips = Skips::new(
     "lexer_vs_scan",
     &[
@@ -19,6 +20,7 @@ static SKIPS: Skips = Skips::new(
         &COPY_DATA,
         &PSQL_VARIABLE,
         &AT_PARAM_AFTER_OPERATOR,
+        &REJECTED,
     ],
 );
 
@@ -26,19 +28,15 @@ fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
     let Ok(sql) = std::str::from_utf8(data) else {
         return;
     };
-    let lexed = pgls_lexer::lex(sql);
-    if let Some(uncompared) = lexed.uncompared() {
-        match uncompared {
-            Uncompared::MetaCommand => META_COMMAND.count(),
-            Uncompared::CopyData => COPY_DATA.count(),
-            Uncompared::PsqlVariable => PSQL_VARIABLE.count(),
-            Uncompared::AtParamAfterOperator => AT_PARAM_AFTER_OPERATOR.count(),
-        }
-        return;
-    }
-    if let Some(offset) = lexed.scanner_difference() {
-        panic!(
+    match pgls_lexer::lex(sql).scanner_difference() {
+        Ok(None) => {}
+        Ok(Some(offset)) => panic!(
             "lexer_vs_scan: the lexer's tokens differ from the scanner's at {offset:?}\ninput: {sql:?}"
-        );
+        ),
+        Err(Uncompared::MetaCommand) => META_COMMAND.count(),
+        Err(Uncompared::CopyData) => COPY_DATA.count(),
+        Err(Uncompared::PsqlVariable) => PSQL_VARIABLE.count(),
+        Err(Uncompared::AtParamAfterOperator) => AT_PARAM_AFTER_OPERATOR.count(),
+        Err(Uncompared::Rejected) => REJECTED.count(),
     }
 });
