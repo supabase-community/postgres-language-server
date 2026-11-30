@@ -2658,6 +2658,20 @@ async fn test_format_keeps_comments_when_normalizing_blank_lines() {
     );
 }
 
+/// Blank lines between statements collapse, but not inside a block comment there, whose text
+/// stays as written, also an unterminated one. Found by the `formatter_roundtrip` fuzz target:
+/// `create function _()as $:b/*` and three line breaks before `$$`.
+#[tokio::test]
+async fn test_format_keeps_blank_lines_inside_a_block_comment() {
+    for content in [
+        "select 1;\n\n/* a\n\n\n b */\nselect 2;\n",
+        "select 1;\n/* a /* b */\n\n\n*/",
+        "create function _()as $:b/*\n\n\n$$",
+    ] {
+        assert_eq!(format_content(content), content);
+    }
+}
+
 #[tokio::test]
 async fn test_format_keeps_statements_on_one_line_apart() {
     let formatted = format_content("select   1; select   2;");
