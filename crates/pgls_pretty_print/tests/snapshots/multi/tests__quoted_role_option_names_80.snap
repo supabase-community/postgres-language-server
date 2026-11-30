@@ -1,0 +1,13 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/multi/quoted_role_option_names.sql
+---
+grant regress_group
+  to regress_bob
+  with ")" true, "MixedCase" true, "a""b" false;
+
+revoke ")" option for regress_group from regress_bob restrict;
+
+grant regress_group to regress_bob with admin option, inherit false, set true;
+
+revoke inherit option for regress_group from regress_bob restrict;

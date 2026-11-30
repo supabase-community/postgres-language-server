@@ -16,8 +16,9 @@ pub(super) fn emit_grant_role_stmt(e: &mut EventEmitter, n: &GrantRoleStmt) {
         for opt in &n.opt {
             if let Some(NodeEnum::DefElem(def)) = opt.node.as_ref() {
                 e.space();
-                // Emit the option name
-                emit_keyword(e, &def.defname);
+                // `REVOKE ColId OPTION FOR ...`
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8049
+                emit_keyword_or_quoted(e, &def.defname, NamePosition::ColId);
                 e.space();
                 e.token(TokenKind::OPTION_KW);
                 e.space();
