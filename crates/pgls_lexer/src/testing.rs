@@ -20,12 +20,14 @@ pub enum Uncompared {
     PsqlVariable,
     /// An `@name` right after an operator, whose `@` the scanner reads into the operator.
     AtParamAfterOperator,
+    /// A text that Postgres' scanner rejects, like an unterminated string.
+    Rejected,
 }
 
 impl Lexed<'_> {
-    /// Why [`Lexed::scanner_difference`] doesn't compare the text, or `None` if it does. Of a
-    /// text with a NUL, the text before it.
-    pub fn uncompared(&self) -> Option<Uncompared> {
+    /// Why [`Lexed::scanner_difference`] doesn't compare the text without scanning it, or `None`
+    /// if it does. Of a text with a NUL, the text before it.
+    fn uncompared(&self) -> Option<Uncompared> {
         let sql = self.text;
         if let Some(nul) = sql.find('\0') {
             return crate::lex(&sql[..nul]).uncompared();
@@ -48,19 +50,18 @@ impl Lexed<'_> {
     }
 
     /// Where the tokens first differ from those of Postgres' scanner (`pgls_query::scan`), or
-    /// `None` if they agree, the scanner rejects the text, or the text isn't compared
-    /// ([`Lexed::uncompared`]). Whitespace isn't compared. The named parameters `@name` and
+    /// `None` if they agree, or why the text isn't compared. Whitespace isn't compared. The named parameters `@name` and
     /// `$name` are compared as their prefix and their name, which the scanner reads as two
     /// tokens. Of a text with a NUL, the text before it is compared.
-    pub fn scanner_difference(&self) -> Option<TextSize> {
+    pub fn scanner_difference(&self) -> Result<Option<TextSize>, Uncompared> {
         if let Some(nul) = self.text.find('\0') {
             return crate::lex(&self.text[..nul]).scanner_difference();
         }
-        if self.uncompared().is_some() {
-            return None;
+        if let Some(uncompared) = self.uncompared() {
+            return Err(uncompared);
         }
         let sql = self.text;
-        let scanned = pgls_query::scan(sql).ok()?;
+        let scanned = pgls_query::scan(sql).map_err(|_| Uncompared::Rejected)?;
         let compared = |range: &TextRange| !sql[*range].trim().is_empty();
         let scanner = scanned
             .tokens
@@ -85,10 +86,10 @@ impl Lexed<'_> {
         for scanner in scanner {
             match lexer.next() {
                 Some(lexer) if lexer == scanner => {}
-                Some(lexer) => return Some(lexer.start().min(scanner.start())),
-                None => return Some(scanner.start()),
+                Some(lexer) => return Ok(Some(lexer.start().min(scanner.start()))),
+                None => return Ok(Some(scanner.start())),
             }
         }
-        lexer.next().map(|lexer| lexer.start())
+        Ok(lexer.next().map(|lexer| lexer.start()))
     }
 }
