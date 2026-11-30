@@ -91,11 +91,7 @@ fn emit_copy_option(e: &mut EventEmitter, n: &pgls_query::protobuf::DefElem) {
 
     // The name is a `ColLabel`, which keeps its quotes when it needs them, like `")"`.
     // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L3572
-    if NamePosition::ColLabel.needs_quotes(&n.defname) {
-        emit_identifier(e, &n.defname);
-    } else {
-        emit_keyword(e, &n.defname);
-    }
+    emit_keyword_or_quoted(e, &n.defname, NamePosition::ColLabel);
 
     // Handle the value based on its type
     if let Some(ref arg) = n.arg
