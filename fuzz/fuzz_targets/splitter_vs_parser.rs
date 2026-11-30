@@ -5,7 +5,7 @@
 //!
 //! One kind of cut is by design: where a `;` is missing, the splitter starts a statement at a
 //! statement keyword, even where Postgres reads it as a bare column label (`select 1 select;`,
-//! `select x abort`). Inputs with such a cut are skipped.
+//! `select x abort`). Inputs with such a cut are skipped (`SplitResult::has_bare_label_cut`).
 
 #![no_main]
 
@@ -43,7 +43,7 @@ fuzz_target!(|data: &[u8]| {
         end = range.end();
     }
     if let Some(offset) = split.result.parser_difference(sql)
-        && !split.has_bare_label_cut()
+        && !split.result.has_bare_label_cut(sql)
     {
         panic!(
             "splitter_vs_parser: the statements differ from the input's at {offset:?}\n\
@@ -59,24 +59,6 @@ struct Split<'a> {
 }
 
 impl Split<'_> {
-    /// Whether the splitter cut without a `;` where a complete statement is followed by one
-    /// starting with a keyword: the missing-semicolon recovery that is by design.
-    fn has_bare_label_cut(&self) -> bool {
-        self.result.ranges.windows(2).any(|pair| {
-            let [before, after] = pair else {
-                return false;
-            };
-            let (before, after) = (&self.sql[*before], &self.sql[*after]);
-            let word = after
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .next()
-                .unwrap_or_default();
-            !before.ends_with(';')
-                && pgls_lexer::KeywordCategory::of(&word.to_ascii_lowercase()).is_some()
-                && pgls_query::parse(before).is_ok()
-        })
-    }
-
     fn texts(&self) -> Vec<&str> {
         self.result
             .ranges
