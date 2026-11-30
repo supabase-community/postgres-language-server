@@ -87,13 +87,16 @@ pub(crate) fn emit_object_name(e: &mut EventEmitter, object_type: ObjectType, ob
             Some((method, name)) => emit_operator_class_name(e, method, name),
             None => emit_node(e, object),
         }
-    } else if object_type == ObjectType::ObjectAggregate {
-        // An aggregate needs (*) for any arguments
+    } else if matches!(
+        object_type,
+        ObjectType::ObjectAggregate | ObjectType::ObjectOperator
+    ) {
+        // An aggregate needs (*) for any arguments, an operator is written as is
         if let Some(NodeEnum::ObjectWithArgs(owa)) = object.node.as_ref() {
             crate::nodes::emit_object_with_args_as(
                 e,
                 owa,
-                crate::nodes::ObjectArguments::AggregateSignature,
+                crate::nodes::ObjectArguments::of(object_type),
             );
         } else {
             emit_node(e, object);

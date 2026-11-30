@@ -203,8 +203,9 @@ pub(crate) fn emit_grant_role_option(e: &mut EventEmitter, n: &DefElem) {
         }
     });
 
-    // Emit the option name
-    emit_keyword(e, defname);
+    // `grant_role_opt: ColLabel grant_role_opt_value`
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8071
+    emit_keyword_or_quoted(e, defname, NamePosition::ColLabel);
 
     // Emit TRUE or FALSE
     if let Some(val) = is_true {
