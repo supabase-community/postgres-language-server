@@ -10,7 +10,8 @@
 //! is in the repository already.
 //!
 //! Also writes a libFuzzer dictionary per target to `fuzz/seeds/<target>.dict`, see
-//! [`Dictionary`].
+//! [`Dictionary`], and the seeds of `lsp_sessions` to `fuzz/seeds/lsp_sessions/`, see
+//! [`SessionSeeds`].
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -18,6 +19,7 @@ use std::{
     path::Path,
 };
 
+use pgls_lsp::testing::simulation::Session;
 use pgls_postgres_regress::Variant;
 use pgls_text_size::TextRange;
 use pgls_tokenizer::Keyword;
@@ -46,6 +48,7 @@ fn main() {
     for dictionary in Dictionary::ALL {
         dictionary.write(&seeds_dir);
     }
+    SessionSeeds::write(&seeds_dir);
 
     let mut seeds = Seeds::default();
     let mut statements = BTreeSet::new();
@@ -138,6 +141,29 @@ impl Seeds {
         if let Some(run) = run {
             self.0.insert(source[run].to_owned());
         }
+    }
+}
+
+/// The seeds of `lsp_sessions`: new random sessions on every run, drawn like those of the
+/// proptest simulation. libFuzzer grows its inputs from the empty one a few bytes at a time, so
+/// without them its sessions stay about half as long, too short to reach the server's races.
+struct SessionSeeds;
+
+impl SessionSeeds {
+    /// About 40 s of sessions.
+    const COUNT: usize = 256;
+
+    /// Writes new seeds to `<dir>/lsp_sessions/`, replacing the old ones.
+    fn write(dir: &Path) {
+        let dir = dir.join("lsp_sessions");
+        if dir.exists() {
+            fs::remove_dir_all(&dir).expect("remove the old session seeds");
+        }
+        fs::create_dir_all(&dir).expect("create the session seed directory");
+        for (index, input) in Session::random_inputs(Self::COUNT).iter().enumerate() {
+            fs::write(dir.join(format!("{index:03}")), input).expect("write a session seed");
+        }
+        println!("{} sessions in {}", Self::COUNT, dir.display());
     }
 }
 

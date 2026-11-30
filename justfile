@@ -104,12 +104,12 @@ corpus:
 # With CC=$PWD/fuzz/asan-cc RUSTFLAGS="-Clinker=clang -Clink-arg=-fsanitize=address", libpg_query and the tree-sitter grammar run under AddressSanitizer.
 # Seeded from the regression SQL and the corpus test's sources if fetched (target/tmp/corpus), with a dictionary of Postgres' keywords and the target's tokens if the seeds generator writes one (fuzz/seeds/<target>.dict); extra arguments go to libFuzzer. A crash is saved in fuzz/artifacts/<target>/ and reruns with
 # cargo fuzz run --fuzz-dir fuzz -s none -a <target> <file>. The target is the host's: a prebuilt cargo-fuzz builds for its own (musl) otherwise.
-# lsp_sessions reads an editor session from its input, not SQL, and runs a few sessions a second, so it starts from its own corpus only, with inputs of any length.
+# lsp_sessions reads an editor session from its input, not SQL, and runs a few sessions a second, so it starts from its own corpus and new random sessions (fuzz/seeds/lsp_sessions), with inputs of any length.
 fuzz target seconds="300" *args:
 	cp Cargo.lock fuzz/Cargo.lock
 	env -u CC -u RUSTFLAGS cargo run --manifest-path fuzz/Cargo.toml --example seeds -- target/tmp/corpus
 	mkdir -p fuzz/corpus/{{target}}
-	cargo fuzz run --fuzz-dir fuzz -s none -a --target "$(rustc -vV | sed -n 's/^host: //p')" {{target}} fuzz/corpus/{{target}} {{ if target == "lsp_sessions" { "-- -len_control=0" } else { "fuzz/seeds/inputs crates/pgls_statement_splitter/tests/data --" } }} $(test -f fuzz/seeds/{{target}}.dict && echo -dict=fuzz/seeds/{{target}}.dict) -max_len=4096 -timeout=30 -max_total_time={{seconds}} {{args}}
+	cargo fuzz run --fuzz-dir fuzz -s none -a --target "$(rustc -vV | sed -n 's/^host: //p')" {{target}} fuzz/corpus/{{target}} {{ if target == "lsp_sessions" { "fuzz/seeds/lsp_sessions -- -len_control=0" } else { "fuzz/seeds/inputs crates/pgls_statement_splitter/tests/data --" } }} $(test -f fuzz/seeds/{{target}}.dict && echo -dict=fuzz/seeds/{{target}}.dict) -max_len=4096 -timeout=30 -max_total_time={{seconds}} {{args}}
 
 # Alias for `cargo clippy`, it runs clippy on the whole codebase
 lint:
