@@ -21,15 +21,15 @@ pub(super) fn emit_alter_owner_stmt(e: &mut EventEmitter, n: &AlterOwnerStmt) {
                 }
             }
         }
-        ObjectType::ObjectAggregate => {
-            // Aggregate needs (*) for "any argument types"
+        ObjectType::ObjectAggregate | ObjectType::ObjectOperator => {
+            // Aggregate needs (*) for "any argument types", an operator is written as is
             if let Some(ref object) = n.object {
                 e.space();
                 if let Some(NodeEnum::ObjectWithArgs(owa)) = object.node.as_ref() {
                     super::emit_object_with_args_as(
                         e,
                         owa,
-                        super::ObjectArguments::AggregateSignature,
+                        super::ObjectArguments::of(object_type),
                     );
                 } else {
                     emit_any_name(e, object);
