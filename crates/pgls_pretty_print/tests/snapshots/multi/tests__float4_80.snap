@@ -116,7 +116,7 @@ select f.f1 / '0.0' from float4_tbl as f;
 
 select * from float4_tbl;
 
-select f.f1, @f.f1 as abs_f1 from float4_tbl as f;
+select f.f1, @ f.f1 as abs_f1 from float4_tbl as f;
 
 update float4_tbl set f1 = float4_tbl.f1 * '-1' where float4_tbl.f1 > '0.0';
 
