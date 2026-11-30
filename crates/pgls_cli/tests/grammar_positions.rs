@@ -160,7 +160,9 @@ impl Sweep {
                 self.find("splitter", sql);
             }
             let config = &self.config;
-            if catch_unwind(|| config.round_trip_failure(sql).is_some()).unwrap_or(true) {
+            if catch_unwind(|| matches!(config.round_trip_failure(sql), Ok(Some(_))))
+                .unwrap_or(true)
+            {
                 self.find("format", sql);
             }
         }
@@ -171,7 +173,7 @@ impl Sweep {
             Some(Template::None) => ("parameters", &self.parameters),
         };
         let changed = catch_unwind(AssertUnwindSafe(|| {
-            format.changed_program(sql, None).is_some()
+            matches!(format.changed_program(sql, None), Ok(Some(_)))
         }));
         if changed.unwrap_or(true) {
             self.find(oracle, sql);

@@ -518,7 +518,8 @@ impl Summary {
             let split = pgls_statement_splitter::split(&sql);
             for &range in &split.ranges {
                 let statement = &sql[range];
-                let round_trips = catch_unwind(|| config.round_trip_failure(statement).is_none());
+                let round_trips =
+                    catch_unwind(|| !matches!(config.round_trip_failure(statement), Ok(Some(_))));
                 if !round_trips.unwrap_or(false) {
                     self.oracles.format.push(at(range.start()));
                 }

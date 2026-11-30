@@ -12,6 +12,7 @@ cargo-fuzz = true
 [dependencies]
 arbitrary               = { version = "1", features = ["derive"] }
 futures                 = "0.3.31"
+libc                    = "0.2"
 libfuzzer-sys           = "0.4"
 pgls_configuration      = { path = "../crates/pgls_configuration" }
 pgls_fs                 = { path = "../crates/pgls_fs" }
