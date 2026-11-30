@@ -6,7 +6,6 @@
 //! the text Postgres reads.
 
 use pgls_text_size::{TextRange, TextSize};
-use pgls_tokenizer::CharClass;
 
 use crate::{Lexed, SyntaxKind};
 
@@ -40,14 +39,10 @@ impl Lexed<'_> {
         (0..self.len())
             .filter(|&index| self.kind(index) == SyntaxKind::NAMED_PARAM)
             .find_map(|index| {
-                let text = self.text(index);
-                if text.starts_with(':') {
+                if self.text(index).starts_with(':') {
                     return Some(Uncompared::PsqlVariable);
                 }
-                let after_operator = sql
-                    .get(..usize::from(self.range(index).start()))
-                    .is_some_and(|before| before.ends_with(|c| CharClass::OpChar.contains(c)));
-                (text.starts_with('@') && after_operator)
+                self.is_at_param_after_operator(index)
                     .then_some(Uncompared::AtParamAfterOperator)
             })
     }
