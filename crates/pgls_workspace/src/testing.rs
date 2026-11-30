@@ -11,6 +11,7 @@ use pgls_configuration::PartialConfiguration;
 use pgls_fs::PgLSPath;
 use pgls_pretty_print::NormalizedStatements;
 use pgls_templating::Template;
+use pgls_text_size::TextRange;
 
 use crate::{
     Workspace,
@@ -63,8 +64,8 @@ impl TemplateFormat {
         }
     }
 
-    /// The formatted text, if formatting `sql` as a file of the template changed the program the
-    /// host sends to Postgres.
+    /// The formatted text, if formatting `sql` as a file of the template, whole or only the
+    /// statements in `range`, changed the program the host sends to Postgres.
     ///
     /// A text that has directives of the template and renders to SQL that parses
     /// ([`Template::render`]) is formatted like `format` formats a file of the template, and the
@@ -75,7 +76,7 @@ impl TemplateFormat {
     /// Where the rendered text doesn't parse but does with its named parameters converted, like
     /// `:name` of psql, the statements of the converted texts are compared, which checks that the
     /// formatter put the parameters back where they were.
-    pub fn changed_program(&self, sql: &str) -> Option<String> {
+    pub fn changed_program(&self, sql: &str, range: Option<TextRange>) -> Option<String> {
         let preprocessed = self.template.read(sql);
         if preprocessed.is_none() && self.template != Template::None {
             return None;
@@ -109,13 +110,13 @@ impl TemplateFormat {
                 return None;
             }
         }
-        let formatted = self.format(sql);
+        let formatted = self.format(sql, range);
         let actual = NormalizedStatements::of(&program(&self.template.render(&formatted)));
         (actual.as_ref() != Some(&expected)).then_some(formatted)
     }
 
-    /// `sql` formatted as a file of the template.
-    pub fn format(&self, sql: &str) -> String {
+    /// `sql` formatted as a file of the template, or only the statements in `range`.
+    pub fn format(&self, sql: &str, range: Option<TextRange>) -> String {
         let path = PgLSPath::new("template.sql");
         // Opening the file again replaces its content.
         self.workspace
@@ -130,7 +131,7 @@ impl TemplateFormat {
             .pull_file_formatting(PullFileFormattingParams {
                 project_key: self.project_key,
                 path,
-                range: None,
+                range,
             })
             .expect("formatting")
             .formatted

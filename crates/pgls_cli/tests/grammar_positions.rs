@@ -170,7 +170,9 @@ impl Sweep {
             Some(Template::RustFmt) => ("rust-fmt template", &self.rust_fmt),
             Some(Template::None) => ("parameters", &self.parameters),
         };
-        let changed = catch_unwind(AssertUnwindSafe(|| format.changed_program(sql).is_some()));
+        let changed = catch_unwind(AssertUnwindSafe(|| {
+            format.changed_program(sql, None).is_some()
+        }));
         if changed.unwrap_or(true) {
             self.find(oracle, sql);
         }
