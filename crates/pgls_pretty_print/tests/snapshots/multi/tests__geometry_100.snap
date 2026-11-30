@@ -1,19 +1,18 @@
 ---
 source: crates/pgls_pretty_print/tests/tests.rs
 input_file: crates/pgls_pretty_print/tests/data/multi/geometry.sql
-snapshot_kind: text
 ---
 set extra_float_digits = -3;
 
 select center(f1) as center from box_tbl;
 
-select @@f1 as center from box_tbl;
+select @@ f1 as center from box_tbl;
 
 select point(f1) as center from circle_tbl;
 
-select @@f1 as center from circle_tbl;
+select @@ f1 as center from circle_tbl;
 
-select @@f1 as center from polygon_tbl where #f1 > 2;
+select @@ f1 as center from polygon_tbl where #f1 > 2;
 
 select p1.f1 from point_tbl as p1 where ishorizontal(p1.f1, cast('(0,0)' as point));
 
@@ -144,13 +143,13 @@ select l.s, l1.s, l.s ## l1.s from line_tbl as l, lseg_tbl as l1;
 
 select p.f1, l.s, l.s # p.f1 as intersection from lseg_tbl as l, point_tbl as p;
 
-select s, @-@s from lseg_tbl;
+select s, @-@ s from lseg_tbl;
 
 select s from lseg_tbl where ?|s;
 
 select s from lseg_tbl where ?-s;
 
-select s, @@s from lseg_tbl;
+select s, @@ s from lseg_tbl;
 
 select s, cast(s as point) from lseg_tbl;
 
@@ -227,7 +226,7 @@ select f1, npoints(f1) from path_tbl;
 
 select f1, area(f1) from path_tbl;
 
-select f1, @-@f1 from path_tbl;
+select f1, @-@ f1 from path_tbl;
 
 select f1, cast(f1 as polygon) from path_tbl where isclosed(f1);
 

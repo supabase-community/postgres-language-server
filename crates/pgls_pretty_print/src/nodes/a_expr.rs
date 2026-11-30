@@ -113,10 +113,12 @@ fn emit_aexpr_op(e: &mut EventEmitter, n: &AExpr) {
                             parent: parent_info,
                             side: OperandSide::Unary,
                         },
-                    ) && starts_with_operator_char(rexpr)
+                    ) && (starts_with_operator_char(rexpr) || op.ends_with('@'))
                     {
                         // Without a space the two operators would lex as one token, or as the
-                        // start of a comment when both are minus signs.
+                        // start of a comment when both are minus signs. An `@` right before a
+                        // name would read as an `@name` parameter in a file with named
+                        // parameters (`pgls_lexer::convert_to_positional_params`).
                         e.space();
                     }
                     e.with_leading_comment_line_break(|e| {

@@ -362,9 +362,12 @@ pub(super) fn emit_alter_table_cmd_of(
             e.token(TokenKind::SET_KW);
             e.space();
             e.token(TokenKind::STATISTICS_KW);
-            if let Some(ref def) = cmd.def {
-                e.space();
-                emit_node(e, def);
+            e.space();
+            match cmd.def.as_deref() {
+                Some(target) => emit_node(e, target),
+                // `DEFAULT` parses to no target:
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L3135
+                None => e.token(TokenKind::DEFAULT_KW),
             }
         }
         AlterTableType::AtSetStorage => {

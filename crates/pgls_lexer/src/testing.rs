@@ -2,7 +2,6 @@
 //! target `lexer_vs_scan`.
 
 use pgls_text_size::{TextRange, TextSize};
-use pgls_tokenizer::CharClass;
 
 use crate::{Lexed, SyntaxKind};
 
@@ -16,19 +15,13 @@ impl Lexed<'_> {
     /// operator.
     pub fn scanner_difference(&self) -> Option<TextSize> {
         let sql = self.text;
-        let at_param_after_operator = |index| {
-            self.text(index).starts_with('@')
-                && sql
-                    .get(..usize::from(self.range(index).start()))
-                    .is_some_and(|before| before.ends_with(|c| CharClass::OpChar.contains(c)))
-        };
         // The scanner reads a C string, which ends at the first NUL.
         if sql.contains('\0')
             || self.kind.contains(&SyntaxKind::META_COMMAND)
             || !self.copy_data.is_empty()
             || (0..self.len()).any(|index| {
-                self.kind(index) == SyntaxKind::NAMED_PARAM
-                    && (self.text(index).starts_with(':') || at_param_after_operator(index))
+                (self.kind(index) == SyntaxKind::NAMED_PARAM && self.text(index).starts_with(':'))
+                    || self.is_at_param_after_operator(index)
             })
         {
             return None;
