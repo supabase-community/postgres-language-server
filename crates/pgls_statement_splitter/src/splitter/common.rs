@@ -66,8 +66,11 @@ impl Splitter<'_> {
     /// statement keywords, Postgres reads them as names in places, e.g. `end` as a column label
     /// without `AS`.
     #[cfg(feature = "testing")]
-    pub(crate) const BLOCK_KEYWORDS: [SyntaxKind; 3] =
-        [SyntaxKind::BEGIN_KW, SyntaxKind::CASE_KW, SyntaxKind::END_KW];
+    pub(crate) const BLOCK_KEYWORDS: [SyntaxKind; 3] = [
+        SyntaxKind::BEGIN_KW,
+        SyntaxKind::CASE_KW,
+        SyntaxKind::END_KW,
+    ];
 
     /// Skips a `BEGIN ... END` block, e.g. the `BEGIN ATOMIC` body of a function, or a `CASE
     /// ... END` expression, including the blocks and `CASE` expressions nested in it.

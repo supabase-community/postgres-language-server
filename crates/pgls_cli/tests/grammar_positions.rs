@@ -1,7 +1,7 @@
 //! The sweep over the grammar positions: the fuzzers' oracles on the variants of the statements of
-//! Postgres' regression suite that put a statement keyword, a name that needs quotes or one
-//! around the 63-byte limit in place of each name, and a template directive or a parameter at each
-//! token boundary (`pgls_postgres_regress::Variant`).
+//! Postgres' regression suite that put a statement or block keyword, a name that needs quotes or
+//! one around the 63-byte limit in place of each name, and a template directive or a parameter at
+//! each token boundary (`pgls_postgres_regress::Variant`).
 //!
 //! The oracles live in their crates behind the `testing` features: the splitter's statements of a
 //! variant that parses are the parser's (`SplitResult::parser_difference`, minus the bare-label
@@ -90,13 +90,9 @@ impl Sweep {
                 }
             }
         }
-        let long = statements
-            .iter()
-            .filter(|sql| sql.len() > Variant::STATEMENT_LEN_MAX)
-            .count();
         let statements: Vec<String> = statements
             .into_iter()
-            .filter(|sql| sql.len() <= Variant::STATEMENT_LEN_MAX && pgls_query::parse(sql).is_ok())
+            .filter(|sql| pgls_query::parse(sql).is_ok())
             .collect();
         let step = sample.map_or(1, |sample| (statements.len() / sample).max(1));
         let checked: Vec<&String> = statements.iter().step_by(step).collect();
@@ -136,12 +132,11 @@ impl Sweep {
         });
         eprintln!(
             "grammar positions: {} variants of {} of {} statements on {threads} threads in \
-             {:.1?}; {long} statements longer than {} bytes skipped",
+             {:.1?}",
             sweep.variants,
             checked.len(),
             statements.len(),
             started.elapsed(),
-            Variant::STATEMENT_LEN_MAX
         );
         sweep.finds.retain(|_, finds| !finds.is_empty());
         assert!(sweep.finds.is_empty(), "{}", sweep.report());
