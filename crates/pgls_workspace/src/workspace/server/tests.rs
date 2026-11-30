@@ -1033,6 +1033,19 @@ fn format_keeps_a_parameter_that_runs_into_a_name() {
     }
 }
 
+/// `@name` right after an operator is part of it: Postgres reads `a@@b` as `a @@ b`. As a
+/// parameter, `@select` made `a@@select` parse, as `a @ $1`, and the formatter wrote
+/// `a @ @select`. Found by the `formatter_roundtrip` fuzz target.
+#[test]
+fn format_keeps_an_at_right_after_an_operator() {
+    assert_eq!(
+        format_content("select a@@b, 1+@j;\n"),
+        "select a @@ b, 1 +@ j;\n"
+    );
+    let content = "select a@@select;\n";
+    assert_eq!(format_content(content), content);
+}
+
 #[tokio::test]
 async fn correctly_ignores_files() {
     let mut conf = PartialConfiguration::init();

@@ -111,11 +111,12 @@ pub fn convert_to_positional_params_with_metadata(text: &str) -> NamedParameterC
             let previous = previous_non_trivia_kind(&lexed, token_idx);
             // An `@` after an operand is an operator, like in `a @b` or `jsonb_@path`. So is one
             // right after a keyword, like in `left@n`: a parameter there would run into it,
-            // `left$1`, one identifier.
+            // `left$1`, one identifier. Right after an operator, like in `@@a`, it is part of it.
             let is_operator = flavor == Some(NamedParamFlavor::AtPrefix)
                 && (token_idx
                     .checked_sub(1)
                     .is_some_and(|before| lexed.kind(before).is_keyword())
+                    || lexed.is_at_param_after_operator(token_idx)
                     || previous.is_some_and(|kind| {
                         matches!(
                             kind,
@@ -507,6 +508,7 @@ mod tests {
             // Found by the `formatter_roundtrip` fuzz target.
             "select 1+left@n",
             "select@a",
+            "select @@a@@t, 1+@j",
         ] {
             let conversion = convert_to_positional_params_with_metadata(input);
             assert_eq!(conversion.sql, input);
