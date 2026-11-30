@@ -150,7 +150,7 @@ impl Seeds {
 struct SessionSeeds;
 
 impl SessionSeeds {
-    /// About 40 s of sessions.
+    /// About 90 s of sessions on CI.
     const COUNT: usize = 256;
 
     /// Writes new seeds to `<dir>/lsp_sessions/`, replacing the old ones.
