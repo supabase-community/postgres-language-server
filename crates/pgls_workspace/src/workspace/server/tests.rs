@@ -1008,6 +1008,16 @@ fn format_keeps_an_at_right_after_a_keyword() {
     );
 }
 
+/// A parameter that runs into the next one, like `$x:i`, is one name to psql. The conversion pads
+/// `$x` with a space, `J.x $1`, which reads as a cast, and the formatter wrote
+/// `cast(:i as j.$x)`. The statement stays as written. Found by the `formatter_roundtrip` fuzz
+/// target.
+#[test]
+fn format_keeps_a_parameter_that_runs_into_the_next_one() {
+    let content = "select J.$x:i;\n";
+    assert_eq!(format_content(content), content);
+}
+
 #[tokio::test]
 async fn correctly_ignores_files() {
     let mut conf = PartialConfiguration::init();
