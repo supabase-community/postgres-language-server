@@ -27,4 +27,5 @@ pub(super) use super::clauses::operator_class::*;
 pub(super) use super::clauses::operators::*;
 pub(super) use super::clauses::options::*;
 pub(super) use super::clauses::set_clause::*;
+pub(super) use super::clauses::transform::*;
 pub(super) use super::clauses::window_frame::*;
