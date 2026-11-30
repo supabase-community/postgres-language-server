@@ -76,7 +76,8 @@ jobs:
         run: cargo test -p pgls_cli --release --test grammar_positions -- --ignored --exact grammar_positions
 
   # Runs the LSP simulation (crates/pgls_lsp/tests/simulation.rs) for 10 minutes of random editor
-  # sessions with random delays of the server, where the pull requests run 64 sessions. It is
+  # sessions with random delays of the server on every core, where the pull requests run 64
+  # sessions. It is
   # built unoptimized like the tests, which keeps the server's work slow enough for the races of
   # its concurrent work to show; the lsp_sessions fuzz target runs the same sessions optimized.
   simulation:
@@ -102,10 +103,18 @@ jobs:
           tree-sitter-ref: v0.25.9
       - name: Build
         run: cargo test -p pgls_lsp --test simulation --no-run
+      # One simulation per core, each with its own random sessions; the job fails if one does.
       - name: Simulate
-        run: cargo test -p pgls_lsp --test simulation -- --exact simulated_sessions
+        run: |
+          for i in $(seq "$(nproc)"); do
+            cargo test -p pgls_lsp --test simulation -- --exact simulated_sessions > "simulation-$i.log" 2>&1 &
+          done
+          status=0
+          for job in $(jobs -p); do wait "$job" || status=1; done
+          cat simulation-*.log
+          exit "$status"
         env:
-          PROPTEST_CASES: 1000000
+          PROPTEST_CASES: 20000
           SIMULATION_SECONDS: 600
 
   # Runs each target of fuzz/ for 10 minutes with debug assertions, seeded from the regression SQL
