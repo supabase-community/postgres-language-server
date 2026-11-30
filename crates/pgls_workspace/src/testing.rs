@@ -56,8 +56,10 @@ impl TemplateFormat {
             Template::RustFmt => "rust-fmt",
             Template::None => "none",
         };
+        // Files of any size, for the nightly scaling check's large inputs.
         let configuration: PartialConfiguration = serde_json::from_str(&format!(
-            r#"{{ "db": {{ "disableConnection": true }}, "format": {{ "enabled": true, "lineWidth": 80 }}, "templating": {{ "syntax": "{syntax}" }} }}"#
+            r#"{{ "db": {{ "disableConnection": true }}, "files": {{ "maxSize": {} }}, "format": {{ "enabled": true, "lineWidth": 80 }}, "templating": {{ "syntax": "{syntax}" }} }}"#,
+            u64::MAX
         ))
         .expect("a configuration");
         workspace

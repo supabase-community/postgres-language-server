@@ -75,6 +75,40 @@ jobs:
       - name: Sweep
         run: cargo test -p pgls_cli --release --test grammar_positions -- --ignored --exact grammar_positions
 
+  # Runs the checks that the lexer, the splitter, the formatter, formatting a file and an edit take
+  # linear time (crates/pgls_postgres_regress/tests/scaling.rs,
+  # crates/pgls_workspace/tests/time_scaling.rs) on inputs calibrated to 30 times the time the pull
+  # requests use. A quadratic part much cheaper than the work per statement, like a substring search
+  # of the file per line, only shows on these. They are optimized: unoptimized, the slow work per
+  # statement hides such a part at any affordable size.
+  scaling:
+    name: Scaling
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Free Disk Space
+        uses: ./.github/actions/free-disk-space
+      - name: Install toolchain
+        uses: moonrepo/setup-rust@v1
+        with:
+          cache-base: main
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Setup tree-sitter
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.25.9
+      - name: Build
+        run: cargo test --release -p pgls_postgres_regress -p pgls_workspace --test scaling --test time_scaling --no-run
+      # One test at a time, so that they don't slow each other down.
+      - name: Check
+        run: cargo test --release -p pgls_postgres_regress -p pgls_workspace --test scaling --test time_scaling -- --nocapture --test-threads 1
+        env:
+          SCALING_CALIBRATION_FACTOR: 30
+
   # Runs the LSP simulation (crates/pgls_lsp/tests/simulation.rs) for 10 minutes of random editor
   # sessions with random delays of the server on every core, where the pull requests run 64
   # sessions. It is
