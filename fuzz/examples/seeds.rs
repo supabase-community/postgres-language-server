@@ -31,6 +31,8 @@ fn main() {
         }
     }
     let mut dirs = std::env::args().skip(1).map(Into::into).collect::<Vec<_>>();
+    // The formatter's fixtures, which reach nodes that the other sources rarely do.
+    dirs.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/pgls_pretty_print/tests/data"));
     let mut files = 0;
     while let Some(dir) = dirs.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {

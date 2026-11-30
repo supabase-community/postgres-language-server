@@ -2797,6 +2797,7 @@ dependencies = [
  "pgls_pretty_print",
  "pgls_query",
  "pgls_text_size",
+ "tracing",
 ]
 
 [[package]]

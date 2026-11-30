@@ -214,12 +214,15 @@ impl Splitter<'_> {
                 kind => {
                     if let Some(start) = self.statement_start(&within) {
                         if !start.continues_after(self.look_back(), cte_query) {
-                            if !self.at_operand() {
-                                break;
-                            }
                             // Noted either way: [`crate::split`] decides with Postgres' parser
                             // whether it starts a statement after all.
-                            self.operand_keywords.push(self.current_pos);
+                            if self.at_operand() {
+                                self.operand_keywords.push(self.current_pos);
+                            } else if self.after_unfinished_statement() {
+                                self.unfinished_keywords.push(self.current_pos);
+                            } else {
+                                break;
+                            }
                             if !self.hold_back_statement_starts {
                                 break;
                             }

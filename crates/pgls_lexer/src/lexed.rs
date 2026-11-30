@@ -110,6 +110,15 @@ impl Lexed<'_> {
             .unwrap_or_default()
     }
 
+    /// Returns the text from the start of the token at `from` up to the start of the token at
+    /// `to`, empty if `to` comes first
+    pub fn text_between(&self, from: usize, to: usize) -> &str {
+        let (start, end) = (self.text_range(from).start(), self.text_range(to).start());
+        self.text
+            .get(usize::from(start)..usize::from(end))
+            .unwrap_or_default()
+    }
+
     /// Returns all lexing errors with their text ranges
     pub fn errors(&self) -> Vec<LexDiagnostic> {
         self.error

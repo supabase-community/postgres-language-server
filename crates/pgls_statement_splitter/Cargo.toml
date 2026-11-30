@@ -16,6 +16,7 @@ pgls_diagnostics         = { workspace = true }
 pgls_lexer.workspace     = true
 pgls_query.workspace     = true
 pgls_text_size.workspace = true
+tracing.workspace        = true
 
 pgls_pretty_print = { workspace = true, optional = true }
 
