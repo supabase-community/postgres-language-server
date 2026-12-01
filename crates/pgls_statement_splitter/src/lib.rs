@@ -238,7 +238,10 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
     // a change on a line that starts with `\.` can start or end COPY data far from it without
     // touching the `\`: `\.x` → `\.`, or `\.select 1;` → `\.\nselect 1;`. The text before the
     // change is the same in `old` and `new`.
-    let line_start = old.get(..prefix)?.rfind('\n').map_or(0, |line_break| line_break + 1);
+    let line_start = old
+        .get(..prefix)?
+        .rfind('\n')
+        .map_or(0, |line_break| line_break + 1);
     if old_bytes.get(line_start..)?.starts_with(b"\\.") {
         return None;
     }
