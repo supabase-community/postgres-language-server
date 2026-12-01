@@ -151,7 +151,7 @@ mod tests {
         time::Duration,
     };
 
-    use super::WorkspaceRuntime;
+    use super::{STOP_CHECK_PERIOD, WorkspaceRuntime};
     use crate::WorkspaceError;
 
     /// Recurses until the frames below `base` take at least `target` bytes of stack, and returns
@@ -183,9 +183,10 @@ mod tests {
     fn the_future_stops_once_it_should() {
         let stop = Arc::new(AtomicBool::new(false));
         let counted = Arc::new(AtomicUsize::new(0));
-        let checks = AtomicUsize::new(0);
+        let stops = AtomicUsize::new(0);
         // Counts until it is stopped, which the first check after it counted does. A busy machine
         // may start it only after a few checks, so they wait for it instead of counting to a number.
+        // It then winds down for longer than a check period, during which it isn't checked again.
         WorkspaceRuntime::default()
             .run_until(
                 {
@@ -197,18 +198,22 @@ mod tests {
                             std::thread::sleep(Duration::from_millis(5));
                             tokio::task::yield_now().await;
                         }
+                        std::thread::sleep(2 * STOP_CHECK_PERIOD);
                     }
                 },
                 &stop,
                 &|| {
-                    checks.fetch_add(1, Ordering::Relaxed);
-                    counted.load(Ordering::Relaxed) > 0
+                    let should_stop = counted.load(Ordering::Relaxed) > 0;
+                    if should_stop {
+                        stops.fetch_add(1, Ordering::Relaxed);
+                    }
+                    should_stop
                 },
             )
             .unwrap();
         assert!(counted.load(Ordering::Relaxed) > 0);
-        // The check before it started, and the ones while it ran.
-        assert!(checks.load(Ordering::Relaxed) >= 2);
+        // A check while it ran said to stop, and none was made after that one.
+        assert_eq!(stops.load(Ordering::Relaxed), 1);
     }
 
     #[test]
