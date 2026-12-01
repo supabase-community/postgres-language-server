@@ -204,7 +204,7 @@ pub fn split_edited(old: &str, previous: &SplitResult, new: &str) -> SplitResult
 ///
 /// It works in four steps:
 /// 1. Find the change: the text between the common prefix and the common suffix of `old` and
-///    `new`. Give up if it touches a quote, a comment or a psql command.
+///    `new`. Give up if it touches a quote, a comment, a psql command or the end of COPY data.
 /// 2. Pick the region: the statements of `previous` that the change touches, plus
 ///    [`EDIT_CONTEXT_STATEMENTS`] on each side, and split that part of `new` alone.
 /// 3. Check that the context statements come out of the region as before, with the same errors.
@@ -232,6 +232,17 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
             .is_none_or(|change| change.iter().any(|byte| LEXER_STATE_BYTES.contains(byte)))
     };
     if touches_lexer_state(old_bytes, old_end) || touches_lexer_state(new_bytes, new_end) {
+        return None;
+    }
+    // A line that is exactly `\.` ends the COPY data of a COPY statement anywhere before it, so
+    // a change on a line that starts with `\.` can start or end COPY data far from it without
+    // touching the `\`: `\.x` → `\.`, or `\.select 1;` → `\.\nselect 1;`. The text before the
+    // change is the same in `old` and `new`.
+    let line_start = old
+        .get(..prefix)?
+        .rfind('\n')
+        .map_or(0, |line_break| line_break + 1);
+    if old_bytes.get(line_start..)?.starts_with(b"\\.") {
         return None;
     }
 
@@ -2226,6 +2237,19 @@ VALUES
             old.replace("(select 2;", "select 2;"),
         ] {
             assert_eq!(split_edited(old, &previous, &new), split(&new), "{new}");
+        }
+
+        // A change after the `\.` of a line can make it the end of the data of a COPY statement
+        // before the region, or stop it from being one, without touching the `\`.
+        let old = "copy t from stdin;\nselect 1;\nselect 2;\nselect 3;\nselect 4;\nselect 5;\n\\.x\nselect 6;\n";
+        for (old, new) in [
+            (old.to_owned(), old.replace("\\.x", "\\.")),
+            (old.replace("\\.x", "\\."), old.to_owned()),
+            (old.replace("x\n", ""), old.replace("x\n", "\n")),
+            (old.replace("x\n", "\n"), old.replace("x\n", "")),
+        ] {
+            let previous = split(&old);
+            assert_eq!(split_edited(&old, &previous, &new), split(&new), "{new}");
         }
     }
 
