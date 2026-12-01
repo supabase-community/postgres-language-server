@@ -500,25 +500,25 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
     let lex_errors = errors.len();
     errors.extend(place(old_split, region_split)?);
 
-    // The same for the recovered statements: those of the region that start in `low..new_high`.
+    // The recovered statements of the region, its edges too, are those of the region's split:
+    // the region starts and ends between ranges of the first pass.
     let mut recovered_starts = Vec::with_capacity(previous.recovered_starts.len());
     recovered_starts.extend(
         previous
             .recovered_starts
             .iter()
             .copied()
-            .take_while(|&start| start < low),
+            .take_while(|&recovered| recovered < offset),
     );
     recovered_starts.extend(
         region
             .recovered_starts
             .iter()
-            .map(|&start| start + offset)
-            .filter(|&start| start >= low && start < new_high),
+            .map(|&recovered| recovered + offset),
     );
-    for &start in &previous.recovered_starts {
-        if start >= old_high {
-            recovered_starts.push(shift(TextRange::empty(start))?.start());
+    for &recovered in &previous.recovered_starts {
+        if usize::from(recovered) >= old_region_end {
+            recovered_starts.push(shift(TextRange::empty(recovered))?.start());
         }
     }
 
