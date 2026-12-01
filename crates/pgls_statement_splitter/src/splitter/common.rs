@@ -5,6 +5,7 @@ use super::{
     Splitter,
     ddl::{alter, create},
     dml::{cte, explain, query},
+    start::StatementStart,
 };
 
 #[derive(Debug)]
@@ -204,8 +205,13 @@ impl Splitter<'_> {
                     self.parenthesis()?;
                 }
                 // `BEGIN` on its own or with a transaction mode starts a transaction, otherwise
-                // a block.
+                // a block. Before a statement keyword, it's a transaction that misses its `;`:
+                // only `BEGIN ATOMIC` opens a block in SQL.
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11211
                 SyntaxKind::BEGIN_KW => match self.look_ahead() {
+                    next if StatementStart::of(next).is_some() => {
+                        self.advance()?;
+                    }
                     SyntaxKind::SEMICOLON
                     | SyntaxKind::TRANSACTION_KW
                     | SyntaxKind::WORK_KW

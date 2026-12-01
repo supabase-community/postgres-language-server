@@ -190,6 +190,11 @@ impl crate::SplitResult {
 }
 
 impl StatementStart {
+    /// The statement start of `kind`, if it's a keyword in [`STATEMENT_STARTS`].
+    pub(crate) fn of(kind: SyntaxKind) -> Option<&'static StatementStart> {
+        STATEMENT_STARTS.iter().find(|start| start.kind == kind)
+    }
+
     /// Whether the keyword continues the statement after the token `prev`, which follows
     /// `before`, or as the query after CTEs if `cte_query`.
     pub(crate) fn continues_after(
@@ -243,7 +248,7 @@ impl Splitter<'_> {
     /// makes it something else.
     pub(crate) fn statement_start(&self, within: &[SyntaxKind]) -> Option<&'static StatementStart> {
         let kind = self.current();
-        let start = STATEMENT_STARTS.iter().find(|start| start.kind == kind)?;
+        let start = StatementStart::of(kind)?;
         let vetoed = start
             .within
             .iter()

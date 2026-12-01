@@ -2207,6 +2207,16 @@ VALUES
         ]);
     }
 
+    /// `BEGIN` before a statement keyword is a transaction that misses its `;`.
+    #[test]
+    fn begin_without_semicolon() {
+        for next in ["select a from t", "alter table t add column b int"] {
+            Tester::from(format!("BEGIN\n{next}").as_str())
+                .expect_statements(vec!["BEGIN", next])
+                .assert_no_errors();
+        }
+    }
+
     #[test]
     fn on_commit_delete_rows() {
         assert_splits_like_psql(&[
