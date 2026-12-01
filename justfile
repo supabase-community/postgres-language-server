@@ -106,11 +106,12 @@ corpus:
 # cargo fuzz run --fuzz-dir fuzz -s none -a <target> <file>. The target is the host's: a prebuilt cargo-fuzz builds for its own (musl) otherwise.
 # lsp_sessions reads an editor session from its input, not SQL, and runs a few sessions a second, so it starts from its own corpus and new random sessions (fuzz/seeds/lsp_sessions), with inputs of any length.
 # Its coverage is the edges only: how often the server's threads run a piece of code depends on the timing, so the hit counts would keep adding inputs to its corpus.
+# lsp_messages runs a few hundred inputs a second, so it starts from a sample of the SQL seeds (fuzz/seeds/lsp_messages): all of them took its whole nightly time to replay.
 fuzz target seconds="300" *args:
 	cp Cargo.lock fuzz/Cargo.lock
 	env -u CC -u RUSTFLAGS cargo run --manifest-path fuzz/Cargo.toml --example seeds -- target/tmp/corpus
 	mkdir -p fuzz/corpus/{{target}}
-	cargo fuzz run --fuzz-dir fuzz -s none -a --target "$(rustc -vV | sed -n 's/^host: //p')" {{target}} fuzz/corpus/{{target}} {{ if target == "lsp_sessions" { "fuzz/seeds/lsp_sessions -- -len_control=0 -use_counters=0" } else { "fuzz/seeds/inputs crates/pgls_statement_splitter/tests/data --" } }} $(test -f fuzz/seeds/{{target}}.dict && echo -dict=fuzz/seeds/{{target}}.dict) -max_len=4096 -timeout=30 -max_total_time={{seconds}} {{args}}
+	cargo fuzz run --fuzz-dir fuzz -s none -a --target "$(rustc -vV | sed -n 's/^host: //p')" {{target}} fuzz/corpus/{{target}} {{ if target == "lsp_sessions" { "fuzz/seeds/lsp_sessions -- -len_control=0 -use_counters=0" } else if target == "lsp_messages" { "fuzz/seeds/lsp_messages --" } else { "fuzz/seeds/inputs crates/pgls_statement_splitter/tests/data --" } }} $(test -f fuzz/seeds/{{target}}.dict && echo -dict=fuzz/seeds/{{target}}.dict) -max_len=4096 -timeout=30 -max_total_time={{seconds}} {{args}}
 
 # Alias for `cargo clippy`, it runs clippy on the whole codebase
 lint:
