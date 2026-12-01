@@ -33,10 +33,14 @@ pub enum UncheckedProgram {
     /// `%s.select ''`, leaves a text that doesn't parse, which the splitter may cut at a statement
     /// keyword, like that `select`. The formatter then formats the rest on its own.
     UnreadablePlaceholder,
-    /// A named parameter right after a `$`, like psql's `$:b`, which the comparison converts to
-    /// `$$1`, a dollar quote that runs to the next `$$`. Whether the host's text starts one
-    /// depends on the value, which the formatter can't know: it may change what such a quote
-    /// would hold, like blank lines after the statement.
+    /// A named parameter right after a `$` that can open a dollar quote, like psql's `$:b`, which
+    /// the comparison converts to `$$1`, a dollar quote that runs to the next `$$`. Whether the
+    /// host's text starts one depends on the value, which the formatter can't know: it may change
+    /// what such a quote would hold, like blank lines after the statement. Only where a quote can
+    /// form: the `$` doesn't continue a name, like that of `x$:b`, and a `$` after the parameter
+    /// can close it.
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L287
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L333
     ParameterAfterDollar,
 }
 
@@ -120,11 +124,19 @@ impl TemplateFormat {
         };
         if converted {
             let lexed = pgls_lexer::lex(&rendered);
+            // `ident_cont` of scan.l: a `$` after one of these continues a name.
+            let continues_name =
+                |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii();
             let after_dollar = (0..lexed.len()).any(|index| {
+                let range = lexed.range(index);
                 lexed.kind(index) == pgls_lexer::SyntaxKind::NAMED_PARAM
                     && rendered
-                        .get(..usize::from(lexed.range(index).start()))
-                        .is_some_and(|before| before.ends_with('$'))
+                        .get(..usize::from(range.start()))
+                        .and_then(|before| before.strip_suffix('$'))
+                        .is_some_and(|before| !before.ends_with(continues_name))
+                    && rendered
+                        .get(usize::from(range.end())..)
+                        .is_some_and(|after| after.contains('$'))
             });
             if after_dollar {
                 return Err(UncheckedProgram::ParameterAfterDollar);
@@ -185,5 +197,19 @@ mod tests {
             Err(UncheckedProgram::ParameterAfterDollar)
         );
         assert_eq!(format.changed_program("select :b, $1", None), Ok(None));
+    }
+
+    /// A `$` that continues a name, like that of `x$:b`, opens no quote, so the program is
+    /// checked. Without a `$` after the parameter, the converted `$$1` isn't closed, and the
+    /// converted program doesn't parse.
+    #[test]
+    fn a_parameter_after_a_dollar_that_opens_no_quote_is_checked() {
+        let format = TemplateFormat::new(Template::None);
+        for sql in ["select x$:b from t", "select x$:b, $$a$$"] {
+            assert!(
+                format.changed_program(sql, None).is_ok(),
+                "{sql} isn't checked"
+            );
+        }
     }
 }
