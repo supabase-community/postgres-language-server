@@ -84,6 +84,16 @@ pub(crate) fn is_array(c: &Catalog, id: &TypeId) -> Decision<bool> {
     }
 }
 
+/// Port of [`type_is_array_domain`]: whether the type is an array or a domain over one.
+///
+/// [`type_is_array_domain`]: https://github.com/postgres/postgres/blob/REL_18_6/src/include/utils/lsyscache.h#L220
+pub(crate) fn is_array_domain(c: &Catalog, id: &TypeId) -> Decision<bool> {
+    match base_type(c, id) {
+        Decision::Known(base) => is_array(c, &base),
+        Decision::Unknown => Decision::Unknown,
+    }
+}
+
 /// Port of [`get_element_type`]: the element type of a true array type.
 ///
 /// [`get_element_type`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/cache/lsyscache.c#L3061

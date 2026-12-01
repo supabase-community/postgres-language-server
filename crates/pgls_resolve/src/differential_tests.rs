@@ -23,6 +23,7 @@ use pgls_catalog::{Catalog, CatalogBase, Snapshot};
 const SETUP: &str = "
 create type mood as enum ('happy', 'sad');
 create domain posint as int check (value > 0);
+create domain int_list as int[];
 create type pair as (a int, b text);
 create table items (
     id int8 primary key, name text not null, price numeric, qty int4, tags text[],
@@ -288,6 +289,11 @@ const CASES: &[(&str, Expect)] = &[
     ),
     // Functional notation for fields of a composite column
     ("select a(p), b(items.p) from items", Accept),
+    // A domain over an array is no `anynonarray`.
+    (
+        "select array_agg(null::int_list), null || null::int_list",
+        Accept,
+    ),
     ("select length(1)", Detect("42883", Kind::Function)),
     ("select upper(1)", Detect("42883", Kind::Function)),
     (
