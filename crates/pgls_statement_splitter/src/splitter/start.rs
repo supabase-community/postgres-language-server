@@ -39,16 +39,16 @@ const PRIVILEGE: &[SyntaxKind] = &[
     SyntaxKind::COMMA,
 ];
 
-/// The event of a rule, `ON INSERT`, or a trigger, `BEFORE INSERT OR UPDATE OF c` or `INSTEAD OF
-/// INSERT`; a `MERGE` action, `WHEN MATCHED THEN UPDATE`; a lock, `FOR NO KEY UPDATE` or `LOCK t
-/// IN SHARE UPDATE EXCLUSIVE MODE`.
+/// The event of a rule, `ON INSERT`, or a trigger, `BEFORE INSERT` or `INSTEAD OF INSERT`; a
+/// `MERGE` action, `WHEN MATCHED THEN UPDATE`; a lock, `FOR NO KEY UPDATE` or `LOCK t IN SHARE
+/// UPDATE EXCLUSIVE MODE`. After the `OR` of `BEFORE INSERT OR UPDATE`, the keyword is an
+/// operand, see [`Splitter::at_operand`]: `OR` is also a column label, as in `SELECT x OR`.
 ///
 /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12469
 const DML_EVENT: &[SyntaxKind] = &[
     SyntaxKind::ON_KW,
     SyntaxKind::BEFORE_KW,
     SyntaxKind::AFTER_KW,
-    SyntaxKind::OR_KW,
     SyntaxKind::OF_KW,
     SyntaxKind::THEN_KW,
     SyntaxKind::KEY_KW,
@@ -190,11 +190,50 @@ impl crate::SplitResult {
 }
 
 impl StatementStart {
-    /// Whether the keyword continues the statement after the token `prev`, or as the query after
-    /// CTEs if `cte_query`.
-    pub(crate) fn continues_after(&self, prev: Option<SyntaxKind>, cte_query: bool) -> bool {
-        prev.is_some_and(|prev| self.after.iter().any(|tokens| tokens.contains(&prev)))
-            || (self.query && cte_query)
+    /// Whether the keyword continues the statement after the token `prev`, which follows
+    /// `before`, or as the query after CTEs if `cte_query`.
+    pub(crate) fn continues_after(
+        &self,
+        prev: Option<SyntaxKind>,
+        before: Option<SyntaxKind>,
+        cte_query: bool,
+    ) -> bool {
+        prev.is_some_and(|prev| {
+            self.after.iter().any(|tokens| tokens.contains(&prev))
+                && !Self::ends_statement(prev, before)
+        }) || (self.query && cte_query)
+    }
+
+    /// Whether `prev`, a token of the `after` lists, ends the statement where it follows
+    /// `before`, so that a statement keyword after it starts one:
+    /// - `ON` as the value of a setting, `SET geqo = on` or `SET geqo TO on`, rather than the
+    ///   event of a rule or a foreign key, `AS ON SELECT` or `ON UPDATE CASCADE`;
+    /// - `ALL` and `DISTINCT` other than in a set operation, `UNION ALL SELECT`, e.g. `CLOSE ALL`
+    ///   or `NULLS DISTINCT`;
+    /// - `KEY` other than in a lock, `FOR NO KEY UPDATE`, e.g. a column in `GROUP BY key`;
+    /// - `SHARE` other than in a lock mode, `IN SHARE UPDATE EXCLUSIVE MODE`, e.g. `FOR SHARE`;
+    /// - `OF` other than in a trigger, `INSTEAD OF INSERT`, e.g. `ALTER TABLE t NOT OF`.
+    ///
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L1828
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12989
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L13554
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12469
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L6070
+    fn ends_statement(prev: SyntaxKind, before: Option<SyntaxKind>) -> bool {
+        match prev {
+            SyntaxKind::ON_KW => matches!(
+                before,
+                Some(SyntaxKind::EQ | SyntaxKind::TO_KW | SyntaxKind::COMMA)
+            ),
+            SyntaxKind::ALL_KW | SyntaxKind::DISTINCT_KW => !matches!(
+                before,
+                Some(SyntaxKind::UNION_KW | SyntaxKind::INTERSECT_KW | SyntaxKind::EXCEPT_KW)
+            ),
+            SyntaxKind::KEY_KW => before != Some(SyntaxKind::NO_KW),
+            SyntaxKind::SHARE_KW => before != Some(SyntaxKind::IN_KW),
+            SyntaxKind::OF_KW => before != Some(SyntaxKind::INSTEAD_KW),
+            _ => false,
+        }
     }
 }
 
