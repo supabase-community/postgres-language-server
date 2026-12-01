@@ -22,6 +22,10 @@ pub struct SplitResult {
     lex_errors: usize,
     /// The ranges of the COPY data blocks, which [`split_edited`] doesn't split on their own.
     copy_data: Vec<TextRange>,
+    /// The starts of the statements that the recovery cut out of a longer range of the first
+    /// pass, at a blank line or a statement keyword, ordered. Whether and where the recovery cuts
+    /// depends on the whole range, so [`split_edited`] doesn't split a part of it on its own.
+    recovered_starts: Vec<TextSize>,
 }
 
 /// Splits `sql` into the ranges of the statements it contains.
@@ -62,7 +66,9 @@ pub fn split(sql: &str) -> SplitResult {
         lex_errors: errors.len(),
         errors,
         copy_data: lexed.copy_data().collect(),
+        recovered_starts: Vec::new(),
     };
+    let coarse_starts: Vec<TextSize> = coarse.ranges.iter().map(|range| range.start()).collect();
 
     for range in coarse.ranges {
         let contains_blank_line = blank_lines.as_mut().is_some_and(|blank_lines| {
@@ -135,10 +141,28 @@ pub fn split(sql: &str) -> SplitResult {
         );
     }
 
+    // Both are ordered, so one pass finds the statements that don't start a range of the first
+    // pass.
+    let mut coarse_starts = coarse_starts.into_iter().peekable();
+    result.recovered_starts = result
+        .ranges
+        .iter()
+        .map(|range| range.start())
+        .filter(|&start| {
+            while coarse_starts.next_if(|&coarse| coarse < start).is_some() {}
+            coarse_starts.peek() != Some(&start)
+        })
+        .collect();
     result
 }
 
 impl SplitResult {
+    /// Whether the statement that starts at `start` was cut out of a longer range of the first
+    /// pass, see [`SplitResult::recovered_starts`].
+    fn is_recovered(&self, start: TextSize) -> bool {
+        self.recovered_starts.binary_search(&start).is_ok()
+    }
+
     /// Splits `range` of `sql` at the statement keywords it holds back, e.g. the `update` after
     /// `where`, if PostgreSQL can't parse the range as a whole but a statement that starts at
     /// one of them: that is what a `;` missing before it looks like, as when a statement is
@@ -206,7 +230,8 @@ pub fn split_edited(old: &str, previous: &SplitResult, new: &str) -> SplitResult
 /// 1. Find the change: the text between the common prefix and the common suffix of `old` and
 ///    `new`. Give up if it touches a quote, a comment or a psql command.
 /// 2. Pick the region: the statements of `previous` that the change touches, plus
-///    [`EDIT_CONTEXT_STATEMENTS`] on each side, and split that part of `new` alone.
+///    [`EDIT_CONTEXT_STATEMENTS`] on each side and the rest of the ranges of the first pass they
+///    were cut out of, and split that part of `new` alone.
 /// 3. Check that the context statements come out of the region as before, with the same errors.
 ///    If they don't, the change reaches beyond the region, or the region's start isn't a
 ///    statement start, or their errors depend on the text before the region.
@@ -247,8 +272,23 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
     // fewer at the start or the end of the file.
     let touched = ranges.partition_point(|range| range.end() < prefix_size);
     let after = ranges.partition_point(|range| range.start() < old_end_size);
-    let first = touched.saturating_sub(EDIT_CONTEXT_STATEMENTS);
-    let last = (after + EDIT_CONTEXT_STATEMENTS).min(ranges.len());
+    let mut first = touched.saturating_sub(EDIT_CONTEXT_STATEMENTS);
+    let mut last = (after + EDIT_CONTEXT_STATEMENTS).min(ranges.len());
+    // The region starts and ends between ranges of the first pass in `old`: the recovery cuts a
+    // range by all of its text, so the statements cut out of one, and their errors, depend on
+    // the text on both sides of an edge of the region inside it. `select select- a comment with
+    // x` is one range cut into three, and `with x` is an incomplete WITH only in it.
+    let recovered = |index: usize| {
+        ranges
+            .get(index)
+            .is_some_and(|range| previous.is_recovered(range.start()))
+    };
+    while first > 0 && recovered(first) {
+        first -= 1;
+    }
+    while last < ranges.len() && recovered(last) {
+        last += 1;
+    }
 
     // The region in `new`: from the start of statement `first` to the end of statement
     // `last - 1`, moved by the change in length because it lies after the change. With no
@@ -296,6 +336,38 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
 
     // `split` returns ranges relative to the region; `+ offset` makes them offsets into `new`.
     let region = split(&new[start..new_region_end]);
+    // The same in `new`: if the recovery cut the last statement of the region out of a longer
+    // range, the range can run on after the region, unless it starts after the change where a
+    // range started in `old`, since the text from there on is the same.
+    if last < ranges.len()
+        && region
+            .ranges
+            .last()
+            .is_some_and(|range| region.is_recovered(range.start()))
+    {
+        let last_range_start = region
+            .ranges
+            .iter()
+            .rev()
+            .find(|range| !region.is_recovered(range.start()))
+            .map(|range| usize::from(range.start()) + start);
+        let starts_range_in_old = |new_start: usize| {
+            let old_start = (new_start + old.len())
+                .checked_sub(new.len())
+                .and_then(to_size);
+            old_start.is_some_and(|old_start| {
+                ranges
+                    .binary_search_by_key(&old_start, |range| range.start())
+                    .is_ok()
+                    && !previous.is_recovered(old_start)
+            })
+        };
+        if !last_range_start
+            .is_some_and(|range_start| range_start >= new_end && starts_range_in_old(range_start))
+        {
+            return None;
+        }
+    }
     let region_ranges: Vec<TextRange> = region.ranges.iter().map(|range| *range + offset).collect();
 
     // Step 3: the statements before and after the change come out as before, so the region
@@ -428,6 +500,28 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
     let lex_errors = errors.len();
     errors.extend(place(old_split, region_split)?);
 
+    // The same for the recovered statements: those of the region that start in `low..new_high`.
+    let mut recovered_starts = Vec::with_capacity(previous.recovered_starts.len());
+    recovered_starts.extend(
+        previous
+            .recovered_starts
+            .iter()
+            .copied()
+            .take_while(|&start| start < low),
+    );
+    recovered_starts.extend(
+        region
+            .recovered_starts
+            .iter()
+            .map(|&start| start + offset)
+            .filter(|&start| start >= low && start < new_high),
+    );
+    for &start in &previous.recovered_starts {
+        if start >= old_high {
+            recovered_starts.push(shift(TextRange::empty(start))?.start());
+        }
+    }
+
     // None of the COPY data is in the region.
     let copy_data = previous
         .copy_data
@@ -446,6 +540,7 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
         errors,
         lex_errors,
         copy_data,
+        recovered_starts,
     })
 }
 
@@ -2238,6 +2333,26 @@ VALUES
         let previous = split(old);
         let new = format!("{old}\n");
         assert_eq!(split_edited(old, &previous, &new), split(&new));
+    }
+
+    /// The statements after the region can be cut out of a range of the first pass that starts
+    /// in the region, and get their errors from all of it: `with x` is an incomplete WITH in
+    /// `select select- a comment with x`, but not on its own.
+    #[test]
+    fn split_edited_keeps_ranges_of_the_first_pass_whole() {
+        for (old, new) in [
+            (
+                "-- a comment\nselect select- a comment with x\n",
+                "-- a calter table t add column c text;\nnt with x\nselect select- a comment with x\n",
+            ),
+            (
+                "select * from t;\r\nselect select- a comment with x\n",
+                "select * from t;\r)select select- a comment with x\n",
+            ),
+        ] {
+            let previous = split(old);
+            assert_eq!(split_edited(old, &previous, new), split(new), "{new}");
+        }
     }
 
     #[test]
