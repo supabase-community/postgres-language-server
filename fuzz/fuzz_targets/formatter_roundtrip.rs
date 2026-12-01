@@ -29,6 +29,8 @@ static SPLITTER_CUT: Skip =
     Skip::new("file or template: the splitter cuts the rendered text where Postgres doesn't");
 static UNREADABLE_PLACEHOLDER: Skip =
     Skip::new("template: the analysis can't read a placeholder (#1425)");
+static PARAMETER_AFTER_DOLLAR: Skip =
+    Skip::new("file or template: a parameter right after `$` may start a dollar quote");
 static SKIPS: Skips = Skips::new(
     "formatter_roundtrip",
     &[
@@ -37,6 +39,7 @@ static SKIPS: Skips = Skips::new(
         &COMMENT_LAYOUT_CYCLE,
         &SPLITTER_CUT,
         &UNREADABLE_PLACEHOLDER,
+        &PARAMETER_AFTER_DOLLAR,
     ],
 );
 
@@ -50,6 +53,7 @@ fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
     let skip = |unchecked| match unchecked {
         UncheckedProgram::SplitterCut => SPLITTER_CUT.count(),
         UncheckedProgram::UnreadablePlaceholder => UNREADABLE_PLACEHOLDER.count(),
+        UncheckedProgram::ParameterAfterDollar => PARAMETER_AFTER_DOLLAR.count(),
     };
     if sql.contains(['%', '{']) {
         for (template, format) in [
