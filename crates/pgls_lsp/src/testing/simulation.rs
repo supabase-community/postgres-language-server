@@ -111,8 +111,9 @@ const NOTIFICATIONS_BUFFERED_MAX: usize = 1024;
 
 /// The statements the texts are made of: valid and broken ones, multi-byte characters, `\r\n`,
 /// COPY data. Its rows read as statements once the `\.` no longer ends them, so that an edit after
-/// the `\.` can start or end the data of a COPY more than two statements before it. The two-edit
-/// search of the splitter (`tests/split_edited.rs`) edits them too.
+/// the `\.` can start or end the data of a COPY more than two statements before it. `with x` is
+/// an incomplete WITH after `-select`, but not after `select`, so its errors depend on the text
+/// before it. The two-edit search of the splitter (`tests/split_edited.rs`) edits them too.
 pub const STATEMENTS: &[&str] = &[
     "select 1;\n",
     "select a, b from t where a = 1;\n",
@@ -132,6 +133,7 @@ pub const STATEMENTS: &[&str] = &[
     "select\n  1\n;\n",
     "select relname from pg_class where relkind = 'r';\n",
     "copy t from stdin;\n1\tx\nselect 1;\nselect 2;\n\\.\n",
+    "-select with x\n",
 ];
 
 /// What edits insert: pieces of statements, multi-byte characters, line breaks.

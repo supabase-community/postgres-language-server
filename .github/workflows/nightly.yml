@@ -182,7 +182,7 @@ jobs:
         run: cargo test --release -p pgls_lsp --test split_edited -- --ignored --exact two_edits --nocapture
         env:
           SPLIT_SEARCH_SEED: ${{ github.run_id }}
-          SPLIT_SEARCH_DOCUMENTS: 5832
+          SPLIT_SEARCH_DOCUMENTS: 6859
 
   # Runs each target of fuzz/ for its seconds with debug assertions, seeded from the regression SQL
   # and the corpus sources, and with AddressSanitizer in libpg_query and the tree-sitter grammar
