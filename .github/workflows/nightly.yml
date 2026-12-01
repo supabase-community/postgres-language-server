@@ -184,6 +184,41 @@ jobs:
           SPLIT_SEARCH_SEED: ${{ github.run_id }}
           SPLIT_SEARCH_DOCUMENTS: 5832
 
+  # Calls every operator and function of `pg_catalog` with each kind of argument and compares the
+  # findings and the inferred types with what Postgres describes
+  # (crates/pgls_resolve/src/differential_tests.rs), on every supported major. The pull requests
+  # call every 25th.
+  generated-calls:
+    name: Generated Calls (Postgres ${{ matrix.postgres }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [15, 16, 17, 18]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install toolchain
+        uses: moonrepo/setup-rust@v1
+        with:
+          cache-base: main
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Setup Postgres
+        uses: ./.github/actions/setup-postgres
+        with:
+          postgres-version: ${{ matrix.postgres }}
+      - name: Setup tree-sitter
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.25.9
+      - name: Build
+        run: cargo test -p pgls_resolve --lib --no-run
+      - name: Check
+        run: cargo test -p pgls_resolve --lib -- --ignored --exact differential_tests::all_generated_calls_agree_with_postgres --nocapture
+
   # Runs each target of fuzz/ for its seconds with debug assertions, seeded from the regression SQL
   # and the corpus sources, and with AddressSanitizer in libpg_query and the tree-sitter grammar
   # (fuzz/asan-cc). The corpus a run finds is kept in the Actions cache for the next one; a crash
