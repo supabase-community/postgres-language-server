@@ -12,10 +12,15 @@
 //! an action picks its document by index modulo the open ones, and is skipped if there is none.
 //!
 //! The server runs in process on a multi-threaded runtime, with short debounces and backoffs, on
-//! the real clock. Its notifications are read after every action, in the order the server sent
-//! them, and checked:
-//! - every request answers within [`REQUEST_TIMEOUT`], with a result or, if it was cancelled or
-//!   out of range, an error;
+//! the real clock. The client talks to it through tower-lsp's transport over in-memory pipes, as
+//! an editor does over stdio: it sends its messages without waiting for their handlers, and the
+//! transport handles up to four at once, so a later message can overtake an earlier one that
+//! waits. The client pauses before it reads the server's messages as the schedule says, like a
+//! slow editor, so the pipe fills and the server's writes wait. The server's messages are read
+//! after every action, in the order the server sent them, and checked:
+//! - every request answers within [`REQUEST_TIMEOUT`], with a result for the text the client had
+//!   when it sent the request or, if it was cancelled or out of range, an error, or
+//!   `ContentModified` if the client changed or closed the document since;
 //! - nothing panics, counted with a panic hook, including the panics the server catches;
 //! - every range and position of a response, and of the published diagnostics, is valid in the
 //!   client's text of the version it is for, with lines split as LSP splits them;
@@ -23,10 +28,10 @@
 //!   for a document after the server published its close.
 //!
 //! At the end, and at the session's [`Action::Settle`]s, the database is repaired and the
-//! backoffs expire, and the session waits until the server is idle ([`Server::wait_until_idle`]).
-//! Then the server published the close of every document the client closed, and the last
-//! diagnostics of every open document are for its current version and equal those of a fresh
-//! server that opens the current texts.
+//! backoffs expire, every request answers, and the session waits until the server is idle
+//! ([`Activity::wait_until_idle`]). Then the last diagnostics of every closed document cleared
+//! them, and the last diagnostics of every open document are for its current version and equal
+//! those of a fresh server that opens the current texts.
 //!
 //! The database faults use the real test database: a closed port refuses the connection, a role
 //! that may not read `pg_proc` fails the snapshot with 42501, and `pg_terminate_backend` kills
@@ -39,16 +44,13 @@
     reason = "a test fails on unexpected data, and the session's indices are taken modulo the lengths"
 )]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
 use arbitrary::Unstructured;
-use futures::StreamExt;
-use futures::channel::mpsc::{Receiver, channel};
 use pgls_configuration::database::PartialDatabaseConfiguration;
 use pgls_configuration::{Merge, PartialConfiguration};
 use pgls_fs::MemoryFileSystem;
@@ -57,22 +59,29 @@ use pgls_workspace::workspace::server::{BackoffDurations, WorkspaceServer};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, FileFailurePersistence, TestCaseError, TestRunner};
+use serde::Serialize;
 use serde_json::{Value, from_value, json};
 use sqlx::postgres::{PgConnectOptions, PgConnection};
 use sqlx::{Connection as _, Executor, PgPool};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
-use tower_lsp_server::jsonrpc::ErrorCode;
+use tower_lsp_server::jsonrpc::{self, ErrorCode, Id, Response};
 use tower_lsp_server::ls_types::{
     CodeActionContext, CodeActionOrCommand, CodeActionParams, CompletionParams, CompletionResponse,
-    CompletionTextEdit, Diagnostic, DidSaveTextDocumentParams, DocumentFormattingParams,
-    FormattingOptions, Hover, HoverParams, InlayHint, InlayHintParams, PartialResultParams,
-    Position, PublishDiagnosticsParams, Range, SemanticTokensParams, SemanticTokensRangeParams,
-    SemanticTokensRangeResult, SemanticTokensResult, TextDocumentContentChangeEvent,
-    TextDocumentIdentifier, TextDocumentPositionParams, TextEdit, Uri, WorkDoneProgressParams,
+    CompletionTextEdit, Diagnostic, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
+    DocumentFormattingParams, FileChangeType, FileEvent, FormattingOptions, Hover, HoverParams,
+    InlayHint, InlayHintParams, PartialResultParams, Position, PublishDiagnosticsParams, Range,
+    SemanticTokensParams, SemanticTokensRangeParams, SemanticTokensRangeResult,
+    SemanticTokensResult, TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
+    TextDocumentPositionParams, TextEdit, Uri, VersionedTextDocumentIdentifier,
+    WorkDoneProgressParams,
 };
 
-use super::{Client, Server, ServerNotification};
-use crate::{DebounceDurations, Schedule, ServerFactory};
+use super::Server;
+use crate::activity::AwaitPoint;
+use crate::{Activity, DebounceDurations, Schedule, ServerFactory};
 
 /// The longest session.
 const ACTIONS_MAX: usize = 60;
@@ -104,10 +113,21 @@ const BACKOFF: BackoffDurations = BackoffDurations {
 /// The longest wait of a session.
 const WAIT_MILLIS_MAX: u64 = 50;
 
-/// The notifications a session reads after each action at most. The server publishes the
+/// The server's messages a session reads after each action at most. The server publishes the
 /// diagnostics of every document at most a few times per action, so this is never reached;
-/// a full channel would block the server until the session reads it.
-const NOTIFICATIONS_BUFFERED_MAX: usize = 1024;
+/// a full channel would stop the client's reading until the session reads it.
+const MESSAGES_BUFFERED_MAX: usize = 1024;
+
+/// The bytes the pipe from the server to the client buffers. A client that pauses its reading
+/// fills it with a message or two, and then the server's writes wait, as a slow editor's do.
+const SERVER_PIPE_BYTES: usize = 1024;
+
+/// The bytes the pipe from the client to the server buffers, more than a session sends, so that
+/// the client never waits for the server to read.
+const CLIENT_PIPE_BYTES: usize = 1 << 20;
+
+/// The bytes the client reads at once at most.
+const READ_BYTES: usize = 64 * 1024;
 
 /// The statements the texts are made of: valid and broken ones, multi-byte characters, `\r\n`,
 /// COPY data.
@@ -464,13 +484,15 @@ enum Action {
     Close {
         document: usize,
     },
-    /// A request at the character `at`, or after the end of the text.
+    /// A request at the character `at`, or after the end of the text. Unless the client waits for
+    /// its response, the next actions overtake it.
     Request {
         document: usize,
         request: RequestKind,
         at: usize,
         out_of_range: bool,
         cancel: bool,
+        wait: bool,
     },
     Wait {
         millis: u64,
@@ -579,6 +601,7 @@ impl Action {
                 // Empty data reads as `true`, so the rare case is the negation.
                 out_of_range: !u.ratio(9, 10)?,
                 cancel: !u.ratio(4, 5)?,
+                wait: u.ratio(1, 2)?,
             },
             7 => Action::Wait {
                 millis: u.int_in_range(0..=WAIT_MILLIS_MAX - 1)?,
@@ -748,6 +771,9 @@ impl Overrides {
 
 /// An open document, as the client sees it.
 struct ClientDocument {
+    /// The version the client opened the document with. The versions continue over the times a
+    /// document is open, so that the client can tell which time diagnostics are for.
+    opened_version: i32,
     /// The text of every version since the document was opened, by version. `None` if the
     /// client doesn't know it: after an edit out of range.
     texts: Vec<Option<ClientText>>,
@@ -756,15 +782,23 @@ struct ClientDocument {
 }
 
 impl ClientDocument {
-    fn new(text: String) -> Self {
+    fn new(opened_version: i32, text: String) -> Self {
         Self {
+            opened_version,
             texts: vec![Some(ClientText(text))],
             published: None,
         }
     }
 
     fn version(&self) -> i32 {
-        i32::try_from(self.texts.len() - 1).unwrap()
+        self.opened_version + i32::try_from(self.texts.len() - 1).unwrap()
+    }
+
+    /// The text of `version`, if the document had it while it was open this time.
+    fn text_of(&self, version: i32) -> Option<&Option<ClientText>> {
+        usize::try_from(version.checked_sub(self.opened_version)?)
+            .ok()
+            .and_then(|version| self.texts.get(version))
     }
 
     fn text(&self) -> &ClientText {
@@ -784,13 +818,7 @@ impl ClientDocument {
                 "the diagnostics of version {version} of document {index} came after those of version {published}"
             );
         }
-        let text = usize::try_from(version)
-            .ok()
-            .and_then(|version| self.texts.get(version))
-            .unwrap_or_else(|| {
-                panic!("diagnostics of version {version} of document {index}, which it never had")
-            });
-        if let Some(text) = text {
+        if let Some(Some(text)) = self.text_of(version) {
             for diagnostic in &diagnostics {
                 text.check(
                     diagnostic.range,
@@ -821,7 +849,8 @@ impl ClientDocument {
 ///
 /// The server's notifications are read after the client acted, so they can be about an earlier
 /// time the document was open. The server publishes empty diagnostics without a version when it
-/// closes a document, which ends that time.
+/// closes a document, which ends that time. A close that a reopen overtook publishes nothing, and
+/// the diagnostics of the reopened document end the times before.
 #[derive(Default)]
 struct DocumentSlot {
     /// The times the document was open that the server may still publish diagnostics for, oldest
@@ -829,6 +858,10 @@ struct DocumentSlot {
     opened: VecDeque<ClientDocument>,
     /// Whether the last of `opened` is open.
     is_open: bool,
+    /// The version the client opens the document with next.
+    next_version: i32,
+    /// Whether the last diagnostics the server published for the document were a close's.
+    cleared: bool,
 }
 
 impl DocumentSlot {
@@ -853,30 +886,53 @@ impl DocumentSlot {
                     "the server closed document {index}, which is open or closed already"
                 );
                 self.opened.pop_front();
+                self.cleared = true;
             }
             Some(version) => {
-                let Some(document) = self.opened.front_mut() else {
-                    panic!("diagnostics of the closed document {index}: {params:?}");
+                let Some(time) = self
+                    .opened
+                    .iter()
+                    .position(|document| document.text_of(version).is_some())
+                else {
+                    panic!(
+                        "diagnostics of version {version} of document {index}, which is closed or which it never had: {params:?}"
+                    );
                 };
-                document.check_published(index, version, params.diagnostics);
+                self.opened.drain(..time);
+                self.opened[0].check_published(index, version, params.diagnostics);
+                self.cleared = false;
             }
         }
     }
 }
 
-/// A language server and the client that talks to it.
+/// A language server behind tower-lsp's transport, and the client that talks to it through
+/// in-memory pipes, as an editor does over stdio.
 struct Connection {
-    server: Server,
-    notifications: Receiver<ServerNotification>,
-    client: JoinHandle<Result<()>>,
-    /// The diagnostics read from `notifications`.
+    /// The client's end of the pipe to the server, shared with `reader`, which answers the
+    /// server's requests.
+    writer: Arc<Mutex<DuplexStream>>,
+    /// The server's responses and notifications that `reader` read, in the order it read them.
+    messages: mpsc::Receiver<Value>,
+    /// The messages that arrived while the client waited for a response, see
+    /// [`Connection::request`].
+    received: VecDeque<Value>,
+    reader: JoinHandle<()>,
+    server: JoinHandle<()>,
+    /// What the server is doing.
+    activity: Activity,
+    /// The notifications sent to the server's handlers, see [`Activity::wait_until_idle`].
+    notifications_sent: u64,
+    /// The id of the last request.
+    request_id: i64,
+    /// The diagnostics read from `messages`.
     diagnostics_received: u64,
 }
 
 impl Connection {
     /// Starts a server on the current runtime with short debounces and backoffs, connected to
     /// `database` or with the database connection disabled, delayed as `schedule` says, and sets
-    /// `overrides`.
+    /// `overrides`. The client pauses its reading as `schedule` says, too.
     async fn start(
         database: Option<&TestDatabase>,
         overrides: Overrides,
@@ -911,66 +967,235 @@ impl Connection {
                 .into_owned(),
             serde_json::to_string_pretty(&configuration).unwrap(),
         );
-        let (service, socket) = factory
-            .create_with_fs(None, DynRef::Owned(Box::new(fs)))
-            .into_inner();
-        let (stream, sink) = socket.split();
-        let (sender, notifications) = channel(NOTIFICATIONS_BUFFERED_MAX);
-        let client = tokio::spawn(Client::run(stream, sink, sender));
-        let mut server = Server::with_timeout(service, REQUEST_TIMEOUT);
-        server.initialize().await.unwrap();
-        server.initialized().await.unwrap();
-        server.load_configuration().await.unwrap();
+        let server = factory.create_with_fs(None, DynRef::Owned(Box::new(fs)));
+        let activity = server.activity();
+        let (writer, server_input) = tokio::io::duplex(CLIENT_PIPE_BYTES);
+        let (server_output, reader) = tokio::io::duplex(SERVER_PIPE_BYTES);
+        let server = tokio::spawn(server.accept(server_input, server_output));
+        let writer = Arc::new(Mutex::new(writer));
+        let (sender, messages) = mpsc::channel(MESSAGES_BUFFERED_MAX);
+        let reader = tokio::spawn(Self::read(
+            reader,
+            Arc::clone(&writer),
+            activity.clone(),
+            sender,
+        ));
         let mut connection = Self {
+            writer,
+            messages,
+            received: VecDeque::new(),
+            reader,
             server,
-            notifications,
-            client,
+            activity,
+            notifications_sent: 0,
+            request_id: 0,
             diagnostics_received: 0,
         };
+        connection
+            .request(
+                "initialize",
+                json!({ "rootUri": Server::uri(""), "capabilities": {} }),
+            )
+            .await;
+        connection.notify("initialized", json!({})).await;
+        connection
+            .notify(
+                "workspace/didChangeConfiguration",
+                json!({ "settings": null }),
+            )
+            .await;
         connection.set_overrides(overrides, database).await;
         connection
     }
 
-    async fn set_overrides(&mut self, overrides: Overrides, database: Option<&TestDatabase>) {
-        self.server
-            .set_configuration_overrides(overrides.params(database))
+    /// Reads the server's messages from `pipe`, answers the server's requests on `writer` as
+    /// [`super::Client::run`] does, and sends the other messages to `messages`. Before every read,
+    /// it pauses as the schedule of `activity` says.
+    async fn read(
+        mut pipe: DuplexStream,
+        writer: Arc<Mutex<DuplexStream>>,
+        activity: Activity,
+        messages: mpsc::Sender<Value>,
+    ) {
+        let mut buffer = Vec::new();
+        let mut chunk = vec![0; READ_BYTES];
+        loop {
+            while let Some(message) = Self::take_message(&mut buffer) {
+                let method = message.get("method").and_then(Value::as_str);
+                let Some(id) = message.get("id").filter(|_| method.is_some()) else {
+                    if messages.send(message).await.is_err() {
+                        return;
+                    }
+                    continue;
+                };
+                let response = if matches!(
+                    method,
+                    Some("workspace/inlayHint/refresh" | "workspace/semanticTokens/refresh")
+                ) {
+                    json!({ "jsonrpc": "2.0", "id": id, "result": null })
+                } else {
+                    json!({ "jsonrpc": "2.0", "id": id, "error": jsonrpc::Error::method_not_found() })
+                };
+                Self::write(&writer, &response).await;
+            }
+            activity.pause(AwaitPoint::Read).await;
+            let read = pipe.read(&mut chunk).await.unwrap();
+            if read == 0 {
+                return;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    /// Takes the first message off `buffer`, once all of it arrived.
+    fn take_message(buffer: &mut Vec<u8>) -> Option<Value> {
+        let header_end = buffer.windows(4).position(|window| window == b"\r\n\r\n")?;
+        let length: usize = std::str::from_utf8(&buffer[..header_end])
+            .unwrap()
+            .strip_prefix("Content-Length: ")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let end = header_end + 4 + length;
+        if buffer.len() < end {
+            return None;
+        }
+        let message = serde_json::from_slice(&buffer[header_end + 4..end]).unwrap();
+        buffer.drain(..end);
+        Some(message)
+    }
+
+    /// Writes `message` to the server, framed as the transport reads it.
+    async fn write(writer: &Mutex<DuplexStream>, message: &Value) {
+        let body = message.to_string();
+        let frame = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+        writer
+            .lock()
+            .await
+            .write_all(frame.as_bytes())
             .await
             .unwrap();
     }
 
-    /// The diagnostics the server published that arrived.
-    fn try_next_diagnostics(&mut self) -> Option<PublishDiagnosticsParams> {
-        while let Ok(Some(notification)) = self.notifications.try_next() {
-            if let ServerNotification::PublishDiagnostics(params) = notification {
-                self.diagnostics_received += 1;
-                return Some(params);
-            }
+    /// Sends a notification, without waiting for its handler.
+    async fn notify(&mut self, method: &str, params: impl Serialize) {
+        // tower-lsp handles the protocol's `$/` notifications itself.
+        if !method.starts_with("$/") {
+            self.notifications_sent += 1;
         }
-        None
+        let message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+        Self::write(&self.writer, &message).await;
     }
 
-    /// Waits until the server is idle, and returns the diagnostics it published that haven't
-    /// been read yet.
-    async fn idle_diagnostics(&mut self) -> Vec<PublishDiagnosticsParams> {
-        let progress = self.server.wait_until_idle(IDLE_TIMEOUT).await.unwrap();
-        let mut published = Vec::new();
-        while self.diagnostics_received < progress.diagnostics_published {
-            let notification = tokio::time::timeout(IDLE_TIMEOUT, self.notifications.next())
+    /// Sends a request, without waiting for its response, and returns its id.
+    async fn send_request(&mut self, method: &str, params: impl Serialize) -> i64 {
+        self.request_id += 1;
+        let message =
+            json!({ "jsonrpc": "2.0", "id": self.request_id, "method": method, "params": params });
+        Self::write(&self.writer, &message).await;
+        self.request_id
+    }
+
+    /// Sends a request and returns its result. The messages that arrive before its response
+    /// wait in `received`.
+    async fn request(&mut self, method: &str, params: impl Serialize) -> Value {
+        let id = self.send_request(method, params).await;
+        loop {
+            let message = self
+                .receive(REQUEST_TIMEOUT)
                 .await
-                .expect("the published diagnostics arrive")
-                .expect("the server keeps the connection");
-            if let ServerNotification::PublishDiagnostics(params) = notification {
-                self.diagnostics_received += 1;
-                published.push(params);
+                .unwrap_or_else(|| panic!("{method} didn't answer within {REQUEST_TIMEOUT:?}"));
+            if message.get("id") == Some(&json!(id)) {
+                let (_, result) = from_value::<Response>(message).unwrap().into_parts();
+                return result.unwrap_or_else(|error| panic!("{method} failed: {error:?}"));
             }
+            self.received.push_back(message);
         }
-        published
     }
 
-    async fn stop(mut self) {
-        self.server.shutdown().await.unwrap();
-        self.client.abort();
+    async fn set_overrides(&mut self, overrides: Overrides, database: Option<&TestDatabase>) {
+        self.request(
+            "pgls/set_configuration_overrides",
+            overrides.params(database),
+        )
+        .await;
     }
+
+    /// The diagnostics that `message` publishes, if it is a `textDocument/publishDiagnostics`.
+    fn diagnostics(message: &Value) -> Option<PublishDiagnosticsParams> {
+        (message.get("method")?.as_str()? == "textDocument/publishDiagnostics")
+            .then(|| from_value(message["params"].clone()).unwrap())
+    }
+
+    /// The next message of the server from `messages`, waiting at most `timeout`.
+    async fn receive(&mut self, timeout: Duration) -> Option<Value> {
+        let message = tokio::time::timeout(timeout, self.messages.recv())
+            .await
+            .ok()?
+            .expect("the client reads until the server stops");
+        if Self::diagnostics(&message).is_some() {
+            self.diagnostics_received += 1;
+        }
+        Some(message)
+    }
+
+    /// The next message of the server, waiting at most `timeout`.
+    async fn next(&mut self, timeout: Duration) -> Option<Value> {
+        match self.received.pop_front() {
+            Some(message) => Some(message),
+            None => self.receive(timeout).await,
+        }
+    }
+
+    /// The next message of the server that arrived.
+    async fn try_next(&mut self) -> Option<Value> {
+        self.next(Duration::ZERO).await
+    }
+
+    /// Waits until the server is idle, and returns the messages the client hasn't read yet,
+    /// with every diagnostics the server published. The transport writes responses and
+    /// notifications from two queues, so a response can overtake diagnostics: they are counted
+    /// instead.
+    async fn idle_messages(&mut self) -> Vec<Value> {
+        let progress = self
+            .activity
+            .wait_until_idle(self.notifications_sent, IDLE_TIMEOUT)
+            .await
+            .unwrap();
+        let mut messages: Vec<Value> = self.received.drain(..).collect();
+        while self.diagnostics_received < progress.diagnostics_published {
+            let message = self
+                .receive(IDLE_TIMEOUT)
+                .await
+                .expect("the published diagnostics arrive");
+            messages.push(message);
+        }
+        messages
+    }
+
+    /// Shuts the server down, and waits until the transport stopped.
+    async fn stop(mut self) {
+        self.request("shutdown", Value::Null).await;
+        Self::write(&self.writer, &json!({ "jsonrpc": "2.0", "method": "exit" })).await;
+        tokio::time::timeout(IDLE_TIMEOUT, self.server)
+            .await
+            .expect("the server stops after exit")
+            .unwrap();
+        self.reader.abort();
+    }
+}
+
+/// A request that the client sent and whose response it hasn't read yet.
+#[derive(Debug)]
+struct PendingRequest {
+    request: RequestKind,
+    /// The document of the request, and its version and text when the client sent it.
+    index: usize,
+    version: i32,
+    text: ClientText,
+    position: Position,
+    out_of_range: bool,
+    cancel: bool,
 }
 
 /// A session: the server and the client's documents.
@@ -980,6 +1205,8 @@ pub struct Simulation {
     uris: [Uri; DOCUMENTS],
     documents: [DocumentSlot; DOCUMENTS],
     overrides: Overrides,
+    /// The requests in flight, by id.
+    requests: HashMap<i64, PendingRequest>,
     /// The panics before the session started.
     panics: usize,
 }
@@ -1080,6 +1307,7 @@ impl Simulation {
             uris: std::array::from_fn(|index| Server::uri(&format!("simulation/{index}.sql"))),
             documents: Default::default(),
             overrides: Overrides::default(),
+            requests: HashMap::new(),
             panics: PANICS.load(Ordering::SeqCst),
         }
     }
@@ -1098,10 +1326,32 @@ impl Simulation {
 
     async fn change(&mut self, index: usize, version: i32, change: TextDocumentContentChangeEvent) {
         self.connection
-            .server
-            .change_named_document(self.uris[index].clone(), version, vec![change])
-            .await
-            .unwrap();
+            .notify(
+                "textDocument/didChange",
+                DidChangeTextDocumentParams {
+                    text_document: VersionedTextDocumentIdentifier {
+                        uri: self.uris[index].clone(),
+                        version,
+                    },
+                    content_changes: vec![change],
+                },
+            )
+            .await;
+    }
+
+    /// Tells the server that the configuration file changed.
+    async fn reload_configuration(&mut self) {
+        self.connection
+            .notify(
+                "workspace/didChangeWatchedFiles",
+                DidChangeWatchedFilesParams {
+                    changes: vec![FileEvent {
+                        uri: Server::uri("postgres-language-server.jsonc"),
+                        typ: FileChangeType::CHANGED,
+                    }],
+                },
+            )
+            .await;
     }
 
     async fn act(&mut self, action: Action) {
@@ -1111,13 +1361,22 @@ impl Simulation {
                 if self.documents[index].is_open {
                     return;
                 }
+                let version = self.documents[index].next_version;
                 self.connection
-                    .server
-                    .open_named_document(&text, self.uris[index].clone(), "sql")
-                    .await
-                    .unwrap();
+                    .notify(
+                        "textDocument/didOpen",
+                        DidOpenTextDocumentParams {
+                            text_document: TextDocumentItem {
+                                uri: self.uris[index].clone(),
+                                language_id: "sql".to_string(),
+                                version,
+                                text: text.clone(),
+                            },
+                        },
+                    )
+                    .await;
                 let slot = &mut self.documents[index];
-                slot.opened.push_back(ClientDocument::new(text));
+                slot.opened.push_back(ClientDocument::new(version, text));
                 slot.is_open = true;
             }
             Action::Edit {
@@ -1193,7 +1452,6 @@ impl Simulation {
                     return;
                 };
                 self.connection
-                    .server
                     .notify(
                         "textDocument/didSave",
                         DidSaveTextDocumentParams {
@@ -1203,19 +1461,25 @@ impl Simulation {
                             text: None,
                         },
                     )
-                    .await
-                    .unwrap();
+                    .await;
             }
             Action::Close { document } => {
                 let Some(index) = self.pick(document) else {
                     return;
                 };
                 self.connection
-                    .server
-                    .close_named_document(self.uris[index].clone())
-                    .await
-                    .unwrap();
-                self.documents[index].is_open = false;
+                    .notify(
+                        "textDocument/didClose",
+                        DidCloseTextDocumentParams {
+                            text_document: TextDocumentIdentifier {
+                                uri: self.uris[index].clone(),
+                            },
+                        },
+                    )
+                    .await;
+                let slot = &mut self.documents[index];
+                slot.next_version = slot.open().unwrap().version() + 1;
+                slot.is_open = false;
             }
             Action::Request {
                 document,
@@ -1223,6 +1487,7 @@ impl Simulation {
                 at,
                 out_of_range,
                 cancel,
+                wait,
             } => {
                 let Some(index) = self.pick(document) else {
                     return;
@@ -1235,26 +1500,29 @@ impl Simulation {
                 } else {
                     text.position(text.byte_offset(at % (text.char_count() + 1)))
                 };
-                let id = request.method();
-                let response = self
+                let id = self
                     .connection
-                    .server
-                    .send_request(id, id, request.params(uri.clone(), position, end))
-                    .await
-                    .unwrap();
+                    .send_request(request.method(), request.params(uri, position, end))
+                    .await;
                 if cancel {
-                    self.connection.server.cancel_request(id).await.unwrap();
+                    self.connection
+                        .notify("$/cancelRequest", json!({ "id": id }))
+                        .await;
                 }
-                let response = response
-                    .await
-                    .unwrap_or_else(|err| panic!("{id} at {position:?}: {err:#}"))
-                    .unwrap_or_else(|| panic!("{id} got no response"));
-                match response.into_parts().1 {
-                    Ok(result) => request.check(result, &text, &uri),
-                    Err(error) => assert!(
-                        out_of_range || (cancel && error.code == ErrorCode::RequestCancelled),
-                        "{id} at {position:?} failed: {error:?}"
-                    ),
+                let version = self.documents[index].open().unwrap().version();
+                let pending = PendingRequest {
+                    request,
+                    index,
+                    version,
+                    text,
+                    position,
+                    out_of_range,
+                    cancel,
+                };
+                self.requests.insert(id, pending);
+                if wait {
+                    self.receive_until(|requests| !requests.contains_key(&id))
+                        .await;
                 }
             }
             Action::Wait { millis } => {
@@ -1266,13 +1534,7 @@ impl Simulation {
                     .set_overrides(self.overrides, self.database.as_ref())
                     .await;
             }
-            Action::ReloadConfiguration => {
-                self.connection
-                    .server
-                    .change_watched_configuration_file()
-                    .await
-                    .unwrap();
-            }
+            Action::ReloadConfiguration => self.reload_configuration().await,
             Action::SetDatabase(fault) => {
                 self.overrides.database = fault;
                 self.connection
@@ -1286,8 +1548,64 @@ impl Simulation {
             }
             Action::Settle => self.settle().await,
         }
-        while let Some(params) = self.connection.try_next_diagnostics() {
+        while let Some(message) = self.connection.try_next().await {
+            self.receive(message);
+        }
+    }
+
+    /// Checks a message of the server: diagnostics or a response.
+    fn receive(&mut self, message: Value) {
+        if let Some(params) = Connection::diagnostics(&message) {
             self.check_published(params);
+        } else if message.get("method").is_none() {
+            self.check_response(from_value(message).unwrap());
+        }
+    }
+
+    /// Reads the server's messages until `done`, at most [`REQUEST_TIMEOUT`] for each.
+    async fn receive_until(&mut self, done: impl Fn(&HashMap<i64, PendingRequest>) -> bool) {
+        while !done(&self.requests) {
+            let Some(message) = self.connection.next(REQUEST_TIMEOUT).await else {
+                panic!(
+                    "requests didn't answer within {REQUEST_TIMEOUT:?}: {:#?}",
+                    self.requests
+                );
+            };
+            self.receive(message);
+        }
+    }
+
+    /// Checks the response to a request. Its result is for the text the client had when it sent
+    /// the request. If the client changed or closed the document since, the server may answer
+    /// `ContentModified` instead.
+    fn check_response(&mut self, response: Response) {
+        let (id, result) = response.into_parts();
+        let pending = match &id {
+            Id::Number(id) => self.requests.remove(id),
+            _ => None,
+        };
+        let Some(pending) = pending else {
+            panic!("a response to no request in flight: {id:?}");
+        };
+        let method = pending.request.method();
+        match result {
+            Ok(result) => pending
+                .request
+                .check(result, &pending.text, &self.uris[pending.index]),
+            Err(error) => {
+                let changed = self.documents[pending.index]
+                    .open()
+                    .is_none_or(|document| document.version() != pending.version);
+                assert!(
+                    pending.out_of_range
+                        || (pending.cancel && error.code == ErrorCode::RequestCancelled)
+                        || (changed && error.code == ErrorCode::ContentModified),
+                    "{method} at {:?} of version {} of document {} failed: {error:?}",
+                    pending.position,
+                    pending.version,
+                    pending.index
+                );
+            }
         }
     }
 
@@ -1306,11 +1624,12 @@ impl Simulation {
         self.connection.stop().await;
     }
 
-    /// Repairs the database, waits until the server is idle, and checks that it published the
-    /// close of every document the client closed, and that the last diagnostics of every open
-    /// document are for its current version and equal those of a fresh server that opens the
-    /// current texts. A session settles at its end, and also in between, so that a wrong result
-    /// is caught before a later action replaces it.
+    /// Repairs the database, reads the responses to every request in flight, waits until the
+    /// server is idle, and checks that the last diagnostics of every closed document cleared
+    /// them, and that the last diagnostics of every open document are for its current version
+    /// and equal those of a fresh server that opens the current texts. A session settles at its
+    /// end, and also in between, so that a wrong result is caught before a later action replaces
+    /// it.
     async fn settle(&mut self) {
         if self.database.is_some() {
             self.overrides.database = DatabaseFault::None;
@@ -1320,14 +1639,11 @@ impl Simulation {
             // The backoffs of the failures so far expire, and the reload checks every document
             // against the database again.
             tokio::time::sleep(BACKOFF.max * 2).await;
-            self.connection
-                .server
-                .change_watched_configuration_file()
-                .await
-                .unwrap();
+            self.reload_configuration().await;
         }
-        for params in self.connection.idle_diagnostics().await {
-            self.check_published(params);
+        self.receive_until(HashMap::is_empty).await;
+        for message in self.connection.idle_messages().await {
+            self.receive(message);
         }
 
         // The fresh server is the reference, without delays.
@@ -1335,14 +1651,25 @@ impl Simulation {
         for (index, slot) in self.documents.iter().enumerate() {
             if let Some(document) = slot.open() {
                 fresh
-                    .server
-                    .open_named_document(&document.text().0, self.uris[index].clone(), "sql")
-                    .await
-                    .unwrap();
+                    .notify(
+                        "textDocument/didOpen",
+                        DidOpenTextDocumentParams {
+                            text_document: TextDocumentItem {
+                                uri: self.uris[index].clone(),
+                                language_id: "sql".to_string(),
+                                version: document.version(),
+                                text: document.text().0.clone(),
+                            },
+                        },
+                    )
+                    .await;
             }
         }
         let mut expected: [Option<Vec<Diagnostic>>; DOCUMENTS] = Default::default();
-        for params in fresh.idle_diagnostics().await {
+        for message in fresh.idle_messages().await {
+            let Some(params) = Connection::diagnostics(&message) else {
+                continue;
+            };
             if let Some(index) = self.uris.iter().position(|uri| *uri == params.uri) {
                 expected[index] = Some(params.diagnostics);
             }
@@ -1350,12 +1677,11 @@ impl Simulation {
         fresh.stop().await;
 
         for (index, slot) in self.documents.iter().enumerate() {
-            assert_eq!(
-                slot.opened.len(),
-                usize::from(slot.is_open),
-                "the server didn't publish every close of document {index}"
-            );
             let Some(document) = slot.open() else {
+                assert!(
+                    slot.next_version == 0 || slot.cleared,
+                    "the server didn't clear the diagnostics of the closed document {index}"
+                );
                 continue;
             };
             let version = document.version();
