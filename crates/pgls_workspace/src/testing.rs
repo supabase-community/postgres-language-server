@@ -33,6 +33,11 @@ pub enum UncheckedProgram {
     /// `%s.select ''`, leaves a text that doesn't parse, which the splitter may cut at a statement
     /// keyword, like that `select`. The formatter then formats the rest on its own.
     UnreadablePlaceholder,
+    /// A named parameter right after a `$`, like psql's `$:b`, which the comparison converts to
+    /// `$$1`, a dollar quote that runs to the next `$$`. Whether the host's text starts one
+    /// depends on the value, which the formatter can't know: it may change what such a quote
+    /// would hold, like blank lines after the statement.
+    ParameterAfterDollar,
 }
 
 /// A workspace that formats the files of a template syntax like `format` does.
@@ -113,6 +118,18 @@ impl TemplateFormat {
         let Some(expected) = NormalizedStatements::of(&program(&rendered)) else {
             return Ok(None);
         };
+        if converted {
+            let lexed = pgls_lexer::lex(&rendered);
+            let after_dollar = (0..lexed.len()).any(|index| {
+                lexed.kind(index) == pgls_lexer::SyntaxKind::NAMED_PARAM
+                    && rendered
+                        .get(..usize::from(lexed.range(index).start()))
+                        .is_some_and(|before| before.ends_with('$'))
+            });
+            if after_dollar {
+                return Err(UncheckedProgram::ParameterAfterDollar);
+            }
+        }
         let statements =
             pgls_query::parse(&program(&rendered)).map_or(0, |parsed| parsed.stmts().len());
         if pgls_statement_splitter::split(&rendered).ranges.len() != statements {
@@ -151,5 +168,22 @@ impl TemplateFormat {
             })
             .expect("formatting")
             .formatted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `$:b` is `$$1` once converted, a dollar quote to the next `$$`, so the blank lines after
+    /// the statement are in it. Found by the `formatter_roundtrip` fuzz target.
+    #[test]
+    fn a_parameter_right_after_a_dollar_is_unchecked() {
+        let format = TemplateFormat::new(Template::None);
+        assert_eq!(
+            format.changed_program("create function b()return $:b\n\n\n--$$", None),
+            Err(UncheckedProgram::ParameterAfterDollar)
+        );
+        assert_eq!(format.changed_program("select :b, $1", None), Ok(None));
     }
 }
