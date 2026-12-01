@@ -104,8 +104,9 @@ static STATEMENT_STARTS: &[StatementStart] = &[
         kind: SyntaxKind::WITH_KW,
         query: false,
         after: &[EMBEDDED_QUERY],
-        // The query of `INSERT INTO`, and a clause of `ALTER`, e.g. `ALTER ROLE r WITH ...`.
-        within: &[SyntaxKind::INSERT_KW, SyntaxKind::ALTER_KW],
+        // The query of `INSERT INTO`. A clause of `ALTER`, e.g. `ALTER ROLE r WITH ...`, is no
+        // CTE, see [`Splitter::at_cte`].
+        within: &[SyntaxKind::INSERT_KW],
     },
     StatementStart {
         kind: SyntaxKind::SELECT_KW,
@@ -166,8 +167,12 @@ static STATEMENT_STARTS: &[StatementStart] = &[
             SyntaxKind::REVOKE_KW,
             SyntaxKind::FOR_KW,
         ]],
-        // A clause of `ALTER`, e.g. `ALTER TABLE t ALTER COLUMN c ...`.
-        within: &[SyntaxKind::ALTER_KW],
+        // A clause of `ALTER TABLE`, `ALTER [COLUMN] c ...`, follows the table's name or a `,`,
+        // where the statement before it is unfinished or needs an operand, so it continues the
+        // statement, see [`Splitter::after_unfinished_statement`] and [`Splitter::at_operand`].
+        // After a finished `ALTER` statement, `ALTER` starts one.
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L2426
+        within: &[],
     },
 ];
 
@@ -222,7 +227,7 @@ impl Splitter<'_> {
                 (SyntaxKind::UPDATE_KW, next) => next != SyntaxKind::ONLY_KW && !is_col_id(next),
                 (SyntaxKind::ALTER_KW, next) => !ALTER_OBJECTS.contains(&next),
                 // Part of a clause, e.g. `WITH ORDINALITY`, `WITH CHECK` or `WITH TIME ZONE`.
-                (SyntaxKind::WITH_KW, _) => !self.at_cte(),
+                (SyntaxKind::WITH_KW, _) => !self.at_cte(!within.contains(&SyntaxKind::ALTER_KW)),
                 _ => false,
             };
         (!vetoed).then_some(start)
@@ -249,23 +254,25 @@ impl Splitter<'_> {
 
     /// Whether the `WITH` at the current token starts common table expressions, rather than
     /// being part of a clause like `COPY ... WITH (...)`, `DECLARE ... WITH HOLD` or `WITH NO
-    /// DATA`. A CTE is `WITH RECURSIVE`, `WITH name (` or `WITH name AS [NOT] MATERIALIZED (`. The
-    /// end of the text counts as a match, so a half-written CTE still starts a statement. Looks
-    /// at most three tokens ahead.
+    /// DATA`. A CTE is `WITH RECURSIVE`, `WITH name (` or `WITH name AS [NOT] MATERIALIZED (`. If
+    /// `end_matches`, the end of the text counts as a match, so a half-written CTE still starts a
+    /// statement; not in an `ALTER`, where a name after `WITH` can end the statement, e.g.
+    /// `ALTER ROLE r WITH LOGIN` or `ALTER TEXT SEARCH CONFIGURATION c ALTER MAPPING FOR word
+    /// WITH simple`. Looks at most three tokens ahead.
     ///
     /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L13040
-    fn at_cte(&self) -> bool {
+    fn at_cte(&self, end_matches: bool) -> bool {
         match self.nth(1) {
-            SyntaxKind::RECURSIVE_KW | SyntaxKind::EOF => true,
+            SyntaxKind::RECURSIVE_KW => true,
+            SyntaxKind::EOF => end_matches,
             name if is_col_id(name) => match self.nth(2) {
-                SyntaxKind::L_PAREN | SyntaxKind::EOF => true,
-                SyntaxKind::AS_KW => matches!(
-                    self.nth(3),
-                    SyntaxKind::L_PAREN
-                        | SyntaxKind::NOT_KW
-                        | SyntaxKind::MATERIALIZED_KW
-                        | SyntaxKind::EOF
-                ),
+                SyntaxKind::L_PAREN => true,
+                SyntaxKind::EOF => end_matches,
+                SyntaxKind::AS_KW => match self.nth(3) {
+                    SyntaxKind::L_PAREN | SyntaxKind::NOT_KW | SyntaxKind::MATERIALIZED_KW => true,
+                    SyntaxKind::EOF => end_matches,
+                    _ => false,
+                },
                 _ => false,
             },
             _ => false,
