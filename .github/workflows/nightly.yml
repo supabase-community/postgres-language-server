@@ -194,6 +194,13 @@ jobs:
     needs: corpus-sources
     runs-on: ubuntu-22.04
     timeout-minutes: 60
+    # AddressSanitizer keeps the stack of every allocation and free, 30 frames by default, and
+    # never frees one. The formatter's recursion makes most of them unique, so formatter_roundtrip
+    # grew past libFuzzer's 2 GB limit: 1.6 GB after replaying the seeds, 2.4 GB after 840 s, with
+    # 0.5 GB of heap. With 8 frames it stays at 0.7 GB, and a report still shows where in the C code
+    # the memory was allocated and freed; rerunning the crash locally shows the whole stack.
+    env:
+      ASAN_OPTIONS: malloc_context_size=8
     strategy:
       fail-fast: false
       # 40 minutes in all. lexer_vs_scan and lsp_messages found nothing in 24 local rounds, so most
