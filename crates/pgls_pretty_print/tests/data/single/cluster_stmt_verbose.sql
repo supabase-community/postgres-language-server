@@ -1,0 +1,1 @@
+CLUSTER (VERBOSE) t USING i;

@@ -235,3 +235,21 @@ pub(crate) fn width_problems(
     }
     problems
 }
+
+/// The files of Postgres' regression suite of every recorded version the parser knows, with their
+/// major version. Newer versions may have syntax the parser doesn't know yet.
+pub(crate) fn regress_files() -> Vec<(u32, pgls_postgres_regress::File)> {
+    let parser_major = pgls_query::parse("select 1")
+        .expect("parse select 1")
+        .protobuf
+        .version as u32
+        / 10000;
+    pgls_postgres_regress::versions()
+        .into_iter()
+        .filter(|version| version.major <= parser_major)
+        .flat_map(|version| {
+            let major = version.major;
+            version.files().into_iter().map(move |file| (major, file))
+        })
+        .collect()
+}
