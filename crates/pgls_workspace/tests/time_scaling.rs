@@ -9,13 +9,13 @@
     reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
 )]
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use pgls_analyse::RuleCategories;
 use pgls_configuration::PartialConfiguration;
 use pgls_fs::PgLSPath;
 use pgls_templating::Template;
-use pgls_test_utils::scaling::LinearTime;
+use pgls_test_utils::scaling::{CpuTime, LinearTime};
 use pgls_workspace::{
     Workspace,
     features::{
@@ -62,7 +62,7 @@ fn formatting_a_file_takes_linear_time() {
             format!("formatting {template:?} `{first_line}`"),
             |repeats| {
                 let sql = unit.repeat(repeats);
-                let start = Instant::now();
+                let start = CpuTime::now();
                 let formatted = format.format(&sql, None);
                 let elapsed = start.elapsed();
                 assert_ne!(formatted, sql, "the file wasn't formatted");
@@ -78,7 +78,7 @@ fn formatting_a_file_takes_linear_time() {
 fn an_edit_takes_linear_time() {
     LinearTime::new("an edit, its diagnostics and semantic tokens", |repeats| {
         let file = EditedFile::open(&STATEMENTS.repeat(repeats));
-        let start = Instant::now();
+        let start = CpuTime::now();
         file.type_space_in_the_middle();
         start.elapsed()
     })

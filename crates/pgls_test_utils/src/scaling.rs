@@ -4,7 +4,8 @@
 //! power of two at which the fastest of `TIMED_RUNS` runs takes the calibrated minimum. With
 //! linear time, the larger input takes `SCALE` times as long, with quadratic `SCALE²`. The check
 //! allows `RATIO_MAX`, three times the linear ratio, and takes the fastest of `TIMED_RUNS` runs,
-//! so a noisy CI machine doesn't fail it, while a quadratic loop does.
+//! so a noisy CI machine doesn't fail it, while a quadratic loop does. The work is timed with
+//! [`CpuTime`], since a busy machine preempts the larger input more often.
 //!
 //! A quadratic part much cheaper than the work per repeat only shows on far larger inputs than
 //! the pull requests can afford, so the nightly run multiplies the calibrated minimum by
@@ -41,7 +42,7 @@ const TIMED_RUNS: usize = 3;
 pub struct LinearTime<F> {
     name: String,
     /// Runs the work once on the input of the given number of repeats, and returns how long the
-    /// work took, without building the input or anything else the work needs.
+    /// work took by [`CpuTime`], without building the input or anything else the work needs.
     run: F,
     calibrated_time_min: Duration,
 }
@@ -112,5 +113,59 @@ impl<F: FnMut(usize) -> Duration> LinearTime<F> {
             .map(|_| (self.run)(repeats))
             .min()
             .unwrap_or_default()
+    }
+}
+
+/// The CPU time of the current thread, which doesn't count the time the thread waits for a core.
+/// On a runner with more threads than cores, a run of the larger input waits for one more often
+/// than a run of the smaller, so the wall clock failed `LinearTime` on linear work, while a
+/// quadratic loop takes CPU time as well. Windows counts the time of a thread in ticks of about
+/// 15 ms, so it times with the wall clock.
+#[derive(Clone, Copy, Debug)]
+pub struct CpuTime {
+    #[cfg(unix)]
+    start: Duration,
+    #[cfg(not(unix))]
+    start: std::time::Instant,
+}
+
+#[cfg(unix)]
+impl CpuTime {
+    pub fn now() -> Self {
+        Self {
+            start: Self::thread_time(),
+        }
+    }
+
+    pub fn elapsed(self) -> Duration {
+        Self::thread_time().saturating_sub(self.start)
+    }
+
+    /// `CLOCK_THREAD_CPUTIME_ID`.
+    fn thread_time() -> Duration {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `time` is a valid `timespec` for the call to write to.
+        let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+        assert_eq!(result, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID) failed");
+        Duration::new(
+            u64::try_from(time.tv_sec).unwrap_or_default(),
+            u32::try_from(time.tv_nsec).unwrap_or_default(),
+        )
+    }
+}
+
+#[cfg(not(unix))]
+impl CpuTime {
+    pub fn now() -> Self {
+        Self {
+            start: std::time::Instant::now(),
+        }
+    }
+
+    pub fn elapsed(self) -> Duration {
+        self.start.elapsed()
     }
 }

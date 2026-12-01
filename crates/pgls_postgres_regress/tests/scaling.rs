@@ -9,10 +9,8 @@
     reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
 )]
 
-use std::time::Instant;
-
 use pgls_pretty_print::{FormatConfig, FormatStatementParams, format_statement};
-use pgls_test_utils::scaling::LinearTime;
+use pgls_test_utils::scaling::{CpuTime, LinearTime};
 
 /// The most bytes of the regression SQL in one repeat.
 const REGRESS_UNIT_BYTES_MAX: usize = 32 * 1024;
@@ -172,7 +170,7 @@ impl Workload {
     fn assert_linear(&self, component: Component) {
         LinearTime::new(format!("{component:?} on {}", self.name), |repeats| {
             let sql = (self.input)(repeats);
-            let start = Instant::now();
+            let start = CpuTime::now();
             component.run(&sql);
             start.elapsed()
         })
