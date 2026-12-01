@@ -103,8 +103,12 @@ impl EditedFile {
                 real_path: None,
             })
             .unwrap();
-        let configuration: PartialConfiguration =
-            serde_json::from_str(r#"{ "db": { "disableConnection": true } }"#).unwrap();
+        // Files of any size, for the nightly run's large inputs.
+        let configuration: PartialConfiguration = serde_json::from_str(&format!(
+            r#"{{ "db": {{ "disableConnection": true }}, "files": {{ "maxSize": {} }} }}"#,
+            u64::MAX
+        ))
+        .unwrap();
         workspace
             .update_settings(UpdateSettingsParams {
                 project_key,

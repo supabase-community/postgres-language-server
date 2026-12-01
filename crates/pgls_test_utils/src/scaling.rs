@@ -5,6 +5,10 @@
 //! linear time, the larger input takes `SCALE` times as long, with quadratic `SCALE²`. The check
 //! allows `RATIO_MAX`, three times the linear ratio, and takes the fastest of `TIMED_RUNS` runs,
 //! so a noisy CI machine doesn't fail it, while a quadratic loop does.
+//!
+//! A quadratic part much cheaper than the work per repeat only shows on far larger inputs than
+//! the pull requests can afford, so the nightly run multiplies the calibrated minimum by
+//! `SCALING_CALIBRATION_FACTOR`.
 
 use std::time::Duration;
 
@@ -17,6 +21,12 @@ const RATIO_MAX: f64 = 3.0 * SCALE as f64;
 /// How long a run of the first input takes at least by default, so that the timer and the noise
 /// don't dominate.
 const CALIBRATED_TIME_MIN: Duration = Duration::from_millis(3);
+
+/// The variable that multiplies the calibrated minimum, e.g. for a nightly run on larger inputs.
+const CALIBRATION_FACTOR_VAR: &str = "SCALING_CALIBRATION_FACTOR";
+
+/// The factor without the variable.
+const CALIBRATION_FACTOR_DEFAULT: u32 = 1;
 
 /// The most repeats the calibration tries; an input this large is linear in any case.
 const REPEATS_MAX: usize = 1 << 16;
@@ -52,11 +62,12 @@ impl<F: FnMut(usize) -> Duration> LinearTime<F> {
     /// Asserts that the work takes at most `RATIO_MAX` times as long on `SCALE` times the
     /// repeats.
     pub fn assert(mut self) {
+        let calibrated_time_min = self.calibrated_time_min * Self::calibration_factor();
         // The fastest of the timed runs calibrates: a single slow run would stop at an input so
         // small that the overhead and the noise dominate.
         let mut repeats = 1;
         let mut small = self.fastest(repeats);
-        while repeats < REPEATS_MAX && small < self.calibrated_time_min {
+        while repeats < REPEATS_MAX && small < calibrated_time_min {
             repeats *= 2;
             small = self.fastest(repeats);
         }
@@ -73,6 +84,16 @@ impl<F: FnMut(usize) -> Duration> LinearTime<F> {
              ({small:?} → {large:?}), at most {RATIO_MAX} is linear",
             self.name
         );
+    }
+
+    /// `CALIBRATION_FACTOR_VAR`, or `CALIBRATION_FACTOR_DEFAULT` without it.
+    fn calibration_factor() -> u32 {
+        match std::env::var(CALIBRATION_FACTOR_VAR) {
+            Ok(factor) => factor
+                .parse()
+                .unwrap_or_else(|_| panic!("{CALIBRATION_FACTOR_VAR} is not an integer: {factor}")),
+            Err(_) => CALIBRATION_FACTOR_DEFAULT,
+        }
     }
 
     /// The fastest of `TIMED_RUNS` runs with `repeats`.
