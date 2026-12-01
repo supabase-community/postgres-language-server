@@ -28,8 +28,11 @@ const CALIBRATION_FACTOR_VAR: &str = "SCALING_CALIBRATION_FACTOR";
 /// The factor without the variable.
 const CALIBRATION_FACTOR_DEFAULT: u32 = 1;
 
-/// The most repeats the calibration tries; an input this large is linear in any case.
-const REPEATS_MAX: usize = 1 << 16;
+/// The most repeats the calibration tries, which bounds the size of the input: `SCALE` times it
+/// is 32 MiB of a unit of one byte. Below it, even such cheap work reaches the default 3 ms in
+/// debug; with 65536, a long string literal for the formatter stopped at 0.8 ms, where a runner
+/// that preempts the larger input fails the check.
+const REPEATS_MAX: usize = 1 << 22;
 
 /// How many runs of each input are timed; the fastest counts.
 const TIMED_RUNS: usize = 3;
@@ -70,6 +73,13 @@ impl<F: FnMut(usize) -> Duration> LinearTime<F> {
         while repeats < REPEATS_MAX && small < calibrated_time_min {
             repeats *= 2;
             small = self.fastest(repeats);
+        }
+        if small < calibrated_time_min {
+            println!(
+                "{}: the calibration stops at {REPEATS_MAX} repeats, {small:?} instead of \
+                 {calibrated_time_min:?}",
+                self.name
+            );
         }
         let large = self.fastest(repeats * SCALE);
         let ratio = large.as_secs_f64() / small.as_secs_f64().max(f64::EPSILON);
