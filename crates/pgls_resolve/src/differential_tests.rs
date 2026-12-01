@@ -21,10 +21,10 @@ use pgls_query::protobuf;
 use sqlx::{Column, Executor, PgPool, Statement};
 
 use super::{FindingKind, ResolveParams, query_columns, resolve};
-use pgls_catalog::typing::{Type, TypeId};
+use pgls_catalog::typing::{Decision, Type, TypeId};
 use pgls_catalog::{
     Catalog, CatalogBase, Function, FunctionArgumentMode, OperatorKind, PostgresOperator,
-    PostgresType, ProcKind, Snapshot, TypeKind,
+    PostgresType, ProcKind, Snapshot, TypeKind, base_type,
 };
 
 const SETUP: &str = "
@@ -976,11 +976,15 @@ async fn check_cases(pool: &PgPool, setup: &str, cases: &[(&str, Expect)]) {
                             (Type::UnknownLiteral, Some(25)) => true,
                             // And an anonymous row as `record`.
                             (Type::Record(_), Some(2249)) => true,
-                            (Type::Named(TypeId::Snapshot(id)), Some(oid)) => {
-                                *id == i64::from(*oid)
-                            }
-                            // File-created types have no oid to compare with.
-                            (Type::Named(TypeId::File(_)), _) => true,
+                            // And a domain by its base type ([`SendRowDescriptionMessage`]).
+                            //
+                            // [`SendRowDescriptionMessage`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/common/printtup.c#L208
+                            (Type::Named(id), Some(oid)) => match base_type(catalog, id) {
+                                Decision::Known(TypeId::Snapshot(base)) => base == i64::from(*oid),
+                                // File-created types have no oid to compare with.
+                                Decision::Known(TypeId::File(_)) | Decision::Unknown => true,
+                            },
+                            (Type::Named(TypeId::File(_)), None) => true,
                             _ => false,
                         };
                         if !matches {
