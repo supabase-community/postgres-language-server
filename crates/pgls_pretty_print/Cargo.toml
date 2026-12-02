@@ -24,6 +24,8 @@ dir-test.workspace                = true
 insta.workspace                   = true
 pgls_postgres_regress.workspace   = true
 pgls_statement_splitter.workspace = true
+prost-reflect.workspace           = true
+protox.workspace                  = true
 rayon.workspace                   = true
 regex.workspace                   = true
 
