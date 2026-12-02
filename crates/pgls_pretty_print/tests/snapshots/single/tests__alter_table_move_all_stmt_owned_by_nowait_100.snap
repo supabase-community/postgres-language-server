@@ -1,0 +1,5 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/single/alter_table_move_all_stmt_owned_by_nowait.sql
+---
+alter table all in tablespace a owned by r, q set tablespace b nowait;

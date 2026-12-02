@@ -13,6 +13,8 @@
 //! The output columns that the resolver infers for the statements that return rows are compared
 //! with the types Postgres described for them, see [`output_types_agree_with_postgres`], and the
 //! catalog after each file with the objects of the database, see [`catalog_agrees_with_postgres`].
+//! Rewrites of those columns that keep their type in Postgres must keep it in the resolver too,
+//! see [`inferred_types_survive_rewrites`].
 
 #![allow(
     clippy::unwrap_used,
@@ -36,7 +38,7 @@ use pgls_catalog::{
 use pgls_console::StdDisplay;
 use pgls_diagnostics::{Diagnostic, PrintDiagnostic};
 use pgls_postgres_regress::{DatabaseObject, File, Verdict, Version};
-use pgls_query::NodeEnum;
+use pgls_query::{Node, NodeEnum, protobuf};
 use pgls_resolve::FunctionContext;
 use pgls_text_size::{TextRange, TextSize};
 use rayon::prelude::*;
@@ -598,6 +600,210 @@ impl OutputTypes {
             report.push('\n');
         }
         report
+    }
+}
+
+/// Rewrites each output column of the accepted `SELECT`s whose type the resolver infers, in ways
+/// that keep its type in Postgres, and checks that the resolver keeps it too, with no new finding:
+///
+/// - `coalesce(e)`: the common type of one input is its type, and `text` for an unknown literal
+///   ([`select_common_type`]);
+/// - `case when true then e end`: the same, except that a domain becomes its base type, as the
+///   implicit `else null` is one more input ([`transformCaseExpr`]);
+/// - `e::T`, with `T` the inferred type, unless it is a pseudo-type.
+///
+/// `(e)` is the same tree as `e`. The rewritten column keeps its name, which `ORDER BY` and
+/// `GROUP BY` may refer to.
+///
+/// [`select_common_type`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_coerce.c#L1345
+/// [`transformCaseExpr`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_expr.c#L1739
+#[test]
+fn inferred_types_survive_rewrites() {
+    let mut failures = Vec::new();
+    for version in pgls_postgres_regress::versions() {
+        let catalog = catalog(&version);
+        let files = version.files();
+        failures.par_extend(
+            files
+                .par_iter()
+                .flat_map_iter(|file| Rewrite::check(&catalog, file)),
+        );
+    }
+    assert!(
+        failures.is_empty(),
+        "{} rewrites changed or lost the inferred type, or added a finding:\n\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}
+
+/// The rewrites of [`inferred_types_survive_rewrites`].
+#[derive(Clone, Copy, Debug)]
+enum Rewrite {
+    Coalesce,
+    Case,
+    Cast,
+}
+
+impl Rewrite {
+    const ALL: [Rewrite; 3] = [Rewrite::Coalesce, Rewrite::Case, Rewrite::Cast];
+
+    /// `expr` rewritten, and the type Postgres gives it, if this rewrite applies to `ty`.
+    fn apply(self, catalog: &Catalog, expr: &Node, ty: &Type) -> Option<(Node, Type)> {
+        let boxed = Some(Box::new(expr.clone()));
+        let node = |node| Node { node: Some(node) };
+        let common = match ty {
+            Type::UnknownLiteral => catalog.builtin_type("text").map(Type::Named)?,
+            Type::Named(id) if matches!(self, Rewrite::Case) => {
+                match pgls_catalog::base_type(catalog, id) {
+                    Decision::Known(base) => Type::Named(base),
+                    Decision::Unknown => return None,
+                }
+            }
+            Type::Named(_) => ty.clone(),
+            Type::Record(_) => return None,
+        };
+        let rewritten = match self {
+            Rewrite::Coalesce => NodeEnum::CoalesceExpr(Box::new(protobuf::CoalesceExpr {
+                args: vec![expr.clone()],
+                location: -1,
+                ..Default::default()
+            })),
+            Rewrite::Case => {
+                let when = protobuf::CaseWhen {
+                    expr: Some(Box::new(node(NodeEnum::AConst(protobuf::AConst {
+                        isnull: false,
+                        location: -1,
+                        val: Some(protobuf::a_const::Val::Boolval(protobuf::Boolean {
+                            boolval: true,
+                        })),
+                    })))),
+                    result: boxed,
+                    location: -1,
+                    ..Default::default()
+                };
+                NodeEnum::CaseExpr(Box::new(protobuf::CaseExpr {
+                    args: vec![node(NodeEnum::CaseWhen(Box::new(when)))],
+                    location: -1,
+                    ..Default::default()
+                }))
+            }
+            Rewrite::Cast => {
+                let Type::Named(id) = ty else { return None };
+                let info = catalog.type_by_id(id).found()?;
+                if info.kind == Some(TypeKind::Pseudo) {
+                    return None;
+                }
+                let names = [info.schema, info.name]
+                    .into_iter()
+                    .map(|sval| node(NodeEnum::String(protobuf::String { sval })))
+                    .collect();
+                NodeEnum::TypeCast(Box::new(protobuf::TypeCast {
+                    arg: boxed,
+                    type_name: Some(protobuf::TypeName {
+                        names,
+                        typemod: -1,
+                        location: -1,
+                        ..Default::default()
+                    }),
+                    location: -1,
+                }))
+            }
+        };
+        Some((node(rewritten), common))
+    }
+
+    /// The rewrites of the accepted `SELECT`s of `file` that change the inferred type or add a
+    /// finding.
+    fn check(catalog: &Arc<CatalogBase>, file: &File) -> Vec<String> {
+        let mut failures = Vec::new();
+        Statements::accepted(file).walk(catalog, |stmt, file_context| {
+            if stmt.function.is_some() || stmt.has_identifier_parameters {
+                return;
+            }
+            let NodeEnum::SelectStmt(select) = &*stmt.root else {
+                return;
+            };
+            let resolution = file_context.resolution(stmt);
+            let Some(columns) = resolution.output.as_ref().and_then(|x| x.columns()) else {
+                return;
+            };
+            let values = select
+                .target_list
+                .iter()
+                .map(|target| match &target.node {
+                    Some(NodeEnum::ResTarget(target)) => target.val.as_deref(),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>();
+            // Without a `*`, each entry of the select list is one column.
+            let Some(values) = values.filter(|values| {
+                values.len() == columns.len()
+                    && values
+                        .iter()
+                        .all(|value| value.node.as_ref().is_some_and(|x| !x.is_star()))
+            }) else {
+                return;
+            };
+            let catalog = file_context.catalog();
+            for (position, (value, column)) in values.iter().zip(&columns).enumerate() {
+                let Some(ty) = &column.ty else { continue };
+                for rewrite in Rewrite::ALL {
+                    let Some((rewritten, expected)) = rewrite.apply(catalog, value, ty) else {
+                        continue;
+                    };
+                    let mut root = (*stmt.root).clone();
+                    let NodeEnum::SelectStmt(select) = &mut root else {
+                        continue;
+                    };
+                    if let Some(NodeEnum::ResTarget(target)) = select
+                        .target_list
+                        .get_mut(position)
+                        .and_then(|x| x.node.as_mut())
+                    {
+                        target.val = Some(Box::new(rewritten));
+                        target.name.clone_from(&column.name);
+                    }
+                    let after = pgls_resolve::resolve(pgls_resolve::ResolveParams {
+                        stmt: &root,
+                        catalog,
+                        search_path: file_context.session().search_path(),
+                        function: None,
+                        sql: None,
+                        collect_references: false,
+                        collect_lookups: false,
+                    });
+                    let inferred = after
+                        .output
+                        .as_ref()
+                        .and_then(|x| x.columns())
+                        .and_then(|columns| columns.into_iter().nth(position)?.ty);
+                    let changed = inferred.as_ref() != Some(&expected);
+                    let added = after.findings.len() > resolution.findings.len();
+                    if changed || added {
+                        let statement = file
+                            .statements
+                            .binary_search_by_key(&stmt.range.start(), |x| x.range.start())
+                            .ok()
+                            .and_then(|index| file.statements.get(index))
+                            .expect("an accepted statement is in the file");
+                        let (line, col) = file.line_col(statement);
+                        let findings = after
+                            .findings
+                            .iter()
+                            .map(|x| format!("{:?}", x.kind))
+                            .collect::<Vec<_>>();
+                        failures.push(format!(
+                            "{}.sql:{line}:{col}: {rewrite:?} of column {position}: {expected:?} \
+                             became {inferred:?}, findings {findings:?}\n  {}",
+                            file.name,
+                            truncate(&file.sql(statement).replace('\n', " "), 200)
+                        ));
+                    }
+                }
+            }
+        });
+        failures
     }
 }
 
