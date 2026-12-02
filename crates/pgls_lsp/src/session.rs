@@ -109,6 +109,10 @@ pub(crate) struct Session {
 
     documents: RwLock<FxHashMap<ls_types::Uri, Arc<Document>>>,
 
+    /// The document that the newest close of each URL removed, while that close waits to clear
+    /// its diagnostics, see [`Session::close_document`].
+    closing: Mutex<FxHashMap<ls_types::Uri, Arc<Document>>>,
+
     pub(crate) cancellation: Arc<Notify>,
 
     pub(crate) config_path: Option<PathBuf>,
@@ -285,6 +289,7 @@ impl Session {
             workspace,
             configuration_status: AtomicU8::new(ConfigurationStatus::Missing as u8),
             documents,
+            closing: Mutex::default(),
             fs,
             cancellation,
             config_path: None,
@@ -695,15 +700,31 @@ impl Session {
     pub(crate) async fn close_document(&self, url: ls_types::Uri) {
         // Forgotten before the close waits: the workspace closed the file already, so a request
         // that the transport handles meanwhile would take the document as current and fail. A
-        // diagnostics run that found it current before publishes before the clear below.
-        self.documents.write().remove(&url);
+        // diagnostics run that found it current before publishes before the clear below. Without
+        // a document, e.g. after a second didClose, a close cleared its diagnostics already.
+        let Some(closed) = self.documents.write().remove(&url) else {
+            return;
+        };
+        self.closing.lock().insert(url.clone(), Arc::clone(&closed));
         self.activity.pause(AwaitPoint::Close).await;
         let _publishing = self.publishing.lock().await;
         // The transport handles several messages at once, so a didOpen of `url` can overtake this
         // close while it waits. The reopened document keeps its diagnostics: its own run publishes
         // them, possibly before this close, and clearing them would leave the open document
-        // without any until the next edit.
-        if self.documents.read().contains_key(&url) {
+        // without any until the next edit. If the client closed it again meanwhile, that close
+        // clears them, and a clear of this one would come after the reopened document's
+        // diagnostics as a second one.
+        let newest = {
+            let mut closing = self.closing.lock();
+            let newest = closing
+                .get(&url)
+                .is_some_and(|newest| Arc::ptr_eq(newest, &closed));
+            if newest {
+                closing.remove(&url);
+            }
+            newest
+        };
+        if !newest || self.documents.read().contains_key(&url) {
             debug!(
                 "keeping the diagnostics of {}, which was opened again",
                 url.as_str()
