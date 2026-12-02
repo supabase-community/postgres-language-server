@@ -12,7 +12,7 @@
 //!   nothing of an open comes after its clear, and a clear comes once and only after the
 //!   publishes of earlier opens (I2); diagnostics are those of their version's text;
 //! - a request whose document is still current at its end read the text the client had when it
-//!   sent it (I9);
+//!   sent it (I9), and converts what it read with the line index of that text (I10);
 //! - whenever the server has nothing left to do, the client shows what a fresh session and
 //!   workspace publish for its texts (I5).
 
@@ -32,7 +32,7 @@ use arbitrary::Unstructured;
 use pgls_configuration::database::PartialDatabaseConfiguration;
 use pgls_configuration::{PartialConfiguration, PartialLinterConfiguration};
 use pgls_fs::PgLSPath;
-use pgls_line_index::{PositionEncoding, WideEncoding};
+use pgls_line_index::{LineIndex, PositionEncoding, WideEncoding};
 use pgls_workspace::Workspace;
 use pgls_workspace::workspace::server::WorkspaceServer;
 use pgls_workspace::workspace::{
@@ -43,6 +43,7 @@ use tower_lsp_server::ls_types::{self as lsp, PublishDiagnosticsParams, Uri};
 
 use super::Server;
 use super::simulation::{Action, ClientDocument, ClientText, DOCUMENTS, DocumentSlot, Session};
+use crate::documents::Document;
 use crate::session::{DebounceDurations, document_path};
 use crate::session_state::{Analyse, Effect, Event, SessionState, Write};
 
@@ -98,7 +99,7 @@ enum Message {
     Snapshot {
         request: usize,
     },
-    /// The `is_current` query at the end of a request.
+    /// The `is_current` query after a request read the workspace, before it converts what it read.
     IsCurrent {
         request: usize,
     },
@@ -122,7 +123,8 @@ enum Choice {
     Publish(usize),
     /// The debounce of a document expires.
     Fire(usize),
-    /// A request reads the workspace, and asks whether its document is still current.
+    /// A request reads the workspace, and asks whether its document is still current before it
+    /// converts what it read.
     Read(usize),
 }
 
@@ -135,13 +137,28 @@ struct Publish {
     diagnostics: Vec<lsp::Diagnostic>,
 }
 
-/// A request of the client: the text it had, the generation of the snapshot, and what it read.
+/// A request of the client: the text it had, its snapshot, and what it read.
 #[derive(Clone, Debug)]
 struct Request {
     doc: usize,
     text: Arc<str>,
-    generation: Option<u64>,
+    snapshot: Option<Document>,
     read: Option<Option<Arc<str>>>,
+}
+
+impl Request {
+    /// Converts what the request read, as `LSPServer::run_document_request` does once the
+    /// document is still current after the read: with the line index of the snapshot, which has
+    /// to be that of the text read (I10).
+    fn convert(&self) {
+        let (Some(snapshot), Some(Some(read))) = (&self.snapshot, &self.read) else {
+            return;
+        };
+        assert!(
+            *snapshot.line_index == LineIndex::new(read),
+            "I10: a request converted what it read of {read:?} with the line index of another text"
+        );
+    }
 }
 
 /// The workspaces that runs read: a live one that the steps change (random mode), and a scratch
@@ -350,7 +367,12 @@ impl World {
         let (mut runs, mut generations) = (Vec::new(), Vec::new());
         self.core.ids(&mut runs, &mut generations);
         runs.extend(self.runs.iter().map(|(analyse, _)| analyse.run));
-        generations.extend(self.requests.iter().flatten().filter_map(|r| r.generation));
+        generations.extend(
+            self.requests
+                .iter()
+                .flatten()
+                .filter_map(|r| r.snapshot.as_ref().map(|doc| doc.generation)),
+        );
         for ids in [&mut runs, &mut generations] {
             ids.sort_unstable();
             ids.dedup();
@@ -366,7 +388,10 @@ impl World {
             request
                 .as_ref()
                 .map(|r| {
-                    let generation = r.generation.map(|g| rank(&generations, g));
+                    let generation = r
+                        .snapshot
+                        .as_ref()
+                        .map(|d| rank(&generations, d.generation));
                     (r.doc, &r.text, generation, &r.read)
                 })
                 .hash(&mut state);
@@ -404,7 +429,7 @@ impl World {
             let Some(request) = request else {
                 continue;
             };
-            if request.generation.is_some() && request.read.is_none() {
+            if request.snapshot.is_some() && request.read.is_none() {
                 choices.push(Choice::Read(index));
             }
         }
@@ -474,7 +499,7 @@ impl World {
         self.requests.push(Some(Request {
             doc,
             text: self.client[doc].open().unwrap().text().0.as_str().into(),
-            generation: None,
+            snapshot: None,
             read: None,
         }));
         self.send(Message::Snapshot {
@@ -595,7 +620,7 @@ impl World {
                 let request = self.requests[request].as_mut().unwrap();
                 let snapshot = self.core.snapshot(&uri(request.doc));
                 assert!(snapshot.is_some(), "a request found its document closed");
-                request.generation = snapshot.map(|doc| doc.generation);
+                request.snapshot = snapshot;
                 return;
             }
             Message::IsCurrent { request } => {
@@ -604,7 +629,8 @@ impl World {
                     .core
                     .snapshot(&uri(request.doc))
                     .map(|doc| doc.generation);
-                if current == request.generation {
+                if current == request.snapshot.as_ref().map(|doc| doc.generation) {
+                    request.convert();
                     assert_eq!(
                         request.read.unwrap(),
                         Some(request.text),
