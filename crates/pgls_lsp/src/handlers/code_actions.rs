@@ -4,6 +4,7 @@ use crate::{
     adapters::{get_cursor_position, to_lsp},
     documents::Document,
     session::{Session, SessionHandle},
+    session_state::Event,
 };
 use anyhow::{Result, anyhow};
 use pgls_analyse::Applicability;
@@ -390,7 +391,7 @@ pub(crate) async fn execute_command(
              * Updating all diagnostics: the changes caused by the statement execution
              * might affect many files.
              */
-            session.update_all_diagnostics().await;
+            session.send(Event::Refresh.into()).await;
 
             let message_type = if result.error.is_some() {
                 MessageType::ERROR
@@ -425,7 +426,7 @@ pub(crate) async fn execute_command(
                     scope: SchemaCacheScope::All,
                 })?;
             // Everything that depends on the schema is out of date.
-            session.update_all_diagnostics().await;
+            session.send(Event::Refresh.into()).await;
 
             session
                 .client

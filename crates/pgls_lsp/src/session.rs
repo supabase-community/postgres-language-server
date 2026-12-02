@@ -165,11 +165,6 @@ pub(crate) struct Session {
     #[cfg(test)]
     max_running_transitions: std::sync::atomic::AtomicUsize,
 
-    /// Set when diagnostics, inlay hints or semantic tokens were computed while the database was
-    /// unreachable, so without it. The next diagnostics run that finds it reachable checks every
-    /// document again and asks the client to request inlay hints and semantic tokens again.
-    checked_without_database: AtomicBool,
-
     /// How long the debounces wait.
     debounce: DebounceDurations,
 
@@ -282,7 +277,6 @@ impl Session {
             running_transitions: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             max_running_transitions: std::sync::atomic::AtomicUsize::new(0),
-            checked_without_database: AtomicBool::new(false),
             debounce,
             activity: Activity::default(),
         }
@@ -465,7 +459,7 @@ impl Session {
             session.reload_scheduled.store(false, Ordering::Release);
             session.reload_workspace_settings().await;
             session.setup_capabilities().await;
-            session.update_all_diagnostics().await;
+            session.send(Event::Refresh.into()).await;
         });
     }
 
@@ -631,10 +625,7 @@ impl Session {
         self.send(Event::Sent.into()).await;
     }
 
-    /// Checks whether the database of `uri` is reachable, after its diagnostics were published.
-    /// A run skips the checks against a database it can't reach, and only an edit, a save or a
-    /// configuration change would run them again. A failed connection is backed off, so the
-    /// check finds the database unreachable whenever the run did.
+    /// Checks whether the database of `uri` is reachable, see [`Effect::Probe`].
     async fn probe(self: Arc<Self>, uri: Uri) {
         let workspace = Arc::clone(&self.workspace);
         let params = features::diagnostics::CheckDatabaseConnectionParams {
@@ -646,11 +637,7 @@ impl Session {
             .is_ok_and(|connection| {
                 connection.is_ok_and(|connection| connection.errors.is_empty())
             });
-        if !reachable {
-            self.checked_without_database.store(true, Ordering::Relaxed);
-        } else if self.checked_without_database.swap(false, Ordering::Relaxed) {
-            self.update_all_diagnostics().await;
-        }
+        self.send(Event::Probed { reachable }.into()).await;
     }
 
     /// Runs `work` on the runtime, as a job of [`Activity`].
@@ -678,10 +665,18 @@ impl Session {
         })
     }
 
-    /// Records that inlay hints or semantic tokens were requested while the database was
-    /// unreachable, so that the client is asked to request them again once it is reachable.
-    pub(crate) fn checked_without_database(&self) {
-        self.checked_without_database.store(true, Ordering::Relaxed);
+    /// Tells the [`SessionState`] that a request of `uri` on the blocking thread pool answered
+    /// without the database, so that the client is asked to request it again once the database is
+    /// back.
+    pub(crate) fn answered_without_database(&self, uri: &Uri) {
+        let event = Event::AnsweredWithoutDatabase { uri: uri.clone() }.into();
+        if self
+            .core
+            .blocking_send((event, self.activity.job()))
+            .is_err()
+        {
+            error!("the task of the session's documents stopped");
+        }
     }
 
     /// Asks the client to request inlay hints and semantic tokens again, if it supports that.
@@ -712,21 +707,6 @@ impl Session {
                 error!("Failed to refresh semantic tokens: {err}");
             }
         });
-    }
-
-    /// Runs the diagnostics of every open document again, and asks the client to request inlay
-    /// hints and semantic tokens again.
-    pub(crate) async fn update_all_diagnostics(self: &Arc<Self>) {
-        // Everything is computed again. A run that still finds the database unreachable records
-        // that again.
-        self.checked_without_database
-            .store(false, Ordering::Relaxed);
-        self.activity.pause(AwaitPoint::Refresh).await;
-        self.send(Event::Refresh.into()).await;
-
-        // Whatever invalidated the diagnostics of every document may have changed the inlay
-        // hints and semantic tokens too.
-        self.refresh_editor_features();
     }
 
     pub(crate) fn file_path(&self, url: &ls_types::Uri) -> Result<PgLSPath> {
@@ -1117,7 +1097,7 @@ impl Session {
         #[cfg(test)]
         tokio::task::yield_now().await;
         self.load_workspace_settings().await;
-        self.update_all_diagnostics().await;
+        self.send(Event::Refresh.into()).await;
         self.configuration_status()
     }
 
@@ -1329,6 +1309,7 @@ impl CoreTask {
             Effect::Probe { uri } => {
                 session.spawn(Arc::clone(session).probe(uri));
             }
+            Effect::RefreshEditorFeatures => session.refresh_editor_features(),
         }
     }
 }

@@ -43,8 +43,6 @@ pub(crate) enum AwaitPoint {
     Blocking,
     /// A configuration reload or change, once it marked the configuration as loading.
     ConfigurationReload,
-    /// Diagnostics of every document, before they are computed again.
-    Refresh,
     /// The test client, before it reads the server's messages: a slow editor, whose full pipe
     /// makes the server's writes wait, e.g. a publish that the next one waits for.
     #[cfg(feature = "testing")]
