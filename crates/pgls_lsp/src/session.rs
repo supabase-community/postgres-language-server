@@ -1,4 +1,4 @@
-use crate::activity::{Activity, AwaitPoint, Job};
+use crate::activity::{Activity, Job};
 use crate::adapters::negotiated_encoding;
 use crate::documents::Document;
 use crate::session_state::{Analyse, Effect, Event, SessionState};
@@ -657,10 +657,8 @@ impl Session {
         R: Send + 'static,
     {
         let job = self.activity.job();
-        let activity = self.activity.clone();
         tokio::task::spawn_blocking(move || {
             let _job = job;
-            activity.pause_blocking(AwaitPoint::Blocking);
             work()
         })
     }
@@ -827,7 +825,6 @@ impl Session {
         };
 
         self.set_configuration_status(ConfigurationStatus::Loading);
-        self.activity.pause(AwaitPoint::ConfigurationReload).await;
         let previous_files = std::mem::take(&mut *self.configuration_files.write());
         let mut status = ConfigurationStatus::Loaded;
         let mut projects = Vec::new();

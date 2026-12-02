@@ -6,8 +6,8 @@
 //! documents change by the [`Write`]s of the steps.
 //!
 //! [`World::explore`] tries every order of a small session on one document, with the bounds of
-//! the TLA+ model (`spec/`); [`World::run_random`] follows one seeded order of a session that
-//! [`Session::generate`] makes, on three documents. Checked:
+//! the TLA+ model that it replaced; [`World::run_random`] follows one seeded order of a session
+//! that [`Session::generate`] makes, on three documents. Checked:
 //! - after every step, that the workspace has a document's text exactly while it is open;
 //! - for every publish the client receives: within one open, the version never goes back (I1);
 //!   nothing of an open comes after its clear, and a clear comes once and only after the
@@ -54,7 +54,7 @@ use tower_lsp_server::ls_types::{self as lsp, PublishDiagnosticsParams, Uri};
 
 use super::Server;
 use super::simulation::{
-    Action, ClientDocument, ClientText, DOCUMENTS, DatabaseFault, DocumentSlot, Session,
+    Action, ClientDocument, ClientText, DOCUMENTS, DatabaseFault, DocumentSlot, Session, SplitMix64,
 };
 use crate::documents::Document;
 use crate::session::{DebounceDurations, document_path};
@@ -960,23 +960,24 @@ impl World {
     }
 }
 
-/// The random numbers of [`World::run_random`].
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut x = self.0;
-        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        x ^ (x >> 31)
-    }
-
-    fn pick(&mut self, choices: &[Choice]) -> Choice {
-        choices[(self.next() % choices.len() as u64) as usize]
-    }
-}
-
+/// The races the server had, and the rule of [`SessionState`] that closes each. Reverting a rule
+/// fails the explorations below (checked when the TLA+ model of the same races was deleted):
+/// - #760: a run that finished after its document closed published for the closed document. A run
+///   publishes only while its document is open.
+/// - #1008: a reopen repeated the version, so a run of the closed document passed as current. A
+///   run compares the document's generation, which never repeats.
+/// - #1266, first fix: the session and the workspace took a change one after the other, so a run
+///   read a newer text than its version. A step applies its workspace writes itself.
+/// - #1266, second fix, #1477 and #1496: a publish was overtaken by a close, or by a close, a
+///   reopen and a close, which cleared in the wrong order or twice. One publish is in flight, and
+///   a document has one waiting, which a newer one replaces.
+/// - #1420: a run that started before a settings change published after the newer run. Only the
+///   current run of a document publishes.
+/// - #1487 and #1489: a request answered for a closed document, or found it open without its file.
+///   A request is current only while the generation of its document is, and the workspace has the
+///   file exactly while the document is open.
+/// - #1371: a document checked while the database was down wasn't checked again once it was back.
+///   A probe that finds the database after something was checked without it refreshes everything.
 #[cfg(test)]
 mod tests {
     use super::{Bounds, World};
@@ -990,7 +991,7 @@ mod tests {
         println!("{bounds:?}: {states} states in {:?}", start.elapsed());
     }
 
-    /// The bounds of the TLA+ model: two opens, versions up to 2, a configuration change.
+    /// Two opens, versions up to 2, a configuration change.
     #[test]
     fn every_order_of_the_models_session() {
         explore(Bounds {

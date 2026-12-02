@@ -4,9 +4,10 @@
 //!
 //! A session is a list of the editor's actions: it opens, edits, replaces, saves and closes
 //! documents, sends requests and cancels some of them, waits, and changes the configuration. With
-//! a database, it also breaks the database and repairs it. The session also seeds random delays
-//! of the server at its await points ([`Schedule`]), so that it reaches interleavings of the
-//! server's concurrent work that the real clock rarely produces. [`Session::generate`] reads a
+//! a database, it also breaks the database and repairs it. The session also seeds random pauses
+//! of the client before it reads the server's messages ([`ReadPauses`]). The orders of the
+//! session's own events are explored by the scheduler's tests; this one checks the shell around
+//! them: the transport, the blocking pool and a slow client. [`Session::generate`] reads a
 //! session from bytes, so that proptest ([`Simulation::run_random`]) and libFuzzer can both
 //! generate and shrink one. The actions are interpreted leniently, so that any list is a session:
 //! an action picks its document by index modulo the open ones, and is skipped if there is none.
@@ -15,8 +16,8 @@
 //! the real clock. The client talks to it through tower-lsp's transport over in-memory pipes, as
 //! an editor does over stdio: it sends its messages without waiting for their handlers, and the
 //! transport handles up to four at once, so a later message can overtake an earlier one that
-//! waits. The client pauses before it reads the server's messages as the schedule says, like a
-//! slow editor, so the pipe fills and the server's writes wait. The server's messages are read
+//! waits. The client pauses before it reads the server's messages, like a slow editor, so the
+//! pipe fills and the server's writes wait. The server's messages are read
 //! after every action, in the order the server sent them, and checked:
 //! - every request answers within [`REQUEST_TIMEOUT`], with a result for the text the client had
 //!   when it sent the request or, if it was cancelled or out of range, an error, or
@@ -80,8 +81,7 @@ use tower_lsp_server::ls_types::{
 };
 
 use super::Server;
-use crate::activity::AwaitPoint;
-use crate::{Activity, DebounceDurations, Schedule, ServerFactory};
+use crate::{Activity, DebounceDurations, ServerFactory};
 
 /// The longest session.
 const ACTIONS_MAX: usize = 60;
@@ -620,20 +620,20 @@ impl Action {
     }
 }
 
-/// The actions of a session, and the delays of the server at its await points.
+/// The actions of a session, and the pauses of the client before it reads.
 #[derive(Clone, Debug)]
 pub struct Session {
-    /// The seed of the server's [`Schedule`].
+    /// The seed of the client's [`ReadPauses`].
     seed: u64,
-    /// The longest delay of the server's [`Schedule`]; zero without delays.
+    /// The longest of the client's [`ReadPauses`]; zero without pauses.
     delay_max: Duration,
     pub(super) actions: Vec<Action>,
 }
 
 impl Session {
-    /// The longest delays of the server's schedule that a session picks from. They are around
-    /// the debounces and the waits of the session, so that a delay can move work past an action
-    /// or another debounce.
+    /// The longest pauses of the client's reads that a session picks from. They are around the
+    /// debounces and the waits of the session, so that a pause can hold a write of the server
+    /// past an action or another debounce.
     const DELAYS_MAX: [Duration; 4] = [
         Duration::ZERO,
         Duration::from_millis(2),
@@ -641,7 +641,7 @@ impl Session {
         Duration::from_millis(50),
     ];
 
-    /// Reads a session from `u`, with the database faults if `database`: the server's schedule,
+    /// Reads a session from `u`, with the database faults if `database`: the client's pauses,
     /// then actions until the data ends, at most [`ACTIONS_MAX`].
     pub fn generate(u: &mut Unstructured, database: bool) -> arbitrary::Result<Session> {
         let seed = u.arbitrary()?;
@@ -673,8 +673,47 @@ impl Session {
             .collect()
     }
 
-    fn schedule(&self) -> Schedule {
-        Schedule::new(self.seed, self.delay_max)
+    fn pauses(&self) -> ReadPauses {
+        ReadPauses {
+            random: SplitMix64(self.seed),
+            max: self.delay_max,
+        }
+    }
+}
+
+/// The random numbers of the simulations.
+#[derive(Clone, Debug)]
+pub(super) struct SplitMix64(pub(super) u64);
+
+impl SplitMix64 {
+    pub(super) fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut x = self.0;
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+
+    #[cfg(test)]
+    pub(super) fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[(self.next() % items.len() as u64) as usize]
+    }
+}
+
+/// The pauses of a slow client before it reads the server's messages: up to `max`, a quarter of
+/// the times, from `random`.
+struct ReadPauses {
+    random: SplitMix64,
+    max: Duration,
+}
+
+impl ReadPauses {
+    async fn pause(&mut self) {
+        let x = self.random.next();
+        let micros = u64::try_from(self.max.as_micros()).unwrap_or(u64::MAX);
+        if x.is_multiple_of(4) && micros > 0 {
+            tokio::time::sleep(Duration::from_micros((x >> 2) % micros)).await;
+        }
     }
 }
 
@@ -1008,23 +1047,20 @@ struct Connection {
 
 impl Connection {
     /// Starts a server on the current runtime with short debounces and backoffs, connected to
-    /// `database` or with the database connection disabled, delayed as `schedule` says, and sets
-    /// `overrides`. The client pauses its reading as `schedule` says, too.
+    /// `database` or with the database connection disabled, and sets `overrides`. The client
+    /// pauses its reading as `pauses` says.
     async fn start(
         database: Option<&TestDatabase>,
         overrides: Overrides,
-        schedule: Option<Schedule>,
+        pauses: Option<ReadPauses>,
     ) -> Self {
-        let mut factory = ServerFactory::default()
+        let factory = ServerFactory::default()
             .with_workspace(std::sync::Arc::new(WorkspaceServer::with_backoff(BACKOFF)))
             .with_debounce(DebounceDurations {
                 diagnostics: DEBOUNCE,
                 database_checks: DEBOUNCE,
                 configuration_reload: DEBOUNCE,
             });
-        if let Some(schedule) = schedule {
-            factory = factory.with_schedule(schedule);
-        }
         let mut configuration = PartialConfiguration::init();
         configuration.merge_with(PartialConfiguration {
             db: Some(match database {
@@ -1051,12 +1087,7 @@ impl Connection {
         let server = tokio::spawn(server.accept(server_input, server_output));
         let writer = Arc::new(Mutex::new(writer));
         let (sender, messages) = mpsc::channel(MESSAGES_BUFFERED_MAX);
-        let reader = tokio::spawn(Self::read(
-            reader,
-            Arc::clone(&writer),
-            activity.clone(),
-            sender,
-        ));
+        let reader = tokio::spawn(Self::read(reader, Arc::clone(&writer), pauses, sender));
         let mut connection = Self {
             writer,
             messages,
@@ -1087,11 +1118,11 @@ impl Connection {
 
     /// Reads the server's messages from `pipe`, answers the server's requests on `writer` as
     /// [`super::Client::run`] does, and sends the other messages to `messages`. Before every read,
-    /// it pauses as the schedule of `activity` says.
+    /// it pauses as `pauses` says.
     async fn read(
         mut pipe: DuplexStream,
         writer: Arc<Mutex<DuplexStream>>,
-        activity: Activity,
+        mut pauses: Option<ReadPauses>,
         messages: mpsc::Sender<Value>,
     ) {
         let mut buffer = Vec::new();
@@ -1115,7 +1146,9 @@ impl Connection {
                 };
                 Self::write(&writer, &response).await;
             }
-            activity.pause(AwaitPoint::Read).await;
+            if let Some(pauses) = &mut pauses {
+                pauses.pause().await;
+            }
             let read = pipe.read(&mut chunk).await.unwrap();
             if read == 0 {
                 return;
@@ -1346,7 +1379,7 @@ impl Simulation {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let mut simulation = Self::start(database, session.schedule()).await;
+            let mut simulation = Self::start(database, session.pauses()).await;
             for action in session.actions {
                 simulation.act(action).await;
                 simulation.check_panics();
@@ -1375,9 +1408,9 @@ impl Simulation {
         );
     }
 
-    async fn start(database: Option<TestDatabase>, schedule: Schedule) -> Self {
+    async fn start(database: Option<TestDatabase>, pauses: ReadPauses) -> Self {
         let connection =
-            Connection::start(database.as_ref(), Overrides::default(), Some(schedule)).await;
+            Connection::start(database.as_ref(), Overrides::default(), Some(pauses)).await;
         Self {
             connection,
             database,

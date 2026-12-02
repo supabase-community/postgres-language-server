@@ -5,17 +5,11 @@
 //! finished the work they started, with a timeout on the real clock. rust-analyzer's and ty's
 //! tests wait for the server's own idle report the same way.
 //!
-//! A test can also give the server a [Schedule]: random delays at the points where the order of
-//! its concurrent work matters ([AwaitPoint]), so that random sessions reach the interleavings
-//! that a busy machine produces only rarely.
-//!
-//! Only the `testing` feature counts and delays. Without it, the types are empty and counting and
-//! pausing compile to nothing.
+//! Only the `testing` feature counts. Without it, the types are empty and counting compiles to
+//! nothing.
 
 #[cfg(feature = "testing")]
 use std::sync::Arc;
-#[cfg(feature = "testing")]
-use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "testing")]
 use std::time::Duration;
 
@@ -30,58 +24,6 @@ use tokio::sync::watch;
 pub struct Activity {
     #[cfg(feature = "testing")]
     progress: Arc<watch::Sender<Progress>>,
-    /// The delays of [Activity::pause], if a test set a schedule.
-    #[cfg(feature = "testing")]
-    schedule: Option<Arc<Schedule>>,
-}
-
-/// A point where the server's concurrent work can interleave with other work, and where a
-/// [Schedule] delays it.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum AwaitPoint {
-    /// Work on the blocking thread pool, e.g. the analysis of a diagnostics run or a request.
-    Blocking,
-    /// A configuration reload or change, once it marked the configuration as loading.
-    ConfigurationReload,
-    /// The test client, before it reads the server's messages: a slow editor, whose full pipe
-    /// makes the server's writes wait, e.g. a publish that the next one waits for.
-    #[cfg(feature = "testing")]
-    Read,
-}
-
-/// Random delays at the [AwaitPoint]s, from a seed: each point waits for up to `delay_max` a
-/// quarter of the times it is reached.
-#[cfg(feature = "testing")]
-#[derive(Debug)]
-pub struct Schedule {
-    /// The state of the random numbers, see [Schedule::delay].
-    state: AtomicU64,
-    delay_max: Duration,
-}
-
-#[cfg(feature = "testing")]
-impl Schedule {
-    pub fn new(seed: u64, delay_max: Duration) -> Self {
-        Self {
-            state: AtomicU64::new(seed),
-            delay_max,
-        }
-    }
-
-    /// The next delay at `point`. The points share one sequence of random numbers (SplitMix64),
-    /// taken in the order the server reaches them.
-    fn delay(&self, point: AwaitPoint) -> Option<Duration> {
-        let mut x = self
-            .state
-            .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
-            .wrapping_add(0x9E37_79B9_7F4A_7C15)
-            ^ (point as u64);
-        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        x ^= x >> 31;
-        let micros = u64::try_from(self.delay_max.as_micros()).unwrap_or(u64::MAX);
-        (x.is_multiple_of(4) && micros > 0).then(|| Duration::from_micros((x >> 2) % micros))
-    }
 }
 
 /// What [Activity] counted so far.
@@ -97,37 +39,6 @@ pub struct Progress {
 }
 
 impl Activity {
-    /// Counts like [Activity::default], and delays the server's work at its [AwaitPoint]s as
-    /// `schedule` says.
-    #[cfg(feature = "testing")]
-    pub(crate) fn with_schedule(schedule: Arc<Schedule>) -> Self {
-        Self {
-            schedule: Some(schedule),
-            ..Self::default()
-        }
-    }
-
-    /// Waits at `point` for as long as the schedule says, if there is one.
-    pub(crate) async fn pause(&self, point: AwaitPoint) {
-        #[cfg(feature = "testing")]
-        if let Some(delay) = self.schedule.as_ref().and_then(|s| s.delay(point)) {
-            tokio::time::sleep(delay).await;
-        }
-        #[cfg(not(feature = "testing"))]
-        let _ = point;
-    }
-
-    /// Blocks the thread at `point` for as long as the schedule says, for work on the blocking
-    /// thread pool.
-    pub(crate) fn pause_blocking(&self, point: AwaitPoint) {
-        #[cfg(feature = "testing")]
-        if let Some(delay) = self.schedule.as_ref().and_then(|s| s.delay(point)) {
-            std::thread::sleep(delay);
-        }
-        #[cfg(not(feature = "testing"))]
-        let _ = point;
-    }
-
     /// Starts a job, which lasts until the returned guard is dropped. Move it into the task that
     /// does the work, so that the job ends when the task finishes or is aborted.
     pub(crate) fn job(&self) -> Job {
