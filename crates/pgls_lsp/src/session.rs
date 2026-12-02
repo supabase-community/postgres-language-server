@@ -109,6 +109,12 @@ pub(crate) struct Session {
 
     documents: RwLock<FxHashMap<ls_types::Uri, Arc<Document>>>,
 
+    /// Held to write while a didOpen, didChange or didClose changes a document in the workspace
+    /// and in `documents`, and to read while a request takes its document or checks that it is
+    /// still current, see [`Session::document_snapshot`]. A request doesn't hold it while it reads
+    /// the workspace, so it never holds up an edit.
+    document_writes: tokio::sync::RwLock<()>,
+
     /// The document that the newest close of each URL removed, while that close waits to clear
     /// its diagnostics, see [`Session::close_document`].
     closing: Mutex<FxHashMap<ls_types::Uri, Arc<Document>>>,
@@ -313,6 +319,7 @@ impl Session {
             checked_without_database: AtomicBool::new(false),
             debounce,
             publishing: tokio::sync::Mutex::new(()),
+            document_writes: tokio::sync::RwLock::new(()),
             diagnostics_runs: AtomicU64::new(0),
             activity: Activity::default(),
         }
@@ -696,16 +703,30 @@ impl Session {
         true
     }
 
-    /// Forgets the document `url` and clears its diagnostics in the client.
+    /// Forgets the document `url` and clears its diagnostics in the client, as a didClose does
+    /// after it closed the file in the workspace.
+    #[cfg(test)]
     pub(crate) async fn close_document(&self, url: ls_types::Uri) {
+        if let Some(closed) = self.forget_document(&url) {
+            self.clear_closed_document(url, closed).await;
+        }
+    }
+
+    /// Forgets the document `url`, and returns it unless it was forgotten already, e.g. by a
+    /// second didClose, whose close cleared its diagnostics already.
+    pub(crate) fn forget_document(&self, url: &ls_types::Uri) -> Option<Arc<Document>> {
         // Forgotten before the close waits: the workspace closed the file already, so a request
         // that the transport handles meanwhile would take the document as current and fail. A
-        // diagnostics run that found it current before publishes before the clear below. Without
-        // a document, e.g. after a second didClose, a close cleared its diagnostics already.
-        let Some(closed) = self.documents.write().remove(&url) else {
-            return;
-        };
+        // diagnostics run that found it current before publishes before the clear of
+        // [`Session::clear_closed_document`].
+        let closed = self.documents.write().remove(url)?;
         self.closing.lock().insert(url.clone(), Arc::clone(&closed));
+        Some(closed)
+    }
+
+    /// Clears the diagnostics of the document `closed` at `url`, which
+    /// [`Session::forget_document`] forgot.
+    pub(crate) async fn clear_closed_document(&self, url: ls_types::Uri, closed: Arc<Document>) {
         self.activity.pause(AwaitPoint::Close).await;
         let _publishing = self.publishing.lock().await;
         // The transport handles several messages at once, so a didOpen of `url` can overtake this
@@ -909,6 +930,31 @@ impl Session {
     /// Used by [`handlers::text_document] to synchronize documents with the client.
     pub(crate) fn insert_document(&self, url: ls_types::Uri, document: Document) {
         self.documents.write().insert(url, Arc::new(document));
+    }
+
+    /// Holds off requests from taking a document or checking it while the caller changes it in
+    /// the workspace and in the session, see [`Session::document_snapshot`].
+    pub(crate) async fn write_document(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.document_writes.write().await
+    }
+
+    /// The open document at `url`, whose text the workspace has until a didOpen, didChange or
+    /// didClose writes it. Each of them changes the document in the workspace and in the session
+    /// under [`Session::write_document`], so if [`Session::is_current_snapshot`] finds the
+    /// document current after a read of the workspace, the read was of the document's text.
+    pub(crate) async fn document_snapshot(&self, url: &ls_types::Uri) -> Option<Arc<Document>> {
+        let _writes = self.document_writes.read().await;
+        self.document(url).ok()
+    }
+
+    /// Whether `doc` of [`Session::document_snapshot`] is still the open document at `url`.
+    pub(crate) async fn is_current_snapshot(
+        &self,
+        url: &ls_types::Uri,
+        doc: &Arc<Document>,
+    ) -> bool {
+        let _writes = self.document_writes.read().await;
+        self.is_current_document(url, doc)
     }
 
     /// Whether `doc` is still the open document at `url`, so that a result computed for it is
