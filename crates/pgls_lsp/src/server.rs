@@ -68,8 +68,7 @@ impl LSPServer {
             })
             .await;
         let result = match result {
-            Ok(Ok(result)) => result,
-            Ok(Err(err)) => return Err(into_lsp_error(err)),
+            Ok(result) => result,
             Err(err) => {
                 return Err(match err.try_into_panic() {
                     Ok(err) => panic_to_lsp_error(err),
@@ -77,6 +76,7 @@ impl LSPServer {
                 });
             }
         };
+        // A handler fails, too, when the client closed the document meanwhile.
         let unchanged = match &doc {
             Some(doc) => self.session.is_current_document(uri, doc),
             None => self.session.document(uri).is_err(),
@@ -84,7 +84,7 @@ impl LSPServer {
         if !unchanged {
             return Err(jsonrpc::Error::content_modified());
         }
-        Ok(result)
+        result.map_err(into_lsp_error)
     }
 
     /// What the server is still doing, which a test waits for.
@@ -727,6 +727,84 @@ mod tests {
         assert!(
             session.is_current_document(&url, &reopened),
             "the close removed the reopened document"
+        );
+    }
+
+    /// A close that waits for a publish forgets its document before it waits. The didClose
+    /// handler closed the file in the workspace already, so a request that the transport handles
+    /// meanwhile mustn't take the document as current: its handler fails on the closed file.
+    #[tokio::test]
+    async fn a_close_forgets_the_document_before_it_waits() {
+        let working_directory = tempfile::tempdir().unwrap();
+        let (_service, session, _socket) = session_in(working_directory.path());
+        let url =
+            Uri::from_file_path(working_directory.path().join("document.sql")).expect("a file url");
+        session.insert_document(url.clone(), Document::new(0, "select 1;"));
+
+        // A run of another document publishes, and the client reads slowly.
+        let publishing = session.publishing.lock().await;
+        let mut close = pin!(session.close_document(url.clone()));
+        assert!(
+            poll!(&mut close).is_pending(),
+            "the close waits for the publish"
+        );
+        assert!(
+            session.document(&url).is_err(),
+            "the closed document is current while its close waits"
+        );
+        drop(publishing);
+        close.await;
+    }
+
+    /// The transport handles several messages at once, so the client can close a document while a
+    /// request on it runs. The handler then fails, as the file is gone, and the request answers
+    /// `ContentModified` instead of that error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_on_a_document_closed_meanwhile_answers_content_modified() {
+        let working_directory = tempfile::tempdir().unwrap();
+        let (service, session, socket) = session_in(working_directory.path());
+        let (stream, _sink) = socket.split();
+        tokio::spawn(stream.for_each(|_| ready(())));
+        let url =
+            Uri::from_file_path(working_directory.path().join("document.sql")).expect("a file url");
+        let path = session.file_path(&url).unwrap();
+        session
+            .workspace
+            .open_file(OpenFileParams {
+                project_key: session.project_key(&path),
+                path: path.clone(),
+                version: 0,
+                content: "select 1;".to_string(),
+            })
+            .unwrap();
+        session.insert_document(url.clone(), Document::new(0, "select 1;"));
+
+        let hovered = url.clone();
+        let result = service
+            .inner()
+            .run_document_request(&url, move |session| {
+                // The didClose of the document, while the handler runs.
+                session.workspace.close_file(workspace::CloseFileParams {
+                    project_key: session.project_key(&path),
+                    path,
+                })?;
+                tokio::runtime::Handle::current().block_on(session.close_document(hovered.clone()));
+                handlers::hover::on_hover(
+                    session,
+                    HoverParams {
+                        text_document_position_params: TextDocumentPositionParams {
+                            text_document: TextDocumentIdentifier { uri: hovered },
+                            position: Position::new(0, 0),
+                        },
+                        work_done_progress_params: WorkDoneProgressParams::default(),
+                    },
+                )
+            })
+            .await;
+
+        assert_eq!(
+            result.map(drop).map_err(|error| error.code),
+            Err(jsonrpc::ErrorCode::ContentModified)
         );
     }
 

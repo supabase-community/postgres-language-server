@@ -130,8 +130,10 @@ const CLIENT_PIPE_BYTES: usize = 1 << 20;
 const READ_BYTES: usize = 64 * 1024;
 
 /// The statements the texts are made of: valid and broken ones, multi-byte characters, `\r\n`,
-/// COPY data.
-const STATEMENTS: &[&str] = &[
+/// COPY data. Its rows read as statements once the `\.` no longer ends them, so that an edit after
+/// the `\.` can start or end the data of a COPY more than two statements before it. The two-edit
+/// search of the splitter (`tests/split_edited.rs`) edits them too.
+pub const STATEMENTS: &[&str] = &[
     "select 1;\n",
     "select a, b from t where a = 1;\n",
     "create table t (id int primary key, name text);\n",
@@ -149,11 +151,11 @@ const STATEMENTS: &[&str] = &[
     "create index on t (name);\n",
     "select\n  1\n;\n",
     "select relname from pg_class where relkind = 'r';\n",
-    "copy t from stdin;\n1\tx\n\\.\n",
+    "copy t from stdin;\n1\tx\nselect 1;\nselect 2;\n\\.\n",
 ];
 
 /// What edits insert: pieces of statements, multi-byte characters, line breaks.
-const SNIPPETS: &[&str] = &[
+pub const SNIPPETS: &[&str] = &[
     "", " ", ";", "\n", "\r\n", "\r", "(", ")", "'", "$$", "é", "😀", "select", " from t", "1",
     ",", "--", "/*", "*/", "table",
 ];
