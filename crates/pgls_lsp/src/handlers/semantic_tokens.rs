@@ -9,6 +9,7 @@ use tower_lsp_server::ls_types::{
 use crate::{
     adapters::{from_lsp, to_lsp},
     diagnostics::LspError,
+    documents::Document,
     session::Session,
 };
 
@@ -50,19 +51,23 @@ fn token_type(kind: SemanticTokenKind) -> u32 {
 #[tracing::instrument(level = "debug", skip(session), err)]
 pub(crate) fn semantic_tokens_full(
     session: &Session,
+    doc: &Document,
     params: ls_types::SemanticTokensParams,
 ) -> Result<Option<ls_types::SemanticTokensResult>, LspError> {
-    Ok(semantic_tokens(session, &params.text_document.uri, None)?
-        .map(ls_types::SemanticTokensResult::Tokens))
+    Ok(
+        semantic_tokens(session, doc, &params.text_document.uri, None)?
+            .map(ls_types::SemanticTokensResult::Tokens),
+    )
 }
 
 #[tracing::instrument(level = "debug", skip(session), err)]
 pub(crate) fn semantic_tokens_range(
     session: &Session,
+    doc: &Document,
     params: ls_types::SemanticTokensRangeParams,
 ) -> Result<Option<ls_types::SemanticTokensRangeResult>, LspError> {
     Ok(
-        semantic_tokens(session, &params.text_document.uri, Some(params.range))?
+        semantic_tokens(session, doc, &params.text_document.uri, Some(params.range))?
             .map(ls_types::SemanticTokensRangeResult::Tokens),
     )
 }
@@ -71,12 +76,12 @@ pub(crate) fn semantic_tokens_range(
 /// each other as the protocol requires.
 fn semantic_tokens(
     session: &Session,
+    doc: &Document,
     url: &ls_types::Uri,
     range: Option<ls_types::Range>,
 ) -> Result<Option<SemanticTokens>, LspError> {
     let path = session.file_path(url)?;
     let project_key = session.project_key(&path);
-    let doc = session.document(url)?;
     let encoding = session.position_encoding();
     // A range that ends past the end of the document, as some clients send, gets the tokens
     // of the whole document.

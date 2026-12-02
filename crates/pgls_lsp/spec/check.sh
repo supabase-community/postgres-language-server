@@ -17,7 +17,6 @@ while read -r config expected; do
   fi
 done <<'EOF'
 Current 0
-CurrentConcurrent 0
 Without760 12
 Without1008 12
 Without1266Version 12

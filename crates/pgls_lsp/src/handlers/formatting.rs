@@ -8,6 +8,7 @@ use tower_lsp_server::ls_types::{
 use crate::{
     adapters::{from_lsp, to_lsp},
     diagnostics::LspError,
+    documents::Document,
     session::Session,
 };
 
@@ -32,12 +33,12 @@ pub(crate) fn formatting(
 
 pub(crate) fn range_formatting(
     session: &Session,
+    doc: &Document,
     params: DocumentRangeFormattingParams,
 ) -> Result<Option<Vec<TextEdit>>, LspError> {
     let url = params.text_document.uri;
     let path = session.file_path(&url)?;
     let project_key = session.project_key(&path);
-    let doc = session.document(&url)?;
     let range = from_lsp::text_range(&doc.line_index, params.range, session.position_encoding())?;
 
     let result = session

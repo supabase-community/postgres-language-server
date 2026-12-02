@@ -1,13 +1,13 @@
 # A TLA+ model of the diagnostics pipeline
 
-`LspDiagnostics.tla` models how the server turns the client's `didOpen`, `didChange`, `didClose` and configuration changes of one document into `publishDiagnostics`, as `session.rs`, `documents.rs` and `handlers/text_document.rs` do it. Change it in the same pull request as the publishing, closing or document logic there. Every action's comment names the function it stands for.
+`LspDiagnostics.tla` models how the server turns the client's `didOpen`, `didChange`, `didClose` and configuration changes of one document into `publishDiagnostics`, as `SessionState::step` in `session_state.rs` does it, one action per event. Change it in the same pull request as the logic there. Every action's comment names the event or effect it stands for.
 
 It checks that:
 
 - `DiagnosticsMatchTheirText`: published diagnostics carry the version of the text they were computed from;
 - `NoDiagnosticsAfterClose`: nothing of an open is published after its close cleared it;
 - `Monotonic`: within one open, the published version never goes back;
-- `NoDocumentWithoutItsFile`: the session holds no document whose file the workspace closed, so a request that finds its document current can read the file;
+- `NoDocumentWithoutItsFile`: the workspace has the document's text exactly while it is open, so a request on a snapshot reads that text;
 - `ClearsOncePerClose`: a clear follows only the newest close: the client never receives the clear of an open after a publish of a later one, which it would read as a second clear;
 - `EventuallyConverged`: once the client stops, it shows what a fresh server would.
 
@@ -16,51 +16,43 @@ It checks that:
 | Variable | Stands for |
 |---|---|
 | `cOpen`, `cEp`, `cVer`, `cCfg` | the client: whether the document is open, how many times it was opened, its version, the configuration changes sent |
-| `msgs` | the notifications in flight, in order |
+| `msgs` | the messages the task hasn't stepped yet, in the order the client sent them (`Session::send`) |
 | `shown`, `clearedEp`, `seenEp` | what the client shows, the newest open whose close it received, and the newest open it received a publish of (ghosts) |
-| `docs` | `Session::documents[url]`, named `<<open, version>>` for its `Arc`, with `Document::published_run`; written by `insert_document` and `close_document` |
-| `ws` | the workspace's copy of the file: `open_file`, `change_file`, `close_file` |
-| `cfg` | the settings the workspace analyses with: `set_client_overrides` |
-| `nextRun` | `Session::diagnostics_runs`: `next_diagnostics_run` |
-| `debounce` | the pending task of `schedule_diagnostics`, aborted by `cancel_pending_diagnostics` |
-| `runs` | `update_diagnostics` runs before they take the lock |
-| `closes` | `close_document` calls that removed their document and haven't queued for the lock yet |
-| `closing` | `Session::closing[url]`: the document the newest close removed |
-| `lockQ` | the waiters of `Session::publishing`, a FIFO tokio mutex, in `publish_run` and `close_document` |
-| `hPhase`, `hChange` | `did_change` between `insert_document` and `change_file` |
-| `hWait` | what the last handler awaits, when handlers run one at a time |
+| `open`, `doc`, `run`, `wanted`, `pending` | the document's `Slot`; `doc` has the generation, and the ghost `ep` |
+| `nextGen`, `nextRun` | `SessionState::next_generation`, `next_run` |
+| `runs` | the `Analyse` effects in flight, before and after they read the workspace |
+| `flight` | the `Send` effects in flight |
+| `writes` | workspace writes a step left for later, only without `WritesInStep` |
+| `ws`, `cfg` | the workspace's copy of the file, and its settings |
 
 ## Left out
 
-One URL. No timing: a debounce can fire at any time. Not modelled: save, the checks against the database and their recovery, the reload of watched files, and requests and their cancellation. `NoDocumentWithoutItsFile` stands in for "a request never finds a closed document current" (#1487, #1489). Overlapping handlers are unbounded, where the transport runs 4 at a time.
-
-`close_document`'s removal and its wait for the lock are two steps: the `await` of `Activity::pause` suspends under the `testing` feature, and in a release build tokio's lock returns `Pending` before it queues when the task's coop budget is spent. A reopen and a second close can come in between. The model fused the two steps until #1496 and had no property about clears, so it missed that both closes then clear, the first after the reopened document's diagnostics; the real-transport simulation found it.
+One URL. No timing: a debounce can fire at any time. Not modelled: save, the checks against the database and their recovery, the reload of watched files, and requests and their cancellation. `NoDocumentWithoutItsFile` stands in for "a request never answers for a text the document no longer has" (#1487, #1489). The model assumes what the code assumes: the task sees the messages in the order the client sent them (`session::tests::the_channel_keeps_the_order_of_its_senders`).
 
 ## Configurations
 
-Each flag in the spec turns on one guard the code acquired with a fix. The `Current` configurations turn them all on and must pass; each `Without<PR>` turns one off and must fail with that fix's race.
+Each flag in the spec turns on one rule of the core that stands for a guard the code acquired with a fix. `Current` turns them all on and must pass; each `Without<PR>` turns off the rules that close that fix's race and must fail with it. The core closes some races with one rule, so `Without1008` and `Without1266Version` turn off two.
 
-| Config | Handlers | Expected |
+| Config | Off | Expected |
 |---|---|---|
-| `Current` | one at a time, as the test client runs them | pass |
-| `CurrentConcurrent` | overlapping, as the stdio transport runs them | pass |
-| `Without760` | one at a time | `NoDiagnosticsAfterClose` |
-| `Without1008` | one at a time | `NoDiagnosticsAfterClose` |
-| `Without1266Version` | one at a time | `DiagnosticsMatchTheirText` |
-| `Without1266Lock` | one at a time | `NoDiagnosticsAfterClose` |
-| `Without1420` | one at a time | `EventuallyConverged` |
-| `Without1477` | overlapping | `EventuallyConverged` |
-| `Without1489` | overlapping | `NoDocumentWithoutItsFile` |
-| `Without1496` | overlapping | `ClearsOncePerClose` |
+| `Current` | nothing | pass |
+| `Without760` | `OpenCheck` | `NoDiagnosticsAfterClose` |
+| `Without1008` | `GenerationCheck`, `CurrentRunOnly` | `DiagnosticsMatchTheirText` |
+| `Without1266Version` | `ResultVersionCheck`, `WritesInStep` | `DiagnosticsMatchTheirText` |
+| `Without1266Lock` | `OnePublish` | `NoDiagnosticsAfterClose` |
+| `Without1420` | `CurrentRunOnly` | `EventuallyConverged` |
+| `Without1477` | `OnePublish` | `EventuallyConverged` |
+| `Without1489` | `WritesInStep` | `NoDocumentWithoutItsFile` |
+| `Without1496` | `OnePublish` | `ClearsOncePerClose` |
 
-The bounds are two opens, one configuration change, and versions up to 3 (`MaxVersion`), or up to 2 with overlapping handlers: liveness keeps the whole state graph, and `CurrentConcurrent` at version 3 takes over 16 GB. `Current` explores 553k states in 13 s and 380 MB, `CurrentConcurrent` 1.9M in 51 s and 1.3 GB; the failing ones take about a second.
+The bounds are two opens, one configuration change, and versions up to 2 (`MaxVersion`): liveness keeps the whole state graph, and version 3 has 21.5M states. `Current` explores 320k states in about 8 s; the failing ones take about a second.
 
 ## Running it
 
 ```bash
 cargo install --locked everystate --version 0.4.6
 crates/pgls_lsp/spec/check.sh                                        # every configuration
-everystate -config CurrentConcurrent.cfg LspDiagnostics.tla          # one, from this directory
+everystate -config Current.cfg LspDiagnostics.tla                    # one, from this directory
 ```
 
 [everystate](https://github.com/mattzcarey/everystate) is a TLC-compatible model checker, so TLC checks the same files. It exits 0 on a pass, 12 on a broken invariant and 13 on broken liveness, and prints the shortest counterexample. The `LSP Model` workflow runs `check.sh` on pull requests that change the modelled files, and nightly.

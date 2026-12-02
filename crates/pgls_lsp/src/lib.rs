@@ -6,6 +6,7 @@ mod documents;
 mod handlers;
 mod server;
 mod session;
+mod session_state;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod utils;

@@ -1,11 +1,14 @@
 use pgls_workspace::{WorkspaceError, features::on_hover::OnHoverParams};
 use tower_lsp_server::ls_types::{self, MarkedString, MarkupContent};
 
-use crate::{adapters::get_cursor_position, diagnostics::LspError, session::Session};
+use crate::{
+    adapters::get_cursor_position, diagnostics::LspError, documents::Document, session::Session,
+};
 
 #[tracing::instrument(level = "debug", skip(session), err)]
 pub(crate) fn on_hover(
     session: &Session,
+    doc: &Document,
     params: ls_types::HoverParams,
 ) -> Result<Option<ls_types::HoverContents>, LspError> {
     let url = params.text_document_position_params.text_document.uri;
@@ -16,7 +19,7 @@ pub(crate) fn on_hover(
     match session.workspace.on_hover(OnHoverParams {
         project_key,
         path,
-        position: get_cursor_position(session, &url, position)?,
+        position: get_cursor_position(session, doc, position)?,
     }) {
         Ok(result) => {
             tracing::debug!("Found hover items: {:#?}", result);

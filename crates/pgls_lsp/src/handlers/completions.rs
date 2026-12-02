@@ -1,6 +1,7 @@
 use crate::{
     adapters::{self, get_cursor_position},
     diagnostics::LspError,
+    documents::Document,
     session::Session,
 };
 use anyhow::Result;
@@ -13,16 +14,16 @@ use tracing::warn;
 #[tracing::instrument(level = "debug", skip(session), err)]
 pub(crate) fn get_completions(
     session: &Session,
+    doc: &Document,
     params: ls_types::CompletionParams,
 ) -> Result<ls_types::CompletionResponse, LspError> {
     let url = params.text_document_position.text_document.uri;
     let path = session.file_path(&url)?;
     let project_key = session.project_key(&path);
 
-    let doc = session.document(&url)?;
     let encoding = session.position_encoding();
 
-    let position = get_cursor_position(session, &url, params.text_document_position.position)?;
+    let position = get_cursor_position(session, doc, params.text_document_position.position)?;
 
     let completion_result = match session.workspace.get_completions(GetCompletionsParams {
         project_key,

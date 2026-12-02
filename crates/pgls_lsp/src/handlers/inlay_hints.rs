@@ -7,18 +7,19 @@ use tower_lsp_server::ls_types;
 use crate::{
     adapters::{from_lsp, to_lsp},
     diagnostics::LspError,
+    documents::Document,
     session::Session,
 };
 
 #[tracing::instrument(level = "debug", skip(session), err)]
 pub(crate) fn inlay_hints(
     session: &Session,
+    doc: &Document,
     params: ls_types::InlayHintParams,
 ) -> Result<Option<Vec<ls_types::InlayHint>>, LspError> {
     let url = params.text_document.uri;
     let path = session.file_path(&url)?;
     let project_key = session.project_key(&path);
-    let doc = session.document(&url)?;
     let encoding = session.position_encoding();
     let range = from_lsp::text_range(&doc.line_index, params.range, encoding)?;
 

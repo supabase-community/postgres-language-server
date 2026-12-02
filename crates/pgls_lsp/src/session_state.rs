@@ -1,0 +1,788 @@
+//! The open documents of a session, their diagnostics runs and what is published for them, as
+//! plain data that one task owns and changes one event at a time ([`SessionState::step`]).
+//!
+//! A step decides everything about an event at once: whether a run's diagnostics are current,
+//! what the client gets next, and how the workspace's documents change. The workspace writes are
+//! applied in the same step, so the workspace has a file exactly while its document is open here,
+//! and a run whose document changed or closed since it started is never published. The publishes
+//! leave in the order the steps decided on, one at a time, and a document has at most one
+//! waiting: a newer one replaces it.
+//!
+//! The task that owns the state does the effects of a step (`Session::run_core`); the simulation
+//! tests do them in an order of their choosing.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Duration;
+
+use pgls_analyse::RuleCategoriesBuilder;
+use pgls_fs::PgLSPath;
+use pgls_line_index::{LineIndex, PositionEncoding};
+use pgls_workspace::Workspace;
+use pgls_workspace::WorkspaceError;
+use pgls_workspace::features::diagnostics::{DatabaseChecks, PullFileDiagnosticsParams};
+use pgls_workspace::workspace::{ChangeFileParams, CloseFileParams, OpenFileParams, ProjectKey};
+use rustc_hash::FxHashMap;
+use tower_lsp_server::ls_types::{self as lsp, Uri};
+use tracing::{debug, error};
+
+use crate::documents::Document;
+use crate::session::{DebounceDurations, document_path};
+use crate::utils;
+
+/// See the module documentation.
+#[derive(Clone)]
+pub(crate) struct SessionState {
+    /// The documents by their index, see [`SessionState::by_uri`]. Each lives until it is closed,
+    /// its clear is sent and no run of it is in flight; then its index is reused.
+    slots: Vec<Slot>,
+    /// The indexes of `slots` that are free.
+    free: Vec<u32>,
+    /// The index of each document in `slots`.
+    by_uri: FxHashMap<Uri, u32>,
+    /// The generation of the next state of a document, see [`Document::generation`].
+    next_generation: u64,
+    /// The number of the next diagnostics run.
+    next_run: u64,
+    /// The documents with a publish waiting, oldest first, each once.
+    outbox: VecDeque<u32>,
+    /// Whether a publish is on its way to the client, see [`Event::Sent`].
+    sending: bool,
+    debounce: DebounceDurations,
+}
+
+#[derive(Clone)]
+struct Slot {
+    uri: Uri,
+    open: bool,
+    /// The current state of the document, or the last one if it is closed.
+    doc: Document,
+    /// The current run of the document. A run that another replaced publishes nothing.
+    run: Option<Run>,
+    /// The checks of the debounced run that an edit or a save asked for, see
+    /// [`Event::Debounced`].
+    wanted: Option<DatabaseChecks>,
+    /// What the client gets next for the document. It is in the outbox exactly when it is `Some`.
+    pending: Option<Publish>,
+}
+
+#[derive(Clone, Copy)]
+struct Run {
+    id: u64,
+    /// The generation of the document that the run analyses.
+    generation: u64,
+}
+
+#[derive(Clone)]
+enum Publish {
+    Diagnostics {
+        version: i32,
+        diagnostics: Vec<lsp::Diagnostic>,
+    },
+    /// The empty diagnostics of a closed document.
+    Clear,
+}
+
+/// What happens to the session, in the order the task handles it.
+pub(crate) enum Event {
+    DidOpen {
+        uri: Uri,
+        version: i32,
+        text: String,
+    },
+    /// A `didChange`, with the whole new text.
+    DidChange {
+        uri: Uri,
+        version: i32,
+        text: String,
+    },
+    DidSave {
+        uri: Uri,
+    },
+    DidClose {
+        uri: Uri,
+    },
+    /// The debounce that an [`Effect::Debounce`] of `uri` started expired.
+    Debounced {
+        uri: Uri,
+    },
+    /// The diagnostics of every document may have changed: the settings were loaded, the schema
+    /// was invalidated or a statement was executed.
+    Refresh,
+    /// The run `run` of [`Effect::Analyse`] finished.
+    Analysed {
+        slot: u32,
+        run: u64,
+        result: Analysis,
+    },
+    /// The publish of the last [`Effect::Send`] was written to the client.
+    Sent,
+}
+
+/// What a diagnostics run found.
+pub(crate) enum Analysis {
+    Diagnostics(Vec<lsp::Diagnostic>),
+    /// The document changed while the run worked, so it stopped.
+    Outdated,
+    Failed,
+}
+
+/// What a step asks the task to do.
+pub(crate) enum Effect {
+    /// A change of the workspace's documents, which the task applies before the next step.
+    Write(Write),
+    /// Sends [`Event::Debounced`] after `delay`, and drops the debounce of `uri` started before.
+    Debounce { uri: Uri, delay: Duration },
+    /// Runs the diagnostics of a document, and sends [`Event::Analysed`] when they are done.
+    Analyse(Analyse),
+    /// Publishes diagnostics, and sends [`Event::Sent`] when they were written. One is in flight
+    /// at a time.
+    Send {
+        uri: Uri,
+        version: Option<i32>,
+        diagnostics: Vec<lsp::Diagnostic>,
+    },
+    /// Checks whether the database is reachable, after diagnostics were published for `uri`.
+    Probe { uri: Uri },
+}
+
+/// A change of a document of the workspace.
+pub(crate) enum Write {
+    Open {
+        uri: Uri,
+        version: i32,
+        text: String,
+    },
+    Change {
+        uri: Uri,
+        version: i32,
+        text: String,
+    },
+    Close {
+        uri: Uri,
+    },
+}
+
+impl Write {
+    pub(crate) fn uri(&self) -> &Uri {
+        match self {
+            Write::Open { uri, .. } | Write::Change { uri, .. } | Write::Close { uri } => uri,
+        }
+    }
+
+    pub(crate) fn apply(
+        self,
+        workspace: &dyn Workspace,
+        project_key: ProjectKey,
+    ) -> Result<(), WorkspaceError> {
+        let path = PgLSPath::new(document_path(self.uri()));
+        match self {
+            Write::Open { version, text, .. } => workspace.open_file(OpenFileParams {
+                project_key,
+                path,
+                version,
+                content: text,
+            }),
+            Write::Change { version, text, .. } => workspace.change_file(ChangeFileParams {
+                project_key,
+                path,
+                version,
+                content: text,
+            }),
+            Write::Close { .. } => workspace.close_file(CloseFileParams { project_key, path }),
+        }
+    }
+}
+
+/// A diagnostics run of [`Effect::Analyse`].
+pub(crate) struct Analyse {
+    pub(crate) slot: u32,
+    pub(crate) run: u64,
+    pub(crate) uri: Uri,
+    /// The state of the document when the run started. Its line index converts the diagnostics.
+    pub(crate) doc: Document,
+    pub(crate) checks: DatabaseChecks,
+}
+
+impl Analyse {
+    /// Analyses the document as `workspace` has it now. Its text is that of `self.doc` unless a
+    /// step changed the document since, and then the result is dropped.
+    pub(crate) fn execute(
+        &self,
+        workspace: &dyn Workspace,
+        project_key: ProjectKey,
+        encoding: PositionEncoding,
+    ) -> Analysis {
+        let params = PullFileDiagnosticsParams {
+            project_key,
+            path: PgLSPath::new(document_path(&self.uri)),
+            max_diagnostics: u32::MAX,
+            categories: RuleCategoriesBuilder::default().all().build(),
+            only: Vec::new(),
+            skip: Vec::new(),
+            database_checks: self.checks,
+        };
+        let result = match workspace.pull_file_diagnostics(params) {
+            Ok(result) => result,
+            Err(err) => {
+                error!(
+                    "Failed to pull the diagnostics of {}: {err}",
+                    self.uri.as_str()
+                );
+                return Analysis::Failed;
+            }
+        };
+        // Only the `pgls/*_file` requests change the workspace's documents behind the session.
+        if result
+            .version
+            .is_some_and(|version| version != self.doc.version)
+        {
+            return Analysis::Outdated;
+        }
+        Analysis::Diagnostics(
+            result
+                .diagnostics
+                .into_iter()
+                .filter_map(|diagnostic| {
+                    utils::diagnostic_to_lsp(
+                        diagnostic,
+                        &self.uri,
+                        &self.doc.line_index,
+                        encoding,
+                        None,
+                    )
+                    .inspect_err(|err| error!("failed to convert diagnostic to LSP: {err:?}"))
+                    .ok()
+                })
+                .collect(),
+        )
+    }
+}
+
+impl SessionState {
+    pub(crate) fn new(debounce: DebounceDurations) -> Self {
+        Self {
+            slots: Vec::new(),
+            free: Vec::new(),
+            by_uri: FxHashMap::default(),
+            next_generation: 0,
+            next_run: 0,
+            outbox: VecDeque::new(),
+            sending: false,
+            debounce,
+        }
+    }
+
+    /// Handles `event`, and appends what the task has to do to `effects`, in order. O(1), except
+    /// for building the line index of a text and [`Event::Refresh`], which is O(open documents).
+    pub(crate) fn step(&mut self, event: Event, effects: &mut Vec<Effect>) {
+        match event {
+            Event::DidOpen { uri, version, text } => {
+                let slot = self.slot_of(&uri);
+                let doc = self.next_document(version, &text);
+                let Some(s) = self.slots.get_mut(slot as usize) else {
+                    return;
+                };
+                s.open = true;
+                s.doc = doc;
+                s.wanted = None;
+                // A clear that an earlier close left waiting stays: the run below replaces it,
+                // or, if the run fails, it clears the diagnostics of the closed document.
+                effects.push(Effect::Write(Write::Open { uri, version, text }));
+                self.start(slot, DatabaseChecks::Run, effects);
+            }
+            Event::DidChange { uri, version, text } => {
+                let Some(slot) = self.open_slot(&uri) else {
+                    debug!("ignoring a change of {}, which isn't open", uri.as_str());
+                    return;
+                };
+                let doc = self.next_document(version, &text);
+                let delay = self.debounce.diagnostics;
+                let Some(s) = self.slots.get_mut(slot as usize) else {
+                    return;
+                };
+                s.doc = doc;
+                // The run of the old text stays current until the debounce fires, and its
+                // diagnostics are dropped. A save waiting for its checks against the database
+                // keeps them.
+                s.wanted = Some(match s.wanted {
+                    Some(DatabaseChecks::Run) => DatabaseChecks::Run,
+                    _ => DatabaseChecks::Reuse,
+                });
+                effects.push(Effect::Write(Write::Change {
+                    uri: uri.clone(),
+                    version,
+                    text,
+                }));
+                effects.push(Effect::Debounce { uri, delay });
+            }
+            Event::DidSave { uri } => {
+                let Some(slot) = self.open_slot(&uri) else {
+                    return;
+                };
+                if let Some(s) = self.slots.get_mut(slot as usize) {
+                    s.wanted = Some(DatabaseChecks::Run);
+                }
+                let delay = self.debounce.database_checks;
+                effects.push(Effect::Debounce { uri, delay });
+            }
+            Event::DidClose { uri } => {
+                let Some(slot) = self.open_slot(&uri) else {
+                    debug!("ignoring a close of {}, which isn't open", uri.as_str());
+                    return;
+                };
+                if let Some(s) = self.slots.get_mut(slot as usize) {
+                    s.open = false;
+                    s.wanted = None;
+                }
+                effects.push(Effect::Write(Write::Close { uri }));
+                self.publish(slot, Publish::Clear, effects);
+            }
+            Event::Debounced { uri } => {
+                let Some(slot) = self.open_slot(&uri) else {
+                    return;
+                };
+                if let Some(checks) = self
+                    .slots
+                    .get_mut(slot as usize)
+                    .and_then(|s| s.wanted.take())
+                {
+                    self.start(slot, checks, effects);
+                }
+            }
+            Event::Refresh => {
+                for slot in 0..self.slots.len() {
+                    if self.slots.get(slot).is_some_and(|s| s.open) {
+                        self.start(slot as u32, DatabaseChecks::Run, effects);
+                    }
+                }
+            }
+            Event::Analysed { slot, run, result } => {
+                let Some(s) = self.slots.get_mut(slot as usize) else {
+                    return;
+                };
+                // A newer run started, e.g. after a refresh, and has newer settings.
+                let Some(current) = s.run.filter(|current| current.id == run) else {
+                    debug!("dropping the diagnostics of run {run}, which a newer run replaced");
+                    return;
+                };
+                s.run = None;
+                // The document was closed or changed since the run started, possibly closed and
+                // opened again with the same version.
+                if !s.open || current.generation != s.doc.generation {
+                    debug!(
+                        "dropping the diagnostics of run {run}: {} changed since",
+                        s.uri.as_str()
+                    );
+                    self.release(slot);
+                    return;
+                }
+                let version = s.doc.version;
+                let uri = s.uri.clone();
+                match result {
+                    Analysis::Diagnostics(diagnostics) => {
+                        self.publish(
+                            slot,
+                            Publish::Diagnostics {
+                                version,
+                                diagnostics,
+                            },
+                            effects,
+                        );
+                        effects.push(Effect::Probe { uri });
+                    }
+                    Analysis::Outdated => {}
+                    Analysis::Failed => {
+                        error!("Failed to update the diagnostics of {}", uri.as_str());
+                    }
+                }
+            }
+            Event::Sent => {
+                self.sending = false;
+                self.kick(effects);
+            }
+        }
+    }
+
+    /// The current state of the document `uri`, if it is open.
+    pub(crate) fn snapshot(&self, uri: &Uri) -> Option<Document> {
+        let slot = self.open_slot(uri)?;
+        self.slots.get(slot as usize).map(|s| s.doc.clone())
+    }
+
+    /// Whether the document `uri` is in the state of generation `generation`, or still closed
+    /// if `None`.
+    pub(crate) fn is_current(&self, uri: &Uri, generation: Option<u64>) -> bool {
+        self.snapshot(uri).map(|doc| doc.generation) == generation
+    }
+
+    fn open_slot(&self, uri: &Uri) -> Option<u32> {
+        let slot = *self.by_uri.get(uri)?;
+        self.slots
+            .get(slot as usize)
+            .is_some_and(|s| s.open)
+            .then_some(slot)
+    }
+
+    /// The slot of `uri`, which is new or reused if the document has none.
+    fn slot_of(&mut self, uri: &Uri) -> u32 {
+        if let Some(&slot) = self.by_uri.get(uri) {
+            return slot;
+        }
+        let empty = Slot {
+            uri: uri.clone(),
+            open: false,
+            doc: self.next_document(0, ""),
+            run: None,
+            wanted: None,
+            pending: None,
+        };
+        let slot = match self.free.pop() {
+            Some(slot) => {
+                if let Some(s) = self.slots.get_mut(slot as usize) {
+                    *s = empty;
+                }
+                slot
+            }
+            None => {
+                self.slots.push(empty);
+                u32::try_from(self.slots.len() - 1).unwrap_or(u32::MAX)
+            }
+        };
+        self.by_uri.insert(uri.clone(), slot);
+        slot
+    }
+
+    fn next_document(&mut self, version: i32, text: &str) -> Document {
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        Document {
+            generation,
+            version,
+            line_index: Arc::new(LineIndex::new(text)),
+        }
+    }
+
+    /// Starts a run of the document in `slot`, which replaces its current run.
+    fn start(&mut self, slot: u32, checks: DatabaseChecks, effects: &mut Vec<Effect>) {
+        let Some(s) = self.slots.get_mut(slot as usize) else {
+            return;
+        };
+        let id = self.next_run;
+        self.next_run += 1;
+        s.run = Some(Run {
+            id,
+            generation: s.doc.generation,
+        });
+        effects.push(Effect::Analyse(Analyse {
+            slot,
+            run: id,
+            uri: s.uri.clone(),
+            doc: s.doc.clone(),
+            checks,
+        }));
+    }
+
+    /// Makes `publish` the next one of the document in `slot`, in place of the one waiting.
+    fn publish(&mut self, slot: u32, publish: Publish, effects: &mut Vec<Effect>) {
+        let Some(s) = self.slots.get_mut(slot as usize) else {
+            return;
+        };
+        if s.pending.replace(publish).is_none() {
+            self.outbox.push_back(slot);
+        }
+        self.kick(effects);
+    }
+
+    /// Sends the oldest waiting publish, unless one is in flight.
+    fn kick(&mut self, effects: &mut Vec<Effect>) {
+        while !self.sending {
+            let Some(slot) = self.outbox.pop_front() else {
+                return;
+            };
+            let Some(s) = self.slots.get_mut(slot as usize) else {
+                continue;
+            };
+            let (version, diagnostics) = match s.pending.take() {
+                Some(Publish::Diagnostics {
+                    version,
+                    diagnostics,
+                }) => (Some(version), diagnostics),
+                Some(Publish::Clear) => (None, Vec::new()),
+                None => continue,
+            };
+            effects.push(Effect::Send {
+                uri: s.uri.clone(),
+                version,
+                diagnostics,
+            });
+            self.sending = true;
+            self.release(slot);
+        }
+    }
+
+    /// Frees `slot` if nothing refers to its document any more.
+    fn release(&mut self, slot: u32) {
+        let Some(s) = self.slots.get(slot as usize) else {
+            return;
+        };
+        if s.open || s.pending.is_some() || s.run.is_some() {
+            return;
+        }
+        self.by_uri.remove(&s.uri);
+        self.free.push(slot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The races that the server had, each as the order of events that caused it.
+
+    use std::str::FromStr;
+
+    use super::*;
+
+    fn uri() -> Uri {
+        Uri::from_str("file:///workspace/document.sql").unwrap()
+    }
+
+    fn state() -> SessionState {
+        SessionState::new(DebounceDurations::default())
+    }
+
+    fn step(state: &mut SessionState, event: Event) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        state.step(event, &mut effects);
+        effects
+    }
+
+    fn open(state: &mut SessionState, version: i32) -> (u32, u64) {
+        run_of(&step(
+            state,
+            Event::DidOpen {
+                uri: uri(),
+                version,
+                text: "select 1;".into(),
+            },
+        ))
+    }
+
+    fn change(state: &mut SessionState, version: i32) -> Vec<Effect> {
+        step(
+            state,
+            Event::DidChange {
+                uri: uri(),
+                version,
+                text: format!("select {version};"),
+            },
+        )
+    }
+
+    fn close(state: &mut SessionState) -> Vec<Effect> {
+        step(state, Event::DidClose { uri: uri() })
+    }
+
+    fn analysed(state: &mut SessionState, (slot, run): (u32, u64)) -> Vec<Effect> {
+        step(
+            state,
+            Event::Analysed {
+                slot,
+                run,
+                result: Analysis::Diagnostics(Vec::new()),
+            },
+        )
+    }
+
+    /// The run that `effects` start.
+    fn run_of(effects: &[Effect]) -> (u32, u64) {
+        effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Analyse(analyse) => Some((analyse.slot, analyse.run)),
+                _ => None,
+            })
+            .expect("a run starts")
+    }
+
+    /// The versions that `effects` publish, `None` for a clear.
+    fn sent(effects: &[Effect]) -> Vec<Option<i32>> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Send { version, .. } => Some(*version),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Keeps a publish in flight, so that the next ones wait.
+    fn busy(state: &mut SessionState) {
+        state.sending = true;
+    }
+
+    /// #1008: the version repeats on a reopen, the generation doesn't.
+    #[test]
+    fn a_reopened_document_is_not_current() {
+        let mut state = state();
+        open(&mut state, 1);
+        let opened = state.snapshot(&uri()).unwrap().generation;
+        assert!(state.is_current(&uri(), Some(opened)));
+        close(&mut state);
+        assert!(!state.is_current(&uri(), Some(opened)));
+        open(&mut state, 1);
+        assert!(!state.is_current(&uri(), Some(opened)));
+    }
+
+    /// #760 and #1008: a run that finishes after the close, or after the document was opened
+    /// again with the same version, publishes nothing.
+    #[test]
+    fn a_run_of_a_closed_document_publishes_nothing() {
+        let mut state = state();
+        let first = open(&mut state, 1);
+        assert_eq!(sent(&close(&mut state)), [None]);
+        assert!(sent(&analysed(&mut state, first)).is_empty());
+
+        let reopened = open(&mut state, 1);
+        assert!(sent(&analysed(&mut state, first)).is_empty());
+        assert!(sent(&step(&mut state, Event::Sent)).is_empty());
+        assert_eq!(sent(&analysed(&mut state, reopened)), [Some(1)]);
+    }
+
+    /// #1266, fix 1: a run that started before a change publishes nothing, and the change
+    /// reaches the workspace in the same step as the session.
+    #[test]
+    fn a_run_of_an_older_text_publishes_nothing() {
+        let mut state = state();
+        let first = open(&mut state, 0);
+        let changed = change(&mut state, 1);
+        assert!(matches!(
+            changed.first(),
+            Some(Effect::Write(Write::Change { version: 1, .. }))
+        ));
+        assert!(sent(&analysed(&mut state, first)).is_empty());
+        let second = run_of(&step(&mut state, Event::Debounced { uri: uri() }));
+        assert_eq!(sent(&analysed(&mut state, second)), [Some(1)]);
+    }
+
+    /// #1266, fix 2: diagnostics that wait for an earlier publish are replaced by the clear of a
+    /// close, so the clear comes last.
+    #[test]
+    fn a_close_replaces_the_diagnostics_waiting_before_it() {
+        let mut state = state();
+        let run = open(&mut state, 0);
+        busy(&mut state);
+        assert!(sent(&analysed(&mut state, run)).is_empty());
+        assert!(sent(&close(&mut state)).is_empty());
+        assert_eq!(sent(&step(&mut state, Event::Sent)), [None]);
+        assert!(sent(&step(&mut state, Event::Sent)).is_empty());
+    }
+
+    /// #1420: a run that finishes after a newer one, e.g. one that started before the linter was
+    /// disabled, doesn't replace its diagnostics.
+    #[test]
+    fn an_older_run_publishes_nothing() {
+        let mut state = state();
+        let older = open(&mut state, 0);
+        let newer = run_of(&step(&mut state, Event::Refresh));
+        assert_eq!(sent(&analysed(&mut state, newer)), [Some(0)]);
+        step(&mut state, Event::Sent);
+        assert!(sent(&analysed(&mut state, older)).is_empty());
+    }
+
+    /// #1477: a document opened again while the clear of its close waits keeps the diagnostics of
+    /// its run.
+    #[test]
+    fn a_reopen_keeps_its_diagnostics() {
+        let mut state = state();
+        open(&mut state, 0);
+        busy(&mut state);
+        close(&mut state);
+        let reopened = open(&mut state, 0);
+        analysed(&mut state, reopened);
+        assert_eq!(sent(&step(&mut state, Event::Sent)), [Some(0)]);
+        assert!(sent(&step(&mut state, Event::Sent)).is_empty());
+    }
+
+    /// #1489 and #1487: the step of a close closes the workspace's file and the document at once,
+    /// so a request never finds the document open without its file.
+    #[test]
+    fn a_close_closes_the_file_and_the_document_at_once() {
+        let mut state = state();
+        open(&mut state, 0);
+        let opened = state.snapshot(&uri()).map(|doc| doc.generation);
+        let closed = close(&mut state);
+        assert!(matches!(
+            closed.first(),
+            Some(Effect::Write(Write::Close { .. }))
+        ));
+        assert!(state.snapshot(&uri()).is_none());
+        assert!(!state.is_current(&uri(), opened));
+        assert!(state.is_current(&uri(), None));
+    }
+
+    /// #1496: a close overtaken by a reopen and a second close while a publish is in flight
+    /// clears once.
+    #[test]
+    fn a_close_reopen_and_close_clear_once() {
+        let mut state = state();
+        open(&mut state, 0);
+        busy(&mut state);
+        close(&mut state);
+        let reopened = open(&mut state, 1);
+        analysed(&mut state, reopened);
+        close(&mut state);
+        assert_eq!(sent(&step(&mut state, Event::Sent)), [None]);
+        assert!(sent(&step(&mut state, Event::Sent)).is_empty());
+    }
+
+    /// A document opened again whose run fails gets the clear of its close, instead of keeping
+    /// the diagnostics of the closed one.
+    #[test]
+    fn a_reopen_whose_run_fails_is_cleared() {
+        let mut state = state();
+        open(&mut state, 0);
+        busy(&mut state);
+        close(&mut state);
+        let (slot, run) = open(&mut state, 0);
+        let failed = Event::Analysed {
+            slot,
+            run,
+            result: Analysis::Failed,
+        };
+        assert!(sent(&step(&mut state, failed)).is_empty());
+        assert_eq!(sent(&step(&mut state, Event::Sent)), [None]);
+    }
+
+    /// A change while the checks against the database of a save wait keeps them.
+    #[test]
+    fn a_change_keeps_the_checks_of_a_save() {
+        let mut state = state();
+        open(&mut state, 0);
+        step(&mut state, Event::DidSave { uri: uri() });
+        change(&mut state, 1);
+        let debounced = step(&mut state, Event::Debounced { uri: uri() });
+        assert!(matches!(
+            debounced.as_slice(),
+            [Effect::Analyse(Analyse {
+                checks: DatabaseChecks::Run,
+                ..
+            })]
+        ));
+        assert!(step(&mut state, Event::Debounced { uri: uri() }).is_empty());
+    }
+
+    /// A closed document's slot is reused once its clear is sent.
+    #[test]
+    fn closed_documents_free_their_slots() {
+        let mut state = state();
+        for version in 0..4 {
+            let run = open(&mut state, version);
+            analysed(&mut state, run);
+            step(&mut state, Event::Sent);
+            close(&mut state);
+            step(&mut state, Event::Sent);
+        }
+        assert_eq!(state.slots.len(), 1);
+        assert!(state.by_uri.is_empty());
+    }
+}
