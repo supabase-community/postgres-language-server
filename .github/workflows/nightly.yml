@@ -182,7 +182,7 @@ jobs:
         run: cargo test --release -p pgls_lsp --test split_edited -- --ignored --exact two_edits --nocapture
         env:
           SPLIT_SEARCH_SEED: ${{ github.run_id }}
-          SPLIT_SEARCH_DOCUMENTS: 5832
+          SPLIT_SEARCH_DOCUMENTS: 6859
 
   # Calls every operator and function of `pg_catalog` with each kind of argument and compares the
   # findings and the inferred types with what Postgres describes
