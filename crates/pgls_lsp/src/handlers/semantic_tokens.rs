@@ -1,6 +1,8 @@
 use pgls_workspace::{
     WorkspaceError,
-    features::semantic_tokens::{PullSemanticTokensParams, SemanticTokenKind},
+    features::semantic_tokens::{
+        PullSemanticTokensParams, PullSemanticTokensResult, SemanticTokenKind,
+    },
 };
 use tower_lsp_server::ls_types::{
     self, SemanticTokenModifier, SemanticTokenType, SemanticTokens, SemanticTokensLegend,
@@ -48,62 +50,48 @@ fn token_type(kind: SemanticTokenKind) -> u32 {
     }
 }
 
+/// The tokens of the document, or of the statements that overlap `range`, `None` if the
+/// database can't be reached.
 #[tracing::instrument(level = "debug", skip(session), err)]
-pub(crate) fn semantic_tokens_full(
-    session: &Session,
-    doc: &Document,
-    params: ls_types::SemanticTokensParams,
-) -> Result<Option<ls_types::SemanticTokensResult>, LspError> {
-    Ok(
-        semantic_tokens(session, doc, &params.text_document.uri, None)?
-            .map(ls_types::SemanticTokensResult::Tokens),
-    )
-}
-
-#[tracing::instrument(level = "debug", skip(session), err)]
-pub(crate) fn semantic_tokens_range(
-    session: &Session,
-    doc: &Document,
-    params: ls_types::SemanticTokensRangeParams,
-) -> Result<Option<ls_types::SemanticTokensRangeResult>, LspError> {
-    Ok(
-        semantic_tokens(session, doc, &params.text_document.uri, Some(params.range))?
-            .map(ls_types::SemanticTokensRangeResult::Tokens),
-    )
-}
-
-/// The tokens of the document, or of the statements that overlap `range`, encoded relative to
-/// each other as the protocol requires.
-fn semantic_tokens(
+pub(crate) fn pull_semantic_tokens(
     session: &Session,
     doc: &Document,
     url: &ls_types::Uri,
     range: Option<ls_types::Range>,
-) -> Result<Option<SemanticTokens>, LspError> {
+) -> Result<Option<PullSemanticTokensResult>, LspError> {
     let path = session.file_path(url)?;
     let project_key = session.project_key(&path);
-    let encoding = session.position_encoding();
     // A range that ends past the end of the document, as some clients send, gets the tokens
     // of the whole document.
-    let range = range.and_then(|range| from_lsp::text_range(&doc.line_index, range, encoding).ok());
+    let range = range.and_then(|range| {
+        from_lsp::text_range(&doc.line_index, range, session.position_encoding()).ok()
+    });
 
-    let result = match session
+    match session
         .workspace
         .pull_semantic_tokens(PullSemanticTokensParams {
             project_key,
             path,
             range,
         }) {
-        Ok(result) => result,
-        Err(e) => match e {
-            WorkspaceError::DatabaseConnectionError(_) => {
-                session.checked_without_database();
-                return Ok(None);
-            }
-            _ => return Err(e.into()),
-        },
-    };
+        Ok(result) => Ok(Some(result)),
+        Err(WorkspaceError::DatabaseConnectionError(_)) => {
+            session.checked_without_database();
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
 
+/// The tokens of [`pull_semantic_tokens`], encoded relative to each other as the protocol
+/// requires.
+pub(crate) fn semantic_tokens(
+    session: &Session,
+    doc: &Document,
+    result: Option<PullSemanticTokensResult>,
+) -> Option<SemanticTokens> {
+    let result = result?;
+    let encoding = session.position_encoding();
     let mut data = Vec::with_capacity(result.tokens.len());
     let mut previous = ls_types::Position::default();
     for token in result.tokens {
@@ -138,8 +126,8 @@ fn semantic_tokens(
         previous = start;
     }
 
-    Ok(Some(SemanticTokens {
+    Some(SemanticTokens {
         result_id: None,
         data,
-    }))
+    })
 }

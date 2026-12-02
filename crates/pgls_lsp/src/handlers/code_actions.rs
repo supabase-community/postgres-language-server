@@ -15,51 +15,92 @@ use tower_lsp_server::ls_types::{
 };
 
 use pgls_workspace::features::code_actions::{
-    CodeActionKind, CodeActionsParams, CommandActionCategory, ExecuteStatementParams, FixFileMode,
-    FixFileParams, SUPPRESSION_ACTION_CATEGORY,
+    CodeActionKind, CodeActionsParams, CodeActionsResult, CommandActionCategory,
+    ExecuteStatementParams, FixFileMode, FixFileParams, SUPPRESSION_ACTION_CATEGORY,
 };
 use pgls_workspace::workspace::{
     GetFileContentParams, InvalidateSchemaCacheParams, SchemaCacheScope,
 };
 use std::sync::Arc;
 
-#[tracing::instrument(level = "debug", skip(session), err)]
-pub(crate) fn get_actions(
-    session: &Session,
-    doc: &Document,
+/// What [`get_actions`] reads from the workspace for a request.
+pub(crate) struct PulledActions {
     params: ls_types::CodeActionParams,
-) -> Result<ls_types::CodeActionResponse> {
-    let url = params.text_document.uri;
-    let path = session.file_path(&url)?;
-    let project_key = session.project_key(&path);
+    /// The text of the document and the text with all safe fixes applied, if the fix-all action
+    /// was requested and a fix applies.
+    fixed: Option<(String, String)>,
+    /// The actions at the cursor, `None` if only the fix-all action was requested.
+    actions: Option<CodeActionsResult>,
+}
 
-    // On save, editors only ask for the fix-all action, which doesn't need the other actions.
-    let requested = params
+/// The kinds of actions that a request asks for, `None` for all.
+fn requested_kinds(params: &ls_types::CodeActionParams) -> Option<&[ls_types::CodeActionKind]> {
+    params
         .context
         .only
         .as_deref()
-        .filter(|kinds| !kinds.is_empty());
-    let fix_all = requested
+        .filter(|kinds| !kinds.is_empty())
+}
+
+#[tracing::instrument(level = "debug", skip(session), err)]
+pub(crate) fn pull_actions(
+    session: &Session,
+    doc: &Document,
+    params: ls_types::CodeActionParams,
+) -> Result<PulledActions> {
+    let path = session.file_path(&params.text_document.uri)?;
+    let project_key = session.project_key(&path);
+
+    // On save, editors only ask for the fix-all action, which doesn't need the other actions.
+    let requested = requested_kinds(&params);
+    let fixed = requested
         .is_some_and(|kinds| kinds.iter().any(|kind| covers(kind, FIX_ALL_KIND)))
-        .then(|| fix_all_action(session, doc, &url, path.clone()))
+        .then(|| fixed_file(session, path.clone()))
         .transpose()?
         .flatten();
-    if requested.is_some_and(|kinds| kinds.iter().all(|kind| covers(kind, FIX_ALL_KIND))) {
+    let actions =
+        if requested.is_some_and(|kinds| kinds.iter().all(|kind| covers(kind, FIX_ALL_KIND))) {
+            None
+        } else {
+            let cursor_position = get_cursor_position(session, doc, params.range.start)?;
+            Some(session.workspace.pull_code_actions(CodeActionsParams {
+                project_key,
+                path,
+                cursor_position,
+                only: vec![],
+                skip: vec![],
+            })?)
+        };
+    Ok(PulledActions {
+        params,
+        fixed,
+        actions,
+    })
+}
+
+/// The actions of [`pull_actions`], with their edits placed in the document.
+pub(crate) fn get_actions(
+    session: &Session,
+    doc: &Document,
+    pulled: PulledActions,
+) -> Result<ls_types::CodeActionResponse> {
+    let PulledActions {
+        params,
+        fixed,
+        actions,
+    } = pulled;
+    let url = &params.text_document.uri;
+    let requested = requested_kinds(&params);
+    let fix_all = fixed
+        .map(|(content, fixed)| fix_all_action(session, doc, url, &content, &fixed))
+        .transpose()?
+        .flatten();
+    let Some(workspace_actions) = actions else {
         return Ok(fix_all
             .into_iter()
             .map(CodeActionOrCommand::CodeAction)
             .collect());
-    }
-
-    let cursor_position = get_cursor_position(session, doc, params.range.start)?;
-
-    let workspace_actions = session.workspace.pull_code_actions(CodeActionsParams {
-        project_key,
-        path,
-        cursor_position,
-        only: vec![],
-        skip: vec![],
-    })?;
+    };
 
     let actions: Vec<CodeAction> = workspace_actions
         .actions
@@ -79,7 +120,7 @@ pub(crate) fn get_actions(
                                 command: command_id,
                                 arguments: Some(vec![
                                     serde_json::to_value(&stmt_id).ok()?,
-                                    serde_json::to_value(&url).ok()?,
+                                    serde_json::to_value(url).ok()?,
                                 ]),
                             }
                         }),
@@ -143,7 +184,7 @@ pub(crate) fn get_actions(
                         edit.category.to_str().into_owned(),
                     )),
                     diagnostics: (!diagnostics.is_empty()).then_some(diagnostics),
-                    edit: Some(workspace_edit(session, doc, &url, edits)),
+                    edit: Some(workspace_edit(session, doc, url, edits)),
                     is_preferred: (is_fix && edit.applicability == Applicability::Always)
                         .then_some(true),
                     disabled: action
@@ -195,13 +236,8 @@ fn covers(requested: &ls_types::CodeActionKind, kind: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('.'))
 }
 
-/// The action that applies all safe fixes of the document, if there are any.
-fn fix_all_action(
-    session: &Session,
-    doc: &Document,
-    url: &ls_types::Uri,
-    path: pgls_fs::PgLSPath,
-) -> Result<Option<CodeAction>> {
+/// The text of the document and the text with all safe fixes applied, if a fix applies.
+fn fixed_file(session: &Session, path: pgls_fs::PgLSPath) -> Result<Option<(String, String)>> {
     let project_key = session.project_key(&path);
     let content = session.workspace.get_file_content(GetFileContentParams {
         project_key,
@@ -217,13 +253,18 @@ fn fix_all_action(
     if fixed.fixes_applied == 0 || fixed.code == content {
         return Ok(None);
     }
+    Ok(Some((content, fixed.code)))
+}
 
-    let Some(edit) = fix_all_edit(
-        &content,
-        &doc.line_index,
-        &fixed.code,
-        session.position_encoding(),
-    )?
+/// The action that turns `content`, the text of the document, into `fixed`.
+fn fix_all_action(
+    session: &Session,
+    doc: &Document,
+    url: &ls_types::Uri,
+    content: &str,
+    fixed: &str,
+) -> Result<Option<CodeAction>> {
+    let Some(edit) = fix_all_edit(content, &doc.line_index, fixed, session.position_encoding())?
     else {
         return Ok(None);
     };

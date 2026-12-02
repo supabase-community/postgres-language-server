@@ -1,6 +1,6 @@
 use pgls_workspace::{
     WorkspaceError,
-    features::inlay_hints::{InlayHintKind, PullInlayHintsParams},
+    features::inlay_hints::{InlayHintKind, PullInlayHintsParams, PullInlayHintsResult},
 };
 use tower_lsp_server::ls_types;
 
@@ -11,33 +11,40 @@ use crate::{
     session::Session,
 };
 
+/// The hints of the range of `params`, `None` if the database can't be reached.
 #[tracing::instrument(level = "debug", skip(session), err)]
-pub(crate) fn inlay_hints(
+pub(crate) fn pull_inlay_hints(
     session: &Session,
     doc: &Document,
     params: ls_types::InlayHintParams,
-) -> Result<Option<Vec<ls_types::InlayHint>>, LspError> {
+) -> Result<Option<PullInlayHintsResult>, LspError> {
     let url = params.text_document.uri;
     let path = session.file_path(&url)?;
     let project_key = session.project_key(&path);
-    let encoding = session.position_encoding();
-    let range = from_lsp::text_range(&doc.line_index, params.range, encoding)?;
+    let range = from_lsp::text_range(&doc.line_index, params.range, session.position_encoding())?;
 
-    let result = match session.workspace.pull_inlay_hints(PullInlayHintsParams {
+    match session.workspace.pull_inlay_hints(PullInlayHintsParams {
         project_key,
         path,
         range,
     }) {
-        Ok(result) => result,
-        Err(e) => match e {
-            WorkspaceError::DatabaseConnectionError(_) => {
-                session.checked_without_database();
-                return Ok(None);
-            }
-            _ => return Err(e.into()),
-        },
-    };
+        Ok(result) => Ok(Some(result)),
+        Err(WorkspaceError::DatabaseConnectionError(_)) => {
+            session.checked_without_database();
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
 
+/// The hints of [`pull_inlay_hints`], placed in the document.
+pub(crate) fn inlay_hints(
+    session: &Session,
+    doc: &Document,
+    result: Option<PullInlayHintsResult>,
+) -> Option<Vec<ls_types::InlayHint>> {
+    let result = result?;
+    let encoding = session.position_encoding();
     // A hint that can't be placed is left out rather than failing the whole response.
     let hints = result
         .hints
@@ -61,5 +68,5 @@ pub(crate) fn inlay_hints(
         })
         .collect();
 
-    Ok(Some(hints))
+    Some(hints)
 }
