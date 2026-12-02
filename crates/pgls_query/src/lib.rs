@@ -2,6 +2,8 @@ mod ast_impl;
 mod deparse;
 mod error;
 mod fingerprint;
+#[cfg(feature = "testing")]
+mod grammar;
 mod identifier;
 mod iter_mut;
 mod iter_ref;
@@ -20,6 +22,8 @@ pub use ast_impl::{AlterDomainKind, ConstraintSite};
 pub use deparse::*;
 pub use error::*;
 pub use fingerprint::*;
+#[cfg(feature = "testing")]
+pub use grammar::LrParser;
 pub use identifier::Identifier;
 pub use iter_mut::*;
 pub use iter_ref::*;
