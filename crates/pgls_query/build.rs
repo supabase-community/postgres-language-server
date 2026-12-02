@@ -388,7 +388,8 @@ fn write_grammar_tables(
             format!("gram.c not found ({error}). Run: git submodule update --init --recursive")
         })?;
     println!("cargo:rerun-if-changed={}", gram_path.display());
-    let gram = std::fs::read_to_string(&gram_path)?;
+    // A Windows checkout may have `\r\n` line ends, which the searches below don't expect.
+    let gram = std::fs::read_to_string(&gram_path)?.replace("\r\n", "\n");
 
     let mut out = String::from("// The parse tables of `gram.c`, written by `build.rs`.\n");
     for name in GRAMMAR_DEFINES {

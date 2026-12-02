@@ -235,15 +235,15 @@ impl LrParser {
         let Some(&base) = YYPACT.get(state) else {
             return Action::Error;
         };
-        if base != YYPACT_NINF {
-            if let Some(entry) = Self::table(base + symbol, symbol) {
-                return match entry {
-                    YYFINAL => Action::Accept,
-                    1.. => u16::try_from(entry).map_or(Action::Error, Action::Shift),
-                    0 | YYTABLE_NINF => Action::Error,
-                    _ => usize::try_from(-entry).map_or(Action::Error, Action::Reduce),
-                };
-            }
+        if base != YYPACT_NINF
+            && let Some(entry) = Self::table(base + symbol, symbol)
+        {
+            return match entry {
+                YYFINAL => Action::Accept,
+                1.. => u16::try_from(entry).map_or(Action::Error, Action::Shift),
+                0 | YYTABLE_NINF => Action::Error,
+                _ => usize::try_from(-entry).map_or(Action::Error, Action::Reduce),
+            };
         }
         match YYDEFACT.get(state) {
             None | Some(0) => Action::Error,
