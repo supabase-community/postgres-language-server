@@ -49,6 +49,7 @@ pub(crate) struct SessionState {
     /// Whether a publish is on its way to the client, see [`Event::Sent`].
     sending: bool,
     debounce: DebounceDurations,
+    encoding: PositionEncoding,
 }
 
 #[derive(Clone)]
@@ -121,7 +122,10 @@ pub(crate) enum Event {
 
 /// What a diagnostics run found.
 pub(crate) enum Analysis {
-    Diagnostics(Vec<lsp::Diagnostic>),
+    /// The diagnostics, which the step converts with the line index of the document once it knows
+    /// that the run analysed its current text: a document closed and opened again can have the
+    /// version of the run, but another text.
+    Diagnostics(Vec<pgls_diagnostics::serde::Diagnostic>),
     /// The document changed while the run worked, so it stopped.
     Outdated,
     Failed,
@@ -199,20 +203,15 @@ pub(crate) struct Analyse {
     pub(crate) slot: u32,
     pub(crate) run: u64,
     pub(crate) uri: Uri,
-    /// The state of the document when the run started. Its line index converts the diagnostics.
-    pub(crate) doc: Document,
+    /// The version of the document when the run started.
+    pub(crate) version: i32,
     pub(crate) checks: DatabaseChecks,
 }
 
 impl Analyse {
-    /// Analyses the document as `workspace` has it now. Its text is that of `self.doc` unless a
-    /// step changed the document since, and then the result is dropped.
-    pub(crate) fn execute(
-        &self,
-        workspace: &dyn Workspace,
-        project_key: ProjectKey,
-        encoding: PositionEncoding,
-    ) -> Analysis {
+    /// Analyses the document as `workspace` has it now. Its text is that of the run's start
+    /// unless a step changed the document since, and then the step drops the result.
+    pub(crate) fn execute(&self, workspace: &dyn Workspace, project_key: ProjectKey) -> Analysis {
         let params = PullFileDiagnosticsParams {
             project_key,
             path: PgLSPath::new(document_path(&self.uri)),
@@ -232,35 +231,21 @@ impl Analyse {
                 return Analysis::Failed;
             }
         };
-        // Only the `pgls/*_file` requests change the workspace's documents behind the session.
+        // Stopped by a change, or the `pgls/*_file` requests changed the document behind the
+        // session.
         if result
             .version
-            .is_some_and(|version| version != self.doc.version)
+            .is_some_and(|version| version != self.version)
         {
             return Analysis::Outdated;
         }
-        Analysis::Diagnostics(
-            result
-                .diagnostics
-                .into_iter()
-                .filter_map(|diagnostic| {
-                    utils::diagnostic_to_lsp(
-                        diagnostic,
-                        &self.uri,
-                        &self.doc.line_index,
-                        encoding,
-                        None,
-                    )
-                    .inspect_err(|err| error!("failed to convert diagnostic to LSP: {err:?}"))
-                    .ok()
-                })
-                .collect(),
-        )
+        Analysis::Diagnostics(result.diagnostics)
     }
 }
 
 impl SessionState {
-    pub(crate) fn new(debounce: DebounceDurations) -> Self {
+    /// A state whose diagnostics have positions in `encoding`.
+    pub(crate) fn new(debounce: DebounceDurations, encoding: PositionEncoding) -> Self {
         Self {
             slots: Vec::new(),
             free: Vec::new(),
@@ -270,11 +255,13 @@ impl SessionState {
             outbox: VecDeque::new(),
             sending: false,
             debounce,
+            encoding,
         }
     }
 
     /// Handles `event`, and appends what the task has to do to `effects`, in order. O(1), except
-    /// for building the line index of a text and [`Event::Refresh`], which is O(open documents).
+    /// for building the line index of a text, converting the diagnostics of a run, and
+    /// [`Event::Refresh`], which is O(open documents).
     pub(crate) fn step(&mut self, event: Event, effects: &mut Vec<Effect>) {
         match event {
             Event::DidOpen { uri, version, text } => {
@@ -381,6 +368,22 @@ impl SessionState {
                 let uri = s.uri.clone();
                 match result {
                     Analysis::Diagnostics(diagnostics) => {
+                        let diagnostics = diagnostics
+                            .into_iter()
+                            .filter_map(|diagnostic| {
+                                utils::diagnostic_to_lsp(
+                                    diagnostic,
+                                    &uri,
+                                    &s.doc.line_index,
+                                    self.encoding,
+                                    None,
+                                )
+                                .inspect_err(|err| {
+                                    error!("failed to convert diagnostic to LSP: {err:?}");
+                                })
+                                .ok()
+                            })
+                            .collect();
                         self.publish(
                             slot,
                             Publish::Diagnostics {
@@ -478,7 +481,7 @@ impl SessionState {
             slot,
             run: id,
             uri: s.uri.clone(),
-            doc: s.doc.clone(),
+            version: s.doc.version,
             checks,
         }));
     }
@@ -547,7 +550,7 @@ mod tests {
     }
 
     fn state() -> SessionState {
-        SessionState::new(DebounceDurations::default())
+        SessionState::new(DebounceDurations::default(), PositionEncoding::Utf8)
     }
 
     fn step(state: &mut SessionState, event: Event) -> Vec<Effect> {
@@ -751,6 +754,70 @@ mod tests {
         };
         assert!(sent(&step(&mut state, failed)).is_empty());
         assert_eq!(sent(&step(&mut state, Event::Sent)), [None]);
+    }
+
+    /// A run of a closed document can read the text of the document opened again with the same
+    /// version, which the version doesn't tell apart. Its diagnostics are dropped before anything
+    /// converts them with the line index of another text.
+    #[test]
+    fn a_run_that_read_a_reopened_text_publishes_nothing() {
+        use pgls_configuration::PartialConfiguration;
+        use pgls_configuration::database::PartialDatabaseConfiguration;
+        use pgls_workspace::workspace::server::WorkspaceServer;
+        use pgls_workspace::workspace::{RegisterProjectFolderParams, UpdateSettingsParams};
+
+        let workspace = WorkspaceServer::new();
+        let project_key = workspace
+            .register_project_folder(RegisterProjectFolderParams {
+                path: None,
+                real_path: None,
+            })
+            .unwrap();
+        let mut configuration = PartialConfiguration::init();
+        configuration.db = Some(PartialDatabaseConfiguration {
+            disable_connection: Some(true),
+            ..Default::default()
+        });
+        workspace
+            .update_settings(UpdateSettingsParams {
+                project_key,
+                configuration,
+                gitignore_matches: vec![],
+                vcs_base_path: None,
+                workspace_directory: None,
+                replace: true,
+            })
+            .unwrap();
+        let mut state = state();
+        // Applies the writes of `event`, and returns the run it starts.
+        let handle = |state: &mut SessionState, event| {
+            let mut run = None;
+            for effect in step(state, event) {
+                match effect {
+                    Effect::Write(write) => write.apply(&workspace, project_key).unwrap(),
+                    Effect::Analyse(analyse) => run = Some(analyse),
+                    _ => {}
+                }
+            }
+            run
+        };
+        let open = |text: &str| Event::DidOpen {
+            uri: uri(),
+            version: 1,
+            text: text.into(),
+        };
+
+        let first = handle(&mut state, open("select 1;")).unwrap();
+        handle(&mut state, Event::DidClose { uri: uri() });
+        handle(&mut state, open("select 1;\n\nselect from;\n")).unwrap();
+        let result = first.execute(&workspace, project_key);
+        assert!(matches!(&result, Analysis::Diagnostics(found) if !found.is_empty()));
+        let analysed = Event::Analysed {
+            slot: first.slot,
+            run: first.run,
+            result,
+        };
+        assert!(step(&mut state, analysed).is_empty());
     }
 
     /// A change while the checks against the database of a save wait keeps them.

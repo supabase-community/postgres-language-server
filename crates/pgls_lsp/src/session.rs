@@ -536,8 +536,9 @@ impl Session {
     /// reading the client's messages.
     pub(crate) async fn send(self: &Arc<Self>, message: CoreMessage) {
         if let Some(receiver) = self.core_receiver.lock().take() {
+            // The client's messages come after `initialize`, which negotiates the encoding.
             let core = CoreTask {
-                state: SessionState::new(self.debounce),
+                state: SessionState::new(self.debounce, self.position_encoding()),
                 debounces: FxHashMap::default(),
             };
             tokio::spawn(core.run(Arc::downgrade(self), receiver));
@@ -613,11 +614,7 @@ impl Session {
         let result = self
             .spawn_blocking(move || {
                 let project_key = session.project_key(&document_path(&analyse.uri));
-                analyse.execute(
-                    &*session.workspace,
-                    project_key,
-                    session.position_encoding(),
-                )
+                analyse.execute(&*session.workspace, project_key)
             })
             .await
             .unwrap_or_else(|err| {
