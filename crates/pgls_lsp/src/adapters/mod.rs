@@ -2,8 +2,9 @@
 
 use pgls_line_index::{PositionEncoding, WideEncoding};
 use pgls_text_size::TextSize;
-use tower_lsp_server::ls_types::{ClientCapabilities, Position, PositionEncodingKind, Uri};
+use tower_lsp_server::ls_types::{ClientCapabilities, Position, PositionEncodingKind};
 
+use crate::documents::Document;
 use crate::session::Session;
 
 pub(crate) mod from_lsp;
@@ -29,13 +30,9 @@ pub(crate) fn negotiated_encoding(capabilities: &ClientCapabilities) -> Position
 
 pub(crate) fn get_cursor_position(
     session: &Session,
-    url: &Uri,
+    doc: &Document,
     position: Position,
 ) -> anyhow::Result<TextSize> {
-    let doc = session
-        .document(url)
-        .map_err(|_| anyhow::anyhow!("Document not found."))?;
-
     let cursor_pos = from_lsp::offset(&doc.line_index, position, session.position_encoding())?;
 
     Ok(cursor_pos)
