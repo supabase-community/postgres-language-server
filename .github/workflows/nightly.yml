@@ -255,32 +255,12 @@ jobs:
       # The edges lsp_sessions reaches depend on timing too, so its corpus would keep growing, and
       # with it the replay at the start of every run. Keeping the fewest inputs that cover the
       # edges bounds it: from 640 inputs after two runs to 337, in 48 s. lsp_messages' corpus grows
-      # by about 1,100 inputs a run, 3 ms of its replay each. matrix.cmin has the target's
-      # libFuzzer flags.
-      # TEMPORARY measurement, removed before any PR.
-      - name: Measure the full corpus
-        if: github.event_name != 'pull_request' && matrix.target == 'lsp_messages'
-        run: |
-          ls fuzz/corpus/lsp_messages | wc -l
-          mkdir -p /tmp/full
-          time cargo fuzz run --fuzz-dir fuzz -s none -a --target "$(rustc -vV | sed -n 's/^host: //p')" lsp_messages /tmp/full fuzz/corpus/lsp_messages -- -merge=1 -max_len=4096 -timeout=30
-        env:
-          CC: ${{ github.workspace }}/fuzz/asan-cc
-          RUSTFLAGS: -Clinker=clang -Clink-arg=-fsanitize=address
+      # by about 2,000 inputs a run, 3 ms of its replay each; without hit counts, cmin keeps 1,710 of
+      # 5,156 with the same edges, in 43 s. matrix.cmin has the target's libFuzzer flags.
       - name: Minimize the corpus
         if: github.event_name != 'pull_request' && matrix.cmin
         run: |
           cargo fuzz cmin --fuzz-dir fuzz -s none -a --target "$(rustc -vV | sed -n 's/^host: //p')" ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} -- ${{ matrix.cmin }}
-        env:
-          CC: ${{ github.workspace }}/fuzz/asan-cc
-          RUSTFLAGS: -Clinker=clang -Clink-arg=-fsanitize=address
-      # TEMPORARY measurement, removed before any PR.
-      - name: Measure the next replay
-        if: github.event_name != 'pull_request' && matrix.target == 'lsp_messages'
-        run: |
-          ls fuzz/corpus/lsp_messages | wc -l
-          cp -r fuzz/corpus/lsp_messages /tmp/replay
-          time cargo fuzz run --fuzz-dir fuzz -s none -a --target "$(rustc -vV | sed -n 's/^host: //p')" lsp_messages /tmp/replay fuzz/seeds/lsp_messages -- -runs=0 -max_len=4096 -timeout=30
         env:
           CC: ${{ github.workspace }}/fuzz/asan-cc
           RUSTFLAGS: -Clinker=clang -Clink-arg=-fsanitize=address
