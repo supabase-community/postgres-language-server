@@ -1,7 +1,7 @@
 use crate::activity::{Activity, AwaitPoint, Job};
 use crate::adapters::negotiated_encoding;
 use crate::documents::Document;
-use crate::session_state::{Analyse, Analysis, Effect, Event, SessionState, Write};
+use crate::session_state::{Analyse, Effect, Event, SessionState, Write};
 use crate::utils::apply_document_changes;
 use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
@@ -563,19 +563,6 @@ impl Session {
         answer.await.ok().flatten()
     }
 
-    /// Whether the document `uri` is still in the state of generation `generation`, or still
-    /// closed if `None`, after every message sent before.
-    pub(crate) async fn is_current(self: &Arc<Self>, uri: &Uri, generation: Option<u64>) -> bool {
-        let (reply, answer) = oneshot::channel();
-        self.send(CoreMessage::IsCurrent {
-            uri: uri.clone(),
-            generation,
-            reply,
-        })
-        .await;
-        answer.await.unwrap_or(false)
-    }
-
     /// The text of `uri` after `changes`, made from the workspace's text.
     fn changed_text(
         &self,
@@ -611,7 +598,7 @@ impl Session {
         }
         let (slot, run) = (analyse.slot, analyse.run);
         let session = Arc::clone(&self);
-        let result = self
+        let diagnostics = self
             .spawn_blocking(move || {
                 let project_key = session.project_key(&document_path(&analyse.uri));
                 analyse.execute(&*session.workspace, project_key)
@@ -619,10 +606,14 @@ impl Session {
             .await
             .unwrap_or_else(|err| {
                 error!("A diagnostics run failed: {err}");
-                Analysis::Failed
+                None
             });
-        self.send(Event::Analysed { slot, run, result }.into())
-            .await;
+        let analysed = Event::Analysed {
+            slot,
+            run,
+            diagnostics,
+        };
+        self.send(analysed.into()).await;
     }
 
     /// Sends the diagnostics of `uri` to the client.
@@ -1221,11 +1212,6 @@ pub(crate) enum CoreMessage {
         uri: Uri,
         reply: oneshot::Sender<Option<Document>>,
     },
-    IsCurrent {
-        uri: Uri,
-        generation: Option<u64>,
-        reply: oneshot::Sender<bool>,
-    },
 }
 
 impl From<Event> for CoreMessage {
@@ -1281,14 +1267,6 @@ impl CoreTask {
             }
             CoreMessage::Snapshot { uri, reply } => {
                 let _ = reply.send(self.state.snapshot(&uri));
-                return;
-            }
-            CoreMessage::IsCurrent {
-                uri,
-                generation,
-                reply,
-            } => {
-                let _ = reply.send(self.state.is_current(&uri, generation));
                 return;
             }
         };

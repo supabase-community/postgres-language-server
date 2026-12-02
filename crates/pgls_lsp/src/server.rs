@@ -87,7 +87,8 @@ impl LSPServer {
             }
         };
         // A handler fails, too, when the client closed the document meanwhile.
-        if !self.session.is_current(uri, Some(generation)).await {
+        let current = self.session.snapshot(uri).await.map(|doc| doc.generation);
+        if current != Some(generation) {
             return Err(jsonrpc::Error::content_modified());
         }
         result.map_err(into_lsp_error)

@@ -63,8 +63,9 @@ struct Slot {
     /// The checks of the debounced run that an edit or a save asked for, see
     /// [`Event::Debounced`].
     wanted: Option<DatabaseChecks>,
-    /// What the client gets next for the document. It is in the outbox exactly when it is `Some`.
-    pending: Option<Publish>,
+    /// The version and diagnostics the client gets next for the document, no version and none
+    /// for the clear of a close. It is in the outbox exactly when it is `Some`.
+    pending: Option<(Option<i32>, Vec<lsp::Diagnostic>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -72,16 +73,6 @@ struct Run {
     id: u64,
     /// The generation of the document that the run analyses.
     generation: u64,
-}
-
-#[derive(Clone)]
-enum Publish {
-    Diagnostics {
-        version: i32,
-        diagnostics: Vec<lsp::Diagnostic>,
-    },
-    /// The empty diagnostics of a closed document.
-    Clear,
 }
 
 /// What happens to the session, in the order the task handles it.
@@ -110,25 +101,17 @@ pub(crate) enum Event {
     /// The diagnostics of every document may have changed: the settings were loaded, the schema
     /// was invalidated or a statement was executed.
     Refresh,
-    /// The run `run` of [`Effect::Analyse`] finished.
+    /// The run `run` of [`Effect::Analyse`] finished, with the diagnostics it found, or none if
+    /// it failed or its document changed meanwhile. The step converts them with the line index
+    /// of the document once it knows that the run analysed its current text: a document closed
+    /// and opened again can have the version of the run, but another text.
     Analysed {
         slot: u32,
         run: u64,
-        result: Analysis,
+        diagnostics: Option<Vec<pgls_diagnostics::serde::Diagnostic>>,
     },
     /// The publish of the last [`Effect::Send`] was written to the client.
     Sent,
-}
-
-/// What a diagnostics run found.
-pub(crate) enum Analysis {
-    /// The diagnostics, which the step converts with the line index of the document once it knows
-    /// that the run analysed its current text: a document closed and opened again can have the
-    /// version of the run, but another text.
-    Diagnostics(Vec<pgls_diagnostics::serde::Diagnostic>),
-    /// The document changed while the run worked, so it stopped.
-    Outdated,
-    Failed,
 }
 
 /// What a step asks the task to do.
@@ -211,7 +194,11 @@ pub(crate) struct Analyse {
 impl Analyse {
     /// Analyses the document as `workspace` has it now. Its text is that of the run's start
     /// unless a step changed the document since, and then the step drops the result.
-    pub(crate) fn execute(&self, workspace: &dyn Workspace, project_key: ProjectKey) -> Analysis {
+    pub(crate) fn execute(
+        &self,
+        workspace: &dyn Workspace,
+        project_key: ProjectKey,
+    ) -> Option<Vec<pgls_diagnostics::serde::Diagnostic>> {
         let params = PullFileDiagnosticsParams {
             project_key,
             path: PgLSPath::new(document_path(&self.uri)),
@@ -228,18 +215,15 @@ impl Analyse {
                     "Failed to pull the diagnostics of {}: {err}",
                     self.uri.as_str()
                 );
-                return Analysis::Failed;
+                return None;
             }
         };
         // Stopped by a change, or the `pgls/*_file` requests changed the document behind the
         // session.
-        if result
+        let outdated = result
             .version
-            .is_some_and(|version| version != self.version)
-        {
-            return Analysis::Outdated;
-        }
-        Analysis::Diagnostics(result.diagnostics)
+            .is_some_and(|version| version != self.version);
+        (!outdated).then_some(result.diagnostics)
     }
 }
 
@@ -265,8 +249,8 @@ impl SessionState {
     pub(crate) fn step(&mut self, event: Event, effects: &mut Vec<Effect>) {
         match event {
             Event::DidOpen { uri, version, text } => {
-                let slot = self.slot_of(&uri);
                 let doc = self.next_document(version, &text);
+                let slot = self.slot_of(&uri, &doc);
                 let Some(s) = self.slots.get_mut(slot as usize) else {
                     return;
                 };
@@ -323,7 +307,7 @@ impl SessionState {
                     s.wanted = None;
                 }
                 effects.push(Effect::Write(Write::Close { uri }));
-                self.publish(slot, Publish::Clear, effects);
+                self.publish(slot, (None, Vec::new()), effects);
             }
             Event::Debounced { uri } => {
                 let Some(slot) = self.open_slot(&uri) else {
@@ -344,7 +328,11 @@ impl SessionState {
                     }
                 }
             }
-            Event::Analysed { slot, run, result } => {
+            Event::Analysed {
+                slot,
+                run,
+                diagnostics,
+            } => {
                 let Some(s) = self.slots.get_mut(slot as usize) else {
                     return;
                 };
@@ -364,41 +352,27 @@ impl SessionState {
                     self.release(slot);
                     return;
                 }
-                let version = s.doc.version;
+                let Some(diagnostics) = diagnostics else {
+                    return;
+                };
                 let uri = s.uri.clone();
-                match result {
-                    Analysis::Diagnostics(diagnostics) => {
-                        let diagnostics = diagnostics
-                            .into_iter()
-                            .filter_map(|diagnostic| {
-                                utils::diagnostic_to_lsp(
-                                    diagnostic,
-                                    &uri,
-                                    &s.doc.line_index,
-                                    self.encoding,
-                                    None,
-                                )
-                                .inspect_err(|err| {
-                                    error!("failed to convert diagnostic to LSP: {err:?}");
-                                })
-                                .ok()
-                            })
-                            .collect();
-                        self.publish(
-                            slot,
-                            Publish::Diagnostics {
-                                version,
-                                diagnostics,
-                            },
-                            effects,
-                        );
-                        effects.push(Effect::Probe { uri });
-                    }
-                    Analysis::Outdated => {}
-                    Analysis::Failed => {
-                        error!("Failed to update the diagnostics of {}", uri.as_str());
-                    }
-                }
+                let diagnostics = diagnostics
+                    .into_iter()
+                    .filter_map(|diagnostic| {
+                        utils::diagnostic_to_lsp(
+                            diagnostic,
+                            &uri,
+                            &s.doc.line_index,
+                            self.encoding,
+                            None,
+                        )
+                        .inspect_err(|err| error!("failed to convert diagnostic to LSP: {err:?}"))
+                        .ok()
+                    })
+                    .collect();
+                let version = Some(s.doc.version);
+                self.publish(slot, (version, diagnostics), effects);
+                effects.push(Effect::Probe { uri });
             }
             Event::Sent => {
                 self.sending = false;
@@ -413,12 +387,6 @@ impl SessionState {
         self.slots.get(slot as usize).map(|s| s.doc.clone())
     }
 
-    /// Whether the document `uri` is in the state of generation `generation`, or still closed
-    /// if `None`.
-    pub(crate) fn is_current(&self, uri: &Uri, generation: Option<u64>) -> bool {
-        self.snapshot(uri).map(|doc| doc.generation) == generation
-    }
-
     fn open_slot(&self, uri: &Uri) -> Option<u32> {
         let slot = *self.by_uri.get(uri)?;
         self.slots
@@ -428,14 +396,14 @@ impl SessionState {
     }
 
     /// The slot of `uri`, which is new or reused if the document has none.
-    fn slot_of(&mut self, uri: &Uri) -> u32 {
+    fn slot_of(&mut self, uri: &Uri, doc: &Document) -> u32 {
         if let Some(&slot) = self.by_uri.get(uri) {
             return slot;
         }
         let empty = Slot {
             uri: uri.clone(),
             open: false,
-            doc: self.next_document(0, ""),
+            doc: doc.clone(),
             run: None,
             wanted: None,
             pending: None,
@@ -487,7 +455,12 @@ impl SessionState {
     }
 
     /// Makes `publish` the next one of the document in `slot`, in place of the one waiting.
-    fn publish(&mut self, slot: u32, publish: Publish, effects: &mut Vec<Effect>) {
+    fn publish(
+        &mut self,
+        slot: u32,
+        publish: (Option<i32>, Vec<lsp::Diagnostic>),
+        effects: &mut Vec<Effect>,
+    ) {
         let Some(s) = self.slots.get_mut(slot as usize) else {
             return;
         };
@@ -506,13 +479,8 @@ impl SessionState {
             let Some(s) = self.slots.get_mut(slot as usize) else {
                 continue;
             };
-            let (version, diagnostics) = match s.pending.take() {
-                Some(Publish::Diagnostics {
-                    version,
-                    diagnostics,
-                }) => (Some(version), diagnostics),
-                Some(Publish::Clear) => (None, Vec::new()),
-                None => continue,
+            let Some((version, diagnostics)) = s.pending.take() else {
+                continue;
             };
             effects.push(Effect::Send {
                 uri: s.uri.clone(),
@@ -591,7 +559,7 @@ mod tests {
             Event::Analysed {
                 slot,
                 run,
-                result: Analysis::Diagnostics(Vec::new()),
+                diagnostics: Some(Vec::new()),
             },
         )
     }
@@ -623,17 +591,22 @@ mod tests {
         state.sending = true;
     }
 
+    /// The generation of the document's current state, if it is open.
+    fn generation(state: &SessionState) -> Option<u64> {
+        state.snapshot(&uri()).map(|doc| doc.generation)
+    }
+
     /// #1008: the version repeats on a reopen, the generation doesn't.
     #[test]
     fn a_reopened_document_is_not_current() {
         let mut state = state();
         open(&mut state, 1);
-        let opened = state.snapshot(&uri()).unwrap().generation;
-        assert!(state.is_current(&uri(), Some(opened)));
+        let opened = generation(&state);
+        assert!(opened.is_some());
         close(&mut state);
-        assert!(!state.is_current(&uri(), Some(opened)));
+        assert_eq!(generation(&state), None);
         open(&mut state, 1);
-        assert!(!state.is_current(&uri(), Some(opened)));
+        assert_ne!(generation(&state), opened);
     }
 
     /// #760 and #1008: a run that finishes after the close, or after the document was opened
@@ -712,15 +685,12 @@ mod tests {
     fn a_close_closes_the_file_and_the_document_at_once() {
         let mut state = state();
         open(&mut state, 0);
-        let opened = state.snapshot(&uri()).map(|doc| doc.generation);
         let closed = close(&mut state);
         assert!(matches!(
             closed.first(),
             Some(Effect::Write(Write::Close { .. }))
         ));
         assert!(state.snapshot(&uri()).is_none());
-        assert!(!state.is_current(&uri(), opened));
-        assert!(state.is_current(&uri(), None));
     }
 
     /// #1496: a close overtaken by a reopen and a second close while a publish is in flight
@@ -750,7 +720,7 @@ mod tests {
         let failed = Event::Analysed {
             slot,
             run,
-            result: Analysis::Failed,
+            diagnostics: None,
         };
         assert!(sent(&step(&mut state, failed)).is_empty());
         assert_eq!(sent(&step(&mut state, Event::Sent)), [None]);
@@ -810,12 +780,12 @@ mod tests {
         let first = handle(&mut state, open("select 1;")).unwrap();
         handle(&mut state, Event::DidClose { uri: uri() });
         handle(&mut state, open("select 1;\n\nselect from;\n")).unwrap();
-        let result = first.execute(&workspace, project_key);
-        assert!(matches!(&result, Analysis::Diagnostics(found) if !found.is_empty()));
+        let diagnostics = first.execute(&workspace, project_key);
+        assert!(diagnostics.as_ref().is_some_and(|found| !found.is_empty()));
         let analysed = Event::Analysed {
             slot: first.slot,
             run: first.run,
-            result,
+            diagnostics,
         };
         assert!(step(&mut state, analysed).is_empty());
     }
