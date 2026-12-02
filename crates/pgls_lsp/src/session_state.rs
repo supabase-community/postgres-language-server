@@ -182,6 +182,7 @@ impl Write {
 }
 
 /// A diagnostics run of [`Effect::Analyse`].
+#[derive(Clone)]
 pub(crate) struct Analyse {
     pub(crate) slot: u32,
     pub(crate) run: u64,
@@ -502,6 +503,61 @@ impl SessionState {
         }
         self.by_uri.remove(&s.uri);
         self.free.push(slot);
+    }
+}
+
+/// What tells two states apart, for the exhaustive exploration of the simulation tests.
+#[cfg(all(test, feature = "testing"))]
+impl SessionState {
+    /// Appends the run ids and generations that the documents refer to.
+    pub(crate) fn ids(&self, runs: &mut Vec<u64>, generations: &mut Vec<u64>) {
+        for (index, s) in self.slots.iter().enumerate() {
+            if !self.free.contains(&(index as u32)) {
+                generations.push(s.doc.generation);
+                runs.extend(s.run.map(|run| run.id));
+                generations.extend(s.run.map(|run| run.generation));
+            }
+        }
+    }
+
+    /// Hashes the state with each run id and generation replaced by its rank in `runs` and
+    /// `generations`, the sorted ids of the whole exploration's state: the state only compares
+    /// them for equality, so states that differ only in their numbering behave alike. The
+    /// generation stands for the line index, the ranges and messages for the diagnostics.
+    pub(crate) fn fingerprint(
+        &self,
+        state: &mut impl std::hash::Hasher,
+        runs: &[u64],
+        generations: &[u64],
+    ) {
+        use std::hash::Hash;
+        let rank = |ids: &[u64], id: u64| ids.binary_search(&id).ok();
+        (self.sending, &self.free, &self.outbox).hash(state);
+        for (index, s) in self.slots.iter().enumerate() {
+            if self.free.contains(&(index as u32)) {
+                continue;
+            }
+            (
+                &s.uri,
+                s.open,
+                rank(generations, s.doc.generation),
+                s.doc.version,
+            )
+                .hash(state);
+            s.run
+                .map(|run| (rank(runs, run.id), rank(generations, run.generation)))
+                .hash(state);
+            s.wanted
+                .map(|checks| checks == DatabaseChecks::Run)
+                .hash(state);
+            if let Some((version, diagnostics)) = &s.pending {
+                version.hash(state);
+                for diagnostic in diagnostics {
+                    (diagnostic.range, &diagnostic.message).hash(state);
+                }
+            }
+            s.pending.is_some().hash(state);
+        }
     }
 }
 
