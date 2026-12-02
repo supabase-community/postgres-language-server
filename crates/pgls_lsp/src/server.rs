@@ -730,6 +730,42 @@ mod tests {
         );
     }
 
+    /// A close that waits for a publish can be overtaken by a reopen and a second close of the
+    /// document. The second close clears the diagnostics, and the first clears nothing: the
+    /// reopened document may have published meanwhile, and the client would read its clear as the
+    /// second close's and then get one more.
+    #[tokio::test]
+    async fn a_close_overtaken_by_a_reopen_and_a_close_clears_nothing() {
+        let working_directory = tempfile::tempdir().unwrap();
+        let (_service, session, _socket) = session_in(working_directory.path());
+        let url =
+            Uri::from_file_path(working_directory.path().join("document.sql")).expect("a file url");
+        session.insert_document(url.clone(), Document::new(0, "select 1;"));
+
+        // A run of another document publishes, and the client reads slowly.
+        let publishing = session.publishing.lock().await;
+        let mut first = pin!(session.close_document(url.clone()));
+        assert!(
+            poll!(&mut first).is_pending(),
+            "the close waits for the publish"
+        );
+        session.insert_document(url.clone(), Document::new(1, "select 1;"));
+        let mut second = pin!(session.close_document(url.clone()));
+        assert!(
+            poll!(&mut second).is_pending(),
+            "the close waits for the publish"
+        );
+        drop(publishing);
+        first.await;
+        second.await;
+
+        assert_eq!(
+            session.activity.progress().diagnostics_published,
+            1,
+            "the closes cleared the diagnostics more than once"
+        );
+    }
+
     /// A close that waits for a publish forgets its document before it waits. The didClose
     /// handler closed the file in the workspace already, so a request that the transport handles
     /// meanwhile mustn't take the document as current: its handler fails on the closed file.
