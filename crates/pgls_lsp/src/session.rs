@@ -1,7 +1,7 @@
 use crate::activity::{Activity, AwaitPoint, Job};
 use crate::adapters::negotiated_encoding;
 use crate::documents::Document;
-use crate::session_state::{Analyse, Effect, Event, SessionState, Write};
+use crate::session_state::{Analyse, Effect, Event, SessionState};
 use crate::utils::apply_document_changes;
 use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
@@ -33,7 +33,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::OnceCell;
 use tokio::sync::{Notify, mpsc, oneshot};
-use tokio::task::{AbortHandle, JoinHandle};
+use tokio::task::JoinHandle;
 use tower_lsp_server::ls_types::Uri;
 use tower_lsp_server::ls_types::{self, ClientCapabilities};
 use tower_lsp_server::ls_types::{
@@ -539,7 +539,8 @@ impl Session {
             // The client's messages come after `initialize`, which negotiates the encoding.
             let core = CoreTask {
                 state: SessionState::new(self.debounce, self.position_encoding()),
-                debounces: FxHashMap::default(),
+                start: tokio::time::Instant::now(),
+                timer: None,
             };
             tokio::spawn(core.run(Arc::downgrade(self), receiver));
         }
@@ -1223,11 +1224,14 @@ impl From<Event> for CoreMessage {
     }
 }
 
-/// The task that owns the [`SessionState`]: it steps it with each message and does the effects.
+/// The task that owns the [`SessionState`]: it steps it with each message and at each deadline,
+/// and does the effects.
 struct CoreTask {
     state: SessionState,
-    /// The debounce of each document, see [`Effect::Debounce`].
-    debounces: FxHashMap<Uri, AbortHandle>,
+    /// When the session started, which the state's times count from.
+    start: tokio::time::Instant,
+    /// Held while a deadline is pending, so that tests wait for its run.
+    timer: Option<Job>,
 }
 
 impl CoreTask {
@@ -1239,7 +1243,18 @@ impl CoreTask {
         mut receiver: mpsc::Receiver<(CoreMessage, Job)>,
     ) {
         let mut effects = Vec::new();
-        while let Some((message, _job)) = receiver.recv().await {
+        loop {
+            let deadline = self.state.next_deadline().map(|at| self.start + at);
+            let received = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, receiver.recv()).await,
+                None => Ok(receiver.recv().await),
+            };
+            let (message, _job) = match received {
+                Ok(Some((message, job))) => (message, Some(job)),
+                Ok(None) => return,
+                // The deadline's job ends with its step.
+                Err(_) => (Event::Timer.into(), self.timer.take()),
+            };
             let Some(session) = session.upgrade() else {
                 return;
             };
@@ -1252,6 +1267,11 @@ impl CoreTask {
                 error!("The session's documents panicked while handling a message");
             }
             effects.clear();
+            if self.state.next_deadline().is_none() {
+                self.timer = None;
+            } else if self.timer.is_none() {
+                self.timer = Some(session.activity.job());
+            }
         }
     }
 
@@ -1273,7 +1293,7 @@ impl CoreTask {
                 return;
             }
         };
-        self.state.step(event, effects);
+        self.state.step(self.start.elapsed(), event, effects);
         for effect in effects.drain(..) {
             // Each effect on its own, so that one that panics doesn't lose the others: a close
             // whose workspace write panicked would otherwise lose its clear, and the state would
@@ -1291,26 +1311,9 @@ impl CoreTask {
         match effect {
             Effect::Write(write) => {
                 let uri = write.uri().clone();
-                if matches!(write, Write::Close { .. })
-                    && let Some(debounce) = self.debounces.remove(&uri)
-                {
-                    debounce.abort();
-                }
                 let project_key = session.project_key(&document_path(&uri));
                 if let Err(err) = write.apply(&*session.workspace, project_key) {
                     error!("Failed to update the document {}: {err}", uri.as_str());
-                }
-            }
-            Effect::Debounce { uri, delay } => {
-                let debounced = Arc::clone(session);
-                let event = Event::Debounced { uri: uri.clone() };
-                let task = session.spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    debounced.activity.pause(AwaitPoint::Debounce).await;
-                    debounced.send(event.into()).await;
-                });
-                if let Some(replaced) = self.debounces.insert(uri, task.abort_handle()) {
-                    replaced.abort();
                 }
             }
             Effect::Analyse(analyse) => {

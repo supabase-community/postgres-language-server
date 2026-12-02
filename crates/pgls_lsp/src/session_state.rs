@@ -9,7 +9,9 @@
 //! waiting: a newer one replaces it.
 //!
 //! The task that owns the state does the effects of a step (`Session::run_core`); the simulation
-//! tests do them in an order of their choosing.
+//! tests do them in an order of their choosing. The state reads no clock: each step gets the time
+//! since the session started, and [`SessionState::next_deadline`] tells when to send
+//! [`Event::Timer`].
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -60,9 +62,9 @@ struct Slot {
     doc: Document,
     /// The current run of the document. A run that another replaced publishes nothing.
     run: Option<Run>,
-    /// The checks of the debounced run that an edit or a save asked for, see
-    /// [`Event::Debounced`].
-    wanted: Option<DatabaseChecks>,
+    /// The checks of the debounced run that an edit or a save asked for, and when it starts, see
+    /// [`Event::Timer`].
+    wanted: Option<(DatabaseChecks, Duration)>,
     /// The version and diagnostics the client gets next for the document, no version and none
     /// for the clear of a close. It is in the outbox exactly when it is `Some`.
     pending: Option<(Option<i32>, Vec<lsp::Diagnostic>)>,
@@ -94,10 +96,8 @@ pub(crate) enum Event {
     DidClose {
         uri: Uri,
     },
-    /// The debounce that an [`Effect::Debounce`] of `uri` started expired.
-    Debounced {
-        uri: Uri,
-    },
+    /// The time of [`SessionState::next_deadline`] came: the debounced runs that are due start.
+    Timer,
     /// The diagnostics of every document may have changed: the settings were loaded, the schema
     /// was invalidated or a statement was executed.
     Refresh,
@@ -118,8 +118,6 @@ pub(crate) enum Event {
 pub(crate) enum Effect {
     /// A change of the workspace's documents, which the task applies before the next step.
     Write(Write),
-    /// Sends [`Event::Debounced`] after `delay`, and drops the debounce of `uri` started before.
-    Debounce { uri: Uri, delay: Duration },
     /// Runs the diagnostics of a document, and sends [`Event::Analysed`] when they are done.
     Analyse(Analyse),
     /// Publishes diagnostics, and sends [`Event::Sent`] when they were written. One is in flight
@@ -244,10 +242,11 @@ impl SessionState {
         }
     }
 
-    /// Handles `event`, and appends what the task has to do to `effects`, in order. O(1), except
-    /// for building the line index of a text, converting the diagnostics of a run, and
-    /// [`Event::Refresh`], which is O(open documents).
-    pub(crate) fn step(&mut self, event: Event, effects: &mut Vec<Effect>) {
+    /// Handles `event` at `now`, the time since the session started, and appends what the task
+    /// has to do to `effects`, in order. O(1), except for building the line index of a text,
+    /// converting the diagnostics of a run, and [`Event::Refresh`] and [`Event::Timer`], which
+    /// are O(documents).
+    pub(crate) fn step(&mut self, now: Duration, event: Event, effects: &mut Vec<Effect>) {
         match event {
             Event::DidOpen { uri, version, text } => {
                 let doc = self.next_document(version, &text);
@@ -269,7 +268,7 @@ impl SessionState {
                     return;
                 };
                 let doc = self.next_document(version, &text);
-                let delay = self.debounce.diagnostics;
+                let at = now + self.debounce.diagnostics;
                 let Some(s) = self.slots.get_mut(slot as usize) else {
                     return;
                 };
@@ -277,26 +276,21 @@ impl SessionState {
                 // The run of the old text stays current until the debounce fires, and its
                 // diagnostics are dropped. A save waiting for its checks against the database
                 // keeps them.
-                s.wanted = Some(match s.wanted {
-                    Some(DatabaseChecks::Run) => DatabaseChecks::Run,
+                let checks = match s.wanted {
+                    Some((DatabaseChecks::Run, _)) => DatabaseChecks::Run,
                     _ => DatabaseChecks::Reuse,
-                });
-                effects.push(Effect::Write(Write::Change {
-                    uri: uri.clone(),
-                    version,
-                    text,
-                }));
-                effects.push(Effect::Debounce { uri, delay });
+                };
+                s.wanted = Some((checks, at));
+                effects.push(Effect::Write(Write::Change { uri, version, text }));
             }
             Event::DidSave { uri } => {
                 let Some(slot) = self.open_slot(&uri) else {
                     return;
                 };
+                let at = now + self.debounce.database_checks;
                 if let Some(s) = self.slots.get_mut(slot as usize) {
-                    s.wanted = Some(DatabaseChecks::Run);
+                    s.wanted = Some((DatabaseChecks::Run, at));
                 }
-                let delay = self.debounce.database_checks;
-                effects.push(Effect::Debounce { uri, delay });
             }
             Event::DidClose { uri } => {
                 let Some(slot) = self.open_slot(&uri) else {
@@ -310,16 +304,15 @@ impl SessionState {
                 effects.push(Effect::Write(Write::Close { uri }));
                 self.publish(slot, (None, Vec::new()), effects);
             }
-            Event::Debounced { uri } => {
-                let Some(slot) = self.open_slot(&uri) else {
-                    return;
-                };
-                if let Some(checks) = self
-                    .slots
-                    .get_mut(slot as usize)
-                    .and_then(|s| s.wanted.take())
-                {
-                    self.start(slot, checks, effects);
+            Event::Timer => {
+                for slot in 0..self.slots.len() {
+                    let due = self
+                        .slots
+                        .get_mut(slot)
+                        .and_then(|s| s.wanted.take_if(|(_, at)| *at <= now));
+                    if let Some((checks, _)) = due {
+                        self.start(slot as u32, checks, effects);
+                    }
                 }
             }
             Event::Refresh => {
@@ -380,6 +373,14 @@ impl SessionState {
                 self.kick(effects);
             }
         }
+    }
+
+    /// When the next debounced run is due, see [`Event::Timer`]. O(documents).
+    pub(crate) fn next_deadline(&self) -> Option<Duration> {
+        self.slots
+            .iter()
+            .filter_map(|s| s.wanted.map(|(_, at)| at))
+            .min()
     }
 
     /// The current state of the document `uri`, if it is open.
@@ -523,10 +524,12 @@ impl SessionState {
     /// Hashes the state with each run id and generation replaced by its rank in `runs` and
     /// `generations`, the sorted ids of the whole exploration's state: the state only compares
     /// them for equality, so states that differ only in their numbering behave alike. The
-    /// generation stands for the line index, the ranges and messages for the diagnostics.
+    /// generation stands for the line index, the ranges and messages for the diagnostics, and the
+    /// time left until `now` for a deadline.
     pub(crate) fn fingerprint(
         &self,
         state: &mut impl std::hash::Hasher,
+        now: Duration,
         runs: &[u64],
         generations: &[u64],
     ) {
@@ -548,7 +551,7 @@ impl SessionState {
                 .map(|run| (rank(runs, run.id), rank(generations, run.generation)))
                 .hash(state);
             s.wanted
-                .map(|checks| checks == DatabaseChecks::Run)
+                .map(|(checks, at)| (checks == DatabaseChecks::Run, at.saturating_sub(now)))
                 .hash(state);
             if let Some((version, diagnostics)) = &s.pending {
                 version.hash(state);
@@ -579,7 +582,16 @@ mod tests {
 
     fn step(state: &mut SessionState, event: Event) -> Vec<Effect> {
         let mut effects = Vec::new();
-        state.step(event, &mut effects);
+        state.step(Duration::ZERO, event, &mut effects);
+        effects
+    }
+
+    /// Steps `state` at the time of its next deadline.
+    fn timer(state: &mut SessionState) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if let Some(now) = state.next_deadline() {
+            state.step(now, Event::Timer, &mut effects);
+        }
         effects
     }
 
@@ -692,7 +704,7 @@ mod tests {
             Some(Effect::Write(Write::Change { version: 1, .. }))
         ));
         assert!(sent(&analysed(&mut state, first)).is_empty());
-        let second = run_of(&step(&mut state, Event::Debounced { uri: uri() }));
+        let second = run_of(&timer(&mut state));
         assert_eq!(sent(&analysed(&mut state, second)), [Some(1)]);
     }
 
@@ -853,15 +865,18 @@ mod tests {
         open(&mut state, 0);
         step(&mut state, Event::DidSave { uri: uri() });
         change(&mut state, 1);
-        let debounced = step(&mut state, Event::Debounced { uri: uri() });
+        assert_eq!(
+            state.next_deadline(),
+            Some(DebounceDurations::default().diagnostics)
+        );
         assert!(matches!(
-            debounced.as_slice(),
+            timer(&mut state).as_slice(),
             [Effect::Analyse(Analyse {
                 checks: DatabaseChecks::Run,
                 ..
             })]
         ));
-        assert!(step(&mut state, Event::Debounced { uri: uri() }).is_empty());
+        assert_eq!(state.next_deadline(), None);
     }
 
     /// A closed document's slot is reused once its clear is sent.

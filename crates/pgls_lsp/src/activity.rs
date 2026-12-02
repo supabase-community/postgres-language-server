@@ -23,7 +23,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 /// Counts the work of a connection that outlives the message that started it: the work on the
-/// blocking thread pool, the debounced diagnostics and configuration reloads, and the requests
+/// blocking thread pool, the pending debounces and configuration reloads, and the requests
 /// to the client that the server doesn't wait for. It also counts the notifications the server
 /// handled and the diagnostics it published.
 #[derive(Clone, Default)]
@@ -39,8 +39,6 @@ pub struct Activity {
 /// [Schedule] delays it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum AwaitPoint {
-    /// A debounced diagnostics run, once its debounce expired.
-    Debounce,
     /// Work on the blocking thread pool, e.g. the analysis of a diagnostics run or a request.
     Blocking,
     /// A configuration reload or change, once it marked the configuration as loading.
