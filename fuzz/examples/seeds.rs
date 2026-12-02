@@ -10,8 +10,9 @@
 //! is in the repository already.
 //!
 //! Also writes a libFuzzer dictionary per target to `fuzz/seeds/<target>.dict`, see
-//! [`Dictionary`], and the seeds of `lsp_sessions` to `fuzz/seeds/lsp_sessions/`, see
-//! [`SessionSeeds`].
+//! [`Dictionary`], the seeds of `lsp_sessions` to `fuzz/seeds/lsp_sessions/`, see
+//! [`SessionSeeds`], and those of `lsp_messages` to `fuzz/seeds/lsp_messages/`, see
+//! [`MessageSeeds`].
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -109,6 +110,7 @@ fn main() {
     for (index, seed) in seeds.iter().enumerate() {
         fs::write(inputs.join(format!("{index:06}.sql")), seed).expect("write a seed");
     }
+    MessageSeeds::write(&seeds_dir, &seeds);
 
     println!(
         "{} seeds ({variants} variants, {files} extra files) in {}",
@@ -164,6 +166,32 @@ impl SessionSeeds {
             fs::write(dir.join(format!("{index:03}")), input).expect("write a session seed");
         }
         println!("{} sessions in {}", Self::COUNT, dir.display());
+    }
+}
+
+/// The seeds of `lsp_messages`: a sample of the SQL seeds, spread evenly over them. It runs a few
+/// hundred inputs a second on CI, so all of them took its whole nightly time to replay.
+struct MessageSeeds;
+
+impl MessageSeeds {
+    /// About 30 s of replay on CI.
+    const COUNT: usize = 10_000;
+
+    /// Writes the sample of `seeds` to `<dir>/lsp_messages/`, replacing the old one.
+    fn write(dir: &Path, seeds: &[String]) {
+        let dir = dir.join("lsp_messages");
+        if dir.exists() {
+            fs::remove_dir_all(&dir).expect("remove the old message seeds");
+        }
+        fs::create_dir_all(&dir).expect("create the message seed directory");
+        let sample = seeds
+            .iter()
+            .step_by(seeds.len().div_ceil(Self::COUNT).max(1))
+            .collect::<Vec<_>>();
+        for (index, seed) in sample.iter().enumerate() {
+            fs::write(dir.join(format!("{index:05}.sql")), seed).expect("write a message seed");
+        }
+        println!("{} message seeds in {}", sample.len(), dir.display());
     }
 }
 

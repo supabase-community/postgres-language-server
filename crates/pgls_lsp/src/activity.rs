@@ -51,6 +51,10 @@ pub(crate) enum AwaitPoint {
     ConfigurationReload,
     /// Diagnostics of every document, before they are computed again.
     Refresh,
+    /// The test client, before it reads the server's messages: a slow editor, whose full pipe
+    /// makes the server's writes wait, e.g. a publish that holds the publishing lock.
+    #[cfg(feature = "testing")]
+    Read,
 }
 
 /// Random delays at the [AwaitPoint]s, from a seed: each point waits for up to `delay_max` a
