@@ -3,7 +3,7 @@
 (* The document -> diagnostics pipeline of pgls_lsp, for ONE document URL. *)
 (* README.md says what is left out, the bounds, and how to check it.      *)
 (*                                                                         *)
-(* Code (as of #1489):                                                     *)
+(* Code (as of #1496):                                                     *)
 (*   handlers/text_document.rs  did_open, did_change, did_close            *)
 (*   session.rs  update_diagnostics, publish_run, close_document,          *)
 (*               schedule_diagnostics, cancel_pending_diagnostics,         *)
@@ -33,6 +33,9 @@
 (*                       it waits for the lock; FALSE = #1477's order:     *)
 (*                       remove under the lock if it is the Arc that was   *)
 (*                       open when the close arrived                       *)
+(*   ClearsOnce          #1496 close_document clears only as the newest    *)
+(*                       close of the URL (Session::closing), and returns  *)
+(*                       at once without a document; needs #1489           *)
 (*   ConcurrentHandlers  TRUE = the stdio transport (handlers overlap);    *)
 (*                       FALSE = the test client in testing/mod.rs, which  *)
 (*                       awaits each notification's handler to the end.    *)
@@ -45,7 +48,9 @@ CONSTANTS
     MaxOpens,          \* how many times the client opens the document
     MaxCfg,            \* how many configuration changes the client sends
     CheckBeforePublish, IdentityCheck, ResultVersionCheck, LockPublish, RunOrder,
-    CloseKeepsReopened, CloseForgetsFirst, ConcurrentHandlers
+    CloseKeepsReopened, CloseForgetsFirst, ClearsOnce, ConcurrentHandlers
+
+ASSUME ClearsOnce => CloseForgetsFirst
 
 VARIABLES
     \* ---- client ----
@@ -56,6 +61,7 @@ VARIABLES
     msgs,         \* notifications sent, not yet picked up by the server (FIFO)
     shown,        \* the last publishDiagnostics the client received
     clearedEp,    \* ghost: the newest open whose close cleared the diagnostics it shows
+    seenEp,       \* ghost: the newest open the client received a publish of
     \* ---- server ----
     docs,         \* Session::documents[url]: [ep, ver, pub]; ep = 0: absent. pub = published_run
     ws,           \* the workspace's copy of the file: [ep, ver]; ep = 0: closed
@@ -63,13 +69,16 @@ VARIABLES
     nextRun,      \* Session::diagnostics_runs + 1
     debounce,     \* a debounced diagnostics task is pending (abortable)
     runs,         \* diagnostics runs before they reach the publishing lock
+    closes,       \* closes that removed their document, before they queue for the lock
+    closing,      \* Session::closing[url]: <<ep, ver>> the newest close removed; NoTxt: none
     lockQ,        \* lock users, FIFO; with LockPublish the head holds the lock
     hPhase,       \* "idle" or "change": did_change between its two writes
     hChange,      \* <<ep, ver>> of the change in progress
     hWait         \* what the last handler awaits (only matters without ConcurrentHandlers)
 
-client == <<cOpen, cEp, cVer, cCfg, msgs, shown, clearedEp>>
-server == <<docs, ws, cfg, nextRun, debounce, runs, lockQ, hPhase, hChange, hWait>>
+client == <<cOpen, cEp, cVer, cCfg, msgs, shown, clearedEp, seenEp>>
+server == <<docs, ws, cfg, nextRun, debounce, runs, closes, closing, lockQ, hPhase, hChange,
+           hWait>>
 vars   == <<client, server>>
 
 NoDoc   == [ep |-> 0, ver |-> 0, pub |-> 0]
@@ -111,15 +120,16 @@ HandlerDone ==
        /\ \A r \in runs : r.id /= hWait.id
        /\ \A i \in 1..Len(lockQ) : ~(lockQ[i].k = "run" /\ lockQ[i].id = hWait.id)
     \/ /\ hWait.k = "close"
+       /\ \A c \in closes : c.id /= hWait.id
        /\ \A i \in 1..Len(lockQ) : ~(lockQ[i].k = "close" /\ lockQ[i].id = hWait.id)
 
 Init ==
     /\ cOpen = FALSE /\ cEp = 0 /\ cVer = 0 /\ cCfg = 0
     /\ msgs = <<>>
     /\ shown = [kind |-> "none", ep |-> 0, ver |-> 0, txt |-> NoTxt, cfg |-> 0]
-    /\ clearedEp = 0
+    /\ clearedEp = 0 /\ seenEp = 0
     /\ docs = NoDoc /\ ws = NoWs /\ cfg = 0 /\ nextRun = 1 /\ debounce = FALSE
-    /\ runs = {} /\ lockQ = <<>> /\ hPhase = "idle" /\ hChange = NoTxt /\ hWait = NoWait
+    /\ runs = {} /\ closes = {} /\ closing = NoTxt /\ lockQ = <<>> /\ hPhase = "idle" /\ hChange = NoTxt /\ hWait = NoWait
 
 -----------------------------------------------------------------------------
 (* Client: the editor sends a notification *)
@@ -129,28 +139,28 @@ ClientOpen ==
     /\ ~cOpen /\ cEp < MaxOpens
     /\ cOpen' = TRUE /\ cEp' = cEp + 1 /\ cVer' = OpenVersion
     /\ msgs' = Append(msgs, [t |-> "open", ep |-> cEp + 1, v |-> OpenVersion])
-    /\ UNCHANGED <<cCfg, shown, clearedEp, server>>
+    /\ UNCHANGED <<cCfg, shown, clearedEp, seenEp, server>>
 
 \* textDocument/didChange
 ClientChange ==
     /\ cOpen /\ cVer < MaxVersion
     /\ cVer' = cVer + 1
     /\ msgs' = Append(msgs, [t |-> "change", ep |-> cEp, v |-> cVer + 1])
-    /\ UNCHANGED <<cOpen, cEp, cCfg, shown, clearedEp, server>>
+    /\ UNCHANGED <<cOpen, cEp, cCfg, shown, clearedEp, seenEp, server>>
 
 \* textDocument/didClose
 ClientClose ==
     /\ cOpen
     /\ cOpen' = FALSE
     /\ msgs' = Append(msgs, [t |-> "close", ep |-> cEp, v |-> 0])
-    /\ UNCHANGED <<cEp, cVer, cCfg, shown, clearedEp, server>>
+    /\ UNCHANGED <<cEp, cVer, cCfg, shown, clearedEp, seenEp, server>>
 
 \* workspace/didChangeConfiguration
 ClientConfig ==
     /\ cCfg < MaxCfg
     /\ cCfg' = cCfg + 1
     /\ msgs' = Append(msgs, [t |-> "config", ep |-> 0, v |-> 0])
-    /\ UNCHANGED <<cOpen, cEp, cVer, shown, clearedEp, server>>
+    /\ UNCHANGED <<cOpen, cEp, cVer, shown, clearedEp, seenEp, server>>
 
 -----------------------------------------------------------------------------
 (* Server: the synchronous prefix of each notification handler *)
@@ -168,32 +178,31 @@ RecvOpen(m) ==
                            rv |-> 0, rt |-> NoTxt, rc |-> 0]}
     /\ nextRun' = nextRun + 1
     /\ hWait' = [k |-> "run", id |-> nextRun]
-    /\ UNCHANGED <<cfg, debounce, lockQ, hPhase, hChange>>
+    /\ UNCHANGED <<cfg, debounce, closes, closing, lockQ, hPhase, hChange>>
 
 \* did_change, first write: insert_document (the workspace follows in ChangeWorkspace).
 RecvChange(m) ==
     /\ docs' = [ep |-> m.ep, ver |-> m.v, pub |-> 0]
     /\ hPhase' = "change" /\ hChange' = <<m.ep, m.v>>
     /\ hWait' = NoWait
-    /\ UNCHANGED <<ws, cfg, nextRun, debounce, runs, lockQ>>
+    /\ UNCHANGED <<ws, cfg, nextRun, debounce, runs, closes, closing, lockQ>>
 
-\* did_close: cancel_pending_diagnostics, workspace.close_file, then close_document:
-\* it removes the document (#1489; before, it captured the open Arc), takes the publishing
-\* lock and publishes (url, [], None). An uncontended tokio mutex is acquired without
-\* suspending, so then the close finds no document and clears right here; else LockedStep
-\* does its locked check.
+\* did_close: cancel_pending_diagnostics, workspace.close_file, then close_document up to
+\* the publishing lock: it removes the document (#1489; before, it captured the open Arc) and,
+\* with #1496, records it in Session::closing, or returns at once if there is none. Taking the
+\* lock can return Pending before it queues, when the task's coop budget is spent (and under
+\* `testing` at AwaitPoint::Close), so queueing is a step of its own: CloseQueue.
 RecvClose(m) ==
     /\ debounce' = FALSE
     /\ ws' = NoWs
-    /\ IF LockPublish /\ lockQ /= <<>>
-       THEN /\ lockQ' = Append(lockQ, [k |-> "close", id |-> m.ep, d |-> <<docs.ep, docs.ver>>,
-                                        st |-> "in", pay |-> Cleared(m.ep)])
-            /\ docs' = IF CloseForgetsFirst THEN NoDoc ELSE docs
-       ELSE /\ docs' = NoDoc
-            /\ lockQ' = Append(lockQ, [k |-> "close", id |-> m.ep, d |-> NoTxt, st |-> "send",
-                                        pay |-> Cleared(m.ep)])
-    /\ hWait' = [k |-> "close", id |-> m.ep]
-    /\ UNCHANGED <<cfg, nextRun, runs, hPhase, hChange>>
+    /\ IF ClearsOnce /\ docs.ep = 0
+       THEN /\ hWait' = NoWait
+            /\ UNCHANGED <<docs, closes, closing>>
+       ELSE /\ docs' = IF CloseForgetsFirst THEN NoDoc ELSE docs
+            /\ closing' = IF ClearsOnce THEN <<docs.ep, docs.ver>> ELSE closing
+            /\ closes' = closes \cup {[id |-> m.ep, d |-> <<docs.ep, docs.ver>>]}
+            /\ hWait' = [k |-> "close", id |-> m.ep]
+    /\ UNCHANGED <<cfg, nextRun, runs, lockQ, hPhase, hChange>>
 
 \* didChangeConfiguration -> set_client_overrides: new settings, then
 \* update_all_diagnostics starts a run for every open document.
@@ -201,7 +210,7 @@ RecvConfig ==
     /\ cfg' = cfg + 1
     /\ StartRun
     /\ hWait' = RunWait
-    /\ UNCHANGED <<ws, docs, debounce, lockQ, hPhase, hChange>>
+    /\ UNCHANGED <<ws, docs, debounce, closes, closing, lockQ, hPhase, hChange>>
 
 \* The transport (tower-lsp-server's Server::serve) starts the handler of the next message.
 Receive ==
@@ -212,7 +221,7 @@ Receive ==
             [] m.t = "change" -> RecvChange(m)
             [] m.t = "close"  -> RecvClose(m)
             [] m.t = "config" -> RecvConfig
-    /\ UNCHANGED <<cOpen, cEp, cVer, cCfg, shown, clearedEp>>
+    /\ UNCHANGED <<cOpen, cEp, cVer, cCfg, shown, clearedEp, seenEp>>
 
 \* did_change, second write: workspace.change_file, schedule_diagnostics (aborts the
 \* pending task and spawns a new one).
@@ -221,7 +230,7 @@ ChangeWorkspace ==
     /\ ws' = [ep |-> hChange[1], ver |-> hChange[2]]
     /\ debounce' = TRUE
     /\ hPhase' = "idle" /\ hChange' = NoTxt
-    /\ UNCHANGED <<client, docs, cfg, nextRun, runs, lockQ, hWait>>
+    /\ UNCHANGED <<client, docs, cfg, nextRun, runs, closes, closing, lockQ, hWait>>
 
 -----------------------------------------------------------------------------
 (* Server: spawned and suspended work *)
@@ -232,7 +241,7 @@ DebounceFire ==
     /\ debounce
     /\ debounce' = FALSE
     /\ StartRun
-    /\ UNCHANGED <<client, docs, ws, cfg, lockQ, hPhase, hChange, hWait>>
+    /\ UNCHANGED <<client, docs, ws, cfg, closes, closing, lockQ, hPhase, hChange, hWait>>
 
 \* pull_file_diagnostics on the blocking pool: reads the workspace's text and the
 \* settings. A closed file is Err(NotFound) and the run ends.
@@ -241,7 +250,8 @@ Compute(r) ==
     /\ runs' = IF ws.ep = 0 THEN runs \ {r}
                ELSE (runs \ {r}) \cup {[r EXCEPT !.st = "computed", !.rv = ws.ver,
                                                  !.rt = <<ws.ep, ws.ver>>, !.rc = cfg]}
-    /\ UNCHANGED <<client, docs, ws, cfg, nextRun, debounce, lockQ, hPhase, hChange, hWait>>
+    /\ UNCHANGED <<client, docs, ws, cfg, nextRun, debounce, closes, closing, lockQ, hPhase,
+                   hChange, hWait>>
 
 \* The unlocked checks after the analysis (result.version, is_current_document), then
 \* publish_run takes the lock: at once if it is free (and does its check), else queues.
@@ -259,33 +269,53 @@ Arrive(r) ==
           ELSE /\ docs' = DocsAfterCheck(r.id, r.d)
                /\ lockQ' = IF RunPasses(r.id, r.d)
                            THEN Append(lockQ, [tok EXCEPT !.st = "send"]) ELSE lockQ
-    /\ UNCHANGED <<client, ws, cfg, nextRun, debounce, hPhase, hChange, hWait>>
+    /\ UNCHANGED <<client, ws, cfg, nextRun, debounce, closes, closing, hPhase, hChange, hWait>>
+
+\* close_document's check under the lock. #1489: any document stored under the URL was opened
+\* again, and the close returns without publishing; #1496: so does a close that is no longer the
+\* newest of the URL in Session::closing. #1477 alone: the close removes its document here unless
+\* a reopen replaced it.
+CloseClears(t) ==
+    IF CloseForgetsFirst
+    THEN /\ ClearsOnce => closing = t.d
+         /\ CloseKeepsReopened => docs.ep = 0
+    ELSE ~(CloseKeepsReopened /\ docs.ep /= 0 /\ <<docs.ep, docs.ver>> /= t.d)
+
+DocsAfterClose(t) == IF ~CloseForgetsFirst /\ CloseClears(t) THEN NoDoc ELSE docs
+
+\* The newest close takes its entry out of Session::closing, whether it clears or not.
+ClosingAfterClose(t) == IF ClearsOnce /\ closing = t.d THEN NoTxt ELSE closing
+
+\* close_document's lock(): it queues for Session::publishing, or takes the lock if it is free
+\* and does its locked check at once.
+CloseQueue(c) ==
+    /\ closes' = closes \ {c}
+    /\ LET t == [k |-> "close", id |-> c.id, d |-> c.d, st |-> "in", pay |-> Cleared(c.id)] IN
+       IF LockPublish /\ lockQ /= <<>>
+       THEN /\ lockQ' = Append(lockQ, t)
+            /\ UNCHANGED <<docs, closing>>
+       ELSE /\ docs' = DocsAfterClose(t)
+            /\ closing' = ClosingAfterClose(t)
+            /\ lockQ' = IF CloseClears(t) THEN Append(lockQ, [t EXCEPT !.st = "send"]) ELSE lockQ
+    /\ UNCHANGED <<client, ws, cfg, nextRun, debounce, runs, hPhase, hChange, hWait>>
 
 \* A queued lock user got the lock (FIFO hand-over) and runs its locked check: publish_run's
-\* is_current_document && publishes_run, or close_document's check for a reopen. With #1489
-\* any document stored under the URL was opened again, and the close returns without
-\* publishing (with #1477 alone, the close removes its document here unless a reopen
-\* replaced it, or it found none and now finds one).
+\* is_current_document && publishes_run, or close_document's check (CloseClears).
 LockedStep(i) ==
     /\ i \in 1..Len(lockQ)
     /\ LockPublish => i = 1
     /\ lockQ[i].st = "in"
     /\ LET t == lockQ[i] IN
-       IF t.k = "close" /\ CloseForgetsFirst
-       THEN /\ lockQ' = IF CloseKeepsReopened /\ docs.ep /= 0 THEN Remove(lockQ, i)
-                        ELSE [lockQ EXCEPT ![i].st = "send"]
-            /\ UNCHANGED docs
-       ELSE IF t.k = "close"
-       THEN LET superseded == docs.ep /= 0 /\ <<docs.ep, docs.ver>> /= t.d IN
-            IF CloseKeepsReopened /\ superseded
-            THEN /\ lockQ' = Remove(lockQ, i)
-                 /\ UNCHANGED docs
-            ELSE /\ docs' = NoDoc
-                 /\ lockQ' = [lockQ EXCEPT ![i].st = "send"]
+       IF t.k = "close"
+       THEN /\ docs' = DocsAfterClose(t)
+            /\ closing' = ClosingAfterClose(t)
+            /\ lockQ' = IF CloseClears(t) THEN [lockQ EXCEPT ![i].st = "send"]
+                        ELSE Remove(lockQ, i)
        ELSE /\ docs' = DocsAfterCheck(t.id, t.d)
             /\ lockQ' = IF RunPasses(t.id, t.d) THEN [lockQ EXCEPT ![i].st = "send"]
                         ELSE Remove(lockQ, i)
-    /\ UNCHANGED <<client, ws, cfg, nextRun, debounce, runs, hPhase, hChange, hWait>>
+            /\ UNCHANGED closing
+    /\ UNCHANGED <<client, ws, cfg, nextRun, debounce, runs, closes, hPhase, hChange, hWait>>
 
 \* Session::publish_diagnostics(..).await completes; the lock is released.
 Send(i) ==
@@ -294,15 +324,17 @@ Send(i) ==
     /\ lockQ[i].st = "send"
     /\ shown' = lockQ[i].pay
     /\ clearedEp' = IF lockQ[i].k = "close" THEN Max(clearedEp, lockQ[i].pay.ep) ELSE clearedEp
+    /\ seenEp' = Max(seenEp, lockQ[i].pay.ep)
     /\ lockQ' = Remove(lockQ, i)
     /\ UNCHANGED <<cOpen, cEp, cVer, cCfg, msgs, docs, ws, cfg, nextRun,
-                   debounce, runs, hPhase, hChange, hWait>>
+                   debounce, runs, closes, closing, hPhase, hChange, hWait>>
 
 ClientNext == ClientOpen \/ ClientChange \/ ClientClose \/ ClientConfig
 
 \* Named, so that a trace (everystate conform) can say which step it logged.
 RunCompute == \E r \in runs : Compute(r)
 RunArrive  == \E r \in runs : Arrive(r)
+CloseLock  == \E c \in closes : CloseQueue(c)
 LockStep   == \E i \in 1..Len(lockQ) : LockedStep(i)
 Publish    == \E i \in 1..Len(lockQ) : Send(i)
 
@@ -312,6 +344,7 @@ ServerNext ==
     \/ DebounceFire
     \/ RunCompute
     \/ RunArrive
+    \/ CloseLock
     \/ LockStep
     \/ Publish
 
@@ -337,6 +370,11 @@ DiagnosticsMatchTheirText ==
 \* (I2) Nothing is published for an open-time after the server cleared it on its close.
 NoDiagnosticsAfterClose ==
     shown.kind = "diags" => shown.ep > clearedEp
+
+\* (I4) A clear follows only the newest close: the client never receives the clear of an
+\* open after a publish of a later one, which it would take as a second clear of that one (#1496).
+ClearsOncePerClose ==
+    shown.kind = "cleared" => shown.ep = seenEp
 
 \* (I1) Within one open-time the published version never decreases.
 Monotonic ==

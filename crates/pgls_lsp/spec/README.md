@@ -8,6 +8,7 @@ It checks that:
 - `NoDiagnosticsAfterClose`: nothing of an open is published after its close cleared it;
 - `Monotonic`: within one open, the published version never goes back;
 - `NoDocumentWithoutItsFile`: the session holds no document whose file the workspace closed, so a request that finds its document current can read the file;
+- `ClearsOncePerClose`: a clear follows only the newest close: the client never receives the clear of an open after a publish of a later one, which it would read as a second clear;
 - `EventuallyConverged`: once the client stops, it shows what a fresh server would.
 
 ## Variables
@@ -16,13 +17,15 @@ It checks that:
 |---|---|
 | `cOpen`, `cEp`, `cVer`, `cCfg` | the client: whether the document is open, how many times it was opened, its version, the configuration changes sent |
 | `msgs` | the notifications in flight, in order |
-| `shown`, `clearedEp` | what the client shows, and the newest open whose close it received (a ghost) |
+| `shown`, `clearedEp`, `seenEp` | what the client shows, the newest open whose close it received, and the newest open it received a publish of (ghosts) |
 | `docs` | `Session::documents[url]`, named `<<open, version>>` for its `Arc`, with `Document::published_run`; written by `insert_document` and `close_document` |
 | `ws` | the workspace's copy of the file: `open_file`, `change_file`, `close_file` |
 | `cfg` | the settings the workspace analyses with: `set_client_overrides` |
 | `nextRun` | `Session::diagnostics_runs`: `next_diagnostics_run` |
 | `debounce` | the pending task of `schedule_diagnostics`, aborted by `cancel_pending_diagnostics` |
 | `runs` | `update_diagnostics` runs before they take the lock |
+| `closes` | `close_document` calls that removed their document and haven't queued for the lock yet |
+| `closing` | `Session::closing[url]`: the document the newest close removed |
 | `lockQ` | the waiters of `Session::publishing`, a FIFO tokio mutex, in `publish_run` and `close_document` |
 | `hPhase`, `hChange` | `did_change` between `insert_document` and `change_file` |
 | `hWait` | what the last handler awaits, when handlers run one at a time |
@@ -31,7 +34,7 @@ It checks that:
 
 One URL. No timing: a debounce can fire at any time. Not modelled: save, the checks against the database and their recovery, the reload of watched files, and requests and their cancellation. `NoDocumentWithoutItsFile` stands in for "a request never finds a closed document current" (#1487, #1489). Overlapping handlers are unbounded, where the transport runs 4 at a time.
 
-The `await`s of `Activity::pause` do nothing in a release build, so `close_document`'s removal and its wait for the lock are one step. A reopen's run then always queues behind the close and publishes after the clear, and the check for a reopen only saves a needless clear: the model passes without it. It matters when the close suspends between the two, as at `AwaitPoint::Close` under the `testing` feature.
+`close_document`'s removal and its wait for the lock are two steps: the `await` of `Activity::pause` suspends under the `testing` feature, and in a release build tokio's lock returns `Pending` before it queues when the task's coop budget is spent. A reopen and a second close can come in between. The model fused the two steps until #1496 and had no property about clears, so it missed that both closes then clear, the first after the reopened document's diagnostics; the real-transport simulation found it.
 
 ## Configurations
 
@@ -48,8 +51,9 @@ Each flag in the spec turns on one guard the code acquired with a fix. The `Curr
 | `Without1420` | one at a time | `EventuallyConverged` |
 | `Without1477` | overlapping | `EventuallyConverged` |
 | `Without1489` | overlapping | `NoDocumentWithoutItsFile` |
+| `Without1496` | overlapping | `ClearsOncePerClose` |
 
-The bounds are two opens, one configuration change, and versions up to 3 (`MaxVersion`), or up to 2 with overlapping handlers: liveness keeps the whole state graph, and `CurrentConcurrent` at version 3 takes over 16 GB. `Current` explores 493k states in 11 s and 340 MB, `CurrentConcurrent` 684k in 15 s and 460 MB; the failing ones take about a second.
+The bounds are two opens, one configuration change, and versions up to 3 (`MaxVersion`), or up to 2 with overlapping handlers: liveness keeps the whole state graph, and `CurrentConcurrent` at version 3 takes over 16 GB. `Current` explores 553k states in 13 s and 380 MB, `CurrentConcurrent` 1.9M in 51 s and 1.3 GB; the failing ones take about a second.
 
 ## Running it
 

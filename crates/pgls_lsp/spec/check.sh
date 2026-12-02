@@ -25,5 +25,6 @@ Without1266Lock 12
 Without1420 13
 Without1477 13
 Without1489 12
+Without1496 12
 EOF
 exit $failed
