@@ -625,7 +625,7 @@ mod tests {
     use super::*;
     use crate::documents::Document;
     use crate::session::SessionHandle;
-    use futures::StreamExt;
+    use futures::{StreamExt, poll};
     use pgls_configuration::PartialConfiguration;
     use pgls_fs::{ConfigName, OsFileSystem, PgLSPath};
     use pgls_workspace::features::diagnostics::DatabaseChecks;
@@ -633,6 +633,7 @@ mod tests {
     use serde_json::json;
     use std::future::ready;
     use std::path::Path;
+    use std::pin::pin;
     use tower_lsp_server::ls_types::Uri;
 
     /// A session backed by a real working directory, whose project every configuration reload
@@ -694,11 +695,65 @@ mod tests {
         let opened = session.document(&url).expect("the document is open");
         assert!(session.is_current_document(&url, &opened));
 
-        session.remove_document(&url);
+        session.close_document(url.clone()).await;
         assert!(!session.is_current_document(&url, &opened));
 
         session.insert_document(url.clone(), Document::new(1, "select 1;"));
         assert!(!session.is_current_document(&url, &opened));
+    }
+
+    /// The transport handles several messages at once, so a didOpen can overtake a didClose of the
+    /// same document while the close waits for a publish. The close keeps the reopened document.
+    #[tokio::test]
+    async fn a_close_keeps_the_document_reopened_while_it_waits() {
+        let working_directory = tempfile::tempdir().unwrap();
+        let (_service, session, _socket) = session_in(working_directory.path());
+        let url =
+            Uri::from_file_path(working_directory.path().join("document.sql")).expect("a file url");
+        session.insert_document(url.clone(), Document::new(0, "select 1;"));
+
+        // A run of the document publishes, and the client reads slowly.
+        let publishing = session.publishing.lock().await;
+        let mut close = pin!(session.close_document(url.clone()));
+        assert!(
+            poll!(&mut close).is_pending(),
+            "the close waits for the publish"
+        );
+        session.insert_document(url.clone(), Document::new(0, "select 1;"));
+        let reopened = session.document(&url).expect("the document is open");
+        drop(publishing);
+        close.await;
+
+        assert!(
+            session.is_current_document(&url, &reopened),
+            "the close removed the reopened document"
+        );
+    }
+
+    /// A close that waits for a publish forgets its document before it waits. The didClose
+    /// handler closed the file in the workspace already, so a request that the transport handles
+    /// meanwhile mustn't take the document as current: its handler fails on the closed file.
+    #[tokio::test]
+    async fn a_close_forgets_the_document_before_it_waits() {
+        let working_directory = tempfile::tempdir().unwrap();
+        let (_service, session, _socket) = session_in(working_directory.path());
+        let url =
+            Uri::from_file_path(working_directory.path().join("document.sql")).expect("a file url");
+        session.insert_document(url.clone(), Document::new(0, "select 1;"));
+
+        // A run of another document publishes, and the client reads slowly.
+        let publishing = session.publishing.lock().await;
+        let mut close = pin!(session.close_document(url.clone()));
+        assert!(
+            poll!(&mut close).is_pending(),
+            "the close waits for the publish"
+        );
+        assert!(
+            session.document(&url).is_err(),
+            "the closed document is current while its close waits"
+        );
+        drop(publishing);
+        close.await;
     }
 
     /// The transport handles several messages at once, so the client can close a document while a
