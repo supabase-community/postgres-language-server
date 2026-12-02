@@ -730,6 +730,32 @@ mod tests {
         );
     }
 
+    /// A close that waits for a publish forgets its document before it waits. The didClose
+    /// handler closed the file in the workspace already, so a request that the transport handles
+    /// meanwhile mustn't take the document as current: its handler fails on the closed file.
+    #[tokio::test]
+    async fn a_close_forgets_the_document_before_it_waits() {
+        let working_directory = tempfile::tempdir().unwrap();
+        let (_service, session, _socket) = session_in(working_directory.path());
+        let url =
+            Uri::from_file_path(working_directory.path().join("document.sql")).expect("a file url");
+        session.insert_document(url.clone(), Document::new(0, "select 1;"));
+
+        // A run of another document publishes, and the client reads slowly.
+        let publishing = session.publishing.lock().await;
+        let mut close = pin!(session.close_document(url.clone()));
+        assert!(
+            poll!(&mut close).is_pending(),
+            "the close waits for the publish"
+        );
+        assert!(
+            session.document(&url).is_err(),
+            "the closed document is current while its close waits"
+        );
+        drop(publishing);
+        close.await;
+    }
+
     /// A diagnostics run that finishes after a newer one doesn't replace its diagnostics, e.g. one
     /// that started before the linter was disabled and publishes after the refresh without it.
     /// The document is the same, so only the order the runs started in tells them apart.
