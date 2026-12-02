@@ -183,7 +183,7 @@ pub(crate) struct Session {
     /// Held while diagnostics are checked to be current and then published, and while a document
     /// is closed and its diagnostics cleared. Without it, a run that found its document current
     /// could publish after a newer run or after the close.
-    publishing: tokio::sync::Mutex<()>,
+    pub(crate) publishing: tokio::sync::Mutex<()>,
 
     /// The number of the last diagnostics run that started, see [`Document::publishes_run`].
     diagnostics_runs: AtomicU64,
@@ -693,9 +693,26 @@ impl Session {
 
     /// Forgets the document `url` and clears its diagnostics in the client.
     pub(crate) async fn close_document(&self, url: ls_types::Uri) {
+        let closed = self.documents.read().get(&url).cloned();
         self.activity.pause(AwaitPoint::Close).await;
         let _publishing = self.publishing.lock().await;
-        self.remove_document(&url);
+        {
+            // The transport handles several messages at once, so a didOpen of `url` can overtake
+            // this close while it waits. The reopened document stays, and so do its diagnostics:
+            // its own run publishes them, possibly before this close, and clearing them would
+            // leave the open document without any until the next edit.
+            let mut documents = self.documents.write();
+            let superseded = match (documents.get(&url), &closed) {
+                (Some(current), Some(closed)) => !Arc::ptr_eq(current, closed),
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if superseded {
+                debug!("keeping {}, which was opened again", url.as_str());
+                return;
+            }
+            documents.remove(&url);
+        }
         self.publish_diagnostics(url, Vec::new(), None).await;
     }
 
@@ -885,11 +902,6 @@ impl Session {
             .read()
             .get(url)
             .is_some_and(|current| Arc::ptr_eq(current, doc))
-    }
-
-    /// Remove the [`Document`] matching the provided [`ls_types::Uri`]
-    pub(crate) fn remove_document(&self, url: &ls_types::Uri) {
-        self.documents.write().remove(url);
     }
 
     pub(crate) fn file_path(&self, url: &ls_types::Uri) -> Result<PgLSPath> {
