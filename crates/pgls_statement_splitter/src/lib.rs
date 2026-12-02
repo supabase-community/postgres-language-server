@@ -1354,7 +1354,7 @@ values ('insert', new.id, now());",
     #[test]
     fn insert_into() {
         Tester::from("randomness\ninsert into tbl (id) values (1)\nselect 3").expect_statements(
-            vec!["randomness", "insert into tbl (id) values (1)\nselect 3"],
+            vec!["randomness", "insert into tbl (id) values (1)", "select 3"],
         );
     }
 
@@ -2123,6 +2123,54 @@ VALUES
             "SELECT 1 UNION DISTINCT SELECT 2;",
             "select intersect select;",
         ]);
+    }
+
+    /// A statement after a finished `ALTER` or `INSERT` without a `;` starts at its keyword, while
+    /// a clause of `ALTER` or the query of `INSERT` continues it.
+    #[test]
+    fn statements_after_an_alter_or_insert_without_semicolon() {
+        for (first, next) in [
+            (
+                "alter table a add column x int",
+                "alter table b add column y int",
+            ),
+            (
+                "alter domain dom set not null",
+                "alter table t add column b int",
+            ),
+            ("ALTER POLICY p2 ON s2", "alter table t add column b int"),
+            (
+                "alter table a add column x int",
+                "alter index i rename to j",
+            ),
+            (
+                "alter table a add column x int",
+                "with x as (select 1) select * from x",
+            ),
+            ("INSERT INTO t DEFAULT VALUES", "select a from t"),
+            ("insert into t select 1", "select a from t"),
+            (
+                "insert into t values (1)",
+                "with x as (select 1) select * from x",
+            ),
+        ] {
+            Tester::from(format!("{first}\n{next}").as_str())
+                .expect_statements(vec![first, next])
+                .assert_no_errors();
+        }
+        assert_splits_like_psql(&[
+            "ALTER TABLE t ALTER type TYPE text, ALTER index SET NOT NULL;",
+            "ALTER ROLE r WITH LOGIN;",
+            "INSERT INTO t WITH x AS (SELECT 1) SELECT * FROM x;",
+            "INSERT INTO t (a) SELECT 1 UNION ALL\nSELECT 2;",
+        ]);
+        // At the end of the text, a name after `WITH` ends the `ALTER` rather than a CTE.
+        for sql in [
+            "ALTER ROLE r WITH LOGIN",
+            "ALTER TEXT SEARCH CONFIGURATION c ALTER MAPPING FOR word WITH simple",
+        ] {
+            Tester::from(sql).assert_single_statement();
+        }
     }
 
     #[test]

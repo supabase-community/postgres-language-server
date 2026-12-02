@@ -247,6 +247,30 @@ impl Splitter<'_> {
                             within[1] = SyntaxKind::INSERT_KW;
                         }
                     }
+                    // The query of `INSERT INTO` starts at its first `SELECT`, `WITH`, `VALUES` or
+                    // `DEFAULT VALUES`. The rest is in that query, where a statement keyword after
+                    // a finished statement starts one.
+                    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12269
+                    if within.contains(&SyntaxKind::INSERT_KW)
+                        && matches!(
+                            kind,
+                            SyntaxKind::SELECT_KW
+                                | SyntaxKind::WITH_KW
+                                | SyntaxKind::VALUES_KW
+                                | SyntaxKind::DEFAULT_KW
+                        )
+                    {
+                        within = within.map(|statement| {
+                            if statement == SyntaxKind::INSERT_KW {
+                                SyntaxKind::SELECT_KW
+                            } else {
+                                statement
+                            }
+                        });
+                        if kind == SyntaxKind::WITH_KW {
+                            cte_query = true;
+                        }
+                    }
                     self.advance()?;
                 }
             }
