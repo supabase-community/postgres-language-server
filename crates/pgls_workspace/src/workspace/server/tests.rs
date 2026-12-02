@@ -8237,6 +8237,53 @@ fn requests_on_a_reopened_document_are_outdated() {
     assert!(workspace.is_outdated(&path, &doc));
 }
 
+/// A request that gives a document the settings it already got, or older ones, doesn't make the
+/// requests on it outdated: the document keeps its version, so a diagnostics pull that it stops
+/// returns no diagnostics for the current version, and nothing pulls them again.
+#[test]
+fn settings_that_a_document_got_keep_its_requests_current() {
+    let (workspace, project_key) =
+        get_test_workspace(None).expect("Unable to create test workspace");
+    let path = PgLSPath::new("test.sql");
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: "select 1;".into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    let update_settings = || {
+        workspace
+            .update_settings(UpdateSettingsParams {
+                project_key,
+                configuration: PartialConfiguration::init(),
+                gitignore_matches: vec![],
+                vcs_base_path: None,
+                workspace_directory: None,
+                replace: false,
+            })
+            .expect("Unable to update the settings");
+    };
+
+    // Two requests that read the new settings before either locks the documents.
+    update_settings();
+    let settings = workspace.file_settings(project_key, path.as_path());
+    workspace.apply_file_settings(project_key, &path, settings.clone());
+    let doc = workspace.document(&path).expect("an open document");
+    workspace.apply_file_settings(project_key, &path, settings);
+    assert!(!workspace.is_outdated(&path, &doc));
+
+    // A request that read the settings before they changed, and locks the documents after a
+    // request that read the new ones.
+    let older = workspace.file_settings(project_key, path.as_path());
+    update_settings();
+    workspace.refresh_migration_tool(project_key, &path);
+    let doc = workspace.document(&path).expect("an open document");
+    workspace.apply_file_settings(project_key, &path, older);
+    assert!(!workspace.is_outdated(&path, &doc));
+}
+
 /// A cancelled diagnostics request whose analysis is cached doesn't check the statements against
 /// the database.
 #[pgls_test_utils::db_test]

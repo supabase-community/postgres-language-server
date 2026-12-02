@@ -413,20 +413,41 @@ impl WorkspaceServer {
             return;
         }
         // Neither the documents nor the settings are locked while taking the other lock.
-        let (settings_version, migration_tool, template, max_size) =
-            self.file_settings(project_key, path);
+        let settings = self.file_settings(project_key, path);
+        self.apply_file_settings(project_key, path, settings);
+    }
+
+    /// Gives the open document at `path` `settings` of [`WorkspaceServer::file_settings`], unless
+    /// it got them, or newer ones, since they were read: concurrent requests read the same
+    /// settings, and one that read them before a change can lock the documents after a request
+    /// that read the new ones. Each new generation stops the requests that run on the document,
+    /// including one that read it after the settings changed and that nothing starts again.
+    fn apply_file_settings(
+        &self,
+        project_key: ProjectKey,
+        path: &PgLSPath,
+        (settings_version, migration_tool, template, max_size): (
+            u64,
+            MigrationTool,
+            Template,
+            NonZeroU64,
+        ),
+    ) {
         let mut documents = self.documents.write();
         // A request that still works with the previous tool keeps its copy, and stops since it
         // is outdated.
-        let stale = documents.get_mut(path).map(|doc| {
-            Arc::make_mut(doc).set_settings(
-                project_key,
-                settings_version,
-                migration_tool,
-                template,
-                max_size,
-            )
-        });
+        let stale = documents
+            .get_mut(path)
+            .filter(|doc| !doc.has_settings_since(project_key, settings_version))
+            .map(|doc| {
+                Arc::make_mut(doc).set_settings(
+                    project_key,
+                    settings_version,
+                    migration_tool,
+                    template,
+                    max_size,
+                )
+            });
         drop(documents);
         if let Some(stale) = stale {
             stale.drop_in_background();
