@@ -2702,6 +2702,8 @@ dependencies = [
  "pgls_query",
  "pgls_statement_splitter",
  "pgls_tokenizer",
+ "prost-reflect",
+ "protox",
  "rayon",
  "regex",
  "thiserror 1.0.69",

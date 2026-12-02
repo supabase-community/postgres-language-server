@@ -356,6 +356,16 @@ impl Document {
         self.project_key == project_key && self.settings_version == settings_version
     }
 
+    /// Whether the document has the settings of `project_key` at `settings_version` or at a
+    /// later version.
+    pub(crate) fn has_settings_since(
+        &self,
+        project_key: ProjectKey,
+        settings_version: u64,
+    ) -> bool {
+        self.project_key == project_key && self.settings_version >= settings_version
+    }
+
     pub(crate) fn project_key(&self) -> ProjectKey {
         self.project_key
     }

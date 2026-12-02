@@ -109,6 +109,16 @@ pub(crate) struct Session {
 
     documents: RwLock<FxHashMap<ls_types::Uri, Arc<Document>>>,
 
+    /// Held to write while a didOpen, didChange or didClose changes a document in the workspace
+    /// and in `documents`, and to read while a request takes its document or checks that it is
+    /// still current, see [`Session::document_snapshot`]. A request doesn't hold it while it reads
+    /// the workspace, so it never holds up an edit.
+    document_writes: tokio::sync::RwLock<()>,
+
+    /// The document that the newest close of each URL removed, while that close waits to clear
+    /// its diagnostics, see [`Session::close_document`].
+    closing: Mutex<FxHashMap<ls_types::Uri, Arc<Document>>>,
+
     pub(crate) cancellation: Arc<Notify>,
 
     pub(crate) config_path: Option<PathBuf>,
@@ -180,10 +190,10 @@ pub(crate) struct Session {
     /// How long the debounces wait.
     debounce: DebounceDurations,
 
-    /// Held while diagnostics are checked to be current and then published, and while a document
-    /// is closed and its diagnostics cleared. Without it, a run that found its document current
-    /// could publish after a newer run or after the close.
-    publishing: tokio::sync::Mutex<()>,
+    /// Held while diagnostics are checked to be current and then published, and while the
+    /// diagnostics of a closed document are cleared. Without it, a run that found its document
+    /// current could publish after a newer run or after the close.
+    pub(crate) publishing: tokio::sync::Mutex<()>,
 
     /// The number of the last diagnostics run that started, see [`Document::publishes_run`].
     diagnostics_runs: AtomicU64,
@@ -285,6 +295,7 @@ impl Session {
             workspace,
             configuration_status: AtomicU8::new(ConfigurationStatus::Missing as u8),
             documents,
+            closing: Mutex::default(),
             fs,
             cancellation,
             config_path: None,
@@ -308,6 +319,7 @@ impl Session {
             checked_without_database: AtomicBool::new(false),
             debounce,
             publishing: tokio::sync::Mutex::new(()),
+            document_writes: tokio::sync::RwLock::new(()),
             diagnostics_runs: AtomicU64::new(0),
             activity: Activity::default(),
         }
@@ -691,11 +703,55 @@ impl Session {
         true
     }
 
-    /// Forgets the document `url` and clears its diagnostics in the client.
+    /// Forgets the document `url` and clears its diagnostics in the client, as a didClose does
+    /// after it closed the file in the workspace.
+    #[cfg(test)]
     pub(crate) async fn close_document(&self, url: ls_types::Uri) {
+        if let Some(closed) = self.forget_document(&url) {
+            self.clear_closed_document(url, closed).await;
+        }
+    }
+
+    /// Forgets the document `url`, and returns it unless it was forgotten already, e.g. by a
+    /// second didClose, whose close cleared its diagnostics already.
+    pub(crate) fn forget_document(&self, url: &ls_types::Uri) -> Option<Arc<Document>> {
+        // Forgotten before the close waits: the workspace closed the file already, so a request
+        // that the transport handles meanwhile would take the document as current and fail. A
+        // diagnostics run that found it current before publishes before the clear of
+        // [`Session::clear_closed_document`].
+        let closed = self.documents.write().remove(url)?;
+        self.closing.lock().insert(url.clone(), Arc::clone(&closed));
+        Some(closed)
+    }
+
+    /// Clears the diagnostics of the document `closed` at `url`, which
+    /// [`Session::forget_document`] forgot.
+    pub(crate) async fn clear_closed_document(&self, url: ls_types::Uri, closed: Arc<Document>) {
         self.activity.pause(AwaitPoint::Close).await;
         let _publishing = self.publishing.lock().await;
-        self.remove_document(&url);
+        // The transport handles several messages at once, so a didOpen of `url` can overtake this
+        // close while it waits. The reopened document keeps its diagnostics: its own run publishes
+        // them, possibly before this close, and clearing them would leave the open document
+        // without any until the next edit. If the client closed it again meanwhile, that close
+        // clears them, and a clear of this one would come after the reopened document's
+        // diagnostics as a second one.
+        let newest = {
+            let mut closing = self.closing.lock();
+            let newest = closing
+                .get(&url)
+                .is_some_and(|newest| Arc::ptr_eq(newest, &closed));
+            if newest {
+                closing.remove(&url);
+            }
+            newest
+        };
+        if !newest || self.documents.read().contains_key(&url) {
+            debug!(
+                "keeping the diagnostics of {}, which was opened again",
+                url.as_str()
+            );
+            return;
+        }
         self.publish_diagnostics(url, Vec::new(), None).await;
     }
 
@@ -876,6 +932,31 @@ impl Session {
         self.documents.write().insert(url, Arc::new(document));
     }
 
+    /// Holds off requests from taking a document or checking it while the caller changes it in
+    /// the workspace and in the session, see [`Session::document_snapshot`].
+    pub(crate) async fn write_document(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.document_writes.write().await
+    }
+
+    /// The open document at `url`, whose text the workspace has until a didOpen, didChange or
+    /// didClose writes it. Each of them changes the document in the workspace and in the session
+    /// under [`Session::write_document`], so if [`Session::is_current_snapshot`] finds the
+    /// document current after a read of the workspace, the read was of the document's text.
+    pub(crate) async fn document_snapshot(&self, url: &ls_types::Uri) -> Option<Arc<Document>> {
+        let _writes = self.document_writes.read().await;
+        self.document(url).ok()
+    }
+
+    /// Whether `doc` of [`Session::document_snapshot`] is still the open document at `url`.
+    pub(crate) async fn is_current_snapshot(
+        &self,
+        url: &ls_types::Uri,
+        doc: &Arc<Document>,
+    ) -> bool {
+        let _writes = self.document_writes.read().await;
+        self.is_current_document(url, doc)
+    }
+
     /// Whether `doc` is still the open document at `url`, so that a result computed for it is
     /// up to date. Every open and change of the document stores another one, also when the
     /// document is closed and opened again with the same version. The caller holds `doc`, so no
@@ -885,11 +966,6 @@ impl Session {
             .read()
             .get(url)
             .is_some_and(|current| Arc::ptr_eq(current, doc))
-    }
-
-    /// Remove the [`Document`] matching the provided [`ls_types::Uri`]
-    pub(crate) fn remove_document(&self, url: &ls_types::Uri) {
-        self.documents.write().remove(url);
     }
 
     pub(crate) fn file_path(&self, url: &ls_types::Uri) -> Result<PgLSPath> {

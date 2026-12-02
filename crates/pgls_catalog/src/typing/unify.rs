@@ -5,7 +5,7 @@ use crate::Catalog;
 use crate::Lookup;
 use crate::typing::coerce::can_coerce;
 use crate::typing::pseudo::{Polymorphic, PolymorphicFamily, PolymorphicIds};
-use crate::typing::types::{array_element, base_type, type_category};
+use crate::typing::types::{array_element, base_type, is_array_domain, type_category};
 use crate::typing::{CoercionContext, Decision, Selection, Type, TypeId};
 
 // ----- common type -----
@@ -173,12 +173,10 @@ pub(crate) fn check_generic_type_consistency(
             }
             Polymorphic::AnyCompatible | Polymorphic::AnyCompatibleNonArray => {
                 if declared == Polymorphic::AnyCompatibleNonArray {
-                    match c.type_by_id(input) {
-                        Lookup::Found(info) if info.element.is_some() => {
-                            return Decision::Known(false);
-                        }
-                        Lookup::Found(_) => {}
-                        _ => return Decision::Unknown,
+                    match is_array_domain(c, input) {
+                        Decision::Known(true) => return Decision::Known(false),
+                        Decision::Known(false) => {}
+                        Decision::Unknown => return Decision::Unknown,
                     }
                 }
                 compatible.push(Type::Named(input.clone()));
@@ -192,12 +190,10 @@ pub(crate) fn check_generic_type_consistency(
                     }
                 }
                 if declared == Polymorphic::AnyNonArray {
-                    match c.type_by_id(input) {
-                        Lookup::Found(info) if info.element.is_some() => {
-                            return Decision::Known(false);
-                        }
-                        Lookup::Found(_) => {}
-                        _ => return Decision::Unknown,
+                    match is_array_domain(c, input) {
+                        Decision::Known(true) => return Decision::Known(false),
+                        Decision::Known(false) => {}
+                        Decision::Unknown => return Decision::Unknown,
                     }
                 }
                 if let Some(previous) = &elem

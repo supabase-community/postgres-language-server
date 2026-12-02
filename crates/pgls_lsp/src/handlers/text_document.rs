@@ -21,14 +21,16 @@ pub(crate) async fn did_open(
     let project_key = session.project_key(&path);
     let doc = Document::new(version, &content);
 
-    session.workspace.open_file(OpenFileParams {
-        project_key,
-        path,
-        version,
-        content,
-    })?;
-
-    session.insert_document(url.clone(), doc);
+    {
+        let _write = session.write_document().await;
+        session.workspace.open_file(OpenFileParams {
+            project_key,
+            path,
+            version,
+            content,
+        })?;
+        session.insert_document(url.clone(), doc);
+    }
 
     if let Err(err) = session.update_diagnostics(url, DatabaseChecks::Run).await {
         error!("Failed to update diagnostics: {}", err);
@@ -55,6 +57,7 @@ pub(crate) async fn did_change(
     let pgls_path = session.file_path(&url)?;
     let project_key = session.project_key(&pgls_path);
 
+    let write = session.write_document().await;
     let old_text = session.workspace.get_file_content(GetFileContentParams {
         project_key,
         path: pgls_path.clone(),
@@ -78,6 +81,7 @@ pub(crate) async fn did_change(
         version,
         content: text,
     })?;
+    drop(write);
 
     // Schedule debounced diagnostics instead of running immediately.
     // This prevents a keystroke burst from queuing one analysis per change.
@@ -109,12 +113,18 @@ pub(crate) async fn did_close(
     // so that no stale diagnostics are published after the file is closed.
     session.cancel_pending_diagnostics(&url);
 
-    session.workspace.close_file(CloseFileParams {
-        project_key: session.project_key(&pgls_path),
-        path: pgls_path,
-    })?;
+    let closed = {
+        let _write = session.write_document().await;
+        session.workspace.close_file(CloseFileParams {
+            project_key: session.project_key(&pgls_path),
+            path: pgls_path,
+        })?;
+        session.forget_document(&url)
+    };
 
-    session.close_document(url).await;
+    if let Some(closed) = closed {
+        session.clear_closed_document(url, closed).await;
+    }
 
     Ok(())
 }
