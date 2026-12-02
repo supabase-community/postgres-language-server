@@ -1196,7 +1196,10 @@ impl Session {
     }
 }
 
-/// How many messages the task of the [`SessionState`] queues at most, see [`Session::send`].
+/// How many messages the task of the [`SessionState`] queues at most, see [`Session::send`]. A full
+/// queue makes the handlers wait instead of dropping a message, which pushes back on the
+/// transport and so on the client. An editor sends a few messages per keystroke, so 1024 is far
+/// more than a burst queues, and it bounds the text the queued changes hold.
 const EVENTS_QUEUED_MAX: usize = 1024;
 
 /// A message to the task that owns the [`SessionState`].
@@ -1272,7 +1275,14 @@ impl CoreTask {
         };
         self.state.step(event, effects);
         for effect in effects.drain(..) {
-            self.apply(session, effect);
+            // Each effect on its own, so that one that panics doesn't lose the others: a close
+            // whose workspace write panicked would otherwise lose its clear, and the state would
+            // wait for that publish forever.
+            let applied =
+                std::panic::catch_unwind(AssertUnwindSafe(|| self.apply(session, effect)));
+            if applied.is_err() {
+                error!("The session's documents panicked while applying an effect");
+            }
         }
     }
 
