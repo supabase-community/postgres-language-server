@@ -8269,7 +8269,7 @@ fn settings_that_a_document_got_keep_its_requests_current() {
     // Two requests that read the new settings before either locks the documents.
     update_settings();
     let settings = workspace.file_settings(project_key, path.as_path());
-    workspace.apply_file_settings(project_key, &path, settings.clone());
+    workspace.apply_file_settings(project_key, &path, settings);
     let doc = workspace.document(&path).expect("an open document");
     workspace.apply_file_settings(project_key, &path, settings);
     assert!(!workspace.is_outdated(&path, &doc));
