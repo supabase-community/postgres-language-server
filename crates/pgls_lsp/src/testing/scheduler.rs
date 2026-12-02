@@ -156,9 +156,19 @@ struct Workspaces {
     fresh: [FxHashMap<String, Vec<String>>; 2],
     /// What the runs found, which a run refers to by its index.
     results: Vec<Option<Vec<pgls_diagnostics::serde::Diagnostic>>>,
-    /// The index of the result of a run of the exhaustive exploration, by the version and text
-    /// the workspace holds, the linter setting, and the run's version.
-    analyses: FxHashMap<(Option<(i32, Arc<str>)>, bool, i32), usize>,
+    /// The index of the result of a run of the exhaustive exploration, by what it depends on.
+    analyses: FxHashMap<AnalysisKey, usize>,
+}
+
+/// What the result of a run of the exhaustive exploration depends on, see
+/// [`Workspaces::analyses`].
+#[derive(PartialEq, Eq, Hash)]
+struct AnalysisKey {
+    /// The version and text that the workspace holds, if it has the document.
+    file: Option<(i32, Arc<str>)>,
+    linter: bool,
+    /// The version of the document when the run started.
+    version: i32,
 }
 
 impl Workspaces {
@@ -510,11 +520,15 @@ impl World {
                     }
                     None => {
                         let file = self.workspace[doc].clone();
-                        let key = (file, self.linter, analyse.version);
+                        let key = AnalysisKey {
+                            file,
+                            linter: self.linter,
+                            version: analyse.version,
+                        };
                         match workspaces.analyses.get(&key) {
                             Some(&result) => result,
                             None => {
-                                let file = key.0.as_ref().map(|(v, text)| (*v, &**text));
+                                let file = key.file.as_ref().map(|(v, text)| (*v, &**text));
                                 let result = workspaces.scratch_run(analyse, file, self.linter);
                                 workspaces.results.push(result);
                                 let index = workspaces.results.len() - 1;
@@ -753,7 +767,7 @@ impl World {
         let mut steps = 0;
         loop {
             let choices = world.server_choices();
-            let act = choices.is_empty() || random.next() % 3 == 0;
+            let act = choices.is_empty() || random.next().is_multiple_of(3);
             if act {
                 let Some(action) = actions.next() else {
                     if choices.is_empty() {
