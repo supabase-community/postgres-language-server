@@ -5,6 +5,7 @@ use super::{
     Splitter,
     ddl::{alter, create},
     dml::{cte, explain, query},
+    start::StatementStart,
 };
 
 #[derive(Debug)]
@@ -204,8 +205,13 @@ impl Splitter<'_> {
                     self.parenthesis()?;
                 }
                 // `BEGIN` on its own or with a transaction mode starts a transaction, otherwise
-                // a block.
+                // a block. Before a statement keyword, it's a transaction that misses its `;`:
+                // only `BEGIN ATOMIC` opens a block in SQL.
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11211
                 SyntaxKind::BEGIN_KW => match self.look_ahead() {
+                    next if StatementStart::of(next).is_some() => {
+                        self.advance()?;
+                    }
                     SyntaxKind::SEMICOLON
                     | SyntaxKind::TRANSACTION_KW
                     | SyntaxKind::WORK_KW
@@ -223,7 +229,11 @@ impl Splitter<'_> {
                 },
                 kind => {
                     if let Some(start) = self.statement_start(&within) {
-                        if !start.continues_after(self.look_back(), cte_query) {
+                        let before = self
+                            .prev_non_trivia(self.current_pos)
+                            .and_then(|prev| self.prev_non_trivia(prev))
+                            .map(|before| self.kind(before));
+                        if !start.continues_after(self.look_back(), before, cte_query) {
                             // Noted either way: [`crate::split`] decides with Postgres' parser
                             // whether it starts a statement after all.
                             if self.at_operand() {
@@ -245,6 +255,30 @@ impl Splitter<'_> {
                         if kind == SyntaxKind::INSERT_KW && self.look_ahead() == SyntaxKind::INTO_KW
                         {
                             within[1] = SyntaxKind::INSERT_KW;
+                        }
+                    }
+                    // The query of `INSERT INTO` starts at its first `SELECT`, `WITH`, `VALUES` or
+                    // `DEFAULT VALUES`. The rest is in that query, where a statement keyword after
+                    // a finished statement starts one.
+                    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12269
+                    if within.contains(&SyntaxKind::INSERT_KW)
+                        && matches!(
+                            kind,
+                            SyntaxKind::SELECT_KW
+                                | SyntaxKind::WITH_KW
+                                | SyntaxKind::VALUES_KW
+                                | SyntaxKind::DEFAULT_KW
+                        )
+                    {
+                        within = within.map(|statement| {
+                            if statement == SyntaxKind::INSERT_KW {
+                                SyntaxKind::SELECT_KW
+                            } else {
+                                statement
+                            }
+                        });
+                        if kind == SyntaxKind::WITH_KW {
+                            cte_query = true;
                         }
                     }
                     self.advance()?;

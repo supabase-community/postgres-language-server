@@ -1,0 +1,5 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/single/alter_object_depends_stmt_trigger.sql
+---
+alter trigger t on s.tbl depends on extension e;
