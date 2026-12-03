@@ -40,11 +40,12 @@ impl TokenClass {
         }
     }
 
-    /// The class of a word of the lexer: a keyword or an identifier.
-    fn word(text: &str) -> Self {
-        match SyntaxKind::from_keyword(text) {
-            Some(_) => Self::Keyword,
-            None => Self::Identifier,
+    /// The class of a word of the lexer with `after` after it: a keyword or an identifier, see
+    /// [`SyntaxKind::word`].
+    fn word(text: &str, after: &str) -> Self {
+        match SyntaxKind::word(text, after) {
+            SyntaxKind::IDENT => Self::Identifier,
+            _ => Self::Keyword,
         }
     }
 }
@@ -138,12 +139,13 @@ impl Lexed<'_> {
                 let range = self.range(index);
                 if self.kind(index) == SyntaxKind::NAMED_PARAM {
                     let name = TextRange::new(range.start() + TextSize::of('@'), range.end());
+                    let after = sql.get(usize::from(name.end())..).unwrap_or_default();
                     [
                         Some((
                             TextRange::new(range.start(), name.start()),
                             Some(TokenClass::Operator),
                         )),
-                        Some((name, Some(TokenClass::word(&sql[name])))),
+                        Some((name, Some(TokenClass::word(&sql[name], after)))),
                     ]
                 } else {
                     [Some((range, self.class(index))), None]
