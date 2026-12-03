@@ -75,6 +75,32 @@ jobs:
       - name: Sweep
         run: cargo test -p pgls_cli --release --test grammar_positions -- --ignored --exact grammar_positions
 
+  # Puts a statement keyword without a `;` after a shortest token sequence for each pair of states
+  # at the top of the parser's stack, synthesised from Postgres' parse tables (about 456,000), and
+  # checks that the splitter cuts where the grammar forces a cut
+  # (crates/pgls_postgres_regress/tests/splitter.rs). It takes two minutes; the pull requests check
+  # the prefixes of the regression statements, which reach fewer states.
+  synthesised-cuts:
+    name: Synthesised Cuts
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Free Disk Space
+        uses: ./.github/actions/free-disk-space
+      - name: Install toolchain
+        uses: moonrepo/setup-rust@v1
+        with:
+          cache-base: main
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build
+        run: cargo test --release -p pgls_postgres_regress --test splitter --no-run
+      - name: Sweep
+        run: cargo test --release -p pgls_postgres_regress --test splitter -- --ignored --exact splitter_cuts_where_the_grammar_does_after_synthesised_prefixes
+
   # Checks every text of up to 6 characters of a small alphabet against Postgres' scanner
   # (crates/pgls_lexer/tests/exhaustive.rs), and that formatting every statement of up to 6 or 7
   # pieces with named parameters or template directives keeps its program

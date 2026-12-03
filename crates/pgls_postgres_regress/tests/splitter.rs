@@ -29,7 +29,7 @@
     reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use pgls_postgres_regress::{File, Version};
 use pgls_query::LrParser;
@@ -55,6 +55,10 @@ const REPORTED_TEXTS_MAX: usize = 20;
 /// state is the position in a rule; two also tell what the rule is part of, and keep the check
 /// at seconds.
 const PREFIX_KEY_STATES: usize = 2;
+
+/// The most prefixes [`Prefixes::synthesised`] finds. The parser has about 3,800 states, so
+/// fewer pairs of them are reached; the limit stops a misread of the tables.
+const SYNTHESISED_PREFIXES_MAX: usize = 2_000_000;
 
 /// A statement for each keyword the splitter starts a statement at without a `;`, put after the
 /// prefixes by the cut check.
@@ -111,65 +115,168 @@ fn grammar_reads_what_the_parser_reads() {
 
 #[test]
 fn splitter_cuts_where_the_grammar_does() {
-    // The shortest prefix of the statements per state of the parser after it, by the top
-    // `PREFIX_KEY_STATES` states.
-    let statements = parsed_statements();
-    let mut prefixes: BTreeMap<Vec<u16>, &str> = BTreeMap::new();
-    for sql in &statements {
-        let Some(tokens) = LrParser::tokens(sql) else {
-            continue;
-        };
-        let mut parser = LrParser::new();
-        for (token, range) in tokens {
-            if !parser.push(token) {
-                break;
-            }
-            // A token rewritten by the one after it is a different token at the end of a prefix.
-            if matches!(
-                token,
-                Token::Ascii59
-                    | Token::FormatLa
-                    | Token::NotLa
-                    | Token::NullsLa
-                    | Token::WithLa
-                    | Token::WithoutLa
-            ) {
+    Prefixes::of(&parsed_statements()).assert_splitter_cuts_where_the_grammar_does();
+}
+
+/// The cut check on prefixes synthesised from the parse tables rather than taken from the
+/// regression statements, which reach fewer of the parser's states: a shortest token sequence per
+/// state of the parser after it. The nightly workflow runs it, as it takes minutes.
+#[test]
+#[ignore = "takes minutes; run by the nightly workflow"]
+fn splitter_cuts_where_the_grammar_does_after_synthesised_prefixes() {
+    Prefixes::synthesised().assert_splitter_cuts_where_the_grammar_does();
+}
+
+/// The texts that the cut checks put a statement before, the shortest per state of the parser
+/// after it, by the top [`PREFIX_KEY_STATES`] states.
+struct Prefixes(BTreeMap<Vec<u16>, String>);
+
+impl Prefixes {
+    /// The prefixes of `statements`.
+    fn of(statements: &BTreeSet<String>) -> Self {
+        let mut prefixes = Self(BTreeMap::new());
+        for sql in statements {
+            let Some(tokens) = LrParser::tokens(sql) else {
                 continue;
-            }
-            let states = parser.states();
-            let key = states[states.len().saturating_sub(PREFIX_KEY_STATES)..].to_vec();
-            let prefix = &sql[..usize::from(range.end())];
-            let shortest = prefixes.entry(key).or_insert(prefix);
-            if prefix.len() < shortest.len() {
-                *shortest = prefix;
+            };
+            let mut parser = LrParser::new();
+            for (token, range) in tokens {
+                if !parser.push(token) {
+                    break;
+                }
+                // A token rewritten by the one after it is a different token at the end of a
+                // prefix.
+                if matches!(
+                    token,
+                    Token::Ascii59
+                        | Token::FormatLa
+                        | Token::NotLa
+                        | Token::NullsLa
+                        | Token::WithLa
+                        | Token::WithoutLa
+                ) {
+                    continue;
+                }
+                prefixes.insert(&parser, &sql[..usize::from(range.end())]);
             }
         }
+        prefixes
     }
-    let mut missed = Vec::new();
-    let mut cut_whole = Vec::new();
-    for prefix in prefixes.values() {
-        for after in STATEMENTS_AFTER_PREFIX {
-            let sql = format!("{prefix}\n{after}");
-            let split = pgls_statement_splitter::split(&sql);
-            if split.missed_cut(&sql).is_some() {
-                missed.push(sql);
-            } else if split.parser_difference(&sql).is_some() && !split.has_bare_label_cut(&sql) {
-                cut_whole.push(sql);
+
+    /// A shortest token sequence for each state of the parser it reaches, found breadth first
+    /// from the start of a text, each token written as one text the scanner reads as it. A
+    /// sequence is kept only if its text parses to the same states, which leaves out the tokens
+    /// that `base_yylex` rewrites, like `NOT` before `IN`. Cost: O(prefixes × tokens) steps of
+    /// the parser, at most [`SYNTHESISED_PREFIXES_MAX`] prefixes.
+    fn synthesised() -> Self {
+        let words = Self::words();
+        let mut prefixes = Self(BTreeMap::new());
+        let mut queue = VecDeque::from([(LrParser::new(), String::new())]);
+        while let Some((parser, text)) = queue.pop_front() {
+            for (token, word) in &words {
+                let mut next = parser.clone();
+                if !next.push(*token) || prefixes.0.contains_key(Self::key(&next)) {
+                    continue;
+                }
+                let text = if text.is_empty() {
+                    word.clone()
+                } else {
+                    format!("{text} {word}")
+                };
+                let mut reread = LrParser::new();
+                let reads_alike = LrParser::tokens(&text)
+                    .is_some_and(|tokens| tokens.iter().all(|&(token, _)| reread.push(token)))
+                    && reread == next;
+                if !reads_alike {
+                    continue;
+                }
+                assert!(
+                    prefixes.0.len() < SYNTHESISED_PREFIXES_MAX,
+                    "more than {SYNTHESISED_PREFIXES_MAX} synthesised prefixes"
+                );
+                prefixes.insert(&next, &text);
+                queue.push_back((next, text));
             }
         }
+        prefixes
     }
-    assert!(
-        missed.is_empty() && cut_whole.is_empty(),
-        "{} prefixes and {} statements after them:\n\
-         {} texts where the grammar forces a cut that the splitter misses:\n{}\n\
-         {} texts that parse as a whole that the splitter cuts:\n{}",
-        prefixes.len(),
-        STATEMENTS_AFTER_PREFIX.len(),
-        missed.len(),
-        shortest(&missed),
-        cut_whole.len(),
-        shortest(&cut_whole),
-    );
+
+    /// A text for each token of the grammar that the scanner reads as that token alone: a sample
+    /// of the tokens that aren't keywords, and the keywords, by their names. `;` is left out, as it ends
+    /// the statement.
+    fn words() -> Vec<(Token, String)> {
+        let keywords = (0..=i32::from(u16::MAX))
+            .filter_map(|value| Token::try_from(value).ok())
+            .filter_map(|token| {
+                let name = token.as_str_name().to_ascii_lowercase();
+                Some(name.strip_suffix("_p").unwrap_or(&name).to_owned()).filter(|name| {
+                    name.bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+                })
+            });
+        let others = [
+            "x", "1", "1.5", "'a'", "b'1'", "x'1f'", "$1", "~~", "::", "..", ":=", "=>", "<=",
+            ">=", "<>", "(", ")", "[", "]", ",", ":", ".", "+", "-", "*", "/", "%", "^", "<", ">",
+            "=",
+        ]
+        .map(str::to_owned);
+        let mut words = BTreeMap::new();
+        for word in others.into_iter().chain(keywords) {
+            if let Some([(token, _)]) = LrParser::tokens(&word).as_deref() {
+                words.entry(*token).or_insert(word);
+            }
+        }
+        words.into_iter().collect()
+    }
+
+    /// The top [`PREFIX_KEY_STATES`] states of `parser`, which tell its prefixes apart.
+    fn key(parser: &LrParser) -> &[u16] {
+        let states = parser.states();
+        &states[states.len().saturating_sub(PREFIX_KEY_STATES)..]
+    }
+
+    /// Keeps `prefix` for the states of `parser` after it, if it's the shortest so far.
+    fn insert(&mut self, parser: &LrParser, prefix: &str) {
+        let shortest = self
+            .0
+            .entry(Self::key(parser).to_vec())
+            .or_insert_with(|| prefix.to_owned());
+        if prefix.len() < shortest.len() {
+            prefix.clone_into(shortest);
+        }
+    }
+
+    /// Puts each of [`STATEMENTS_AFTER_PREFIX`] after each prefix, where a `;` is missing, and
+    /// checks that the splitter cuts where the grammar forces a cut, and doesn't cut text that
+    /// parses as a whole.
+    fn assert_splitter_cuts_where_the_grammar_does(&self) {
+        let mut missed = Vec::new();
+        let mut cut_whole = Vec::new();
+        for prefix in self.0.values() {
+            for after in STATEMENTS_AFTER_PREFIX {
+                let sql = format!("{prefix}\n{after}");
+                let split = pgls_statement_splitter::split(&sql);
+                if split.missed_cut(&sql).is_some() {
+                    missed.push(sql);
+                } else if split.parser_difference(&sql).is_some() && !split.has_bare_label_cut(&sql)
+                {
+                    cut_whole.push(sql);
+                }
+            }
+        }
+        assert!(
+            missed.is_empty() && cut_whole.is_empty(),
+            "{} prefixes and {} statements after them:\n\
+             {} texts where the grammar forces a cut that the splitter misses:\n{}\n\
+             {} texts that parse as a whole that the splitter cuts:\n{}",
+            self.0.len(),
+            STATEMENTS_AFTER_PREFIX.len(),
+            missed.len(),
+            shortest(&missed),
+            cut_whole.len(),
+            shortest(&cut_whole),
+        );
+    }
 }
 
 /// The distinct statements of the fixtures of every version that libpg_query parses.
