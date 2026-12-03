@@ -62,7 +62,7 @@ impl WorkspaceServer {
         EditorRequest {
             path,
             settings,
-            key: self.cache_key(project_key, Some(&snapshot)),
+            key: self.cache_key(project_key, doc, Some(&snapshot)),
             snapshot,
             context: MigrationContext::new(&sections, doc.statement_ranges()),
             sections,

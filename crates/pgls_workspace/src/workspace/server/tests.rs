@@ -263,9 +263,8 @@ fn a_panic_while_the_workspace_is_locked_does_not_break_it() {
     let (workspace, project_key) =
         get_test_workspace(None).expect("Unable to create test workspace");
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _settings = workspace.settings.write();
-        let _documents = workspace.documents.write();
-        panic!("a request panicked while it held the locks");
+        let _state = workspace.state.lock();
+        panic!("a request panicked while it held the lock");
     }));
     assert!(panicked.is_err());
 
@@ -569,36 +568,6 @@ fn the_migration_tool_follows_the_project_of_an_open_file() {
         })
         .expect("Unable to change test file");
     assert_eq!(marker_diagnostics(&workspace, dbmate, &markers), 1);
-}
-
-/// A file that is opened while the settings change gets the migration tool of the new settings,
-/// even if it read the old ones before they changed.
-#[test]
-fn the_migration_tool_of_a_file_opened_while_the_settings_change() {
-    let (workspace, project_key) =
-        get_test_workspace(None).expect("Unable to create test workspace");
-    let path = PgLSPath::new("20250301120000_migration.sql");
-
-    std::thread::scope(|scope| {
-        // The opener reads the settings, then waits for the documents.
-        let documents = workspace.documents.write();
-        let opener = scope.spawn(|| {
-            workspace.open_file(OpenFileParams {
-                project_key,
-                path: path.clone(),
-                content: STATEMENT_BEFORE_DBMATE_MARKER.into(),
-                version: 1,
-            })
-        });
-        // There is no hook to wait for the opener to read the settings. If it hasn't by then, it
-        // reads the new ones, and the test passes regardless.
-        std::thread::sleep(Duration::from_millis(200));
-        set_tool(&workspace, project_key, MigrationTool::Dbmate);
-        drop(documents);
-        opener.join().unwrap().expect("Unable to open test file");
-    });
-
-    assert_eq!(marker_diagnostics(&workspace, project_key, &path), 1);
 }
 
 #[test]
@@ -3649,7 +3618,7 @@ async fn executed_statements_do_not_affect_the_server_connections(test_db: PgPoo
         get_statement_execution_workspace(&test_db, &allow_test_host(&test_db));
     let pools = workspace
         .connection
-        .get_pools(&workspace.workspaces().settings(project_key).unwrap().db)
+        .get_pools(&workspace.settings().get_settings(project_key).unwrap().db)
         .unwrap();
     let pool = pools.pool;
 
@@ -4232,10 +4201,7 @@ fn code_actions_reuse_the_analysis() {
         })
         .expect("Unable to open test file");
 
-    let cached = || {
-        let documents = workspace.documents.read();
-        documents.get(&path).unwrap().cache().cached_analysis()
-    };
+    let cached = || workspace.document(&path).unwrap().cache().cached_analysis();
     let lint_actions = || {
         workspace
             .pull_code_actions(crate::features::code_actions::CodeActionsParams {
@@ -7863,9 +7829,9 @@ async fn test_editor_requests_use_document_snapshots(test_db: PgPool) {
         })
         .expect("Unable to open test file");
 
-    let settings = workspace.workspaces();
+    let settings = workspace.settings();
     let settings = settings
-        .settings_for(project_key, path.as_path())
+        .get_settings_for_path(project_key, path.as_path())
         .map(|settings| settings.settings());
     let snapshot = workspace
         .database_snapshot(settings.unwrap())
@@ -8235,53 +8201,6 @@ fn requests_on_a_reopened_document_are_outdated() {
         .expect("Unable to close test file");
     open();
     assert!(workspace.is_outdated(&path, &doc));
-}
-
-/// A request that gives a document the settings it already got, or older ones, doesn't make the
-/// requests on it outdated: the document keeps its version, so a diagnostics pull that it stops
-/// returns no diagnostics for the current version, and nothing pulls them again.
-#[test]
-fn settings_that_a_document_got_keep_its_requests_current() {
-    let (workspace, project_key) =
-        get_test_workspace(None).expect("Unable to create test workspace");
-    let path = PgLSPath::new("test.sql");
-    workspace
-        .open_file(OpenFileParams {
-            project_key,
-            path: path.clone(),
-            content: "select 1;".into(),
-            version: 1,
-        })
-        .expect("Unable to open test file");
-    let update_settings = || {
-        workspace
-            .update_settings(UpdateSettingsParams {
-                project_key,
-                configuration: PartialConfiguration::init(),
-                gitignore_matches: vec![],
-                vcs_base_path: None,
-                workspace_directory: None,
-                replace: false,
-            })
-            .expect("Unable to update the settings");
-    };
-
-    // Two requests that read the new settings before either locks the documents.
-    update_settings();
-    let settings = workspace.file_settings(project_key, path.as_path());
-    workspace.apply_file_settings(project_key, &path, settings);
-    let doc = workspace.document(&path).expect("an open document");
-    workspace.apply_file_settings(project_key, &path, settings);
-    assert!(!workspace.is_outdated(&path, &doc));
-
-    // A request that read the settings before they changed, and locks the documents after a
-    // request that read the new ones.
-    let older = workspace.file_settings(project_key, path.as_path());
-    update_settings();
-    workspace.refresh_migration_tool(project_key, &path);
-    let doc = workspace.document(&path).expect("an open document");
-    workspace.apply_file_settings(project_key, &path, older);
-    assert!(!workspace.is_outdated(&path, &doc));
 }
 
 /// A cancelled diagnostics request whose analysis is cached doesn't check the statements against

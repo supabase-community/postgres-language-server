@@ -1,13 +1,6 @@
-use std::{
-    collections::HashMap,
-    num::NonZeroU64,
-    panic::RefUnwindSafe,
-    path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::{panic::RefUnwindSafe, path::Path, sync::Arc};
+#[cfg(feature = "db")]
+use std::{path::PathBuf, sync::atomic::Ordering};
 
 #[cfg(feature = "db")]
 use crate::features::code_actions::execute_statement::{
@@ -30,7 +23,7 @@ pub use document_cache::{DOCUMENT_CACHE_ENTRIES_MAX, DocumentCacheStats};
 use document_cache::{DatabaseDiagnostics, DatabaseResults, StatementDatabaseResult};
 #[cfg(feature = "db")]
 use futures::{StreamExt, TryStreamExt, stream};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 #[cfg(feature = "db")]
 use pgls_analyse::AnalysisFilter;
 use pgls_catalog::CatalogBase;
@@ -46,10 +39,8 @@ use pgls_diagnostics::{
     Diagnostic, DiagnosticExt, Error, Severity, serde::Diagnostic as SDiagnostic,
 };
 use pgls_fs::{ConfigName, PgLSPath};
-use pgls_migrations::MigrationTool;
 #[cfg(not(feature = "db"))]
 use pgls_suppressions::PendingDiagnostic;
-use pgls_templating::Template;
 use pgls_text_size::{TextRange, TextSize};
 #[cfg(feature = "db")]
 use pgls_typecheck::TypecheckParams;
@@ -74,14 +65,14 @@ use crate::{
         on_hover::{OnHoverParams, OnHoverResult},
         semantic_tokens::{PullSemanticTokensParams, PullSemanticTokensResult, SemanticToken},
     },
-    settings::{Settings, WorkspaceSettings, WorkspaceSettingsHandle, WorkspaceSettingsHandleMut},
+    settings::{Settings, WorkspaceSettings},
 };
 
 #[cfg(feature = "db")]
 use super::SchemaCacheScope;
 use super::{
     FindProjectParams, GetFileContentParams, InvalidateSchemaCacheParams, IsPathIgnoredParams,
-    NestedSettingsError, OpenFileParams, ProjectKey, RegisterProjectFolderParams, ServerInfo,
+    OpenFileParams, ProjectKey, RegisterProjectFolderParams, ServerInfo,
     UnregisterProjectFolderParams, UpdateNestedSettingsParams, UpdateNestedSettingsResult,
     UpdateSettingsParams, Workspace,
 };
@@ -115,25 +106,23 @@ mod pgpass;
 mod runtime;
 mod snapshot_manager;
 mod sql_function;
+mod state;
 mod statement_identifier;
 mod walk;
 
-pub struct WorkspaceServer {
-    /// global settings object for this workspace
-    settings: RwLock<WorkspaceSettings>,
+use state::{FileSnapshot, WorkspaceState};
 
-    /// The open documents. Requests work on an `Arc` of a document, so that an edit doesn't wait
-    /// for them; it copies the document if a request still uses it.
-    documents: RwLock<HashMap<PgLSPath, Arc<Document>>>,
+pub struct WorkspaceServer {
+    /// The settings and the open documents. Every change holds the lock for the whole change;
+    /// requests take a [`FileSnapshot`] under it and work without it, so that an edit doesn't
+    /// wait for them.
+    state: Mutex<WorkspaceState>,
 
     /// The database snapshots, loaded from a database connection or from JSON
     snapshot: SnapshotManager,
 
     /// The indexed database snapshot the catalog starts from
     catalog_base: Mutex<Option<Arc<CatalogBase>>>,
-
-    /// Incremented whenever the settings change, see [`CacheKey`].
-    settings_version: AtomicU64,
 
     /// What the caches of the open documents keep together, see
     /// [`DOCUMENT_CACHE_ENTRIES_MAX`].
@@ -184,11 +173,9 @@ impl WorkspaceServer {
     pub fn with_backoff(backoff: BackoffDurations) -> Self {
         let runtime = Arc::new(WorkspaceRuntime::default());
         Self {
-            settings: RwLock::default(),
-            documents: RwLock::new(HashMap::new()),
+            state: Mutex::default(),
             snapshot: SnapshotManager::new(Arc::clone(&runtime), backoff),
             catalog_base: Mutex::default(),
-            settings_version: AtomicU64::default(),
             document_caches: CacheBudget::new(DOCUMENT_CACHE_ENTRIES_MAX),
             connection: ConnectionManager::new(backoff),
             runtime,
@@ -202,45 +189,47 @@ impl WorkspaceServer {
     #[cfg(not(feature = "db"))]
     pub fn new() -> Self {
         Self {
-            settings: RwLock::default(),
-            documents: RwLock::new(HashMap::new()),
+            state: Mutex::default(),
             snapshot: SnapshotManager::new(),
             catalog_base: Mutex::default(),
-            settings_version: AtomicU64::default(),
             document_caches: CacheBudget::new(DOCUMENT_CACHE_ENTRIES_MAX),
             #[cfg(test)]
             walked_statements: Default::default(),
         }
     }
 
-    /// Provides a reference to the current settings
-    fn workspaces(&self) -> WorkspaceSettingsHandle<'_> {
-        WorkspaceSettingsHandle::new(&self.settings)
-    }
-
-    fn workspaces_mut(&self) -> WorkspaceSettingsHandleMut<'_> {
-        let handle = WorkspaceSettingsHandleMut::new(&self.settings);
-        // While the settings are locked, so that nothing is cached with the old settings under
-        // the new version. Whoever reads the new version then waits for the lock to read the
-        // settings, see `migration_tool`.
-        self.settings_version.fetch_add(1, Ordering::AcqRel);
-        handle
+    /// The settings as they are now. The lock is only held to copy the `Arc`.
+    fn settings(&self) -> Arc<WorkspaceSettings> {
+        self.state.lock().settings()
     }
 
     /// What the caches of the open document at `path` hold, for tests of their memory.
     #[doc(hidden)]
     pub fn document_cache_stats(&self, path: &PgLSPath) -> Option<DocumentCacheStats> {
-        let documents = self.documents.read();
-        documents.get(path).map(|doc| doc.cache_stats())
+        let doc = self.state.lock().document(path);
+        doc.map(|doc| doc.cache_stats())
     }
 
-    /// The open document at `path`. The lock of the documents is only held to look it up.
+    /// The open document at `path`. The lock is only held to look it up.
     fn document(&self, path: &PgLSPath) -> Result<Arc<Document>, WorkspaceError> {
-        let documents = self.documents.read();
-        documents
-            .get(path)
-            .cloned()
+        self.state
+            .lock()
+            .document(path)
             .ok_or_else(WorkspaceError::not_found)
+    }
+
+    /// What a request on the file at `path` works on, after the open document there got the
+    /// current settings of `project_key` if it didn't have them, see [`WorkspaceState::refresh`].
+    /// Both are taken under one lock, so the document has the settings of the snapshot.
+    fn snapshot(&self, project_key: ProjectKey, path: &PgLSPath) -> FileSnapshot {
+        let mut state = self.state.lock();
+        let stale = state.refresh(project_key, path);
+        let snapshot = state.snapshot(path);
+        drop(state);
+        if let Some(stale) = stale {
+            stale.drop_in_background();
+        }
+        snapshot
     }
 
     /// Whether a request on `doc` should stop: the client cancelled it, or changed the document
@@ -256,10 +245,7 @@ impl WorkspaceServer {
     /// Whether `doc` is no longer the content of the document at `path`, e.g. because the client
     /// changed it while a request was running.
     pub(super) fn is_outdated(&self, path: &PgLSPath, doc: &Document) -> bool {
-        let documents = self.documents.read();
-        documents
-            .get(path)
-            .is_none_or(|current| current.generation() != doc.generation())
+        !self.state.lock().is_current(path, doc)
     }
 
     /// Records what the caches of the document at `path` keep after a request, and drops the
@@ -271,16 +257,19 @@ impl WorkspaceServer {
         if evicted.is_empty() {
             return;
         }
-        let documents = self.documents.read();
-        for evicted in evicted {
-            if let Some(doc) = documents.get(&evicted) {
-                tracing::debug!(
-                    "Dropping the caches of {} to keep at most {} cache entries",
-                    evicted.display(),
-                    self.document_caches.max()
-                );
-                doc.cache().clear().drop_in_background();
-            }
+        let state = self.state.lock();
+        let evicted: Vec<_> = evicted
+            .into_iter()
+            .filter_map(|evicted| Some((state.document(&evicted)?, evicted)))
+            .collect();
+        drop(state);
+        for (doc, evicted) in evicted {
+            tracing::debug!(
+                "Dropping the caches of {} to keep at most {} cache entries",
+                evicted.display(),
+                self.document_caches.max()
+            );
+            doc.cache().clear().drop_in_background();
         }
     }
 
@@ -302,11 +291,16 @@ impl WorkspaceServer {
         snapshot
     }
 
-    /// What the caches of a document of `project_key` depend on besides its text, when the
-    /// analysis starts from `snapshot`.
-    fn cache_key(&self, project_key: ProjectKey, snapshot: Option<&Arc<Snapshot>>) -> CacheKey {
+    /// What the caches of `doc` of `project_key` depend on besides its text, when the analysis
+    /// starts from `snapshot`: the version of the settings it got with its snapshot.
+    fn cache_key(
+        &self,
+        project_key: ProjectKey,
+        doc: &Document,
+        snapshot: Option<&Arc<Snapshot>>,
+    ) -> CacheKey {
         CacheKey::new(
-            self.settings_version.load(Ordering::Relaxed),
+            doc.settings_version(),
             project_key,
             snapshot.map(|snapshot| self.catalog_base(snapshot)),
         )
@@ -339,8 +333,7 @@ impl WorkspaceServer {
     #[cfg(feature = "db")]
     fn drop_unused_connections(&self) {
         let used: std::collections::HashSet<ConnectionKey> = self
-            .workspaces()
-            .as_ref()
+            .settings()
             .every_settings()
             .filter(|settings| settings.db.enable_connection)
             .map(|settings| ConnectionKey::from(&settings.db))
@@ -359,99 +352,14 @@ impl WorkspaceServer {
             return false;
         }
 
-        let settings = self.workspaces();
-        let Some(settings) = settings.settings_for(project_key, path) else {
+        let settings = self.settings();
+        let Some(settings) = settings.get_settings_for_path(project_key, path) else {
             return false;
         };
 
         // Apply top-level `include`/`ignore`
         settings.files.is_ignored(settings.path())
             || is_ignored_by_migration_settings(&settings, path)
-    }
-
-    /// The migration tool, the template syntax and `files.maxSize` of the settings that apply to
-    /// the file, and the version of the settings they are from.
-    fn file_settings(
-        &self,
-        project_key: ProjectKey,
-        path: &Path,
-    ) -> (u64, MigrationTool, Template, NonZeroU64) {
-        // Read before the settings, so that settings that change in between make the version
-        // older than the tool, and the document gets the tool again on the next request.
-        let settings_version = self.settings_version.load(Ordering::Acquire);
-        let workspaces = self.workspaces();
-        let path_settings = workspaces.settings_for(project_key, path);
-        // The `include` and `ignore` globs match the path that the settings resolved.
-        let template = path_settings.as_ref().map_or(Template::None, |settings| {
-            settings.templating.template_of(settings.path())
-        });
-        let settings = path_settings.map(|settings| settings.settings());
-        let tool = settings
-            .and_then(|settings| settings.migrations.as_ref())
-            .map(|migrations| migrations.tool)
-            .unwrap_or_default();
-        let max_size = settings.map_or(
-            pgls_configuration::files::DEFAULT_FILE_SIZE_LIMIT,
-            |settings| settings.files.max_size,
-        );
-        (settings_version, tool, template, max_size)
-    }
-
-    /// Gives the open document at `path` the migration tool and size limit of the current settings
-    /// of `project_key`, if the settings changed since it got its tool or the file belongs to
-    /// another project now, e.g. after the workspace folders changed. Requests call it before
-    /// they take the document or lock the settings, since it locks the documents for writing.
-    ///
-    /// Checking on every request, rather than going through the open documents when the settings
-    /// change, also covers a document that is opened while the settings change: it keeps the
-    /// version of the settings that it read the tool from.
-    fn refresh_migration_tool(&self, project_key: ProjectKey, path: &PgLSPath) {
-        let is_current = |doc: &Arc<Document>| {
-            doc.has_migration_tool_of(project_key, self.settings_version.load(Ordering::Acquire))
-        };
-        if self.documents.read().get(path).is_none_or(is_current) {
-            return;
-        }
-        // Neither the documents nor the settings are locked while taking the other lock.
-        let settings = self.file_settings(project_key, path);
-        self.apply_file_settings(project_key, path, settings);
-    }
-
-    /// Gives the open document at `path` `settings` of [`WorkspaceServer::file_settings`], unless
-    /// it got them, or newer ones, since they were read: concurrent requests read the same
-    /// settings, and one that read them before a change can lock the documents after a request
-    /// that read the new ones. Each new generation stops the requests that run on the document,
-    /// including one that read it after the settings changed and that nothing starts again.
-    fn apply_file_settings(
-        &self,
-        project_key: ProjectKey,
-        path: &PgLSPath,
-        (settings_version, migration_tool, template, max_size): (
-            u64,
-            MigrationTool,
-            Template,
-            NonZeroU64,
-        ),
-    ) {
-        let mut documents = self.documents.write();
-        // A request that still works with the previous tool keeps its copy, and stops since it
-        // is outdated.
-        let stale = documents
-            .get_mut(path)
-            .filter(|doc| !doc.has_settings_since(project_key, settings_version))
-            .map(|doc| {
-                Arc::make_mut(doc).set_settings(
-                    project_key,
-                    settings_version,
-                    migration_tool,
-                    template,
-                    max_size,
-                )
-            });
-        drop(documents);
-        if let Some(stale) = stale {
-            stale.drop_in_background();
-        }
     }
 
     /// The refactors offered at `position`: expanding a `*` into its columns. `settings` are the
@@ -506,7 +414,7 @@ impl WorkspaceServer {
     #[cfg(feature = "db")]
     fn database_diagnostics(
         &self,
-        settings: &DatabaseCheckSettings,
+        settings: &Settings,
         path: &PgLSPath,
         doc: &Document,
         analysis: &DocumentAnalysis,
@@ -526,7 +434,7 @@ impl WorkspaceServer {
             ));
         }
 
-        let typecheck_enabled = settings.typecheck;
+        let typecheck_enabled = settings.typecheck.enabled;
         let plpgsql_check = settings.plpgsql_check.clone();
         if !typecheck_enabled && !plpgsql_check.enabled {
             doc.cache()
@@ -744,28 +652,6 @@ impl WorkspaceServer {
     }
 }
 
-/// What the checks against the database need from the settings, see
-/// [`WorkspaceServer::database_diagnostics`]. A pull copies it and releases the settings before it
-/// checks: the lock of the settings is task-fair, so a settings update that waits for a pull
-/// would hold up every request after it, edits included, until the database answers.
-#[cfg(feature = "db")]
-struct DatabaseCheckSettings {
-    db: crate::settings::DatabaseSettings,
-    typecheck: bool,
-    plpgsql_check: crate::settings::PlPgSqlCheckSettings,
-}
-
-#[cfg(feature = "db")]
-impl DatabaseCheckSettings {
-    fn new(settings: &Settings) -> Self {
-        Self {
-            db: settings.db.clone(),
-            typecheck: settings.typecheck.enabled,
-            plpgsql_check: settings.plpgsql_check.clone(),
-        }
-    }
-}
-
 /// Check whether a file is a migration up to `migrations.after`. Both versions are read in the
 /// format of the migration tool; an `after` that isn't one ignores nothing.
 fn is_ignored_by_migration_settings(settings: &Settings, path: &Path) -> bool {
@@ -788,70 +674,32 @@ impl Workspace for WorkspaceServer {
         &self,
         params: RegisterProjectFolderParams,
     ) -> Result<ProjectKey, WorkspaceError> {
-        let path = params.path.unwrap_or_default();
-        let mut workspace = self.workspaces_mut();
-        let workspace = workspace.as_mut();
-        let existing = workspace.get_project_key(&path);
-        debug!("Register the project {:?}, known as {:?}", path, existing);
-
-        let key = existing.unwrap_or_else(|| workspace.insert_project(path));
-        workspace.set_real_path(key, params.real_path);
-        Ok(key)
+        Ok(self
+            .state
+            .lock()
+            .register_project(params.path.unwrap_or_default(), params.real_path))
     }
 
     fn find_project(
         &self,
         params: FindProjectParams,
     ) -> Result<Option<ProjectKey>, WorkspaceError> {
-        Ok(self
-            .workspaces()
-            .as_ref()
-            .find_project(params.path.as_path()))
+        Ok(self.settings().find_project(params.path.as_path()))
     }
 
     fn unregister_project_folder(
         &self,
         params: UnregisterProjectFolderParams,
     ) -> Result<(), WorkspaceError> {
-        self.workspaces_mut()
-            .as_mut()
-            .remove_project(params.path.as_path());
+        self.state.lock().unregister_project(params.path.as_path());
         self.drop_unused_connections();
         Ok(())
     }
 
     /// Update the root settings of a project
-    ///
-    /// ## Panics
-    /// This function may panic if the internal settings mutex has been poisoned
-    /// by another thread having previously panicked while holding the lock
     #[tracing::instrument(level = "trace", skip(self), err)]
     fn update_settings(&self, params: UpdateSettingsParams) -> Result<(), WorkspaceError> {
-        let mut workspace = self.workspaces_mut();
-        let settings = workspace
-            .as_mut()
-            .get_settings_mut(params.project_key)
-            .ok_or_else(WorkspaceError::no_project)?;
-
-        if params.replace {
-            // A configuration that can't be applied leaves the settings as they were.
-            let mut replacement = Settings::default();
-            replacement.merge_with_configuration(
-                params.configuration,
-                params.workspace_directory,
-                params.vcs_base_path,
-                params.gitignore_matches.as_slice(),
-            )?;
-            *settings = replacement;
-        } else {
-            settings.merge_with_configuration(
-                params.configuration,
-                params.workspace_directory,
-                params.vcs_base_path,
-                params.gitignore_matches.as_slice(),
-            )?;
-        }
-        drop(workspace);
+        self.state.lock().update_settings(params)?;
         self.drop_unused_connections();
 
         Ok(())
@@ -862,65 +710,7 @@ impl Workspace for WorkspaceServer {
         &self,
         params: UpdateNestedSettingsParams,
     ) -> Result<UpdateNestedSettingsResult, WorkspaceError> {
-        let mut entries = params.nested;
-        // The settings above a folder decide whether it is ignored, so start with the shallowest.
-        entries.sort_by(|a, b| {
-            (a.directory.components().count(), &a.directory)
-                .cmp(&(b.directory.components().count(), &b.directory))
-        });
-
-        let mut result = UpdateNestedSettingsResult::default();
-        let mut nested: Vec<(PathBuf, Settings)> = Vec::new();
-        {
-            let workspace = self.workspaces();
-            let workspace = workspace.as_ref();
-            let project_path = workspace
-                .get_project_path(params.project_key)
-                .ok_or_else(WorkspaceError::no_project)?;
-            let root = workspace
-                .get_settings(params.project_key)
-                .ok_or_else(WorkspaceError::no_project)?;
-
-            for entry in entries {
-                let directory = entry.directory;
-                if directory == project_path.as_path()
-                    || !directory.starts_with(project_path.as_path())
-                    || nested.iter().any(|(applied, _)| applied == &directory)
-                {
-                    continue;
-                }
-                let above = nested
-                    .iter()
-                    .rev()
-                    .find(|(applied, _)| directory.starts_with(applied))
-                    .map_or(root, |(_, settings)| settings);
-                if above.files.is_ignored(&directory) {
-                    continue;
-                }
-
-                // A configuration that cannot be applied falls back to the defaults rather than to
-                // the settings above it, which could point at another database.
-                let mut settings = Settings::default();
-                if let Err(error) = settings.merge_with_configuration(
-                    entry.configuration,
-                    Some(directory.clone()),
-                    entry.vcs_base_path,
-                    entry.gitignore_matches.as_slice(),
-                ) {
-                    result.errors.push(NestedSettingsError {
-                        directory: directory.clone(),
-                        message: error.to_string(),
-                    });
-                    settings = Settings::default();
-                }
-                result.applied.push(directory.clone());
-                nested.push((directory, settings));
-            }
-        }
-
-        self.workspaces_mut()
-            .as_mut()
-            .set_nested_settings(params.project_key, nested);
+        let result = self.state.lock().update_nested_settings(params)?;
         self.drop_unused_connections();
         Ok(result)
     }
@@ -929,24 +719,14 @@ impl Workspace for WorkspaceServer {
     #[ignored_path(project=params.project_key, path=&params.path)]
     #[tracing::instrument(level = "info", skip_all, fields(path = params.path.as_path().as_os_str().to_str()), err)]
     fn open_file(&self, params: OpenFileParams) -> Result<(), WorkspaceError> {
-        let (settings_version, migration_tool, template, max_size) =
-            self.file_settings(params.project_key, &params.path);
-        let mut documents = self.documents.write();
-        // A client that opens the file again without closing it sends its current text, which
-        // replaces the document and its caches like a close and an open.
-        documents.insert(
+        let replaced = self.state.lock().open(
+            params.project_key,
             params.path.clone(),
-            Arc::new(Document::open(
-                params.project_key,
-                settings_version,
-                migration_tool,
-                template,
-                max_size,
-                params.content,
-                params.version,
-            )),
+            params.content,
+            params.version,
         );
         self.document_caches.remove(&params.path);
+        drop(replaced);
 
         Ok(())
     }
@@ -954,11 +734,13 @@ impl Workspace for WorkspaceServer {
     /// Remove a file from the workspace
     #[ignored_path(project=params.project_key, path=&params.path)]
     fn close_file(&self, params: super::CloseFileParams) -> Result<(), WorkspaceError> {
-        let mut documents = self.documents.write();
-        documents
-            .remove(&params.path)
+        let closed = self
+            .state
+            .lock()
+            .close(&params.path)
             .ok_or_else(WorkspaceError::not_found)?;
         self.document_caches.remove(&params.path);
+        drop(closed);
 
         Ok(())
     }
@@ -970,49 +752,15 @@ impl Workspace for WorkspaceServer {
     ), err)]
     #[ignored_path(project=params.project_key, path=&params.path)]
     fn change_file(&self, params: super::ChangeFileParams) -> Result<(), WorkspaceError> {
-        // Read before locking the documents, see `refresh_migration_tool`.
-        let (settings_version, migration_tool, template, max_size) =
-            self.file_settings(params.project_key, &params.path);
-        let mut documents = self.documents.write();
-
-        let (stale_tool, stale) = match documents.entry(params.path.clone()) {
-            // A request that still works on the previous version keeps it. The copy shares the
-            // document's cache.
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                let doc = Arc::make_mut(entry.get_mut());
-                let stale_tool = (!doc.has_migration_tool_of(params.project_key, settings_version))
-                    .then(|| {
-                        doc.set_settings(
-                            params.project_key,
-                            settings_version,
-                            migration_tool,
-                            template,
-                            max_size,
-                        )
-                    });
-                (
-                    stale_tool,
-                    doc.update_content(params.content, params.version),
-                )
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(Arc::new(Document::open(
-                    params.project_key,
-                    settings_version,
-                    migration_tool,
-                    template,
-                    max_size,
-                    params.content,
-                    params.version,
-                )));
-                return Ok(());
-            }
-        };
-        drop(documents);
-        if let Some(stale_tool) = stale_tool {
-            stale_tool.drop_in_background();
+        let stale = self.state.lock().change(
+            params.project_key,
+            &params.path,
+            params.content,
+            params.version,
+        );
+        for stale in stale.into_iter().flatten() {
+            stale.drop_in_background();
         }
-        stale.drop_in_background();
 
         Ok(())
     }
@@ -1036,12 +784,11 @@ impl Workspace for WorkspaceServer {
         &self,
         params: CodeActionsParams,
     ) -> Result<CodeActionsResult, WorkspaceError> {
-        self.refresh_migration_tool(params.project_key, &params.path);
-        let document = self.document(&params.path)?;
-        let doc = &*document;
+        let snapshot = self.snapshot(params.project_key, &params.path);
+        let document = snapshot.document()?;
+        let doc: &Document = document;
 
-        let settings = self.workspaces();
-        let settings = settings.settings_for(params.project_key, params.path.as_path());
+        let settings = snapshot.settings_for(params.project_key, params.path.as_path());
 
         let disabled_reason = match settings.as_deref() {
             Some(settings) => settings.db.statement_execution_disabled_reason(),
@@ -1118,12 +865,11 @@ impl Workspace for WorkspaceServer {
 
     #[ignored_path(project=params.project_key, path=&params.path)]
     fn fix_file(&self, params: FixFileParams) -> Result<FixFileResult, WorkspaceError> {
-        self.refresh_migration_tool(params.project_key, &params.path);
-        let document = self.document(&params.path)?;
+        let snapshot = self.snapshot(params.project_key, &params.path);
+        let document = snapshot.document()?;
         let code = document.get_document_content().to_string();
 
-        let settings = self.workspaces();
-        let Some(settings) = settings.settings_for(params.project_key, params.path.as_path())
+        let Some(settings) = snapshot.settings_for(params.project_key, params.path.as_path())
         else {
             return Ok(FixFileResult {
                 code,
@@ -1134,7 +880,7 @@ impl Workspace for WorkspaceServer {
 
         Ok(code_actions::lint::fix_file(
             &params.path,
-            &document,
+            document,
             code,
             params.fix_file_mode,
             |doc| {
@@ -1156,9 +902,9 @@ impl Workspace for WorkspaceServer {
         &self,
         params: ExecuteStatementParams,
     ) -> Result<ExecuteStatementResult, WorkspaceError> {
-        self.refresh_migration_tool(params.project_key, &params.path);
-        let document = self.document(&params.path)?;
-        let doc = &*document;
+        let snapshot = self.snapshot(params.project_key, &params.path);
+        let document = snapshot.document()?;
+        let doc: &Document = document;
 
         let stmt = doc.statement(&params.statement_id).map(|stmt| {
             let ast = doc.parse(&stmt).as_ref().as_ref().ok().cloned();
@@ -1172,7 +918,7 @@ impl Workspace for WorkspaceServer {
             .as_ref()
             .is_some_and(|(range, _, _)| doc.touches_placeholder(*range));
         // Files can change while the statement runs, so don't keep the version it is in.
-        drop(document);
+        drop(snapshot);
         let Some((range, content, ast)) = stmt else {
             return Ok(ExecuteStatementResult {
                 message: "Statement was not found in document.".into(),
@@ -1201,13 +947,13 @@ impl Workspace for WorkspaceServer {
             });
         }
 
-        let settings = self.workspaces();
+        let settings = self.settings();
         let no_connection = ExecuteStatementResult {
             message: "No database connection available.".into(),
             ..Default::default()
         };
         let Some(db) = settings
-            .settings_for(params.project_key, params.path.as_path())
+            .get_settings_for_path(params.project_key, params.path.as_path())
             .map(|settings| settings.db.clone())
         else {
             return Ok(no_connection);
@@ -1327,10 +1073,9 @@ impl Workspace for WorkspaceServer {
         &self,
         params: PullFileDiagnosticsParams,
     ) -> Result<PullDiagnosticsResult, WorkspaceError> {
-        self.refresh_migration_tool(params.project_key, &params.path);
-        let workspaces = self.workspaces();
+        let snapshot = self.snapshot(params.project_key, &params.path);
 
-        let settings = match workspaces.settings_for(params.project_key, params.path.as_path()) {
+        let settings = match snapshot.settings_for(params.project_key, params.path.as_path()) {
             Some(settings) => settings,
             None => {
                 // return an empty result if no settings are available
@@ -1339,9 +1084,7 @@ impl Workspace for WorkspaceServer {
             }
         };
 
-        let document = self.document(&params.path)?;
-
-        let doc = &*document;
+        let doc: &Document = snapshot.document()?;
 
         /*
          * The statements in the document might already have associated diagnostics,
@@ -1404,12 +1147,6 @@ impl Workspace for WorkspaceServer {
             })
             .collect();
 
-        // The checks against the database wait for it, seconds on long files, so they don't hold
-        // the settings, see `DatabaseCheckSettings`.
-        #[cfg(feature = "db")]
-        let database_settings = DatabaseCheckSettings::new(&settings);
-        drop(workspaces);
-
         /*
          * Checks against the database: statements that reference only objects that exist
          * unchanged in the database are typechecked with EXPLAIN, and PL/pgSQL functions with
@@ -1418,7 +1155,7 @@ impl Workspace for WorkspaceServer {
         #[cfg(feature = "db")]
         let (plpgsql_checked, pending_diagnostics) = {
             let Some(database) = self.database_diagnostics(
-                &database_settings,
+                &settings,
                 &params.path,
                 doc,
                 &analysis,
@@ -1522,8 +1259,8 @@ impl Workspace for WorkspaceServer {
         &self,
         params: crate::features::diagnostics::PullDatabaseDiagnosticsParams,
     ) -> Result<PullDiagnosticsResult, WorkspaceError> {
-        let settings = self.workspaces();
-        let Some(settings) = settings.settings(params.project_key) else {
+        let settings = self.settings();
+        let Some(settings) = settings.get_settings(params.project_key) else {
             debug!("No settings available. Returning empty diagnostics.");
             return Ok(PullDiagnosticsResult::default());
         };
@@ -1623,10 +1360,9 @@ impl Workspace for WorkspaceServer {
         &self,
         params: PullFileFormattingParams,
     ) -> Result<PullFormattingResult, WorkspaceError> {
-        self.refresh_migration_tool(params.project_key, &params.path);
-        let settings = self.workspaces();
+        let snapshot = self.snapshot(params.project_key, &params.path);
 
-        let settings = match settings.settings_for(params.project_key, params.path.as_path()) {
+        let settings = match snapshot.settings_for(params.project_key, params.path.as_path()) {
             Some(settings) => settings,
             None => {
                 return Ok(PullFormattingResult::default());
@@ -1637,9 +1373,7 @@ impl Workspace for WorkspaceServer {
             return Ok(PullFormattingResult::default());
         }
 
-        let document = self.document(&params.path)?;
-
-        let doc = &*document;
+        let doc: &Document = snapshot.document()?;
 
         let should_stop = self.should_stop(&params.path, doc);
         let result = formatting::format_document(
@@ -1664,11 +1398,7 @@ impl Workspace for WorkspaceServer {
         // them once, with the folders that use it.
         let mut connections: Vec<(DatabaseSettings, Vec<PathBuf>)> = Vec::new();
         let mut errors = Vec::new();
-        for (folder, settings) in self
-            .workspaces()
-            .as_ref()
-            .get_all_settings(params.project_key)
-        {
+        for (folder, settings) in self.settings().get_all_settings(params.project_key) {
             // An invalid connection string disables the connection, so say why.
             if let Some(error) = &settings.db.connection_string_error {
                 if !errors.contains(error) {
@@ -1764,12 +1494,11 @@ impl Workspace for WorkspaceServer {
         &self,
         params: GetCompletionsParams,
     ) -> Result<CompletionsResult, WorkspaceError> {
-        self.refresh_migration_tool(params.project_key, &params.path);
-        let document = self.document(&params.path)?;
-        let doc = &*document;
+        let snapshot = self.snapshot(params.project_key, &params.path);
+        let document = snapshot.document()?;
+        let doc: &Document = document;
 
-        let settings = self.workspaces();
-        let settings = settings
+        let settings = snapshot
             .settings_for(params.project_key, params.path.as_path())
             .map(|settings| settings.settings());
 
@@ -1828,12 +1557,11 @@ impl Workspace for WorkspaceServer {
         position = params.position.to_string()
     ), err)]
     fn on_hover(&self, params: OnHoverParams) -> Result<OnHoverResult, WorkspaceError> {
-        self.refresh_migration_tool(params.project_key, &params.path);
-        let document = self.document(&params.path)?;
-        let doc = &*document;
+        let snapshot = self.snapshot(params.project_key, &params.path);
+        let document = snapshot.document()?;
+        let doc: &Document = document;
 
-        let settings = self.workspaces();
-        let settings = settings
+        let settings = snapshot
             .settings_for(params.project_key, params.path.as_path())
             .map(|settings| settings.settings());
 
@@ -1890,12 +1618,11 @@ impl Workspace for WorkspaceServer {
         &self,
         params: PullInlayHintsParams,
     ) -> Result<PullInlayHintsResult, WorkspaceError> {
-        self.refresh_migration_tool(params.project_key, &params.path);
-        let document = self.document(&params.path)?;
-        let doc = &*document;
+        let snapshot = self.snapshot(params.project_key, &params.path);
+        let document = snapshot.document()?;
+        let doc: &Document = document;
 
-        let settings = self.workspaces();
-        let settings = settings
+        let settings = snapshot
             .settings_for(params.project_key, params.path.as_path())
             .map(|settings| settings.settings());
         let parameter_names = match settings.map_or(Some(ParameterNameHints::All), |settings| {
@@ -1971,12 +1698,11 @@ impl Workspace for WorkspaceServer {
         &self,
         params: PullSemanticTokensParams,
     ) -> Result<PullSemanticTokensResult, WorkspaceError> {
-        self.refresh_migration_tool(params.project_key, &params.path);
-        let document = self.document(&params.path)?;
-        let doc = &*document;
+        let snapshot = self.snapshot(params.project_key, &params.path);
+        let document = snapshot.document()?;
+        let doc: &Document = document;
 
-        let settings = self.workspaces();
-        let settings = settings
+        let settings = snapshot
             .settings_for(params.project_key, params.path.as_path())
             .map(|settings| settings.settings());
         if !settings.is_none_or(|settings| settings.semantic_tokens.enabled) {

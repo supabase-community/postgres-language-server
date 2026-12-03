@@ -13,7 +13,6 @@ use std::{
 use tracing::{trace, warn};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use pgls_configuration::{
     ConfigurationDiagnostic, LinterConfiguration, PartialConfiguration, TypecheckConfiguration,
     database::PartialDatabaseConfiguration,
@@ -43,7 +42,7 @@ use crate::{
     workspace::{ProjectKey, WorkspaceData},
 };
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 /// The information tracked for each project
 pub struct ProjectData {
     /// The root path of the project. This path should be **absolute**.
@@ -126,7 +125,7 @@ impl Deref for PathSettings<'_> {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 /// Type that manages different projects inside the workspace.
 pub struct WorkspaceSettings {
     /// The data of the projects
@@ -235,56 +234,8 @@ impl WorkspaceSettings {
     }
 }
 
-#[derive(Debug)]
-pub struct WorkspaceSettingsHandle<'a> {
-    inner: RwLockReadGuard<'a, WorkspaceSettings>,
-}
-
-impl<'a> WorkspaceSettingsHandle<'a> {
-    pub(crate) fn new(settings: &'a RwLock<WorkspaceSettings>) -> Self {
-        Self {
-            inner: settings.read(),
-        }
-    }
-
-    /// The root settings of a project.
-    #[cfg(feature = "db")]
-    pub(crate) fn settings(&self, key: ProjectKey) -> Option<&Settings> {
-        self.inner.get_settings(key)
-    }
-
-    /// The settings of a project that apply to the file at `path`.
-    pub(crate) fn settings_for(&self, key: ProjectKey, path: &Path) -> Option<PathSettings<'_>> {
-        self.inner.get_settings_for_path(key, path)
-    }
-}
-
-impl AsRef<WorkspaceSettings> for WorkspaceSettingsHandle<'_> {
-    fn as_ref(&self) -> &WorkspaceSettings {
-        &self.inner
-    }
-}
-
-pub struct WorkspaceSettingsHandleMut<'a> {
-    inner: RwLockWriteGuard<'a, WorkspaceSettings>,
-}
-
-impl<'a> WorkspaceSettingsHandleMut<'a> {
-    pub(crate) fn new(settings: &'a RwLock<WorkspaceSettings>) -> Self {
-        Self {
-            inner: settings.write(),
-        }
-    }
-}
-
-impl AsMut<WorkspaceSettings> for WorkspaceSettingsHandleMut<'_> {
-    fn as_mut(&mut self) -> &mut WorkspaceSettings {
-        &mut self.inner
-    }
-}
-
 /// Global settings for the entire workspace
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Settings {
     /// Filesystem settings for the workspace
     pub files: FilesSettings,
@@ -620,7 +571,7 @@ pub fn to_matcher(
 }
 
 /// Linter settings for the entire workspace
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LinterSettings {
     /// Enabled by default
     pub enabled: bool,
@@ -654,7 +605,7 @@ impl Default for LinterSettings {
 }
 
 /// Splinter (database linter) settings for the entire workspace
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SplinterSettings {
     /// Enabled by default
     pub enabled: bool,
@@ -688,7 +639,7 @@ impl SplinterSettings {
 }
 
 /// Formatter settings for the entire workspace
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FormatterSettings {
     /// Disabled by default (beta)
     pub enabled: bool,
@@ -744,7 +695,7 @@ pub struct FormatterSettings {
 }
 
 /// The files that are format strings of a host language.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct TemplatingSettings {
     /// `templating.syntax`.
     pub syntax: Template,
@@ -807,7 +758,7 @@ impl Default for FormatterSettings {
 }
 
 /// Pglinter (database linter via pglinter extension) settings for the entire workspace
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PglinterSettings {
     /// Disabled by default (pglinter extension might not be installed)
     pub enabled: bool,
@@ -890,7 +841,7 @@ impl Default for PlPgSqlCheckSettings {
 }
 
 /// Type checking settings for the entire workspace
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TypecheckSettings {
     /// Enabled by default
     pub enabled: bool,
@@ -1169,7 +1120,7 @@ pub fn connection_string_error(configuration: &PartialDatabaseConfiguration) -> 
 }
 
 /// Filesystem settings for the entire workspace
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FilesSettings {
     /// File size limit in bytes
     pub max_size: NonZeroU64,
@@ -1182,7 +1133,7 @@ pub struct FilesSettings {
 }
 
 /// Migration settings
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MigrationSettings {
     pub path: Option<PathBuf>,
     pub after: Option<MigrationVersion>,
@@ -1292,7 +1243,7 @@ fn is_dir(path: &Path) -> bool {
 
 /// The files that a section of the configuration applies to, from its `include` and `ignore`
 /// globs.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct PathFilter {
     /// The globs of `include`. Without any, every path is included.
     pub included: Matcher,
