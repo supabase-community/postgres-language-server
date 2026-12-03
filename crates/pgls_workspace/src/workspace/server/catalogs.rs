@@ -479,7 +479,8 @@ impl Catalogs {
 
     /// Drops the pools, the health and the catalogs of the connections for which `is_used` is
     /// false, e.g. because no configuration points at them any more. A load in flight for one
-    /// of them doesn't install what it loads.
+    /// of them doesn't install what it loads, and is kept until it returns, so that a request
+    /// with the settings from before doesn't start a second one meanwhile.
     #[cfg(feature = "db")]
     pub(super) fn retain(
         &mut self,
@@ -487,19 +488,21 @@ impl Catalogs {
         effects: &mut Vec<Effect>,
     ) {
         self.connections.retain(|key, connection| {
-            let used = is_used(key);
-            if !used {
+            if is_used(key) {
+                return true;
+            }
+            if connection.used_at.take().is_some() {
                 tracing::debug!(
                     "Dropping the connection to {}:{}/{}, which no configuration uses",
                     key.host,
                     key.port,
                     key.database
                 );
-                if connection.used_at.is_some() {
-                    effects.push(Effect::DropConnection { key: key.clone() });
-                }
+                effects.push(Effect::DropConnection { key: key.clone() });
             }
-            used
+            connection.health = Health::Healthy;
+            connection.invalidate();
+            !connection.is_empty()
         });
     }
 
@@ -535,7 +538,7 @@ impl Catalogs {
 
 #[cfg(all(test, feature = "db"))]
 mod tests {
-    use std::{path::PathBuf, sync::Arc, time::Duration};
+    use std::{sync::Arc, time::Duration};
 
     use pgls_catalog::Snapshot;
     use pgls_configuration::{PartialConfiguration, database::PartialDatabaseConfiguration};
@@ -549,7 +552,7 @@ mod tests {
     use crate::{
         diagnostics::DatabaseConnectionError,
         settings::DatabaseSettings,
-        workspace::{SchemaCacheScope, UpdateSettingsParams},
+        workspace::{ProjectKey, SchemaCacheScope, UpdateSettingsParams},
     };
 
     const START: Duration = Duration::ZERO;
@@ -588,15 +591,25 @@ mod tests {
         }
     }
 
-    /// The core, stepped at explicit times for the connection of [`key`].
+    /// The core, stepped at explicit times for the connection of [`key`], which the settings of
+    /// its project use.
     struct Core {
         state: WorkspaceState,
+        project_key: ProjectKey,
     }
 
     impl Core {
         fn new() -> Self {
-            Self {
-                state: WorkspaceState::with_backoff(BackoffDurations::default()),
+            let mut state = WorkspaceState::with_backoff(BackoffDurations::default());
+            let project_key = state.use_database(&DatabaseSettings::from(Self::database()));
+            Self { state, project_key }
+        }
+
+        /// The configuration of the database of [`key`].
+        fn database() -> PartialDatabaseConfiguration {
+            PartialDatabaseConfiguration {
+                host: Some("127.0.0.1".to_string()),
+                ..Default::default()
             }
         }
 
@@ -847,58 +860,67 @@ mod tests {
 
     /// A settings change drops the connections that no settings use any more, with their pools
     /// and catalogs. A load of one of them that was in flight doesn't install what it loaded, and
-    /// pools that a request created for one after the change are dropped when it returns.
+    /// the catalog and the pools that a request with the settings from before the change loads or
+    /// creates are dropped when it returns.
     #[test]
     fn connections_that_no_settings_use_are_dropped() {
-        let database = PartialDatabaseConfiguration {
-            host: Some("127.0.0.1".to_string()),
-            ..Default::default()
-        };
-        let settings = |db: Option<PartialDatabaseConfiguration>| UpdateSettingsParams {
-            project_key: Default::default(),
-            configuration: PartialConfiguration {
-                db,
-                ..Default::default()
-            },
+        assert_eq!(
+            ConnectionKey::from(&DatabaseSettings::from(Core::database())),
+            key()
+        );
+        let mut core = Core::new();
+        let load = core.connect(START, FINGERPRINT).expect("a load");
+
+        let mut effects = Vec::new();
+        let without_database = UpdateSettingsParams {
+            project_key: core.project_key,
+            configuration: PartialConfiguration::default(),
             gitignore_matches: vec![],
             vcs_base_path: None,
             workspace_directory: None,
             replace: true,
         };
-        let used = ConnectionKey::from(&DatabaseSettings::from(database.clone()));
-        assert_eq!(used, key());
-
-        let mut core = Core::new();
-        let project_key = core.state.register_project(PathBuf::new(), None);
-        let mut effects = Vec::new();
         core.state
-            .update_settings(
-                UpdateSettingsParams {
-                    project_key,
-                    ..settings(Some(database))
-                },
-                &mut effects,
-            )
-            .expect("valid settings");
-        assert_eq!(effects, []);
-        let load = core.connect(START, FINGERPRINT).expect("a load");
-
-        core.state
-            .update_settings(
-                UpdateSettingsParams {
-                    project_key,
-                    ..settings(None)
-                },
-                &mut effects,
-            )
+            .update_settings(without_database, &mut effects)
             .expect("valid settings");
         assert_eq!(effects, [Effect::DropConnection { key: key() }]);
-        assert_eq!(core.state.connection_count(), 0);
+        // The load in flight is kept until it returns, so that a request with the settings from
+        // before the change waits for it instead of starting a second one.
+        assert_eq!(core.state.connection_count(), 1);
+        assert_eq!(core.connect(START, FINGERPRINT), None);
 
-        core.loaded(secs(1), load, Ok(Arc::new(Snapshot::default())));
+        // It installs nothing, and the use of that request ends with it.
+        let loaded = Event::CatalogLoaded {
+            key: key(),
+            load,
+            result: Ok(Arc::new(Snapshot::default())),
+        };
+        assert_eq!(
+            core.step(secs(1), loaded),
+            [Effect::DropConnection { key: key() }]
+        );
         assert_eq!(core.state.connection_count(), 0);
         assert_eq!(
             core.connection_result(secs(1), FINGERPRINT, Ok(())),
+            [Effect::DropConnection { key: key() }]
+        );
+        assert_eq!(core.state.connection_count(), 0);
+
+        // A request with the settings from before the change loads the catalog again. Neither
+        // the catalog nor the pools are kept once it returns.
+        let load = core.connect(secs(1), FINGERPRINT).expect("a load");
+        let loaded = Event::CatalogLoaded {
+            key: key(),
+            load,
+            result: Ok(Arc::new(Snapshot::default())),
+        };
+        assert_eq!(
+            core.step(secs(2), loaded),
+            [Effect::DropConnection { key: key() }]
+        );
+        assert_eq!(core.state.connection_count(), 0);
+        assert_eq!(
+            core.connection_result(secs(2), FINGERPRINT, Err(connection_failed())),
             [Effect::DropConnection { key: key() }]
         );
         assert_eq!(core.state.connection_count(), 0);
