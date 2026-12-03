@@ -268,6 +268,20 @@ mod tests {
         );
     }
 
+    /// A name that runs into a quote or a `#` is a name and what follows, as in Postgres, not a
+    /// string with an unknown prefix: `bigint'1'` is the type `bigint` and the string `'1'`.
+    #[test]
+    fn name_before_a_quote_is_no_error() {
+        for sql in [
+            "select bigint'1', uuid'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', bool'true'",
+            "select xml'<a/>', e\"a\", U'a', ee'', x#y",
+        ] {
+            let lexed = lex(sql);
+            assert_eq!(lexed.errors(), vec![], "{sql:?}");
+            assert_eq!(lexed.scanner_difference(), Ok(None), "{sql:?}");
+        }
+    }
+
     #[test]
     fn finds_lex_errors() {
         // Test with unterminated block comment
