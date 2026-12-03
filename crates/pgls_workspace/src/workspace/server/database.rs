@@ -352,6 +352,7 @@ mod tests {
             .unwrap();
         let settings = test_db_settings(&test_db, Some(AS_TEST_LOGIN));
         let workspace = WorkspaceServer::new();
+        workspace.state.lock().use_database(&settings);
         assert!(permission_denied(workspace.catalog(&settings, START)));
 
         // The next requests until the backoff ends get the same error without querying the
@@ -443,6 +444,8 @@ mod tests {
         let workspace = WorkspaceServer::new();
         {
             let mut state = workspace.state.lock();
+            state.use_database(&slow);
+            state.use_database(&cached);
             let key = ConnectionKey::from(&cached);
             let mut effects = Vec::new();
             let connect = Event::Connect {
@@ -488,6 +491,7 @@ mod tests {
         let timeout = Duration::from_secs(3);
         let (hanging, slow) = hanging_database(timeout);
         let workspace = WorkspaceServer::new();
+        workspace.state.lock().use_database(&slow);
 
         std::thread::scope(|scope| {
             let loading = scope.spawn(|| workspace.catalog(&slow, START));

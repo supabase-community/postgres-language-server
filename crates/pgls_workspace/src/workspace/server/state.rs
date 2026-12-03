@@ -184,16 +184,19 @@ impl WorkspaceState {
                 .connect(now, key, fingerprint, catalog, effects),
             #[cfg(feature = "db")]
             Event::CatalogLoaded { key, load, result } => {
-                self.catalogs.loaded(now, &key, load, result)
+                self.catalogs.loaded(now, &key, load, result);
+                self.drop_unused_connections(effects);
             }
             #[cfg(feature = "db")]
             Event::ConnectionResult {
                 key,
                 fingerprint,
                 result,
-            } => self
-                .catalogs
-                .connection_result(now, key, fingerprint, result, effects),
+            } => {
+                self.catalogs
+                    .connection_result(now, key, fingerprint, result, effects);
+                self.drop_unused_connections(effects);
+            }
             #[cfg(feature = "db")]
             Event::SchemaMayHaveChanged { key } => self.catalogs.schema_may_have_changed(&key),
             #[cfg(feature = "db")]
@@ -247,9 +250,23 @@ impl WorkspaceState {
         self.catalogs.connection_count()
     }
 
+    /// Registers a project whose settings use the database of `db`: the core only keeps the
+    /// connections that some settings use.
+    #[cfg(all(test, feature = "db"))]
+    pub(super) fn use_database(&mut self, db: &crate::settings::DatabaseSettings) -> ProjectKey {
+        let project_key = self.register_project(PathBuf::from(&db.database), None);
+        if let Some(settings) = self.settings_mut().get_settings_mut(project_key) {
+            settings.db = db.clone();
+        }
+        project_key
+    }
+
     /// Drops the connections that no settings of any project use any more, after a
     /// configuration changed or a project was removed. Otherwise every database a configuration
-    /// ever pointed at would stay in memory until the server stops.
+    /// ever pointed at would stay in memory until the server stops. Also after a load or an
+    /// operation returned: a request that took its settings before the change connects again.
+    ///
+    /// Cost: O(settings + connections), a handful, per database operation.
     fn drop_unused_connections(&mut self, effects: &mut Vec<Effect>) {
         #[cfg(feature = "db")]
         {
