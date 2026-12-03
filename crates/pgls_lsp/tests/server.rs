@@ -26,7 +26,9 @@ use pgls_lsp::DebounceDurations;
 use pgls_lsp::ServerFactory;
 use pgls_lsp::testing::{Client, Server, ServerNotification};
 use pgls_workspace::DynRef;
+use pgls_workspace::workspace::ServerInfo;
 use pgls_workspace::workspace::server::{BackoffDurations, WorkspaceServer};
+use pgls_workspace::{Workspace, WorkspaceError};
 use serde_json::Value;
 use serde_json::json;
 use sqlx::Executor;
@@ -4186,6 +4188,113 @@ async fn test_editor_features_refresh_when_the_database_becomes_reachable(
         server.replace_document(version, text).await?;
         wait_for_diagnostics_without_refresh(&mut receiver, version).await?;
     }
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// A workspace server that stops the next diagnostics pull once `stop_next_pull` is set, as a
+/// change of the settings or of the document does while a pull runs.
+#[derive(Default)]
+struct StoppingWorkspace {
+    inner: WorkspaceServer,
+    stop_next_pull: AtomicBool,
+}
+
+/// Implements the methods of [Workspace] on [StoppingWorkspace] by calling its inner server, except
+/// `pull_file_diagnostics`, which stops the pull if `stop_next_pull` is set.
+macro_rules! stopping_workspace_methods {
+    () => {};
+    ($(#[$attr:meta])* fn pull_file_diagnostics($params:ty) -> $result:ty; $($rest:tt)*) => {
+        fn pull_file_diagnostics(&self, params: $params) -> Result<$result, WorkspaceError> {
+            let stop = self.stop_next_pull.swap(false, Ordering::AcqRel);
+            pgls_workspace::cancellation::with_cancellation(Arc::new(AtomicBool::new(stop)), || {
+                self.inner.pull_file_diagnostics(params)
+            })
+        }
+        stopping_workspace_methods!($($rest)*);
+    };
+    ($(#[$attr:meta])* fn $name:ident($params:ty) -> $result:ty; $($rest:tt)*) => {
+        fn $name(&self, params: $params) -> Result<$result, WorkspaceError> {
+            self.inner.$name(params)
+        }
+        stopping_workspace_methods!($($rest)*);
+    };
+}
+
+impl Workspace for StoppingWorkspace {
+    pgls_workspace::for_each_workspace_method!(stopping_workspace_methods);
+
+    fn server_info(&self) -> Option<&ServerInfo> {
+        self.inner.server_info()
+    }
+}
+
+/// A diagnostics pull that the workspace stops has no diagnostics, which doesn't mean that the
+/// document has none, so the server doesn't publish them. The workspace stops the pull of the
+/// settings reload here as a settings change that comes while it runs does: the document keeps
+/// its version, so only the result tells that the pull stopped.
+#[tokio::test]
+async fn a_stopped_diagnostics_pull_publishes_nothing() -> Result<()> {
+    let workspace = Arc::new(StoppingWorkspace::default());
+    let factory = ServerFactory::default().with_workspace(workspace.clone());
+    let mut fs = MemoryFileSystem::default();
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            disable_connection: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    fs.insert(
+        Server::uri("postgres-language-server.jsonc")
+            .to_file_path()
+            .unwrap()
+            .into_owned(),
+        serde_json::to_string_pretty(&conf).unwrap(),
+    );
+
+    let (service, client) = factory
+        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+
+    server.initialize().await?;
+    server.initialized().await?;
+    server.load_configuration().await?;
+    server
+        .open_document("alter table items drop column name;\n".repeat(200))
+        .await?;
+    let opened = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    let published = receive_diagnostics(&mut receiver, opened.diagnostics_published).await?;
+    assert!(
+        published
+            .last()
+            .is_some_and(|params| !params.diagnostics.is_empty()),
+        "{published:#?}"
+    );
+
+    // The settings reload pulls the diagnostics of the open document again, and the pull stops.
+    workspace.stop_next_pull.store(true, Ordering::Release);
+    server.load_configuration().await?;
+    let reloaded = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    assert!(!workspace.stop_next_pull.load(Ordering::Acquire));
+    let published = receive_diagnostics(
+        &mut receiver,
+        reloaded.diagnostics_published - opened.diagnostics_published,
+    )
+    .await?;
+    assert!(
+        published
+            .iter()
+            .all(|params| !params.diagnostics.is_empty()),
+        "{published:#?}"
+    );
 
     server.shutdown().await?;
     reader.abort();
