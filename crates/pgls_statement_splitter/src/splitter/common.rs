@@ -262,9 +262,7 @@ impl Splitter<'_> {
                         // statement, like the cursor in `MOVE also`, the column in `... ORDER BY
                         // after` or the setting's value in `SET geqo = on`, so the keyword after
                         // it starts a statement. A `,` or the `)` of CTEs never ends one.
-                        if continues
-                            && prev.is_some_and(|prev| prev.keyword_category().is_some())
-                            && self.after_finished_statement()
+                        if continues && self.after_name_keyword() && self.after_finished_statement()
                         {
                             break;
                         }
