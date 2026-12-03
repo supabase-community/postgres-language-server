@@ -106,9 +106,3 @@ cargo build --release -p pgls_cli
 The binary is `target/release/postgres-language-server`. A bare `cargo build` in the root builds the whole workspace, including the code generators and test tooling, which you don't need for the CLI.
 
 A clean release build takes about 4 minutes with `-j 6` on 8 cores and uses about 1.7 GB of disk in `target/`. The largest single process peaks at about 2.6 GB of RAM: `tree-sitter generate` needs about 2.5 GB.
-
-With the same tools installed, cargo can also build and install straight from the repository; it fetches the submodule itself. It uses your default Rust toolchain, not the one in `rust-toolchain.toml`:
-
-```sh
-cargo install --locked --git https://github.com/supabase-community/postgres-language-server pgls_cli
-```
