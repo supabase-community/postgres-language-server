@@ -254,6 +254,30 @@ impl<'a> Splitter<'a> {
         self.statement_parses() == Some(true)
     }
 
+    /// Whether the token before the current one is a keyword that can end a statement as a name
+    /// or a value, e.g. the cursor `also` in `MOVE also`. A reserved keyword that's no column
+    /// label without `AS`, like the `AS`, `ON`, `GRANT`, `FOR` and `UNION` before a statement
+    /// keyword, is a name only after `AS` or a `.`, e.g. `x.on`. Elsewhere, only `ON` ends a
+    /// statement, as the value of a setting, e.g. `SET geqo = on` or `SET x TO a, on`.
+    ///
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L1828
+    pub(crate) fn after_name_keyword(&self) -> bool {
+        let Some(prev) = self.prev_non_trivia(self.current_pos) else {
+            return false;
+        };
+        let kind = self.kind(prev);
+        if kind.keyword_category() != Some(KeywordCategory::Reserved) || kind.is_bare_label() {
+            return kind.is_keyword();
+        }
+        match self.prev_non_trivia(prev).map(|before| self.kind(before)) {
+            Some(SyntaxKind::AS_KW | SyntaxKind::DOT) => true,
+            Some(SyntaxKind::EQ | SyntaxKind::TO_KW | SyntaxKind::COMMA) => {
+                kind == SyntaxKind::ON_KW
+            }
+            _ => false,
+        }
+    }
+
     /// Whether the statement up to the current token parses, or `None` beyond the limits.
     ///
     /// Cost: a parse of the statement up to the current token, at most
