@@ -4,9 +4,10 @@
 //! A step decides everything about an event at once: whether a run's diagnostics are current,
 //! what the client gets next, and how the workspace's documents change. The workspace writes are
 //! applied in the same step, so the workspace has a file exactly while its document is open here,
-//! and a run whose document changed or closed since it started is never published. The publishes
-//! leave in the order the steps decided on, one at a time, and a document has at most one
-//! waiting: a newer one replaces it.
+//! and a run whose document changed or closed since it started is never published. Nothing else
+//! writes the file of an open document: the `pgls/*` requests that write files are refused for
+//! one ([`SessionState::has_open`]). The publishes leave in the order the steps decided on, one
+//! at a time, and a document has at most one waiting: a newer one replaces it.
 //!
 //! The task that owns the state does the effects of a step (`Session::run_core`); the simulation
 //! tests do them in an order of their choosing. The state reads no clock: each step gets the time
@@ -14,6 +15,7 @@
 //! [`Event::Timer`].
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -244,7 +246,7 @@ impl Analyse {
             }
         };
         // Stopped by a change of the document or of its settings, which keeps the version, or
-        // the `pgls/*_file` requests changed the document behind the session. A stopped pull
+        // the step's write of the workspace failed, which left another version. A stopped pull
         // has no diagnostics, which doesn't mean that the document has none: the step that
         // stopped it starts another run, or the refresh after the settings reload does.
         let outdated = result.stopped
@@ -438,6 +440,13 @@ impl SessionState {
     pub(crate) fn snapshot(&self, uri: &Uri) -> Option<Document> {
         let slot = self.open_slot(uri)?;
         self.slots.get(slot as usize).map(|s| s.doc.clone())
+    }
+
+    /// Whether a document whose workspace file is at `path` is open. O(documents).
+    pub(crate) fn has_open(&self, path: &Path) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.open && document_path(&s.uri) == path)
     }
 
     fn open_slot(&self, uri: &Uri) -> Option<u32> {
