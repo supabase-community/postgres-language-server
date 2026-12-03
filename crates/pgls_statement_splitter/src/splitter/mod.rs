@@ -285,29 +285,35 @@ impl<'a> Splitter<'a> {
     /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L14988
     fn needs_operand(&self, idx: usize) -> bool {
         match self.kind(idx) {
-            SyntaxKind::STAR => self.prev_non_trivia(idx).is_some_and(|before| {
-                matches!(
-                    self.kind(before),
-                    SyntaxKind::INT_NUMBER
-                        | SyntaxKind::FLOAT_NUMBER
-                        | SyntaxKind::IDENT
-                        | SyntaxKind::STRING
-                        | SyntaxKind::ESC_STRING
-                        | SyntaxKind::BIT_STRING
-                        | SyntaxKind::BYTE_STRING
-                        | SyntaxKind::DOLLAR_QUOTED_STRING
-                        | SyntaxKind::POSITIONAL_PARAM
-                        | SyntaxKind::NAMED_PARAM
-                        | SyntaxKind::R_PAREN
-                        | SyntaxKind::R_BRACK
-                )
-            }),
+            SyntaxKind::STAR => self
+                .prev_non_trivia(idx)
+                .is_some_and(|before| self.ends_operand(before)),
             kind => {
                 NEEDS_OPERAND.contains(&kind)
                     || OPERATOR_CHARS.contains(&kind)
                     || start::ALTER_OBJECTS.contains(&kind)
             }
         }
+    }
+
+    /// Whether the token at `idx` ends an operand: a name, a constant, a parameter, a `)` or a
+    /// `]`. Keywords are left out, as many of them need an operand after them.
+    fn ends_operand(&self, idx: usize) -> bool {
+        matches!(
+            self.kind(idx),
+            SyntaxKind::INT_NUMBER
+                | SyntaxKind::FLOAT_NUMBER
+                | SyntaxKind::IDENT
+                | SyntaxKind::STRING
+                | SyntaxKind::ESC_STRING
+                | SyntaxKind::BIT_STRING
+                | SyntaxKind::BYTE_STRING
+                | SyntaxKind::DOLLAR_QUOTED_STRING
+                | SyntaxKind::POSITIONAL_PARAM
+                | SyntaxKind::NAMED_PARAM
+                | SyntaxKind::R_PAREN
+                | SyntaxKind::R_BRACK
+        )
     }
 
     pub(crate) fn start_stmt(&mut self) {

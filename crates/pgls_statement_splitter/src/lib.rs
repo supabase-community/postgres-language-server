@@ -824,6 +824,24 @@ END;";
         }
     }
 
+    /// `case` is a column label without `AS` after an expression, and opens no `CASE ... END`
+    /// block there, which took every statement up to the next `end`.
+    #[test]
+    fn case_as_a_bare_label() {
+        for (first, next) in [
+            ("select x case", "select a from t"),
+            ("select x case;", "select a from t;"),
+            ("select f(x) case", "update t set a = 1"),
+            ("select 'a' case", "select case when a then 1 end from t"),
+            (
+                "CREATE FUNCTION e() BEGIN ATOMIC SELECT x case; END;",
+                "SELECT 1;",
+            ),
+        ] {
+            Tester::from(format!("{first}\n{next}").as_str()).expect_statements(vec![first, next]);
+        }
+    }
+
     #[test]
     fn nested_case() {
         Tester::from(
