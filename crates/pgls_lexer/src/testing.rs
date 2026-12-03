@@ -50,7 +50,7 @@ impl TokenClass {
 }
 
 /// Why [`Lexed::scanner_difference`] doesn't compare a text with the scanner's tokens.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Uncompared {
     /// A psql meta-command, which the scanner reads as SQL.
     MetaCommand,
