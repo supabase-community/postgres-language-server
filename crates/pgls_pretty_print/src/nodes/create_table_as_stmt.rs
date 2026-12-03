@@ -12,26 +12,28 @@ pub(super) fn emit_create_table_as_stmt(e: &mut EventEmitter, n: &CreateTableAsS
     // ObjectType: ObjectTable=42, ObjectMatview=24
     let is_matview = n.objtype == 24;
 
+    // A materialized view may be UNLOGGED too.
+    if let Some(ref into) = n.into
+        && let Some(ref rel) = into.rel
+    {
+        match rel.relpersistence.as_str() {
+            "t" => {
+                e.token(TokenKind::TEMPORARY_KW);
+                e.space();
+            }
+            "u" => {
+                e.token(TokenKind::UNLOGGED_KW);
+                e.space();
+            }
+            _ => {}
+        }
+    }
+
     if is_matview {
         e.token(TokenKind::MATERIALIZED_KW);
         e.space();
         e.token(TokenKind::VIEW_KW);
     } else {
-        if let Some(ref into) = n.into
-            && let Some(ref rel) = into.rel
-        {
-            match rel.relpersistence.as_str() {
-                "t" => {
-                    e.token(TokenKind::TEMPORARY_KW);
-                    e.space();
-                }
-                "u" => {
-                    e.token(TokenKind::UNLOGGED_KW);
-                    e.space();
-                }
-                _ => {}
-            }
-        }
         e.token(TokenKind::TABLE_KW);
     }
 

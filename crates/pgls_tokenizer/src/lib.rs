@@ -52,7 +52,7 @@ impl Cursor<'_> {
             '"' => self.quoted(Quote::Xd),
             c if CharClass::IdentStart.contains(c) => match Quote::prefixed(rest) {
                 Some(quote) => self.quoted(quote),
-                None => self.ident(c),
+                None => self.ident(),
             },
 
             c @ '0'..='9' => TokenKind::Literal {

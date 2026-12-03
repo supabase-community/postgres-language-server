@@ -1,0 +1,5 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/single/constraint_not_deferrable.sql
+---
+create table t (a int references b not deferrable);

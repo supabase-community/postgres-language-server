@@ -2,7 +2,7 @@
 source: crates/pgls_analyser/tests/postgres_regress.rs
 expression: "report(&version, &analysed, &rejected, &artefacts, &known_false_positives)"
 ---
-REL_17_11: 46227 statements and 411 in SQL function bodies, 1791 findings on statements Postgres rejected
+REL_17_11: 46227 statements and 411 in SQL function bodies, 1786 findings on statements Postgres rejected
 
 ambiguousColumn 42702: 6
 ambiguousColumn 42712: 2
@@ -24,8 +24,8 @@ operatorTypeMismatch 42883: 12
 unknownColumn 42703: 40
 unknownColumn 42P01: 2
 unknownFunction 42704: 4
-unknownFunction 42883: 100
-unknownFunction 42P01: 19
+unknownFunction 42883: 99
+unknownFunction 42P01: 15
 unknownRelation 0A000: 2
 unknownRelation 25006: 1
 unknownRelation 25P01: 3
@@ -172,15 +172,12 @@ aggregates.sql:972:1 42P01 unknownRelation
 aggregates.sql:984:1 42P01 unknownRelation
 aggregates.sql:997:1 42P01 unknownFunction
 aggregates.sql:997:1 42P01 unknownRelation
-aggregates.sql:998:1 42P01 unknownFunction
 aggregates.sql:998:1 42P01 unknownRelation
 aggregates.sql:1000:1 42P01 unknownFunction
 aggregates.sql:1000:1 42P01 unknownRelation
 aggregates.sql:1001:1 42P01 unknownFunction
 aggregates.sql:1001:1 42P01 unknownRelation
-aggregates.sql:1002:1 42P01 unknownFunction
 aggregates.sql:1002:1 42P01 unknownRelation
-aggregates.sql:1003:1 42P01 unknownFunction
 aggregates.sql:1003:1 42P01 unknownRelation
 aggregates.sql:1214:1 42P01 unknownRelation
 aggregates.sql:1356:1 42P01 unknownRelation
@@ -1056,7 +1053,6 @@ multirangetypes.sql:58:1 42704 unknownType
 multirangetypes.sql:59:1 42704 unknownType
 multirangetypes.sql:71:1 42883 unknownFunction
 multirangetypes.sql:72:1 42883 unknownFunction
-multirangetypes.sql:72:1 42883 unknownFunction
 multirangetypes.sql:73:1 42883 unknownFunction
 multirangetypes.sql:73:1 42883 unknownFunction
 multirangetypes.sql:73:1 42883 unknownFunction
@@ -1083,7 +1079,6 @@ multirangetypes.sql:573:1 42704 unknownType
 multirangetypes.sql:573:1 42704 unknownType
 multirangetypes.sql:573:1 42704 unknownType
 multirangetypes.sql:645:1 42704 unknownType
-multirangetypes.sql:647:1 42P01 unknownFunction
 multirangetypes.sql:647:1 42P01 unknownFunction
 numerology.sql:90:1 42703 unknownColumn
 opr_sanity.sql:473:1 42883 unknownFunction

@@ -13,6 +13,8 @@
 //! The output columns that the resolver infers for the statements that return rows are compared
 //! with the types Postgres described for them, see [`output_types_agree_with_postgres`], and the
 //! catalog after each file with the objects of the database, see [`catalog_agrees_with_postgres`].
+//! Rewrites of those columns that keep their type in Postgres must keep it in the resolver too,
+//! see [`inferred_types_survive_rewrites`].
 
 #![allow(
     clippy::unwrap_used,
@@ -36,7 +38,7 @@ use pgls_catalog::{
 use pgls_console::StdDisplay;
 use pgls_diagnostics::{Diagnostic, PrintDiagnostic};
 use pgls_postgres_regress::{DatabaseObject, File, Verdict, Version};
-use pgls_query::NodeEnum;
+use pgls_query::{Node, NodeEnum, protobuf};
 use pgls_resolve::FunctionContext;
 use pgls_text_size::{TextRange, TextSize};
 use rayon::prelude::*;
@@ -598,6 +600,467 @@ impl OutputTypes {
             report.push('\n');
         }
         report
+    }
+}
+
+/// Rewrites each output column of the accepted `SELECT`s whose type the resolver infers, in ways
+/// that keep its type in Postgres, and checks that the resolver keeps it too, with no new finding:
+///
+/// - `coalesce(e)`: the common type of one input is its type, and `text` for an unknown literal
+///   ([`select_common_type`]);
+/// - `case when true then e end`: the same, except that a domain becomes its base type, as the
+///   implicit `else null` is one more input ([`transformCaseExpr`]);
+/// - `e::T`, with `T` the inferred type, unless it is a pseudo-type.
+///
+/// `(e)` is the same tree as `e`. The rewritten column keeps its name, which `ORDER BY` and
+/// `GROUP BY` may refer to. A `*` is as many columns as it expands to.
+///
+/// Then every expression below the select list entries, in the other clauses and in subqueries
+/// is wrapped in `coalesce(..)` at once ([`Rewrite::coalesce_subexpressions`]): each output column
+/// must keep its type, with no finding more.
+///
+/// [`select_common_type`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_coerce.c#L1345
+/// [`transformCaseExpr`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_expr.c#L1739
+#[test]
+fn inferred_types_survive_rewrites() {
+    let mut failures = Vec::new();
+    for version in pgls_postgres_regress::versions() {
+        let catalog = catalog(&version);
+        let files = version.files();
+        failures.par_extend(
+            files
+                .par_iter()
+                .flat_map_iter(|file| Rewrite::check(&catalog, file)),
+        );
+    }
+    assert!(
+        failures.is_empty(),
+        "{} rewrites changed or lost the inferred type, or added a finding:\n\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}
+
+/// The rewrites of [`inferred_types_survive_rewrites`].
+#[derive(Clone, Copy, Debug)]
+enum Rewrite {
+    Coalesce,
+    Case,
+    Cast,
+}
+
+impl Rewrite {
+    const ALL: [Rewrite; 3] = [Rewrite::Coalesce, Rewrite::Case, Rewrite::Cast];
+
+    /// `expr` rewritten, and the type Postgres gives it, if this rewrite applies to `ty`.
+    fn apply(self, catalog: &Catalog, expr: &Node, ty: &Type) -> Option<(Node, Type)> {
+        let boxed = Some(Box::new(expr.clone()));
+        let node = |node| Node { node: Some(node) };
+        let common = match ty {
+            Type::UnknownLiteral => catalog.builtin_type("text").map(Type::Named)?,
+            Type::Named(id) if matches!(self, Rewrite::Case) => {
+                match pgls_catalog::base_type(catalog, id) {
+                    Decision::Known(base) => Type::Named(base),
+                    Decision::Unknown => return None,
+                }
+            }
+            Type::Named(_) => ty.clone(),
+            Type::Record(_) => return None,
+        };
+        let rewritten = match self {
+            Rewrite::Coalesce => NodeEnum::CoalesceExpr(Box::new(protobuf::CoalesceExpr {
+                args: vec![expr.clone()],
+                location: -1,
+                ..Default::default()
+            })),
+            Rewrite::Case => {
+                let when = protobuf::CaseWhen {
+                    expr: Some(Box::new(node(NodeEnum::AConst(protobuf::AConst {
+                        isnull: false,
+                        location: -1,
+                        val: Some(protobuf::a_const::Val::Boolval(protobuf::Boolean {
+                            boolval: true,
+                        })),
+                    })))),
+                    result: boxed,
+                    location: -1,
+                    ..Default::default()
+                };
+                NodeEnum::CaseExpr(Box::new(protobuf::CaseExpr {
+                    args: vec![node(NodeEnum::CaseWhen(Box::new(when)))],
+                    location: -1,
+                    ..Default::default()
+                }))
+            }
+            Rewrite::Cast => {
+                let Type::Named(id) = ty else { return None };
+                let info = catalog.type_by_id(id).found()?;
+                if info.kind == Some(TypeKind::Pseudo) {
+                    return None;
+                }
+                let names = [info.schema, info.name]
+                    .into_iter()
+                    .map(|sval| node(NodeEnum::String(protobuf::String { sval })))
+                    .collect();
+                NodeEnum::TypeCast(Box::new(protobuf::TypeCast {
+                    arg: boxed,
+                    type_name: Some(protobuf::TypeName {
+                        names,
+                        typemod: -1,
+                        location: -1,
+                        ..Default::default()
+                    }),
+                    location: -1,
+                }))
+            }
+        };
+        Some((node(rewritten), common))
+    }
+
+    /// The rewrites of the accepted `SELECT`s of `file` that change the inferred type or add a
+    /// finding.
+    fn check(catalog: &Arc<CatalogBase>, file: &File) -> Vec<String> {
+        let mut failures = Vec::new();
+        Statements::accepted(file).walk(catalog, |stmt, file_context| {
+            if stmt.function.is_some() || stmt.has_identifier_parameters {
+                return;
+            }
+            let NodeEnum::SelectStmt(select) = &*stmt.root else {
+                return;
+            };
+            let resolution = file_context.resolution(stmt);
+            let Some(output) = resolution.output.as_ref() else {
+                return;
+            };
+            let Some(columns) = output.columns() else {
+                return;
+            };
+            let catalog = file_context.catalog();
+            let resolve = |root: &NodeEnum| {
+                pgls_resolve::resolve(pgls_resolve::ResolveParams {
+                    stmt: root,
+                    catalog,
+                    search_path: file_context.session().search_path(),
+                    function: None,
+                    sql: None,
+                    collect_references: false,
+                    collect_lookups: false,
+                })
+            };
+            let mut fail = |what: String, after: &pgls_resolve::Resolution| {
+                let statement = file
+                    .statements
+                    .binary_search_by_key(&stmt.range.start(), |x| x.range.start())
+                    .ok()
+                    .and_then(|index| file.statements.get(index))
+                    .expect("an accepted statement is in the file");
+                let (line, col) = file.line_col(statement);
+                let findings = after
+                    .findings
+                    .iter()
+                    .map(|x| format!("{:?}", x.kind))
+                    .collect::<Vec<_>>();
+                failures.push(format!(
+                    "{}.sql:{line}:{col}: {what}, findings {findings:?}\n  {}",
+                    file.name,
+                    truncate(&file.sql(statement).replace('\n', " "), 200)
+                ));
+            };
+
+            // The select list entries that are one column, with their output position. A `*`
+            // is as many columns as it expands to.
+            let mut position = 0;
+            let mut entries = Vec::new();
+            for (index, target) in output.targets.iter().enumerate() {
+                let width = target.columns.as_ref().map_or(0, Vec::len);
+                if let (None, Some([column])) = (&target.star, target.columns.as_deref())
+                    && let Some(Node {
+                        node: Some(NodeEnum::ResTarget(entry)),
+                    }) = select.target_list.get(index)
+                    && let Some(value) = entry.val.as_deref()
+                {
+                    entries.push((index, position, value, column));
+                }
+                position += width;
+            }
+            for (index, position, value, column) in entries {
+                let Some(ty) = &column.ty else { continue };
+                for rewrite in Rewrite::ALL {
+                    let Some((rewritten, expected)) = rewrite.apply(catalog, value, ty) else {
+                        continue;
+                    };
+                    let mut root = (*stmt.root).clone();
+                    let NodeEnum::SelectStmt(select) = &mut root else {
+                        continue;
+                    };
+                    if let Some(NodeEnum::ResTarget(target)) = select
+                        .target_list
+                        .get_mut(index)
+                        .and_then(|x| x.node.as_mut())
+                    {
+                        target.val = Some(Box::new(rewritten));
+                        target.name.clone_from(&column.name);
+                    }
+                    let after = resolve(&root);
+                    let inferred = after
+                        .output
+                        .as_ref()
+                        .and_then(|x| x.columns())
+                        .and_then(|columns| columns.into_iter().nth(position)?.ty);
+                    if inferred.as_ref() != Some(&expected)
+                        || after.findings.len() > resolution.findings.len()
+                    {
+                        fail(
+                            format!(
+                                "{rewrite:?} of column {position}: {expected:?} became {inferred:?}"
+                            ),
+                            &after,
+                        );
+                    }
+                }
+            }
+
+            // Every subexpression at once in `coalesce(..)`.
+            let mut root = (*stmt.root).clone();
+            let NodeEnum::SelectStmt(rewritten) = &mut root else {
+                return;
+            };
+            if Self::coalesce_subexpressions(rewritten) == 0 {
+                return;
+            }
+            // The output names come from the left-most select, and `ORDER BY` may refer to them.
+            let mut leftmost = &mut **rewritten;
+            while leftmost.larg.is_some() {
+                let Some(larg) = leftmost.larg.as_deref_mut() else {
+                    break;
+                };
+                leftmost = larg;
+            }
+            for (entry, target) in leftmost.target_list.iter_mut().zip(&output.targets) {
+                if let (Some(NodeEnum::ResTarget(entry)), None, Some([column])) =
+                    (entry.node.as_mut(), &target.star, target.columns.as_deref())
+                {
+                    entry.name.clone_from(&column.name);
+                }
+            }
+            let after = resolve(&root);
+            let inferred = after.output.as_ref().and_then(|x| x.columns());
+            let changed = columns.iter().enumerate().find(|(position, column)| {
+                column.ty.is_some()
+                    && inferred
+                        .as_ref()
+                        .and_then(|inferred| inferred.get(*position))
+                        .map(|x| &x.ty)
+                        != Some(&column.ty)
+            });
+            if let Some((position, column)) = changed {
+                let inferred = inferred
+                    .as_ref()
+                    .and_then(|inferred| inferred.get(position)?.ty.clone());
+                fail(
+                    format!(
+                        "subexpressions in coalesce: column {position}: {:?} became {inferred:?}",
+                        column.ty
+                    ),
+                    &after,
+                );
+            } else if after.findings.len() > resolution.findings.len() {
+                fail("subexpressions in coalesce".to_owned(), &after);
+            }
+        });
+        failures
+    }
+
+    /// Wraps every expression of `select` in `coalesce(..)`, below its select list entries and in
+    /// its other clauses and subqueries, and returns how many. `coalesce(e)` has the type of `e`,
+    /// domains included ([`select_common_type`]), unless `e` is an unknown literal, so constants
+    /// and parameters stay as they are, and so does a bare name in `ORDER BY`, `GROUP BY` and
+    /// `DISTINCT ON`, which may refer to an output column. Rows stay too, since a comparison of
+    /// two rows compares their fields. FROM and WITH are left out: wrapping the select list of a
+    /// subquery there renames its columns.
+    ///
+    /// [`select_common_type`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_coerce.c#L1345
+    fn coalesce_subexpressions(select: &mut protobuf::SelectStmt) -> usize {
+        let mut wrapped = 0;
+        let mut stack = vec![Slot::Select(select)];
+        while let Some(slot) = stack.pop() {
+            match slot {
+                Slot::Select(select) => Slot::push_select(select, &mut stack),
+                Slot::From(node) => {
+                    if let Some(NodeEnum::JoinExpr(join)) = node.node.as_mut() {
+                        stack.extend(join.quals.as_deref_mut().map(Slot::Expr));
+                        stack.extend(join.larg.as_deref_mut().map(Slot::From));
+                        stack.extend(join.rarg.as_deref_mut().map(Slot::From));
+                    }
+                }
+                Slot::Item(node) => match &node.node {
+                    Some(NodeEnum::GroupingSet(_)) => {
+                        if let Some(NodeEnum::GroupingSet(set)) = node.node.as_mut() {
+                            stack.extend(set.content.iter_mut().map(Slot::Item));
+                        }
+                    }
+                    Some(NodeEnum::ColumnRef(column)) if column.fields.len() == 1 => {}
+                    _ => stack.push(Slot::Expr(node)),
+                },
+                Slot::Children(node) => Slot::push_children(node, &mut stack),
+                Slot::Expr(node) if Slot::wraps(node) => {
+                    wrapped += 1;
+                    let inner = std::mem::take(node);
+                    node.node = Some(NodeEnum::CoalesceExpr(Box::new(protobuf::CoalesceExpr {
+                        args: vec![inner],
+                        location: -1,
+                        ..Default::default()
+                    })));
+                    if let Some(NodeEnum::CoalesceExpr(coalesce)) = node.node.as_mut()
+                        && let Some(inner) = coalesce.args.first_mut()
+                    {
+                        Slot::push_children(inner, &mut stack);
+                    }
+                }
+                Slot::Expr(node) => Slot::push_children(node, &mut stack),
+            }
+        }
+        wrapped
+    }
+}
+
+/// A part of a statement that [`Rewrite::coalesce_subexpressions`] visits.
+enum Slot<'a> {
+    Select(&'a mut protobuf::SelectStmt),
+    /// An entry of FROM: only the conditions of its joins.
+    From(&'a mut Node),
+    /// An entry of `ORDER BY`, `GROUP BY` or `DISTINCT ON`.
+    Item(&'a mut Node),
+    /// An expression whose children are visited, but that stays itself.
+    Children(&'a mut Node),
+    Expr(&'a mut Node),
+}
+
+impl<'a> Slot<'a> {
+    /// Whether an expression is wrapped: not a constant, parameter, row, `*` or anything that
+    /// isn't an expression.
+    fn wraps(node: &Node) -> bool {
+        match &node.node {
+            Some(NodeEnum::ColumnRef(_) | NodeEnum::AIndirection(_)) => {
+                node.node.as_ref().is_some_and(|x| !x.is_star())
+            }
+            Some(
+                NodeEnum::FuncCall(_)
+                | NodeEnum::AExpr(_)
+                | NodeEnum::TypeCast(_)
+                | NodeEnum::CaseExpr(_)
+                | NodeEnum::CoalesceExpr(_)
+                | NodeEnum::MinMaxExpr(_)
+                | NodeEnum::BoolExpr(_)
+                | NodeEnum::NullTest(_)
+                | NodeEnum::BooleanTest(_)
+                | NodeEnum::SubLink(_)
+                | NodeEnum::AArrayExpr(_)
+                | NodeEnum::SqlvalueFunction(_),
+            ) => true,
+            _ => false,
+        }
+    }
+
+    fn push_select(select: &'a mut protobuf::SelectStmt, stack: &mut Vec<Slot<'a>>) {
+        for target in &mut select.target_list {
+            if let Some(NodeEnum::ResTarget(target)) = target.node.as_mut() {
+                stack.extend(target.val.as_deref_mut().map(Slot::Children));
+            }
+        }
+        stack.extend(select.from_clause.iter_mut().map(Slot::From));
+        stack.extend(select.where_clause.as_deref_mut().map(Slot::Expr));
+        stack.extend(select.group_clause.iter_mut().map(Slot::Item));
+        stack.extend(select.having_clause.as_deref_mut().map(Slot::Expr));
+        stack.extend(select.distinct_clause.iter_mut().map(Slot::Item));
+        for sort in &mut select.sort_clause {
+            if let Some(NodeEnum::SortBy(sort)) = sort.node.as_mut() {
+                stack.extend(sort.node.as_deref_mut().map(Slot::Item));
+            }
+        }
+        for window in &mut select.window_clause {
+            if let Some(NodeEnum::WindowDef(window)) = window.node.as_mut() {
+                Self::push_window(window, stack);
+            }
+        }
+        stack.extend(select.values_lists.iter_mut().map(Slot::Children));
+        stack.extend(select.limit_count.as_deref_mut().map(Slot::Expr));
+        stack.extend(select.limit_offset.as_deref_mut().map(Slot::Expr));
+        stack.extend(select.larg.as_deref_mut().map(Slot::Select));
+        stack.extend(select.rarg.as_deref_mut().map(Slot::Select));
+    }
+
+    fn push_window(window: &'a mut protobuf::WindowDef, stack: &mut Vec<Slot<'a>>) {
+        stack.extend(window.partition_clause.iter_mut().map(Slot::Expr));
+        stack.extend(window.order_clause.iter_mut().map(Slot::Expr));
+    }
+
+    fn push_children(node: &'a mut Node, stack: &mut Vec<Slot<'a>>) {
+        let exprs = |nodes: &'a mut Vec<Node>| nodes.iter_mut().map(Slot::Expr);
+        match node.node.as_mut() {
+            Some(NodeEnum::List(list)) => stack.extend(exprs(&mut list.items)),
+            Some(NodeEnum::AExpr(expr)) => {
+                stack.extend(expr.lexpr.as_deref_mut().map(Slot::Expr));
+                stack.extend(expr.rexpr.as_deref_mut().map(Slot::Expr));
+            }
+            Some(NodeEnum::BoolExpr(expr)) => stack.extend(exprs(&mut expr.args)),
+            Some(NodeEnum::FuncCall(call)) => {
+                for arg in &mut call.args {
+                    if matches!(arg.node, Some(NodeEnum::NamedArgExpr(_))) {
+                        if let Some(NodeEnum::NamedArgExpr(named)) = arg.node.as_mut() {
+                            stack.extend(named.arg.as_deref_mut().map(Slot::Expr));
+                        }
+                    } else {
+                        stack.push(Slot::Expr(arg));
+                    }
+                }
+                stack.extend(exprs(&mut call.agg_order));
+                stack.extend(call.agg_filter.as_deref_mut().map(Slot::Expr));
+                if let Some(window) = call.over.as_deref_mut() {
+                    Self::push_window(window, stack);
+                }
+            }
+            Some(NodeEnum::SortBy(sort)) => stack.extend(sort.node.as_deref_mut().map(Slot::Expr)),
+            Some(NodeEnum::TypeCast(cast)) => stack.extend(cast.arg.as_deref_mut().map(Slot::Expr)),
+            Some(NodeEnum::CollateClause(collate)) => {
+                stack.extend(collate.arg.as_deref_mut().map(Slot::Expr));
+            }
+            Some(NodeEnum::CaseExpr(case)) => {
+                stack.extend(case.arg.as_deref_mut().map(Slot::Expr));
+                stack.extend(exprs(&mut case.args));
+                stack.extend(case.defresult.as_deref_mut().map(Slot::Expr));
+            }
+            Some(NodeEnum::CaseWhen(when)) => {
+                stack.extend(when.expr.as_deref_mut().map(Slot::Expr));
+                stack.extend(when.result.as_deref_mut().map(Slot::Expr));
+            }
+            Some(NodeEnum::CoalesceExpr(coalesce)) => stack.extend(exprs(&mut coalesce.args)),
+            Some(NodeEnum::MinMaxExpr(minmax)) => stack.extend(exprs(&mut minmax.args)),
+            Some(NodeEnum::NullTest(test)) => stack.extend(test.arg.as_deref_mut().map(Slot::Expr)),
+            Some(NodeEnum::BooleanTest(test)) => {
+                stack.extend(test.arg.as_deref_mut().map(Slot::Expr));
+            }
+            Some(NodeEnum::SubLink(link)) => {
+                stack.extend(link.testexpr.as_deref_mut().map(Slot::Expr));
+                if let Some(NodeEnum::SelectStmt(select)) =
+                    link.subselect.as_deref_mut().and_then(|x| x.node.as_mut())
+                {
+                    stack.push(Slot::Select(select));
+                }
+            }
+            Some(NodeEnum::AIndirection(indirection)) => {
+                stack.extend(indirection.arg.as_deref_mut().map(Slot::Expr));
+                for index in &mut indirection.indirection {
+                    if let Some(NodeEnum::AIndices(indices)) = index.node.as_mut() {
+                        stack.extend(indices.lidx.as_deref_mut().map(Slot::Expr));
+                        stack.extend(indices.uidx.as_deref_mut().map(Slot::Expr));
+                    }
+                }
+            }
+            Some(NodeEnum::AArrayExpr(array)) => stack.extend(exprs(&mut array.elements)),
+            Some(NodeEnum::RowExpr(row)) => stack.extend(exprs(&mut row.args)),
+            _ => {}
+        }
     }
 }
 

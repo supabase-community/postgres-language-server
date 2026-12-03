@@ -232,9 +232,8 @@ pub fn split_edited(old: &str, previous: &SplitResult, new: &str) -> SplitResult
 /// 2. Pick the region: the statements of `previous` that the change touches, plus
 ///    [`EDIT_CONTEXT_STATEMENTS`] on each side and the rest of the ranges of the first pass they
 ///    were cut out of, and split that part of `new` alone.
-/// 3. Check that the context statements come out of the region as before, with the same errors.
-///    If they don't, the change reaches beyond the region, or the region's start isn't a
-///    statement start, or their errors depend on the text before the region.
+/// 3. Check that the context statements come out of the region as before. If they don't, the
+///    change reaches beyond the region, or the region's start isn't a statement start.
 /// 4. Put the result together: `previous` before the region, the region, and `previous` after
 ///    the region, shifted by the change in length. The errors are combined the same way.
 fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitResult> {
@@ -432,42 +431,6 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
     } else {
         ranges.len()
     };
-
-    // The context statements taken from the region have to keep their errors too. Their ranges
-    // can come out as before while their errors depend on the text before the region: `with x`
-    // is an incomplete WITH after `-select a comment`, but not after `select a comment`.
-    let same_errors = |context: &[TextRange], moved: &dyn Fn(TextRange) -> Option<TextRange>| {
-        let (Some(first), Some(last)) = (context.first(), context.last()) else {
-            return Some(true);
-        };
-        let old_span = first.cover(*last);
-        let new_span = moved(old_span)?;
-        let old_errors = previous
-            .errors
-            .iter()
-            .filter(|error| {
-                error
-                    .span()
-                    .is_some_and(|span| old_span.contains_range(span))
-            })
-            .map(|error| Some(error.clone().with_span(moved(error.span()?)?)))
-            .collect::<Option<Vec<_>>>()?;
-        let region_errors = region
-            .errors
-            .iter()
-            .filter_map(|error| Some(error.clone().with_span(error.span()? + offset)))
-            .filter(|error| {
-                error
-                    .span()
-                    .is_some_and(|span| new_span.contains_range(span))
-            });
-        Some(region_errors.eq(old_errors))
-    };
-    if !same_errors(ranges.get(kept_before.min(touched)..touched)?, &Some)?
-        || !same_errors(ranges.get(after..kept_after)?, &shift)?
-    {
-        return None;
-    }
 
     let mut result_ranges = Vec::with_capacity(ranges.len() + region_ranges.len());
     result_ranges.extend_from_slice(ranges.get(..kept_before)?);
@@ -1354,7 +1317,7 @@ values ('insert', new.id, now());",
     #[test]
     fn insert_into() {
         Tester::from("randomness\ninsert into tbl (id) values (1)\nselect 3").expect_statements(
-            vec!["randomness", "insert into tbl (id) values (1)\nselect 3"],
+            vec!["randomness", "insert into tbl (id) values (1)", "select 3"],
         );
     }
 
@@ -2123,6 +2086,127 @@ VALUES
             "SELECT 1 UNION DISTINCT SELECT 2;",
             "select intersect select;",
         ]);
+    }
+
+    /// A statement after a finished `ALTER` or `INSERT` without a `;` starts at its keyword, while
+    /// a clause of `ALTER` or the query of `INSERT` continues it.
+    #[test]
+    fn statements_after_an_alter_or_insert_without_semicolon() {
+        for (first, next) in [
+            (
+                "alter table a add column x int",
+                "alter table b add column y int",
+            ),
+            (
+                "alter domain dom set not null",
+                "alter table t add column b int",
+            ),
+            ("ALTER POLICY p2 ON s2", "alter table t add column b int"),
+            (
+                "alter table a add column x int",
+                "alter index i rename to j",
+            ),
+            (
+                "alter table a add column x int",
+                "with x as (select 1) select * from x",
+            ),
+            ("INSERT INTO t DEFAULT VALUES", "select a from t"),
+            ("insert into t select 1", "select a from t"),
+            (
+                "insert into t values (1)",
+                "with x as (select 1) select * from x",
+            ),
+            ("insert into t (select 1)", "select a from t"),
+            ("insert into t ((select 1))", "insert into t values (1)"),
+            (
+                "insert into t (values (1))",
+                "with x as (select 1) select * from x",
+            ),
+            (
+                "insert into t (a) (with x as (select 1) select * from x)",
+                "select a from t",
+            ),
+        ] {
+            Tester::from(format!("{first}\n{next}").as_str())
+                .expect_statements(vec![first, next])
+                .assert_no_errors();
+        }
+        assert_splits_like_psql(&[
+            "ALTER TABLE t ALTER type TYPE text, ALTER index SET NOT NULL;",
+            "ALTER ROLE r WITH LOGIN;",
+            "INSERT INTO t WITH x AS (SELECT 1) SELECT * FROM x;",
+            "INSERT INTO t (a) SELECT 1 UNION ALL\nSELECT 2;",
+            "INSERT INTO t (SELECT 1)\nUNION SELECT 2;",
+            "INSERT INTO t (values)\nSELECT 1;",
+        ]);
+        // At the end of the text, a name after `WITH` ends the `ALTER` rather than a CTE.
+        for sql in [
+            "ALTER ROLE r WITH LOGIN",
+            "ALTER TEXT SEARCH CONFIGURATION c ALTER MAPPING FOR word WITH simple",
+        ] {
+            Tester::from(sql).assert_single_statement();
+        }
+    }
+
+    /// `ON`, `ALL`, `DISTINCT`, `KEY`, `SHARE`, `OF` and `OR` continue a statement with a statement keyword
+    /// only as the event of a rule, a foreign key or a trigger, in a set operation and in a lock.
+    /// Elsewhere they end it, as does any token after which a statement keyword continues the
+    /// statement, like `ALSO` or `AFTER`, where it's a name that ends a finished statement.
+    #[test]
+    fn statement_keywords_after_tokens_that_end_statements() {
+        for (first, next) in [
+            ("set geqo = on", "select a from t"),
+            ("set geqo = on", "update t set a = 1"),
+            ("set geqo to on", "insert into t values (1)"),
+            ("CLOSE ALL", "select a from t"),
+            ("DISCARD ALL", "select a from t"),
+            ("alter function f(int) reset all", "select a from t"),
+            ("select a from t group by key", "update t set a = 1"),
+            ("select a from t group by key", "insert into t values (1)"),
+            ("select * from t for share", "update t set a = 1"),
+            ("create index i on t (a) nulls distinct", "select a from t"),
+            ("alter table t not of", "delete from t where a = 1"),
+            ("select a or", "update t set a = 1"),
+            // Names that end a finished statement.
+            ("move also", "select a from t"),
+            ("move instead", "insert into t values (1)"),
+            ("lock atomic", "select a from t"),
+            ("select x do", "delete from t where a = 1"),
+            ("select x then", "update t set a = 1"),
+            ("analyze x.on", "select a from t"),
+            (
+                "select a from audit order by after",
+                "insert into t values (1)",
+            ),
+            ("select x.grant", "create table t (a int)"),
+            (
+                "alter text search configuration c add mapping for word with recursive",
+                "select a from t",
+            ),
+        ] {
+            Tester::from(format!("{first}\n{next}").as_str())
+                .expect_statements(vec![first, next])
+                .assert_no_errors();
+        }
+        assert_splits_like_psql(&[
+            "CREATE RULE r AS ON SELECT TO t DO INSTEAD SELECT 1;",
+            "CREATE TABLE t (a int REFERENCES u ON UPDATE CASCADE ON DELETE SET NULL);",
+            "SELECT 1 UNION ALL\nSELECT 2;",
+            "SELECT * FROM t FOR NO KEY UPDATE;",
+            "LOCK t IN SHARE UPDATE EXCLUSIVE MODE;",
+            "CREATE TRIGGER tr INSTEAD OF INSERT OR UPDATE ON v FOR EACH ROW EXECUTE FUNCTION f();",
+            "CREATE TRIGGER tr BEFORE INSERT OR UPDATE OF c OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION f();",
+        ]);
+    }
+
+    /// `BEGIN` before a statement keyword is a transaction that misses its `;`.
+    #[test]
+    fn begin_without_semicolon() {
+        for next in ["select a from t", "alter table t add column b int"] {
+            Tester::from(format!("BEGIN\n{next}").as_str())
+                .expect_statements(vec!["BEGIN", next])
+                .assert_no_errors();
+        }
     }
 
     #[test]

@@ -5,7 +5,8 @@
 //!
 //! The oracles live in their crates behind the `testing` features: the splitter's statements of a
 //! variant that parses are the parser's (`SplitResult::parser_difference`, minus the bare-label
-//! cuts that are by design), `format_statement` doesn't refuse it for a failed round trip and its
+//! cuts that are by design), the splitter cuts a variant that doesn't parse where the grammar
+//! forces a cut (`SplitResult::missed_cut`), `format_statement` doesn't refuse it for a failed round trip and its
 //! output formats to itself (`FormatConfig::round_trip_failure`), and formatting a variant with a
 //! template directive or a parameter as a file of its template keeps its program
 //! (`TemplateFormat::changed_program`). An oracle that panics fails too.
@@ -160,6 +161,14 @@ impl Sweep {
             {
                 self.find("format", sql);
             }
+        } else if catch_unwind(|| {
+            pgls_statement_splitter::split(sql)
+                .missed_cut(sql)
+                .is_some()
+        })
+        .unwrap_or(true)
+        {
+            self.find("splitter cut", sql);
         }
         let (oracle, format) = match variant.placeholder {
             None => return,

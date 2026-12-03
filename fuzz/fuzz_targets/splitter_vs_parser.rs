@@ -7,6 +7,10 @@
 //! statement keyword, even where Postgres reads it as a bare column label (`select 1 select;`,
 //! `select x abort`). Inputs with such a cut are skipped (`SplitResult::has_bare_label_cut`),
 //! and counted (`Skips`).
+//!
+//! When the input doesn't parse, the splitter cuts it where Postgres' grammar forces a cut: at a
+//! statement keyword where every reading of the input as complete statements cuts
+//! (`SplitResult::missed_cut`).
 
 #![no_main]
 
@@ -55,6 +59,12 @@ fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
         panic!(
             "splitter_vs_parser: the statements differ from the input's at {offset:?}\n\
              statements: {:?}\ninput: {sql:?}",
+            split.texts()
+        );
+    } else if let Some(offset) = split.result.missed_cut(sql) {
+        panic!(
+            "splitter_vs_parser: the grammar forces a cut at {offset:?} that the splitter \
+             misses\nstatements: {:?}\ninput: {sql:?}",
             split.texts()
         );
     }
