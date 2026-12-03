@@ -378,6 +378,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#build-from-source" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Build from source
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -1307,6 +1318,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#build-from-source" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Build from source
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -1352,6 +1374,11 @@
 <td><code>postgres-language-server_x86_64-unknown-linux-gnu</code></td>
 </tr>
 <tr>
+<td>x86_64</td>
+<td>Linux (musl)</td>
+<td><code>postgres-language-server_x86_64-unknown-linux-musl</code></td>
+</tr>
+<tr>
 <td>aarch64</td>
 <td>Linux</td>
 <td><code>postgres-language-server_aarch64-unknown-linux-gnu</code></td>
@@ -1380,6 +1407,7 @@
 </table>
 <blockquote>
 <p><strong>Note</strong>: Use the Linux variant for Windows Subsystem for Linux (WSL).</p>
+<p><strong>Note</strong>: The musl binary is statically linked. Pick it on distributions without glibc, such as Alpine, or when you need a binary without system dependencies.</p>
 </blockquote>
 <h3 id="homebrew">Homebrew<a class="headerlink" href="#homebrew" title="Permanent link">&para;</a></h3>
 <p>Postgres Language Server is available as a <a href="https://formulae.brew.sh/formula/postgres-language-server">Homebrew formula</a> for macOS and Linux users.</p>
@@ -1408,6 +1436,10 @@ chmod<span class="w"> </span>+x<span class="w"> </span>postgres-language-server
 curl<span class="w"> </span>-L<span class="w"> </span>https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_x86_64-unknown-linux-gnu<span class="w"> </span>-o<span class="w"> </span>postgres-language-server
 chmod<span class="w"> </span>+x<span class="w"> </span>postgres-language-server
 
+<span class="c1"># Linux (x86_64, musl)</span>
+curl<span class="w"> </span>-L<span class="w"> </span>https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_x86_64-unknown-linux-musl<span class="w"> </span>-o<span class="w"> </span>postgres-language-server
+chmod<span class="w"> </span>+x<span class="w"> </span>postgres-language-server
+
 <span class="c1"># Linux (aarch64)</span>
 curl<span class="w"> </span>-L<span class="w"> </span>https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_aarch64-unknown-linux-gnu<span class="w"> </span>-o<span class="w"> </span>postgres-language-server
 chmod<span class="w"> </span>+x<span class="w"> </span>postgres-language-server
@@ -1419,6 +1451,26 @@ Invoke-WebRequest<span class="w"> </span>-Uri<span class="w"> </span><span class
 Invoke-WebRequest<span class="w"> </span>-Uri<span class="w"> </span><span class="s2">"https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_aarch64-pc-windows-msvc.exe"</span><span class="w"> </span>-OutFile<span class="w"> </span><span class="s2">"postgres-language-server.exe"</span>
 </code></pre></div>
 <p>Now you can use the Postgres Language Server by simply running <code>./postgres-language-server</code>.</p>
+<h3 id="build-from-source">Build from source<a class="headerlink" href="#build-from-source" title="Permanent link">&para;</a></h3>
+<p>The CLI is not published to crates.io, so <code>cargo install postgres-language-server</code> does not work. To build it yourself, clone the repository with its submodule (<a href="https://github.com/pganalyze/libpg_query">libpg_query</a> lives in <code>crates/pgls_query/vendor/libpg_query</code>):</p>
+<div class="highlight"><pre><span></span><code>git<span class="w"> </span>clone<span class="w"> </span>--recursive<span class="w"> </span>https://github.com/supabase-community/postgres-language-server
+<span class="nb">cd</span><span class="w"> </span>postgres-language-server
+<span class="c1"># In an existing clone: git submodule update --init</span>
+</code></pre></div>
+<p>You need:</p>
+<ul>
+<li>the Rust toolchain pinned in <code>rust-toolchain.toml</code>, which rustup installs on the first <code>cargo</code> command,</li>
+<li>a C compiler,</li>
+<li>libclang, for bindgen in <code>crates/pgls_query/build.rs</code>. Set <code>LIBCLANG_PATH</code> to the directory that contains it if it is not found,</li>
+<li>the <a href="https://github.com/tree-sitter/tree-sitter/tree/master/crates/cli">tree-sitter CLI</a> at the version in <code>.tree-sitter-cli-version</code> on the <code>PATH</code>, e.g. <code>cargo install tree-sitter-cli --version "$(cat .tree-sitter-cli-version)" --locked</code>,</li>
+<li>Node.js, which <code>tree-sitter generate</code> runs <code>grammar.js</code> with.</li>
+</ul>
+<p><a href="https://nixos.org">Nix</a> users get all of these with <code>nix develop</code> (see <code>flake.nix</code>).</p>
+<p>Then build the CLI:</p>
+<div class="highlight"><pre><span></span><code>cargo<span class="w"> </span>build<span class="w"> </span>--release<span class="w"> </span>-p<span class="w"> </span>pgls_cli
+</code></pre></div>
+<p>The binary is <code>target/release/postgres-language-server</code>. A bare <code>cargo build</code> in the root builds the whole workspace, including the code generators and test tooling, which you don't need for the CLI.</p>
+<p>A clean release build takes about 4 minutes with <code>-j 6</code> on 8 cores and uses about 1.7 GB of disk in <code>target/</code>. The largest single process peaks at about 2.6 GB of RAM: <code>tree-sitter generate</code> needs about 2.5 GB.</p>
 
 
 
