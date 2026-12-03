@@ -229,11 +229,19 @@ impl Splitter<'_> {
                 },
                 kind => {
                     if let Some(start) = self.statement_start(&within) {
-                        let before = self
-                            .prev_non_trivia(self.current_pos)
-                            .and_then(|prev| self.prev_non_trivia(prev))
-                            .map(|before| self.kind(before));
-                        if !start.continues_after(self.look_back(), before, cte_query) {
+                        let prev = self.look_back();
+                        let continues = start.continues_after(prev, cte_query);
+                        // A keyword of the `after` lists can also be a name that ends a finished
+                        // statement, like the cursor in `MOVE also`, the column in `... ORDER BY
+                        // after` or the setting's value in `SET geqo = on`, so the keyword after
+                        // it starts a statement. A `,` or the `)` of CTEs never ends one.
+                        if continues
+                            && prev.is_some_and(|prev| prev.keyword_category().is_some())
+                            && self.after_finished_statement()
+                        {
+                            break;
+                        }
+                        if !continues {
                             // Noted either way: [`crate::split`] decides with Postgres' parser
                             // whether it starts a statement after all.
                             if self.at_operand() {

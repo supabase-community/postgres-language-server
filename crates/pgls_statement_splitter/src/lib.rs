@@ -2175,7 +2175,8 @@ VALUES
 
     /// `ON`, `ALL`, `DISTINCT`, `KEY`, `SHARE`, `OF` and `OR` continue a statement with a statement keyword
     /// only as the event of a rule, a foreign key or a trigger, in a set operation and in a lock.
-    /// Elsewhere they end it.
+    /// Elsewhere they end it, as does any token after which a statement keyword continues the
+    /// statement, like `ALSO` or `AFTER`, where it's a name that ends a finished statement.
     #[test]
     fn statement_keywords_after_tokens_that_end_statements() {
         for (first, next) in [
@@ -2191,6 +2192,22 @@ VALUES
             ("create index i on t (a) nulls distinct", "select a from t"),
             ("alter table t not of", "delete from t where a = 1"),
             ("select a or", "update t set a = 1"),
+            // Names that end a finished statement.
+            ("move also", "select a from t"),
+            ("move instead", "insert into t values (1)"),
+            ("lock atomic", "select a from t"),
+            ("select x do", "delete from t where a = 1"),
+            ("select x then", "update t set a = 1"),
+            ("analyze x.on", "select a from t"),
+            (
+                "select a from audit order by after",
+                "insert into t values (1)",
+            ),
+            ("select x.grant", "create table t (a int)"),
+            (
+                "alter text search configuration c add mapping for word with recursive",
+                "select a from t",
+            ),
         ] {
             Tester::from(format!("{first}\n{next}").as_str())
                 .expect_statements(vec![first, next])
