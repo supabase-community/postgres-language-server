@@ -172,17 +172,11 @@ impl Cursor<'_> {
         CharClass::IdentStart.contains(self.first()) && Quote::prefixed(self.as_str()).is_none()
     }
 
-    /// Eats an identifier after its first character. One that starts with the letter of a
-    /// prefix (`E`, `B`, `X` or `U`) and runs into a quote or `#` is an unknown prefix.
-    pub(crate) fn ident(&mut self, first_char: char) -> TokenKind {
+    /// Eats an identifier after its first character. One that runs into a quote, like the type
+    /// name of `bigint'1'`, is an identifier too, since the prefixed strings were tried first.
+    pub(crate) fn ident(&mut self) -> TokenKind {
         self.eat_while(|c| CharClass::IdentCont.contains(c));
-        if matches!(first_char, 'e' | 'E' | 'b' | 'B' | 'x' | 'X' | 'u' | 'U')
-            && matches!(self.first(), '#' | '"' | '\'')
-        {
-            TokenKind::UnknownPrefix
-        } else {
-            TokenKind::Ident
-        }
+        TokenKind::Ident
     }
 
     /// Eats what follows a `$`: a dollar-quoted string, a positional parameter like `$1`, or a
