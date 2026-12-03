@@ -21,8 +21,9 @@ tracing.workspace        = true
 pgls_pretty_print = { workspace = true, optional = true }
 
 [dev-dependencies]
-criterion.workspace = true
-ntest               = "0.9.3"
+criterion.workspace     = true
+ntest                   = "0.9.3"
+pgls_statement_splitter = { workspace = true, features = ["testing"] }
 
 [features]
 # `SplitResult::parser_difference` and `SplitResult::missed_cut`, for tests that compare the

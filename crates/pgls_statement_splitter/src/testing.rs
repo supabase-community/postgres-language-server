@@ -95,8 +95,9 @@ impl SplitResult {
     ///
     /// This is exact: a statement keyword where every reading cuts can only continue a statement
     /// that doesn't parse. It says nothing about text with no such reading, e.g. a half-written
-    /// statement, where where to cut is recovery policy. Its counterpart for text that parses as a
-    /// whole, which has a reading without any cut, is [`SplitResult::parser_difference`].
+    /// statement, or one that only an action of `gram.y` rejects, where where to cut is recovery
+    /// policy. Its counterpart for text that parses as a whole, which has a reading without any
+    /// cut, is [`SplitResult::parser_difference`].
     pub fn missed_cut(&self, sql: &str) -> Option<TextSize> {
         if !self.copy_data.is_empty() {
             return None;
@@ -118,39 +119,48 @@ impl SplitResult {
     /// and a reading that hits a syntax error ends. Readings in the same parser state go on
     /// alike, so they merge, keeping the cuts they share. Cost: O(tokens × readings), at most
     /// [`READINGS_MAX`] readings.
+    ///
+    /// [`LrParser`] doesn't run the actions of `gram.y`, so it accepts statements that one of them
+    /// rejects, like the role option `_` in `ALTER USER u _`. The cuts are certain only if
+    /// Postgres' parser accepts the statements of one of the readings, actions included; then
+    /// every reading it accepts is among the readings and has the cuts.
     fn certain_cuts(sql: &str) -> Vec<TextSize> {
         let Some(tokens) = LrParser::tokens(sql) else {
             return Vec::new();
         };
-        // The readings, each with the cuts that all of its ways to its state share, by token.
-        let mut readings: Vec<(LrParser, Vec<usize>)> = vec![(LrParser::new(), Vec::new())];
+        // The readings, each with the cuts that all of its ways to its state share, and the cuts
+        // of one of these ways, by token.
+        let mut readings: Vec<(LrParser, Vec<usize>, Vec<usize>)> =
+            vec![(LrParser::new(), Vec::new(), Vec::new())];
         let mut previous = None;
         for (index, &(token, _)) in tokens.iter().enumerate() {
-            let mut cut: Option<Vec<usize>> = None;
+            let mut cut: Option<(Vec<usize>, Vec<usize>)> = None;
             if previous.is_some_and(|previous| previous != Token::Ascii59)
                 && STATEMENT_START_TOKENS.contains(&token)
             {
-                for (parser, cuts) in &readings {
+                for (parser, cuts, way) in &readings {
                     if parser.can_end() {
-                        let shared = cut.get_or_insert_with(|| cuts.clone());
+                        let (shared, _) = cut.get_or_insert_with(|| (cuts.clone(), way.clone()));
                         shared.retain(|cut| cuts.binary_search(cut).is_ok());
                     }
                 }
             }
             previous = Some(token);
-            readings.retain_mut(|(parser, _)| parser.push(token));
-            if let Some(mut cuts) = cut {
+            readings.retain_mut(|(parser, _, _)| parser.push(token));
+            if let Some((mut cuts, mut way)) = cut {
                 let mut parser = LrParser::new();
                 if parser.push(token) {
                     cuts.push(index);
-                    readings.push((parser, cuts));
+                    way.push(index);
+                    readings.push((parser, cuts, way));
                 }
             }
-            let mut merged: Vec<(LrParser, Vec<usize>)> = Vec::with_capacity(readings.len());
-            for (parser, cuts) in readings {
-                match merged.iter_mut().find(|(other, _)| *other == parser) {
-                    Some((_, shared)) => shared.retain(|cut| cuts.binary_search(cut).is_ok()),
-                    None => merged.push((parser, cuts)),
+            let mut merged: Vec<(LrParser, Vec<usize>, Vec<usize>)> =
+                Vec::with_capacity(readings.len());
+            for (parser, cuts, way) in readings {
+                match merged.iter_mut().find(|(other, _, _)| *other == parser) {
+                    Some((_, shared, _)) => shared.retain(|cut| cuts.binary_search(cut).is_ok()),
+                    None => merged.push((parser, cuts, way)),
                 }
             }
             readings = merged;
@@ -161,17 +171,57 @@ impl SplitResult {
                 return Vec::new();
             }
         }
+        let start = |index: usize| Some(tokens.get(index)?.1.start());
+        // Whether Postgres' parser accepts the statements of a way that cuts before the tokens
+        // `way`.
+        let accepted = |way: &[usize]| {
+            let mut from = TextSize::from(0);
+            way.iter()
+                .filter_map(|&index| start(index))
+                .chain(std::iter::once(TextSize::of(sql)))
+                .all(|to| {
+                    let statements = sql.get(usize::from(from)..usize::from(to));
+                    from = to;
+                    statements.is_some_and(|statements| pgls_query::parse(statements).is_ok())
+                })
+        };
         let mut certain: Option<Vec<usize>> = None;
-        for (parser, cuts) in &readings {
+        let mut parsed = false;
+        for (parser, cuts, way) in &readings {
             if parser.can_end() {
                 let shared = certain.get_or_insert_with(|| cuts.clone());
                 shared.retain(|cut| cuts.binary_search(cut).is_ok());
+                parsed = parsed || accepted(way);
             }
+        }
+        if !parsed {
+            return Vec::new();
         }
         certain
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|index| Some(tokens.get(index)?.1.start()))
+            .filter_map(start)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pgls_text_size::TextSize;
+
+    use crate::{SplitResult, split};
+
+    /// `ALTER USER u _` only fails in an action of `gram.y`, which rejects the role option `_`,
+    /// so no reading of `SELECT ALTER USER u _` parses and no cut is certain. With a role option
+    /// Postgres knows, the cut before `ALTER` is. Found by the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn no_certain_cut_before_a_statement_an_action_rejects() {
+        assert_eq!(
+            SplitResult::certain_cuts("SELECT ALTER USER u LOGIN"),
+            [TextSize::from(7)]
+        );
+        assert_eq!(SplitResult::certain_cuts("SELECT ALTER USER u _"), []);
+        let sql = "SELECT ALTER USER E _";
+        assert_eq!(split(sql).missed_cut(sql), None);
     }
 }
