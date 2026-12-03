@@ -11,6 +11,7 @@ You have to pick the correct binary for your platform. The following table shoul
 | x86_64 | Linux | `postgres-language-server_x86_64-unknown-linux-gnu` |
 | x86_64 | Linux (musl) | `postgres-language-server_x86_64-unknown-linux-musl` |
 | aarch64 | Linux | `postgres-language-server_aarch64-unknown-linux-gnu` |
+| aarch64 | Linux (musl) | `postgres-language-server_aarch64-unknown-linux-musl` |
 | x86_64 | macOS | `postgres-language-server_x86_64-apple-darwin` |
 | aarch64 (M1/M2) | macOS | `postgres-language-server_aarch64-apple-darwin` |
 | x86_64 | Windows | `postgres-language-server_x86_64-pc-windows-msvc.exe` |
