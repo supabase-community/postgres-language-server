@@ -42,7 +42,7 @@ fn requested_kinds(params: &ls_types::CodeActionParams) -> Option<&[ls_types::Co
         .filter(|kinds| !kinds.is_empty())
 }
 
-#[tracing::instrument(level = "debug", skip(session), err)]
+#[tracing::instrument(level = "debug", skip(session, doc), err)]
 pub(crate) fn pull_actions(
     session: &Session,
     doc: &Document,
