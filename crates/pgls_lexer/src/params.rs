@@ -59,6 +59,14 @@ pub struct NamedParameterConversion {
     pub restorable: bool,
 }
 
+impl NamedParameterConversion {
+    /// Whether the parameter `$number` of the converted text replaces a named parameter, like
+    /// `:id`, and isn't written as such.
+    pub fn replaces_value(&self, number: i32) -> bool {
+        usize::try_from(number).is_ok_and(|index| self.value_replacements.contains_key(&index))
+    }
+}
+
 /// Converts named parameters in a SQL query string to parser-compatible placeholders.
 ///
 /// Replacements preserve the source byte length so parser diagnostics can be mapped directly

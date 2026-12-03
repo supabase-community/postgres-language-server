@@ -342,5 +342,90 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let candidates = layout.proto.into_iter().collect::<Vec<_>>();
     maybe_generate_prost(&candidates, &src_dir, &out_dir)?;
 
+    if env::var_os("CARGO_FEATURE_TESTING").is_some() {
+        write_grammar_tables(&manifest_dir, &out_dir)?;
+    }
+
+    Ok(())
+}
+
+/// The arrays of Bison's parse tables in `gram.c` that `LrParser` runs, and the type of their
+/// elements in Rust.
+const GRAMMAR_ARRAYS: &[(&str, &str)] = &[
+    ("yytranslate", "u16"),
+    ("yyr1", "u16"),
+    ("yyr2", "u8"),
+    ("yydefact", "u16"),
+    ("yydefgoto", "i16"),
+    ("yypact", "i32"),
+    ("yypgoto", "i16"),
+    ("yytable", "i16"),
+    ("yycheck", "i16"),
+];
+
+/// The constants of `gram.c` that `LrParser` needs besides the arrays.
+const GRAMMAR_DEFINES: &[&str] = &[
+    "YYFINAL",
+    "YYNTOKENS",
+    "YYUNDEFTOK",
+    "YYMAXUTOK",
+    "YYPACT_NINF",
+    "YYTABLE_NINF",
+    "YYMAXDEPTH",
+];
+
+/// Writes the parse tables of Postgres' grammar from the `gram.c` of the libpg_query submodule,
+/// for `LrParser` behind the `testing` feature. Bison 2.3 writes each array as `static const
+/// <type> <name>[] = { 1, 2, ... };` and each constant as `#define NAME value`.
+fn write_grammar_tables(
+    manifest_dir: &Path,
+    out_dir: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let gram_path = manifest_dir
+        .join("vendor/libpg_query/src/postgres/src_backend_parser_gram.c")
+        .canonicalize()
+        .map_err(|error| {
+            format!("gram.c not found ({error}). Run: git submodule update --init --recursive")
+        })?;
+    println!("cargo:rerun-if-changed={}", gram_path.display());
+    // A Windows checkout may have `\r\n` line ends, which the searches below don't expect.
+    let gram = std::fs::read_to_string(&gram_path)?.replace("\r\n", "\n");
+
+    let mut out = String::from("// The parse tables of `gram.c`, written by `build.rs`.\n");
+    for name in GRAMMAR_DEFINES {
+        let value = gram
+            .lines()
+            .find_map(|line| {
+                let mut words = line.trim_start_matches(['#', ' ']).split_whitespace();
+                (words.next() == Some("define") && words.next() == Some(*name))
+                    .then(|| words.next())
+                    .flatten()
+            })
+            .ok_or_else(|| format!("no `#define {name}` in gram.c"))?;
+        let value: i32 = value.parse()?;
+        out.push_str(&format!("pub(super) const {name}: i32 = {value};\n"));
+    }
+    for (name, rust_type) in GRAMMAR_ARRAYS {
+        let start = gram
+            .find(&format!(" {name}[] =\n"))
+            .ok_or_else(|| format!("no array {name} in gram.c"))?;
+        let body = gram[start..]
+            .split_once('{')
+            .and_then(|(_, rest)| rest.split_once("};"))
+            .map(|(body, _)| body)
+            .ok_or_else(|| format!("the array {name} in gram.c has no body"))?;
+        let values = body
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>();
+        out.push_str(&format!(
+            "pub(super) static {}: [{rust_type}; {}] = [{}];\n",
+            name.to_uppercase(),
+            values.len(),
+            values.join(",")
+        ));
+    }
+    std::fs::write(out_dir.join("grammar_tables.rs"), out)?;
     Ok(())
 }

@@ -23,20 +23,7 @@ const LINE_WIDTHS: [usize; 2] = [80, 100];
 
 #[test]
 fn formatting_preserves_every_statement_that_parses() {
-    let parser_major = pgls_query::parse("select 1")
-        .expect("parse select 1")
-        .protobuf
-        .version as u32
-        / 10000;
-    // Newer versions may have syntax the parser doesn't know yet.
-    let files = pgls_postgres_regress::versions()
-        .into_iter()
-        .filter(|x| x.major <= parser_major)
-        .flat_map(|version| {
-            let major = version.major;
-            version.files().into_iter().map(move |file| (major, file))
-        })
-        .collect::<Vec<_>>();
+    let files = common::regress_files();
     let results = files
         .par_iter()
         .flat_map_iter(|(major, file)| {

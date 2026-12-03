@@ -98,8 +98,6 @@ pub enum TokenKind {
     OpenParen,
     /// `,`
     Comma,
-    /// Error case that we need to report later on.
-    UnknownPrefix,
     /// Positional Parameter, e.g., `$1`
     ///
     /// see: <https://www.postgresql.org/docs/16/sql-expressions.html#SQL-EXPRESSIONS-PARAMETERS-POSITIONAL>
