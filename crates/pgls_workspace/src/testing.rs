@@ -95,8 +95,9 @@ impl TemplateFormat {
     ///
     /// Where the rendered text doesn't parse but does with its named parameters converted, like
     /// `:name` of psql, the statements of the converted texts are compared, which checks that the
-    /// formatter put the parameters back where they were. A text that renders to SQL that
-    /// parses, but isn't checked, returns why.
+    /// formatter put the parameters back where they were, and so are the parameters that
+    /// libpg_query reads as typed literals, like `at :x`. A text that renders to SQL that parses,
+    /// but isn't checked, returns why.
     pub fn changed_program(
         &self,
         sql: &str,
@@ -144,8 +145,28 @@ impl TemplateFormat {
             }
         }
         let formatted = self.format(sql, range);
-        let actual = NormalizedStatements::of(&program(&self.template.render(&formatted)));
-        Ok((actual.as_ref() != Some(&expected)).then_some(formatted))
+        let rendered_formatted = self.template.render(&formatted);
+        let actual = NormalizedStatements::of(&program(&rendered_formatted));
+        // libpg_query reads a named parameter after a type name, like psql's `at :x`, as the
+        // typed literal `at $1`, which has the tree of `cast(:x as at)`. To psql, it is the value
+        // of the variable after `at`, like an alias, so the formatter must keep it.
+        let literal_placeholders = |text: &str| {
+            if !converted {
+                return 0;
+            }
+            let conversion = pgls_lexer::convert_to_positional_params_with_metadata(text);
+            pgls_query::parse(&conversion.sql).map_or(0, |parsed| {
+                parsed
+                    .stmts()
+                    .iter()
+                    .flat_map(|stmt| stmt.literal_parameters())
+                    .filter(|param| conversion.replaces_value(param.number))
+                    .count()
+            })
+        };
+        let changed = actual.as_ref() != Some(&expected)
+            || literal_placeholders(&rendered) != literal_placeholders(&rendered_formatted);
+        Ok(changed.then_some(formatted))
     }
 
     /// `sql` formatted as a file of the template, or only the statements in `range`.
@@ -185,5 +206,40 @@ mod tests {
             Err(UncheckedProgram::ParameterAfterDollar)
         );
         assert_eq!(format.changed_program("select :b, $1", None), Ok(None));
+    }
+
+    /// libpg_query reads `at $1` as the typed literal `at '...'`, but to the host `U%d` is the
+    /// alias of the column `at`, also with a `$P` after it, which only parses converted. Found by
+    /// the `formatter_roundtrip` fuzz target.
+    #[test]
+    fn a_directive_after_a_type_name_keyword_is_not_a_typed_literal() {
+        let format = TemplateFormat::new(Template::GoPrintf);
+        for sql in [
+            "DELETE FROM o\nRETURNING at U%d,$P",
+            "select at U%s,$P",
+            "select at U%d",
+        ] {
+            assert_eq!(format.changed_program(sql, None), Ok(None), "{sql}");
+            assert_eq!(format.format(sql, None), sql, "{sql}");
+        }
+    }
+
+    /// libpg_query reads `at :x` as the typed literal `at $1`, but psql writes the value of `x`
+    /// there, like the alias of `at foo`. A string, `:'x'`, is a typed literal.
+    #[test]
+    fn a_psql_variable_after_a_type_name_is_not_a_typed_literal() {
+        let format = TemplateFormat::new(Template::None);
+        for sql in [
+            "select at :x from t",
+            "select a :x, :y from t",
+            "select timestamp :x",
+        ] {
+            assert_eq!(format.changed_program(sql, None), Ok(None), "{sql}");
+            assert_eq!(format.format(sql, None), sql, "{sql}");
+        }
+        assert_eq!(
+            format.format("select at :'x' from t", None),
+            "select cast(:'x' as at) from t;"
+        );
     }
 }
