@@ -114,7 +114,9 @@ impl SplitResult {
         self.bare_label_cuts(sql)
             .chain(std::iter::once(TextSize::of(sql)))
             .flat_map(|to| {
-                let part = sql.get(usize::from(from)..usize::from(to)).unwrap_or_default();
+                let part = sql
+                    .get(usize::from(from)..usize::from(to))
+                    .unwrap_or_default();
                 let offset = from;
                 from = to;
                 Self::certain_cuts(part)
@@ -250,7 +252,10 @@ mod tests {
     /// cut before the last `SELECT`. Found by the `splitter_vs_parser` fuzz target.
     #[test]
     fn readings_after_a_bare_label_cut() {
-        for sql in ["SELECT g\nSELECT,I ALL\nSELECT", "SELECT-S SELECT,d ALL SELECT"] {
+        for sql in [
+            "SELECT g\nSELECT,I ALL\nSELECT",
+            "SELECT-S SELECT,d ALL SELECT",
+        ] {
             assert_eq!(SplitResult::certain_cuts(sql).len(), 1, "{sql:?}");
             assert_eq!(split(sql).missed_cut(sql), None, "{sql:?}");
         }
