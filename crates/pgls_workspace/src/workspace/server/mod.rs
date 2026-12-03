@@ -3,6 +3,8 @@ use std::{panic::RefUnwindSafe, path::Path, sync::Arc, time::Duration};
 use std::{path::PathBuf, sync::atomic::Ordering, time::Instant};
 
 #[cfg(feature = "db")]
+use crate::diagnostics::DatabaseConnectionError;
+#[cfg(feature = "db")]
 use crate::features::code_actions::execute_statement::{
     execution,
     running::{RUNNING_STATEMENTS_MAX, RunningStatements},
@@ -15,7 +17,9 @@ use analysis::AnalysisRequest;
 #[cfg(feature = "db")]
 use analysis::DocumentAnalysis;
 #[cfg(feature = "db")]
-use connection_manager::ConnectionManager;
+use catalogs::{CatalogError, CatalogStatus, LoadId};
+#[cfg(feature = "db")]
+use database::Database;
 use document::Document;
 use document_cache::{CacheBudget, CacheKey};
 pub use document_cache::{DOCUMENT_CACHE_ENTRIES_MAX, DocumentCacheStats};
@@ -25,12 +29,12 @@ use document_cache::{DatabaseDiagnostics, DatabaseResults, StatementDatabaseResu
 use futures::{StreamExt, TryStreamExt, stream};
 use parking_lot::Mutex;
 #[cfg(feature = "db")]
+use parking_lot::{Condvar, MutexGuard};
+#[cfg(feature = "db")]
 use pgls_analyse::AnalysisFilter;
 use pgls_catalog::CatalogBase;
 #[cfg(feature = "db")]
 use pgls_lexer::convert_to_positional_params_with_metadata;
-#[cfg(feature = "db")]
-use runtime::WorkspaceRuntime;
 #[cfg(feature = "db")]
 use sqlx::PgPool;
 
@@ -47,7 +51,6 @@ use pgls_text_size::{TextRange, TextSize};
 #[cfg(feature = "db")]
 use pgls_typecheck::TypecheckParams;
 use pgls_workspace_macros::ignored_path;
-use snapshot_manager::SnapshotManager;
 use tracing::{debug, info};
 
 use crate::{
@@ -70,8 +73,6 @@ use crate::{
     settings::{Settings, WorkspaceSettings},
 };
 
-#[cfg(feature = "db")]
-use super::SchemaCacheScope;
 use super::{
     FindProjectParams, GetFileContentParams, InvalidateSchemaCacheParams, IsPathIgnoredParams,
     OpenFileParams, ProjectKey, RegisterProjectFolderParams, ServerInfo,
@@ -93,35 +94,41 @@ mod connection_key;
 use crate::settings::DatabaseSettings;
 #[cfg(feature = "db")]
 use connection_key::ConnectionKey;
+mod catalogs;
 #[cfg(feature = "db")]
-mod connection_manager;
+mod database;
 #[cfg(feature = "db")]
-pub(crate) use connection_manager::DatabasePools;
+pub(crate) use database::DatabasePools;
 pub(crate) mod document;
 mod document_cache;
 mod formatting;
 #[cfg(feature = "db")]
-mod last_used;
-#[cfg(feature = "db")]
 mod pgpass;
 #[cfg(feature = "db")]
 mod runtime;
-mod snapshot_manager;
 mod sql_function;
 mod state;
 mod statement_identifier;
 mod walk;
 
-use state::{FileSnapshot, WorkspaceState};
+use state::{Effect, Event, FileSnapshot, WorkspaceState};
+
+/// How long a request waits for the catalog that another request loads, in connection timeouts
+/// of its settings. A load's connections time out after one; its queries take a fraction of that
+/// on a reachable database.
+#[cfg(feature = "db")]
+const CATALOG_WAIT_CONNECTION_TIMEOUTS_MAX: u32 = 2;
 
 pub struct WorkspaceServer {
-    /// The settings and the open documents. Every change holds the lock for the whole change;
-    /// requests take a [`FileSnapshot`] under it and work without it, so that an edit doesn't
-    /// wait for them.
+    /// The settings, the open documents and the catalogs. Every change holds the lock for the
+    /// whole change; requests take a [`FileSnapshot`] under it and work without it, so that an
+    /// edit doesn't wait for them. The workspace is the shell around it: it steps what it learns
+    /// into it, and does its [`Effect`]s.
     state: Mutex<WorkspaceState>,
 
-    /// The database snapshots, loaded from a database connection or from JSON
-    snapshot: SnapshotManager,
+    /// Notified whenever a catalog load returned, for the requests that wait for it.
+    #[cfg(feature = "db")]
+    catalog_loaded: Condvar,
 
     /// The indexed database snapshot the catalog starts from
     catalog_base: Mutex<Option<Arc<CatalogBase>>>,
@@ -130,16 +137,13 @@ pub struct WorkspaceServer {
     /// [`DOCUMENT_CACHE_ENTRIES_MAX`].
     document_caches: CacheBudget<PgLSPath>,
 
+    /// The pools and the runtime of the database queries
     #[cfg(feature = "db")]
-    connection: ConnectionManager,
+    database: Database,
 
     /// When the workspace started, see [`WorkspaceServer::now`].
     #[cfg(feature = "db")]
     started: Instant,
-
-    /// Where the database queries run
-    #[cfg(feature = "db")]
-    runtime: Arc<WorkspaceRuntime>,
 
     /// The statements that are being executed, to cancel them
     #[cfg(feature = "db")]
@@ -177,15 +181,13 @@ impl WorkspaceServer {
     /// snapshot that failed. Tests set it short.
     #[cfg(feature = "db")]
     pub fn with_backoff(backoff: BackoffDurations) -> Self {
-        let runtime = Arc::new(WorkspaceRuntime::default());
         Self {
-            state: Mutex::default(),
-            snapshot: SnapshotManager::new(backoff),
+            state: Mutex::new(WorkspaceState::with_backoff(backoff)),
+            catalog_loaded: Condvar::new(),
             catalog_base: Mutex::default(),
             document_caches: CacheBudget::new(DOCUMENT_CACHE_ENTRIES_MAX),
-            connection: ConnectionManager::new(backoff),
+            database: Database::default(),
             started: Instant::now(),
-            runtime,
             running_statements: RunningStatements::default(),
             #[cfg(test)]
             walked_statements: Default::default(),
@@ -197,7 +199,6 @@ impl WorkspaceServer {
     pub fn new() -> Self {
         Self {
             state: Mutex::default(),
-            snapshot: SnapshotManager::new(),
             catalog_base: Mutex::default(),
             document_caches: CacheBudget::new(DOCUMENT_CACHE_ENTRIES_MAX),
             #[cfg(test)]
@@ -206,8 +207,8 @@ impl WorkspaceServer {
     }
 
     /// The time since the workspace started. It's the only place the workspace reads the clock:
-    /// once when a request comes in and once when a database operation returns, and the backoffs
-    /// and idle sweeps of the connections and snapshots take it as an argument.
+    /// once when a request comes in and once when a database operation returns, and the state
+    /// takes it as an argument.
     #[cfg(feature = "db")]
     fn now(&self) -> Duration {
         self.started.elapsed()
@@ -298,31 +299,246 @@ impl WorkspaceServer {
     /// if it is reachable or a snapshot was loaded from JSON.
     fn database_snapshot(&self, settings: &Settings, now: Duration) -> Option<Arc<Snapshot>> {
         #[cfg(feature = "db")]
-        let snapshot = self
-            .with_pool(&settings.db, now, |pool| self.load_snapshot(pool, now))
-            .and_then(Result::ok);
+        let snapshot = self.catalog(&settings.db, now).and_then(Result::ok);
 
         #[cfg(not(feature = "db"))]
         let snapshot = {
             let _ = (settings, now);
-            self.snapshot.get()
+            self.get_schema()
         };
 
         snapshot
     }
 
-    /// The snapshot of the database of `pool` for a request that came in at `now`, loaded on the
-    /// workspace's runtime unless it is cached.
+    /// Steps `event` at `now` into the locked `state`, and does its effects, see [`Self::run`].
     #[cfg(feature = "db")]
-    fn load_snapshot(&self, pool: &PgPool, now: Duration) -> Result<Arc<Snapshot>, WorkspaceError> {
-        self.snapshot.load(pool, now, || {
-            let pool = pool.clone();
-            let loaded = self
-                .runtime
-                .run(async move { Snapshot::load(&pool).await })
-                .and_then(|loaded| loaded.map_err(WorkspaceError::from));
-            (loaded, self.now())
-        })
+    fn step(
+        &self,
+        state: &mut WorkspaceState,
+        now: Duration,
+        event: Event,
+    ) -> Option<(ConnectionKey, LoadId)> {
+        let mut effects = Vec::new();
+        state.step(now, event, &mut effects);
+        self.run(effects)
+    }
+
+    #[cfg(not(feature = "db"))]
+    fn step(&self, state: &mut WorkspaceState, now: Duration, event: Event) {
+        let mut effects = Vec::new();
+        state.step(now, event, &mut effects);
+        self.run(effects);
+    }
+
+    /// Does the effects of a step while the state is still locked. A [`Effect::DropConnection`]
+    /// closes the pools then, which doesn't wait for anything, so that no request takes the pools
+    /// of a connection the state dropped. A [`Effect::LoadCatalog`] is returned, for the request
+    /// that stepped it to load without the lock.
+    #[cfg(feature = "db")]
+    fn run(&self, effects: Vec<Effect>) -> Option<(ConnectionKey, LoadId)> {
+        let mut load = None;
+        for effect in effects {
+            match effect {
+                Effect::DropConnection { key } => self.database.drop_connection(&key),
+                Effect::LoadCatalog { key, load: id } => load = Some((key, id)),
+            }
+        }
+        load
+    }
+
+    /// Without a database there are no effects.
+    #[cfg(not(feature = "db"))]
+    fn run(&self, effects: Vec<Effect>) {
+        if let Some(effect) = effects.into_iter().next() {
+            match effect {}
+        }
+    }
+
+    /// Locks the state, after stepping [`Event::Timer`] if one of its deadlines passed at `now`.
+    /// There is no timer thread: the deadlines are checked when a request uses a database.
+    #[cfg(feature = "db")]
+    fn lock_state(&self, now: Duration) -> MutexGuard<'_, WorkspaceState> {
+        let mut state = self.state.lock();
+        if state
+            .next_deadline()
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.step(&mut state, now, Event::Timer);
+        }
+        state
+    }
+
+    /// The catalog of the database of `settings` for a request that came in at `now`. `None` if
+    /// connections are disabled or the connection failed recently.
+    ///
+    /// Only one request loads the catalog of a connection: the others wait for it, at most
+    /// [`CATALOG_WAIT_CONNECTION_TIMEOUTS_MAX`] connection timeouts.
+    #[cfg(feature = "db")]
+    fn catalog(
+        &self,
+        settings: &DatabaseSettings,
+        now: Duration,
+    ) -> Option<Result<Arc<Snapshot>, WorkspaceError>> {
+        self.catalog_or_backoff(settings, now, false)
+    }
+
+    /// Like [`Self::catalog`], but returns the error of a connection that failed recently instead
+    /// of skipping it during the backoff.
+    #[cfg(feature = "db")]
+    fn try_catalog(
+        &self,
+        settings: &DatabaseSettings,
+        now: Duration,
+    ) -> Option<Result<Arc<Snapshot>, WorkspaceError>> {
+        self.catalog_or_backoff(settings, now, true)
+    }
+
+    #[cfg(feature = "db")]
+    fn catalog_or_backoff(
+        &self,
+        settings: &DatabaseSettings,
+        now: Duration,
+        report_backoff: bool,
+    ) -> Option<Result<Arc<Snapshot>, WorkspaceError>> {
+        if !settings.enable_connection {
+            tracing::info!("Database connection disabled.");
+            return None;
+        }
+        let key = ConnectionKey::from(settings);
+        let fingerprint = ConnectionKey::fingerprint(settings);
+        let wait_max = settings
+            .conn_timeout_secs
+            .saturating_mul(CATALOG_WAIT_CONNECTION_TIMEOUTS_MAX);
+        // The wait is bounded on the clock, but decides nothing in the state.
+        let waiting_since = Instant::now();
+
+        let mut state = self.lock_state(now);
+        loop {
+            let connect = Event::Connect {
+                key: key.clone(),
+                fingerprint,
+                catalog: true,
+            };
+            let load = self.step(&mut state, now, connect);
+            match state.catalog(&key, now) {
+                CatalogStatus::Unavailable(error) => {
+                    return report_backoff
+                        .then_some(Err(WorkspaceError::DatabaseConnectionError(error)));
+                }
+                CatalogStatus::Loaded(catalog) => return Some(Ok(catalog)),
+                CatalogStatus::Failed(error) => {
+                    return Some(Err(WorkspaceError::DatabaseConnectionError(error)));
+                }
+                CatalogStatus::Loading => {}
+            }
+            if let Some((key, load)) = load {
+                drop(state);
+                return self.load_catalog(settings, key, fingerprint, load);
+            }
+
+            // Another request loads it.
+            let remaining = wait_max.saturating_sub(waiting_since.elapsed());
+            if remaining.is_zero()
+                || self
+                    .catalog_loaded
+                    .wait_for(&mut state, remaining)
+                    .timed_out()
+            {
+                tracing::warn!(
+                    "Waited {wait_max:?} for another request to load the catalog of {}:{}/{}",
+                    key.host,
+                    key.port,
+                    key.database
+                );
+                return Some(Err(WorkspaceError::DatabaseConnectionError(
+                    DatabaseConnectionError {
+                        message: "The database schema is still loading.".to_string(),
+                        code: None,
+                        connection_failure: false,
+                    },
+                )));
+            }
+        }
+    }
+
+    /// Does the [`Effect::LoadCatalog`] `load` that a request for the database of `settings`
+    /// stepped, steps its result, and wakes the requests that wait for it. The request that loaded
+    /// it gets what it loaded, also if the state doesn't install it.
+    #[cfg(feature = "db")]
+    fn load_catalog(
+        &self,
+        settings: &DatabaseSettings,
+        key: ConnectionKey,
+        fingerprint: u64,
+        load: LoadId,
+    ) -> Option<Result<Arc<Snapshot>, WorkspaceError>> {
+        let loaded = self
+            .database
+            .pools(settings)
+            .map(|pools| pools.map(|pools| self.database.load_catalog(&pools).map(Arc::new)));
+        let loaded = match loaded {
+            Ok(Some(loaded)) => Some(loaded),
+            Ok(None) => None,
+            Err(err) => Some(Err(err)),
+        };
+
+        let result = match &loaded {
+            Some(Ok(catalog)) => Ok(Arc::clone(catalog)),
+            Some(Err(WorkspaceError::DatabaseConnectionError(error)))
+                if !error.connection_failure =>
+            {
+                Err(CatalogError::Query(error.clone()))
+            }
+            _ => Err(CatalogError::Unavailable),
+        };
+        // A connection fails when its timeout ends, which can be after the first backoff, so the
+        // backoffs start when the load returned.
+        let now = self.now();
+        let mut state = self.state.lock();
+        self.step(
+            &mut state,
+            now,
+            Event::CatalogLoaded {
+                key: key.clone(),
+                load,
+                result,
+            },
+        );
+        if let Some(loaded) = &loaded {
+            self.record_result(&mut state, now, key, fingerprint, loaded);
+        }
+        drop(state);
+        self.catalog_loaded.notify_all();
+        loaded
+    }
+
+    /// Steps the result of an operation on the connection of `key` with the settings of
+    /// `fingerprint` that returned at `now`: a connection failure holds back the next connection
+    /// attempt, a success ends that.
+    #[cfg(feature = "db")]
+    fn record_result<T>(
+        &self,
+        state: &mut WorkspaceState,
+        now: Duration,
+        key: ConnectionKey,
+        fingerprint: u64,
+        result: &Result<T, WorkspaceError>,
+    ) {
+        let result = match result {
+            Ok(_) => Ok(()),
+            Err(WorkspaceError::DatabaseConnectionError(error)) => Err(error.clone()),
+            // Not a result of the database, e.g. the runtime didn't start.
+            Err(_) => return,
+        };
+        self.step(
+            state,
+            now,
+            Event::ConnectionResult {
+                key,
+                fingerprint,
+                result,
+            },
+        );
     }
 
     /// Runs `operation` with the pool of the database in `settings` for a request that came in
@@ -345,30 +561,41 @@ impl WorkspaceServer {
         now: Duration,
         operation: impl FnOnce(&DatabasePools) -> Result<T, WorkspaceError>,
     ) -> Option<Result<T, WorkspaceError>> {
-        let pools = self.connection.get_pools(settings, now)?;
-        let result = operation(&pools);
-        // A connection fails when its timeout ends, which can be after the first backoff, so the
-        // backoff starts when the operation returned.
-        self.connection.record_result(settings, self.now(), &result);
-        Some(result)
-    }
-
-    /// Like [`Self::with_pool`], but returns the error of a connection that failed recently
-    /// instead of skipping it during the backoff.
-    #[cfg(feature = "db")]
-    fn try_with_pool<T>(
-        &self,
-        settings: &DatabaseSettings,
-        now: Duration,
-        operation: impl FnOnce(&PgPool) -> Result<T, WorkspaceError>,
-    ) -> Option<Result<T, WorkspaceError>> {
-        if settings.enable_connection
-            && let Some(error) = self.connection.failure_in_backoff(settings, now)
+        if !settings.enable_connection {
+            tracing::info!("Database connection disabled.");
+            return None;
+        }
+        let key = ConnectionKey::from(settings);
+        let fingerprint = ConnectionKey::fingerprint(settings);
         {
-            return Some(Err(WorkspaceError::DatabaseConnectionError(error)));
+            let mut state = self.lock_state(now);
+            let connect = Event::Connect {
+                key: key.clone(),
+                fingerprint,
+                catalog: false,
+            };
+            self.step(&mut state, now, connect);
+            if let CatalogStatus::Unavailable(_) = state.catalog(&key, now) {
+                return None;
+            }
         }
 
-        self.with_pool(settings, now, operation)
+        let result = match self.database.pools(settings) {
+            Ok(Some(pools)) => operation(&pools),
+            Ok(None) => return None,
+            Err(err) => Err(err),
+        };
+        // A connection fails when its timeout ends, which can be after the first backoff, so the
+        // backoff starts when the operation returned.
+        let returned_at = self.now();
+        self.record_result(
+            &mut self.state.lock(),
+            returned_at,
+            key,
+            fingerprint,
+            &result,
+        );
+        Some(result)
     }
 
     /// What the caches of `doc` of `project_key` depend on besides its text, when the analysis
@@ -389,12 +616,21 @@ impl WorkspaceServer {
     /// Load schema from JSON string.
     /// This allows setting a database snapshot without a database connection.
     pub fn set_schema_json(&self, json: &str) -> Result<(), WorkspaceError> {
-        self.snapshot.set(json)
+        let schema: Snapshot = serde_json::from_str(json)
+            .map_err(|e| WorkspaceError::runtime(&format!("Invalid schema JSON: {e}")))?;
+        let now = self.now();
+        self.step(
+            &mut self.state.lock(),
+            now,
+            Event::SchemaJson(Some(Arc::new(schema))),
+        );
+        Ok(())
     }
 
     /// Clear the schema.
     pub fn clear_schema(&self) {
-        self.snapshot.clear();
+        let now = self.now();
+        self.step(&mut self.state.lock(), now, Event::SchemaJson(None));
     }
 
     /// Split raw SQL into byte ranges of individual statements.
@@ -404,26 +640,8 @@ impl WorkspaceServer {
 
     /// Get a clone of the current schema.
     pub fn get_schema(&self) -> Option<Arc<Snapshot>> {
-        self.snapshot.get()
+        self.state.lock().schema_json()
     }
-
-    /// Drops the pools, failures and snapshots of the connections that no settings of any project
-    /// use any more, after a configuration changed or a project was removed. Otherwise every
-    /// database a configuration ever pointed at would stay in memory until the server stops.
-    #[cfg(feature = "db")]
-    fn drop_unused_connections(&self) {
-        let used: std::collections::HashSet<ConnectionKey> = self
-            .settings()
-            .every_settings()
-            .filter(|settings| settings.db.enable_connection)
-            .map(|settings| ConnectionKey::from(&settings.db))
-            .collect();
-        self.connection.retain(|key| used.contains(key));
-        self.snapshot.retain(|key| used.contains(key));
-    }
-
-    #[cfg(not(feature = "db"))]
-    fn drop_unused_connections(&self) {}
 
     /// Check whether a file is ignored by the settings of its project that apply to it
     fn is_ignored(&self, project_key: ProjectKey, path: &Path) -> bool {
@@ -461,15 +679,13 @@ impl WorkspaceServer {
         }
 
         #[cfg(feature = "db")]
-        let snapshot = settings.and_then(|settings| {
-            self.with_pool(&settings.db, now, |pool| self.load_snapshot(pool, now))
-                .and_then(Result::ok)
-        });
+        let snapshot =
+            settings.and_then(|settings| self.catalog(&settings.db, now).and_then(Result::ok));
 
         #[cfg(not(feature = "db"))]
         let snapshot = {
             let _ = now;
-            self.snapshot.get()
+            self.get_schema()
         };
 
         let Some(snapshot) = snapshot else {
@@ -528,10 +744,23 @@ impl WorkspaceServer {
             return Ok(Some(DatabaseDiagnostics::default()));
         }
 
+        let snapshot = match self.catalog(&settings.db, now) {
+            Some(Ok(snapshot)) => snapshot,
+            Some(Err(err)) if !matches!(err, WorkspaceError::DatabaseConnectionError(_)) => {
+                return Err(err);
+            }
+            unavailable => {
+                if let Some(Err(err)) = unavailable {
+                    debug!("Skipping database-backed diagnostics: {err}");
+                }
+                doc.cache()
+                    .set_database_results(DatabaseResults::default(), doc.generation());
+                return Ok(Some(DatabaseDiagnostics::default()));
+            }
+        };
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let db_diagnostics = self.with_pools(&settings.db, now, |pools| {
             let pool = &pools.pool;
-            let snapshot = self.load_snapshot(pool, now)?;
             // plpgsql_check finds the same for an unchanged function with the same snapshot and
             // settings, so the last run's diagnostics are reused.
             let reuse_plpgsql_check = doc
@@ -571,7 +800,8 @@ impl WorkspaceServer {
             let path = path.clone();
             let stopped = Arc::clone(&stop);
 
-            self.runtime
+            self.database
+                .runtime
                 .run_until(
                     async move {
                         stream::iter(input)
@@ -777,17 +1007,20 @@ impl Workspace for WorkspaceServer {
         &self,
         params: UnregisterProjectFolderParams,
     ) -> Result<(), WorkspaceError> {
-        self.state.lock().unregister_project(params.path.as_path());
-        self.drop_unused_connections();
+        let mut effects = Vec::new();
+        let mut state = self.state.lock();
+        state.unregister_project(params.path.as_path(), &mut effects);
+        self.run(effects);
         Ok(())
     }
 
     /// Update the root settings of a project
     #[tracing::instrument(level = "trace", skip(self), err)]
     fn update_settings(&self, params: UpdateSettingsParams) -> Result<(), WorkspaceError> {
-        self.state.lock().update_settings(params)?;
-        self.drop_unused_connections();
-
+        let mut effects = Vec::new();
+        let mut state = self.state.lock();
+        state.update_settings(params, &mut effects)?;
+        self.run(effects);
         Ok(())
     }
 
@@ -796,8 +1029,10 @@ impl Workspace for WorkspaceServer {
         &self,
         params: UpdateNestedSettingsParams,
     ) -> Result<UpdateNestedSettingsResult, WorkspaceError> {
-        let result = self.state.lock().update_nested_settings(params)?;
-        self.drop_unused_connections();
+        let mut effects = Vec::new();
+        let mut state = self.state.lock();
+        let result = state.update_nested_settings(params, &mut effects)?;
+        self.run(effects);
         Ok(result)
     }
 
@@ -1072,19 +1307,13 @@ impl Workspace for WorkspaceServer {
 
         let result = self.with_pools(&db, now, |pools| {
             let statement_pools = pools.clone();
-            let result = self
+            self.database
                 .runtime
                 .run(async move {
                     execution::execute_statement(&statement_pools, &content, options, cancelled)
                         .await
                 })?
-                .map_err(WorkspaceError::from)?;
-
-            // Diagnostics, completions and hover should see the objects the statement created.
-            if result.error.is_none() && execution::may_change_schema(&ast) {
-                self.snapshot.clear_connection(&pools.pool);
-            }
-            Ok(result)
+                .map_err(WorkspaceError::from)
         });
 
         let Some(result) = result else {
@@ -1092,6 +1321,16 @@ impl Workspace for WorkspaceServer {
         };
 
         let mut result = result?;
+        // Diagnostics, completions and hover should see the objects the statement created.
+        if result.error.is_none() && execution::may_change_schema(&ast) {
+            let key = ConnectionKey::from(&db);
+            let now = self.now();
+            self.step(
+                &mut self.state.lock(),
+                now,
+                Event::SchemaMayHaveChanged { key },
+            );
+        }
         if let Some(position) = result
             .error
             .as_mut()
@@ -1131,29 +1370,18 @@ impl Workspace for WorkspaceServer {
         Ok(())
     }
 
-    #[cfg(feature = "db")]
     fn invalidate_schema_cache(
         &self,
         params: InvalidateSchemaCacheParams,
     ) -> Result<(), WorkspaceError> {
-        if params.scope == SchemaCacheScope::All {
-            // Clear all schemas - both db-loaded and json-loaded
-            // DB completions always take precedence when a connection is available,
-            // so clearing the json schema keeps behavior consistent
-            self.snapshot.clear_all();
-        } else {
-            // Every project can have its own database, so clear the schemas of all connections
-            self.snapshot.clear_all_connections();
-        }
-        Ok(())
-    }
-
-    #[cfg(not(feature = "db"))]
-    fn invalidate_schema_cache(
-        &self,
-        _params: InvalidateSchemaCacheParams,
-    ) -> Result<(), WorkspaceError> {
-        self.snapshot.clear_all();
+        let now = self.now();
+        self.step(
+            &mut self.state.lock(),
+            now,
+            Event::InvalidateCatalog {
+                scope: params.scope,
+            },
+        );
         Ok(())
     }
 
@@ -1373,18 +1601,21 @@ impl Workspace for WorkspaceServer {
 
         let categories = params.categories;
         let splinter_config = settings.splinter.to_configuration();
+        let snapshot = match self.catalog(&settings.db, now) {
+            None => {
+                debug!("No database connection available. Skipping database linting.");
+                return Ok(PullDiagnosticsResult::default());
+            }
+            Some(Ok(snapshot)) => Some(snapshot),
+            Some(Err(err @ WorkspaceError::DatabaseConnectionError(_))) => return Err(err),
+            Some(Err(err)) => {
+                debug!("Unable to load the database snapshot for database linting: {err}");
+                None
+            }
+        };
         let Some(database_diagnostics) = self.with_pool(&settings.db, now, |pool| {
-            let snapshot = match self.load_snapshot(pool, now) {
-                Ok(snapshot) => Some(snapshot),
-                Err(err @ WorkspaceError::DatabaseConnectionError(_)) => return Err(err),
-                Err(err) => {
-                    debug!("Unable to load the database snapshot for database linting: {err}");
-                    None
-                }
-            };
-
             let pool = pool.clone();
-            let result = self.runtime.run(async move {
+            let result = self.database.runtime.run(async move {
                 let mut splinter_diagnostics = Vec::new();
                 if splinter_enabled {
                     let filter = AnalysisFilter {
@@ -1517,11 +1748,7 @@ impl Workspace for WorkspaceServer {
             let checks: Vec<_> = connections
                 .iter()
                 .map(|(db, _)| {
-                    scope.spawn(|| {
-                        self.try_with_pool(db, now, |pool| {
-                            self.load_snapshot(pool, now).map(|_| ())
-                        })
-                    })
+                    scope.spawn(|| self.try_catalog(db, now).map(|catalog| catalog.map(|_| ())))
                 })
                 .collect();
             checks
@@ -1597,7 +1824,7 @@ impl Workspace for WorkspaceServer {
         let Some(snapshot) = settings
             .and_then(|settings| {
                 let now = self.now();
-                self.with_pool(&settings.db, now, |pool| self.load_snapshot(pool, now))
+                self.catalog(&settings.db, now)
             })
             .transpose()?
         else {
@@ -1606,7 +1833,7 @@ impl Workspace for WorkspaceServer {
         };
 
         #[cfg(not(feature = "db"))]
-        let Some(snapshot) = self.snapshot.get() else {
+        let Some(snapshot) = self.get_schema() else {
             tracing::debug!("No schema loaded. Skipping completions.");
             return Ok(CompletionsResult::default());
         };
@@ -1660,7 +1887,7 @@ impl Workspace for WorkspaceServer {
         let Some(snapshot) = settings
             .and_then(|settings| {
                 let now = self.now();
-                self.with_pool(&settings.db, now, |pool| self.load_snapshot(pool, now))
+                self.catalog(&settings.db, now)
             })
             .transpose()?
         else {
@@ -1669,7 +1896,7 @@ impl Workspace for WorkspaceServer {
         };
 
         #[cfg(not(feature = "db"))]
-        let Some(snapshot) = self.snapshot.get() else {
+        let Some(snapshot) = self.get_schema() else {
             tracing::debug!("No schema loaded. Skipping hover.");
             return Ok(OnHoverResult::default());
         };
@@ -1733,7 +1960,7 @@ impl Workspace for WorkspaceServer {
         let Some(snapshot) = settings
             .and_then(|settings| {
                 let now = self.now();
-                self.try_with_pool(&settings.db, now, |pool| self.load_snapshot(pool, now))
+                self.try_catalog(&settings.db, now)
             })
             .transpose()?
         else {
@@ -1742,7 +1969,7 @@ impl Workspace for WorkspaceServer {
         };
 
         #[cfg(not(feature = "db"))]
-        let Some(snapshot) = self.snapshot.get() else {
+        let Some(snapshot) = self.get_schema() else {
             tracing::debug!("No schema loaded. Skipping inlay hints.");
             return Ok(PullInlayHintsResult::default());
         };
@@ -1806,7 +2033,7 @@ impl Workspace for WorkspaceServer {
         let Some(snapshot) = settings
             .and_then(|settings| {
                 let now = self.now();
-                self.try_with_pool(&settings.db, now, |pool| self.load_snapshot(pool, now))
+                self.try_catalog(&settings.db, now)
             })
             .transpose()?
         else {
@@ -1815,7 +2042,7 @@ impl Workspace for WorkspaceServer {
         };
 
         #[cfg(not(feature = "db"))]
-        let Some(snapshot) = self.snapshot.get() else {
+        let Some(snapshot) = self.get_schema() else {
             tracing::debug!("No schema loaded. Skipping semantic tokens.");
             return Ok(PullSemanticTokensResult::default());
         };
