@@ -2179,6 +2179,8 @@ VALUES
                 "insert into t values (1)",
             ),
             ("select x.grant", "create table t (a int)"),
+            ("select 1 as on", "select a from t"),
+            ("set search_path = a, on", "update t set a = 1"),
             (
                 "alter text search configuration c add mapping for word with recursive",
                 "select a from t",
