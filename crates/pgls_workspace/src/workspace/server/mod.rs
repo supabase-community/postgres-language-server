@@ -74,10 +74,10 @@ use crate::{
 };
 
 use super::{
-    FindProjectParams, GetFileContentParams, InvalidateSchemaCacheParams, IsPathIgnoredParams,
-    OpenFileParams, ProjectKey, RegisterProjectFolderParams, ServerInfo,
-    UnregisterProjectFolderParams, UpdateNestedSettingsParams, UpdateNestedSettingsResult,
-    UpdateSettingsParams, Workspace,
+    ChangeFileResult, FindProjectParams, GetFileContentParams, InvalidateSchemaCacheParams,
+    IsPathIgnoredParams, OpenFileParams, OpenFileResult, ProjectKey, RegisterProjectFolderParams,
+    ServerInfo, UnregisterProjectFolderParams, UpdateNestedSettingsParams,
+    UpdateNestedSettingsResult, UpdateSettingsParams, Workspace,
 };
 
 pub use statement_identifier::StatementId;
@@ -235,6 +235,7 @@ impl WorkspaceServer {
     }
 
     /// The open document at `path`. The lock is only held to look it up.
+    #[cfg(test)]
     fn document(&self, path: &PgLSPath) -> Result<Arc<Document>, WorkspaceError> {
         self.state
             .lock()
@@ -1054,8 +1055,8 @@ impl Workspace for WorkspaceServer {
     /// Add a new file to the workspace
     #[ignored_path(project=params.project_key, path=&params.path)]
     #[tracing::instrument(level = "info", skip_all, fields(path = params.path.as_path().as_os_str().to_str()), err)]
-    fn open_file(&self, params: OpenFileParams) -> Result<(), WorkspaceError> {
-        let replaced = self.state.lock().open(
+    fn open_file(&self, params: OpenFileParams) -> Result<OpenFileResult, WorkspaceError> {
+        let (generation, replaced) = self.state.lock().open(
             params.project_key,
             params.path.clone(),
             params.content,
@@ -1064,7 +1065,9 @@ impl Workspace for WorkspaceServer {
         self.document_caches.remove(&params.path);
         drop(replaced);
 
-        Ok(())
+        Ok(OpenFileResult {
+            generation: Some(generation),
+        })
     }
 
     /// Remove a file from the workspace
@@ -1087,8 +1090,11 @@ impl Workspace for WorkspaceServer {
         version = params.version
     ), err)]
     #[ignored_path(project=params.project_key, path=&params.path)]
-    fn change_file(&self, params: super::ChangeFileParams) -> Result<(), WorkspaceError> {
-        let stale = self.state.lock().change(
+    fn change_file(
+        &self,
+        params: super::ChangeFileParams,
+    ) -> Result<ChangeFileResult, WorkspaceError> {
+        let (generation, stale) = self.state.lock().change(
             params.project_key,
             &params.path,
             params.content,
@@ -1098,7 +1104,9 @@ impl Workspace for WorkspaceServer {
             stale.drop_in_background();
         }
 
-        Ok(())
+        Ok(ChangeFileResult {
+            generation: Some(generation),
+        })
     }
 
     fn server_info(&self) -> Option<&ServerInfo> {
@@ -1107,7 +1115,8 @@ impl Workspace for WorkspaceServer {
 
     #[ignored_path(project=params.project_key, path=&params.path)]
     fn get_file_content(&self, params: GetFileContentParams) -> Result<String, WorkspaceError> {
-        let document = self.document(&params.path)?;
+        let snapshot = self.state.lock().snapshot(&params.path);
+        let document = snapshot.document(params.generation)?;
         Ok(document.get_document_content().to_string())
     }
 
@@ -1122,7 +1131,7 @@ impl Workspace for WorkspaceServer {
     ) -> Result<CodeActionsResult, WorkspaceError> {
         let now = self.now();
         let snapshot = self.snapshot(params.project_key, &params.path);
-        let document = snapshot.document()?;
+        let document = snapshot.document(params.generation)?;
         let doc: &Document = document;
 
         let settings = snapshot.settings_for(params.project_key, params.path.as_path());
@@ -1204,7 +1213,7 @@ impl Workspace for WorkspaceServer {
     fn fix_file(&self, params: FixFileParams) -> Result<FixFileResult, WorkspaceError> {
         let now = self.now();
         let snapshot = self.snapshot(params.project_key, &params.path);
-        let document = snapshot.document()?;
+        let document = snapshot.document(params.generation)?;
         let code = document.get_document_content().to_string();
 
         let Some(settings) = snapshot.settings_for(params.project_key, params.path.as_path())
@@ -1242,7 +1251,7 @@ impl Workspace for WorkspaceServer {
     ) -> Result<ExecuteStatementResult, WorkspaceError> {
         let now = self.now();
         let snapshot = self.snapshot(params.project_key, &params.path);
-        let document = snapshot.document()?;
+        let document = snapshot.document(None)?;
         let doc: &Document = document;
 
         let stmt = doc.statement(&params.statement_id).map(|stmt| {
@@ -1417,7 +1426,7 @@ impl Workspace for WorkspaceServer {
             }
         };
 
-        let doc: &Document = snapshot.document()?;
+        let doc: &Document = snapshot.document(None)?;
 
         /*
          * The statements in the document might already have associated diagnostics,
@@ -1704,7 +1713,7 @@ impl Workspace for WorkspaceServer {
             return Ok(PullFormattingResult::default());
         }
 
-        let doc: &Document = snapshot.document()?;
+        let doc: &Document = snapshot.document(params.generation)?;
 
         let should_stop = self.should_stop(&params.path, doc);
         let result = formatting::format_document(
@@ -1824,7 +1833,7 @@ impl Workspace for WorkspaceServer {
         params: GetCompletionsParams,
     ) -> Result<CompletionsResult, WorkspaceError> {
         let snapshot = self.snapshot(params.project_key, &params.path);
-        let document = snapshot.document()?;
+        let document = snapshot.document(params.generation)?;
         let doc: &Document = document;
 
         let settings = snapshot
@@ -1887,7 +1896,7 @@ impl Workspace for WorkspaceServer {
     ), err)]
     fn on_hover(&self, params: OnHoverParams) -> Result<OnHoverResult, WorkspaceError> {
         let snapshot = self.snapshot(params.project_key, &params.path);
-        let document = snapshot.document()?;
+        let document = snapshot.document(params.generation)?;
         let doc: &Document = document;
 
         let settings = snapshot
@@ -1948,7 +1957,7 @@ impl Workspace for WorkspaceServer {
         params: PullInlayHintsParams,
     ) -> Result<PullInlayHintsResult, WorkspaceError> {
         let snapshot = self.snapshot(params.project_key, &params.path);
-        let document = snapshot.document()?;
+        let document = snapshot.document(params.generation)?;
         let doc: &Document = document;
 
         let settings = snapshot
@@ -2028,7 +2037,7 @@ impl Workspace for WorkspaceServer {
         params: PullSemanticTokensParams,
     ) -> Result<PullSemanticTokensResult, WorkspaceError> {
         let snapshot = self.snapshot(params.project_key, &params.path);
-        let document = snapshot.document()?;
+        let document = snapshot.document(params.generation)?;
         let doc: &Document = document;
 
         let settings = snapshot

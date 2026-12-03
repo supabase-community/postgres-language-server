@@ -13,7 +13,9 @@
 //! the core, the requests and the shell's pools. Checked after every step:
 //! - W1: a document never gets settings older than ones it had, and every edit and read leaves it
 //!   with the current ones. A read of a document that has them doesn't make it outdated (#1502),
-//!   and every snapshot keeps the settings it took, whose migration tool its document has.
+//!   and every snapshot keeps the settings it took, whose migration tool its document has. A
+//!   read pinned to the content of the last open or edit works on it, whatever settings changed
+//!   since, and one pinned to an older content doesn't (#1538).
 //! - W2: at most one catalog load is in flight. None starts while the connection, or the
 //!   catalog's queries, failed with the same settings and their backoff holds.
 //! - W3: the core's catalog was loaded by a load that started after the last schema change or
@@ -206,7 +208,7 @@ struct Request {
 impl Request {
     /// What the checks find: a result for each statement of the document it read.
     fn results(&self) -> DatabaseResults {
-        let doc = self.snapshot.document().unwrap();
+        let doc = self.snapshot.document(None).unwrap();
         DatabaseResults::new(doc.top_level_statements().map(|(text, range)| {
             let result = StatementDatabaseResult {
                 diagnostics: Vec::new(),
@@ -253,6 +255,9 @@ struct World {
     /// How often each document was opened, and its version while it is open.
     opens: Vec<u32>,
     versions: Vec<Option<i32>>,
+    /// The content generations that the opens and edits of each document returned, the last one
+    /// current (W1). Not fingerprinted: they are history, as the trace is.
+    contents: Vec<Vec<u64>>,
     requests: Vec<Request>,
     /// The schema changes and invalidations so far.
     changes: u32,
@@ -288,6 +293,7 @@ impl World {
             configured: 0,
             opens: vec![0; documents],
             versions: vec![None; documents],
+            contents: vec![Vec::new(); documents],
             requests: Vec::new(),
             changes: 0,
             waits: 0,
@@ -334,7 +340,7 @@ impl World {
                 request.doc.hash(&mut state);
                 continue;
             }
-            let version = request.snapshot.document().unwrap().version();
+            let version = request.snapshot.document(None).unwrap().version();
             (request.doc, request.now, request.changes, version).hash(&mut state);
             (rank(request.generation), request.settings_version).hash(&mut state);
             (std::mem::discriminant(&request.tool), request.fingerprint).hash(&mut state);
@@ -435,19 +441,21 @@ impl World {
             Choice::Open(doc) => {
                 self.opens[doc] += 1;
                 self.versions[doc] = Some(1);
-                let replaced = self
-                    .state
-                    .open(self.project_key, Self::path(doc), Self::text(1), 1);
+                let (content, replaced) =
+                    self.state
+                        .open(self.project_key, Self::path(doc), Self::text(1), 1);
                 drop(replaced);
+                self.contents[doc].push(content);
             }
             Choice::Change(doc) => {
                 let version = self.versions[doc].unwrap() + 1;
                 self.versions[doc] = Some(version);
                 let path = Self::path(doc);
-                let stale =
+                let (content, stale) =
                     self.state
                         .change(self.project_key, &path, Self::text(version), version);
                 drop(stale);
+                self.contents[doc].push(content);
                 self.check_current_settings(doc);
             }
             Choice::Close(doc) => {
@@ -524,7 +532,7 @@ impl World {
         let before = self.state.document(&path).unwrap();
         drop(self.state.refresh(self.project_key, &path));
         let snapshot = self.state.snapshot(&path);
-        let generation = snapshot.document().unwrap().generation();
+        let generation = snapshot.document(None).unwrap().generation();
         // W1, #1502: a read of a document that has the current settings keeps it current.
         assert_eq!(
             before.generation() == generation,
@@ -532,6 +540,14 @@ impl World {
             "W1: a read made a document with the current settings outdated, or kept one without them"
         );
         self.check_current_settings(doc);
+        let contents = &self.contents[doc];
+        for (index, &content) in contents.iter().enumerate() {
+            assert_eq!(
+                snapshot.document(Some(content)).is_ok(),
+                index + 1 == contents.len(),
+                "W1: a read pinned to the last content failed, or one pinned to an older one worked"
+            );
+        }
 
         let settings = snapshot
             .settings_for(self.project_key, path.as_path())
@@ -757,7 +773,7 @@ impl World {
             }
         }
         for request in &self.requests {
-            let doc = request.snapshot.document().unwrap();
+            let doc = request.snapshot.document(None).unwrap();
             let path = Self::path(request.doc);
             let tool = request
                 .snapshot

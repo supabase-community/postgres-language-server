@@ -183,6 +183,7 @@ impl TemplateFormat {
             .expect("an open file");
         self.workspace
             .pull_file_formatting(PullFileFormattingParams {
+                generation: None,
                 project_key: self.project_key,
                 path,
                 range,

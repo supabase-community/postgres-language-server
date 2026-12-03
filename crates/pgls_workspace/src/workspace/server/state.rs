@@ -142,9 +142,21 @@ impl FileSnapshot {
         self.settings.get_settings_for_path(project_key, path)
     }
 
-    /// The open document.
-    pub(super) fn document(&self) -> Result<&Arc<Document>, WorkspaceError> {
-        self.document.as_ref().ok_or_else(WorkspaceError::not_found)
+    /// The open document, if it has the content of `generation` (see
+    /// [`Document::content_generation`]) when the request names one. A request that names a
+    /// generation works on exactly that content, so its offsets are of the text its client wrote.
+    /// O(1).
+    pub(super) fn document(
+        &self,
+        generation: Option<u64>,
+    ) -> Result<&Arc<Document>, WorkspaceError> {
+        let Some(expected) = generation else {
+            return self.document.as_ref().ok_or_else(WorkspaceError::not_found);
+        };
+        self.document
+            .as_ref()
+            .filter(|document| document.content_generation() == expected)
+            .ok_or_else(WorkspaceError::document_changed)
     }
 }
 
@@ -500,17 +512,19 @@ impl WorkspaceState {
 
     /// Opens the document at `path` with `content`. A client that opens the file again without
     /// closing it sends its current text, which replaces the document and its caches like a close
-    /// and an open. Returns the replaced document, for the caller to drop without the lock.
+    /// and an open. Returns the generation of the content, see [`Document::content_generation`],
+    /// and the replaced document, for the caller to drop without the lock.
     pub(super) fn open(
         &mut self,
         project_key: ProjectKey,
         path: PgLSPath,
         content: String,
         version: i32,
-    ) -> Option<Arc<Document>> {
+    ) -> (u64, Option<Arc<Document>>) {
         let settings = self.document_settings(project_key, &path);
         let document = Document::open(settings, content, version, &mut self.generations);
-        self.documents.insert(path, Arc::new(document))
+        let generation = document.content_generation();
+        (generation, self.documents.insert(path, Arc::new(document)))
     }
 
     /// Closes the document at `path`. Returns it, for the caller to drop without the lock.
@@ -519,24 +533,26 @@ impl WorkspaceState {
     }
 
     /// Replaces the content of the document at `path`, after giving it the current settings of
-    /// `project_key` if it doesn't have them, or opens it. Returns what the changes invalidated in
-    /// its cache, for the caller to drop without the lock.
+    /// `project_key` if it doesn't have them, or opens it. Returns the generation of the content,
+    /// see [`Document::content_generation`], and what the changes invalidated in its cache, for
+    /// the caller to drop without the lock.
     pub(super) fn change(
         &mut self,
         project_key: ProjectKey,
         path: &PgLSPath,
         content: String,
         version: i32,
-    ) -> [Option<StaleEntries>; 2] {
+    ) -> (u64, [Option<StaleEntries>; 2]) {
         let stale_settings = self.refresh(project_key, path);
         let Some(doc) = self.documents.get_mut(path) else {
-            self.open(project_key, path.clone(), content, version);
-            return [stale_settings, None];
+            let (generation, _) = self.open(project_key, path.clone(), content, version);
+            return (generation, [stale_settings, None]);
         };
         // A read that still works on the previous version keeps it. The copy shares the
         // document's cache.
-        let stale = Arc::make_mut(doc).update_content(content, version, &mut self.generations);
-        [stale_settings, Some(stale)]
+        let doc = Arc::make_mut(doc);
+        let stale = doc.update_content(content, version, &mut self.generations);
+        (doc.content_generation(), [stale_settings, Some(stale)])
     }
 
     /// Gives the open document at `path` the current settings of `project_key`, if the settings
@@ -584,7 +600,11 @@ mod tests {
         let path = PgLSPath::new("file.sql");
         let mut state = WorkspaceState::default();
         let project_key = state.register_project(PathBuf::new(), None);
-        drop(state.open(project_key, path.clone(), "select a;".into(), 1));
+        drop(
+            state
+                .open(project_key, path.clone(), "select a;".into(), 1)
+                .1,
+        );
 
         let generation = |state: &WorkspaceState| state.document(&path).unwrap().generation();
         let check = |state: &mut WorkspaceState, generation: u64| {
@@ -621,6 +641,7 @@ mod tests {
         let edit = |state: &mut WorkspaceState, content: &str, version: i32| {
             for stale in state
                 .change(project_key, &path, content.into(), version)
+                .1
                 .into_iter()
                 .flatten()
             {
