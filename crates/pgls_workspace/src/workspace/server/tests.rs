@@ -16,6 +16,7 @@ use pgls_configuration::{
     splinter::PartialSplinterConfiguration,
 };
 
+use pgls_catalog::Snapshot;
 use pgls_configuration::ConfigurationPathHint;
 #[cfg(target_os = "linux")]
 use pgls_configuration::plpgsql_check::PartialPlPgSqlCheckConfiguration;
@@ -47,7 +48,13 @@ use crate::{
     workspace::{
         FindProjectParams, IsPathIgnoredParams, OpenFileParams, ProjectKey,
         RegisterProjectFolderParams, StatementId, UnregisterProjectFolderParams,
-        UpdateNestedSettingsParams, UpdateSettingsParams, server::WorkspaceServer,
+        UpdateNestedSettingsParams, UpdateSettingsParams,
+        server::{
+            WorkspaceServer,
+            catalogs::CatalogStatus,
+            connection_key::ConnectionKey,
+            state::{Effect, Event},
+        },
     },
 };
 
@@ -680,6 +687,85 @@ fn test_unreachable_database_diagnostics_keep_static_results_and_back_off() {
     assert!(
         second_pull_elapsed < Duration::from_millis(750),
         "Expected diagnostics during database retry backoff to finish quickly, took {second_pull_elapsed:?}"
+    );
+}
+
+/// A connection that fails while the database checks run, after its catalog loaded, is backed
+/// off like one that fails while the catalog loads.
+#[test]
+fn connection_failures_of_the_database_checks_start_the_backoff() {
+    // A port that refuses connections.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            connection_string: Some(format!(
+                "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
+            )),
+            conn_timeout_secs: Some(1),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let db = workspace
+        .settings()
+        .get_settings(project_key)
+        .unwrap()
+        .db
+        .clone();
+    let key = ConnectionKey::from(&db);
+    {
+        // The catalog is loaded, so only the checks connect.
+        let mut state = workspace.state.lock();
+        let mut effects = Vec::new();
+        let connect = Event::Connect {
+            key: key.clone(),
+            fingerprint: ConnectionKey::fingerprint(&db),
+            catalog: true,
+        };
+        state.step(Duration::ZERO, connect, &mut effects);
+        let [Effect::LoadCatalog { load, .. }] = effects[..] else {
+            panic!("{effects:?}");
+        };
+        let loaded = Event::CatalogLoaded {
+            key: key.clone(),
+            load,
+            result: Ok(Arc::new(Snapshot::default())),
+        };
+        state.step(Duration::ZERO, loaded, &mut Vec::new());
+    }
+
+    let path = PgLSPath::new("test.sql");
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: "select 1;".into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    workspace
+        .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+            project_key,
+            path,
+            categories: RuleCategories::all(),
+            max_diagnostics: 100,
+            only: vec![],
+            skip: vec![],
+            database_checks: DatabaseChecks::Run,
+        })
+        .expect("Unable to pull diagnostics");
+
+    let status = workspace.state.lock().catalog(&key, workspace.now());
+    assert!(
+        matches!(status, CatalogStatus::Unavailable(_)),
+        "{status:?}"
     );
 }
 

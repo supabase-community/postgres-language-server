@@ -5,7 +5,7 @@
 //! for the statements whose text is unchanged. The statement table (plan item P16) replaces this
 //! storage with a column of the statement.
 
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 
 use pgls_catalog::Snapshot;
 use pgls_diagnostics::{Diagnostic, DiagnosticExt, category, serde::Diagnostic as SDiagnostic};
@@ -16,7 +16,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{settings::PlPgSqlCheckSettings, workspace::StatementId};
 
 /// What the checks against the database found for one statement.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct StatementDatabaseResult {
     /// The diagnostics, with spans relative to the start of the statement.
     pub(crate) diagnostics: Vec<SDiagnostic>,
@@ -33,10 +33,17 @@ impl StatementDatabaseResult {
 
 /// What the last run of the database checks found for the top-level statements of a document,
 /// by statement text: the results of the occurrences of the text, in document order. Statements
-/// without a result aren't kept, so it holds at most one entry per statement of the document.
-#[derive(Default)]
+/// without a result aren't kept, so it holds at most one entry per statement of the document at
+/// the last run.
+///
+/// The versions of a document share what the run found: an edit copies only what it changed
+/// since, so that an edit while a read holds the previous version doesn't copy the diagnostics.
+#[derive(Default, Clone)]
 pub(crate) struct DatabaseResults {
-    statements: FxHashMap<StatementId, Vec<StatementDatabaseResult>>,
+    statements: Arc<FxHashMap<StatementId, Vec<StatementDatabaseResult>>>,
+    /// The texts of `statements` that edits removed from the document since the last run. They
+    /// have no results, also when an edit adds them again. At most the entries of `statements`.
+    removed: FxHashSet<StatementId>,
     /// The statements that edits added since the last run, which it didn't check. At most the
     /// statements of the document: an edit drops the ones it removed.
     unchecked: FxHashSet<StatementId>,
@@ -103,7 +110,8 @@ impl DatabaseResults {
             statements.entry(id).or_default().push(result);
         }
         Self {
-            statements,
+            statements: Arc::new(statements),
+            removed: FxHashSet::default(),
             unchecked: FxHashSet::default(),
             checked_with: None,
         }
@@ -113,6 +121,9 @@ impl DatabaseResults {
     /// `text`, if it checked it. They depend only on the text, the snapshot and the settings, so
     /// every occurrence of the text has those of the first.
     pub(crate) fn plpgsql_check_diagnostics(&self, text: &StatementId) -> Option<Vec<SDiagnostic>> {
+        if self.removed.contains(text) {
+            return None;
+        }
         let result = self.statements.get(text)?.first()?;
         result.plpgsql_checked.then(|| {
             result
@@ -146,7 +157,9 @@ impl DatabaseResults {
             if self.unchecked.contains(&statement) {
                 reused.unchecked.push(range);
             }
-            if let Some((id, results)) = self.statements.get_key_value(&statement) {
+            if let Some((id, results)) = self.statements.get_key_value(&statement)
+                && !self.removed.contains(&statement)
+            {
                 let occurrence = occurrences.entry(id).or_default();
                 found.push((id, results.as_slice(), *occurrence, range));
                 *occurrence += 1;
@@ -174,20 +187,26 @@ impl DatabaseResults {
         reused
     }
 
-    /// An edit added the statement with the text `text`, which the last run didn't check.
-    pub(crate) fn edited(&mut self, text: StatementId) {
-        self.unchecked.insert(text);
+    /// An edit added the top-level statements with the texts `texts`, which the last run didn't
+    /// check.
+    pub(crate) fn edited<'a>(&mut self, texts: impl IntoIterator<Item = &'a str>) {
+        self.unchecked
+            .extend(texts.into_iter().map(StatementId::new));
     }
 
-    /// Drops the results of the statements with the text `text`, which the document no longer
+    /// Drops the results of the statements with the texts `removed`, which the document no longer
     /// has.
-    pub(crate) fn remove(&mut self, text: &StatementId) {
-        self.statements.remove(text);
-        self.unchecked.remove(text);
-    }
-
-    pub(crate) fn shrink(&mut self) {
-        self.statements.shrink_to_fit();
+    pub(crate) fn remove(&mut self, removed: &[&str]) {
+        if removed.is_empty() {
+            return;
+        }
+        for text in removed {
+            let statement = StatementId::new(text);
+            self.unchecked.remove(&statement);
+            if self.statements.contains_key(&statement) {
+                self.removed.insert(statement);
+            }
+        }
         self.unchecked.shrink_to_fit();
     }
 }
@@ -313,7 +332,7 @@ mod tests {
     #[test]
     fn reports_the_statements_edited_since_the_last_run() {
         let mut results = DatabaseResults::new([]);
-        results.edited(StatementId::new("select 2;"));
+        results.edited(["select 2;"]);
         let statements = [
             ("select 1;", TextRange::new(0.into(), 9.into())),
             ("select 2;", TextRange::new(10.into(), 19.into())),
@@ -323,7 +342,32 @@ mod tests {
         assert_eq!(reused.unchecked, [TextRange::new(10.into(), 19.into())]);
         assert_eq!(reused.pending().len(), 2);
 
-        results.remove(&StatementId::new("select 2;"));
+        results.remove(&["select 2;"]);
         assert!(results.reuse(statements).unchecked.is_empty());
+    }
+
+    /// A statement that an edit removed has no results, also when an edit adds it again, while
+    /// the copy of the results from before the edit keeps them.
+    #[test]
+    fn a_removed_statement_has_no_results() {
+        let statement = [("select a;", TextRange::new(0.into(), 9.into()))];
+        let before = DatabaseResults::new([(
+            StatementId::new("select a;"),
+            TextRange::new(0.into(), 9.into()),
+            StatementDatabaseResult::checked_with_diagnostic(TextRange::new(7.into(), 8.into())),
+        )]);
+        let mut results = before.clone();
+        results.remove(&["select a;"]);
+        results.edited(["select a;"]);
+
+        let reused = results.reuse(statement);
+        assert!(reused.diagnostics.is_empty());
+        assert_eq!(reused.unchecked, [TextRange::new(0.into(), 9.into())]);
+        assert!(
+            results
+                .plpgsql_check_diagnostics(&StatementId::new("select a;"))
+                .is_none()
+        );
+        assert_eq!(before.reuse(statement).diagnostics.len(), 1);
     }
 }
