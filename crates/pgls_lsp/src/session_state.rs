@@ -218,11 +218,14 @@ impl Analyse {
                 return None;
             }
         };
-        // Stopped by a change, or the `pgls/*_file` requests changed the document behind the
-        // session.
-        let outdated = result
-            .version
-            .is_some_and(|version| version != self.version);
+        // Stopped by a change of the document or of its settings, which keeps the version, or
+        // the `pgls/*_file` requests changed the document behind the session. A stopped pull
+        // has no diagnostics, which doesn't mean that the document has none: the step that
+        // stopped it starts another run, or the refresh after the settings reload does.
+        let outdated = result.stopped
+            || result
+                .version
+                .is_some_and(|version| version != self.version);
         (!outdated).then_some(result.diagnostics)
     }
 }

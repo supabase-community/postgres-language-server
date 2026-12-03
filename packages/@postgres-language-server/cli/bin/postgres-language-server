@@ -25,6 +25,7 @@ function isMusl() {
   let stdout;
   try {
     stdout = execSync("ldd --version", {
+      encoding: "utf8",
       stdio: [
         "ignore", // stdin
         "pipe", // stdout – glibc systems print here
