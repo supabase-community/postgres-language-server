@@ -202,7 +202,22 @@ impl Splitter<'_> {
                     self.block()?;
                 }
                 SyntaxKind::L_PAREN => {
+                    // The query of `INSERT INTO t (SELECT ...)` in parentheses, rather than the
+                    // column list, whose columns are names: `SELECT` and `WITH` are reserved, a
+                    // `(` can't start a name, and a column `values` isn't followed by `(`.
+                    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12269
+                    let query = within.contains(&SyntaxKind::INSERT_KW)
+                        && match self.look_ahead() {
+                            SyntaxKind::SELECT_KW | SyntaxKind::WITH_KW | SyntaxKind::L_PAREN => {
+                                true
+                            }
+                            SyntaxKind::VALUES_KW => self.nth(2) == SyntaxKind::L_PAREN,
+                            _ => false,
+                        };
                     self.parenthesis()?;
+                    if query {
+                        within = within.map(Self::insert_query);
+                    }
                 }
                 // `BEGIN` on its own or with a transaction mode starts a transaction, otherwise
                 // a block. Before a statement keyword, it's a transaction that misses its `;`:
@@ -229,11 +244,19 @@ impl Splitter<'_> {
                 },
                 kind => {
                     if let Some(start) = self.statement_start(&within) {
-                        let before = self
-                            .prev_non_trivia(self.current_pos)
-                            .and_then(|prev| self.prev_non_trivia(prev))
-                            .map(|before| self.kind(before));
-                        if !start.continues_after(self.look_back(), before, cte_query) {
+                        let prev = self.look_back();
+                        let continues = start.continues_after(prev, cte_query);
+                        // A keyword of the `after` lists can also be a name that ends a finished
+                        // statement, like the cursor in `MOVE also`, the column in `... ORDER BY
+                        // after` or the setting's value in `SET geqo = on`, so the keyword after
+                        // it starts a statement. A `,` or the `)` of CTEs never ends one.
+                        if continues
+                            && prev.is_some_and(|prev| prev.keyword_category().is_some())
+                            && self.after_finished_statement()
+                        {
+                            break;
+                        }
+                        if !continues {
                             // Noted either way: [`crate::split`] decides with Postgres' parser
                             // whether it starts a statement after all.
                             if self.at_operand() {
@@ -270,13 +293,7 @@ impl Splitter<'_> {
                                 | SyntaxKind::DEFAULT_KW
                         )
                     {
-                        within = within.map(|statement| {
-                            if statement == SyntaxKind::INSERT_KW {
-                                SyntaxKind::SELECT_KW
-                            } else {
-                                statement
-                            }
-                        });
+                        within = within.map(Self::insert_query);
                         if kind == SyntaxKind::WITH_KW {
                             cte_query = true;
                         }
@@ -286,5 +303,15 @@ impl Splitter<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The statement the rest is in once the query of an `INSERT INTO` starts, for each of the
+    /// statements of [`Splitter::unknown`]: a `SELECT` rather than the `INSERT`.
+    fn insert_query(statement: SyntaxKind) -> SyntaxKind {
+        if statement == SyntaxKind::INSERT_KW {
+            SyntaxKind::SELECT_KW
+        } else {
+            statement
+        }
     }
 }
