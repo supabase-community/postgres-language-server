@@ -1,6 +1,6 @@
-use std::{panic::RefUnwindSafe, path::Path, sync::Arc};
+use std::{panic::RefUnwindSafe, path::Path, sync::Arc, time::Duration};
 #[cfg(feature = "db")]
-use std::{path::PathBuf, sync::atomic::Ordering};
+use std::{path::PathBuf, sync::atomic::Ordering, time::Instant};
 
 #[cfg(feature = "db")]
 use crate::features::code_actions::execute_statement::{
@@ -31,6 +31,8 @@ use pgls_catalog::CatalogBase;
 use pgls_lexer::convert_to_positional_params_with_metadata;
 #[cfg(feature = "db")]
 use runtime::WorkspaceRuntime;
+#[cfg(feature = "db")]
+use sqlx::PgPool;
 
 use pgls_analyser::FileKind;
 use pgls_catalog::Snapshot;
@@ -131,6 +133,10 @@ pub struct WorkspaceServer {
     #[cfg(feature = "db")]
     connection: ConnectionManager,
 
+    /// When the workspace started, see [`WorkspaceServer::now`].
+    #[cfg(feature = "db")]
+    started: Instant,
+
     /// Where the database queries run
     #[cfg(feature = "db")]
     runtime: Arc<WorkspaceRuntime>,
@@ -174,10 +180,11 @@ impl WorkspaceServer {
         let runtime = Arc::new(WorkspaceRuntime::default());
         Self {
             state: Mutex::default(),
-            snapshot: SnapshotManager::new(Arc::clone(&runtime), backoff),
+            snapshot: SnapshotManager::new(backoff),
             catalog_base: Mutex::default(),
             document_caches: CacheBudget::new(DOCUMENT_CACHE_ENTRIES_MAX),
             connection: ConnectionManager::new(backoff),
+            started: Instant::now(),
             runtime,
             running_statements: RunningStatements::default(),
             #[cfg(test)]
@@ -196,6 +203,20 @@ impl WorkspaceServer {
             #[cfg(test)]
             walked_statements: Default::default(),
         }
+    }
+
+    /// The time since the workspace started. It's the only place the workspace reads the clock:
+    /// once when a request comes in and once when a database operation returns, and the backoffs
+    /// and idle sweeps of the connections and snapshots take it as an argument.
+    #[cfg(feature = "db")]
+    fn now(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    /// Without a database, nothing in the workspace depends on the time.
+    #[cfg(not(feature = "db"))]
+    fn now(&self) -> Duration {
+        Duration::ZERO
     }
 
     /// The settings as they are now. The lock is only held to copy the `Arc`.
@@ -273,22 +294,81 @@ impl WorkspaceServer {
         }
     }
 
-    /// The database snapshot of the database in `settings`, if it is reachable or a snapshot was
-    /// loaded from JSON.
-    fn database_snapshot(&self, settings: &Settings) -> Option<Arc<Snapshot>> {
+    /// The database snapshot of the database in `settings` for a request that came in at `now`,
+    /// if it is reachable or a snapshot was loaded from JSON.
+    fn database_snapshot(&self, settings: &Settings, now: Duration) -> Option<Arc<Snapshot>> {
         #[cfg(feature = "db")]
         let snapshot = self
-            .connection
-            .with_pool(&settings.db, |pool| self.snapshot.load(pool))
+            .with_pool(&settings.db, now, |pool| self.load_snapshot(pool, now))
             .and_then(Result::ok);
 
         #[cfg(not(feature = "db"))]
         let snapshot = {
-            let _ = settings;
+            let _ = (settings, now);
             self.snapshot.get()
         };
 
         snapshot
+    }
+
+    /// The snapshot of the database of `pool` for a request that came in at `now`, loaded on the
+    /// workspace's runtime unless it is cached.
+    #[cfg(feature = "db")]
+    fn load_snapshot(&self, pool: &PgPool, now: Duration) -> Result<Arc<Snapshot>, WorkspaceError> {
+        self.snapshot.load(pool, now, || {
+            let pool = pool.clone();
+            let loaded = self
+                .runtime
+                .run(async move { Snapshot::load(&pool).await })
+                .and_then(|loaded| loaded.map_err(WorkspaceError::from));
+            (loaded, self.now())
+        })
+    }
+
+    /// Runs `operation` with the pool of the database in `settings` for a request that came in
+    /// at `now`. `None` if connections are disabled or the connection failed recently.
+    #[cfg(feature = "db")]
+    fn with_pool<T>(
+        &self,
+        settings: &DatabaseSettings,
+        now: Duration,
+        operation: impl FnOnce(&PgPool) -> Result<T, WorkspaceError>,
+    ) -> Option<Result<T, WorkspaceError>> {
+        self.with_pools(settings, now, |pools| operation(&pools.pool))
+    }
+
+    /// Like [`Self::with_pool`], but passes the pool for executed statements as well.
+    #[cfg(feature = "db")]
+    fn with_pools<T>(
+        &self,
+        settings: &DatabaseSettings,
+        now: Duration,
+        operation: impl FnOnce(&DatabasePools) -> Result<T, WorkspaceError>,
+    ) -> Option<Result<T, WorkspaceError>> {
+        let pools = self.connection.get_pools(settings, now)?;
+        let result = operation(&pools);
+        // A connection fails when its timeout ends, which can be after the first backoff, so the
+        // backoff starts when the operation returned.
+        self.connection.record_result(settings, self.now(), &result);
+        Some(result)
+    }
+
+    /// Like [`Self::with_pool`], but returns the error of a connection that failed recently
+    /// instead of skipping it during the backoff.
+    #[cfg(feature = "db")]
+    fn try_with_pool<T>(
+        &self,
+        settings: &DatabaseSettings,
+        now: Duration,
+        operation: impl FnOnce(&PgPool) -> Result<T, WorkspaceError>,
+    ) -> Option<Result<T, WorkspaceError>> {
+        if settings.enable_connection
+            && let Some(error) = self.connection.failure_in_backoff(settings, now)
+        {
+            return Some(Err(WorkspaceError::DatabaseConnectionError(error)));
+        }
+
+        self.with_pool(settings, now, operation)
     }
 
     /// What the caches of `doc` of `project_key` depend on besides its text, when the analysis
@@ -371,6 +451,7 @@ impl WorkspaceServer {
         settings: Option<&Settings>,
         doc: &Document,
         position: TextSize,
+        now: Duration,
     ) -> Vec<CodeAction> {
         // Code actions are requested whenever the cursor moves, so don't resolve the file unless
         // the cursor is on a `*` of a select list.
@@ -381,13 +462,15 @@ impl WorkspaceServer {
 
         #[cfg(feature = "db")]
         let snapshot = settings.and_then(|settings| {
-            self.connection
-                .with_pool(&settings.db, |pool| self.snapshot.load(pool))
+            self.with_pool(&settings.db, now, |pool| self.load_snapshot(pool, now))
                 .and_then(Result::ok)
         });
 
         #[cfg(not(feature = "db"))]
-        let snapshot = self.snapshot.get();
+        let snapshot = {
+            let _ = now;
+            self.snapshot.get()
+        };
 
         let Some(snapshot) = snapshot else {
             return Vec::new();
@@ -409,8 +492,8 @@ impl WorkspaceServer {
     /// [`DatabaseChecks::Reuse`] it returns what the last run found for the statements that are
     /// unchanged since.
     ///
-    /// `None` if `should_stop` stopped it: no new check starts then, and the ones that run
-    /// finish, since a query can't be stopped half way through.
+    /// `None` if the request's `should_stop` stopped it: no new check starts then, and the ones
+    /// that run finish, since a query can't be stopped half way through.
     #[cfg(feature = "db")]
     fn database_diagnostics(
         &self,
@@ -419,8 +502,11 @@ impl WorkspaceServer {
         doc: &Document,
         analysis: &DocumentAnalysis,
         checks: DatabaseChecks,
-        should_stop: &dyn Fn() -> bool,
+        request: &AnalysisRequest,
     ) -> Result<Option<DatabaseDiagnostics>, WorkspaceError> {
+        let AnalysisRequest {
+            should_stop, now, ..
+        } = *request;
         // The statements that a run checks: the top-level ones outside the migration sections
         // that aren't linted. A reuse reads the results of the same ones, so that the occurrences
         // of a statement match and the current sections apply.
@@ -443,9 +529,9 @@ impl WorkspaceServer {
         }
 
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let db_diagnostics = self.connection.with_pools(&settings.db, |pools| {
+        let db_diagnostics = self.with_pools(&settings.db, now, |pools| {
             let pool = &pools.pool;
-            let snapshot = self.snapshot.load(pool)?;
+            let snapshot = self.load_snapshot(pool, now)?;
             // plpgsql_check finds the same for an unchanged function with the same snapshot and
             // settings, so the last run's diagnostics are reused.
             let reuse_plpgsql_check = doc
@@ -784,6 +870,7 @@ impl Workspace for WorkspaceServer {
         &self,
         params: CodeActionsParams,
     ) -> Result<CodeActionsResult, WorkspaceError> {
+        let now = self.now();
         let snapshot = self.snapshot(params.project_key, &params.path);
         let document = snapshot.document()?;
         let doc: &Document = document;
@@ -805,7 +892,7 @@ impl Workspace for WorkspaceServer {
                 settings,
                 &params.path,
                 doc,
-                AnalysisRequest::all(&params.only, &params.skip, &should_stop),
+                &AnalysisRequest::all(&params.only, &params.skip, &should_stop, now),
             ) {
                 // Only the diagnostics at the cursor, before the suppressions look at them.
                 let suppressions = doc.suppressions();
@@ -831,6 +918,7 @@ impl Workspace for WorkspaceServer {
             settings.as_deref(),
             doc,
             params.cursor_position,
+            now,
         ));
         actions.extend(code_actions::execute_statement::execute_statement_actions(
             doc,
@@ -842,8 +930,7 @@ impl Workspace for WorkspaceServer {
         let invalidate_disabled_reason = match settings {
             Some(settings)
                 if self
-                    .connection
-                    .with_pool(&settings.db, |_| Ok::<(), WorkspaceError>(()))
+                    .with_pool(&settings.db, now, |_| Ok::<(), WorkspaceError>(()))
                     .is_some() =>
             {
                 None
@@ -865,6 +952,7 @@ impl Workspace for WorkspaceServer {
 
     #[ignored_path(project=params.project_key, path=&params.path)]
     fn fix_file(&self, params: FixFileParams) -> Result<FixFileResult, WorkspaceError> {
+        let now = self.now();
         let snapshot = self.snapshot(params.project_key, &params.path);
         let document = snapshot.document()?;
         let code = document.get_document_content().to_string();
@@ -889,8 +977,8 @@ impl Workspace for WorkspaceServer {
                     &settings,
                     &params.path,
                     doc,
-                    &params.only,
-                    &params.skip,
+                    // `fix_file` analyses documents of its own, which nobody else changes.
+                    &AnalysisRequest::all(&params.only, &params.skip, &|| false, now),
                 )
             },
         ))
@@ -902,6 +990,7 @@ impl Workspace for WorkspaceServer {
         &self,
         params: ExecuteStatementParams,
     ) -> Result<ExecuteStatementResult, WorkspaceError> {
+        let now = self.now();
         let snapshot = self.snapshot(params.project_key, &params.path);
         let document = snapshot.document()?;
         let doc: &Document = document;
@@ -981,7 +1070,7 @@ impl Workspace for WorkspaceServer {
             });
         };
 
-        let result = self.connection.with_pools(&db, |pools| {
+        let result = self.with_pools(&db, now, |pools| {
             let statement_pools = pools.clone();
             let result = self
                 .runtime
@@ -1073,6 +1162,7 @@ impl Workspace for WorkspaceServer {
         &self,
         params: PullFileDiagnosticsParams,
     ) -> Result<PullDiagnosticsResult, WorkspaceError> {
+        let now = self.now();
         let snapshot = self.snapshot(params.project_key, &params.path);
 
         let settings = match snapshot.settings_for(params.project_key, params.path.as_path()) {
@@ -1108,18 +1198,16 @@ impl Workspace for WorkspaceServer {
         }
 
         let should_stop = self.should_stop(&params.path, doc);
-        let Some(analysis) = self.analyse_document(
-            params.project_key,
-            &settings,
-            &params.path,
-            doc,
-            AnalysisRequest {
-                categories: params.categories,
-                only: &params.only,
-                skip: &params.skip,
-                should_stop: &should_stop,
-            },
-        ) else {
+        let request = AnalysisRequest {
+            categories: params.categories,
+            only: &params.only,
+            skip: &params.skip,
+            should_stop: &should_stop,
+            now,
+        };
+        let Some(analysis) =
+            self.analyse_document(params.project_key, &settings, &params.path, doc, &request)
+        else {
             // The document changed or the request was cancelled. The diagnostics would be
             // outdated anyway.
             return Ok(PullDiagnosticsResult::outdated(
@@ -1160,7 +1248,7 @@ impl Workspace for WorkspaceServer {
                 doc,
                 &analysis,
                 params.database_checks,
-                &should_stop,
+                &request,
             )?
             else {
                 // The document changed or the request was cancelled.
@@ -1259,6 +1347,7 @@ impl Workspace for WorkspaceServer {
         &self,
         params: crate::features::diagnostics::PullDatabaseDiagnosticsParams,
     ) -> Result<PullDiagnosticsResult, WorkspaceError> {
+        let now = self.now();
         let settings = self.settings();
         let Some(settings) = settings.get_settings(params.project_key) else {
             debug!("No settings available. Returning empty diagnostics.");
@@ -1284,8 +1373,8 @@ impl Workspace for WorkspaceServer {
 
         let categories = params.categories;
         let splinter_config = settings.splinter.to_configuration();
-        let Some(database_diagnostics) = self.connection.with_pool(&settings.db, |pool| {
-            let snapshot = match self.snapshot.load(pool) {
+        let Some(database_diagnostics) = self.with_pool(&settings.db, now, |pool| {
+            let snapshot = match self.load_snapshot(pool, now) {
                 Ok(snapshot) => Some(snapshot),
                 Err(err @ WorkspaceError::DatabaseConnectionError(_)) => return Err(err),
                 Err(err) => {
@@ -1394,6 +1483,7 @@ impl Workspace for WorkspaceServer {
         &self,
         params: CheckDatabaseConnectionParams,
     ) -> Result<CheckDatabaseConnectionResult, WorkspaceError> {
+        let now = self.now();
         // Every configuration file of the project can have its own database, so check each of
         // them once, with the folders that use it.
         let mut connections: Vec<(DatabaseSettings, Vec<PathBuf>)> = Vec::new();
@@ -1428,8 +1518,9 @@ impl Workspace for WorkspaceServer {
                 .iter()
                 .map(|(db, _)| {
                     scope.spawn(|| {
-                        self.connection
-                            .try_with_pool(db, |pool| self.snapshot.load(pool).map(|_| ()))
+                        self.try_with_pool(db, now, |pool| {
+                            self.load_snapshot(pool, now).map(|_| ())
+                        })
                     })
                 })
                 .collect();
@@ -1505,8 +1596,8 @@ impl Workspace for WorkspaceServer {
         #[cfg(feature = "db")]
         let Some(snapshot) = settings
             .and_then(|settings| {
-                self.connection
-                    .with_pool(&settings.db, |pool| self.snapshot.load(pool))
+                let now = self.now();
+                self.with_pool(&settings.db, now, |pool| self.load_snapshot(pool, now))
             })
             .transpose()?
         else {
@@ -1568,8 +1659,8 @@ impl Workspace for WorkspaceServer {
         #[cfg(feature = "db")]
         let Some(snapshot) = settings
             .and_then(|settings| {
-                self.connection
-                    .with_pool(&settings.db, |pool| self.snapshot.load(pool))
+                let now = self.now();
+                self.with_pool(&settings.db, now, |pool| self.load_snapshot(pool, now))
             })
             .transpose()?
         else {
@@ -1641,8 +1732,8 @@ impl Workspace for WorkspaceServer {
         #[cfg(feature = "db")]
         let Some(snapshot) = settings
             .and_then(|settings| {
-                self.connection
-                    .try_with_pool(&settings.db, |pool| self.snapshot.load(pool))
+                let now = self.now();
+                self.try_with_pool(&settings.db, now, |pool| self.load_snapshot(pool, now))
             })
             .transpose()?
         else {
@@ -1714,8 +1805,8 @@ impl Workspace for WorkspaceServer {
         #[cfg(feature = "db")]
         let Some(snapshot) = settings
             .and_then(|settings| {
-                self.connection
-                    .try_with_pool(&settings.db, |pool| self.snapshot.load(pool))
+                let now = self.now();
+                self.try_with_pool(&settings.db, now, |pool| self.load_snapshot(pool, now))
             })
             .transpose()?
         else {

@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How long the workspace waits before it retries a database operation that failed: `initial`
 /// after the first failure, doubling with every failure in a row, up to `max`.
@@ -20,16 +20,22 @@ impl Default for BackoffDurations {
     }
 }
 
-/// How long to wait before retrying an operation that failed, see [BackoffDurations].
+/// How long to wait before retrying an operation that failed, see [BackoffDurations]. The times
+/// are the time since the workspace started, see [`super::WorkspaceServer::now`].
 pub(crate) struct Backoff {
     attempts: u32,
     delay: Duration,
-    next_retry_at: Instant,
+    next_retry_at: Duration,
 }
 
 impl Backoff {
-    /// The backoff after another failure, following the failures in a row before it, if any.
-    pub(crate) fn after_failure(previous: Option<&Backoff>, durations: BackoffDurations) -> Self {
+    /// The backoff after another failure at `now`, following the failures in a row before it, if
+    /// any.
+    pub(crate) fn after_failure(
+        previous: Option<&Backoff>,
+        durations: BackoffDurations,
+        now: Duration,
+    ) -> Self {
         let attempts = previous.map_or(1, |backoff| backoff.attempts.saturating_add(1));
         let multiplier = 1u32
             .checked_shl(attempts.saturating_sub(1))
@@ -41,29 +47,23 @@ impl Backoff {
         Self {
             attempts,
             delay,
-            next_retry_at: Instant::now() + delay,
+            next_retry_at: now.saturating_add(delay),
         }
     }
 
-    /// Whether the operation should not be retried yet.
-    pub(crate) fn is_active(&self) -> bool {
-        Instant::now() < self.next_retry_at
+    /// Whether the operation should not be retried yet at `now`.
+    pub(crate) fn is_active(&self, now: Duration) -> bool {
+        now < self.next_retry_at
     }
 
     /// When the operation may be retried.
-    pub(crate) fn next_retry_at(&self) -> Instant {
+    pub(crate) fn next_retry_at(&self) -> Duration {
         self.next_retry_at
     }
 
     /// How long the operation isn't retried after the failure.
     pub(crate) fn delay(&self) -> Duration {
         self.delay
-    }
-
-    /// Lets the operation be retried now, for tests.
-    #[cfg(test)]
-    pub(crate) fn expire(&mut self) {
-        self.next_retry_at = Instant::now();
     }
 }
 
@@ -74,32 +74,32 @@ mod tests {
     #[test]
     fn doubles_up_to_a_minute() {
         let durations = BackoffDurations::default();
-        let mut backoff = Backoff::after_failure(None, durations);
+        let mut now = Duration::from_secs(100);
+        let mut backoff = Backoff::after_failure(None, durations, now);
         let mut delays = vec![];
         for _ in 0..6 {
             delays.push(backoff.delay().as_secs());
-            backoff = Backoff::after_failure(Some(&backoff), durations);
+            assert_eq!(backoff.next_retry_at(), now + backoff.delay());
+            now = backoff.next_retry_at();
+            backoff = Backoff::after_failure(Some(&backoff), durations, now);
         }
         assert_eq!(delays, [5, 10, 20, 40, 60, 60]);
-        assert!(backoff.is_active());
-
-        backoff.expire();
-        assert!(!backoff.is_active());
     }
 
-    /// With short durations, a test waits for the retry on the real clock.
+    /// The operation is held back from the failure up to, not including, its retry.
     #[test]
-    fn short_durations_expire_on_the_real_clock() {
+    fn is_active_until_the_retry() {
         let durations = BackoffDurations {
             initial: Duration::from_millis(10),
             max: Duration::from_millis(15),
         };
-        let first = Backoff::after_failure(None, durations);
-        let second = Backoff::after_failure(Some(&first), durations);
+        let failed_at = Duration::from_secs(1);
+        let first = Backoff::after_failure(None, durations, failed_at);
+        let second = Backoff::after_failure(Some(&first), durations, failed_at);
         assert_eq!(second.delay(), Duration::from_millis(15));
-        assert!(second.is_active());
 
-        std::thread::sleep(Duration::from_millis(20));
-        assert!(!second.is_active());
+        assert!(second.is_active(failed_at));
+        assert!(second.is_active(failed_at + Duration::from_millis(14)));
+        assert!(!second.is_active(failed_at + Duration::from_millis(15)));
     }
 }

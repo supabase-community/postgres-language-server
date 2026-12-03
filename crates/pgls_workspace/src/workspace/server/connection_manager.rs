@@ -120,7 +120,8 @@ struct CachedFailure {
 pub(super) struct ConnectionManager {
     pools: RwLock<HashMap<ConnectionKey, CachedPool>>,
     failures: RwLock<HashMap<ConnectionKey, CachedFailure>>,
-    /// When the pools were last checked for idle ones.
+    /// When the pools were last checked for idle ones. The workspace starts at zero, so the
+    /// first sweep is one interval after it.
     last_idle_sweep: LastUsed,
     /// How long a connection that failed isn't retried.
     backoff: BackoffDurations,
@@ -131,7 +132,7 @@ impl ConnectionManager {
         Self {
             pools: RwLock::new(HashMap::new()),
             failures: RwLock::new(HashMap::new()),
-            last_idle_sweep: LastUsed::now(),
+            last_idle_sweep: LastUsed::default(),
             backoff,
         }
     }
@@ -172,23 +173,23 @@ impl ConnectionManager {
             .collect()
     }
 
-    /// Closes the pools that weren't used for [`POOL_IDLE_TIMEOUT`], looking at most once per
-    /// [`IDLE_SWEEP_INTERVAL`].
-    fn close_idle_pools(&self) {
-        if self.last_idle_sweep.idle_for() < IDLE_SWEEP_INTERVAL {
+    /// Closes the pools that weren't used for [`POOL_IDLE_TIMEOUT`] at `now`, looking at most
+    /// once per [`IDLE_SWEEP_INTERVAL`].
+    fn close_idle_pools(&self, now: Duration) {
+        if self.last_idle_sweep.idle_for(now) < IDLE_SWEEP_INTERVAL {
             return;
         }
-        self.last_idle_sweep.touch();
+        self.last_idle_sweep.touch(now);
         let has_idle = self
             .pools
             .read()
             .values()
-            .any(|pool| pool.last_used.idle_for() > POOL_IDLE_TIMEOUT);
+            .any(|pool| pool.last_used.idle_for(now) > POOL_IDLE_TIMEOUT);
         if !has_idle {
             return;
         }
         self.pools.write().retain(|key, pool| {
-            let idle_for = pool.last_used.idle_for();
+            let idle_for = pool.last_used.idle_for(now);
             let idle = idle_for > POOL_IDLE_TIMEOUT;
             if idle {
                 pool.pools.close();
@@ -204,15 +205,19 @@ impl ConnectionManager {
     }
 
     #[cfg(test)]
-    pub(crate) fn get_pool(&self, settings: &DatabaseSettings) -> Option<PgPool> {
-        self.get_pools(settings).map(|pools| pools.pool)
+    pub(crate) fn get_pool(&self, settings: &DatabaseSettings, now: Duration) -> Option<PgPool> {
+        self.get_pools(settings, now).map(|pools| pools.pool)
     }
 
-    /// Get the connection pools for the given database settings.
+    /// Get the connection pools for the given database settings, used at `now`.
     /// If pools already exist for these settings, they will be returned.
     /// If not, new pools will be created if connections are enabled.
     /// Will also clean up idle connections that haven't been accessed for a while.
-    pub(crate) fn get_pools(&self, settings: &DatabaseSettings) -> Option<DatabasePools> {
+    pub(crate) fn get_pools(
+        &self,
+        settings: &DatabaseSettings,
+        now: Duration,
+    ) -> Option<DatabasePools> {
         let key = ConnectionKey::from(settings);
 
         if !settings.enable_connection {
@@ -220,17 +225,17 @@ impl ConnectionManager {
             return None;
         }
 
-        let settings_fingerprint = settings_fingerprint(settings);
-        if self.connection_is_in_backoff(&key, settings_fingerprint) {
+        if self.failure_in_backoff(settings, now).is_some() {
             return None;
         }
+        let settings_fingerprint = settings_fingerprint(settings);
 
-        self.close_idle_pools();
+        self.close_idle_pools(now);
         {
             if let Some(cached_pool) = self.pools.read().get(&key)
                 && cached_pool.settings_fingerprint == settings_fingerprint
             {
-                cached_pool.last_used.touch();
+                cached_pool.last_used.touch(now);
                 return Some(cached_pool.pools.clone());
             }
         }
@@ -247,7 +252,7 @@ impl ConnectionManager {
 
         // Double-check after acquiring write lock
         if let Some(cached_pool) = pools.get(&key) {
-            cached_pool.last_used.touch();
+            cached_pool.last_used.touch(now);
             return Some(cached_pool.pools.clone());
         }
 
@@ -291,7 +296,7 @@ impl ConnectionManager {
         let cached_pool = CachedPool {
             pools: database_pools.clone(),
             settings_fingerprint,
-            last_used: LastUsed::now(),
+            last_used: LastUsed::at(now),
         };
 
         pools.insert(key, cached_pool);
@@ -299,58 +304,27 @@ impl ConnectionManager {
         Some(database_pools)
     }
 
-    /// Like [`Self::with_pool`], but returns the error of a connection that failed recently
-    /// instead of skipping it during the backoff.
-    pub(crate) fn try_with_pool<T>(
+    /// Records the result of an operation on the database of `settings` that returned at `now`:
+    /// a connection failure holds back the next connection attempt, a success ends that.
+    pub(crate) fn record_result<T>(
         &self,
         settings: &DatabaseSettings,
-        operation: impl FnOnce(&PgPool) -> Result<T, WorkspaceError>,
-    ) -> Option<Result<T, WorkspaceError>> {
-        if settings.enable_connection
-            && let Some(error) = self.failure_in_backoff(
-                &ConnectionKey::from(settings),
-                settings_fingerprint(settings),
-            )
-        {
-            return Some(Err(WorkspaceError::DatabaseConnectionError(error)));
-        }
-
-        self.with_pool(settings, operation)
-    }
-
-    pub(crate) fn with_pool<T>(
-        &self,
-        settings: &DatabaseSettings,
-        operation: impl FnOnce(&PgPool) -> Result<T, WorkspaceError>,
-    ) -> Option<Result<T, WorkspaceError>> {
-        self.with_pools(settings, |pools| operation(&pools.pool))
-    }
-
-    /// Like [`Self::with_pool`], but passes the pool for executed statements as well.
-    pub(crate) fn with_pools<T>(
-        &self,
-        settings: &DatabaseSettings,
-        operation: impl FnOnce(&DatabasePools) -> Result<T, WorkspaceError>,
-    ) -> Option<Result<T, WorkspaceError>> {
-        let pools = self.get_pools(settings)?;
-        let key = ConnectionKey::from(settings);
-        let result = operation(&pools);
-        self.record_result(&key, settings_fingerprint(settings), &result);
-        Some(result)
-    }
-
-    fn record_result<T>(
-        &self,
-        key: &ConnectionKey,
-        settings_fingerprint: u64,
+        now: Duration,
         result: &Result<T, WorkspaceError>,
     ) {
+        let key = ConnectionKey::from(settings);
         match result {
-            Ok(_) => self.clear_failure(key),
+            Ok(_) => self.clear_failure(&key),
             Err(err @ WorkspaceError::DatabaseConnectionError(error))
                 if error.connection_failure =>
             {
-                self.record_failure(key, settings_fingerprint, error, &err.to_string());
+                self.record_failure(
+                    &key,
+                    settings_fingerprint(settings),
+                    error,
+                    &err.to_string(),
+                    now,
+                );
             }
             // A query that fails, e.g. on a division by zero, says nothing about the connection.
             Err(_) => {}
@@ -363,11 +337,13 @@ impl ConnectionManager {
         settings_fingerprint: u64,
         error: &DatabaseConnectionError,
         message: &str,
+        now: Duration,
     ) {
         let mut failures = self.failures.write();
         let backoff = Backoff::after_failure(
             failures.get(key).map(|failure| &failure.backoff),
             self.backoff,
+            now,
         );
         let delay = backoff.delay();
 
@@ -393,29 +369,27 @@ impl ConnectionManager {
         }
     }
 
-    fn connection_is_in_backoff(&self, key: &ConnectionKey, settings_fingerprint: u64) -> bool {
-        self.failure_in_backoff(key, settings_fingerprint).is_some()
-    }
-
-    /// The failure that holds back the next connection attempt, if any.
-    fn failure_in_backoff(
+    /// The failure that holds back the next connection attempt to the database of `settings` at
+    /// `now`, if any.
+    pub(crate) fn failure_in_backoff(
         &self,
-        key: &ConnectionKey,
-        settings_fingerprint: u64,
+        settings: &DatabaseSettings,
+        now: Duration,
     ) -> Option<DatabaseConnectionError> {
+        let key = ConnectionKey::from(settings);
         let mut failures = self.failures.write();
         if failures
-            .get(key)
-            .is_some_and(|failure| failure.settings_fingerprint != settings_fingerprint)
+            .get(&key)
+            .is_some_and(|failure| failure.settings_fingerprint != settings_fingerprint(settings))
         {
-            failures.remove(key);
+            failures.remove(&key);
             return None;
         }
-        let failure = failures.get(key)?;
+        let failure = failures.get(&key)?;
 
-        if failure.backoff.is_active() {
+        if failure.backoff.is_active(now) {
             tracing::debug!(
-                "Skipping database connection retry during backoff until {:?}: {}",
+                "Skipping database connection retry during backoff until {:?} after the start: {}",
                 failure.backoff.next_retry_at(),
                 failure.message
             );
@@ -441,14 +415,16 @@ mod tests {
         }
     }
 
+    const START: Duration = Duration::ZERO;
+
     #[tokio::test]
     async fn same_settings_reuse_cached_pool() {
         let manager = ConnectionManager::new(BackoffDurations::default());
         let settings = settings();
-        let first = manager.get_pool(&settings).unwrap();
+        let first = manager.get_pool(&settings, START).unwrap();
 
         first.close().await;
-        let second = manager.get_pool(&settings).unwrap();
+        let second = manager.get_pool(&settings, START).unwrap();
 
         assert!(second.is_closed());
         assert_eq!(manager.pools.read().len(), 1);
@@ -459,12 +435,12 @@ mod tests {
         let manager = ConnectionManager::new(BackoffDurations::default());
         let mut settings = settings();
         let first_fingerprint = settings_fingerprint(&settings);
-        let first = manager.get_pool(&settings).unwrap();
+        let first = manager.get_pool(&settings, START).unwrap();
         first.close().await;
 
         settings.password = Some("changed-password".to_string());
         let changed_fingerprint = settings_fingerprint(&settings);
-        let pool = manager.get_pool(&settings).unwrap();
+        let pool = manager.get_pool(&settings, START).unwrap();
 
         assert!(!pool.is_closed());
         let pools = manager.pools.read();
@@ -490,15 +466,14 @@ mod tests {
                 error: authentication_failed(),
                 message: "authentication failed".to_string(),
                 settings_fingerprint: old_fingerprint,
-                backoff: Backoff::after_failure(None, manager.backoff),
+                backoff: Backoff::after_failure(None, manager.backoff, START),
             },
         );
 
         settings.password = Some("corrected-password".to_string());
-        let new_fingerprint = settings_fingerprint(&settings);
-        assert!(!manager.connection_is_in_backoff(&key, new_fingerprint));
+        assert!(manager.failure_in_backoff(&settings, START).is_none());
         assert!(!manager.failures.read().contains_key(&key));
-        assert!(manager.get_pool(&settings).is_some());
+        assert!(manager.get_pool(&settings, START).is_some());
     }
 
     #[tokio::test]
@@ -509,13 +484,14 @@ mod tests {
             database: "other".to_string(),
             ..settings()
         };
-        manager.get_pool(&used).unwrap();
-        let unused_pools = manager.get_pools(&unused).unwrap();
+        manager.get_pool(&used, START).unwrap();
+        let unused_pools = manager.get_pools(&unused, START).unwrap();
         manager.record_failure(
             &ConnectionKey::from(&unused),
             settings_fingerprint(&unused),
             &authentication_failed(),
             "authentication failed",
+            START,
         );
 
         let used_key = ConnectionKey::from(&used);
@@ -533,6 +509,8 @@ mod tests {
         assert!(!used_pools.statement_pool.is_closed());
     }
 
+    /// A pool is closed once it is unused for longer than [`POOL_IDLE_TIMEOUT`], by the first
+    /// use of any pool at least [`IDLE_SWEEP_INTERVAL`] after the last sweep.
     #[tokio::test]
     async fn idle_pools_are_closed() {
         let manager = ConnectionManager::new(BackoffDurations::default());
@@ -541,23 +519,39 @@ mod tests {
             ..settings()
         };
         let busy = settings();
-        let idle_pools = manager.get_pools(&idle).unwrap();
-        manager.get_pool(&busy).unwrap();
-        manager.pools.read()[&ConnectionKey::from(&idle)]
-            .last_used
-            .backdate(POOL_IDLE_TIMEOUT * 2);
+        let is_cached = |settings: &DatabaseSettings| {
+            manager
+                .pools
+                .read()
+                .contains_key(&ConnectionKey::from(settings))
+        };
+        let idle_pools = manager.get_pools(&idle, START).unwrap();
+        manager.get_pool(&busy, START).unwrap();
 
-        // The sweep runs at most once per interval.
-        manager.get_pool(&busy).unwrap();
-        assert_eq!(manager.pools.read().len(), 2);
+        // The first sweep is an interval after the start; `idle` is used too recently.
+        manager
+            .get_pool(&busy, START + IDLE_SWEEP_INTERVAL)
+            .unwrap();
+        // At the timeout, `idle` isn't idle yet.
+        let last_sweep = START + POOL_IDLE_TIMEOUT;
+        manager.get_pool(&busy, last_sweep).unwrap();
+        assert!(is_cached(&idle));
 
-        manager.last_idle_sweep.backdate(IDLE_SWEEP_INTERVAL * 2);
-        manager.get_pool(&busy).unwrap();
-        let pools = manager.pools.read();
-        assert_eq!(
-            pools.keys().collect::<Vec<_>>(),
-            [&ConnectionKey::from(&busy)]
-        );
+        // Once it is idle, it stays until the next sweep is due.
+        manager
+            .get_pool(
+                &busy,
+                last_sweep + IDLE_SWEEP_INTERVAL - Duration::from_millis(1),
+            )
+            .unwrap();
+        assert!(is_cached(&idle));
+        assert!(!idle_pools.pool.is_closed());
+
+        manager
+            .get_pool(&busy, last_sweep + IDLE_SWEEP_INTERVAL)
+            .unwrap();
+        assert!(!is_cached(&idle));
+        assert!(is_cached(&busy));
         assert!(idle_pools.pool.is_closed());
         assert!(idle_pools.statement_pool.is_closed());
     }
@@ -568,15 +562,18 @@ mod tests {
     async fn snapshot_queries_do_not_wait_for_a_connection(test_db: PgPool) {
         let manager = ConnectionManager::new(BackoffDurations::default());
         let pool = manager
-            .get_pool(&DatabaseSettings {
-                database: test_db
-                    .connect_options()
-                    .get_database()
-                    .unwrap()
-                    .to_string(),
-                conn_timeout_secs: Duration::from_secs(1),
-                ..settings()
-            })
+            .get_pool(
+                &DatabaseSettings {
+                    database: test_db
+                        .connect_options()
+                        .get_database()
+                        .unwrap()
+                        .to_string(),
+                    conn_timeout_secs: Duration::from_secs(1),
+                    ..settings()
+                },
+                START,
+            )
             .unwrap();
 
         // Open the connections one after the other first. The test runs on a single thread, where
@@ -603,25 +600,38 @@ mod tests {
         }
     }
 
+    /// A connection that failed isn't used until its backoff, from when it failed, ends; each
+    /// failure in a row doubles it. A success ends it.
     #[test]
-    fn try_with_pool_reports_the_failure_during_backoff() {
+    fn failed_connections_are_backed_off_from_the_failure() {
         let manager = ConnectionManager::new(BackoffDurations::default());
         let settings = settings();
-        let key = ConnectionKey::from(&settings);
-        manager.record_failure(
-            &key,
-            settings_fingerprint(&settings),
-            &authentication_failed(),
-            "authentication failed",
-        );
-
-        assert!(manager.with_pool(&settings, |_| Ok(())).is_none());
-        let result = manager.try_with_pool(&settings, |_| Ok(()));
-        assert!(matches!(
-            result,
-            Some(Err(WorkspaceError::DatabaseConnectionError(error)))
-                if error.message == "password authentication failed"
+        let failure = Err::<(), _>(WorkspaceError::DatabaseConnectionError(
+            authentication_failed(),
         ));
+        let in_backoff = |now| {
+            let failure = manager.failure_in_backoff(&settings, now);
+            assert_eq!(
+                failure.is_some(),
+                manager.get_pools(&settings, now).is_none()
+            );
+            failure.is_some_and(|error| error.message == "password authentication failed")
+        };
+
+        let failed_at = Duration::from_secs(10);
+        manager.record_result(&settings, failed_at, &failure);
+        assert!(in_backoff(failed_at));
+        assert!(in_backoff(failed_at + Duration::from_millis(4999)));
+        assert!(!in_backoff(failed_at + Duration::from_secs(5)));
+
+        let failed_again_at = failed_at + Duration::from_secs(5);
+        manager.record_result(&settings, failed_again_at, &failure);
+        assert!(in_backoff(failed_again_at + Duration::from_millis(9999)));
+        assert!(!in_backoff(failed_again_at + Duration::from_secs(10)));
+
+        manager.record_result(&settings, failed_again_at, &failure);
+        manager.record_result(&settings, failed_again_at, &Ok(()));
+        assert!(!in_backoff(failed_again_at));
     }
 
     #[test]
@@ -629,18 +639,20 @@ mod tests {
         let manager = ConnectionManager::new(BackoffDurations::default());
         let settings = settings();
 
-        let query_error = manager.with_pool(&settings, |_| {
-            Err::<(), _>(WorkspaceError::from(sqlx::Error::ColumnNotFound(
+        manager.record_result(
+            &settings,
+            START,
+            &Err::<(), _>(WorkspaceError::from(sqlx::Error::ColumnNotFound(
                 "id".to_string(),
-            )))
-        });
-        assert!(matches!(query_error, Some(Err(_))));
-        assert!(manager.with_pool(&settings, |_| Ok(())).is_some());
+            ))),
+        );
+        assert!(manager.get_pools(&settings, START).is_some());
 
-        let connection_failure = manager.with_pool(&settings, |_| {
-            Err::<(), _>(WorkspaceError::from(sqlx::Error::PoolTimedOut))
-        });
-        assert!(matches!(connection_failure, Some(Err(_))));
-        assert!(manager.with_pool(&settings, |_| Ok(())).is_none());
+        manager.record_result(
+            &settings,
+            START,
+            &Err::<(), _>(WorkspaceError::from(sqlx::Error::PoolTimedOut)),
+        );
+        assert!(manager.get_pools(&settings, START).is_none());
     }
 }
