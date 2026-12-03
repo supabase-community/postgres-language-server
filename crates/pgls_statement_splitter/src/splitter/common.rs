@@ -100,7 +100,7 @@ impl Splitter<'_> {
         loop {
             match self.current() {
                 SyntaxKind::BEGIN_KW if begin_opens && !self.at_label() => depth += 1,
-                SyntaxKind::CASE_KW if !self.at_label() => depth += 1,
+                SyntaxKind::CASE_KW if self.opens_case() => depth += 1,
                 SyntaxKind::END_KW
                     if !self.at_label()
                         && (!atomic
@@ -137,6 +137,18 @@ impl Splitter<'_> {
     /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17655
     pub(super) fn at_label(&self) -> bool {
         matches!(self.look_back(), Some(SyntaxKind::AS_KW | SyntaxKind::DOT))
+    }
+
+    /// Whether the current `CASE` opens a `CASE` expression rather than being a column label:
+    /// after `AS` or a `.`, see [`Splitter::at_label`], and without `AS` after an operand, e.g.
+    /// `select x case`, as no expression follows an operand.
+    ///
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17259
+    fn opens_case(&self) -> bool {
+        !self.at_label()
+            && !self
+                .prev_non_trivia(self.current_pos)
+                .is_some_and(|prev| self.ends_operand(prev))
     }
 
     pub(crate) fn parenthesis(&mut self) -> SplitterResult {
@@ -198,7 +210,7 @@ impl Splitter<'_> {
                         break;
                     }
                 }
-                SyntaxKind::CASE_KW if !self.at_label() => {
+                SyntaxKind::CASE_KW if self.opens_case() => {
                     self.block()?;
                 }
                 SyntaxKind::L_PAREN => {
