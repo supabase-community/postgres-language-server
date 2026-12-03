@@ -719,6 +719,12 @@ impl Document {
             analysable: ast_option.map(|root| {
                 let conversion =
                     pgls_lexer::convert_to_positional_params_with_metadata(id.content());
+                // A placeholder after a type name, like psql's `at :x` or Go's `at %s`, is what
+                // the host writes there, not the typed literal that libpg_query reads.
+                let literal_placeholder = !conversion.value_replacements.is_empty()
+                    && root
+                        .literal_parameters()
+                        .any(|param| conversion.replaces_value(param.number));
                 AnalysableStatement {
                     offsets,
                     ..AnalysableStatement::new(root, range).with_sql(id.content())
@@ -730,6 +736,7 @@ impl Document {
                 .with_unknown_values(
                     self.touches_unknown_value(range)
                         || !conversion.string_replacements.is_empty()
+                        || literal_placeholder
                         || self
                             .preprocessed()
                             .is_some_and(|preprocessed| preprocessed.shares_names_in(range)),

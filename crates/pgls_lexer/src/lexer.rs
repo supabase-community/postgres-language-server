@@ -290,10 +290,6 @@ impl<'a> Lexer<'a> {
                 pgls_tokenizer::TokenKind::Unknown => SyntaxKind::ERROR,
                 pgls_tokenizer::TokenKind::Backslash => SyntaxKind::BACKSLASH,
                 pgls_tokenizer::TokenKind::MetaCommand => SyntaxKind::META_COMMAND,
-                pgls_tokenizer::TokenKind::UnknownPrefix => {
-                    err = "unknown literal prefix";
-                    SyntaxKind::IDENT
-                }
                 pgls_tokenizer::TokenKind::Eof => SyntaxKind::EOF,
                 pgls_tokenizer::TokenKind::Backtick => SyntaxKind::BACKTICK,
                 pgls_tokenizer::TokenKind::PositionalParam => SyntaxKind::POSITIONAL_PARAM,

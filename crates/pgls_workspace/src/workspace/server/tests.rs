@@ -7266,6 +7266,28 @@ fn distinct_template_arguments_are_distinct_parameters() {
     );
 }
 
+/// libpg_query reads a parameter after a type name as a typed literal, which Postgres rejects. A
+/// placeholder there is what the host writes: Go writes the column `at` with the alias `a0` for
+/// `at %s`, and psql the typed literal `timestamp '2026-01-01'` for `timestamp :x` with that
+/// value. So the statement isn't typechecked, like one with psql's `:'x'`.
+#[test]
+fn a_placeholder_after_a_type_name_is_not_a_typed_literal() {
+    let check = |configuration: &str, sql: &str| {
+        TemplateFile::open(configuration, "queries.sql", sql).categories()
+    };
+    let go = r#"{ "templating": { "syntax": "go-printf" } }"#;
+    assert_eq!(
+        check(go, "select at %s;\nselect timestamp %s;\n"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        check("{}", "select at :x;\nselect a :x;\nselect timestamp :x;\n"),
+        Vec::<String>::new()
+    );
+    // Postgres rejects a parameter there.
+    assert_eq!(check("{}", "select int $1;\n"), ["typecheck"]);
+}
+
 #[test]
 fn templating_follows_settings_changes() {
     let file = TemplateFile::open("{}", "queries.sql", "select * from %s.%s where id = %d;\n");

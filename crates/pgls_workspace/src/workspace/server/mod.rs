@@ -1210,9 +1210,7 @@ impl Workspace for WorkspaceServer {
         else {
             // The document changed or the request was cancelled. The diagnostics would be
             // outdated anyway.
-            return Ok(PullDiagnosticsResult::outdated(
-                self.document(&params.path).ok().map(|doc| doc.version()),
-            ));
+            return Ok(PullDiagnosticsResult::stopped());
         };
 
         let lint_diagnostics: Vec<SDiagnostic> = analysis
@@ -1252,9 +1250,7 @@ impl Workspace for WorkspaceServer {
             )?
             else {
                 // The document changed or the request was cancelled.
-                return Ok(PullDiagnosticsResult::outdated(
-                    self.document(&params.path).ok().map(|doc| doc.version()),
-                ));
+                return Ok(PullDiagnosticsResult::stopped());
             };
             // A statement that the checks haven't checked since an edit may still need its
             // suppressions of them.

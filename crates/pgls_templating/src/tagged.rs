@@ -212,6 +212,12 @@ impl Preprocessed {
                 tagged.order.push(Slot::Kept(tagged.kept.len()));
                 tagged.kept.push(text.to_string());
             } else if kind == SyntaxKind::NAMED_PARAM && placeholder == token {
+                // Not one before a `.` that a space or a comment follows, like in `%d. a`: the
+                // host may write a number, which the `.` continues, `1000.` named `a`, and the
+                // printer writes no space after a `.`.
+                if lexed.kind(index + 1) == SyntaxKind::DOT && lexed.kind(index + 2).is_trivia() {
+                    return None;
+                }
                 tagged.order.push(Slot::Named(tagged.named.len()));
                 tagged
                     .text
@@ -268,6 +274,19 @@ mod tests {
         assert_eq!(
             tagged(Template::GoPrintf, "select+%%%t.select $$$$::j"),
             None
+        );
+    }
+
+    /// Go writes `1000. a` for `%d. a`, the number `1000.` named `a`, which the printer would
+    /// write as `%d.a`, which Postgres rejects. Found by the enumeration of every short statement
+    /// of a Go template.
+    #[test]
+    fn a_placeholder_before_a_dot_and_a_space_is_not_tagged() {
+        assert_eq!(tagged(Template::GoPrintf, "select %d. a"), None);
+        assert_eq!(tagged(Template::GoPrintf, "select %d.--c\na"), None);
+        assert_eq!(
+            tagged(Template::GoPrintf, "select %s.a").map(|tagged| tagged.text),
+            Some("select $pgls_t0.a".to_string())
         );
     }
 
