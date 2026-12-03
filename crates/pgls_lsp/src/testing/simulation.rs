@@ -28,9 +28,9 @@
 //! - the diagnostics of a document never go back to an older version, and nothing is published
 //!   for a document after the server published its close.
 //!
-//! At the end, and at the session's [`Action::Settle`]s, the database is repaired and the
-//! backoffs expire, every request answers, and the session waits until the server is idle
-//! ([`Activity::wait_until_idle`]). Then the last diagnostics of every closed document cleared
+//! At the end, and at the session's [`Action::Settle`]s, the database is repaired, the failures
+//! so far return and their backoffs expire, every request answers, and the session waits until
+//! the server is idle ([`Activity::wait_until_idle`]). Then the last diagnostics of every closed document cleared
 //! them, and the last diagnostics of every open document are for its current version and equal
 //! those of a fresh server that opens the current texts.
 //!
@@ -1726,6 +1726,15 @@ impl Simulation {
         self.connection.stop().await;
     }
 
+    /// Reads the responses to every request in flight, and the messages of the server until it is
+    /// idle.
+    async fn receive_until_idle(&mut self) {
+        self.receive_until(HashMap::is_empty).await;
+        for message in self.connection.idle_messages().await {
+            self.receive(message);
+        }
+    }
+
     /// Repairs the database, reads the responses to every request in flight, waits until the
     /// server is idle, and checks that the last diagnostics of every closed document cleared
     /// them, and that the last diagnostics of every open document are for its current version
@@ -1738,15 +1747,15 @@ impl Simulation {
             self.connection
                 .set_overrides(self.overrides, self.database.as_ref())
                 .await;
-            // The backoffs of the failures so far expire, and the reload checks every document
-            // against the database again.
+            // A fault can fail a catalog load that is still in flight, e.g. `TerminateBackends`
+            // kills its connections, and its backoff starts only when it returns. Once the server
+            // is idle, every failure so far has returned. Then their backoffs expire, and the
+            // reload checks every document against the database again.
+            self.receive_until_idle().await;
             tokio::time::sleep(BACKOFF.max * 2).await;
             self.reload_configuration().await;
         }
-        self.receive_until(HashMap::is_empty).await;
-        for message in self.connection.idle_messages().await {
-            self.receive(message);
-        }
+        self.receive_until_idle().await;
 
         // The fresh server is the reference, without delays.
         let mut fresh = Connection::start(self.database.as_ref(), self.overrides, None).await;
@@ -1785,5 +1794,44 @@ impl Simulation {
             );
         }
         self.check_panics();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sessions of [`a_settle_waits_for_the_loads_that_the_faults_broke`]. Without the wait,
+    /// about a quarter of them fail: those whose broken load returns after the backoffs.
+    const BROKEN_LOAD_SESSIONS: usize = 8;
+
+    /// A catalog load whose connections `TerminateBackends` killed fails only when it returns,
+    /// which can be after the settle at the end repaired the database and waited for the
+    /// backoffs. Its backoff starts then, so the run of the reload and its probe found no
+    /// catalog, and nothing checked the document again. A request doesn't hold the settings
+    /// while it loads the catalog, so the settle's change of the settings doesn't wait for it.
+    #[pgls_test_utils::db_test]
+    async fn a_settle_waits_for_the_loads_that_the_faults_broke(test_db: PgPool) {
+        let database = TestDatabase::new(&test_db, &pgls_test_utils::db::database_url().unwrap());
+        let session = Session {
+            seed: 0,
+            delay_max: Duration::ZERO,
+            actions: vec![
+                Action::Open {
+                    slot: 0,
+                    text: "select * from t;\n".to_string(),
+                },
+                // The debounced run starts loading the catalog.
+                Action::Wait { millis: 20 },
+                Action::TerminateBackends,
+            ],
+        };
+        tokio::task::spawn_blocking(move || {
+            for _ in 0..BROKEN_LOAD_SESSIONS {
+                Simulation::run(Some(database.clone()), session.clone());
+            }
+        })
+        .await
+        .unwrap();
     }
 }
