@@ -16,6 +16,11 @@
 //! Where no text up to a `;` parses, e.g. at a statement with a syntax error, the check moves on
 //! to the next statement of the splitter. Such a statement is tried with the statements after it
 //! too, since the splitter may have cut at a `;` inside it, e.g. in a `BEGIN ATOMIC` body.
+//!
+//! The last check puts each statement keyword the splitter cuts at after the prefixes of the
+//! statements, where a `;` is missing, and compares the cuts with what Postgres' grammar forces
+//! (`SplitResult::missed_cut` and `SplitResult::parser_difference`). Its parser runs the parse
+//! tables of the grammar, and reads every statement of the fixtures that libpg_query reads.
 
 #![allow(
     clippy::unwrap_used,
@@ -24,7 +29,10 @@
     reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
 )]
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use pgls_postgres_regress::{File, Version};
+use pgls_query::LrParser;
 use pgls_query::protobuf::Token;
 use pgls_text_size::{TextRange, TextSize};
 
@@ -39,6 +47,26 @@ const TRIED_SEMICOLONS_MAX: usize = 64;
 
 /// How many characters of a statement the report shows.
 const REPORTED_CHARS_MAX: usize = 80;
+
+/// How many texts per finding the reports of the grammar checks show, the shortest first.
+const REPORTED_TEXTS_MAX: usize = 20;
+
+/// How many states at the top of the parser's stack tell the prefixes of the cut check apart. One
+/// state is the position in a rule; two also tell what the rule is part of, and keep the check
+/// at seconds.
+const PREFIX_KEY_STATES: usize = 2;
+
+/// A statement for each keyword the splitter starts a statement at without a `;`, put after the
+/// prefixes by the cut check.
+const STATEMENTS_AFTER_PREFIX: [&str; 7] = [
+    "with x as (select 1) select * from x",
+    "select a from t",
+    "insert into t values (1)",
+    "update t set a = 1",
+    "delete from t where a = 1",
+    "create table t (a int)",
+    "alter table t add column b int",
+];
 
 #[test]
 fn splitter_agrees_with_recordings() {
@@ -62,6 +90,113 @@ fn splitter_agrees_with_recordings() {
         }
         insta::assert_snapshot!(format!("splitter_vs_recorded_{}", version.major), report);
     }
+}
+
+#[test]
+fn grammar_reads_what_the_parser_reads() {
+    let statements = parsed_statements();
+    let unread = statements
+        .iter()
+        .filter(|sql| !LrParser::parses(sql))
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    assert!(
+        unread.is_empty(),
+        "{} of {} statements that libpg_query parses don't parse with `LrParser`:\n{}",
+        unread.len(),
+        statements.len(),
+        shortest(&unread)
+    );
+}
+
+#[test]
+fn splitter_cuts_where_the_grammar_does() {
+    // The shortest prefix of the statements per state of the parser after it, by the top
+    // `PREFIX_KEY_STATES` states.
+    let statements = parsed_statements();
+    let mut prefixes: BTreeMap<Vec<u16>, &str> = BTreeMap::new();
+    for sql in &statements {
+        let Some(tokens) = LrParser::tokens(sql) else {
+            continue;
+        };
+        let mut parser = LrParser::new();
+        for (token, range) in tokens {
+            if !parser.push(token) {
+                break;
+            }
+            // A token rewritten by the one after it is a different token at the end of a prefix.
+            if matches!(
+                token,
+                Token::Ascii59
+                    | Token::FormatLa
+                    | Token::NotLa
+                    | Token::NullsLa
+                    | Token::WithLa
+                    | Token::WithoutLa
+            ) {
+                continue;
+            }
+            let states = parser.states();
+            let key = states[states.len().saturating_sub(PREFIX_KEY_STATES)..].to_vec();
+            let prefix = &sql[..usize::from(range.end())];
+            let shortest = prefixes.entry(key).or_insert(prefix);
+            if prefix.len() < shortest.len() {
+                *shortest = prefix;
+            }
+        }
+    }
+    let mut missed = Vec::new();
+    let mut cut_whole = Vec::new();
+    for prefix in prefixes.values() {
+        for after in STATEMENTS_AFTER_PREFIX {
+            let sql = format!("{prefix}\n{after}");
+            let split = pgls_statement_splitter::split(&sql);
+            if split.missed_cut(&sql).is_some() {
+                missed.push(sql);
+            } else if split.parser_difference(&sql).is_some() && !split.has_bare_label_cut(&sql) {
+                cut_whole.push(sql);
+            }
+        }
+    }
+    assert!(
+        missed.is_empty() && cut_whole.is_empty(),
+        "{} prefixes and {} statements after them:\n\
+         {} texts where the grammar forces a cut that the splitter misses:\n{}\n\
+         {} texts that parse as a whole that the splitter cuts:\n{}",
+        prefixes.len(),
+        STATEMENTS_AFTER_PREFIX.len(),
+        missed.len(),
+        shortest(&missed),
+        cut_whole.len(),
+        shortest(&cut_whole),
+    );
+}
+
+/// The distinct statements of the fixtures of every version that libpg_query parses.
+fn parsed_statements() -> BTreeSet<String> {
+    let mut statements = BTreeSet::new();
+    for version in pgls_postgres_regress::versions() {
+        for file in version.files() {
+            for statement in &file.statements {
+                let sql = file.sql(statement);
+                if !statements.contains(sql) && pgls_query::parse(sql).is_ok() {
+                    statements.insert(sql.to_owned());
+                }
+            }
+        }
+    }
+    statements
+}
+
+/// The shortest [`REPORTED_TEXTS_MAX`] of `texts`, one per line.
+fn shortest(texts: &[impl AsRef<str>]) -> String {
+    let mut texts = texts.iter().map(AsRef::as_ref).collect::<Vec<&str>>();
+    texts.sort_by_key(|sql| (sql.len(), *sql));
+    texts
+        .into_iter()
+        .take(REPORTED_TEXTS_MAX)
+        .map(|sql| format!("  {sql:?}\n"))
+        .collect()
 }
 
 /// Overlapping statements of the recording and the splitter that differ. Either side is empty

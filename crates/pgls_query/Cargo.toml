@@ -22,6 +22,9 @@ pgls_text_size    = { workspace = true }
 
 [features]
 default = []
+# `LrParser`, which runs the parse tables of Postgres' grammar, for tests that ask what it accepts
+# token by token.
+testing = []
 
 [build-dependencies]
 bindgen     = "0.72.0"

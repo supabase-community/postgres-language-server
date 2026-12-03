@@ -46,7 +46,11 @@ export interface PullDiagnosticsResult {
    */
   skipped_diagnostics: number;
   /**
-   * The client's version of the document whose text the diagnostics are for. `None` if they don't depend on it: the path is ignored or no settings apply, or they are the database's. A pull that stopped because the document changed has no diagnostics and the version of the change, see [PullDiagnosticsResult::outdated].
+   * Whether the pull stopped before it finished, because the request was cancelled or the document changed, e.g. by an edit or by a settings change. It has no diagnostics then, which doesn't mean that the document has none.
+   */
+  stopped: boolean;
+  /**
+   * The client's version of the document whose text the diagnostics are for. `None` if they don't depend on it: the path is ignored or no settings apply, or they are the database's.
    */
   version?: number;
 }

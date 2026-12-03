@@ -5,7 +5,7 @@ use crate::{
     adapters::get_cursor_position, diagnostics::LspError, documents::Document, session::Session,
 };
 
-#[tracing::instrument(level = "debug", skip(session), err)]
+#[tracing::instrument(level = "debug", skip(session, doc), err)]
 pub(crate) fn on_hover(
     session: &Session,
     doc: &Document,
