@@ -10,6 +10,7 @@ mod object_type;
 mod reindex_stmt;
 mod select_stmt;
 mod star;
+mod type_cast;
 mod vacuum_stmt;
 
 pub use alter_domain_stmt::AlterDomainKind;
