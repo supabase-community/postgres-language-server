@@ -105,6 +105,7 @@ pub(super) enum Effect {
 /// document gets settings older than ones it already has. A read takes a [`FileSnapshot`] under
 /// the lock and works on it without the lock.
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct WorkspaceState {
     /// The settings of the projects. A change copies them if a read still uses them.
     settings: Arc<WorkspaceSettings>,
@@ -125,6 +126,7 @@ pub(super) struct WorkspaceState {
 
 /// What a read of a file works on: the settings and the open document at its path, both as they
 /// were at the same point.
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct FileSnapshot {
     settings: Arc<WorkspaceSettings>,
     document: Option<Arc<Document>>,
@@ -238,6 +240,18 @@ impl WorkspaceState {
         self.catalogs.connection_count()
     }
 
+    /// The load of the catalog of `key` in flight.
+    #[cfg(all(test, feature = "db"))]
+    pub(super) fn loading(&self, key: &ConnectionKey) -> Option<LoadId> {
+        self.catalogs.loading(key)
+    }
+
+    /// The version of the current settings, see [`Document::has_migration_tool_of`].
+    #[cfg(all(test, feature = "db"))]
+    pub(super) fn settings_version(&self) -> u64 {
+        self.settings_version
+    }
+
     /// Registers a project whose settings use the database of `db`: the core only keeps the
     /// connections that some settings use.
     #[cfg(all(test, feature = "db"))]
@@ -247,6 +261,40 @@ impl WorkspaceState {
             settings.db = db.clone();
         }
         project_key
+    }
+
+    /// Hashes what decides the next steps into `state`, for the explorer of the core: the
+    /// settings version, the documents and the catalogs. A generation is hashed as its index in
+    /// `generations` and a load as its index in `loads`, since the core only compares them for
+    /// equality. Which settings and catalogs these are is left to the explorer, which applied
+    /// them.
+    #[cfg(all(test, feature = "db"))]
+    pub(super) fn fingerprint(
+        &self,
+        state: &mut impl std::hash::Hasher,
+        generations: &[u64],
+        loads: &[LoadId],
+    ) {
+        use std::hash::Hash;
+
+        self.settings_version.hash(state);
+        let mut documents: Vec<_> = self.documents.iter().collect();
+        documents.sort_unstable_by_key(|(path, _)| *path);
+        for (path, doc) in documents {
+            let generation = generations.iter().position(|g| *g == doc.generation());
+            (
+                path,
+                generation,
+                doc.version(),
+                doc.text(),
+                doc.settings_version(),
+            )
+                .hash(state);
+            std::mem::discriminant(&doc.migration_tool()).hash(state);
+            let results = doc.database_results().reuse(doc.top_level_statements());
+            (results.plpgsql_checked, results.unchecked).hash(state);
+        }
+        self.catalogs.fingerprint(state, loads);
     }
 
     /// Drops the connections that no settings of any project use any more, after a
@@ -519,166 +567,14 @@ impl WorkspaceState {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "db"))]
 mod tests {
-    use pgls_configuration::{PartialConfiguration, migrations::PartialMigrationsConfiguration};
-    use pgls_migrations::MigrationTool;
-
     use super::*;
-
-    /// The changes the tests apply to a state with one project and one file, in every order.
-    #[derive(Debug, Clone, Copy)]
-    enum Change {
-        Open,
-        Edit,
-        Close,
-        /// New root settings with this migration tool.
-        Settings(MigrationTool),
-        /// A read: refreshes the document and takes a snapshot.
-        Read,
-    }
-
-    impl Change {
-        const ALL: [Change; 6] = [
-            Change::Open,
-            Change::Edit,
-            Change::Settings(MigrationTool::Dbmate),
-            Change::Read,
-            Change::Settings(MigrationTool::Plain),
-            Change::Close,
-        ];
-
-        /// Calls `visit` with every order of [`Change::ALL`], by Heap's algorithm without
-        /// recursion.
-        fn every_order(mut visit: impl FnMut(&[Change])) {
-            let mut changes = Self::ALL;
-            let mut counters = [0; Self::ALL.len()];
-            visit(&changes);
-            let mut i = 0;
-            while i < changes.len() {
-                if counters[i] < i {
-                    let swapped = if i % 2 == 0 { 0 } else { counters[i] };
-                    changes.swap(swapped, i);
-                    visit(&changes);
-                    counters[i] += 1;
-                    i = 0;
-                } else {
-                    counters[i] = 0;
-                    i += 1;
-                }
-            }
-        }
-
-        /// Root settings of `project_key` with the migration tool `tool`.
-        fn settings(project_key: ProjectKey, tool: MigrationTool) -> UpdateSettingsParams {
-            UpdateSettingsParams {
-                project_key,
-                configuration: PartialConfiguration {
-                    migrations: Some(PartialMigrationsConfiguration {
-                        tool: Some(tool),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                gitignore_matches: vec![],
-                vcs_base_path: None,
-                workspace_directory: None,
-                replace: true,
-            }
-        }
-    }
-
-    /// In every order of opens, edits, closes, settings changes and reads, a document never gets
-    /// settings older than ones it got, every change and read leaves it with the current ones,
-    /// and a read of a document that has them doesn't make the reads on it outdated. A snapshot
-    /// keeps the settings and the document it took, consistent with each other, while later
-    /// changes copy them.
-    #[test]
-    fn documents_only_get_newer_settings_and_reads_keep_their_snapshot() {
-        let path = PgLSPath::new("20250301120000_migration.sql");
-        let mut orders = 0;
-        Change::every_order(|order| {
-            orders += 1;
-            let mut state = WorkspaceState::default();
-            let project_key = state.register_project(PathBuf::new(), None);
-            let mut snapshots: Vec<(FileSnapshot, u64, MigrationTool)> = Vec::new();
-            let mut got: Option<u64> = None;
-            for (version, change) in (1..).zip(order) {
-                match *change {
-                    Change::Open => {
-                        drop(state.open(project_key, path.clone(), "select 1;".into(), version));
-                    }
-                    Change::Edit => {
-                        let stale = state.change(project_key, &path, "select 2;".into(), version);
-                        for stale in stale.into_iter().flatten() {
-                            stale.drop_in_background();
-                        }
-                    }
-                    Change::Close => {
-                        drop(state.close(&path));
-                        got = None;
-                    }
-                    Change::Settings(tool) => {
-                        state
-                            .update_settings(Change::settings(project_key, tool), &mut Vec::new())
-                            .expect("valid settings");
-                    }
-                    Change::Read => {
-                        let before = state.document(&path);
-                        if let Some(stale) = state.refresh(project_key, &path) {
-                            stale.drop_in_background();
-                        }
-                        // A read of a document that already has the current settings keeps it
-                        // current.
-                        let snapshot = state.snapshot(&path);
-                        if let (Some(before), Some(after)) = (&before, &snapshot.document) {
-                            assert_eq!(
-                                before.generation() == after.generation(),
-                                before.has_migration_tool_of(project_key, state.settings_version),
-                                "{order:?}"
-                            );
-                        }
-                        let tool = snapshot
-                            .settings_for(project_key, path.as_path())
-                            .and_then(|settings| settings.migrations.as_ref().map(|m| m.tool))
-                            .unwrap_or_default();
-                        snapshots.push((snapshot, state.settings_version, tool));
-                    }
-                }
-
-                if let Some(doc) = state.document(&path) {
-                    let version = doc.settings_version();
-                    assert!(got.is_none_or(|got| got <= version), "{order:?}");
-                    got = Some(version);
-                    if !matches!(change, Change::Settings(_)) {
-                        assert!(
-                            doc.has_migration_tool_of(project_key, state.settings_version),
-                            "{order:?}"
-                        );
-                    }
-                }
-                for (snapshot, settings_version, tool) in &snapshots {
-                    // The document of a snapshot has the settings of the snapshot.
-                    if let Some(doc) = &snapshot.document {
-                        assert_eq!(doc.settings_version(), *settings_version, "{order:?}");
-                        assert_eq!(doc.migration_tool(), *tool, "{order:?}");
-                    }
-                    let current = snapshot
-                        .settings_for(project_key, path.as_path())
-                        .and_then(|settings| settings.migrations.as_ref().map(|m| m.tool))
-                        .unwrap_or_default();
-                    assert_eq!(current, *tool, "{order:?}");
-                }
-            }
-        });
-        assert_eq!(orders, 720);
-    }
 
     /// The results of the database checks are only kept for the content they checked: a check of
     /// content that changed doesn't start, and results that arrive after a change are dropped.
     /// Results of the current content are kept and reused for the statements that later edits
     /// leave unchanged, while a read that took the document before keeps what it had.
-    #[cfg(feature = "db")]
     #[test]
     fn database_results_are_only_kept_for_the_checked_content() {
         use pgls_text_size::TextRange;
