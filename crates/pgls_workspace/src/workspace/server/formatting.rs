@@ -400,6 +400,16 @@ fn restore_named_parameters(
         return None;
     }
 
+    // libpg_query reads a named parameter after a type name, like psql's `at :x`, as the typed
+    // literal `at $1`, which the printer writes as `cast(:x as at)`. psql writes the value of the
+    // variable there, like the alias of `at foo`, which the cast would read differently.
+    if original_ast
+        .literal_parameters()
+        .any(|param| conversion.replaces_value(param.number))
+    {
+        return None;
+    }
+
     let lexed = lex(formatted);
     let mut restored = String::with_capacity(formatted.len());
 
