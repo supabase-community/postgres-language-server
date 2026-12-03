@@ -9,7 +9,6 @@ permissions:
 env:
   # Need these guys for cross-compilation
   CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
   # jemalloc can't detect the page size when cross-compiling and assumes the build host's 4K
   # pages, so the binary aborts on kernels with 16K or 64K pages (Asahi Linux, some ARM
   # servers). 2^16 bytes supports all three.
@@ -107,6 +106,10 @@ jobs:
           - { os: windows-2022, target: x86_64-pc-windows-msvc }
           - { os: windows-2022, target: aarch64-pc-windows-msvc }
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-musl }
+          # Built natively: there's no aarch64 musl cross compiler in Ubuntu's archive. It uses the
+          # system allocator instead of jemalloc (see `pgls_cli`'s `main.rs`), so the page size
+          # note above doesn't apply.
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
 
     runs-on: ${{ matrix.config.os }}
 
@@ -130,7 +133,7 @@ jobs:
           sudo apt-get install -y gcc-aarch64-linux-gnu
 
       - name: Install musl toolchain
-        if: matrix.config.target == 'x86_64-unknown-linux-musl'
+        if: endsWith(matrix.config.target, '-linux-musl')
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
@@ -140,7 +143,7 @@ jobs:
           path: |
             ~/.cargo/bin/tree-sitter
             target/**/build/pgls_treesitter_grammar-*/out/generated
-          key: ${{ runner.os }}-tree-sitter-${{ hashFiles('.tree-sitter-cli-version', 'crates/pgls_treesitter_grammar/grammar.js', 'crates/pgls_treesitter_grammar/tree-sitter.json', 'rust-toolchain.toml', 'Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-tree-sitter-${{ hashFiles('.tree-sitter-cli-version', 'crates/pgls_treesitter_grammar/grammar.js', 'crates/pgls_treesitter_grammar/tree-sitter.json', 'rust-toolchain.toml', 'Cargo.lock') }}
 
       - name: Setup tree-sitter
         run: command -v tree-sitter || cargo install tree-sitter-cli --version "$(cat .tree-sitter-cli-version)" --locked

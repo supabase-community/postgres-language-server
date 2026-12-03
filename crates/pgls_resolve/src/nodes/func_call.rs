@@ -7,6 +7,7 @@ use pgls_query::{
 use super::{Resolver, resolve_list, resolve_node, resolve_opt};
 use crate::{
     FindingKind,
+    expr::infer_expr,
     lookups::record_function,
     scope::{find_column_type, find_item},
 };
@@ -96,12 +97,14 @@ fn may_be_type_coercion(r: &Resolver, schema: Option<&str>, name: &str, n: &Func
     )
 }
 
-/// Postgres reads `name(row)` as a field access if `row` is a whole row or a composite value:
-/// `name(t)` is the same as `t.name`, and `name(t.col)` as `(t.col).name` ([`ParseComplexProjection`], from [`ParseFuncOrColumn`]).
+/// Postgres reads `name(row)` as a field access if `row` is a whole row or any other composite
+/// value: `name(t)` is the same as `t.name`, `name(t.col)` as `(t.col).name`, and
+/// `name(coalesce(t))` as `(coalesce(t)).name` ([`ParseComplexProjection`], from
+/// [`ParseFuncOrColumn`]).
 ///
 /// [`ParseComplexProjection`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c#L1967
-/// [`ParseFuncOrColumn`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c#L90
-fn may_be_field_access(r: &Resolver, n: &FuncCall) -> bool {
+/// [`ParseFuncOrColumn`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c#L223
+fn may_be_field_access(r: &mut Resolver, n: &FuncCall) -> bool {
     let [argument] = n.args.as_slice() else {
         return false;
     };
@@ -123,7 +126,13 @@ fn may_be_field_access(r: &Resolver, n: &FuncCall) -> bool {
             _ => true,
         },
         Some(NodeEnum::ParamRef(_) | NodeEnum::RowExpr(_) | NodeEnum::AIndirection(_)) => true,
-        _ => false,
+        // Any other expression, unless it is known to be a scalar. Its findings are reported
+        // with the arguments.
+        Some(argument) => {
+            let ty = r.without_findings(|r| infer_expr(r, argument));
+            may_be_composite(r, ty)
+        }
+        None => false,
     }
 }
 

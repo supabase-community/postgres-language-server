@@ -132,11 +132,11 @@ static OPERATOR_CHARS: &[SyntaxKind] = &[
     SyntaxKind::EQ,
 ];
 
-/// The longest statement before a statement keyword that [`Splitter::after_unfinished_statement`]
+/// The longest statement before a statement keyword that [`Splitter::statement_parses`]
 /// parses, in bytes. A statement is rarely longer; beyond it, the keyword starts a statement.
 const UNFINISHED_STATEMENT_LEN_MAX: usize = 8 * 1024;
 
-/// The most times [`Splitter::after_unfinished_statement`] parses the start of one statement. A
+/// The most times [`Splitter::statement_parses`] parses the start of one statement. A
 /// statement rarely has more than one statement keyword as a name; the limit bounds the parses of
 /// a long run of them without a `;`, after which a keyword starts a statement.
 const UNFINISHED_STATEMENT_PARSES_MAX: usize = 4;
@@ -164,7 +164,7 @@ pub(crate) struct Splitter<'a> {
     operand_keywords: Vec<usize>,
     /// The tokens of the statement keywords after a statement that doesn't parse.
     unfinished_keywords: Vec<usize>,
-    /// How often [`Splitter::after_unfinished_statement`] parsed the start of the current
+    /// How often [`Splitter::statement_parses`] parsed the start of the current
     /// statement.
     unfinished_statement_parses: usize,
 }
@@ -240,29 +240,41 @@ impl<'a> Splitter<'a> {
     /// name in it, like the cursor in `DECLARE update CURSOR ...`, the table in `COPY delete
     /// FROM stdin` or the type in `ADD COLUMN c update`. Wherever the grammar takes a name, the
     /// tokens before it don't make a statement. If the statement with the keyword parses, it's
-    /// one statement, see [`crate::split`].
-    ///
-    /// Cost: a parse of the statement up to the keyword, at most
-    /// [`UNFINISHED_STATEMENT_PARSES_MAX`] times per statement and only if it's at most
-    /// [`UNFINISHED_STATEMENT_LEN_MAX`] bytes long; otherwise the keyword starts a statement.
+    /// one statement, see [`crate::split`]. Beyond the limits of
+    /// [`Splitter::statement_parses`], the keyword starts a statement.
     pub(crate) fn after_unfinished_statement(&mut self) -> bool {
-        let Some(start) = self.current_stmt_start else {
-            return false;
-        };
+        self.statement_parses() == Some(false)
+    }
+
+    /// Whether the statement before the statement keyword at the current token parses, so the
+    /// token before the keyword ends it, e.g. the cursor `also` in `MOVE also` rather than the
+    /// `ALSO` of a rule's `DO ALSO`. Beyond the limits of [`Splitter::statement_parses`], it
+    /// doesn't.
+    pub(crate) fn after_finished_statement(&mut self) -> bool {
+        self.statement_parses() == Some(true)
+    }
+
+    /// Whether the statement up to the current token parses, or `None` beyond the limits.
+    ///
+    /// Cost: a parse of the statement up to the current token, at most
+    /// [`UNFINISHED_STATEMENT_PARSES_MAX`] times per statement and only if it's at most
+    /// [`UNFINISHED_STATEMENT_LEN_MAX`] bytes long.
+    fn statement_parses(&mut self) -> Option<bool> {
+        let start = self.current_stmt_start?;
         let statement = self.lexed.text_between(start, self.current_pos);
         if statement.len() > UNFINISHED_STATEMENT_LEN_MAX
             || self.unfinished_statement_parses == UNFINISHED_STATEMENT_PARSES_MAX
         {
             tracing::debug!(
-                "splitter: a statement keyword after {} bytes of a statement starts a statement \
-                 without a parse, beyond {UNFINISHED_STATEMENT_PARSES_MAX} parses or \
+                "splitter: no parse of a statement of {} bytes before a statement keyword, \
+                 beyond {UNFINISHED_STATEMENT_PARSES_MAX} parses or \
                  {UNFINISHED_STATEMENT_LEN_MAX} bytes",
                 statement.len()
             );
-            return false;
+            return None;
         }
         self.unfinished_statement_parses += 1;
-        !crate::parses(statement)
+        Some(crate::parses(statement))
     }
 
     /// Whether the token at `idx` needs an operand after it, see [`NEEDS_OPERAND`] and

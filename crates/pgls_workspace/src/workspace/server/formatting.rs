@@ -400,6 +400,16 @@ fn restore_named_parameters(
         return None;
     }
 
+    // libpg_query reads a named parameter after a type name, like psql's `at :x`, as the typed
+    // literal `at $1`, which the printer writes as `cast(:x as at)`. psql writes the value of the
+    // variable there, like the alias of `at foo`, which the cast would read differently.
+    if original_ast
+        .literal_parameters()
+        .any(|param| conversion.replaces_value(param.number))
+    {
+        return None;
+    }
+
     let lexed = lex(formatted);
     let mut restored = String::with_capacity(formatted.len());
 
@@ -474,15 +484,32 @@ fn restore_named_parameters(
     // `@` applied to `name`: `@a::int` is `@(a::int)`, so `cast(@a as int)` would mean something
     // else. The restored statement has to parse the same under that reading as well. The tags of
     // a host are plain names there, since `$pgls_t0` doesn't parse as written.
+    //
+    // With the tags as names, a placeholder is a name, like the host's value: libpg_query reads
+    // `at $1` as the typed literal `at '...'`, but `at U%d` is the column `at` with an alias. A
+    // statement that only parses with its other named parameters converted, like `$P`, is read
+    // that way.
     let readable = |text: &str| match tagged {
         Some(_) => pgls_templating::Tagged::readable(text),
         None => text.to_string(),
     };
-    if let Some(mut written_ast) = pgls_query::parse(&readable(original))
+    let written = pgls_query::parse(&readable(original))
         .ok()
         .and_then(|p| p.into_root())
-    {
-        let mut restored_ast = pgls_query::parse(&readable(&restored)).ok()?.into_root()?;
+        .map(|ast| (ast, false))
+        .or_else(|| {
+            tagged?;
+            let converted = pgls_lexer::convert_to_positional_params(&readable(original));
+            Some((pgls_query::parse(&converted).ok()?.into_root()?, true))
+        });
+    if let Some((mut written_ast, converted)) = written {
+        let restored_text = readable(&restored);
+        let restored_text = if converted {
+            pgls_lexer::convert_to_positional_params(&restored_text)
+        } else {
+            restored_text
+        };
+        let mut restored_ast = pgls_query::parse(&restored_text).ok()?.into_root()?;
         // The formatted body of a SQL function, which `original_ast` has, see
         // `sql_function::set_formatted_sql_fn_body`.
         if let (
