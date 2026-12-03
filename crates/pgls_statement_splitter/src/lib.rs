@@ -232,9 +232,8 @@ pub fn split_edited(old: &str, previous: &SplitResult, new: &str) -> SplitResult
 /// 2. Pick the region: the statements of `previous` that the change touches, plus
 ///    [`EDIT_CONTEXT_STATEMENTS`] on each side and the rest of the ranges of the first pass they
 ///    were cut out of, and split that part of `new` alone.
-/// 3. Check that the context statements come out of the region as before, with the same errors.
-///    If they don't, the change reaches beyond the region, or the region's start isn't a
-///    statement start, or their errors depend on the text before the region.
+/// 3. Check that the context statements come out of the region as before. If they don't, the
+///    change reaches beyond the region, or the region's start isn't a statement start.
 /// 4. Put the result together: `previous` before the region, the region, and `previous` after
 ///    the region, shifted by the change in length. The errors are combined the same way.
 fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitResult> {
@@ -432,42 +431,6 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
     } else {
         ranges.len()
     };
-
-    // The context statements taken from the region have to keep their errors too. Their ranges
-    // can come out as before while their errors depend on the text before the region: `with x`
-    // is an incomplete WITH after `-select a comment`, but not after `select a comment`.
-    let same_errors = |context: &[TextRange], moved: &dyn Fn(TextRange) -> Option<TextRange>| {
-        let (Some(first), Some(last)) = (context.first(), context.last()) else {
-            return Some(true);
-        };
-        let old_span = first.cover(*last);
-        let new_span = moved(old_span)?;
-        let old_errors = previous
-            .errors
-            .iter()
-            .filter(|error| {
-                error
-                    .span()
-                    .is_some_and(|span| old_span.contains_range(span))
-            })
-            .map(|error| Some(error.clone().with_span(moved(error.span()?)?)))
-            .collect::<Option<Vec<_>>>()?;
-        let region_errors = region
-            .errors
-            .iter()
-            .filter_map(|error| Some(error.clone().with_span(error.span()? + offset)))
-            .filter(|error| {
-                error
-                    .span()
-                    .is_some_and(|span| new_span.contains_range(span))
-            });
-        Some(region_errors.eq(old_errors))
-    };
-    if !same_errors(ranges.get(kept_before.min(touched)..touched)?, &Some)?
-        || !same_errors(ranges.get(after..kept_after)?, &shift)?
-    {
-        return None;
-    }
 
     let mut result_ranges = Vec::with_capacity(ranges.len() + region_ranges.len());
     result_ranges.extend_from_slice(ranges.get(..kept_before)?);
@@ -2153,6 +2116,16 @@ VALUES
                 "insert into t values (1)",
                 "with x as (select 1) select * from x",
             ),
+            ("insert into t (select 1)", "select a from t"),
+            ("insert into t ((select 1))", "insert into t values (1)"),
+            (
+                "insert into t (values (1))",
+                "with x as (select 1) select * from x",
+            ),
+            (
+                "insert into t (a) (with x as (select 1) select * from x)",
+                "select a from t",
+            ),
         ] {
             Tester::from(format!("{first}\n{next}").as_str())
                 .expect_statements(vec![first, next])
@@ -2163,6 +2136,8 @@ VALUES
             "ALTER ROLE r WITH LOGIN;",
             "INSERT INTO t WITH x AS (SELECT 1) SELECT * FROM x;",
             "INSERT INTO t (a) SELECT 1 UNION ALL\nSELECT 2;",
+            "INSERT INTO t (SELECT 1)\nUNION SELECT 2;",
+            "INSERT INTO t (values)\nSELECT 1;",
         ]);
         // At the end of the text, a name after `WITH` ends the `ALTER` rather than a CTE.
         for sql in [
@@ -2175,7 +2150,8 @@ VALUES
 
     /// `ON`, `ALL`, `DISTINCT`, `KEY`, `SHARE`, `OF` and `OR` continue a statement with a statement keyword
     /// only as the event of a rule, a foreign key or a trigger, in a set operation and in a lock.
-    /// Elsewhere they end it.
+    /// Elsewhere they end it, as does any token after which a statement keyword continues the
+    /// statement, like `ALSO` or `AFTER`, where it's a name that ends a finished statement.
     #[test]
     fn statement_keywords_after_tokens_that_end_statements() {
         for (first, next) in [
@@ -2191,6 +2167,22 @@ VALUES
             ("create index i on t (a) nulls distinct", "select a from t"),
             ("alter table t not of", "delete from t where a = 1"),
             ("select a or", "update t set a = 1"),
+            // Names that end a finished statement.
+            ("move also", "select a from t"),
+            ("move instead", "insert into t values (1)"),
+            ("lock atomic", "select a from t"),
+            ("select x do", "delete from t where a = 1"),
+            ("select x then", "update t set a = 1"),
+            ("analyze x.on", "select a from t"),
+            (
+                "select a from audit order by after",
+                "insert into t values (1)",
+            ),
+            ("select x.grant", "create table t (a int)"),
+            (
+                "alter text search configuration c add mapping for word with recursive",
+                "select a from t",
+            ),
         ] {
             Tester::from(format!("{first}\n{next}").as_str())
                 .expect_statements(vec![first, next])

@@ -186,4 +186,20 @@ mod tests {
         );
         assert_eq!(format.changed_program("select :b, $1", None), Ok(None));
     }
+
+    /// libpg_query reads `at $1` as the typed literal `at '...'`, but to the host `U%d` is the
+    /// alias of the column `at`, also with a `$P` after it, which only parses converted. Found by
+    /// the `formatter_roundtrip` fuzz target.
+    #[test]
+    fn a_directive_after_a_type_name_keyword_is_not_a_typed_literal() {
+        let format = TemplateFormat::new(Template::GoPrintf);
+        for sql in [
+            "DELETE FROM o\nRETURNING at U%d,$P",
+            "select at U%s,$P",
+            "select at U%d",
+        ] {
+            assert_eq!(format.changed_program(sql, None), Ok(None), "{sql}");
+            assert_eq!(format.format(sql, None), sql, "{sql}");
+        }
+    }
 }

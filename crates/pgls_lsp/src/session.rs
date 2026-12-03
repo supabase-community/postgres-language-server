@@ -609,16 +609,20 @@ impl Session {
 
             // The workspace and the session take a change one after the other, so the
             // workspace may have analysed another version, or stopped because of a change. Its
-            // diagnostics don't fit the line index of this one; the change publishes its own.
-            if result
-                .version
-                .is_some_and(|version| version != captured_version)
+            // diagnostics don't fit the line index of this one; the change publishes its own. A
+            // settings change that stopped it keeps the version, and the refresh after the
+            // settings reload publishes the diagnostics.
+            if result.stopped
+                || result
+                    .version
+                    .is_some_and(|version| version != captured_version)
                 || !self.is_current_document(&url, &doc)
             {
                 debug!(
-                    "discarding the diagnostics of version {:?} of {}: the document is at version {captured_version}",
+                    "discarding the diagnostics of version {:?} of {} (stopped: {}): the document is at version {captured_version}",
                     result.version,
                     url.as_str(),
+                    result.stopped,
                 );
                 return Ok(());
             }
