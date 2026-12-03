@@ -298,6 +298,10 @@ const CASES: &[(&str, Expect)] = &[
     ),
     // Functional notation for fields of a composite column
     ("select a(p), b(items.p) from items", Accept),
+    (
+        "select a(coalesce(p)), name(coalesce(i)) from items i",
+        Accept,
+    ),
     // A domain over an array is no `anynonarray`.
     (
         "select array_agg(null::int_list), null || null::int_list",
