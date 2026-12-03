@@ -9,6 +9,7 @@ You have to pick the correct binary for your platform. The following table shoul
 | CPU Architecture | Operating System | Binary name |
 |------------------|------------------|-------------|
 | x86_64 | Linux | `postgres-language-server_x86_64-unknown-linux-gnu` |
+| x86_64 | Linux (musl) | `postgres-language-server_x86_64-unknown-linux-musl` |
 | aarch64 | Linux | `postgres-language-server_aarch64-unknown-linux-gnu` |
 | x86_64 | macOS | `postgres-language-server_x86_64-apple-darwin` |
 | aarch64 (M1/M2) | macOS | `postgres-language-server_aarch64-apple-darwin` |
@@ -16,6 +17,8 @@ You have to pick the correct binary for your platform. The following table shoul
 | aarch64 | Windows | `postgres-language-server_aarch64-pc-windows-msvc.exe` |
 
 > **Note**: Use the Linux variant for Windows Subsystem for Linux (WSL).
+
+> **Note**: The musl binary is statically linked. Pick it on distributions without glibc, such as Alpine, or when you need a binary without system dependencies.
 
 
 ### Homebrew
@@ -57,6 +60,10 @@ chmod +x postgres-language-server
 curl -L https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_x86_64-unknown-linux-gnu -o postgres-language-server
 chmod +x postgres-language-server
 
+# Linux (x86_64, musl)
+curl -L https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_x86_64-unknown-linux-musl -o postgres-language-server
+chmod +x postgres-language-server
+
 # Linux (aarch64)
 curl -L https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_aarch64-unknown-linux-gnu -o postgres-language-server
 chmod +x postgres-language-server
@@ -69,3 +76,33 @@ Invoke-WebRequest -Uri "https://github.com/supabase-community/postgres-language-
 ```
 
 Now you can use the Postgres Language Server by simply running `./postgres-language-server`.
+
+### Build from source
+
+The CLI is not published to crates.io, so `cargo install postgres-language-server` does not work. To build it yourself, clone the repository with its submodule ([libpg_query](https://github.com/pganalyze/libpg_query) lives in `crates/pgls_query/vendor/libpg_query`):
+
+```sh
+git clone --recursive https://github.com/supabase-community/postgres-language-server
+cd postgres-language-server
+# In an existing clone: git submodule update --init
+```
+
+You need:
+
+- the Rust toolchain pinned in `rust-toolchain.toml`, which rustup installs on the first `cargo` command,
+- a C compiler,
+- libclang, for bindgen in `crates/pgls_query/build.rs`. Set `LIBCLANG_PATH` to the directory that contains it if it is not found,
+- the [tree-sitter CLI](https://github.com/tree-sitter/tree-sitter/tree/master/crates/cli) at the version in `.tree-sitter-cli-version` on the `PATH`, e.g. `cargo install tree-sitter-cli --version "$(cat .tree-sitter-cli-version)" --locked`,
+- Node.js, which `tree-sitter generate` runs `grammar.js` with.
+
+[Nix](https://nixos.org) users get all of these with `nix develop` (see `flake.nix`).
+
+Then build the CLI:
+
+```sh
+cargo build --release -p pgls_cli
+```
+
+The binary is `target/release/postgres-language-server`. A bare `cargo build` in the root builds the whole workspace, including the code generators and test tooling, which you don't need for the CLI.
+
+A clean release build takes about 4 minutes with `-j 6` on 8 cores and uses about 1.7 GB of disk in `target/`. The largest single process peaks at about 2.6 GB of RAM: `tree-sitter generate` needs about 2.5 GB.
