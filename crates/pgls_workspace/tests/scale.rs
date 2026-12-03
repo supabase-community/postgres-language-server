@@ -125,6 +125,7 @@ fn costs(statements: usize) -> [(usize, usize); 4] {
     let format = measure(|| {
         let result = workspace
             .pull_file_formatting(PullFileFormattingParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 range: None,

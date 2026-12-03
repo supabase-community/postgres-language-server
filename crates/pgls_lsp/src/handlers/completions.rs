@@ -31,6 +31,7 @@ pub(crate) fn pull_completions(
         project_key,
         path,
         position,
+        generation: doc.generation,
     }) {
         Ok(result) => Ok(Some(result)),
         Err(WorkspaceError::DatabaseConnectionError(_)) => Ok(None),

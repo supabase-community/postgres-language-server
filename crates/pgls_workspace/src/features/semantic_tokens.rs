@@ -9,6 +9,11 @@ pub struct PullSemanticTokensParams {
     /// The tokens of the statements that overlap this range are returned. `None` for the whole
     /// file.
     pub range: Option<TextRange>,
+    /// The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has
+    /// another one, the request fails with `DocumentChanged`. `None` reads the content the file
+    /// has.
+    #[serde(default)]
+    pub generation: Option<u64>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, Default)]

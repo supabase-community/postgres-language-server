@@ -140,9 +140,21 @@ impl FileSnapshot {
         self.settings.get_settings_for_path(project_key, path)
     }
 
-    /// The open document.
-    pub(super) fn document(&self) -> Result<&Arc<Document>, WorkspaceError> {
-        self.document.as_ref().ok_or_else(WorkspaceError::not_found)
+    /// The open document, if it has the content of `generation` (see
+    /// [`Document::content_generation`]) when the request names one. A request that names a
+    /// generation works on exactly that content, so its offsets are of the text its client wrote.
+    /// O(1).
+    pub(super) fn document(
+        &self,
+        generation: Option<u64>,
+    ) -> Result<&Arc<Document>, WorkspaceError> {
+        let Some(expected) = generation else {
+            return self.document.as_ref().ok_or_else(WorkspaceError::not_found);
+        };
+        self.document
+            .as_ref()
+            .filter(|document| document.content_generation() == expected)
+            .ok_or_else(WorkspaceError::document_changed)
     }
 }
 
@@ -435,17 +447,19 @@ impl WorkspaceState {
 
     /// Opens the document at `path` with `content`. A client that opens the file again without
     /// closing it sends its current text, which replaces the document and its caches like a close
-    /// and an open. Returns the replaced document, for the caller to drop without the lock.
+    /// and an open. Returns the generation of the content, see [`Document::content_generation`],
+    /// and the replaced document, for the caller to drop without the lock.
     pub(super) fn open(
         &mut self,
         project_key: ProjectKey,
         path: PgLSPath,
         content: String,
         version: i32,
-    ) -> Option<Arc<Document>> {
+    ) -> (u64, Option<Arc<Document>>) {
         let settings = self.document_settings(project_key, &path);
         let document = Document::open(settings, content, version, &mut self.generations);
-        self.documents.insert(path, Arc::new(document))
+        let generation = document.content_generation();
+        (generation, self.documents.insert(path, Arc::new(document)))
     }
 
     /// Closes the document at `path`. Returns it, for the caller to drop without the lock.
@@ -454,24 +468,26 @@ impl WorkspaceState {
     }
 
     /// Replaces the content of the document at `path`, after giving it the current settings of
-    /// `project_key` if it doesn't have them, or opens it. Returns what the changes invalidated in
-    /// its cache, for the caller to drop without the lock.
+    /// `project_key` if it doesn't have them, or opens it. Returns the generation of the content,
+    /// see [`Document::content_generation`], and what the changes invalidated in its cache, for
+    /// the caller to drop without the lock.
     pub(super) fn change(
         &mut self,
         project_key: ProjectKey,
         path: &PgLSPath,
         content: String,
         version: i32,
-    ) -> [Option<StaleEntries>; 2] {
+    ) -> (u64, [Option<StaleEntries>; 2]) {
         let stale_settings = self.refresh(project_key, path);
         let Some(doc) = self.documents.get_mut(path) else {
-            self.open(project_key, path.clone(), content, version);
-            return [stale_settings, None];
+            let (generation, _) = self.open(project_key, path.clone(), content, version);
+            return (generation, [stale_settings, None]);
         };
         // A read that still works on the previous version keeps it. The copy shares the
         // document's cache.
-        let stale = Arc::make_mut(doc).update_content(content, version, &mut self.generations);
-        [stale_settings, Some(stale)]
+        let doc = Arc::make_mut(doc);
+        let stale = doc.update_content(content, version, &mut self.generations);
+        (doc.content_generation(), [stale_settings, Some(stale)])
     }
 
     /// Gives the open document at `path` the current settings of `project_key`, if the settings
@@ -575,7 +591,8 @@ mod tests {
     /// settings older than ones it got, every change and read leaves it with the current ones,
     /// and a read of a document that has them doesn't make the reads on it outdated. A snapshot
     /// keeps the settings and the document it took, consistent with each other, while later
-    /// changes copy them.
+    /// changes copy them. A read pinned to the content of the last open or edit works on that
+    /// content across settings changes, and one pinned to any other content fails.
     #[test]
     fn documents_only_get_newer_settings_and_reads_keep_their_snapshot() {
         let path = PgLSPath::new("20250301120000_migration.sql");
@@ -586,16 +603,23 @@ mod tests {
             let project_key = state.register_project(PathBuf::new(), None);
             let mut snapshots: Vec<(FileSnapshot, u64, MigrationTool)> = Vec::new();
             let mut got: Option<u64> = None;
+            // The content generations that opens and edits returned, the last one current.
+            let mut written: Vec<u64> = Vec::new();
             for (version, change) in (1..).zip(order) {
                 match *change {
                     Change::Open => {
-                        drop(state.open(project_key, path.clone(), "select 1;".into(), version));
+                        let (generation, replaced) =
+                            state.open(project_key, path.clone(), "select 1;".into(), version);
+                        drop(replaced);
+                        written.push(generation);
                     }
                     Change::Edit => {
-                        let stale = state.change(project_key, &path, "select 2;".into(), version);
+                        let (generation, stale) =
+                            state.change(project_key, &path, "select 2;".into(), version);
                         for stale in stale.into_iter().flatten() {
                             stale.drop_in_background();
                         }
+                        written.push(generation);
                     }
                     Change::Close => {
                         drop(state.close(&path));
@@ -618,6 +642,17 @@ mod tests {
                             assert_eq!(
                                 before.generation() == after.generation(),
                                 before.has_migration_tool_of(project_key, state.settings_version),
+                                "{order:?}"
+                            );
+                        }
+                        // A read pinned to the content of the last open or edit works on it,
+                        // whatever settings changed since, and one pinned to an older content
+                        // or to a closed document doesn't.
+                        for (index, &generation) in written.iter().enumerate() {
+                            let current = index + 1 == written.len() && snapshot.document.is_some();
+                            assert_eq!(
+                                snapshot.document(Some(generation)).is_ok(),
+                                current,
                                 "{order:?}"
                             );
                         }
@@ -671,7 +706,11 @@ mod tests {
         let path = PgLSPath::new("file.sql");
         let mut state = WorkspaceState::default();
         let project_key = state.register_project(PathBuf::new(), None);
-        drop(state.open(project_key, path.clone(), "select a;".into(), 1));
+        drop(
+            state
+                .open(project_key, path.clone(), "select a;".into(), 1)
+                .1,
+        );
 
         let generation = |state: &WorkspaceState| state.document(&path).unwrap().generation();
         let check = |state: &mut WorkspaceState, generation: u64| {
@@ -708,6 +747,7 @@ mod tests {
         let edit = |state: &mut WorkspaceState, content: &str, version: i32| {
             for stale in state
                 .change(project_key, &path, content.into(), version)
+                .1
                 .into_iter()
                 .flatten()
             {

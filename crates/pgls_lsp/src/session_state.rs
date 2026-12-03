@@ -2,12 +2,14 @@
 //! plain data that one task owns and changes one event at a time ([`SessionState::step`]).
 //!
 //! A step decides everything about an event at once: whether a run's diagnostics are current,
-//! what the client gets next, and how the workspace's documents change. The workspace writes are
-//! applied in the same step, so the workspace has a file exactly while its document is open here,
-//! and a run whose document changed or closed since it started is never published. Nothing else
-//! writes the file of an open document: the `pgls/*` requests that write files are refused for
-//! one ([`SessionState::has_open`]). The publishes leave in the order the steps decided on, one
-//! at a time, and a document has at most one waiting: a newer one replaces it.
+//! what the client gets next, and how the workspace's documents change. The step writes the
+//! workspace itself, so the workspace has a file exactly while its document is open here, and
+//! keeps the generation that the workspace gave the text: a document's state and the workspace's
+//! content are the same one, and a run whose document changed or closed since it started is
+//! never published. Nothing else writes the file of an open document: the `pgls/*` requests that
+//! write files are refused for one ([`SessionState::has_open`]). The publishes leave in the order
+//! the steps decided on, one at a time, and a document has at most one waiting: a newer one
+//! replaces it.
 //!
 //! The task that owns the state does the effects of a step (`Session::run_core`); the simulation
 //! tests do them in an order of their choosing. The state reads no clock: each step gets the time
@@ -44,8 +46,6 @@ pub(crate) struct SessionState {
     free: Vec<u32>,
     /// The index of each document in `slots`.
     by_uri: FxHashMap<Uri, u32>,
-    /// The generation of the next state of a document, see [`Document::generation`].
-    next_generation: u64,
     /// The number of the next diagnostics run.
     next_run: u64,
     /// The documents with a publish waiting, oldest first, each once.
@@ -91,7 +91,7 @@ enum Probe {
 struct Run {
     id: u64,
     /// The generation of the document that the run analyses.
-    generation: u64,
+    generation: Option<u64>,
 }
 
 /// What happens to the session, in the order the task handles it.
@@ -119,9 +119,11 @@ pub(crate) enum Event {
     /// was invalidated or a statement was executed.
     Refresh,
     /// The run `run` of [`Effect::Analyse`] finished, with the diagnostics it found, or none if
-    /// it failed or its document changed meanwhile. The step converts them with the line index
-    /// of the document once it knows that the run analysed its current text: a document closed
-    /// and opened again can have the version of the run, but another text.
+    /// it failed or a change stopped it. The step converts them with the line index of the
+    /// document once it knows that the document's generation is still the run's: only the steps
+    /// change the workspace's text of an open document, each with a new generation, so the run
+    /// read the text of that line index. A document closed and opened again can have the version
+    /// of the run, but another text.
     Analysed {
         slot: u32,
         run: u64,
@@ -141,8 +143,6 @@ pub(crate) enum Event {
 
 /// What a step asks the task to do.
 pub(crate) enum Effect {
-    /// A change of the workspace's documents, which the task applies before the next step.
-    Write(Write),
     /// Runs the diagnostics of a document, and sends [`Event::Analysed`] when they are done.
     Analyse(Analyse),
     /// Publishes diagnostics, and sends [`Event::Sent`] when they were written. One is in flight
@@ -159,7 +159,7 @@ pub(crate) enum Effect {
     RefreshEditorFeatures,
 }
 
-/// A change of a document of the workspace.
+/// A change of a document of the workspace, which a step makes through the `write` it gets.
 pub(crate) enum Write {
     Open {
         uri: Uri,
@@ -183,26 +183,34 @@ impl Write {
         }
     }
 
+    /// Writes the workspace, and returns the generation of the text it has now, see
+    /// [`Document::generation`].
     pub(crate) fn apply(
         self,
         workspace: &dyn Workspace,
         project_key: ProjectKey,
-    ) -> Result<(), WorkspaceError> {
+    ) -> Result<Option<u64>, WorkspaceError> {
         let path = PgLSPath::new(document_path(self.uri()));
         match self {
-            Write::Open { version, text, .. } => workspace.open_file(OpenFileParams {
-                project_key,
-                path,
-                version,
-                content: text,
-            }),
-            Write::Change { version, text, .. } => workspace.change_file(ChangeFileParams {
-                project_key,
-                path,
-                version,
-                content: text,
-            }),
-            Write::Close { .. } => workspace.close_file(CloseFileParams { project_key, path }),
+            Write::Open { version, text, .. } => workspace
+                .open_file(OpenFileParams {
+                    project_key,
+                    path,
+                    version,
+                    content: text,
+                })
+                .map(|opened| opened.generation),
+            Write::Change { version, text, .. } => workspace
+                .change_file(ChangeFileParams {
+                    project_key,
+                    path,
+                    version,
+                    content: text,
+                })
+                .map(|changed| changed.generation),
+            Write::Close { .. } => workspace
+                .close_file(CloseFileParams { project_key, path })
+                .map(|()| None),
         }
     }
 }
@@ -213,14 +221,13 @@ pub(crate) struct Analyse {
     pub(crate) slot: u32,
     pub(crate) run: u64,
     pub(crate) uri: Uri,
-    /// The version of the document when the run started.
-    pub(crate) version: i32,
     pub(crate) checks: DatabaseChecks,
 }
 
 impl Analyse {
     /// Analyses the document as `workspace` has it now. Its text is that of the run's start
-    /// unless a step changed the document since, and then the step drops the result.
+    /// unless a step changed the document since, with a new generation, and then the step drops
+    /// the result.
     pub(crate) fn execute(
         &self,
         workspace: &dyn Workspace,
@@ -245,15 +252,10 @@ impl Analyse {
                 return None;
             }
         };
-        // Stopped by a change of the document or of its settings, which keeps the version, or
-        // the step's write of the workspace failed, which left another version. A stopped pull
-        // has no diagnostics, which doesn't mean that the document has none: the step that
-        // stopped it starts another run, or the refresh after the settings reload does.
-        let outdated = result.stopped
-            || result
-                .version
-                .is_some_and(|version| version != self.version);
-        (!outdated).then_some(result.diagnostics)
+        // Stopped by a change of the document or of its settings. A stopped pull has no
+        // diagnostics, which doesn't mean that the document has none: the step that stopped it
+        // starts another run, or the refresh after the settings reload does.
+        (!result.stopped).then_some(result.diagnostics)
     }
 }
 
@@ -264,7 +266,6 @@ impl SessionState {
             slots: Vec::new(),
             free: Vec::new(),
             by_uri: FxHashMap::default(),
-            next_generation: 0,
             next_run: 0,
             outbox: VecDeque::new(),
             sending: false,
@@ -275,14 +276,31 @@ impl SessionState {
         }
     }
 
-    /// Handles `event` at `now`, the time since the session started, and appends what the task
-    /// has to do to `effects`, in order. O(1), except for building the line index of a text,
-    /// converting the diagnostics of a run, and [`Event::Refresh`] and [`Event::Timer`], which
-    /// are O(documents).
-    pub(crate) fn step(&mut self, now: Duration, event: Event, effects: &mut Vec<Effect>) {
+    /// Handles `event` at `now`, the time since the session started, makes its changes of the
+    /// workspace's documents with `write`, which returns the generation of the text the
+    /// workspace has after it, and appends what the task has to do to `effects`, in order. O(1),
+    /// except for building the line index of a text, the writes, converting the diagnostics of a
+    /// run, and [`Event::Refresh`] and [`Event::Timer`], which are O(documents).
+    pub(crate) fn step(
+        &mut self,
+        now: Duration,
+        event: Event,
+        mut write: impl FnMut(Write) -> Option<u64>,
+        effects: &mut Vec<Effect>,
+    ) {
         match event {
             Event::DidOpen { uri, version, text } => {
-                let doc = self.next_document(version, &text);
+                let line_index = Arc::new(LineIndex::new(&text));
+                let generation = write(Write::Open {
+                    uri: uri.clone(),
+                    version,
+                    text,
+                });
+                let doc = Document {
+                    generation,
+                    version,
+                    line_index,
+                };
                 let slot = self.slot_of(&uri, &doc);
                 let Some(s) = self.slots.get_mut(slot as usize) else {
                     return;
@@ -292,7 +310,6 @@ impl SessionState {
                 s.wanted = None;
                 // A clear that an earlier close left waiting stays: the run below replaces it,
                 // or, if the run fails, it clears the diagnostics of the closed document.
-                effects.push(Effect::Write(Write::Open { uri, version, text }));
                 self.start(slot, DatabaseChecks::Run, effects);
             }
             Event::DidChange { uri, version, text } => {
@@ -300,7 +317,17 @@ impl SessionState {
                     debug!("ignoring a change of {}, which isn't open", uri.as_str());
                     return;
                 };
-                let doc = self.next_document(version, &text);
+                let line_index = Arc::new(LineIndex::new(&text));
+                let generation = write(Write::Change {
+                    uri: uri.clone(),
+                    version,
+                    text,
+                });
+                let doc = Document {
+                    generation,
+                    version,
+                    line_index,
+                };
                 let at = now + self.debounce.diagnostics;
                 let Some(s) = self.slots.get_mut(slot as usize) else {
                     return;
@@ -314,7 +341,6 @@ impl SessionState {
                     _ => DatabaseChecks::Reuse,
                 };
                 s.wanted = Some((checks, at));
-                effects.push(Effect::Write(Write::Change { uri, version, text }));
             }
             Event::DidSave { uri } => {
                 let Some(slot) = self.open_slot(&uri) else {
@@ -334,7 +360,7 @@ impl SessionState {
                     s.open = false;
                     s.wanted = None;
                 }
-                effects.push(Effect::Write(Write::Close { uri }));
+                write(Write::Close { uri });
                 self.publish(slot, (None, Vec::new()), effects);
             }
             Event::Timer => {
@@ -486,16 +512,6 @@ impl SessionState {
         slot
     }
 
-    fn next_document(&mut self, version: i32, text: &str) -> Document {
-        let generation = self.next_generation;
-        self.next_generation += 1;
-        Document {
-            generation,
-            version,
-            line_index: Arc::new(LineIndex::new(text)),
-        }
-    }
-
     /// Checks whether the database of `uri` is reachable, after the probe in flight if there is
     /// one.
     fn probe(&mut self, uri: Uri, effects: &mut Vec<Effect>) {
@@ -534,7 +550,6 @@ impl SessionState {
             slot,
             run: id,
             uri: s.uri.clone(),
-            version: s.doc.version,
             checks,
         }));
     }
@@ -597,9 +612,9 @@ impl SessionState {
     pub(crate) fn ids(&self, runs: &mut Vec<u64>, generations: &mut Vec<u64>) {
         for (index, s) in self.slots.iter().enumerate() {
             if !self.free.contains(&(index as u32)) {
-                generations.push(s.doc.generation);
+                generations.extend(s.doc.generation);
                 runs.extend(s.run.map(|run| run.id));
-                generations.extend(s.run.map(|run| run.generation));
+                generations.extend(s.run.and_then(|run| run.generation));
             }
         }
     }
@@ -627,12 +642,15 @@ impl SessionState {
             (
                 &s.uri,
                 s.open,
-                rank(generations, s.doc.generation),
+                s.doc.generation.map(|g| rank(generations, g)),
                 s.doc.version,
             )
                 .hash(state);
             s.run
-                .map(|run| (rank(runs, run.id), rank(generations, run.generation)))
+                .map(|run| {
+                    let generation = run.generation.map(|g| rank(generations, g));
+                    (rank(runs, run.id), generation)
+                })
                 .hash(state);
             s.wanted
                 .map(|(checks, at)| (checks == DatabaseChecks::Run, at.saturating_sub(now)))
@@ -653,6 +671,7 @@ mod tests {
     //! The races that the server had, each as the order of events that caused it.
 
     use std::str::FromStr;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
 
@@ -664,17 +683,40 @@ mod tests {
         SessionState::new(DebounceDurations::default(), PositionEncoding::Utf8)
     }
 
+    /// The generation that the workspace gives the text of `write`: a new one for each.
+    fn generation_of(write: &Write) -> Option<u64> {
+        static GENERATIONS: AtomicU64 = AtomicU64::new(0);
+        match write {
+            Write::Open { .. } | Write::Change { .. } => {
+                Some(GENERATIONS.fetch_add(1, Ordering::Relaxed))
+            }
+            Write::Close { .. } => None,
+        }
+    }
+
     fn step(state: &mut SessionState, event: Event) -> Vec<Effect> {
         let mut effects = Vec::new();
-        state.step(Duration::ZERO, event, &mut effects);
+        state.step(Duration::ZERO, event, |w| generation_of(&w), &mut effects);
         effects
+    }
+
+    /// The writes of the step of `event`.
+    fn writes(state: &mut SessionState, event: Event) -> Vec<Write> {
+        let mut writes = Vec::new();
+        let write = |write: Write| {
+            let generation = generation_of(&write);
+            writes.push(write);
+            generation
+        };
+        state.step(Duration::ZERO, event, write, &mut Vec::new());
+        writes
     }
 
     /// Steps `state` at the time of its next deadline.
     fn timer(state: &mut SessionState) -> Vec<Effect> {
         let mut effects = Vec::new();
         if let Some(now) = state.next_deadline() {
-            state.step(now, Event::Timer, &mut effects);
+            state.step(now, Event::Timer, |w| generation_of(&w), &mut effects);
         }
         effects
     }
@@ -690,8 +732,8 @@ mod tests {
         ))
     }
 
-    fn change(state: &mut SessionState, version: i32) -> Vec<Effect> {
-        step(
+    fn change(state: &mut SessionState, version: i32) -> Vec<Write> {
+        writes(
             state,
             Event::DidChange {
                 uri: uri(),
@@ -745,7 +787,7 @@ mod tests {
 
     /// The generation of the document's current state, if it is open.
     fn generation(state: &SessionState) -> Option<u64> {
-        state.snapshot(&uri()).map(|doc| doc.generation)
+        state.snapshot(&uri()).and_then(|doc| doc.generation)
     }
 
     /// #1008: the version repeats on a reopen, the generation doesn't.
@@ -784,8 +826,8 @@ mod tests {
         let first = open(&mut state, 0);
         let changed = change(&mut state, 1);
         assert!(matches!(
-            changed.first(),
-            Some(Effect::Write(Write::Change { version: 1, .. }))
+            changed.as_slice(),
+            [Write::Change { version: 1, .. }]
         ));
         assert!(sent(&analysed(&mut state, first)).is_empty());
         let second = run_of(&timer(&mut state));
@@ -837,11 +879,8 @@ mod tests {
     fn a_close_closes_the_file_and_the_document_at_once() {
         let mut state = state();
         open(&mut state, 0);
-        let closed = close(&mut state);
-        assert!(matches!(
-            closed.first(),
-            Some(Effect::Write(Write::Close { .. }))
-        ));
+        let closed = writes(&mut state, Event::DidClose { uri: uri() });
+        assert!(matches!(closed.as_slice(), [Write::Close { .. }]));
         assert!(state.snapshot(&uri()).is_none());
     }
 
@@ -911,17 +950,15 @@ mod tests {
             })
             .unwrap();
         let mut state = state();
-        // Applies the writes of `event`, and returns the run it starts.
+        // Steps `event` with the workspace, and returns the run it starts.
         let handle = |state: &mut SessionState, event| {
-            let mut run = None;
-            for effect in step(state, event) {
-                match effect {
-                    Effect::Write(write) => write.apply(&workspace, project_key).unwrap(),
-                    Effect::Analyse(analyse) => run = Some(analyse),
-                    _ => {}
-                }
-            }
-            run
+            let mut effects = Vec::new();
+            let write = |write: Write| write.apply(&workspace, project_key).unwrap();
+            state.step(Duration::ZERO, event, write, &mut effects);
+            effects.into_iter().find_map(|effect| match effect {
+                Effect::Analyse(analyse) => Some(analyse),
+                _ => None,
+            })
         };
         let open = |text: &str| Event::DidOpen {
             uri: uri(),
