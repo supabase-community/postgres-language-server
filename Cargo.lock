@@ -2813,6 +2813,7 @@ dependencies = [
  "pgls_lexer",
  "pgls_pretty_print",
  "pgls_query",
+ "pgls_statement_splitter",
  "pgls_text_size",
  "tracing",
 ]
