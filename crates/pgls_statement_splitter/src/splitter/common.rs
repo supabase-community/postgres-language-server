@@ -269,6 +269,11 @@ impl Splitter<'_> {
                             if !self.hold_back_statement_starts {
                                 break;
                             }
+                            // Held back, it's a name, so it doesn't start the query of an
+                            // `INSERT INTO` or after CTEs: in `select - insert into t select`,
+                            // the second `select` starts a statement.
+                            self.advance()?;
+                            continue;
                         }
                         if kind == SyntaxKind::WITH_KW {
                             cte_query = true;
