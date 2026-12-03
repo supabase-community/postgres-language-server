@@ -2116,6 +2116,16 @@ VALUES
                 "insert into t values (1)",
                 "with x as (select 1) select * from x",
             ),
+            ("insert into t (select 1)", "select a from t"),
+            ("insert into t ((select 1))", "insert into t values (1)"),
+            (
+                "insert into t (values (1))",
+                "with x as (select 1) select * from x",
+            ),
+            (
+                "insert into t (a) (with x as (select 1) select * from x)",
+                "select a from t",
+            ),
         ] {
             Tester::from(format!("{first}\n{next}").as_str())
                 .expect_statements(vec![first, next])
@@ -2126,6 +2136,8 @@ VALUES
             "ALTER ROLE r WITH LOGIN;",
             "INSERT INTO t WITH x AS (SELECT 1) SELECT * FROM x;",
             "INSERT INTO t (a) SELECT 1 UNION ALL\nSELECT 2;",
+            "INSERT INTO t (SELECT 1)\nUNION SELECT 2;",
+            "INSERT INTO t (values)\nSELECT 1;",
         ]);
         // At the end of the text, a name after `WITH` ends the `ALTER` rather than a CTE.
         for sql in [
