@@ -701,8 +701,8 @@ impl World {
             Choice::DatabaseUp => self.database = true,
             Choice::Probed if workspaces.faults.is_some() => {
                 let uri = self.start_probe();
-                let reachable = workspaces.probe(&uri);
-                self.probed_with(reachable, workspaces);
+                let probed = workspaces.probe(&uri);
+                self.probed_with(probed, workspaces);
             }
             Choice::Read(index) if workspaces.faults.is_some() => {
                 let request = self.requests[index].take().unwrap();

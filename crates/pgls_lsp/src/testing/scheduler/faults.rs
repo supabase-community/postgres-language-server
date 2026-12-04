@@ -581,11 +581,11 @@ impl Workspaces {
         self.faults().version += 1;
     }
 
-    /// The probe of the database of `uri`: whether every connection of its project is reachable.
-    fn probe_with(live: &WorkspaceServer, fallback: ProjectKey, uri: &Uri) -> bool {
+    /// The probe of the database of `uri`, as the session's: whether every connection of its
+    /// project is reachable, and when the workspace tries them again.
+    fn probe_with(live: &WorkspaceServer, fallback: ProjectKey, uri: &Uri) -> Event {
         let project_key = Self::project_key(live, fallback, uri);
-        live.check_database_connection(CheckDatabaseConnectionParams { project_key })
-            .is_ok_and(|connection| connection.errors.is_empty())
+        Event::probed(live.check_database_connection(CheckDatabaseConnectionParams { project_key }))
     }
 
     /// Reads the inlay hints of the whole document of `request`, pinned to its snapshot's
@@ -634,7 +634,7 @@ impl Workspaces {
             .collect()
     }
 
-    pub(super) fn probe(&self, uri: &Uri) -> bool {
+    pub(super) fn probe(&self, uri: &Uri) -> Event {
         let (live, key) = self.live.as_ref().unwrap();
         Self::probe_with(live, *key, uri)
     }
@@ -663,10 +663,12 @@ impl World {
         self.probe.take().unwrap()
     }
 
-    /// Steps the answer of the probe.
-    pub(super) fn probed_with(&mut self, reachable: bool, workspaces: &mut Workspaces) {
-        self.probed = reachable;
-        self.step(Event::Probed { reachable }, workspaces);
+    /// Steps the answer of the probe, an [`Event::Probed`].
+    pub(super) fn probed_with(&mut self, probed: Event, workspaces: &mut Workspaces) {
+        if let Event::Probed { reachable, .. } = &probed {
+            self.probed = *reachable;
+        }
+        self.step(probed, workspaces);
         self.check_refreshed();
     }
 
@@ -856,9 +858,9 @@ impl Driver {
             }
             Choice::Probed => {
                 let uri = self.world.lock().start_probe();
-                let reachable = Workspaces::probe_with(&workspace, fallback, &uri);
+                let probed = Workspaces::probe_with(&workspace, fallback, &uri);
                 let mut world = self.world.lock();
-                world.probed_with(reachable, &mut self.workspaces.lock());
+                world.probed_with(probed, &mut self.workspaces.lock());
             }
             Choice::Read(index) => {
                 let request = {
