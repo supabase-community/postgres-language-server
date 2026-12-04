@@ -276,6 +276,8 @@
       
       
       
+        
+      
       
         <label class="md-nav__link md-nav__link--active" for="__toc">
           
@@ -317,6 +319,8 @@
   
   
   
+    
+  
   
     <label class="md-nav__title" for="__toc">
       <span class="md-nav__icon md-icon"></span>
@@ -325,18 +329,6 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#manual-installation" class="md-nav__link">
-    <span class="md-ellipsis">
-      <span class="md-typeset">
-        Manual installation
-      </span>
-    </span>
-  </a>
-  
-    <nav class="md-nav" aria-label="Manual installation">
-      <ul class="md-nav__list">
-        
-          <li class="md-nav__item">
   <a href="#supported-platforms" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -346,8 +338,8 @@
   </a>
   
 </li>
-        
-          <li class="md-nav__item">
+      
+        <li class="md-nav__item">
   <a href="#homebrew" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -357,8 +349,8 @@
   </a>
   
 </li>
-        
-          <li class="md-nav__item">
+      
+        <li class="md-nav__item">
   <a href="#nix" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -368,8 +360,8 @@
   </a>
   
 </li>
-        
-          <li class="md-nav__item">
+      
+        <li class="md-nav__item">
   <a href="#using-a-published-binary" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -379,8 +371,8 @@
   </a>
   
 </li>
-        
-          <li class="md-nav__item">
+      
+        <li class="md-nav__item">
   <a href="#build-from-source" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -388,11 +380,6 @@
       </span>
     </span>
   </a>
-  
-</li>
-        
-      </ul>
-    </nav>
   
 </li>
       
@@ -1242,6 +1229,8 @@
                     
                     
                     
+                      
+                    
                     
                       <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
                       <div class="md-sidebar-button__wrapper">
@@ -1257,6 +1246,8 @@
   
   
   
+    
+  
   
     <label class="md-nav__title" for="__toc">
       <span class="md-nav__icon md-icon"></span>
@@ -1265,18 +1256,6 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#manual-installation" class="md-nav__link">
-    <span class="md-ellipsis">
-      <span class="md-typeset">
-        Manual installation
-      </span>
-    </span>
-  </a>
-  
-    <nav class="md-nav" aria-label="Manual installation">
-      <ul class="md-nav__list">
-        
-          <li class="md-nav__item">
   <a href="#supported-platforms" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1286,8 +1265,8 @@
   </a>
   
 </li>
-        
-          <li class="md-nav__item">
+      
+        <li class="md-nav__item">
   <a href="#homebrew" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1297,8 +1276,8 @@
   </a>
   
 </li>
-        
-          <li class="md-nav__item">
+      
+        <li class="md-nav__item">
   <a href="#nix" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1308,8 +1287,8 @@
   </a>
   
 </li>
-        
-          <li class="md-nav__item">
+      
+        <li class="md-nav__item">
   <a href="#using-a-published-binary" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1319,8 +1298,8 @@
   </a>
   
 </li>
-        
-          <li class="md-nav__item">
+      
+        <li class="md-nav__item">
   <a href="#build-from-source" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1328,11 +1307,6 @@
       </span>
     </span>
   </a>
-  
-</li>
-        
-      </ul>
-    </nav>
   
 </li>
       
@@ -1355,11 +1329,9 @@
   
 
 
-  <h1 id="__skip">Manual Installation</h1>
-
-<h2 id="manual-installation">Manual installation<a class="headerlink" href="#manual-installation" title="Permanent link">&para;</a></h2>
+<h1 id="manual-installation">Manual Installation<a class="headerlink" href="#manual-installation" title="Permanent link">&para;</a></h1>
 <p>Directly installing the standalone CLI can be a great alternative if you are not already using a package manager.</p>
-<h3 id="supported-platforms">Supported platforms<a class="headerlink" href="#supported-platforms" title="Permanent link">&para;</a></h3>
+<h2 id="supported-platforms">Supported platforms<a class="headerlink" href="#supported-platforms" title="Permanent link">&para;</a></h2>
 <p>You have to pick the correct binary for your platform. The following table should help you do so.</p>
 <table>
 <thead>
@@ -1412,15 +1384,15 @@
 </tr>
 </tbody>
 </table>
-<blockquote>
-<p><strong>Note</strong>: Use the Linux variant for Windows Subsystem for Linux (WSL).</p>
-<p><strong>Note</strong>: The musl binary is statically linked. Pick it on distributions without glibc, such as Alpine, or when you need a binary without system dependencies.</p>
-</blockquote>
-<h3 id="homebrew">Homebrew<a class="headerlink" href="#homebrew" title="Permanent link">&para;</a></h3>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Use the Linux variant for Windows Subsystem for Linux (WSL). The musl binary is statically linked: pick it on distributions without glibc, such as Alpine, or when you need a binary without system dependencies.</p>
+</div>
+<h2 id="homebrew">Homebrew<a class="headerlink" href="#homebrew" title="Permanent link">&para;</a></h2>
 <p>Postgres Language Server is available as a <a href="https://formulae.brew.sh/formula/postgres-language-server">Homebrew formula</a> for macOS and Linux users.</p>
 <div class="highlight"><pre><span></span><code>brew<span class="w"> </span>install<span class="w"> </span>postgres-language-server
 </code></pre></div>
-<h3 id="nix">Nix<a class="headerlink" href="#nix" title="Permanent link">&para;</a></h3>
+<h2 id="nix">Nix<a class="headerlink" href="#nix" title="Permanent link">&para;</a></h2>
 <p>The CLI is packaged in <a href="https://search.nixos.org/packages?query=postgres-language-server">nixpkgs</a> as <code>postgres-language-server</code>:</p>
 <div class="highlight"><pre><span></span><code><span class="c1"># Install into your profile</span>
 nix<span class="w"> </span>profile<span class="w"> </span>install<span class="w"> </span>nixpkgs#postgres-language-server
@@ -1429,7 +1401,7 @@ nix<span class="w"> </span>profile<span class="w"> </span>install<span class="w"
 nix<span class="w"> </span>run<span class="w"> </span>nixpkgs#postgres-language-server<span class="w"> </span>--<span class="w"> </span>--version
 </code></pre></div>
 <p>In a NixOS, home-manager or <code>devShell</code> configuration, add <code>pkgs.postgres-language-server</code> to the list of packages. The nixpkgs version can lag behind the latest GitHub release.</p>
-<h3 id="using-a-published-binary">Using a published binary<a class="headerlink" href="#using-a-published-binary" title="Permanent link">&para;</a></h3>
+<h2 id="using-a-published-binary">Using a published binary<a class="headerlink" href="#using-a-published-binary" title="Permanent link">&para;</a></h2>
 <p>To install postgres-language-server, grab the executable for your platform from the latest CLI release on GitHub and give it execution permission.</p>
 <div class="highlight"><pre><span></span><code><span class="c1"># macOS arm (M1 or newer)</span>
 curl<span class="w"> </span>-L<span class="w"> </span>https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_aarch64-apple-darwin<span class="w"> </span>-o<span class="w"> </span>postgres-language-server
@@ -1458,7 +1430,7 @@ Invoke-WebRequest<span class="w"> </span>-Uri<span class="w"> </span><span class
 Invoke-WebRequest<span class="w"> </span>-Uri<span class="w"> </span><span class="s2">"https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_aarch64-pc-windows-msvc.exe"</span><span class="w"> </span>-OutFile<span class="w"> </span><span class="s2">"postgres-language-server.exe"</span>
 </code></pre></div>
 <p>Now you can use the Postgres Language Server by simply running <code>./postgres-language-server</code>.</p>
-<h3 id="build-from-source">Build from source<a class="headerlink" href="#build-from-source" title="Permanent link">&para;</a></h3>
+<h2 id="build-from-source">Build from source<a class="headerlink" href="#build-from-source" title="Permanent link">&para;</a></h2>
 <p>The CLI is not published to crates.io, so <code>cargo install postgres-language-server</code> does not work. To build it yourself, clone the repository with its submodule (<a href="https://github.com/pganalyze/libpg_query">libpg_query</a> lives in <code>crates/pgls_query/vendor/libpg_query</code>):</p>
 <div class="highlight"><pre><span></span><code>git<span class="w"> </span>clone<span class="w"> </span>--recursive<span class="w"> </span>https://github.com/supabase-community/postgres-language-server
 <span class="nb">cd</span><span class="w"> </span>postgres-language-server

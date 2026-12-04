@@ -1346,7 +1346,7 @@
 </code></pre></div>
 <p>Alternatively, most <a href="../guides/ide_setup/">editor integrations</a> will manage the installation for you, or you can install it as a <a href="../manual_installation/">standalone executable</a>.</p>
 <h2 id="configuration">Configuration<a class="headerlink" href="#configuration" title="Permanent link">&para;</a></h2>
-<p>We recommend creating a <code>postgres-language-server.jsonc</code> configuration file for each project. This eliminates repetitive CLI options and ensures that consistent configuration in your editor. Some options are only available from a configuration file. This step is optional though: if you are happy with the defaults, you don’t need a configuration file. To create the <code>postgres-language-server.jsonc</code> file, run the <code>init</code> command in the root folder of your project:</p>
+<p>We recommend creating a <code>postgres-language-server.jsonc</code> configuration file for each project. This eliminates repetitive CLI options and ensures a consistent configuration in your editor. Some options are only available from a configuration file. This step is optional though: if you are happy with the defaults, you don’t need a configuration file. To create the <code>postgres-language-server.jsonc</code> file, run the <code>init</code> command in the root folder of your project:</p>
 <div class="highlight"><pre><span></span><code>postgres-language-server<span class="w"> </span>init
 </code></pre></div>
 <p>You’ll now have a <code>postgres-language-server.jsonc</code> file in your directory:</p>
@@ -1396,7 +1396,7 @@
 <p>Make sure to edit the database connection settings to connect to your local development database. In a Supabase project, <code>init</code> detects <code>supabase/config.toml</code> and sets the connection to the local Supabase database (see <a href="../guides/configure_database/#supabase-projects">Supabase projects</a>). To see all options, run <code>postgres-language-server --help</code>.</p>
 <p>You can use your current <code>postgres-language-server</code> version instead of "latest" in the <code>$schema</code> URL, e.g. <code>https://pg-language-server.com/0.0.0/schema.json</code>.</p>
 <h2 id="usage">Usage<a class="headerlink" href="#usage" title="Permanent link">&para;</a></h2>
-<p>Lets get a quick overview of how to use the Postgres Language Server in your project.</p>
+<p>Let's get a quick overview of how to use the Postgres Language Server in your project.</p>
 <h3 id="command-line-interface">Command-line interface<a class="headerlink" href="#command-line-interface" title="Permanent link">&para;</a></h3>
 <p>The CLI exposes a <code>check</code> command that will run all checks on the given files or paths.</p>
 <div class="highlight"><pre><span></span><code><span class="c1"># check a specific file</span>

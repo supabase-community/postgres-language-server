@@ -1185,19 +1185,16 @@
 <li>Errors are mapped back to source locations with token-level precision</li>
 </ol>
 <p>When <code>plpgsql_check</code> checks a function, it also reports its syntax errors at the offending token (only an error at the very end of the body still covers the whole body), so the language server no longer reports the <code>libpg_query</code> syntax error on the entire function body. The <code>libpg_query</code> error is still reported when <code>plpgsql_check</code> cannot check the function: when there is no database connection, the extension is not installed or the integration is disabled, the function cannot be created in the database, or no trigger uses a trigger function.</p>
-<p>The integration provides more detailed and actionable feedback compared to basic syntax checking, including:</p>
-<blockquote>
+<p>Beyond syntax errors, <code>plpgsql_check</code> reports:</p>
 <ul>
-<li>checks fields of referenced database objects and types inside embedded SQL</li>
-<li>validates you are using the correct types for function parameters</li>
-<li>identifies unused variables and function arguments, unmodified OUT arguments</li>
-<li>partial detection of dead code (code after an RETURN command)</li>
-<li>detection of missing RETURN command in function (common after exception handlers, complex logic)</li>
-<li>tries to identify unwanted hidden casts, which can be a performance issue like unused indexes</li>
-<li>ability to collect relations and functions used by function</li>
-<li>ability to check EXECUTE statements against SQL injection vulnerability</li>
+<li>references to columns and types that don't exist inside embedded SQL</li>
+<li>arguments of the wrong type in function calls</li>
+<li>unused variables and arguments, and <code>OUT</code> arguments that are never set</li>
+<li>dead code after a <code>RETURN</code></li>
+<li>a missing <code>RETURN</code>, common after exception handlers</li>
+<li>hidden casts that can keep an index from being used</li>
+<li><code>EXECUTE</code> statements open to SQL injection</li>
 </ul>
-</blockquote>
 <p>You can always disable the integration if you do not want the language server to hit your development database.</p>
 <div class="highlight"><pre><span></span><code><span class="p">{</span>
 <span class="w">  </span><span class="nt">"plpgsqlCheck"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>

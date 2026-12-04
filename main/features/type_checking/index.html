@@ -1409,11 +1409,13 @@
 <span class="w">  </span><span class="p">}</span>
 <span class="p">}</span>
 </code></pre></div>
-<p>The <code>searchPath</code> supports:
-- Exact schema names (e.g., <code>"public"</code>)
-- Glob patterns (e.g., <code>"app_*"</code> to match <code>app_users</code>, <code>app_products</code>, etc.)
-- The order matters - schemas are searched in the order specified</p>
-<p>Even if not specified, the LSP will always search<code>"public"</code> in last position. A <code>SET search_path</code> in the file takes effect for the statements after it.</p>
+<p>The <code>searchPath</code> supports:</p>
+<ul>
+<li>Exact schema names (e.g., <code>"public"</code>)</li>
+<li>Glob patterns (e.g., <code>"app_*"</code> to match <code>app_users</code>, <code>app_products</code>, etc.)</li>
+<li>The order matters - schemas are searched in the order specified</li>
+</ul>
+<p>Even if not specified, the LSP will always search <code>"public"</code> in last position. A <code>SET search_path</code> in the file takes effect for the statements after it.</p>
 <h2 id="requirements">Requirements<a class="headerlink" href="#requirements" title="Permanent link">&para;</a></h2>
 <p>Type checking needs a database connection to load the schema. Without one, the <code>typecheck</code> rules are skipped. The rules never send your statements to the database.</p>
 <h2 id="legacy-explain-based-checking">Legacy: <code>EXPLAIN</code>-based checking<a class="headerlink" href="#legacy-explain-based-checking" title="Permanent link">&para;</a></h2>

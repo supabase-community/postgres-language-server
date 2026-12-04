@@ -1743,45 +1743,44 @@ postgres-language-server<span class="w"> </span>--version
 <p>The language server is available on the <a href="https://open-vsx.org/extension/supabase/postgrestools">Open VSX Registry</a>. Install it from the extensions panel in Cursor.</p>
 <h2 id="zed">Zed<a class="headerlink" href="#zed" title="Permanent link">&para;</a></h2>
 <p>The language server is available as an Extension. It's published from <a href="https://github.com/LoamStudios/zed-postgres-language-server">this repo</a>.</p>
-<blockquote>
-<p>[!NOTE]
-Is there a extension for an editor that is not listed here? Please file a PR and we will be happy to add it to the list</p>
-</blockquote>
+<div class="admonition tip">
+<p class="admonition-title">Tip</p>
+<p>Is your editor missing from this list? Open a pull request to add it.</p>
+</div>
 <h2 id="sublime-text">Sublime Text<a class="headerlink" href="#sublime-text" title="Permanent link">&para;</a></h2>
 <p>See <a href="https://lsp.sublimetext.io/language_servers/#postgresql">install instructions</a>.</p>
 <h2 id="multi-root-workspaces-and-monorepos">Multi-root workspaces and monorepos<a class="headerlink" href="#multi-root-workspaces-and-monorepos" title="Permanent link">&para;</a></h2>
 <p>When your editor opens several workspace folders, the language server loads the <code>postgres-language-server.jsonc</code> of each folder and applies it to the files in that folder. Put a configuration file in every folder that contains SQL. To share settings between them, move the common settings into a separate file and reference it with <a href="../../configuration/#sharing-settings-with-extends"><code>extends</code></a>.</p>
 <h2 id="integrate-in-an-editor-extension">Integrate in an editor extension<a class="headerlink" href="#integrate-in-an-editor-extension" title="Permanent link">&para;</a></h2>
-<p>Is your favorite editor missing? Thanks to the language server protocol, integrating the Postgres Language Server protocol should be straightforward.</p>
+<p>Is your favorite editor missing? Thanks to the language server protocol, integrating the Postgres Language Server should be straightforward.</p>
 <h3 id="use-the-lsp-proxy">Use the LSP proxy<a class="headerlink" href="#use-the-lsp-proxy" title="Permanent link">&para;</a></h3>
 <p>The CLI has a command called <code>lsp-proxy</code>. When executed, we will spawn two processes:</p>
 <ul>
 <li>a daemon that does execute the requested operations;</li>
 <li>a server that functions as a proxy between the requests of the client - the editor - and the server - the daemon;</li>
 </ul>
-<p>If your editor is able to interact with a server and send <a href="https://www.jsonrpc.org/">JSON-RPC</a> request, you only need to configure the editor run that command.</p>
+<p>If your editor is able to interact with a server and send <a href="https://www.jsonrpc.org/">JSON-RPC</a> request, you only need to configure the editor to run that command.</p>
 <h3 id="use-the-daemon-with-the-binary">Use the daemon with the binary<a class="headerlink" href="#use-the-daemon-with-the-binary" title="Permanent link">&para;</a></h3>
 <p>Using the binary via CLI is very efficient, although you will not be able to provide logs to your users. The CLI allows you to bootstrap a daemon and then use the CLI commands through the daemon itself.</p>
-<p>If order to do so, you first need to start a daemon process with the start command:</p>
+<p>In order to do so, you first need to start a daemon process with the start command:</p>
 <div class="highlight"><pre><span></span><code>postgres-language-server<span class="w"> </span>start
 </code></pre></div>
-<p>Then, every command needs to add the <code>--use-server</code> options, e.g.:</p>
+<p>Then, every command needs to add the <code>--use-server</code> option, e.g.:</p>
 <div class="highlight"><pre><span></span><code>postgres-language-server<span class="w"> </span>check<span class="w"> </span>--use-server<span class="w"> </span>--stdin-file-path<span class="o">=</span>dummy.sql
 </code></pre></div>
-<blockquote>
-<p>[!Note]
-If you decide to use the daemon, you’re also responsible to restart/kill the process with the stop command, to avoid having ghost processes.
-Caution</p>
-</blockquote>
+<div class="admonition warning">
+<p class="admonition-title">Warning</p>
+<p>If you start the daemon, you're also responsible for stopping it with the <code>stop</code> command, so that no processes are left behind.</p>
+</div>
 <p>Operations via the daemon are significantly slower than the CLI itself, so it’s advised to run operations only on single files.</p>
 <h3 id="daemon-logs">Daemon logs<a class="headerlink" href="#daemon-logs" title="Permanent link">&para;</a></h3>
-<p>The daemon saves logs in your file system. Logs are stored in a folder called <code>pgls-logs</code>. The path of this folder changes based on your operative system:</p>
+<p>The daemon saves logs in your file system. Logs are stored in a folder called <code>pgls-logs</code>. The path of this folder changes based on your operating system:</p>
 <ul>
-<li>Linux: <code>~/.cache/pgls;</code></li>
+<li>Linux: <code>~/.cache/pgls</code></li>
 <li>Windows: <code>C:\Users\&lt;UserName&gt;\AppData\Local\supabase-community\pgls\cache</code></li>
 <li>macOS: <code>/Users/&lt;UserName&gt;/Library/Caches/dev.supabase-community.pgls</code></li>
 </ul>
-<p>For other operative systems, you can find the folder in the system’s temporary directory.</p>
+<p>For other operating systems, you can find the folder in the system’s temporary directory.</p>
 <p>You can change the location of the <code>pgls-logs</code> folder via the <code>PGLS_LOG_PATH</code> variable.</p>
 
 

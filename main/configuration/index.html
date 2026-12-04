@@ -1926,10 +1926,10 @@ individual fields. The URI takes precedence over any other connection fields.</p
 <p>You can control the files/folders to process using different strategies, either CLI, configuration and VCS.</p>
 <h3 id="include-files-via-cli">Include files via CLI<a class="headerlink" href="#include-files-via-cli" title="Permanent link">&para;</a></h3>
 <p>The first way to control which files and folders are processed is to list them in the CLI. In the following command, we only check <code>file1.sql</code> and all the files in the <code>src</code> folder, because folders are recursively traversed.</p>
-<div class="highlight"><pre><span></span><code>postgres-language-server<span class="w"> </span>check<span class="w"> </span>file1.js<span class="w"> </span>src/
+<div class="highlight"><pre><span></span><code>postgres-language-server<span class="w"> </span>check<span class="w"> </span>file1.sql<span class="w"> </span>src/
 </code></pre></div>
 <h3 id="control-files-via-configuration">Control files via configuration<a class="headerlink" href="#control-files-via-configuration" title="Permanent link">&para;</a></h3>
-<p>The configuration file can be used to refine which files are processed. You can explicitly list the files to be processed using the <code>files.include</code> field. <code>files.include</code> accepts glob patterns such as sql/*<em>/</em>.sql. Negated patterns starting with <code>!</code> can be used to exclude files.</p>
+<p>The configuration file can be used to refine which files are processed. You can explicitly list the files to be processed using the <code>files.include</code> field. <code>files.include</code> accepts glob patterns such as <code>sql/**/*.sql</code>. Negated patterns starting with <code>!</code> can be used to exclude files.</p>
 <p>Paths and globs inside the configuration file are resolved relative to the folder the configuration file is in. An exception to this is when a configuration file is extended by another. The <a href="#where-the-configuration-is-loaded-from">user configuration</a> is resolved relative to the project directory.</p>
 <h4 id="include-files-via-configuration">Include files via configuration<a class="headerlink" href="#include-files-via-configuration" title="Permanent link">&para;</a></h4>
 <p>Let’s take the following configuration, where we want to include only SQL files (<code>.sql</code>) that are inside the <code>sql/</code> folder:</p>
@@ -1940,12 +1940,12 @@ individual fields. The URI takes precedence over any other connection fields.</p
 <span class="p">}</span>
 </code></pre></div>
 <h4 id="exclude-files-via-configuration">Exclude files via configuration<a class="headerlink" href="#exclude-files-via-configuration" title="Permanent link">&para;</a></h4>
-<p>If you want to exclude files and folders from being processed, you can use the <code>files.ignore</code> .</p>
+<p>If you want to exclude files and folders from being processed, you can use <code>files.ignore</code>.</p>
 <p>In the following example, we include all files, except those in any test/ folder:</p>
 <div class="highlight"><pre><span></span><code><span class="p">{</span>
 <span class="w">  </span><span class="nt">"files"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
 <span class="w">    </span><span class="nt">"ignore"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span>
-<span class="w">      </span><span class="s2">"**/test"</span><span class="p">,</span>
+<span class="w">      </span><span class="s2">"**/test"</span>
 <span class="w">    </span><span class="p">]</span>
 <span class="w">  </span><span class="p">}</span>
 <span class="p">}</span>
