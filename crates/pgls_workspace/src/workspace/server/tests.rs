@@ -50,7 +50,7 @@ use crate::{
         RegisterProjectFolderParams, StatementId, UnregisterProjectFolderParams,
         UpdateNestedSettingsParams, UpdateSettingsParams,
         server::{
-            WorkspaceServer,
+            BackoffDurations, WorkspaceServer,
             catalogs::CatalogStatus,
             connection_key::ConnectionKey,
             state::{Effect, Event},
@@ -690,6 +690,46 @@ fn test_unreachable_database_diagnostics_keep_static_results_and_back_off() {
         second_pull_elapsed < Duration::from_millis(750),
         "Expected diagnostics during database retry backoff to finish quickly, took {second_pull_elapsed:?}"
     );
+}
+
+/// The check of the connection says when a database that refused it is tried again, also during
+/// the backoff, so that the language server can check it again then.
+#[test]
+fn the_connection_check_says_when_a_backed_off_database_is_tried_again() {
+    // A port that refuses connections.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            connection_string: Some(format!(
+                "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
+            )),
+            conn_timeout_secs: Some(1),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let initial = u64::try_from(BackoffDurations::default().initial.as_millis()).unwrap();
+    for _ in 0..2 {
+        let checked = workspace
+            .check_database_connection(
+                crate::features::diagnostics::CheckDatabaseConnectionParams { project_key },
+            )
+            .unwrap();
+        assert_eq!(checked.errors.len(), 1, "{checked:?}");
+        assert!(
+            checked
+                .retry_after_ms
+                .is_some_and(|retry| retry > 0 && retry <= initial),
+            "{checked:?}"
+        );
+    }
 }
 
 /// A connection that fails while the database checks run, after its catalog loaded, is backed
