@@ -1,6 +1,7 @@
 //! Postgres Statement Splitter
 //!
 //! This crate provides a function to split a SQL source string into individual statements.
+//! Each statement keeps the range it has in the source.
 mod change;
 pub mod diagnostics;
 mod splitter;
