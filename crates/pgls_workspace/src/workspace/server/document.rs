@@ -32,6 +32,9 @@ pub(crate) struct Document {
     /// Changes on every change of the content or of the migration tool, see
     /// [`Document::generation`].
     generation: u64,
+    /// The generation that the last change of the content got, see
+    /// [`Document::content_generation`].
+    content_generation: u64,
     version: i32,
     /// The statements of `content`, kept to split the next version of it incrementally.
     split: SplitResult,
@@ -136,6 +139,7 @@ impl Document {
             diagnostics: Vec::new(),
             content,
             generation,
+            content_generation: generation,
             version,
             cache: Arc::new(DocumentCache::new(generation)),
             suppressions: Suppressions::default(),
@@ -234,7 +238,9 @@ impl Document {
         if self.too_large || self.exceeds_max_size(&content) {
             let old_content = std::mem::replace(&mut self.content, content);
             self.version = version;
-            return self.reread(&old_content, generations);
+            let stale = self.reread(&old_content, generations);
+            self.content_generation = self.generation;
+            return stale;
         }
         let migration_script = self.script(&content);
         // The text that is split is the content with the placeholders of the migration tool.
@@ -263,6 +269,7 @@ impl Document {
         let old_split = std::mem::replace(&mut self.split, split);
         self.version = version;
         self.generation = generations.next();
+        self.content_generation = self.generation;
         self.edited_at = Some(unchanged);
 
         let ranges = &self.split.ranges;
@@ -322,6 +329,13 @@ impl Document {
     /// is closed and opened again gets a new one.
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Which content this is: the generation of the last change of the content, which a change of
+    /// the settings keeps. `open_file` and `change_file` return it, and a read that names it only
+    /// works on this content, see [`super::state::FileSnapshot::document`].
+    pub(crate) fn content_generation(&self) -> u64 {
+        self.content_generation
     }
 
     /// Where the last change of the content starts.

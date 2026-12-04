@@ -27,6 +27,7 @@ pub(crate) fn pull_inlay_hints(
         project_key,
         path,
         range,
+        generation: doc.generation,
     }) {
         Ok(result) => Ok(Some(result)),
         Err(WorkspaceError::DatabaseConnectionError(_)) => {

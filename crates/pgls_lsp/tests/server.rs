@@ -120,7 +120,8 @@ async fn client_disconnecting_mid_request_does_not_panic() -> Result<()> {
 async fn workspace_methods_dont_write_open_documents() -> Result<()> {
     use pgls_fs::PgLSPath;
     use pgls_workspace::workspace::{
-        ChangeFileParams, CloseFileParams, GetFileContentParams, OpenFileParams, ProjectKey,
+        ChangeFileParams, CloseFileParams, GetFileContentParams, OpenFileParams, OpenFileResult,
+        ProjectKey,
     };
 
     let factory = ServerFactory::default();
@@ -156,6 +157,7 @@ async fn workspace_methods_dont_write_open_documents() -> Result<()> {
     let content = GetFileContentParams {
         project_key,
         path: path.clone(),
+        generation: None,
     };
     let refused = |response: Option<Response>| {
         let error = response.and_then(|response| response.into_parts().1.err());
@@ -179,7 +181,7 @@ async fn workspace_methods_dont_write_open_documents() -> Result<()> {
 
     server.close_document().await?;
     server
-        .request::<_, ()>("pgls/open_file", "reopen", &open)
+        .request::<_, OpenFileResult>("pgls/open_file", "reopen", &open)
         .await?;
     let text: Option<String> = server
         .request("pgls/get_file_content", "reopened", &content)

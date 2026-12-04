@@ -56,7 +56,7 @@ pub(crate) fn pull_actions(
     let requested = requested_kinds(&params);
     let fixed = requested
         .is_some_and(|kinds| kinds.iter().any(|kind| covers(kind, FIX_ALL_KIND)))
-        .then(|| fixed_file(session, path.clone()))
+        .then(|| fixed_file(session, doc, path.clone()))
         .transpose()?
         .flatten();
     let actions =
@@ -70,6 +70,7 @@ pub(crate) fn pull_actions(
                 cursor_position,
                 only: vec![],
                 skip: vec![],
+                generation: doc.generation,
             })?)
         };
     Ok(PulledActions {
@@ -238,11 +239,16 @@ fn covers(requested: &ls_types::CodeActionKind, kind: &str) -> bool {
 }
 
 /// The text of the document and the text with all safe fixes applied, if a fix applies.
-fn fixed_file(session: &Session, path: pgls_fs::PgLSPath) -> Result<Option<(String, String)>> {
+fn fixed_file(
+    session: &Session,
+    doc: &Document,
+    path: pgls_fs::PgLSPath,
+) -> Result<Option<(String, String)>> {
     let project_key = session.project_key(&path);
     let content = session.workspace.get_file_content(GetFileContentParams {
         project_key,
         path: path.clone(),
+        generation: doc.generation,
     })?;
     let fixed = session.workspace.fix_file(FixFileParams {
         project_key,
@@ -250,6 +256,7 @@ fn fixed_file(session: &Session, path: pgls_fs::PgLSPath) -> Result<Option<(Stri
         fix_file_mode: FixFileMode::SafeFixes,
         only: vec![],
         skip: vec![],
+        generation: doc.generation,
     })?;
     if fixed.fixes_applied == 0 || fixed.code == content {
         return Ok(None);
