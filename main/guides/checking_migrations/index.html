@@ -85,7 +85,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#linting-migrations" class="md-skip">
+        <a href="#checking-migrations" class="md-skip">
           Skip to content
         </a>
       
@@ -1243,8 +1243,8 @@
   
 
 
-<h1 id="linting-migrations">Linting Migrations<a class="headerlink" href="#linting-migrations" title="Permanent link">&para;</a></h1>
-<p>Postgres Language Tools comes with a <code>check</code> command that can be integrated into your development workflow to catch problematic schema changes and encourage best practices.</p>
+<h1 id="checking-migrations">Checking Migrations<a class="headerlink" href="#checking-migrations" title="Permanent link">&para;</a></h1>
+<p>The Postgres Language Server comes with a <code>check</code> command that can be integrated into your development workflow to catch problematic schema changes and encourage best practices.</p>
 <p>To run it, simply point at your migrations directory.</p>
 <div class="highlight"><pre><span></span><code>postgres-language-server<span class="w"> </span>check<span class="w"> </span>supabase/migrations
 </code></pre></div>
@@ -1271,7 +1271,7 @@
 <li><strong>Sequential</strong>: numeric prefix, e.g. <code>000201_create_users.sql</code> → use <code>201</code> or <code>"000201"</code> (leading zeros are stripped)</li>
 </ul>
 </div>
-<p>For pre-commit hooks and when working locally, use <code>--staged</code> to only lint files that have been staged. In CI environments, you most likely want to use <code>--changed</code> to only lint files that have been changed compared to your <code>vcs.default_branch</code> configuration. If <code>default_branch</code> is not set in your <code>postgres-language-server.jsonc</code>, use <code>--since=REF</code> to specify the base branch to compare against.</p>
+<p>For pre-commit hooks and when working locally, use <code>--staged</code> to only lint files that have been staged. In CI environments, you most likely want to use <code>--changed</code> to only lint files that have been changed compared to your <code>vcs.defaultBranch</code> configuration. If <code>defaultBranch</code> is not set in your <code>postgres-language-server.jsonc</code>, use <code>--since=REF</code> to specify the base branch to compare against.</p>
 <h2 id="up-and-down-migrations-in-one-file">Up and down migrations in one file<a class="headerlink" href="#up-and-down-migrations-in-one-file" title="Permanent link">&para;</a></h2>
 <p>Some migration tools put the up and the down migration in the same file, separated by marker comments, and run each section on its own. Set <code>tool</code> to the tool you use, so that each section is checked as a migration of its own:</p>
 <div class="highlight"><pre><span></span><code><span class="p">{</span>
