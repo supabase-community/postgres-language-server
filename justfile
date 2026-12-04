@@ -182,6 +182,18 @@ serve-docs:
     uv sync
     uv run zensical serve
 
+# Records the README demos (docs/images/cli-demo.png, docs/images/lsp-demo.gif) with VHS against a
+# throwaway Postgres on port 54329. Pass a binary to record it instead of a release build.
+demos bin="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bin="{{bin}}"
+    if [ -z "$bin" ]; then
+      cargo build --release -p pgls_cli
+      bin=target/release/postgres-language-server
+    fi
+    nix shell --inputs-from . nixpkgs#vhs nixpkgs#neovim -c docs/demos/record.sh "$bin"
+
 # When you finished coding, run this command. Note that you should have already committed your changes.
 # If you haven't run `sqlx prepare` at least once, you need to run `docker compose up`
 # to lint the queries.

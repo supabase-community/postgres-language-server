@@ -1,0 +1,56 @@
+name: Record README demos
+
+# Re-records docs/images/cli-demo.png and docs/images/lsp-demo.gif with a released binary and opens
+# a pull request with them. Run it after a release.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag to record (default: the latest release)"
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Download the release binary
+        run: |
+          if [ -z "$VERSION" ]; then
+            VERSION=$(gh release view --json tagName --jq .tagName)
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          gh release download "$VERSION" --pattern postgres-language-server_x86_64-unknown-linux-gnu --dir /tmp/pgls
+          chmod +x /tmp/pgls/postgres-language-server_x86_64-unknown-linux-gnu
+
+      - name: Record
+        run: nix shell --inputs-from . nixpkgs#vhs nixpkgs#neovim -c docs/demos/record.sh /tmp/pgls/postgres-language-server_x86_64-unknown-linux-gnu
+
+      - name: Open a pull request
+        run: |
+          if git diff --quiet docs/images; then
+            echo "The demos did not change."
+            exit 0
+          fi
+          branch="docs/demos-$VERSION"
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git switch -c "$branch"
+          git add docs/images/cli-demo.png docs/images/lsp-demo.gif
+          git commit -m "docs: re-record the README demos with $VERSION"
+          git push origin "$branch"
+          gh pr create --base main --head "$branch" \
+            --title "docs: re-record the README demos with $VERSION" \
+            --body "Recorded by the \`Record README demos\` workflow with \`postgres-language-server\` $VERSION."
