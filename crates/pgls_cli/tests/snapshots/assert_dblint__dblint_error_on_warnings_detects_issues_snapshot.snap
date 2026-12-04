@@ -6,7 +6,8 @@ snapshot_kind: text
 status: failure
 stdout:
 Command completed in <duration>.
-Found 1 warning(s).
+Found 1 warning.
+Found 2 infos.
 stderr:
 splinter/performance/duplicateIndex ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
