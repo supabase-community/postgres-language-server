@@ -716,7 +716,11 @@ impl World {
                 self.probing = false;
                 let reachable = self.database && !std::mem::take(&mut self.backoff);
                 self.probed = reachable;
-                self.step(Event::Probed { reachable }, workspaces);
+                let probed = Event::Probed {
+                    reachable,
+                    retry_after: None,
+                };
+                self.step(probed, workspaces);
                 self.check_refreshed();
             }
             Choice::Read(index) => {
@@ -828,7 +832,11 @@ impl World {
         }
         if self.probing && self.probes_at_once {
             self.probing = false;
-            self.step(Event::Probed { reachable: true }, workspaces);
+            let probed = Event::Probed {
+                reachable: true,
+                retry_after: None,
+            };
+            self.step(probed, workspaces);
         }
         for (doc, uri) in workspaces.uris.iter().enumerate() {
             let snapshot = self.core.snapshot(uri).map(|doc| doc.generation);

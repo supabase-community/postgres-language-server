@@ -241,6 +241,12 @@ impl WorkspaceState {
         self.catalogs.status(key, now)
     }
 
+    /// When a request at `now` may use the connection of `key` again, if it is backed off.
+    #[cfg(feature = "db")]
+    pub(super) fn retry_at(&self, key: &ConnectionKey, now: Duration) -> Option<Duration> {
+        self.catalogs.retry_at(key, now)
+    }
+
     /// The catalog set from JSON.
     pub(super) fn schema_json(&self) -> Option<Arc<Snapshot>> {
         self.catalogs.json()

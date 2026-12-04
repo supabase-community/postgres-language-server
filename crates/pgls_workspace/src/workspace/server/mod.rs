@@ -1891,10 +1891,23 @@ impl Workspace for WorkspaceServer {
             })
         };
 
+        // The earliest end of the backoffs of the databases that can't be used.
+        let mut retry_after: Option<Duration> = None;
         for ((db, folders), result) in connections.iter().zip(results) {
             match result {
                 None | Some(Ok(())) => {}
                 Some(Err(err @ WorkspaceError::DatabaseConnectionError(_))) => {
+                    // A check that failed just now started the backoff, one during it found it.
+                    let checked_at = self.now();
+                    let retry = self
+                        .state
+                        .lock()
+                        .retry_at(&ConnectionKey::from(db), checked_at)
+                        .map(|at| at.saturating_sub(checked_at));
+                    retry_after = match (retry_after, retry) {
+                        (Some(first), Some(retry)) => Some(first.min(retry)),
+                        (first, retry) => first.or(retry),
+                    };
                     let folders: Vec<_> = folders
                         .iter()
                         .filter(|folder| !folder.as_os_str().is_empty())
@@ -1913,7 +1926,11 @@ impl Workspace for WorkspaceServer {
                 Some(Err(err)) => return Err(err),
             }
         }
-        Ok(CheckDatabaseConnectionResult { errors })
+        Ok(CheckDatabaseConnectionResult {
+            errors,
+            retry_after_ms: retry_after
+                .map(|retry| u64::try_from(retry.as_millis()).unwrap_or(u64::MAX)),
+        })
     }
 
     #[cfg(not(feature = "db"))]

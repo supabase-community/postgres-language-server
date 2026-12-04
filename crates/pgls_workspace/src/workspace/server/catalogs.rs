@@ -534,6 +534,27 @@ impl Catalogs {
         }
     }
 
+    /// When a request at `now` may use the connection of `key` again, if its connection or its
+    /// catalog's queries failed and are backed off: the later of the two backoffs.
+    #[cfg(feature = "db")]
+    pub(super) fn retry_at(&self, key: &ConnectionKey, now: Duration) -> Option<Duration> {
+        let connection = self.connections.get(key)?;
+        let health = match &connection.health {
+            Health::Failing { failure, .. } => Some(failure),
+            Health::Healthy => None,
+        };
+        let catalog = match &connection.catalog {
+            Catalog::Failed { failure, .. } => Some(failure),
+            _ => None,
+        };
+        health
+            .into_iter()
+            .chain(catalog)
+            .filter(|failure| failure.backoff.is_active(now))
+            .map(|failure| failure.backoff.next_retry_at())
+            .max()
+    }
+
     /// The number of connections that are kept.
     #[cfg(all(test, feature = "db"))]
     pub(super) fn connection_count(&self) -> usize {
