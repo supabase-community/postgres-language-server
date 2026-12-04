@@ -161,6 +161,37 @@ impl fmt::Display for FixesLeft<'_> {
     }
 }
 
+/// The number of errors, warnings and infos that a report found, one line each.
+struct Found<'a>(&'a Report);
+
+impl fmt::Display for Found<'_> {
+    fn fmt(&self, fmt: &mut Formatter) -> std::io::Result<()> {
+        let Report {
+            errors,
+            warnings,
+            infos,
+            ..
+        } = self.0;
+        if *errors > 0 {
+            let noun = if *errors == 1 { "error" } else { "errors" };
+            fmt.write_markup(markup!("\n"<Error>"Found "{errors}" "{noun}"."</Error>))?;
+        }
+        if *warnings > 0 {
+            let noun = if *warnings == 1 {
+                "warning"
+            } else {
+                "warnings"
+            };
+            fmt.write_markup(markup!("\n"<Warn>"Found "{warnings}" "{noun}"."</Warn>))?;
+        }
+        if *infos > 0 {
+            let noun = if *infos == 1 { "info" } else { "infos" };
+            fmt.write_markup(markup!("\n"<Info>"Found "{infos}" "{noun}"."</Info>))?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct ConsoleTraversalSummary<'a>(pub &'a str, pub &'a Report, pub &'a TraversalData);
 
 impl fmt::Display for ConsoleTraversalSummary<'_> {
@@ -173,28 +204,7 @@ impl fmt::Display for ConsoleTraversalSummary<'_> {
             </Info>
         ))?;
 
-        if self.1.errors > 0 {
-            if self.1.errors == 1 {
-                fmt.write_markup(markup!(
-                    "\n"<Error>"Found "{self.1.errors}" error."</Error>
-                ))?;
-            } else {
-                fmt.write_markup(markup!(
-                    "\n"<Error>"Found "{self.1.errors}" errors."</Error>
-                ))?;
-            }
-        }
-        if self.1.warnings > 0 {
-            if self.1.warnings == 1 {
-                fmt.write_markup(markup!(
-                    "\n"<Warn>"Found "{self.1.warnings}" warning."</Warn>
-                ))?;
-            } else {
-                fmt.write_markup(markup!(
-                    "\n"<Warn>"Found "{self.1.warnings}" warnings."</Warn>
-                ))?;
-            }
-        }
+        fmt.write_markup(markup!({ Found(self.1) }))?;
         fmt.write_markup(markup!({ FixesLeft(self.2) }))
     }
 }
@@ -210,18 +220,7 @@ impl fmt::Display for ConsoleDiagnosticSummary<'_> {
             </Info>
         })?;
 
-        if self.1.errors > 0 {
-            fmt.write_markup(markup!(
-                "\n"<Error>"Found "{self.1.errors}" error(s)."</Error>
-            ))?;
-        }
-
-        if self.1.warnings > 0 {
-            fmt.write_markup(markup!(
-                "\n"<Warn>"Found "{self.1.warnings}" warning(s)."</Warn>
-            ))?;
-        }
-        Ok(())
+        fmt.write_markup(markup!({ Found(self.1) }))
     }
 }
 

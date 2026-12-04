@@ -4,6 +4,7 @@ use crate::{
     adapters::{get_cursor_position, to_lsp},
     documents::Document,
     session::{Session, SessionHandle},
+    session_state::Event,
 };
 use anyhow::{Result, anyhow};
 use pgls_analyse::Applicability;
@@ -390,7 +391,7 @@ pub(crate) async fn execute_command(
              * Updating all diagnostics: the changes caused by the statement execution
              * might affect many files.
              */
-            session.update_all_diagnostics().await;
+            session.send(Event::Refresh.into()).await;
 
             let message_type = if result.error.is_some() {
                 MessageType::ERROR
@@ -406,7 +407,7 @@ pub(crate) async fn execute_command(
             let mut value = serde_json::to_value(&result)?;
             // The workspace locates an error by its offset, the client by its line and character.
             if let Some(offset) = result.error.and_then(|error| error.position) {
-                let position = session.document(&doc_url).ok().and_then(|doc| {
+                let position = session.snapshot(&doc_url).await.and_then(|doc| {
                     to_lsp::position(&doc.line_index, offset, session.position_encoding()).ok()
                 });
                 if let Some(error) = value
@@ -425,7 +426,7 @@ pub(crate) async fn execute_command(
                     scope: SchemaCacheScope::All,
                 })?;
             // Everything that depends on the schema is out of date.
-            session.update_all_diagnostics().await;
+            session.send(Event::Refresh.into()).await;
 
             session
                 .client
