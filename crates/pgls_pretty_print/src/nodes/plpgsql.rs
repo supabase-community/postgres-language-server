@@ -7,18 +7,14 @@
 use std::collections::HashSet;
 
 use pgls_query::protobuf::{
-    FetchDirection, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlGetdiagKind, PLpgSqlRaiseOptionType,
-    PLpgSqlStmt, PLpgSqlStmtBlock, PLpgSqlStmtFetch, Token, p_lpg_sql_datum,
-    p_lpg_sql_stmt::Node as Stmt,
+    FetchDirection, FetchStmt, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlGetdiagKind,
+    PLpgSqlRaiseOptionType, PLpgSqlStmt, PLpgSqlStmtBlock, PLpgSqlStmtFetch, Token,
+    p_lpg_sql_datum, p_lpg_sql_stmt::Node as Stmt,
 };
 
 use super::prelude::*;
 use crate::emitter::LayoutEvent;
 use crate::plpgsql::{Declaration, Declarations, ExprSql, Word};
-
-/// `FETCH_ALL`, the count of `FETCH ALL`: `LONG_MAX`.
-/// https://github.com/postgres/postgres/blob/REL_18_6/src/include/nodes/parsenodes.h#L3425
-const FETCH_ALL: i64 = i64::MAX;
 
 /// `CURSOR_OPT_SCROLL` and `CURSOR_OPT_NO_SCROLL`.
 /// https://github.com/postgres/postgres/blob/REL_18_6/src/include/nodes/parsenodes.h#L3381
@@ -863,8 +859,8 @@ impl<'a> PlpgsqlEmitter<'a> {
             (FetchDirection::FetchBackward, 1) => "PRIOR",
             (FetchDirection::FetchAbsolute, 1) => "FIRST",
             (FetchDirection::FetchAbsolute, -1) => "LAST",
-            (FetchDirection::FetchForward, FETCH_ALL) => "ALL",
-            (FetchDirection::FetchBackward, FETCH_ALL) => "BACKWARD ALL",
+            (FetchDirection::FetchForward, FetchStmt::ALL) => "ALL",
+            (FetchDirection::FetchBackward, FetchStmt::ALL) => "BACKWARD ALL",
             _ => return None,
         };
         e.space();
