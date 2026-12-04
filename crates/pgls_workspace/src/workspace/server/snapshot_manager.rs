@@ -17,7 +17,6 @@ use super::{
     backoff::{Backoff, BackoffDurations},
     connection_key::ConnectionKey,
     last_used::LastUsed,
-    runtime::WorkspaceRuntime,
 };
 #[cfg(feature = "db")]
 use crate::diagnostics::DatabaseConnectionError;
@@ -92,13 +91,10 @@ pub(super) struct SnapshotManager {
     #[cfg(feature = "db")]
     db_schemas: RwLock<HashMap<ConnectionKey, Arc<SnapshotSlot>>>,
 
-    /// When the snapshots were last checked for idle ones.
+    /// When the snapshots were last checked for idle ones. The workspace starts at zero, so the
+    /// first sweep is one interval after it.
     #[cfg(feature = "db")]
     last_idle_sweep: LastUsed,
-
-    /// Where the snapshot queries run.
-    #[cfg(feature = "db")]
-    runtime: Arc<WorkspaceRuntime>,
 
     /// How long a snapshot that failed to load isn't loaded again.
     #[cfg(feature = "db")]
@@ -109,17 +105,12 @@ pub(super) struct SnapshotManager {
 }
 
 impl SnapshotManager {
-    pub(crate) fn new(
-        #[cfg(feature = "db")] runtime: Arc<WorkspaceRuntime>,
-        #[cfg(feature = "db")] backoff: BackoffDurations,
-    ) -> Self {
+    pub(crate) fn new(#[cfg(feature = "db")] backoff: BackoffDurations) -> Self {
         Self {
             #[cfg(feature = "db")]
             db_schemas: RwLock::new(HashMap::new()),
             #[cfg(feature = "db")]
-            last_idle_sweep: LastUsed::now(),
-            #[cfg(feature = "db")]
-            runtime,
+            last_idle_sweep: LastUsed::default(),
             #[cfg(feature = "db")]
             backoff,
             schema: RwLock::new(None),
@@ -148,10 +139,16 @@ impl SnapshotManager {
 
     // ==================== DB-only API ====================
 
-    /// Load schema from a database connection.
-    /// Returns cached schema if available, otherwise loads from database.
+    /// Load schema from a database connection, for a request that came in at `now`.
+    /// Returns cached schema if available, otherwise loads it with `fetch`, which queries the
+    /// database and returns when the queries returned: a failure is backed off from then.
     #[cfg(feature = "db")]
-    pub(super) fn load(&self, pool: &PgPool) -> Result<Arc<Snapshot>, WorkspaceError> {
+    pub(super) fn load(
+        &self,
+        pool: &PgPool,
+        now: Duration,
+        fetch: impl FnOnce() -> (Result<Snapshot, WorkspaceError>, Duration),
+    ) -> Result<Arc<Snapshot>, WorkspaceError> {
         let key: ConnectionKey = pool.into();
 
         // The map is only locked to find the connection's slot, never during network I/O.
@@ -161,8 +158,8 @@ impl SnapshotManager {
             None => Arc::clone(self.db_schemas.write().entry(key).or_default()),
         };
 
-        slot.last_used.touch();
-        self.drop_idle_snapshots();
+        slot.last_used.touch(now);
+        self.drop_idle_snapshots(now);
 
         // Callers for the same connection wait for one load instead of starting their own.
         let mut state = slot.state.lock();
@@ -178,10 +175,10 @@ impl SnapshotManager {
             state.failure = None;
         }
         if let Some(failure) = state.failure.as_ref()
-            && failure.backoff.is_active()
+            && failure.backoff.is_active(now)
         {
             tracing::debug!(
-                "Skipping the schema snapshot during backoff until {:?}: {}",
+                "Skipping the schema snapshot during backoff until {:?} after the start: {}",
                 failure.backoff.next_retry_at(),
                 failure.error.message
             );
@@ -192,14 +189,10 @@ impl SnapshotManager {
 
         // Load the snapshot from the database. A failure leaves the slot empty, to retry after a
         // connection failure right away and after a failing query once its backoff ends.
-        let pool_clone = pool.clone();
-        let loaded = match self
-            .runtime
-            .run(async move { Snapshot::load(&pool_clone).await })?
-        {
+        let (loaded, returned_at) = fetch();
+        let loaded = match loaded {
             Ok(snapshot) => Arc::new(snapshot),
             Err(err) => {
-                let err = WorkspaceError::from(err);
                 // A connection failure is backed off by the connection manager.
                 if let WorkspaceError::DatabaseConnectionError(error) = &err
                     && !error.connection_failure
@@ -207,6 +200,7 @@ impl SnapshotManager {
                     let backoff = Backoff::after_failure(
                         state.failure.as_ref().map(|failure| &failure.backoff),
                         self.backoff,
+                        returned_at,
                     );
                     tracing::warn!(
                         "Failed to load the schema snapshot. Retrying after {:?}: {}",
@@ -251,15 +245,15 @@ impl SnapshotManager {
         self.db_schemas.read().len()
     }
 
-    /// Drops the snapshots that weren't used for [`SNAPSHOT_IDLE_TIMEOUT`], looking at most once
-    /// per [`IDLE_SWEEP_INTERVAL`]. They are loaded again on the next use.
+    /// Drops the snapshots that weren't used for [`SNAPSHOT_IDLE_TIMEOUT`] at `now`, looking at
+    /// most once per [`IDLE_SWEEP_INTERVAL`]. They are loaded again on the next use.
     #[cfg(feature = "db")]
-    fn drop_idle_snapshots(&self) {
-        if self.last_idle_sweep.idle_for() < IDLE_SWEEP_INTERVAL {
+    fn drop_idle_snapshots(&self, now: Duration) {
+        if self.last_idle_sweep.idle_for(now) < IDLE_SWEEP_INTERVAL {
             return;
         }
-        self.last_idle_sweep.touch();
-        let is_idle = |slot: &SnapshotSlot| slot.last_used.idle_for() > SNAPSHOT_IDLE_TIMEOUT;
+        self.last_idle_sweep.touch(now);
+        let is_idle = |slot: &SnapshotSlot| slot.last_used.idle_for(now) > SNAPSHOT_IDLE_TIMEOUT;
         if !self.db_schemas.read().values().any(|slot| is_idle(slot)) {
             return;
         }
@@ -271,7 +265,7 @@ impl SnapshotManager {
                     key.host,
                     key.port,
                     key.database,
-                    slot.last_used.idle_for()
+                    slot.last_used.idle_for(now)
                 );
             }
             !idle
@@ -303,9 +297,28 @@ impl SnapshotManager {
 
 #[cfg(all(test, feature = "db"))]
 mod tests {
+    use super::super::runtime::WorkspaceRuntime;
     use super::*;
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
     use std::time::Instant;
+
+    const START: Duration = Duration::ZERO;
+
+    /// Loads the snapshot of `pool` on `runtime`, as the workspace does, and says that the
+    /// queries returned at `returned_at`.
+    fn fetch<'a>(
+        runtime: &'a WorkspaceRuntime,
+        pool: &'a PgPool,
+        returned_at: Duration,
+    ) -> impl FnOnce() -> (Result<Snapshot, WorkspaceError>, Duration) + 'a {
+        move || {
+            let pool = pool.clone();
+            let loaded = runtime
+                .run(async move { Snapshot::load(&pool).await })
+                .and_then(|loaded| loaded.map_err(WorkspaceError::from));
+            (loaded, returned_at)
+        }
+    }
 
     fn key(database: &str) -> ConnectionKey {
         ConnectionKey {
@@ -338,7 +351,7 @@ mod tests {
 
     #[test]
     fn unused_snapshots_are_dropped() {
-        let manager = SnapshotManager::new(Arc::default(), BackoffDurations::default());
+        let manager = SnapshotManager::new(BackoffDurations::default());
         insert(&manager, "one");
         insert(&manager, "two");
 
@@ -346,21 +359,32 @@ mod tests {
         assert_eq!(databases(&manager), ["two"]);
     }
 
+    /// A snapshot is dropped once it is unused for longer than [`SNAPSHOT_IDLE_TIMEOUT`], by the
+    /// first load at least [`IDLE_SWEEP_INTERVAL`] after the last sweep.
     #[test]
     fn idle_snapshots_are_dropped() {
-        let manager = SnapshotManager::new(Arc::default(), BackoffDurations::default());
+        let manager = SnapshotManager::new(BackoffDurations::default());
         insert(&manager, "idle");
         insert(&manager, "busy");
-        manager.db_schemas.read()[&key("idle")]
-            .last_used
-            .backdate(SNAPSHOT_IDLE_TIMEOUT * 2);
+        let busy = |now| manager.db_schemas.read()[&key("busy")].last_used.touch(now);
 
-        // The sweep runs at most once per interval.
-        manager.drop_idle_snapshots();
+        // The first sweep is an interval after the start; `idle` is used too recently.
+        manager.drop_idle_snapshots(START + IDLE_SWEEP_INTERVAL);
+        // At the timeout, `idle` isn't idle yet.
+        let last_sweep = START + SNAPSHOT_IDLE_TIMEOUT;
+        busy(last_sweep);
+        manager.drop_idle_snapshots(last_sweep);
         assert_eq!(databases(&manager), ["busy", "idle"]);
 
-        manager.last_idle_sweep.backdate(IDLE_SWEEP_INTERVAL * 2);
-        manager.drop_idle_snapshots();
+        // Once it is idle, it stays until the next sweep is due.
+        let not_due = last_sweep + IDLE_SWEEP_INTERVAL - Duration::from_millis(1);
+        busy(not_due);
+        manager.drop_idle_snapshots(not_due);
+        assert_eq!(databases(&manager), ["busy", "idle"]);
+
+        let due = last_sweep + IDLE_SWEEP_INTERVAL;
+        busy(due);
+        manager.drop_idle_snapshots(due);
         assert_eq!(databases(&manager), ["busy"]);
     }
 
@@ -382,7 +406,9 @@ mod tests {
             .clone()
             .options([("role", "test_login")]);
         let pool = sqlx::PgPool::connect_lazy_with(options);
-        let manager = SnapshotManager::new(Arc::default(), BackoffDurations::default());
+        let manager = SnapshotManager::new(BackoffDurations::default());
+        let runtime = WorkspaceRuntime::default();
+        let load = |now, returned_at| manager.load(&pool, now, fetch(&runtime, &pool, returned_at));
 
         let permission_denied = |result: Result<Arc<Snapshot>, WorkspaceError>| {
             matches!(
@@ -391,24 +417,24 @@ mod tests {
                     if error.message.contains("permission denied") && !error.connection_failure
             )
         };
-        assert!(permission_denied(manager.load(&pool)));
+        // The backoff starts when the queries returned, not when the request came in.
+        let failed_at = Duration::from_secs(20);
+        assert!(permission_denied(load(START, failed_at)));
 
-        // The next request gets the same error without querying the database again.
+        // The next requests until the backoff ends get the same error without querying the
+        // database again.
         test_db
             .execute("grant select on pg_catalog.pg_proc to public")
             .await
             .unwrap();
-        assert!(permission_denied(manager.load(&pool)));
+        let retry_at = failed_at + BackoffDurations::default().initial;
+        assert!(permission_denied(load(START, START)));
+        assert!(permission_denied(load(
+            retry_at - Duration::from_millis(1),
+            retry_at
+        )));
 
-        manager.db_schemas.read()[&ConnectionKey::from(&pool)]
-            .state
-            .lock()
-            .failure
-            .as_mut()
-            .unwrap()
-            .backoff
-            .expire();
-        assert!(manager.load(&pool).is_ok());
+        assert!(load(retry_at, retry_at).is_ok());
         assert!(
             manager.db_schemas.read()[&ConnectionKey::from(&pool)]
                 .state
@@ -435,9 +461,10 @@ mod tests {
                 .clone()
                 .options([("role", "test_login")]),
         );
-        let manager = SnapshotManager::new(Arc::default(), BackoffDurations::default());
+        let manager = SnapshotManager::new(BackoffDurations::default());
+        let runtime = WorkspaceRuntime::default();
         assert!(matches!(
-            manager.load(&restricted),
+            manager.load(&restricted, START, fetch(&runtime, &restricted, START)),
             Err(WorkspaceError::DatabaseConnectionError(error)) if !error.connection_failure
         ));
 
@@ -447,13 +474,17 @@ mod tests {
             ConnectionKey::from(&restricted),
             ConnectionKey::from(&unrestricted)
         );
-        assert!(manager.load(&unrestricted).is_ok());
+        assert!(
+            manager
+                .load(&unrestricted, START, fetch(&runtime, &unrestricted, START))
+                .is_ok()
+        );
     }
 
     /// A pool for `database` on port `port` of localhost that waits at most `timeout` for a
     /// connection. It only connects when it's used.
     fn lazy_pool(
-        manager: &SnapshotManager,
+        runtime: &WorkspaceRuntime,
         port: u16,
         database: &str,
         timeout: Duration,
@@ -463,7 +494,7 @@ mod tests {
             .port(port)
             .username("postgres")
             .database(database);
-        manager.runtime.run(async move {
+        runtime.run(async move {
             PgPoolOptions::new()
                 .acquire_timeout(timeout)
                 .connect_lazy_with(options)
@@ -478,19 +509,21 @@ mod tests {
         let hanging = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         hanging.set_nonblocking(true).unwrap();
         let timeout = Duration::from_secs(3);
-        let manager = SnapshotManager::new(Arc::default(), BackoffDurations::default());
+        let manager = SnapshotManager::new(BackoffDurations::default());
+        let runtime = WorkspaceRuntime::default();
         let slow = lazy_pool(
-            &manager,
+            &runtime,
             hanging.local_addr().unwrap().port(),
             "slow",
             timeout,
         )
         .unwrap();
         insert(&manager, "cached");
-        let cached = lazy_pool(&manager, key("cached").port, "cached", timeout).unwrap();
+        let cached = lazy_pool(&runtime, key("cached").port, "cached", timeout).unwrap();
 
         std::thread::scope(|scope| {
-            let slow_load = scope.spawn(|| manager.load(&slow));
+            let slow_load =
+                scope.spawn(|| manager.load(&slow, START, fetch(&runtime, &slow, START)));
 
             // Wait until the slow load connected, so that it's waiting for the database.
             let start = Instant::now();
@@ -506,7 +539,11 @@ mod tests {
             };
 
             let start = Instant::now();
-            assert!(manager.load(&cached).is_ok());
+            assert!(
+                manager
+                    .load(&cached, START, fetch(&runtime, &cached, START))
+                    .is_ok()
+            );
             assert!(
                 start.elapsed() < Duration::from_secs(1),
                 "the cached snapshot waited for the slow database: {:?}",

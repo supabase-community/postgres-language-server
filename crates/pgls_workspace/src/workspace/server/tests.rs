@@ -3618,7 +3618,10 @@ async fn executed_statements_do_not_affect_the_server_connections(test_db: PgPoo
         get_statement_execution_workspace(&test_db, &allow_test_host(&test_db));
     let pools = workspace
         .connection
-        .get_pools(&workspace.settings().get_settings(project_key).unwrap().db)
+        .get_pools(
+            &workspace.settings().get_settings(project_key).unwrap().db,
+            workspace.now(),
+        )
         .unwrap();
     let pool = pools.pool;
 
@@ -3634,7 +3637,9 @@ async fn executed_statements_do_not_affect_the_server_connections(test_db: PgPoo
         "the statements didn't run on the pool for executed statements"
     );
     // The language server's own queries see neither the transaction nor the setting.
-    workspace.snapshot.load(&pool).expect("snapshot");
+    workspace
+        .load_snapshot(&pool, workspace.now())
+        .expect("snapshot");
     // `now()` is the start of the statement in autocommit mode. Over the extended query
     // protocol, `statement_timestamp()` moves on with every message, so use the simple one.
     let row = sqlx::raw_sql("select now() = statement_timestamp(), current_setting('search_path')")
@@ -7856,7 +7861,7 @@ async fn test_editor_requests_use_document_snapshots(test_db: PgPool) {
         .get_settings_for_path(project_key, path.as_path())
         .map(|settings| settings.settings());
     let snapshot = workspace
-        .database_snapshot(settings.unwrap())
+        .database_snapshot(settings.unwrap(), workspace.now())
         .expect("a database snapshot");
     let outdated = workspace.document(&path).expect("an open document");
     let request = workspace.editor_request(project_key, &path, settings, snapshot, &outdated);
