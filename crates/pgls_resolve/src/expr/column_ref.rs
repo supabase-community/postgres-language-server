@@ -1,13 +1,13 @@
 use pgls_query::NameParts;
 
 use crate::{
+    VariableConflict,
     resolver::Resolver,
-    scope::{find_column_type, find_item},
-    utils::function_param_type,
+    scope::{ColumnLookup, find_column, find_column_type, find_item, has_opaque_items},
 };
 use pgls_catalog::typing::Type;
 
-/// The type of a column, a whole-row reference, or a SQL function parameter. Port of the
+/// The type of a column, a whole-row reference, or a parameter or variable of the function. Port of the
 /// lookups in [`transformColumnRef`] (through [`colNameToVar`] and [`scanNSItemForColumn`]).
 ///
 /// [`transformColumnRef`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_expr.c#L509
@@ -20,18 +20,41 @@ pub(super) fn infer_column_ref(
     {
         let names = NameParts::of(&n.fields)?;
         match names.as_slice() {
-            // A column takes precedence over a whole-row reference to a table.
-            [column] => find_column_type(r.levels(), column)
-                .or_else(|| {
-                    find_item(r.levels(), column).and_then(|item| {
-                        item.typed_columns()
-                            .map(|columns| Type::Record(columns.to_vec()))
-                    })
-                })
-                .or_else(|| {
-                    let param = r.function_param(column)?;
-                    function_param_type(r, param)
-                }),
+            [column] => {
+                let declared = r.function_name(column);
+                match (declared, r.variable_conflict()) {
+                    (Some(declared), VariableConflict::UseVariable) => {
+                        r.function_name_type(declared)
+                    }
+                    // The variable, unless a column or a whole row of that name makes the
+                    // reference ambiguous.
+                    (Some(declared), VariableConflict::Error) => {
+                        let levels = r.levels();
+                        (find_column(levels, column) == ColumnLookup::NotFound
+                            && find_item(levels, column).is_none()
+                            && !has_opaque_items(levels))
+                        .then(|| r.function_name_type(declared))
+                        .flatten()
+                    }
+                    // A column takes precedence over a whole-row reference to a table, and both
+                    // over a parameter.
+                    _ => find_column_type(r.levels(), column)
+                        .or_else(|| {
+                            find_item(r.levels(), column).and_then(|item| {
+                                item.typed_columns()
+                                    .map(|columns| Type::Record(columns.to_vec()))
+                            })
+                        })
+                        .or_else(|| r.function_name_type(declared?)),
+                }
+            }
+            // `label.variable` or `record.field` in PL/pgSQL.
+            [table, _]
+                if r.is_plpgsql_qualifier(table)
+                    && r.variable_conflict() != VariableConflict::UseColumn =>
+            {
+                None
+            }
             [table, column] => {
                 find_item(r.levels(), table).and_then(|item| item.type_of(column).flatten())
             }
