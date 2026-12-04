@@ -212,6 +212,30 @@ async fn infers_fields_of_domains_over_composite_types(test_db: PgPool) {
     );
 }
 
+/// `name(row)` selects the field `name` of the row when no function of that name takes one
+/// argument, for a column, any other row-valued expression, and a whole row
+/// ([`ParseComplexProjection`]).
+///
+/// [`ParseComplexProjection`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c#L1967
+#[pgls_test_utils::db_test]
+async fn infers_fields_selected_with_function_notation(test_db: PgPool) {
+    let snapshot = Arc::new(Snapshot::load(&test_db).await.unwrap());
+    let mut catalog = Catalog::from_snapshot(snapshot);
+    assert_eq!(
+        output_types(
+            &mut catalog,
+            "create type selected_pair as (a int4, b text); \
+             create table selected_pairs (p selected_pair);",
+            "select a(p), b(coalesce(p)), p(t) from selected_pairs t"
+        ),
+        [
+            Some("integer".into()),
+            Some("text".into()),
+            Some("public.selected_pair".into())
+        ]
+    );
+}
+
 #[pgls_test_utils::db_test]
 async fn infers_array_agg_result(test_db: PgPool) {
     let snapshot = Arc::new(Snapshot::load(&test_db).await.unwrap());
