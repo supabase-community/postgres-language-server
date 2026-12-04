@@ -4547,6 +4547,34 @@ fn test_concurrently_in_a_function_body() {
 }
 
 #[test]
+fn statements_of_a_plpgsql_body_are_not_linted() {
+    // A SQL body with the same statement is linted, see `test_concurrently_in_a_function_body`.
+    let diagnostics = migration_diagnostics(
+        MigrationTool::Dbmate,
+        None,
+        "-- migrate:up transaction:false\ncreate function add_index() returns void language plpgsql as $$ begin create index concurrently users_email_idx on users (email); end $$;\n",
+    );
+    assert_eq!(diagnostics, Vec::<String>::new());
+}
+
+/// The statements of a PL/pgSQL body refer to the function's variables, which nothing
+/// resolves yet, so they aren't typechecked.
+#[pgls_test_utils::db_test]
+async fn statements_of_a_plpgsql_body_are_not_typechecked(test_db: PgPool) {
+    let content = "create table plpgsql_typecheck_t (a int);
+create function plpgsql_typecheck_f(n int) returns int language plpgsql as $$
+declare
+  total int;
+begin
+  select count(*) into total from plpgsql_typecheck_t where a = n;
+  return total;
+end $$;
+";
+    let diagnostics = typecheck_diagnostics(&test_db, content);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+}
+
+#[test]
 fn test_no_concurrently_fix_next_to_an_unparsable_statement() {
     // The file has two statements, even if the second only parses on Postgres 18.
     let (workspace, project_key) =

@@ -26,6 +26,32 @@ pub struct EmbeddedStatement {
     pub range: TextRange,
     /// Maps offsets in `sql` to offsets in the source text at `range`.
     pub offsets: OffsetMap,
+    /// What the statement is in the statement that contains it.
+    pub kind: EmbeddedKind,
+}
+
+/// What an [`EmbeddedStatement`] is. The features that only handle SQL statements, like the
+/// analyser, the formatter and executing a statement, skip the PL/pgSQL kinds: their SQL refers
+/// to the variables of the function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EmbeddedKind {
+    /// A statement of the body of a SQL function.
+    SqlBody,
+    /// A SQL statement of a PL/pgSQL body, like the `SELECT ...` of `FOR r IN SELECT ...`, see
+    /// [`PLpgSqlExpr::is_statement`](pgls_query::protobuf::PLpgSqlExpr::is_statement).
+    PlpgsqlStatement,
+    /// An expression of a PL/pgSQL body, like the condition of an `IF` or an assignment.
+    PlpgsqlExpression,
+}
+
+impl EmbeddedKind {
+    /// Whether the statement is part of a PL/pgSQL body.
+    pub fn is_plpgsql(self) -> bool {
+        matches!(
+            self,
+            EmbeddedKind::PlpgsqlStatement | EmbeddedKind::PlpgsqlExpression
+        )
+    }
 }
 
 /// Maps offsets between the text of a statement and its source, both relative to their start.
@@ -394,6 +420,7 @@ impl StringBody {
                 sql: self.value[range].to_owned(),
                 range: self.offsets.range_to_source(range) + self.range.start(),
                 offsets: self.offsets.slice(range),
+                kind: EmbeddedKind::SqlBody,
             })
             .collect()
     }
@@ -723,6 +750,7 @@ fn atomic_body(
                     .to_owned(),
                 range,
                 offsets: OffsetMap::default(),
+                kind: EmbeddedKind::SqlBody,
             }),
         })
         .collect()
@@ -763,6 +791,7 @@ fn returned_expression(range: TextRange, sql: &str) -> Option<EmbeddedStatement>
         sql: format!("select{expression}"),
         range,
         offsets,
+        kind: EmbeddedKind::SqlBody,
     })
 }
 
