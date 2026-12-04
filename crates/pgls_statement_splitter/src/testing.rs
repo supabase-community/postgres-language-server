@@ -68,23 +68,25 @@ impl SplitResult {
     /// Postgres reads the keyword as a bare column label, like in `select 1 select;` or `select x
     /// abort`. [`SplitResult::parser_difference`] reports such a cut.
     pub fn has_bare_label_cut(&self, sql: &str) -> bool {
-        self.ranges.windows(2).any(|pair| {
+        self.bare_label_cuts(sql).next().is_some()
+    }
+
+    /// The starts of the statements after the cuts of [`SplitResult::has_bare_label_cut`].
+    fn bare_label_cuts<'a>(&'a self, sql: &'a str) -> impl Iterator<Item = TextSize> + 'a {
+        self.ranges.windows(2).filter_map(|pair| {
             let [before, after] = pair else {
-                return false;
+                return None;
             };
-            let (Some(before), Some(after)) = (
-                sql.get(std::ops::Range::<usize>::from(*before)),
-                sql.get(std::ops::Range::<usize>::from(*after)),
-            ) else {
-                return false;
-            };
-            let word = after
+            let before_text = sql.get(std::ops::Range::<usize>::from(*before))?;
+            let after_text = sql.get(std::ops::Range::<usize>::from(*after))?;
+            let word = after_text
                 .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                 .next()
                 .unwrap_or_default();
-            !before.ends_with(';')
+            (!before_text.ends_with(';')
                 && KeywordCategory::of(&word.to_ascii_lowercase()).is_some()
-                && pgls_query::parse(before).is_ok()
+                && pgls_query::parse(before_text).is_ok())
+            .then_some(after.start())
         })
     }
 
@@ -98,15 +100,34 @@ impl SplitResult {
     /// statement, or one that only an action of `gram.y` rejects, where where to cut is recovery
     /// policy. Its counterpart for text that parses as a whole, which has a reading without any
     /// cut, is [`SplitResult::parser_difference`].
+    ///
+    /// The splitter cuts before a statement keyword after a complete statement by design, even
+    /// where Postgres reads it as a bare column label, see [`SplitResult::has_bare_label_cut`]. So
+    /// the readings are those of the text between such cuts, e.g. of `SELECT,I ALL SELECT` in
+    /// `SELECT g SELECT,I ALL SELECT`, which has none, rather than `SELECT g AS select, i AS all`
+    /// and `SELECT`.
     pub fn missed_cut(&self, sql: &str) -> Option<TextSize> {
         if !self.copy_data.is_empty() {
             return None;
         }
-        Self::certain_cuts(sql).into_iter().find(|&start| {
-            self.ranges
-                .binary_search_by_key(&start, |range| range.start())
-                .is_err()
-        })
+        let mut from = TextSize::from(0);
+        self.bare_label_cuts(sql)
+            .chain(std::iter::once(TextSize::of(sql)))
+            .flat_map(|to| {
+                let part = sql
+                    .get(usize::from(from)..usize::from(to))
+                    .unwrap_or_default();
+                let offset = from;
+                from = to;
+                Self::certain_cuts(part)
+                    .into_iter()
+                    .map(move |start| start + offset)
+            })
+            .find(|&start| {
+                self.ranges
+                    .binary_search_by_key(&start, |range| range.start())
+                    .is_err()
+            })
     }
 
     /// The statement keywords of `sql` at which every reading of it as complete statements cuts,
@@ -207,7 +228,7 @@ impl SplitResult {
 
 #[cfg(test)]
 mod tests {
-    use pgls_text_size::TextSize;
+    use pgls_text_size::{TextRange, TextSize};
 
     use crate::{SplitResult, split};
 
@@ -223,5 +244,28 @@ mod tests {
         assert_eq!(SplitResult::certain_cuts("SELECT ALTER USER u _"), []);
         let sql = "SELECT ALTER USER E _";
         assert_eq!(split(sql).missed_cut(sql), None);
+    }
+
+    /// The splitter cuts before the second `SELECT` by design, though Postgres reads it as a bare
+    /// column label, so it reads `SELECT,I ALL SELECT` on its own, which has no reading and no
+    /// cut that is certain. Postgres' reading, `SELECT g AS select, i AS all` and `SELECT`, would
+    /// cut before the last `SELECT`. Found by the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn readings_after_a_bare_label_cut() {
+        for sql in [
+            "SELECT g\nSELECT,I ALL\nSELECT",
+            "SELECT-S SELECT,d ALL SELECT",
+        ] {
+            assert_eq!(SplitResult::certain_cuts(sql).len(), 1, "{sql:?}");
+            assert_eq!(split(sql).missed_cut(sql), None, "{sql:?}");
+        }
+        // A cut that is certain in the text after such a cut is still reported.
+        let sql = "SELECT g SELECT x FROM t SELECT";
+        let mut result = split(sql);
+        result.ranges = vec![
+            TextRange::new(0.into(), 8.into()),
+            TextRange::new(9.into(), TextSize::of(sql)),
+        ];
+        assert_eq!(result.missed_cut(sql), Some(TextSize::from(25)));
     }
 }
