@@ -1896,14 +1896,16 @@ VALUES
             .assert_no_errors();
     }
 
-    /// An `insert` after an operator is a column, not an `INSERT INTO` whose query the `select`
-    /// after it would be: the `select` starts a statement. Found by the `splitter_vs_parser` fuzz
-    /// target.
+    /// An `insert` after an operator or a `,` is a column, not an `INSERT INTO` whose query the
+    /// `select` after it would be: the `select` starts a statement. Found by the
+    /// `splitter_vs_parser` fuzz target.
     #[test]
     fn select_after_an_insert_that_is_an_operand() {
         for (first, next) in [
             ("SELECT-insert into x", "select"),
             ("SeLECT g%insert into t", "select"),
+            ("select a,insert into f", "select"),
+            ("INSERT INTO tbl SELECT 1, 2, \nINSERT INTO tbl", "SELECT 1"),
         ] {
             Tester::from(format!("{first}\n{next}").as_str())
                 .expect_statements(vec![first, next])

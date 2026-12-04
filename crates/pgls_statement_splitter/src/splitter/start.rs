@@ -133,7 +133,11 @@ static STATEMENT_STARTS: &[StatementStart] = &[
     StatementStart {
         kind: SyntaxKind::INSERT_KW,
         query: true,
-        after: &[EMBEDDED_QUERY, PRIVILEGE, DML_EVENT],
+        // No privilege: as a privilege or a role, `insert` is followed by `ON`, `TO`, `FROM`, `,`
+        // or `(`, never by the `INTO` that makes it a statement start. After a `,`, it's a column,
+        // e.g. in `select a, insert into t`.
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L7762
+        after: &[EMBEDDED_QUERY, DML_EVENT],
         within: &[],
     },
     StatementStart {
