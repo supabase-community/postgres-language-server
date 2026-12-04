@@ -31,14 +31,15 @@ Use blank lines between complete statements instead.
 ## Features
 
 - Postgres-compatible parsing: Uses the same parser as Postgres itself for accurate syntax validation
-- Named Parameter Support: We convert named parameters to positional parameters (`$1`, `$2`) so the Postgres parser understands them and the LSP works with ORMs, psql variables and other tooling. Supported styles are `$name`, `:name`, `:'name'`, `:"name"` and `@name`  
-- `PL/pgSQL`: In addition to SQL, also validates `PL/pgSQL` function bodies for basic syntax errors  
+- Named Parameter Support: We convert named parameters to positional parameters (`$1`, `$2`) so the Postgres parser understands them and the LSP works with ORMs, psql variables and other tooling. Supported styles are `$name`, `:name`, `:'name'`, `:"name"` and `@name`
+- `PL/pgSQL`: In addition to SQL, also validates `PL/pgSQL` function bodies for basic syntax errors
 
 ## Error Information
 
-Syntax errors include:  
-- The exact error message from the Postgres parser  
-- Source location when available (though `libpg_query` does not always provide precise positions)  
-- Error severity (always "Error" for syntax issues)  
+Syntax errors include:
 
-Note: For more advanced `PL/pgSQL` validation beyond basic syntax, see the [PL/pgSQL feature](plpgsql.md) which integrates with the `plpgsql_check` extension.
+- The exact error message from the Postgres parser
+- Source location when available (though `libpg_query` does not always provide precise positions)
+- Error severity (always "Error" for syntax issues)
+
+For `PL/pgSQL` validation beyond syntax, see [PL/pgSQL Support](plpgsql.md), which integrates the `plpgsql_check` extension.

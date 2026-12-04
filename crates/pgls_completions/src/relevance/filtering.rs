@@ -113,6 +113,7 @@ impl CompletionFilter<'_> {
             self.check_invocation(ctx)?;
             self.check_call_target(ctx)?;
             self.check_mentioned_schema_or_alias(ctx)?;
+            self.check_column_in_scope(ctx)?;
             self.check_merge_visibility(ctx)?;
 
             Some(())
@@ -525,6 +526,42 @@ impl CompletionFilter<'_> {
                 }
             })
             .and_then(|is_ok| if is_ok { Some(()) } else { None })
+    }
+
+    /// Once the statement names its relations, an unqualified column can only come from one of
+    /// them, so the columns of every other table aren't offered: `select * from orders where st|`
+    /// offers `status`, not the `stattarget` of `pg_attribute`. Before the statement names one,
+    /// as in `select |`, every column is. A relation of an outer query counts, for correlated
+    /// subqueries. A field of a composite value, as in `(new).|`, is qualified by the value and
+    /// left to the other checks.
+    fn check_column_in_scope(&self, ctx: &TreesitterContext) -> Option<()> {
+        let CompletionRelevanceData::Column(column) = self.data else {
+            return Some(());
+        };
+        let scoped_clause = matches!(
+            ctx.wrapping_clause_type,
+            Some(
+                WrappingClause::Select
+                    | WrappingClause::Where
+                    | WrappingClause::Join { .. }
+                    | WrappingClause::Update
+                    | WrappingClause::Delete
+                    | WrappingClause::Returning
+            )
+        );
+        if !scoped_clause
+            || ctx.has_any_qualifier()
+            || ctx.before_cursor_matches_kind(&["."])
+            || !ctx.has_any_mentioned_relations()
+        {
+            return Some(());
+        }
+
+        let mentioned_in = |schema: Option<String>| {
+            ctx.get_mentioned_relations(&schema)
+                .is_some_and(|relations| relations.contains(&column.table_name))
+        };
+        (mentioned_in(None) || mentioned_in(Some(column.schema_name.clone()))).then_some(())
     }
 
     /// A `WHEN` clause of MERGE sees only the target, only the source, or both.

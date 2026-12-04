@@ -21,7 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         };
         let fields: Vec<&str> = row.split([',', ')']).map(str::trim).collect();
-        let [name, _token, category, _label, ..] = fields[..] else {
+        let [name, _token, category, label, ..] = fields[..] else {
             return Err(format!("unexpected kwlist.h row: {line}").into());
         };
         let category = match category {
@@ -31,7 +31,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "RESERVED_KEYWORD" => "Reserved",
             other => return Err(format!("unknown keyword category {other}").into()),
         };
-        keywords.push((name.trim_matches('"').to_string(), category));
+        let bare_label = match label {
+            "BARE_LABEL" => true,
+            "AS_LABEL" => false,
+            other => return Err(format!("unknown keyword label {other}").into()),
+        };
+        keywords.push((name.trim_matches('"').to_string(), category, bare_label));
     }
     // `KeywordCategory::of` searches the list by bytes; Postgres keeps it sorted by `strcmp`.
     keywords.sort();
@@ -39,10 +44,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = String::from(
         "impl Keyword {\n    /// Every keyword of `kwlist.h`, sorted by name.\n    pub const ALL: &[Keyword] = &[\n",
     );
-    for (name, category) in keywords {
+    for (name, category, bare_label) in keywords {
         writeln!(
             out,
-            "        Keyword {{ name: {name:?}, category: KeywordCategory::{category} }},"
+            "        Keyword {{ name: {name:?}, category: KeywordCategory::{category}, bare_label: {bare_label} }},"
         )?;
     }
     out.push_str("    ];\n}\n");

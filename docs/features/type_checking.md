@@ -52,11 +52,12 @@ You can configure the schemas included in the search path for type checking:
 ```
 
 The `searchPath` supports:
+
 - Exact schema names (e.g., `"public"`)
 - Glob patterns (e.g., `"app_*"` to match `app_users`, `app_products`, etc.)
 - The order matters - schemas are searched in the order specified
 
-Even if not specified, the LSP will always search`"public"` in last position. A `SET search_path` in the file takes effect for the statements after it.
+Even if not specified, the LSP will always search `"public"` in last position. A `SET search_path` in the file takes effect for the statements after it.
 
 ## Requirements
 

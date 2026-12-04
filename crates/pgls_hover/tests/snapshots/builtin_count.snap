@@ -9,7 +9,7 @@ select count(*) from users
 ```
 
 # Hover Results
-### `pg_catalog.count("any") → bigint`  
+**`pg_catalog.count("any") → bigint`**  
 ```plain  
 Aggregate - Immutable - Security INVOKER  
 ```  
@@ -20,7 +20,7 @@ Aggregate - Immutable - Security INVOKER
 
 ---
 
-### `pg_catalog.count() → bigint`  
+**`pg_catalog.count() → bigint`**  
 ```plain  
 Aggregate - Immutable - Security INVOKER  
 ```  
