@@ -9,7 +9,7 @@ select total from orders
 ```
 
 # Hover Results
-### `public.orders.total`  
+**`public.orders.total`**  
 ```plain  
 int4 - nullable
   

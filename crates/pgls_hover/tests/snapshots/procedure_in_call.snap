@@ -9,7 +9,7 @@ call hover_proc(1, 'x')
 ```
 
 # Hover Results
-### `public.hover_proc(IN a integer, IN b text) → void`  
+**`public.hover_proc(IN a integer, IN b text) → void`**  
 ```plain  
 Procedure - Security INVOKER  
 ```  

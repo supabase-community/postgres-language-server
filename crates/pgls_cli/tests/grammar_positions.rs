@@ -9,7 +9,9 @@
 //! forces a cut (`SplitResult::missed_cut`), `format_statement` doesn't refuse it for a failed round trip and its
 //! output formats to itself (`FormatConfig::round_trip_failure`), and formatting a variant with a
 //! template directive or a parameter as a file of its template keeps its program
-//! (`TemplateFormat::changed_program`). An oracle that panics fails too.
+//! (`TemplateFormat::changed_program`). The lexer cuts every variant into the tokens of Postgres'
+//! scanner (`Lexed::scanner_difference`); the variants it doesn't compare, like those with a psql
+//! variable, are counted. An oracle that panics fails too.
 //!
 //! The regular run checks a fixed sample of the statements and takes seconds. The whole sweep is
 //! ignored; the nightly workflow runs it in release with
@@ -28,6 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
 
+use pgls_lexer::Uncompared;
 use pgls_postgres_regress::Variant;
 use pgls_pretty_print::FormatConfig;
 use pgls_templating::Template;
@@ -60,6 +63,8 @@ struct Sweep {
     rust_fmt: TemplateFormat,
     parameters: TemplateFormat,
     variants: usize,
+    /// The variants the lexer isn't compared on, by reason.
+    uncompared: BTreeMap<Uncompared, usize>,
     /// The variants that failed, by oracle.
     finds: BTreeMap<&'static str, BTreeSet<String>>,
 }
@@ -75,6 +80,7 @@ impl Sweep {
             rust_fmt: TemplateFormat::new(Template::RustFmt),
             parameters: TemplateFormat::new(Template::None),
             variants: 0,
+            uncompared: BTreeMap::new(),
             finds: BTreeMap::new(),
         }
     }
@@ -125,6 +131,9 @@ impl Sweep {
             let mut sweep = workers.next().expect("a thread");
             for other in workers {
                 sweep.variants += other.variants;
+                for (uncompared, count) in other.uncompared {
+                    *sweep.uncompared.entry(uncompared).or_default() += count;
+                }
                 for (oracle, finds) in other.finds {
                     sweep.finds.entry(oracle).or_default().extend(finds);
                 }
@@ -133,11 +142,12 @@ impl Sweep {
         });
         eprintln!(
             "grammar positions: {} variants of {} of {} statements on {threads} threads in \
-             {:.1?}",
+             {:.1?}; the lexer not compared on {:?}",
             sweep.variants,
             checked.len(),
             statements.len(),
             started.elapsed(),
+            sweep.uncompared,
         );
         sweep.finds.retain(|_, finds| !finds.is_empty());
         assert!(sweep.finds.is_empty(), "{}", sweep.report());
@@ -147,6 +157,11 @@ impl Sweep {
     fn check(&mut self, variant: &Variant) {
         self.variants += 1;
         let sql = variant.sql.as_str();
+        match catch_unwind(|| pgls_lexer::lex(sql).scanner_difference()) {
+            Ok(Ok(None)) => {}
+            Ok(Err(uncompared)) => *self.uncompared.entry(uncompared).or_default() += 1,
+            Ok(Ok(Some(_))) | Err(_) => self.find("lexer", sql),
+        }
         if pgls_query::parse(sql).is_ok() {
             let split = catch_unwind(|| {
                 let split = pgls_statement_splitter::split(sql);
