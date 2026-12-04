@@ -42,6 +42,20 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # Homebrew's formula links Homebrew's own libpg_query, which packages releases only. A pin
+      # to an untagged commit would not build there, or would decode its parse trees wrongly.
+      - name: Check that libpg_query is pinned to a release
+        run: |
+          pin="$(git rev-parse HEAD:crates/pgls_query/vendor/libpg_query)"
+          tags="$(git ls-remote --tags https://github.com/pganalyze/libpg_query)"
+          # Lightweight tags list the commit, annotated tags list it peeled (`<tag>^{}`).
+          tag="$(awk -v pin="$pin" '$1 == pin { sub(/^refs\/tags\//, "", $2); sub(/\^\{\}$/, "", $2); print $2 }' <<<"$tags")"
+          if [[ -z "$tag" ]]; then
+            echo "::error::The libpg_query submodule is pinned to $pin, which is no tagged libpg_query release. Homebrew links its own libpg_query, so it needs a libpg_query release of the same version: wait for a release that contains the pin, move the submodule to its tag, and make sure Homebrew's libpg_query formula has it."
+            exit 1
+          fi
+          echo "libpg_query is pinned to the release $tag"
+
   wasm:
     name: Build & Test WASM
     needs: extract_version
@@ -210,9 +224,16 @@ jobs:
           compression-level: 2
           if-no-files-found: error
 
+  source_tarball:
+    name: Source Tarball
+    needs: extract_version
+    uses: ./.github/workflows/source_tarball.yml
+    with:
+      version: ${{ needs.extract_version.outputs.version }}
+
   create_changelog_and_release:
     runs-on: ubuntu-latest
-    needs: [extract_version, build_and_test, wasm]
+    needs: [extract_version, build_and_test, wasm, source_tarball]
     steps:
       - name: Checkout Repo
         uses: actions/checkout@v4
@@ -255,6 +276,11 @@ jobs:
           name: wasm
           path: wasm-assets
 
+      - name: 👇 Download Source Tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: source-tarball
+
       - name: Prepare WASM Assets
         run: |
           cp wasm-assets/pgls.js ./pgls.js
@@ -274,6 +300,7 @@ jobs:
             postgres-language-server_*
             pgls.js
             pgls.wasm
+            postgres-language-server-*-src.tar.gz
             docs/schema.json
           fail_on_unmatched_files: true
           draft: true
