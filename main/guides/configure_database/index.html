@@ -672,7 +672,7 @@
   <span class="md-ellipsis">
     
   
-  Integrate with VCS
+  Files and VCS
 
     
   </span>
@@ -1107,14 +1107,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../browser/" class="md-nav__link">
+      <a href="../sql_templates/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-  Use in the browser
+  SQL Templates in Go and Rust
 
     
   </span>
@@ -1134,14 +1134,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../upgrading_to_0_27/" class="md-nav__link">
+      <a href="../browser/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-  Upgrading to 0.27
+  Use in the browser
 
     
   </span>
@@ -1390,6 +1390,60 @@
     
   
   Environment Variables
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/editor_integration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Editor Integration API
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../upgrading_to_0_27/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Upgrading to 0.27
 
     
   </span>
@@ -1657,23 +1711,7 @@
 <p>The language server keeps working without the database when the connection fails, and retries it in the background. A query that fails, such as an executed statement that divides by zero, does not count as a failed connection.</p>
 <p>An invalid <code>connectionString</code> (or <code>DATABASE_URL</code>), such as one with a non-numeric port, disables the database connection instead of stopping the language server, which shows a warning. <code>postgres-language-server check</code> reports it as a <code>database/connection</code> error, like a failed connection.</p>
 <h2 id="setting-the-connection-from-the-editor">Setting the connection from the editor<a class="headerlink" href="#setting-the-connection-from-the-editor" title="Permanent link">&para;</a></h2>
-<p>An editor extension can set the connection for a running language server session with the LSP request <code>pgls/set_configuration_overrides</code>, which takes any configuration and applies it on top of the configuration file:</p>
-<div class="highlight"><pre><span></span><code><span class="p">{</span>
-<span class="w">  </span><span class="nt">"overrides"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
-<span class="w">    </span><span class="nt">"db"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
-<span class="w">      </span><span class="nt">"host"</span><span class="p">:</span><span class="w"> </span><span class="s2">"localhost"</span><span class="p">,</span>
-<span class="w">      </span><span class="nt">"port"</span><span class="p">:</span><span class="w"> </span><span class="mi">5432</span><span class="p">,</span>
-<span class="w">      </span><span class="nt">"username"</span><span class="p">:</span><span class="w"> </span><span class="s2">"postgres"</span><span class="p">,</span>
-<span class="w">      </span><span class="nt">"password"</span><span class="p">:</span><span class="w"> </span><span class="s2">"your_password"</span><span class="p">,</span>
-<span class="w">      </span><span class="nt">"database"</span><span class="p">:</span><span class="w"> </span><span class="s2">"your_database_name"</span>
-<span class="w">    </span><span class="p">},</span>
-<span class="w">    </span><span class="nt">"typecheck"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
-<span class="w">      </span><span class="nt">"searchPath"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="s2">"tenant"</span><span class="p">,</span><span class="w"> </span><span class="s2">"public"</span><span class="p">]</span>
-<span class="w">    </span><span class="p">}</span>
-<span class="w">  </span><span class="p">}</span>
-<span class="p">}</span>
-</code></pre></div>
-<p>The overrides stay in effect until they are replaced or cleared with <code>{ "overrides": null }</code>, which returns to whatever the configuration file and the environment define. See <a href="../../configuration/#client-configuration-overrides">Client configuration overrides</a> for the precedence rules.</p>
+<p>An editor extension can set the connection for a running session with the <code>pgls/set_configuration_overrides</code> request, see <a href="../../reference/editor_integration/#configuration-overrides">Configuration overrides</a>.</p>
 <h2 id="security-considerations">Security Considerations<a class="headerlink" href="#security-considerations" title="Permanent link">&para;</a></h2>
 <h3 id="read-only-access">Read-Only Access<a class="headerlink" href="#read-only-access" title="Permanent link">&para;</a></h3>
 <p>The language server primarily needs read access to your database schema. Consider creating a dedicated user with limited permissions:</p>
@@ -1697,31 +1735,7 @@
 <p>The patterns do not refer to schemas. To allow a single database only, name it, e.g. <code>"localhost:5432/my_dev_db"</code>. A pattern can't name the port of an IPv6 address: <code>::1/*</code> matches every port of <code>::1</code>.</p>
 <p>When no pattern matches, the code action is disabled and its reason names the setting. An invalid pattern is ignored with a warning in the log, and the reason lists it.</p>
 <h3 id="statement-execution-results">Statement Execution Results<a class="headerlink" href="#statement-execution-results" title="Permanent link">&para;</a></h3>
-<p>The language server runs the statement with the LSP command <code>pgls.executeStatement</code>, shows a short summary with <code>window/showMessage</code>, and returns the result of <code>workspace/executeCommand</code>, so an editor extension can render the rows as a table:</p>
-<div class="highlight"><pre><span></span><code><span class="p">{</span>
-<span class="w">  </span><span class="nt">"message"</span><span class="p">:</span><span class="w"> </span><span class="s2">"2 rows"</span><span class="p">,</span>
-<span class="w">  </span><span class="nt">"columns"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="s2">"id"</span><span class="p">,</span><span class="w"> </span><span class="s2">"name"</span><span class="p">],</span>
-<span class="w">  </span><span class="nt">"rows"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span>
-<span class="w">    </span><span class="p">[</span><span class="s2">"1"</span><span class="p">,</span><span class="w"> </span><span class="s2">"Alice"</span><span class="p">],</span>
-<span class="w">    </span><span class="p">[</span><span class="s2">"2"</span><span class="p">,</span><span class="w"> </span><span class="kc">null</span><span class="p">]</span>
-<span class="w">  </span><span class="p">],</span>
-<span class="w">  </span><span class="nt">"truncated"</span><span class="p">:</span><span class="w"> </span><span class="kc">false</span>
-<span class="p">}</span>
-</code></pre></div>
-<ul>
-<li><code>columns</code> and <code>rows</code> are filled for statements that return rows, such as <code>select</code>, <code>values</code>, <code>show</code>, <code>explain</code>, and statements with <code>returning</code>.</li>
-<li>Each value is a string in its Postgres text representation, as <code>psql</code> shows it, or <code>null</code> for SQL <code>NULL</code>.</li>
-<li>At most 100 rows and 1 MB of values are returned. <code>truncated</code> is <code>true</code> if the statement returned more. A <code>select</code> or <code>values</code> runs in a cursor that fetches 101 rows, so Postgres stops once it produced them. Any other statement runs to completion, and the rows after the first 100 are read and dropped: an <code>insert ... returning</code> inserts every row.</li>
-<li>A value longer than 10,000 bytes is cut and ends with <code>…</code>. <code>truncatedValues</code> is <code>true</code> then.</li>
-<li><code>notices</code> lists the notices and warnings Postgres sent, e.g. for <code>raise notice</code>, as <code>"NOTICE: message"</code>. <code>message</code> ends with them as well.</li>
-<li><code>rowsAffected</code> is set instead of <code>columns</code> and <code>rows</code> for statements that return no rows, such as <code>insert</code> without <code>returning</code> or <code>create table</code>. For example: <code>{ "message": "Successfully executed statement. Rows affected: 2", "columns": [], "rows": [], "truncated": false, "rowsAffected": 2 }</code>.</li>
-<li>Every statement runs on its own. Afterwards, the language server rolls back a transaction the statement left open and resets the session with <code>discard all</code>, so a <code>begin</code> or <code>set</code> does not carry over to the next executed statement. Executed statements never share a connection with the language server's own queries either.</li>
-<li>A statement runs for at most <code>db.statementTimeoutSecs</code> seconds, 60 by default, before Postgres cancels it with <code>canceling statement due to statement timeout</code>. <code>0</code> keeps the <code>statement_timeout</code> of the database. Cancelling the <code>workspace/executeCommand</code> request with <code>$/cancelRequest</code> cancels the statement in the database too.</li>
-<li>After a statement that may change the schema, i.e. anything but a query, <code>insert</code>, <code>update</code>, <code>delete</code>, <code>merge</code> or <code>show</code>, the language server reloads the schema, so diagnostics, completions and hover see the change.</li>
-<li><code>COPY ... FROM STDIN</code> and <code>COPY ... TO STDOUT</code> are not executed. Use <code>\copy</code> in <code>psql</code>, or a file on the database server.</li>
-<li>If the statement is not executed, for example because statement execution is disabled, only <code>message</code> is meaningful: <code>columns</code> and <code>rows</code> are empty and <code>rowsAffected</code> is not set.</li>
-<li>If Postgres rejects the statement, <code>error</code> holds the Postgres error: its <code>message</code>, the SQLSTATE <code>code</code>, and <code>detail</code> and <code>hint</code> if Postgres sent them. <code>position</code> is the LSP position of the error in the document, if Postgres reported one. For example: <code>{ "message": "Statement failed: column \"nme\" does not exist", "columns": [], "rows": [], "truncated": false, "error": { "message": "column \"nme\" does not exist", "code": "42703", "position": { "line": 3, "character": 7 } } }</code>. Only a failed connection makes the command fail with a JSON-RPC error.</li>
-</ul>
+<p>The result format of <code>pgls.executeStatement</code>, for editor extensions that show the rows, is in <a href="../../reference/editor_integration/#executing-statements">Executing statements</a>.</p>
 <h2 id="disabling-database-features">Disabling Database Features<a class="headerlink" href="#disabling-database-features" title="Permanent link">&para;</a></h2>
 <p>If you prefer to work without a database connection, you can disable all database-related features:</p>
 <div class="highlight"><pre><span></span><code><span class="p">{</span>
@@ -1794,13 +1808,13 @@
         
         
           
-          <a href="../vcs_integration/" class="md-footer__link md-footer__link--next" aria-label="Next: Integrate with VCS">
+          <a href="../vcs_integration/" class="md-footer__link md-footer__link--next" aria-label="Next: Files and VCS">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Integrate with VCS
+                Files and VCS
               </div>
             </div>
             <div class="md-footer__button md-icon">

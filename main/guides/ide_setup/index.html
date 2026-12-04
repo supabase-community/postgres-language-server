@@ -584,45 +584,6 @@
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="Integrate in an editor extension">
-      <ul class="md-nav__list">
-        
-          <li class="md-nav__item">
-  <a href="#use-the-lsp-proxy" class="md-nav__link">
-    <span class="md-ellipsis">
-      <span class="md-typeset">
-        Use the LSP proxy
-      </span>
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#use-the-daemon-with-the-binary" class="md-nav__link">
-    <span class="md-ellipsis">
-      <span class="md-typeset">
-        Use the daemon with the binary
-      </span>
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#daemon-logs" class="md-nav__link">
-    <span class="md-ellipsis">
-      <span class="md-typeset">
-        Daemon logs
-      </span>
-    </span>
-  </a>
-  
-</li>
-        
-      </ul>
-    </nav>
-  
 </li>
       
     </ul>
@@ -761,7 +722,7 @@
   <span class="md-ellipsis">
     
   
-  Integrate with VCS
+  Files and VCS
 
     
   </span>
@@ -1196,14 +1157,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../browser/" class="md-nav__link">
+      <a href="../sql_templates/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-  Use in the browser
+  SQL Templates in Go and Rust
 
     
   </span>
@@ -1223,14 +1184,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../upgrading_to_0_27/" class="md-nav__link">
+      <a href="../browser/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-  Upgrading to 0.27
+  Use in the browser
 
     
   </span>
@@ -1491,6 +1452,60 @@
 
                 
               
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/editor_integration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Editor Integration API
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../upgrading_to_0_27/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Upgrading to 0.27
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
             </ul>
           </nav>
         
@@ -1714,45 +1729,6 @@
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="Integrate in an editor extension">
-      <ul class="md-nav__list">
-        
-          <li class="md-nav__item">
-  <a href="#use-the-lsp-proxy" class="md-nav__link">
-    <span class="md-ellipsis">
-      <span class="md-typeset">
-        Use the LSP proxy
-      </span>
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#use-the-daemon-with-the-binary" class="md-nav__link">
-    <span class="md-ellipsis">
-      <span class="md-typeset">
-        Use the daemon with the binary
-      </span>
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#daemon-logs" class="md-nav__link">
-    <span class="md-ellipsis">
-      <span class="md-typeset">
-        Daemon logs
-      </span>
-    </span>
-  </a>
-  
-</li>
-        
-      </ul>
-    </nav>
-  
 </li>
       
     </ul>
@@ -1873,36 +1849,7 @@ postgres-language-server<span class="w"> </span>--version
 <h2 id="multi-root-workspaces-and-monorepos">Multi-root workspaces and monorepos<a class="headerlink" href="#multi-root-workspaces-and-monorepos" title="Permanent link">&para;</a></h2>
 <p>When your editor opens several workspace folders, the language server loads the <code>postgres-language-server.jsonc</code> of each folder and applies it to the files in that folder. Put a configuration file in every folder that contains SQL. To share settings between them, move the common settings into a separate file and reference it with <a href="../../configuration/#sharing-settings-with-extends"><code>extends</code></a>.</p>
 <h2 id="integrate-in-an-editor-extension">Integrate in an editor extension<a class="headerlink" href="#integrate-in-an-editor-extension" title="Permanent link">&para;</a></h2>
-<p>Is your favorite editor missing? Thanks to the language server protocol, integrating the Postgres Language Server should be straightforward.</p>
-<h3 id="use-the-lsp-proxy">Use the LSP proxy<a class="headerlink" href="#use-the-lsp-proxy" title="Permanent link">&para;</a></h3>
-<p>The CLI has a command called <code>lsp-proxy</code>. When executed, we will spawn two processes:</p>
-<ul>
-<li>a daemon that does execute the requested operations;</li>
-<li>a server that functions as a proxy between the requests of the client - the editor - and the server - the daemon;</li>
-</ul>
-<p>If your editor is able to interact with a server and send <a href="https://www.jsonrpc.org/">JSON-RPC</a> request, you only need to configure the editor to run that command.</p>
-<h3 id="use-the-daemon-with-the-binary">Use the daemon with the binary<a class="headerlink" href="#use-the-daemon-with-the-binary" title="Permanent link">&para;</a></h3>
-<p>Using the binary via CLI is very efficient, although you will not be able to provide logs to your users. The CLI allows you to bootstrap a daemon and then use the CLI commands through the daemon itself.</p>
-<p>In order to do so, you first need to start a daemon process with the start command:</p>
-<div class="highlight"><pre><span></span><code>postgres-language-server<span class="w"> </span>start
-</code></pre></div>
-<p>Then, every command needs to add the <code>--use-server</code> option, e.g.:</p>
-<div class="highlight"><pre><span></span><code>postgres-language-server<span class="w"> </span>check<span class="w"> </span>--use-server<span class="w"> </span>--stdin-file-path<span class="o">=</span>dummy.sql
-</code></pre></div>
-<div class="admonition warning">
-<p class="admonition-title">Warning</p>
-<p>If you start the daemon, you're also responsible for stopping it with the <code>stop</code> command, so that no processes are left behind.</p>
-</div>
-<p>Operations via the daemon are significantly slower than the CLI itself, so it’s advised to run operations only on single files.</p>
-<h3 id="daemon-logs">Daemon logs<a class="headerlink" href="#daemon-logs" title="Permanent link">&para;</a></h3>
-<p>The daemon saves logs in your file system. Logs are stored in a folder called <code>pgls-logs</code>. The path of this folder changes based on your operating system:</p>
-<ul>
-<li>Linux: <code>~/.cache/pgls</code></li>
-<li>Windows: <code>C:\Users\&lt;UserName&gt;\AppData\Local\supabase-community\pgls\cache</code></li>
-<li>macOS: <code>/Users/&lt;UserName&gt;/Library/Caches/dev.supabase-community.pgls</code></li>
-</ul>
-<p>For other operating systems, you can find the folder in the system’s temporary directory.</p>
-<p>You can change the location of the <code>pgls-logs</code> folder via the <code>PGLS_LOG_PATH</code> variable.</p>
+<p>Is your editor missing? Configure it to run <code>postgres-language-server lsp-proxy</code> as a language server for SQL files. <a href="../../reference/editor_integration/">Editor Integration API</a> has the details for extension authors.</p>
 
 
 

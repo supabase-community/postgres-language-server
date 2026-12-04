@@ -49,6 +49,9 @@
         <loc>https://pg-language-server.com/main/guides/ide_setup/</loc>
       </url>
       <url>
+        <loc>https://pg-language-server.com/main/guides/sql_templates/</loc>
+      </url>
+      <url>
         <loc>https://pg-language-server.com/main/guides/suppressions/</loc>
       </url>
       <url>
@@ -137,6 +140,9 @@
       </url>
       <url>
         <loc>https://pg-language-server.com/main/reference/database_rules/</loc>
+      </url>
+      <url>
+        <loc>https://pg-language-server.com/main/reference/editor_integration/</loc>
       </url>
       <url>
         <loc>https://pg-language-server.com/main/reference/env_variables/</loc>
