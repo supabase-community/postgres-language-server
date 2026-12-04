@@ -7,7 +7,7 @@ ____
 
   [Documentation](https://pg-language-server.com/latest/) | [Installation](https://pg-language-server.com/latest/getting_started/) | [CLI Releases](https://github.com/supabase-community/postgres-language-server/releases)
 
-  [VSCode](https://marketplace.visualstudio.com/items?itemName=Supabase.postgrestools) | [Cursor](https://open-vsx.org/extension/supabase/postgrestools) | [Neovim](https://github.com/neovim/nvim-lspconfig/blob/master/doc/configs.md#postgres_lsp) | [Zed](https://github.com/LoamStudios/zed-postgres-language-server) | [Sublime Text](https://lsp.sublimetext.io/language_servers/#postgresql)
+  [VSCode](https://marketplace.visualstudio.com/items?itemName=Supabase.postgrestools) | [Cursor](https://open-vsx.org/extension/supabase/postgrestools) | [Neovim](https://github.com/neovim/nvim-lspconfig/blob/master/doc/configs.md#postgres_lsp) | [Emacs](https://pg-language-server.com/latest/guides/ide_setup/#emacs) | [Helix](https://pg-language-server.com/latest/guides/ide_setup/#helix) | [Zed](https://github.com/LoamStudios/zed-postgres-language-server) | [Sublime Text](https://lsp.sublimetext.io/language_servers/#postgresql)
 </div>
 
 ## Overview
@@ -16,7 +16,7 @@ LSP Demo             |  CLI Demo
 :-------------------------:|:-------------------------:
 ![LSP Demo](/docs/images/lsp-demo.gif)  |  ![CLI Demo](/docs/images/cli-demo.gif)
 
-This project provides a toolchain for Postgres development, built on Postgres' own parser `libpg_query` to ensure 100% syntax compatibility. It is built on a Server-Client architecture with a transport-agnostic design. All features can be accessed through the [Language Server Protocol](https://microsoft.github.io/language-server-protocol/), a CLI, HTTP APIs, and a WebAssembly module. The goal is to make all the great Postgres tooling out there as accessible as possible, and to build anything that is missing ourselves.
+This project provides a toolchain for Postgres development, built on Postgres' own parser `libpg_query` to ensure 100% syntax compatibility. It is built on a Server-Client architecture with a transport-agnostic design. All features can be accessed through the [Language Server Protocol](https://microsoft.github.io/language-server-protocol/), a CLI, and a WebAssembly module that runs in the browser. The goal is to make all the great Postgres tooling out there as accessible as possible, and to build anything that is missing ourselves.
 
 The following features are available today:
 
@@ -44,4 +44,6 @@ A big thanks to the following projects, without which this project wouldn't have
 
 - [libpg_query](https://github.com/pganalyze/libpg_query): For extracting the Postgres' parser
 - [Biome](https://github.com/biomejs/biome): For implementing a toolchain infrastructure we could copy from
-- [Squawk](https://github.com/sbdchd/squawk): For the linter inspiration
+- [Squawk](https://github.com/sbdchd/squawk), [Eugene](https://github.com/kaaveland/eugene) and [pgfence](https://github.com/flvmnt/pgfence): For the migration lint rules many of ours are ported from
+- [Splinter](https://github.com/supabase/splinter) and [pglinter](https://github.com/pmpetit/pglinter): For the database lint rules
+- [plpgsql_check](https://github.com/okbob/plpgsql_check): For checking PL/pgSQL function bodies
