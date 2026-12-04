@@ -43,16 +43,12 @@ pub(crate) enum AwaitPoint {
     Debounce,
     /// Work on the blocking thread pool, e.g. the analysis of a diagnostics run or a request.
     Blocking,
-    /// Diagnostics that a run computed, before it checks that they are current and publishes them.
-    Publish,
-    /// A document that the client closed, before the server forgets it.
-    Close,
     /// A configuration reload or change, once it marked the configuration as loading.
     ConfigurationReload,
     /// Diagnostics of every document, before they are computed again.
     Refresh,
     /// The test client, before it reads the server's messages: a slow editor, whose full pipe
-    /// makes the server's writes wait, e.g. a publish that holds the publishing lock.
+    /// makes the server's writes wait, e.g. a publish that the next one waits for.
     #[cfg(feature = "testing")]
     Read,
 }

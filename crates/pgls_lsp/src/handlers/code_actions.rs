@@ -406,7 +406,7 @@ pub(crate) async fn execute_command(
             let mut value = serde_json::to_value(&result)?;
             // The workspace locates an error by its offset, the client by its line and character.
             if let Some(offset) = result.error.and_then(|error| error.position) {
-                let position = session.document(&doc_url).ok().and_then(|doc| {
+                let position = session.snapshot(&doc_url).await.and_then(|doc| {
                     to_lsp::position(&doc.line_index, offset, session.position_encoding()).ok()
                 });
                 if let Some(error) = value
