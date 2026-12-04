@@ -80,10 +80,10 @@ pub struct PlpgsqlLocations<'f> {
     pub variables: Vec<VariableLocation<'f>>,
 }
 
-impl PlpgsqlLocations<'_> {
+impl<'f> PlpgsqlLocations<'f> {
     /// The statements and expressions that were found, of the statements and of the variables'
-    /// defaults, in source order.
-    pub fn into_embedded(self) -> Vec<EmbeddedStatement> {
+    /// defaults, in source order, each with its expression.
+    pub fn into_embedded(self) -> Vec<(&'f PLpgSqlExpr, EmbeddedStatement)> {
         let statements = self
             .statements
             .into_iter()
@@ -92,11 +92,11 @@ impl PlpgsqlLocations<'_> {
             .variables
             .into_iter()
             .flat_map(|variable| variable.expressions);
-        let mut embedded: Vec<EmbeddedStatement> = statements
+        let mut embedded: Vec<_> = statements
             .chain(variables)
-            .filter_map(|expression| expression.statement)
+            .filter_map(|expression| Some((expression.expr, expression.statement?)))
             .collect();
-        embedded.sort_by_key(|stmt| (stmt.range.start(), stmt.range.end()));
+        embedded.sort_by_key(|(_, stmt)| (stmt.range.start(), stmt.range.end()));
         embedded
     }
 }
@@ -435,7 +435,7 @@ impl<'a> PlpgsqlBody<'a> {
                         if let Some(start @ None) = starts.get_mut(index) {
                             *start = Some(found.range.start());
                         }
-                        self.embedded(&expr.query, found, EmbeddedKind::of(expr))
+                        self.expression(expr, found)
                     });
                     if let Some(location) = statements.get_mut(index) {
                         location
@@ -696,7 +696,7 @@ impl<'a> PlpgsqlBody<'a> {
                 statement: name
                     .zip(line)
                     .and_then(|(name, line)| self.find(&expr.query, name.end(), line.end()))
-                    .map(|found| self.embedded(&expr.query, found, EmbeddedKind::of(expr))),
+                    .map(|found| self.expression(expr, found)),
             })
             .collect();
         VariableLocation {
@@ -905,6 +905,17 @@ impl<'a> PlpgsqlBody<'a> {
         }
     }
 
+    /// The expression `expr`, `found` in the statement: a statement as it is, and any other
+    /// expression as a `SELECT` of its value, see [`EmbeddedStatement::into_select`]. An
+    /// assignment whose value can't be found stays as it is, which doesn't parse.
+    fn expression(&self, expr: &PLpgSqlExpr, found: Found) -> EmbeddedStatement {
+        let embedded = self.embedded(&expr.query, found, EmbeddedKind::of(expr));
+        match expr.value() {
+            Some(value) if !expr.is_statement() => embedded.into_select(value),
+            _ => embedded,
+        }
+    }
+
     /// The expression `found` in the statement.
     fn embedded(&self, query: &str, found: Found, kind: EmbeddedKind) -> EmbeddedStatement {
         let offsets = self.offsets.slice_replaced(found.range, &found.replaced);
@@ -940,20 +951,18 @@ impl PlpgsqlBody<'_> {
                     .flat_map(|stmt| &stmt.expressions),
             );
         expressions
-            .filter_map(|expression| expression.statement.as_ref())
             .filter_map(|expression| {
+                let range = expression.statement.as_ref()?.range;
                 let start = self
                     .offsets
-                    .to_statement(expression.range.start() - self.range.start());
-                let end = self
-                    .offsets
-                    .to_statement(expression.range.end() - self.range.start());
+                    .to_statement(range.start() - self.range.start());
+                let end = self.offsets.to_statement(range.end() - self.range.start());
                 let text = self
                     .value
                     .get(usize::from(start)..usize::from(end))
                     .unwrap_or_default();
-                (!Self::is_copy(&expression.sql, text))
-                    .then(|| (expression.sql.as_str(), text.to_owned()))
+                let query = expression.expr.query.as_str();
+                (!Self::is_copy(query, text)).then(|| (query, text.to_owned()))
             })
             .collect()
     }
@@ -1089,7 +1098,28 @@ end $$";
         assert!(
             expressions(sql).contains(&("SELECT pg_sleep(0)".into(), "perform pg_sleep(0)".into()))
         );
-        assert_eq!(expressions(sql)[0], ("a + 1".into(), "a + 1".into()));
+        // Expressions are `SELECT`s of their value, and assignments lose their target.
+        assert_eq!(expressions(sql)[0], ("SELECT a + 1".into(), "a + 1".into()));
+        assert_eq!(
+            expressions(sql)[1],
+            ("SELECT  x * 2".into(), "x := x * 2".into())
+        );
+        let (body, function) = parse(sql);
+        let locations = body.locate(&function);
+        let assignment = locations.statements[0].expressions[0]
+            .statement
+            .as_ref()
+            .unwrap();
+        let source = &sql[assignment.range];
+        // `SELECT ` stands for the target and the `:=`, the value maps to itself.
+        let value = TextSize::of("SELECT  ");
+        assert_eq!(&source[usize::from(assignment.offsets.to_source(value))..], "x * 2");
+        assert_eq!(assignment.offsets.to_source(TextSize::from(3)), 0.into());
+        assert_eq!(
+            assignment.offsets.to_statement(TextSize::of("x := x")),
+            TextSize::of("SELECT  x")
+        );
+        assert!(!assignment.offsets.is_verbatim());
     }
 
     #[test]
@@ -1173,8 +1203,8 @@ end'";
         assert_eq!(
             expressions(sql),
             [
-                ("a".into(), "a".into()),
-                ("a || 'b'".into(), "a || ''b''".into()),
+                ("SELECT a".into(), "a".into()),
+                ("SELECT a || 'b'".into(), "a || ''b''".into()),
             ]
         );
         let (body, function) = parse(sql);
@@ -1183,7 +1213,7 @@ end'";
             .statement
             .as_ref()
             .unwrap();
-        let b = TextSize::of("a || '");
+        let b = TextSize::of("SELECT a || '");
         assert_eq!(
             &sql[ret.range][usize::from(ret.offsets.to_source(b))..],
             "b''"
@@ -1192,13 +1222,13 @@ end'";
         let sql = "create function f(a text) returns text language plpgsql as E'begin\\n  return a || \\'\\\\n\\';\\nend'";
         assert_eq!(
             expressions(sql),
-            [("a || '\\n'".into(), "a || \\'\\\\n\\'".into())]
+            [("SELECT a || '\\n'".into(), "a || \\'\\\\n\\'".into())]
         );
         assert_eq!(statements(sql)[0].0, "return a || \\'\\\\n\\';");
 
         let sql =
             "create function f() returns int language plpgsql as $body$ begin return 1; end $body$";
-        assert_eq!(expressions(sql), [("1".into(), "1".into())]);
+        assert_eq!(expressions(sql), [("SELECT 1".into(), "1".into())]);
     }
 
     #[test]
