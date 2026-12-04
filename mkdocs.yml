@@ -29,6 +29,9 @@ theme:
         icon: lucide/moon
         name: Switch to light mode
 
+extra_css:
+  - stylesheets/extra.css
+
 extra:
   version:
     provider: mike
