@@ -126,6 +126,18 @@ impl PLpgSqlFunction {
 }
 
 impl PLpgSqlDatum {
+    /// The line of the variable's declaration, counted from the line of the opening `$$`. `0`
+    /// for the variables PL/pgSQL declares itself, like the parameters and `found`. `None` for a
+    /// field of a record, which has no line.
+    pub fn lineno(&self) -> Option<i32> {
+        match self.node.as_ref()? {
+            p_lpg_sql_datum::Node::Var(var) => Some(var.lineno),
+            p_lpg_sql_datum::Node::Row(row) => Some(row.lineno),
+            p_lpg_sql_datum::Node::Rec(rec) => Some(rec.lineno),
+            p_lpg_sql_datum::Node::Recfield(_) => None,
+        }
+    }
+
     /// The default value of a variable, and the query of a cursor variable.
     pub fn expressions(&self) -> Vec<&PLpgSqlExpr> {
         match &self.node {
@@ -141,6 +153,40 @@ impl PLpgSqlDatum {
 }
 
 impl PLpgSqlStmt {
+    /// The line the statement starts on, counted from the line of the opening `$$`. `0` for the
+    /// statements PL/pgSQL adds itself, like the `RETURN` at the end of a function's body.
+    pub fn lineno(&self) -> Option<i32> {
+        Some(match self.node.as_ref()? {
+            Node::StmtBlock(stmt) => stmt.lineno,
+            Node::StmtAssign(stmt) => stmt.lineno,
+            Node::StmtIf(stmt) => stmt.lineno,
+            Node::StmtCase(stmt) => stmt.lineno,
+            Node::StmtLoop(stmt) => stmt.lineno,
+            Node::StmtWhile(stmt) => stmt.lineno,
+            Node::StmtFori(stmt) => stmt.lineno,
+            Node::StmtFors(stmt) => stmt.lineno,
+            Node::StmtForc(stmt) => stmt.lineno,
+            Node::StmtForeachA(stmt) => stmt.lineno,
+            Node::StmtExit(stmt) => stmt.lineno,
+            Node::StmtReturn(stmt) => stmt.lineno,
+            Node::StmtReturnNext(stmt) => stmt.lineno,
+            Node::StmtReturnQuery(stmt) => stmt.lineno,
+            Node::StmtRaise(stmt) => stmt.lineno,
+            Node::StmtAssert(stmt) => stmt.lineno,
+            Node::StmtExecsql(stmt) => stmt.lineno,
+            Node::StmtDynexecute(stmt) => stmt.lineno,
+            Node::StmtDynfors(stmt) => stmt.lineno,
+            Node::StmtGetdiag(stmt) => stmt.lineno,
+            Node::StmtOpen(stmt) => stmt.lineno,
+            Node::StmtFetch(stmt) => stmt.lineno,
+            Node::StmtClose(stmt) => stmt.lineno,
+            Node::StmtPerform(stmt) => stmt.lineno,
+            Node::StmtCall(stmt) => stmt.lineno,
+            Node::StmtCommit(stmt) => stmt.lineno,
+            Node::StmtRollback(stmt) => stmt.lineno,
+        })
+    }
+
     /// The statements directly nested in this one, in source order.
     pub fn children(&self) -> Vec<&PLpgSqlStmt> {
         match &self.node {
@@ -582,21 +628,16 @@ mod tests {
         let action = function.action.as_ref().unwrap();
         // Lines are counted from the line of the opening `$$`.
         assert_eq!(action.lineno, 4);
-        let lines: Vec<_> = function
-            .statements()
-            .map(|stmt| match &stmt.node {
-                Some(Node::StmtAssign(stmt)) => stmt.lineno,
-                Some(Node::StmtIf(stmt)) => stmt.lineno,
-                Some(Node::StmtReturn(stmt)) => stmt.lineno,
-                node => panic!("{node:#?}"),
-            })
-            .collect();
+        let lines: Vec<_> = function.statements().map(PLpgSqlStmt::lineno).collect();
         // There are no columns or offsets.
-        assert_eq!(lines, [5, 6, 7, 9]);
+        assert_eq!(lines, [Some(5), Some(6), Some(7), Some(9)]);
         let Some(Datum::Var(x)) = &function.datums[2].node else {
             panic!("{function:#?}");
         };
-        assert_eq!((x.refname.as_str(), x.lineno), ("x", 3));
+        assert_eq!(x.refname, "x");
+        let lines: Vec<_> = function.datums.iter().map(PLpgSqlDatum::lineno).collect();
+        // The parameter and `found` are declared by PL/pgSQL.
+        assert_eq!(lines, [Some(0), Some(0), Some(3)]);
     }
 
     #[test]
