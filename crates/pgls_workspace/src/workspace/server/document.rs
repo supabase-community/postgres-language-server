@@ -72,6 +72,7 @@ pub(crate) struct Document {
 /// Hands out the generations of documents, see [`Document::generation`]. The open documents get
 /// theirs from the one of [`super::state::WorkspaceState`].
 #[derive(Debug, Default)]
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct Generations {
     next: u64,
 }

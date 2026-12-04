@@ -101,6 +101,8 @@ mod database;
 pub(crate) use database::DatabasePools;
 pub(crate) mod document;
 mod document_cache;
+#[cfg(all(test, feature = "db"))]
+mod explore;
 mod formatting;
 #[cfg(feature = "db")]
 mod pgpass;

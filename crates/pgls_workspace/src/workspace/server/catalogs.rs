@@ -31,6 +31,7 @@ pub(super) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// [`super::state::WorkspaceState::step`]. Plain data: the shell loads the catalogs and holds the
 /// pools, and steps what it learns back in.
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct Catalogs {
     /// The connections that a request used and that some settings use, by database.
     #[cfg(feature = "db")]
@@ -82,6 +83,7 @@ pub(super) enum CatalogStatus {
 
 #[cfg(feature = "db")]
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 struct Connection {
     health: Health,
     catalog: Catalog,
@@ -94,6 +96,7 @@ struct Connection {
 /// ends.
 #[cfg(feature = "db")]
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 enum Health {
     #[default]
     Healthy,
@@ -104,6 +107,7 @@ enum Health {
 
 #[cfg(feature = "db")]
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 enum Catalog {
     #[default]
     Absent,
@@ -125,6 +129,7 @@ enum Catalog {
 }
 
 #[cfg(feature = "db")]
+#[cfg_attr(test, derive(Clone))]
 struct Failure {
     error: DatabaseConnectionError,
     backoff: Backoff,
@@ -534,6 +539,65 @@ impl Catalogs {
     pub(super) fn connection_count(&self) -> usize {
         self.connections.len()
     }
+
+    /// The load of the catalog of `key` in flight.
+    #[cfg(all(test, feature = "db"))]
+    pub(super) fn loading(&self, key: &ConnectionKey) -> Option<LoadId> {
+        match self.connections.get(key)?.catalog {
+            Catalog::Loading { load, .. } => Some(load),
+            _ => None,
+        }
+    }
+
+    /// Hashes what decides the next steps into `state`, for the explorer of the core. A load is
+    /// hashed as its index in `loads`, the loads in flight, since the core only compares loads
+    /// for equality. A loaded catalog is hashed without its identity, which the explorer tracks.
+    #[cfg(all(test, feature = "db"))]
+    pub(super) fn fingerprint(&self, state: &mut impl std::hash::Hasher, loads: &[LoadId]) {
+        use std::hash::{Hash, Hasher};
+
+        let failure =
+            |failure: &Failure| (failure.backoff.delay(), failure.backoff.next_retry_at());
+        // The order of a map's entries differs between equal maps.
+        let mut connections: Vec<u64> = self
+            .connections
+            .iter()
+            .map(|(key, connection)| {
+                let mut hasher = rustc_hash::FxHasher::default();
+                (key, connection.used_at).hash(&mut hasher);
+                match &connection.health {
+                    Health::Healthy => None,
+                    Health::Failing {
+                        fingerprint,
+                        failure: failed,
+                    } => Some((fingerprint, failure(failed))),
+                }
+                .hash(&mut hasher);
+                std::mem::discriminant(&connection.catalog).hash(&mut hasher);
+                match &connection.catalog {
+                    Catalog::Absent => {}
+                    Catalog::Loading {
+                        load,
+                        fingerprint,
+                        invalidated,
+                        failed,
+                    } => {
+                        let load = loads.iter().position(|live| live == load);
+                        (load, fingerprint, invalidated).hash(&mut hasher);
+                        failed.as_ref().map(failure).hash(&mut hasher);
+                    }
+                    Catalog::Loaded { used_at, .. } => used_at.hash(&mut hasher),
+                    Catalog::Failed {
+                        fingerprint,
+                        failure: failed,
+                    } => (fingerprint, failure(failed)).hash(&mut hasher),
+                }
+                hasher.finish()
+            })
+            .collect();
+        connections.sort_unstable();
+        connections.hash(state);
+    }
 }
 
 #[cfg(all(test, feature = "db"))]
@@ -924,102 +988,5 @@ mod tests {
             [Effect::DropConnection { key: key() }]
         );
         assert_eq!(core.state.connection_count(), 0);
-    }
-
-    /// In every order of requests, load results, connection failures, schema changes and time
-    /// passing, at most one load of a connection is in flight, none starts while the connection
-    /// is backed off, and a request never reads a catalog whose load started before the last
-    /// schema change.
-    #[test]
-    fn every_order_keeps_one_load_in_flight_and_no_stale_catalog() {
-        #[derive(Clone, Copy, Debug)]
-        enum Step {
-            Connect,
-            Loaded,
-            QueryFailed,
-            ConnectionFailed,
-            SchemaChanged,
-            /// Six minutes pass, past the pool idle timeout and every backoff.
-            Later,
-        }
-        const STEPS: [Step; 6] = [
-            Step::Connect,
-            Step::Loaded,
-            Step::QueryFailed,
-            Step::ConnectionFailed,
-            Step::SchemaChanged,
-            Step::Later,
-        ];
-        const LENGTH: u32 = 6;
-
-        let orders = STEPS.len().pow(LENGTH);
-        for order in 0..orders {
-            let steps: Vec<Step> = (0..LENGTH)
-                .scan(order, |rest, _| {
-                    let step = STEPS[*rest % STEPS.len()];
-                    *rest /= STEPS.len();
-                    Some(step)
-                })
-                .collect();
-
-            let mut core = Core::new();
-            let mut now = START;
-            // The schema changes so far, and the loads in flight with the changes when they
-            // started.
-            let mut changes = 0;
-            let mut in_flight: Vec<(LoadId, u32)> = Vec::new();
-            let mut loaded: Vec<(Arc<Snapshot>, u32)> = Vec::new();
-            for step in &steps {
-                match step {
-                    Step::Connect => {
-                        let backed_off = matches!(core.status(now), CatalogStatus::Unavailable(_));
-                        if let Some(load) = core.connect(now, FINGERPRINT) {
-                            assert!(!backed_off, "{steps:?}");
-                            in_flight.push((load, changes));
-                        }
-                    }
-                    Step::Loaded | Step::QueryFailed | Step::ConnectionFailed => {
-                        if in_flight.is_empty() {
-                            continue;
-                        }
-                        let (load, started) = in_flight.remove(0);
-                        let (result, connection) = match step {
-                            Step::Loaded => {
-                                let catalog = Arc::new(Snapshot::default());
-                                loaded.push((Arc::clone(&catalog), started));
-                                (Ok(catalog), Ok(()))
-                            }
-                            Step::QueryFailed => (Err(query_failed()), Ok(())),
-                            _ => (Err(CatalogError::Unavailable), Err(connection_failed())),
-                        };
-                        core.loaded(now, load, result);
-                        core.connection_result(now, FINGERPRINT, connection);
-                    }
-                    Step::SchemaChanged => {
-                        changes += 1;
-                        core.step(now, Event::SchemaMayHaveChanged { key: key() });
-                    }
-                    Step::Later => {
-                        now += secs(6 * 60);
-                        if core
-                            .state
-                            .next_deadline()
-                            .is_some_and(|deadline| deadline <= now)
-                        {
-                            core.step(now, Event::Timer);
-                        }
-                    }
-                }
-
-                assert!(in_flight.len() <= 1, "{steps:?}");
-                if let Some(catalog) = core.catalog(now) {
-                    let started = loaded
-                        .iter()
-                        .find(|(loaded, _)| Arc::ptr_eq(loaded, &catalog))
-                        .map(|(_, started)| *started);
-                    assert_eq!(started, Some(changes), "{steps:?}");
-                }
-            }
-        }
     }
 }
