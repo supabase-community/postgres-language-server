@@ -2073,6 +2073,23 @@ VALUES
             .expect_statements(vec!["CREATE SCHEMA s", "CREATE TABLE t (a int);"]);
     }
 
+    /// Only a table, index, sequence, trigger or view is an element of a schema; any other
+    /// `CREATE` after a `CREATE SCHEMA` starts a statement.
+    #[test]
+    fn create_schema_before_create_that_is_no_element() {
+        Tester::from("CREATE SCHEMA A\nCREATE SCHEMA A")
+            .expect_statements(vec!["CREATE SCHEMA A", "CREATE SCHEMA A"]);
+        Tester::from("CREATE SCHEMA s CREATE OR REPLACE FUNCTION f() RETURNS int RETURN 1;")
+            .expect_statements(vec![
+                "CREATE SCHEMA s",
+                "CREATE OR REPLACE FUNCTION f() RETURNS int RETURN 1;",
+            ]);
+        assert_splits_like_psql(&[
+            "CREATE SCHEMA s CREATE LOCAL TEMP TABLE t (a int) CREATE UNLOGGED SEQUENCE q;",
+            "CREATE SCHEMA s CREATE OR REPLACE RECURSIVE VIEW v (a) AS SELECT 1 CREATE CONSTRAINT TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();",
+        ]);
+    }
+
     #[test]
     fn with_that_starts_no_cte() {
         assert_splits_like_psql(&[
