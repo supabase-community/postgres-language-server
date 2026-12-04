@@ -1,0 +1,16 @@
+{
+  "db": {
+    "connectionString": "postgres://postgres:postgres@127.0.0.1:54329/postgres"
+  },
+  "migrations": {
+    "migrationsDir": "migrations"
+  },
+  "linter": {
+    "rules": {
+      "requireConcurrentIndexCreation": "warn"
+    }
+  },
+  "format": {
+    "enabled": true
+  }
+}
