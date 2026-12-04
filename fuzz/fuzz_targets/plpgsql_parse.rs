@@ -144,10 +144,10 @@ impl Body<'_> {
             }
             let lineno = stmt.lineno();
             assert!(
-                lineno.is_some_and(on_a_line),
-                "plpgsql_parse: a statement of the {wrapper:?} is on line {lineno:?} of {lines}\n{stmt:?}\ninput: {text:?}"
+                on_a_line(lineno),
+                "plpgsql_parse: a statement of the {wrapper:?} is on line {lineno} of {lines}\n{stmt:?}\ninput: {text:?}"
             );
-            statement_lines.extend(lineno);
+            statement_lines.push(lineno);
         }
         statement_lines
     }

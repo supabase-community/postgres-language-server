@@ -153,40 +153,6 @@ impl PLpgSqlDatum {
 }
 
 impl PLpgSqlStmt {
-    /// The line the statement starts on, counted from the line of the opening `$$`. `0` for the
-    /// statements PL/pgSQL adds itself, like the `RETURN` at the end of a function's body.
-    pub fn lineno(&self) -> Option<i32> {
-        Some(match self.node.as_ref()? {
-            Node::StmtBlock(stmt) => stmt.lineno,
-            Node::StmtAssign(stmt) => stmt.lineno,
-            Node::StmtIf(stmt) => stmt.lineno,
-            Node::StmtCase(stmt) => stmt.lineno,
-            Node::StmtLoop(stmt) => stmt.lineno,
-            Node::StmtWhile(stmt) => stmt.lineno,
-            Node::StmtFori(stmt) => stmt.lineno,
-            Node::StmtFors(stmt) => stmt.lineno,
-            Node::StmtForc(stmt) => stmt.lineno,
-            Node::StmtForeachA(stmt) => stmt.lineno,
-            Node::StmtExit(stmt) => stmt.lineno,
-            Node::StmtReturn(stmt) => stmt.lineno,
-            Node::StmtReturnNext(stmt) => stmt.lineno,
-            Node::StmtReturnQuery(stmt) => stmt.lineno,
-            Node::StmtRaise(stmt) => stmt.lineno,
-            Node::StmtAssert(stmt) => stmt.lineno,
-            Node::StmtExecsql(stmt) => stmt.lineno,
-            Node::StmtDynexecute(stmt) => stmt.lineno,
-            Node::StmtDynfors(stmt) => stmt.lineno,
-            Node::StmtGetdiag(stmt) => stmt.lineno,
-            Node::StmtOpen(stmt) => stmt.lineno,
-            Node::StmtFetch(stmt) => stmt.lineno,
-            Node::StmtClose(stmt) => stmt.lineno,
-            Node::StmtPerform(stmt) => stmt.lineno,
-            Node::StmtCall(stmt) => stmt.lineno,
-            Node::StmtCommit(stmt) => stmt.lineno,
-            Node::StmtRollback(stmt) => stmt.lineno,
-        })
-    }
-
     /// The statements directly nested in this one, in source order.
     pub fn children(&self) -> Vec<&PLpgSqlStmt> {
         match &self.node {
@@ -667,7 +633,7 @@ mod tests {
         assert_eq!(action.lineno, 4);
         let lines: Vec<_> = function.statements().map(PLpgSqlStmt::lineno).collect();
         // There are no columns or offsets.
-        assert_eq!(lines, [Some(5), Some(6), Some(7), Some(9)]);
+        assert_eq!(lines, [5, 6, 7, 9]);
         let Some(Datum::Var(x)) = &function.datums[2].node else {
             panic!("{function:#?}");
         };
