@@ -2239,6 +2239,23 @@ VALUES
         ]);
     }
 
+    /// A statement keyword after the `ALL` or `DISTINCT` of a set operation continues the
+    /// statement without a parse, so the statement's parses are left for the keyword after a
+    /// finished one. Found by the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn statement_keyword_after_set_operations() {
+        for first in [
+            "SELECT UNION SELECT UNION SELECT UNION SELECT UNION SELECT ALL",
+            "SELECT UNION ALL SELECT UNION ALL SELECT UNION ALL SELECT UNION ALL SELECT ALL",
+            "SELECT 1 INTERSECT DISTINCT SELECT 2 EXCEPT ALL SELECT 3 UNION DISTINCT SELECT 4 \
+             UNION ALL SELECT x.union all",
+        ] {
+            Tester::from(format!("{first} SELECT").as_str())
+                .expect_statements(vec![first, "SELECT"])
+                .assert_no_errors();
+        }
+    }
+
     /// `BEGIN` before a statement keyword is a transaction that misses its `;`.
     #[test]
     fn begin_without_semicolon() {

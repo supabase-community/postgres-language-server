@@ -260,19 +260,34 @@ impl<'a> Splitter<'a> {
     /// keyword, is a name only after `AS` or a `.`, e.g. `x.on`. Elsewhere, only `ON` ends a
     /// statement, as the value of a setting, e.g. `SET geqo = on` or `SET x TO a, on`, or of an
     /// option of `CREATE DATABASE` or `ALTER DATABASE`, also without `=`, e.g. `ALTER DATABASE d
-    /// x on`. Its other places as a value are in parentheses.
+    /// x on`. Its other places as a value are in parentheses. `ALL` and `DISTINCT` are column
+    /// labels, but not after `UNION`, `INTERSECT` or `EXCEPT`, where a query has to follow, e.g.
+    /// `UNION ALL SELECT`, unless that keyword is a name itself, e.g. `x.union all`.
     ///
     /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L1828
     /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11410
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12935
     pub(crate) fn after_name_keyword(&self) -> bool {
         let Some(prev) = self.prev_non_trivia(self.current_pos) else {
             return false;
         };
         let kind = self.kind(prev);
+        let before = self.prev_non_trivia(prev);
+        if matches!(kind, SyntaxKind::ALL_KW | SyntaxKind::DISTINCT_KW)
+            && let Some(set_operation) = before
+            && matches!(
+                self.kind(set_operation),
+                SyntaxKind::UNION_KW | SyntaxKind::INTERSECT_KW | SyntaxKind::EXCEPT_KW
+            )
+        {
+            return self.prev_non_trivia(set_operation).is_some_and(|before| {
+                matches!(self.kind(before), SyntaxKind::AS_KW | SyntaxKind::DOT)
+            });
+        }
         if kind.keyword_category() != Some(KeywordCategory::Reserved) || kind.is_bare_label() {
             return kind.is_keyword();
         }
-        match self.prev_non_trivia(prev).map(|before| self.kind(before)) {
+        match before.map(|before| self.kind(before)) {
             Some(SyntaxKind::AS_KW | SyntaxKind::DOT) => true,
             Some(SyntaxKind::EQ | SyntaxKind::TO_KW | SyntaxKind::COMMA) => {
                 kind == SyntaxKind::ON_KW
