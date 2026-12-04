@@ -41,7 +41,7 @@ nav:
   - Configuration:
       - Configuration File: configuration.md
       - Database Connection: guides/configure_database.md
-      - Integrate with VCS: guides/vcs_integration.md
+      - Files and VCS: guides/vcs_integration.md
       - Suppressions: guides/suppressions.md
   - Features:
       - Syntax Diagnostics: features/syntax_diagnostics.md
@@ -55,8 +55,8 @@ nav:
       - Checking Migrations: guides/checking_migrations.md
       - Continuous Integration: guides/continuous_integration.md
       - Formatting Declarative Schemas: guides/formatting_declarative_schemas.md
+      - SQL Templates in Go and Rust: guides/sql_templates.md
       - Use in the browser: guides/browser.md
-      - Upgrading to 0.27: guides/upgrading_to_0_27.md
   - Reference:
       - CLI Commands: reference/cli.md
       - Linter Rules: reference/rules.md
@@ -65,6 +65,8 @@ nav:
       - Database Linter Rule Sources: reference/database_rule_sources.md
       - Related Work: reference/related_work.md
       - Environment Variables: reference/env_variables.md
+      - Editor Integration API: reference/editor_integration.md
+      - Upgrading to 0.27: guides/upgrading_to_0_27.md
 
 plugins:
   - search

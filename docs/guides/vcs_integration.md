@@ -1,4 +1,27 @@
-# Integrate with VCS
+# Files and VCS
+
+## Choosing files
+
+`check` and `format` process the files and folders you pass, and the folders recursively:
+
+```sh
+postgres-language-server check file1.sql src/
+```
+
+`files.include` limits them to the files that match its glob patterns, and `files.ignore` leaves out the files that match its patterns. A pattern in `files.include` that starts with `!` excludes files too.
+
+```json
+{
+  "files": {
+    "include": ["sql/**/*.sql"],
+    "ignore": ["**/test"]
+  }
+}
+```
+
+Paths and globs are resolved relative to the folder of the configuration file that declares them, except in a configuration file that another one extends. The [user configuration](../configuration.md#where-the-configuration-is-loaded-from) is resolved relative to the project directory.
+
+## VCS integration
 
 The VCS (Version Control System) integration is meant to take advantage of additional features that only a VCS can provide. These features include ignoring files based on your VCS ignore patterns, checking only changed files, and checking staged files before commits.
 
@@ -15,7 +38,7 @@ The integration is opt-in. You have to enable `vcs.enabled` and set `vcs.clientK
 
 This configuration doesn’t do anything per se. You need to opt-in the features you want.
 
-## Use the ignore file
+### Use the ignore file
 
 Enable `vcs.useIgnoreFile`, to ignore all the files and directories listed in the project’s VCS ignore file as well as a `.ignore` file.
 
@@ -29,7 +52,7 @@ Enable `vcs.useIgnoreFile`, to ignore all the files and directories listed in th
 }
 ```
 
-## Process only changed files
+### Process only changed files
 
 This is a feature that is available only via CLI, and allows processing only the files that have changed from one revision to another.
 First, you have to update your configuration file with the default branch via the `vcs.defaultBranch` field:
@@ -57,11 +80,10 @@ Alternatively, you can use the option `--since` to specify an arbitrary branch. 
 postgres-language-server check --changed --since=next
 ```
 
-## Process only staged files
+### Process only staged files
 
 Before committing your changes, you may want to check the files that have been added to the index, also known as staged files. Add the `--staged` option to process only those files:
 
 ```shell
 postgres-language-server check --staged
 ```
-
