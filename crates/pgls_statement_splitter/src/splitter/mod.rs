@@ -254,6 +254,56 @@ impl<'a> Splitter<'a> {
         self.statement_parses() == Some(true)
     }
 
+    /// Whether the token before the current one is a keyword that can end a statement as a name
+    /// or a value, e.g. the cursor `also` in `MOVE also`. A reserved keyword that's no column
+    /// label without `AS`, like the `AS`, `ON`, `GRANT`, `FOR` and `UNION` before a statement
+    /// keyword, is a name only after `AS` or a `.`, e.g. `x.on`. Elsewhere, only `ON` ends a
+    /// statement, as the value of a setting, e.g. `SET geqo = on` or `SET x TO a, on`, or of an
+    /// option of `CREATE DATABASE` or `ALTER DATABASE`, also without `=`, e.g. `ALTER DATABASE d
+    /// x on`. Its other places as a value are in parentheses. `ALL` and `DISTINCT` are column
+    /// labels, but not after `UNION`, `INTERSECT` or `EXCEPT`, where a query has to follow, e.g.
+    /// `UNION ALL SELECT`, unless that keyword is a name itself, e.g. `x.union all`.
+    ///
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L1828
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11410
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12935
+    pub(crate) fn after_name_keyword(&self) -> bool {
+        let Some(prev) = self.prev_non_trivia(self.current_pos) else {
+            return false;
+        };
+        let kind = self.kind(prev);
+        let before = self.prev_non_trivia(prev);
+        if matches!(kind, SyntaxKind::ALL_KW | SyntaxKind::DISTINCT_KW)
+            && let Some(set_operation) = before
+            && matches!(
+                self.kind(set_operation),
+                SyntaxKind::UNION_KW | SyntaxKind::INTERSECT_KW | SyntaxKind::EXCEPT_KW
+            )
+        {
+            return self.prev_non_trivia(set_operation).is_some_and(|before| {
+                matches!(self.kind(before), SyntaxKind::AS_KW | SyntaxKind::DOT)
+            });
+        }
+        if kind.keyword_category() != Some(KeywordCategory::Reserved) || kind.is_bare_label() {
+            return kind.is_keyword();
+        }
+        match before.map(|before| self.kind(before)) {
+            Some(SyntaxKind::AS_KW | SyntaxKind::DOT) => true,
+            Some(SyntaxKind::EQ | SyntaxKind::TO_KW | SyntaxKind::COMMA) => {
+                kind == SyntaxKind::ON_KW
+            }
+            _ => kind == SyntaxKind::ON_KW && self.in_database_statement(),
+        }
+    }
+
+    /// Whether the current statement is `CREATE DATABASE` or `ALTER DATABASE`: its second token
+    /// is `DATABASE`.
+    fn in_database_statement(&self) -> bool {
+        self.current_stmt_start
+            .and_then(|start| (start + 1..self.current_pos).find(|&idx| !self.is_trivia(idx)))
+            .is_some_and(|idx| self.kind(idx) == SyntaxKind::DATABASE_KW)
+    }
+
     /// Whether the statement up to the current token parses, or `None` beyond the limits.
     ///
     /// Cost: a parse of the statement up to the current token, at most
@@ -285,29 +335,35 @@ impl<'a> Splitter<'a> {
     /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L14988
     fn needs_operand(&self, idx: usize) -> bool {
         match self.kind(idx) {
-            SyntaxKind::STAR => self.prev_non_trivia(idx).is_some_and(|before| {
-                matches!(
-                    self.kind(before),
-                    SyntaxKind::INT_NUMBER
-                        | SyntaxKind::FLOAT_NUMBER
-                        | SyntaxKind::IDENT
-                        | SyntaxKind::STRING
-                        | SyntaxKind::ESC_STRING
-                        | SyntaxKind::BIT_STRING
-                        | SyntaxKind::BYTE_STRING
-                        | SyntaxKind::DOLLAR_QUOTED_STRING
-                        | SyntaxKind::POSITIONAL_PARAM
-                        | SyntaxKind::NAMED_PARAM
-                        | SyntaxKind::R_PAREN
-                        | SyntaxKind::R_BRACK
-                )
-            }),
+            SyntaxKind::STAR => self
+                .prev_non_trivia(idx)
+                .is_some_and(|before| self.ends_operand(before)),
             kind => {
                 NEEDS_OPERAND.contains(&kind)
                     || OPERATOR_CHARS.contains(&kind)
                     || start::ALTER_OBJECTS.contains(&kind)
             }
         }
+    }
+
+    /// Whether the token at `idx` ends an operand: a name, a constant, a parameter, a `)` or a
+    /// `]`. Keywords are left out, as many of them need an operand after them.
+    fn ends_operand(&self, idx: usize) -> bool {
+        matches!(
+            self.kind(idx),
+            SyntaxKind::INT_NUMBER
+                | SyntaxKind::FLOAT_NUMBER
+                | SyntaxKind::IDENT
+                | SyntaxKind::STRING
+                | SyntaxKind::ESC_STRING
+                | SyntaxKind::BIT_STRING
+                | SyntaxKind::BYTE_STRING
+                | SyntaxKind::DOLLAR_QUOTED_STRING
+                | SyntaxKind::POSITIONAL_PARAM
+                | SyntaxKind::NAMED_PARAM
+                | SyntaxKind::R_PAREN
+                | SyntaxKind::R_BRACK
+        )
     }
 
     pub(crate) fn start_stmt(&mut self) {
