@@ -473,11 +473,15 @@ jobs:
           cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Experiment: mbx instead of rust-cache. Every cargo command below runs through mbx, since
+      # plain cargo can't overwrite the read-only outputs mbx hard links into target/ in CI.
+      # This pull request saves its own entry, so its second run restores what its first saved.
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
+        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
         with:
-          shared-key: test-${{ runner.os }}
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.postgres == 15 }}
+          version: 2.0.0
+          save-on-pull-request: ${{ matrix.postgres == 15 }}
+          save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' && matrix.postgres == 15 }}
 
       - name: Setup Postgres
         uses: ./.github/actions/setup-postgres
@@ -499,7 +503,7 @@ jobs:
       # Linux code is linted in "Lint Project".
       - name: Run clippy
         if: runner.os != 'Linux'
-        run: cargo clippy --all-targets -- -D warnings
+        run: mbx clippy --all-targets -- -D warnings
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
@@ -507,7 +511,7 @@ jobs:
           tool: cargo-nextest
 
       - name: Run tests
-        run: cargo nextest run --workspace --profile ci
+        run: mbx nextest run --workspace --profile ci
 
       # nextest doesn't run doctests. `cargo test --doc` ignores `doctest = false`, so only the
       # packages that keep their doctests on.
@@ -517,7 +521,7 @@ jobs:
         run: |
           cargo metadata --no-deps --format-version 1 \
             | jq -r '.packages[] | select(any(.targets[]; .doctest)) | "-p", .name' \
-            | tr -d '\r' | xargs cargo test --doc
+            | tr -d '\r' | xargs mbx test --doc
 
   # Tests the binary that "Build Release" built.
   test-js-bindings:
