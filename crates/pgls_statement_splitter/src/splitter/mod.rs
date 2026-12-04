@@ -136,10 +136,13 @@ static OPERATOR_CHARS: &[SyntaxKind] = &[
 /// parses, in bytes. A statement is rarely longer; beyond it, the keyword starts a statement.
 const UNFINISHED_STATEMENT_LEN_MAX: usize = 8 * 1024;
 
-/// The most times [`Splitter::statement_parses`] parses the start of one statement. A
-/// statement rarely has more than one statement keyword as a name; the limit bounds the parses of
-/// a long run of them without a `;`, after which a keyword starts a statement.
-const UNFINISHED_STATEMENT_PARSES_MAX: usize = 4;
+/// The most bytes [`Splitter::statement_parses`] parses of the starts of one statement together:
+/// four parses of the longest one. A statement rarely has more than one statement keyword as a
+/// name; the limit bounds the parses of a long run of them without a `;`, after which a keyword
+/// starts a statement. Counted in bytes rather than parses, the short parses at the keywords of
+/// a statement's clauses, e.g. `FOR NO KEY UPDATE`, leave enough for a later keyword after a
+/// finished statement.
+const UNFINISHED_STATEMENT_PARSES_LEN_MAX: usize = 4 * UNFINISHED_STATEMENT_LEN_MAX;
 
 /// Internal error type used during splitting
 #[derive(Debug, Clone)]
@@ -164,9 +167,9 @@ pub(crate) struct Splitter<'a> {
     operand_keywords: Vec<usize>,
     /// The tokens of the statement keywords after a statement that doesn't parse.
     unfinished_keywords: Vec<usize>,
-    /// How often [`Splitter::statement_parses`] parsed the start of the current
+    /// How many bytes [`Splitter::statement_parses`] parsed of the starts of the current
     /// statement.
-    unfinished_statement_parses: usize,
+    unfinished_statement_parses_len: usize,
 }
 
 impl<'a> Splitter<'a> {
@@ -190,7 +193,7 @@ impl<'a> Splitter<'a> {
             hold_back_statement_starts,
             operand_keywords: Vec::new(),
             unfinished_keywords: Vec::new(),
-            unfinished_statement_parses: 0,
+            unfinished_statement_parses_len: 0,
         }
     }
 
@@ -306,24 +309,25 @@ impl<'a> Splitter<'a> {
 
     /// Whether the statement up to the current token parses, or `None` beyond the limits.
     ///
-    /// Cost: a parse of the statement up to the current token, at most
-    /// [`UNFINISHED_STATEMENT_PARSES_MAX`] times per statement and only if it's at most
-    /// [`UNFINISHED_STATEMENT_LEN_MAX`] bytes long.
+    /// Cost: a parse of the statement up to the current token, only if it's at most
+    /// [`UNFINISHED_STATEMENT_LEN_MAX`] bytes long and the parses of the statement stay within
+    /// [`UNFINISHED_STATEMENT_PARSES_LEN_MAX`] bytes.
     fn statement_parses(&mut self) -> Option<bool> {
         let start = self.current_stmt_start?;
         let statement = self.lexed.text_between(start, self.current_pos);
+        let parses_len = self.unfinished_statement_parses_len + statement.len();
         if statement.len() > UNFINISHED_STATEMENT_LEN_MAX
-            || self.unfinished_statement_parses == UNFINISHED_STATEMENT_PARSES_MAX
+            || parses_len > UNFINISHED_STATEMENT_PARSES_LEN_MAX
         {
             tracing::debug!(
                 "splitter: no parse of a statement of {} bytes before a statement keyword, \
-                 beyond {UNFINISHED_STATEMENT_PARSES_MAX} parses or \
-                 {UNFINISHED_STATEMENT_LEN_MAX} bytes",
+                 beyond {UNFINISHED_STATEMENT_LEN_MAX} bytes or \
+                 {UNFINISHED_STATEMENT_PARSES_LEN_MAX} bytes of parses",
                 statement.len()
             );
             return None;
         }
-        self.unfinished_statement_parses += 1;
+        self.unfinished_statement_parses_len = parses_len;
         Some(crate::parses(statement))
     }
 
@@ -372,7 +376,7 @@ impl<'a> Splitter<'a> {
             "cannot start statement within statement",
         );
         self.current_stmt_start = Some(self.current_pos);
-        self.unfinished_statement_parses = 0;
+        self.unfinished_statement_parses_len = 0;
     }
 
     pub(crate) fn close_stmt(&mut self) {

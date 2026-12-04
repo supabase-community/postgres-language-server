@@ -2256,6 +2256,25 @@ VALUES
         }
     }
 
+    /// The parses at the statement keywords of a statement's clauses, e.g. `FOR NO KEY UPDATE`,
+    /// leave parses for a later statement keyword, both after a finished statement and as a name.
+    #[test]
+    fn statement_keywords_after_many_parses() {
+        let first = "SELECT * FROM t FOR NO KEY UPDATE OF a FOR NO KEY UPDATE OF b \
+                     FOR NO KEY UPDATE OF c FOR NO KEY UPDATE OF d FOR UPDATE OF before";
+        Tester::from(format!("{first} INSERT INTO t VALUES (1)").as_str())
+            .expect_statements(vec![first, "INSERT INTO t VALUES (1)"])
+            .assert_no_errors();
+        let sql = "ALTER TABLE t ADD a update GENERATED ALWAYS AS (1) STORED, \
+                   ADD b update GENERATED ALWAYS AS (1) STORED, \
+                   ADD c update GENERATED ALWAYS AS (1) STORED, \
+                   ADD d update GENERATED ALWAYS AS (1) STORED, \
+                   ADD e update GENERATED ALWAYS AS (1) STORED;";
+        Tester::from(sql)
+            .expect_statements(vec![sql])
+            .assert_no_errors();
+    }
+
     /// `BEGIN` before a statement keyword is a transaction that misses its `;`.
     #[test]
     fn begin_without_semicolon() {
