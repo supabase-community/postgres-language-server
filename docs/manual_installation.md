@@ -44,37 +44,14 @@ In a NixOS, home-manager or `devShell` configuration, add `pkgs.postgres-languag
 
 ## Using a published binary
 
-To install postgres-language-server, grab the executable for your platform from the latest CLI release on GitHub and give it execution permission.
+Download the binary for your platform (see the [table above](#supported-platforms)) from the latest release on GitHub and make it executable:
 
-```bash
-# macOS arm (M1 or newer)
+```sh
 curl -L https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_aarch64-apple-darwin -o postgres-language-server
 chmod +x postgres-language-server
-
-# macOS x86_64
-curl -L https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_x86_64-apple-darwin -o postgres-language-server
-chmod +x postgres-language-server
-
-# Linux (x86_64)
-curl -L https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_x86_64-unknown-linux-gnu -o postgres-language-server
-chmod +x postgres-language-server
-
-# Linux (x86_64, musl)
-curl -L https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_x86_64-unknown-linux-musl -o postgres-language-server
-chmod +x postgres-language-server
-
-# Linux (aarch64)
-curl -L https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_aarch64-unknown-linux-gnu -o postgres-language-server
-chmod +x postgres-language-server
-
-# Windows (x86_64, PowerShell)
-Invoke-WebRequest -Uri "https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_x86_64-pc-windows-msvc.exe" -OutFile "postgres-language-server.exe"
-
-# Windows (aarch64, PowerShell)
-Invoke-WebRequest -Uri "https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_aarch64-pc-windows-msvc.exe" -OutFile "postgres-language-server.exe"
 ```
 
-Now you can use the Postgres Language Server by simply running `./postgres-language-server`.
+On Windows, download the `.exe` with `Invoke-WebRequest -Uri <url> -OutFile postgres-language-server.exe`.
 
 ## Build from source
 
@@ -103,5 +80,3 @@ cargo build --release -p pgls_cli
 ```
 
 The binary is `target/release/postgres-language-server`. A bare `cargo build` in the root builds the whole workspace, including the code generators and test tooling, which you don't need for the CLI.
-
-A clean release build takes about 4 minutes with `-j 6` on 8 cores and uses about 1.7 GB of disk in `target/`. The largest single process peaks at about 2.6 GB of RAM: `tree-sitter generate` needs about 2.5 GB.

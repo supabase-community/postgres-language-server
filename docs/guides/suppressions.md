@@ -58,7 +58,7 @@ alter table tasks drop column created_at;
 
 ## Backward Compatibility
 
-Legacy `lint/<group>/<rule>` and `lint/<group>` forms still work, but report a deprecation warning that names the flat form. `lint/safety` keeps its former meaning: it suppresses every lint rule, like `lint`, because all rules used to be in that group. Use `safety` for today's safety group. Removed rule names `preferBigintOverInt` and `preferBigintOverSmallint` map to `preferBigInt`, also with a warning. The legacy `pgt-ignore` comment prefix still works.
+Comments from before 0.27, like `lint/safety/banDropColumn`, and the `pgt-ignore` prefix still work, with a deprecation warning. See [Upgrading to 0.27](upgrading_to_0_27.md#suppression-comments).
 
 ## Notes
 
