@@ -2,7 +2,7 @@
 
 Below is the list of database linting rules supported by the Postgres Language Server, divided by group. These rules analyze your live database schema to detect issues.
 
-All rules are powered by [Splinter](https://github.com/supabase/splinter).
+The rules come from [Splinter](https://github.com/supabase/splinter). [pglinter](../features/database_linting.md#pglinter) adds more rules when enabled.
 
 - ✅ The rule is part of the recommended preset.
 - ⚡ The rule needs a Supabase database.
