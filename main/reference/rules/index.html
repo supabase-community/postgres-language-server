@@ -16,7 +16,7 @@
         <link rel="prev" href="../cli/">
       
       
-        <link rel="next" href="../rule_sources/">
+        <link rel="next" href="../database_rules/">
       
       
         
@@ -1186,37 +1186,21 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#related-work" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Related work
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
       
-    </li>
-  
-
-                
-              
-                
-                  
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../rule_sources/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-  Linter Rule Sources
-
-    
-  </span>
-  
-  
-
-      </a>
     </li>
   
 
@@ -1237,60 +1221,6 @@
     
   
   Database Linter Rules
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-                
-              
-                
-                  
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../database_rule_sources/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-  Database Linter Rule Sources
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-                
-              
-                
-                  
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../related_work/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-  Related Work
 
     
   </span>
@@ -1487,6 +1417,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#related-work" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Related work
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1514,6 +1455,7 @@
 <li>🔧 The rule can fix the issues it reports. Its page says whether the fix is safe.</li>
 <li>🔌 The rule needs a database connection.</li>
 </ul>
+<p>The Source column names the rule of another linter that a rule is ported from or inspired by. See <a href="#related-work">Related work</a>.</p>
 <h2 id="correctness">Correctness<a class="headerlink" href="#correctness" title="Permanent link">&para;</a></h2>
 <p>Code that fails at runtime for reasons other than names or types.</p>
 <table>
@@ -1521,40 +1463,49 @@
 <tr>
 <th>Rule</th>
 <th>Description</th>
+<th>Source</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td><a href=".././rules/avoid-alter-enum-add-value/">avoidAlterEnumAddValue</a></td>
 <td><code>ALTER TYPE ... ADD VALUE</code> cannot run inside a transaction block in older Postgres versions.</td>
+<td><a href="https://github.com/flvmnt/pgfence">pgfence/alter-enum-add-value</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-concurrent-index-creation-in-transaction/">banConcurrentIndexCreationInTransaction</a> ✅</td>
 <td>Concurrent index operations are not allowed within a transaction.</td>
+<td><a href="https://squawkhq.com/docs/ban-concurrent-index-creation-in-transaction">squawk/ban-concurrent-index-creation-in-transaction</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-duplicate-column-assignments/">banDuplicateColumnAssignments</a> ✅ 🔧</td>
 <td>A column is assigned or declared more than once.</td>
+<td><a href="https://squawkhq.com/docs/ban-duplicate-column-assignments">squawk/ban-duplicate-column-assignments</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-non-transactional-statement-in-transaction/">banNonTransactionalStatementInTransaction</a> ✅</td>
 <td>Statements that Postgres can't run inside a transaction block.</td>
+<td></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-uncommitted-transaction/">banUncommittedTransaction</a> ✅ 🛠 🔧</td>
 <td>A transaction is started but never committed or rolled back.</td>
+<td><a href="https://squawkhq.com/docs/ban-uncommitted-transaction">squawk/ban-uncommitted-transaction</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/identifier-too-long/">identifierTooLong</a> ✅ 🔧</td>
 <td>Identifiers longer than 63 bytes are silently truncated.</td>
+<td><a href="https://squawkhq.com/docs/identifier-too-long">squawk/identifier-too-long</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/invalid-drop-type-signature/">invalidDropTypeSignature</a> ✅</td>
 <td><code>DROP TYPE</code> and <code>DROP DOMAIN</code> don't take a parameter list.</td>
+<td></td>
 </tr>
 <tr>
 <td><a href=".././rules/transaction-nesting/">transactionNesting</a></td>
 <td>Detects problematic transaction nesting that could lead to unexpected behavior.</td>
+<td><a href="https://squawkhq.com/docs/transaction-nesting">squawk/transaction-nesting</a></td>
 </tr>
 </tbody>
 </table>
@@ -1565,160 +1516,199 @@
 <tr>
 <th>Rule</th>
 <th>Description</th>
+<th>Source</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td><a href=".././rules/adding-required-field/">addingRequiredField</a> 🛠</td>
 <td>Adding a new column that is NOT NULL and has no default value to an existing table effectively makes it required.</td>
+<td><a href="https://squawkhq.com/docs/adding-required-field">squawk/adding-required-field</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-alter-database-options/">banAlterDatabaseOptions</a> 🛠</td>
 <td>Changing the options or settings of a database may change behaviour for existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-alter-database-options">squawk/ban-alter-database-options</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-alter-extension/">banAlterExtension</a> 🛠</td>
 <td>Updating an extension or removing an object from it may break existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-alter-extension">squawk/ban-alter-extension</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-alter-function-options/">banAlterFunctionOptions</a> 🛠</td>
 <td>Changing the options of a function, procedure or routine may change behaviour for existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-alter-function-options">squawk/ban-alter-function-options</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-alter-generated-expression/">banAlterGeneratedExpression</a> 🛠</td>
 <td>Adding a generated column or changing its expression may break existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-alter-generated-expression">squawk/ban-alter-generated-expression</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-alter-identity/">banAlterIdentity</a> 🛠</td>
 <td>Changing the identity of a column may break inserts from existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-alter-identity">squawk/ban-alter-identity</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-alter-policy-condition/">banAlterPolicyCondition</a> 🛠</td>
 <td>Changing the condition of a policy may change access for existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-alter-policy-condition">squawk/ban-alter-policy-condition</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-alter-policy-roles/">banAlterPolicyRoles</a> 🛠</td>
 <td>Changing the roles of a policy may change access for existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-alter-policy-roles">squawk/ban-alter-policy-roles</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-alter-role-options/">banAlterRoleOptions</a> 🛠</td>
 <td>Changing the options or settings of a role may change access or behaviour for existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-alter-role-options">squawk/ban-alter-role-options</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-alter-row-level-security/">banAlterRowLevelSecurity</a> 🛠</td>
 <td>Changing row level security on a table may change access for existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-alter-row-level-security">squawk/ban-alter-row-level-security</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-alter-system-options/">banAlterSystemOptions</a> 🛠</td>
 <td>Changing the server configuration may change behaviour for existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-alter-system-options">squawk/ban-alter-system-options</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-alter-view-options/">banAlterViewOptions</a> 🛠</td>
 <td>Changing the options of a view may change behaviour for existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-alter-view-options">squawk/ban-alter-view-options</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-delete-without-where/">banDeleteWithoutWhere</a> ✅</td>
 <td>A <code>DELETE</code> statement without a <code>WHERE</code> clause will remove all rows from the table.</td>
+<td><a href="https://github.com/flvmnt/pgfence">pgfence/delete-without-where</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-drop-column/">banDropColumn</a> ✅ 🛠</td>
 <td>Dropping a column may break existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-drop-column">squawk/ban-drop-column</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-drop-constraint/">banDropConstraint</a> 🛠</td>
 <td>Dropping a constraint may break existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-drop-constraint">squawk/ban-drop-constraint</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-drop-database/">banDropDatabase</a> 🛠</td>
 <td>Dropping a database may break existing clients (and everything else, really).</td>
+<td><a href="https://squawkhq.com/docs/ban-drop-database">squawk/ban-drop-database</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-drop-default/">banDropDefault</a> 🛠</td>
 <td>Dropping a column or domain default may break existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-drop-default">squawk/ban-drop-default</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-drop-domain/">banDropDomain</a> 🛠</td>
 <td>Dropping a domain may break existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-drop-domain">squawk/ban-drop-domain</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-drop-extension/">banDropExtension</a> 🛠</td>
 <td>Dropping an extension may break existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-drop-extension">squawk/ban-drop-extension</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-drop-function/">banDropFunction</a> 🛠</td>
 <td>Dropping a function, procedure, routine, or aggregate may break existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-drop-function">squawk/ban-drop-function</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-drop-generated-expression/">banDropGeneratedExpression</a> 🛠</td>
 <td>Dropping the expression of a generated column may break existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-drop-generated-expression">squawk/ban-drop-generated-expression</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-drop-not-null/">banDropNotNull</a> ✅ 🛠</td>
 <td>Dropping a NOT NULL constraint may break existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-drop-not-null">squawk/ban-drop-not-null</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-drop-policy/">banDropPolicy</a> 🛠</td>
 <td>Dropping a policy or rule may change behaviour for existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-drop-policy">squawk/ban-drop-policy</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-drop-schema/">banDropSchema</a> ✅ 🛠</td>
 <td>Dropping a schema will remove all objects within it and may break existing clients.</td>
+<td><a href="https://github.com/flvmnt/pgfence">pgfence/drop-schema</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-drop-sequence/">banDropSequence</a> 🛠</td>
 <td>Dropping a sequence may break existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-drop-sequence">squawk/ban-drop-sequence</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-drop-table/">banDropTable</a> ✅ 🛠</td>
 <td>Dropping a table may break existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-drop-table">squawk/ban-drop-table</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-drop-type/">banDropType</a> 🛠</td>
 <td>Dropping a type, cast, operator, operator class, or operator family may break existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-drop-type">squawk/ban-drop-type</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-drop-view/">banDropView</a> 🛠</td>
 <td>Dropping a view or materialized view may break existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-drop-view">squawk/ban-drop-view</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-replace-view-function/">banReplaceViewFunction</a> 🛠</td>
 <td>Replacing a view, function, procedure, trigger, rule or aggregate may change behaviour for existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-replace-view-function">squawk/ban-replace-view-function</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-replica-identity/">banReplicaIdentity</a> 🛠</td>
 <td>Changing the replica identity of a table or a publication may break logical replication consumers.</td>
+<td><a href="https://squawkhq.com/docs/ban-replica-identity">squawk/ban-replica-identity</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-set-schema/">banSetSchema</a> 🛠</td>
 <td>Moving an object to another schema may break existing clients.</td>
+<td><a href="https://squawkhq.com/docs/ban-set-schema">squawk/ban-set-schema</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-truncate/">banTruncate</a> ✅ 🛠</td>
 <td>Truncating a table removes all rows and can cause data loss in production.</td>
+<td><a href="https://github.com/flvmnt/pgfence">pgfence/truncate</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-truncate-cascade/">banTruncateCascade</a> 🛠</td>
 <td>Using <code>TRUNCATE</code>'s <code>CASCADE</code> option will truncate any tables that are also foreign-keyed to the specified tables.</td>
+<td><a href="https://squawkhq.com/docs/ban-truncate-cascade">squawk/ban-truncate-cascade</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-update-without-where/">banUpdateWithoutWhere</a> ✅</td>
 <td>An <code>UPDATE</code> statement without a <code>WHERE</code> clause will modify all rows in the table.</td>
+<td><a href="https://github.com/flvmnt/pgfence">pgfence/update-in-migration</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/changing-column-type/">changingColumnType</a> 🛠</td>
 <td>Changing a column type may require a table rewrite and break existing clients.</td>
+<td><a href="https://squawkhq.com/docs/changing-column-type">squawk/changing-column-type</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/renaming-column/">renamingColumn</a> 🛠</td>
 <td>Renaming columns may break existing queries and application code.</td>
+<td><a href="https://squawkhq.com/docs/renaming-column">squawk/renaming-column</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/renaming-object/">renamingObject</a> 🛠</td>
 <td>Renaming an object or an enum value may break existing clients.</td>
+<td><a href="https://squawkhq.com/docs/renaming-object">squawk/renaming-object</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/renaming-table/">renamingTable</a> 🛠</td>
 <td>Renaming tables may break existing queries and application code.</td>
+<td><a href="https://squawkhq.com/docs/renaming-table">squawk/renaming-table</a></td>
 </tr>
 </tbody>
 </table>
@@ -1729,120 +1719,149 @@
 <tr>
 <th>Rule</th>
 <th>Description</th>
+<th>Source</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td><a href=".././rules/add-serial-column/">addSerialColumn</a> ✅ 🛠</td>
 <td>Adding a column with a SERIAL type or GENERATED ALWAYS AS ... STORED causes a full table rewrite.</td>
+<td><a href="https://kaveland.no/eugene/hints/E11/index.html">eugene/E11</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/adding-field-with-default/">addingFieldWithDefault</a> ✅ 🛠</td>
 <td>Adding a column with a DEFAULT value may lead to a table rewrite while holding an ACCESS EXCLUSIVE lock.</td>
+<td><a href="https://squawkhq.com/docs/adding-field-with-default">squawk/adding-field-with-default</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/adding-foreign-key-constraint/">addingForeignKeyConstraint</a> ✅ 🛠</td>
 <td>Adding a foreign key constraint requires a table scan and a SHARE ROW EXCLUSIVE lock on both tables, which blocks writes.</td>
+<td><a href="https://squawkhq.com/docs/adding-foreign-key-constraint">squawk/adding-foreign-key-constraint</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/adding-not-null-field/">addingNotNullField</a> ✅ 🛠</td>
 <td>Setting a column NOT NULL blocks reads while the table is scanned.</td>
+<td><a href="https://squawkhq.com/docs/adding-not-null-field">squawk/adding-not-null-field</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/adding-primary-key-constraint/">addingPrimaryKeyConstraint</a> ✅ 🛠</td>
 <td>Adding a primary key constraint results in locks and table rewrites.</td>
+<td><a href="https://squawkhq.com/docs/adding-serial-primary-key-field">squawk/adding-serial-primary-key-field</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/avoid-adding-exclusion-constraint/">avoidAddingExclusionConstraint</a> ✅ 🛠</td>
 <td>Adding an exclusion constraint acquires an <code>ACCESS EXCLUSIVE</code> lock.</td>
+<td><a href="https://github.com/flvmnt/pgfence">pgfence/add-constraint-exclude</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/avoid-attaching-partition/">avoidAttachingPartition</a> ✅ 🛠</td>
 <td>Attaching a partition acquires an <code>ACCESS EXCLUSIVE</code> lock on the partition.</td>
+<td><a href="https://github.com/flvmnt/pgfence">pgfence/attach-partition</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/avoid-create-trigger/">avoidCreateTrigger</a> 🛠</td>
 <td>Creating a trigger acquires a <code>SHARE ROW EXCLUSIVE</code> lock on the table.</td>
+<td><a href="https://github.com/flvmnt/pgfence">pgfence/create-trigger</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/avoid-enable-disable-trigger/">avoidEnableDisableTrigger</a> 🛠</td>
 <td>Enabling or disabling a trigger acquires a <code>SHARE ROW EXCLUSIVE</code> lock.</td>
+<td><a href="https://github.com/flvmnt/pgfence">pgfence/enable-disable-trigger</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/avoid-wide-lock-window/">avoidWideLockWindow</a> ✅ 🛠</td>
 <td>Acquiring ACCESS EXCLUSIVE locks on multiple tables widens the lock window.</td>
+<td><a href="https://github.com/flvmnt/pgfence">pgfence/wide-lock-window</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-alter-domain-with-add-constraint/">banAlterDomainWithAddConstraint</a> 🛠</td>
 <td>Adding a constraint to a domain has poor support for online migrations.</td>
+<td><a href="https://squawkhq.com/docs/ban-alter-domain-with-add-constraint">squawk/ban-alter-domain-with-add-constraint</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-create-domain-with-constraint/">banCreateDomainWithConstraint</a> 🛠</td>
 <td>Domains with constraints have poor support for online migrations.</td>
+<td><a href="https://squawkhq.com/docs/ban-create-domain-with-constraint">squawk/ban-create-domain-with-constraint</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-drop-trigger/">banDropTrigger</a> 🛠</td>
 <td>Dropping a trigger acquires an <code>ACCESS EXCLUSIVE</code> lock on the table.</td>
+<td><a href="https://github.com/flvmnt/pgfence">pgfence/drop-trigger</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/ban-vacuum-full/">banVacuumFull</a> ✅ 🛠</td>
 <td><code>VACUUM FULL</code> rewrites the entire table and acquires an <code>ACCESS EXCLUSIVE</code> lock.</td>
+<td><a href="https://github.com/flvmnt/pgfence">pgfence/vacuum-full</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/constraint-missing-not-valid/">constraintMissingNotValid</a> 🛠 🔧</td>
 <td>Adding constraints without NOT VALID blocks all reads and writes.</td>
+<td><a href="https://squawkhq.com/docs/constraint-missing-not-valid">squawk/constraint-missing-not-valid</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/disallow-unique-constraint/">disallowUniqueConstraint</a> 🛠</td>
 <td>Disallow adding a UNIQUE constraint without using an existing index.</td>
+<td><a href="https://squawkhq.com/docs/disallow-unique-constraint">squawk/disallow-unique-constraint</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/lock-timeout-warning/">lockTimeoutWarning</a> ✅ 🛠</td>
 <td>Taking a dangerous lock without setting a lock timeout can cause indefinite blocking.</td>
+<td><a href="https://kaveland.no/eugene/hints/E9/index.html">eugene/E9</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/multiple-alter-table/">multipleAlterTable</a> ✅ 🛠</td>
 <td>Multiple ALTER TABLE statements on the same table should be combined into a single statement.</td>
+<td><a href="https://kaveland.no/eugene/hints/W12/index.html">eugene/W12</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/prefer-robust-stmts/">preferRobustStmts</a> 🛠 🔧</td>
 <td>Prefer statements with guards for robustness in migrations.</td>
+<td><a href="https://squawkhq.com/docs/prefer-robust-stmts">squawk/prefer-robust-stmts</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/require-concurrent-detach-partition/">requireConcurrentDetachPartition</a> ✅ 🛠</td>
 <td>Detaching a partition without <code>CONCURRENTLY</code> acquires an <code>ACCESS EXCLUSIVE</code> lock.</td>
+<td><a href="https://github.com/flvmnt/pgfence">pgfence/detach-partition</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/require-concurrent-index-creation/">requireConcurrentIndexCreation</a> 🛠 🔧</td>
 <td>Creating indexes non-concurrently can lock the table for writes.</td>
+<td><a href="https://squawkhq.com/docs/require-concurrent-index-creation">squawk/require-concurrent-index-creation</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/require-concurrent-index-deletion/">requireConcurrentIndexDeletion</a> 🛠 🔧</td>
 <td>Dropping indexes non-concurrently can lock the table for reads.</td>
+<td><a href="https://squawkhq.com/docs/require-concurrent-index-deletion">squawk/require-concurrent-index-deletion</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/require-concurrent-refresh-matview/">requireConcurrentRefreshMatview</a> ✅ 🛠 🔧</td>
 <td><code>REFRESH MATERIALIZED VIEW</code> without <code>CONCURRENTLY</code> acquires an <code>ACCESS EXCLUSIVE</code> lock.</td>
+<td><a href="https://github.com/flvmnt/pgfence">pgfence/refresh-matview-blocking</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/require-concurrent-reindex/">requireConcurrentReindex</a> ✅ 🛠 🔧</td>
 <td><code>REINDEX</code> without <code>CONCURRENTLY</code> acquires an <code>ACCESS EXCLUSIVE</code> lock on the table.</td>
+<td><a href="https://github.com/flvmnt/pgfence">pgfence/reindex-non-concurrent</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/require-idle-in-transaction-timeout/">requireIdleInTransactionTimeout</a> 🛠</td>
 <td>Dangerous lock statements should be preceded by <code>SET idle_in_transaction_session_timeout</code>.</td>
+<td><a href="https://github.com/flvmnt/pgfence">pgfence/missing-idle-timeout</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/require-separate-constraint-validation/">requireSeparateConstraintValidation</a> ✅ 🛠</td>
 <td>Validating a constraint in the same transaction it was added as <code>NOT VALID</code> defeats the purpose.</td>
+<td><a href="https://github.com/flvmnt/pgfence">pgfence/not-valid-validate-same-tx</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/require-statement-timeout/">requireStatementTimeout</a> 🛠</td>
 <td>Dangerous lock statements should be preceded by <code>SET statement_timeout</code>.</td>
+<td><a href="https://github.com/flvmnt/pgfence">pgfence/missing-statement-timeout</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/running-statement-while-holding-access-exclusive/">runningStatementWhileHoldingAccessExclusive</a> ✅ 🛠</td>
 <td>Running additional statements while holding an ACCESS EXCLUSIVE lock blocks all table access.</td>
+<td><a href="https://kaveland.no/eugene/hints/E4/index.html">eugene/E4</a></td>
 </tr>
 </tbody>
 </table>
@@ -1853,64 +1872,79 @@
 <tr>
 <th>Rule</th>
 <th>Description</th>
+<th>Source</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td><a href=".././rules/ban-char-field/">banCharField</a> 🔧</td>
 <td>Using CHAR(n) or CHARACTER(n) types is discouraged.</td>
+<td><a href="https://squawkhq.com/docs/ban-char-field">squawk/ban-char-field</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/creating-enum/">creatingEnum</a></td>
 <td>Creating enum types is not recommended for new applications.</td>
+<td><a href="https://kaveland.no/eugene/hints/W13/index.html">eugene/W13</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/prefer-big-int/">preferBigInt</a></td>
 <td>Prefer BIGINT over smaller integer types.</td>
+<td><a href="https://squawkhq.com/docs/prefer-big-int">squawk/prefer-big-int</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/prefer-identity/">preferIdentity</a></td>
 <td>Prefer using IDENTITY columns over serial columns.</td>
+<td><a href="https://squawkhq.com/docs/prefer-identity">squawk/prefer-identity</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/prefer-jsonb/">preferJsonb</a> 🔧</td>
 <td>Prefer JSONB over JSON types.</td>
+<td><a href="https://kaveland.no/eugene/hints/E3/index.html">eugene/E3</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/prefer-text-field/">preferTextField</a> 🔧</td>
 <td>Prefer using TEXT over VARCHAR(n) types.</td>
+<td><a href="https://squawkhq.com/docs/prefer-text-field">squawk/prefer-text-field</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/prefer-timestamptz/">preferTimestamptz</a> 🔧</td>
 <td>Prefer TIMESTAMPTZ over TIMESTAMP types.</td>
+<td><a href="https://squawkhq.com/docs/prefer-timestamptz">squawk/prefer-timestamptz</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/require-column-qualifier/">requireColumnQualifier</a></td>
 <td>Columns in queries should be qualified with their table.</td>
+<td></td>
 </tr>
 <tr>
 <td><a href=".././rules/require-enum-value-ordering/">requireEnumValueOrdering</a> 🛠</td>
 <td><code>ALTER TYPE ... ADD VALUE</code> without <code>BEFORE</code> or <code>AFTER</code> appends the value to the end of the enum.</td>
+<td><a href="https://squawkhq.com/docs/require-enum-value-ordering">squawk/require-enum-value-ordering</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/require-function-schema/">requireFunctionSchema</a></td>
 <td>Function calls should be schema-qualified.</td>
+<td></td>
 </tr>
 <tr>
 <td><a href=".././rules/require-operator-schema/">requireOperatorSchema</a></td>
 <td>Operators should be schema-qualified.</td>
+<td></td>
 </tr>
 <tr>
 <td><a href=".././rules/require-relation-schema/">requireRelationSchema</a></td>
 <td>Relations in queries should be schema-qualified.</td>
+<td></td>
 </tr>
 <tr>
 <td><a href=".././rules/require-table-schema/">requireTableSchema</a></td>
 <td>Table names in DDL should be schema-qualified.</td>
+<td><a href="https://squawkhq.com/docs/require-table-schema">squawk/require-table-schema</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/require-type-schema/">requireTypeSchema</a></td>
 <td>Type names should be schema-qualified.</td>
+<td></td>
 </tr>
 </tbody>
 </table>
@@ -1921,75 +1955,100 @@
 <tr>
 <th>Rule</th>
 <th>Description</th>
+<th>Source</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td><a href=".././rules/ambiguous-column/">ambiguousColumn</a> ✅ 🔌</td>
 <td>An unqualified column name matches columns of more than one relation in scope.</td>
+<td></td>
 </tr>
 <tr>
 <td><a href=".././rules/assignment-type-mismatch/">assignmentTypeMismatch</a> ✅ 🔌</td>
 <td>An expression assigned to a column cannot be coerced to that column's type.</td>
+<td></td>
 </tr>
 <tr>
 <td><a href=".././rules/function-argument-mismatch/">functionArgumentMismatch</a> ✅ 🔌</td>
 <td>A function name and argument count exist, but its argument types do not select exactly one overload, or <code>CALL</code> selects a function that isn't a procedure.</td>
+<td></td>
 </tr>
 <tr>
 <td><a href=".././rules/function-return-type-mismatch/">functionReturnTypeMismatch</a> ✅ 🔌</td>
 <td>The final statement of a SQL function doesn't return what the function is declared to return.</td>
+<td></td>
 </tr>
 <tr>
 <td><a href=".././rules/generated-column-assignment/">generatedColumnAssignment</a> ✅ 🔌</td>
 <td>An <code>INSERT</code> or <code>UPDATE</code> assigns a value to a generated column or a <code>GENERATED ALWAYS</code> identity column.</td>
+<td></td>
 </tr>
 <tr>
 <td><a href=".././rules/insert-column-mismatch/">insertColumnMismatch</a> ✅ 🔌</td>
 <td>An <code>INSERT</code> has a different number of target columns than values.</td>
+<td></td>
 </tr>
 <tr>
 <td><a href=".././rules/invalid-cast/">invalidCast</a> ✅ 🔌</td>
 <td>An explicit cast is not permitted between the source and target types.</td>
+<td></td>
 </tr>
 <tr>
 <td><a href=".././rules/invalid-merge/">invalidMerge</a> ✅ 🔌</td>
 <td>A <code>MERGE</code>, or <code>merge_action()</code>, that Postgres rejects.</td>
+<td></td>
 </tr>
 <tr>
 <td><a href=".././rules/invalid-select-into/">invalidSelectInto</a> ✅ 🔌</td>
 <td>A <code>SELECT ... INTO</code> that Postgres rejects.</td>
+<td></td>
 </tr>
 <tr>
 <td><a href=".././rules/missing-from-clause-entry/">missingFromClauseEntry</a> ✅ 🔌</td>
 <td>A column is qualified with a name that is not in the <code>FROM</code> clause.</td>
+<td></td>
 </tr>
 <tr>
 <td><a href=".././rules/operator-type-mismatch/">operatorTypeMismatch</a> ✅ 🔌</td>
 <td>An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates.</td>
+<td></td>
 </tr>
 <tr>
 <td><a href=".././rules/unknown-column/">unknownColumn</a> ✅ 🔌</td>
 <td>A column does not exist on the relation or record it is taken from.</td>
+<td></td>
 </tr>
 <tr>
 <td><a href=".././rules/unknown-function/">unknownFunction</a> ✅ 🔌</td>
 <td>No function with this name accepts this number of arguments.</td>
+<td></td>
 </tr>
 <tr>
 <td><a href=".././rules/unknown-relation/">unknownRelation</a> ✅ 🔌</td>
 <td>A table, view, or materialized view does not exist.</td>
+<td></td>
 </tr>
 <tr>
 <td><a href=".././rules/unknown-schema/">unknownSchema</a> ✅ 🔌</td>
 <td>A schema does not exist.</td>
+<td></td>
 </tr>
 <tr>
 <td><a href=".././rules/unknown-type/">unknownType</a> ✅ 🔌</td>
 <td>A type does not exist.</td>
+<td></td>
 </tr>
 </tbody>
 </table>
+<h2 id="related-work">Related work<a class="headerlink" href="#related-work" title="Permanent link">&para;</a></h2>
+<p>Many rules come from these linters for Postgres migrations:</p>
+<ul>
+<li><a href="https://github.com/kaaveland/eugene">Eugene</a> lints and traces the locks of SQL migrations.</li>
+<li><a href="https://github.com/sbdchd/squawk">Squawk</a> lints Postgres migrations and SQL.</li>
+<li><a href="https://github.com/flvmnt/pgfence">pgfence</a> analyses lock modes, scores risks and suggests safe rewrites.</li>
+</ul>
+<p>Other tools for safe schema changes are <a href="https://github.com/ankane/strong_migrations">Strong Migrations</a> for Ruby on Rails and <a href="https://github.com/xataio/pgroll">pgroll</a> for zero-downtime migrations.</p>
 
 
 
@@ -2046,13 +2105,13 @@
         
         
           
-          <a href="../rule_sources/" class="md-footer__link md-footer__link--next" aria-label="Next: Linter Rule Sources">
+          <a href="../database_rules/" class="md-footer__link md-footer__link--next" aria-label="Next: Database Linter Rules">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Linter Rule Sources
+                Database Linter Rules
               </div>
             </div>
             <div class="md-footer__button md-icon">

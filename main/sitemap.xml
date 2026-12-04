@@ -136,9 +136,6 @@
         <loc>https://pg-language-server.com/main/reference/database-rules/unused-index/</loc>
       </url>
       <url>
-        <loc>https://pg-language-server.com/main/reference/database_rule_sources/</loc>
-      </url>
-      <url>
         <loc>https://pg-language-server.com/main/reference/database_rules/</loc>
       </url>
       <url>
@@ -146,12 +143,6 @@
       </url>
       <url>
         <loc>https://pg-language-server.com/main/reference/env_variables/</loc>
-      </url>
-      <url>
-        <loc>https://pg-language-server.com/main/reference/related_work/</loc>
-      </url>
-      <url>
-        <loc>https://pg-language-server.com/main/reference/rule_sources/</loc>
       </url>
       <url>
         <loc>https://pg-language-server.com/main/reference/rules/</loc>
