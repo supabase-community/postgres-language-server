@@ -18,7 +18,7 @@ Configure linting behavior in your `postgres-language-server.jsonc`:
     // Enable/disable the linter entirely
     "enabled": true,
     "rules": {
-      // Individual rule configuration: error, warn, info, hint, off
+      // Individual rule configuration: error, warn, info, off
       "banDropColumn": "error",
       "banDropTable": "warn",
       "addingRequiredField": "off"

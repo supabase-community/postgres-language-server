@@ -9,7 +9,6 @@ use docs_codegen::rules_index::{generate_rules_index, generate_splinter_rules_in
 use docs_codegen::rules_sources::{generate_database_rule_sources, generate_rule_sources};
 use docs_codegen::schema::generate_schema;
 use docs_codegen::splinter_docs::generate_splinter_docs;
-use docs_codegen::version::replace_version;
 
 fn docs_root() -> PathBuf {
     let dir =
@@ -32,7 +31,6 @@ fn main() -> anyhow::Result<()> {
     generate_rule_sources(&docs_root)?;
     generate_database_rule_sources(&docs_root)?;
     generate_schema(&docs_root)?;
-    replace_version(&docs_root)?;
 
     Ok(())
 }

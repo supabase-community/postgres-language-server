@@ -1,8 +1,6 @@
 # Configuration
 
-This guide will help you to understand how to configure the Postgres Language Server. It explains the structure of the configuration file and how the configuration is resolved.
-
-The Postgres Language Server allows you to customize its behavior using CLI options or a configuration file named `postgres-language-server.jsonc`. We recommend that you create a configuration file for each project. This ensures that each team member has the same configuration in the CLI and in any editor that allows Biome integration. Many of the options available in a configuration file are also available in the CLI.
+The Postgres Language Server reads its settings from CLI options or a configuration file named `postgres-language-server.jsonc`. Create one per project so that everyone on the team gets the same results in the CLI and in their editor. Many options of the configuration file are also CLI options.
 
 ## Client configuration overrides
 
@@ -14,7 +12,7 @@ The options of the CLI, such as `--search_path` or `--host`, take the place of t
 
 ## Configuration file structure
 
-A configuration file is usually placed in your project’s root folder. It is organized around the tools that are provided. All tools are enabled by default, but some require additional setup like a database connection or the `plpgsql_check` extension.
+A configuration file is usually placed in your project’s root folder. It is organized around the tools that are provided. All tools except the formatter and pglinter are enabled by default, and some require additional setup like a database connection or the `plpgsql_check` extension.
 
 ```json
 {

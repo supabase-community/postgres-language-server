@@ -171,5 +171,5 @@ postgres-language-server check sql/ --disable-db
 
 When disabled, you'll still get:
 
-- Basic syntax highlighting
+- Syntax diagnostics
 - Linting rules that don't require schema information
