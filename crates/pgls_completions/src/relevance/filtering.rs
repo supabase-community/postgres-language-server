@@ -532,7 +532,8 @@ impl CompletionFilter<'_> {
     /// them, so the columns of every other table aren't offered: `select * from orders where st|`
     /// offers `status`, not the `stattarget` of `pg_attribute`. Before the statement names one,
     /// as in `select |`, every column is. A relation of an outer query counts, for correlated
-    /// subqueries.
+    /// subqueries. A field of a composite value, as in `(new).|`, is qualified by the value and
+    /// left to the other checks.
     fn check_column_in_scope(&self, ctx: &TreesitterContext) -> Option<()> {
         let CompletionRelevanceData::Column(column) = self.data else {
             return Some(());
@@ -548,7 +549,11 @@ impl CompletionFilter<'_> {
                     | WrappingClause::Returning
             )
         );
-        if !scoped_clause || ctx.has_any_qualifier() || !ctx.has_any_mentioned_relations() {
+        if !scoped_clause
+            || ctx.has_any_qualifier()
+            || ctx.before_cursor_matches_kind(&["."])
+            || !ctx.has_any_mentioned_relations()
+        {
             return Some(());
         }
 
