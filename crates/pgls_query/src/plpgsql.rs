@@ -230,6 +230,43 @@ impl PLpgSqlStmt {
             .collect()
     }
 
+    /// The line of the statement, counted from the line of the opening `$$`. 0 for a statement
+    /// that PL/pgSQL adds, like the `RETURN` at the end of a function.
+    pub fn lineno(&self) -> i32 {
+        let Some(node) = &self.node else {
+            return 0;
+        };
+        match node {
+            Node::StmtBlock(stmt) => stmt.lineno,
+            Node::StmtAssign(stmt) => stmt.lineno,
+            Node::StmtIf(stmt) => stmt.lineno,
+            Node::StmtCase(stmt) => stmt.lineno,
+            Node::StmtLoop(stmt) => stmt.lineno,
+            Node::StmtWhile(stmt) => stmt.lineno,
+            Node::StmtFori(stmt) => stmt.lineno,
+            Node::StmtFors(stmt) => stmt.lineno,
+            Node::StmtForc(stmt) => stmt.lineno,
+            Node::StmtForeachA(stmt) => stmt.lineno,
+            Node::StmtExit(stmt) => stmt.lineno,
+            Node::StmtReturn(stmt) => stmt.lineno,
+            Node::StmtReturnNext(stmt) => stmt.lineno,
+            Node::StmtReturnQuery(stmt) => stmt.lineno,
+            Node::StmtRaise(stmt) => stmt.lineno,
+            Node::StmtAssert(stmt) => stmt.lineno,
+            Node::StmtExecsql(stmt) => stmt.lineno,
+            Node::StmtDynexecute(stmt) => stmt.lineno,
+            Node::StmtDynfors(stmt) => stmt.lineno,
+            Node::StmtGetdiag(stmt) => stmt.lineno,
+            Node::StmtOpen(stmt) => stmt.lineno,
+            Node::StmtFetch(stmt) => stmt.lineno,
+            Node::StmtClose(stmt) => stmt.lineno,
+            Node::StmtPerform(stmt) => stmt.lineno,
+            Node::StmtCall(stmt) => stmt.lineno,
+            Node::StmtCommit(stmt) => stmt.lineno,
+            Node::StmtRollback(stmt) => stmt.lineno,
+        }
+    }
+
     /// The expression whose value is the SQL statement that this statement runs, if it runs
     /// dynamic SQL: `EXECUTE`, `FOR ... IN EXECUTE`, `RETURN QUERY EXECUTE` and
     /// `OPEN ... FOR EXECUTE`.
