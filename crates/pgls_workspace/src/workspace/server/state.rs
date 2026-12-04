@@ -2,31 +2,91 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
+use pgls_catalog::Snapshot;
 use pgls_fs::PgLSPath;
 use pgls_templating::Template;
 use tracing::debug;
 
+#[cfg(feature = "db")]
+use crate::diagnostics::DatabaseConnectionError;
 use crate::{
     WorkspaceError,
     settings::{PathSettings, Settings, WorkspaceSettings},
     workspace::{
-        NestedSettingsError, ProjectKey, UpdateNestedSettingsParams, UpdateNestedSettingsResult,
-        UpdateSettingsParams,
+        NestedSettingsError, ProjectKey, SchemaCacheScope, UpdateNestedSettingsParams,
+        UpdateNestedSettingsResult, UpdateSettingsParams,
     },
 };
 
+use super::catalogs::Catalogs;
+#[cfg(feature = "db")]
+use super::{
+    backoff::BackoffDurations,
+    catalogs::{CatalogError, CatalogStatus, LoadId},
+    connection_key::ConnectionKey,
+};
 use super::{
     document::{Document, DocumentSettings, Generations},
     document_cache::StaleEntries,
 };
 
-/// The documents and the settings of a workspace. Plain data, without locks, I/O or a clock: it
-/// only changes through its `&mut self` methods, which [`super::WorkspaceServer`] calls under one
-/// lock. A change reads the settings it applies under the same lock, so no document gets settings
-/// older than ones it already has. A read takes a [`FileSnapshot`] under the lock and works on it
-/// without the lock.
+/// What the shell learned, for [`WorkspaceState::step`].
+pub(super) enum Event {
+    /// A request uses the connection of `key` with the settings of `fingerprint` (see
+    /// [`ConnectionKey::fingerprint`]), and its catalog if `catalog`.
+    #[cfg(feature = "db")]
+    Connect {
+        key: ConnectionKey,
+        fingerprint: u64,
+        catalog: bool,
+    },
+    /// The catalog load `load` of [`Effect::LoadCatalog`] returned.
+    #[cfg(feature = "db")]
+    CatalogLoaded {
+        key: ConnectionKey,
+        load: LoadId,
+        result: Result<Arc<Snapshot>, CatalogError>,
+    },
+    /// An operation on the connection of `key` with the settings of `fingerprint` returned.
+    #[cfg(feature = "db")]
+    ConnectionResult {
+        key: ConnectionKey,
+        fingerprint: u64,
+        result: Result<(), DatabaseConnectionError>,
+    },
+    /// A statement executed on the connection of `key` may have changed its schema.
+    #[cfg(feature = "db")]
+    SchemaMayHaveChanged { key: ConnectionKey },
+    /// The client asked to load the catalogs of `scope` again.
+    InvalidateCatalog { scope: SchemaCacheScope },
+    /// The catalog from JSON was set or cleared.
+    SchemaJson(Option<Arc<Snapshot>>),
+    /// A deadline of [`WorkspaceState::next_deadline`] passed.
+    #[cfg(feature = "db")]
+    Timer,
+}
+
+/// What the shell does for [`WorkspaceState::step`], turning the results into events.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Effect {
+    /// Load the catalog of the connection of `key` and step [`Event::CatalogLoaded`]. At most
+    /// one load of a connection is in flight: the requests that need it meanwhile wait for it.
+    #[cfg(feature = "db")]
+    LoadCatalog { key: ConnectionKey, load: LoadId },
+    /// Close the pools of the connection of `key`: no settings use it, or it was idle.
+    #[cfg(feature = "db")]
+    DropConnection { key: ConnectionKey },
+}
+
+/// The documents, the settings and the catalogs of a workspace. Plain data, without locks, I/O
+/// or a clock: it only changes through [`Self::step`] and its other `&mut self` methods, which
+/// [`super::WorkspaceServer`] calls under one lock, and which take the time as `now`, the time
+/// since the workspace started. A change reads the settings it applies under the same lock, so no
+/// document gets settings older than ones it already has. A read takes a [`FileSnapshot`] under
+/// the lock and works on it without the lock.
 #[derive(Default)]
 pub(super) struct WorkspaceState {
     /// The settings of the projects. A change copies them if a read still uses them.
@@ -41,6 +101,9 @@ pub(super) struct WorkspaceState {
 
     /// The generations of the open documents, see [`Document::generation`].
     generations: Generations,
+
+    /// The catalogs of the database connections, and their health.
+    catalogs: Catalogs,
 }
 
 /// What a read of a file works on: the settings and the open document at its path, both as they
@@ -67,6 +130,110 @@ impl FileSnapshot {
 }
 
 impl WorkspaceState {
+    /// A state whose connections and catalogs that failed aren't tried again for `backoff`.
+    #[cfg(feature = "db")]
+    pub(super) fn with_backoff(backoff: BackoffDurations) -> Self {
+        Self {
+            catalogs: Catalogs::new(backoff),
+            ..Self::default()
+        }
+    }
+
+    /// Applies `event` at `now`, and adds what the shell has to do to `effects`.
+    pub(super) fn step(&mut self, now: Duration, event: Event, effects: &mut Vec<Effect>) {
+        // Without a database nothing depends on the time or has effects.
+        #[cfg(not(feature = "db"))]
+        let _ = (now, effects);
+        match event {
+            #[cfg(feature = "db")]
+            Event::Connect {
+                key,
+                fingerprint,
+                catalog,
+            } => self
+                .catalogs
+                .connect(now, key, fingerprint, catalog, effects),
+            #[cfg(feature = "db")]
+            Event::CatalogLoaded { key, load, result } => {
+                self.catalogs.loaded(now, &key, load, result);
+                self.drop_unused_connections(effects);
+            }
+            #[cfg(feature = "db")]
+            Event::ConnectionResult {
+                key,
+                fingerprint,
+                result,
+            } => {
+                self.catalogs
+                    .connection_result(now, key, fingerprint, result, effects);
+                self.drop_unused_connections(effects);
+            }
+            #[cfg(feature = "db")]
+            Event::SchemaMayHaveChanged { key } => self.catalogs.schema_may_have_changed(&key),
+            Event::InvalidateCatalog { scope } => self.catalogs.invalidate(scope),
+            Event::SchemaJson(json) => self.catalogs.set_json(json),
+            #[cfg(feature = "db")]
+            Event::Timer => self.catalogs.expire(now, effects),
+        }
+    }
+
+    /// When the next [`Event::Timer`] is due: the earliest time at which an idle connection's
+    /// pools or an idle catalog are dropped.
+    #[cfg(feature = "db")]
+    pub(super) fn next_deadline(&self) -> Option<Duration> {
+        self.catalogs.next_deadline()
+    }
+
+    /// The catalog of the connection of `key` for a request at `now`, after it stepped
+    /// [`Event::Connect`].
+    #[cfg(feature = "db")]
+    pub(super) fn catalog(&self, key: &ConnectionKey, now: Duration) -> CatalogStatus {
+        self.catalogs.status(key, now)
+    }
+
+    /// The catalog set from JSON.
+    pub(super) fn schema_json(&self) -> Option<Arc<Snapshot>> {
+        self.catalogs.json()
+    }
+
+    /// The number of connections whose health, pools or catalog are kept.
+    #[cfg(all(test, feature = "db"))]
+    pub(super) fn connection_count(&self) -> usize {
+        self.catalogs.connection_count()
+    }
+
+    /// Registers a project whose settings use the database of `db`: the core only keeps the
+    /// connections that some settings use.
+    #[cfg(all(test, feature = "db"))]
+    pub(super) fn use_database(&mut self, db: &crate::settings::DatabaseSettings) -> ProjectKey {
+        let project_key = self.register_project(PathBuf::from(&db.database), None);
+        if let Some(settings) = self.settings_mut().get_settings_mut(project_key) {
+            settings.db = db.clone();
+        }
+        project_key
+    }
+
+    /// Drops the connections that no settings of any project use any more, after a
+    /// configuration changed or a project was removed. Otherwise every database a configuration
+    /// ever pointed at would stay in memory until the server stops. Also after a load or an
+    /// operation returned: a request that took its settings before the change connects again.
+    ///
+    /// Cost: O(settings + connections), a handful, per database operation.
+    fn drop_unused_connections(&mut self, effects: &mut Vec<Effect>) {
+        #[cfg(feature = "db")]
+        {
+            let used: std::collections::HashSet<ConnectionKey> = self
+                .settings
+                .every_settings()
+                .filter(|settings| settings.db.enable_connection)
+                .map(|settings| ConnectionKey::from(&settings.db))
+                .collect();
+            self.catalogs.retain(|key| used.contains(key), effects);
+        }
+        #[cfg(not(feature = "db"))]
+        let _ = effects;
+    }
+
     /// The settings as they are now. A read keeps them while later changes copy them.
     pub(super) fn settings(&self) -> Arc<WorkspaceSettings> {
         Arc::clone(&self.settings)
@@ -113,15 +280,18 @@ impl WorkspaceState {
         key
     }
 
-    /// Removes the project at `path` with its nested settings.
-    pub(super) fn unregister_project(&mut self, path: &Path) {
+    /// Removes the project at `path` with its nested settings, and the connections only it used.
+    pub(super) fn unregister_project(&mut self, path: &Path, effects: &mut Vec<Effect>) {
         self.settings_mut().remove_project(path);
+        self.drop_unused_connections(effects);
     }
 
-    /// Applies the configuration of `params` to the root settings of its project.
+    /// Applies the configuration of `params` to the root settings of its project, and drops the
+    /// connections that no settings use any more.
     pub(super) fn update_settings(
         &mut self,
         params: UpdateSettingsParams,
+        effects: &mut Vec<Effect>,
     ) -> Result<(), WorkspaceError> {
         let settings = self
             .settings_mut()
@@ -146,14 +316,16 @@ impl WorkspaceState {
                 params.gitignore_matches.as_slice(),
             )?;
         }
+        self.drop_unused_connections(effects);
         Ok(())
     }
 
     /// Replaces the settings of the configuration files below the root of the project of
-    /// `params`.
+    /// `params`, and drops the connections that no settings use any more.
     pub(super) fn update_nested_settings(
         &mut self,
         params: UpdateNestedSettingsParams,
+        effects: &mut Vec<Effect>,
     ) -> Result<UpdateNestedSettingsResult, WorkspaceError> {
         let mut entries = params.nested;
         // The settings above a folder decide whether it is ignored, so start with the shallowest.
@@ -210,6 +382,7 @@ impl WorkspaceState {
 
         self.settings_mut()
             .set_nested_settings(params.project_key, nested);
+        self.drop_unused_connections(effects);
         Ok(result)
     }
 
@@ -406,7 +579,7 @@ mod tests {
                     }
                     Change::Settings(tool) => {
                         state
-                            .update_settings(Change::settings(project_key, tool))
+                            .update_settings(Change::settings(project_key, tool), &mut Vec::new())
                             .expect("valid settings");
                     }
                     Change::Read => {

@@ -3616,13 +3616,13 @@ async fn execute_statement_resets_session_settings(test_db: PgPool) {
 async fn executed_statements_do_not_affect_the_server_connections(test_db: PgPool) {
     let (workspace, project_key) =
         get_statement_execution_workspace(&test_db, &allow_test_host(&test_db));
-    let pools = workspace
-        .connection
-        .get_pools(
-            &workspace.settings().get_settings(project_key).unwrap().db,
-            workspace.now(),
-        )
-        .unwrap();
+    let db = workspace
+        .settings()
+        .get_settings(project_key)
+        .unwrap()
+        .db
+        .clone();
+    let pools = workspace.database.pools(&db).unwrap().unwrap();
     let pool = pools.pool;
 
     execute_sql(&workspace, project_key, "begin;");
@@ -3638,7 +3638,8 @@ async fn executed_statements_do_not_affect_the_server_connections(test_db: PgPoo
     );
     // The language server's own queries see neither the transaction nor the setting.
     workspace
-        .load_snapshot(&pool, workspace.now())
+        .catalog(&db, workspace.now())
+        .unwrap()
         .expect("snapshot");
     // `now()` is the start of the statement in autocommit mode. Over the extended query
     // protocol, `statement_timestamp()` moves on with every message, so use the simple one.
@@ -6450,18 +6451,18 @@ async fn the_connection_of_a_removed_configuration_is_dropped(test_db: PgPool) {
         )
         .unwrap();
     assert_eq!(result.errors, Vec::<String>::new());
-    assert_eq!(workspace.connection.pool_count(), 1);
-    assert_eq!(workspace.snapshot.connection_count(), 1);
-    let pools = workspace.connection.cached_pools();
+    assert_eq!(workspace.database.pool_count(), 1);
+    assert_eq!(workspace.state.lock().connection_count(), 1);
+    let pools = workspace.database.cached_pools();
 
     // Another folder with the same database keeps it.
     workspace.update_nested_settings(nested(&["db2"])).unwrap();
-    assert_eq!(workspace.connection.pool_count(), 1);
-    assert_eq!(workspace.snapshot.connection_count(), 1);
+    assert_eq!(workspace.database.pool_count(), 1);
+    assert_eq!(workspace.state.lock().connection_count(), 1);
 
     workspace.update_nested_settings(nested(&[])).unwrap();
-    assert_eq!(workspace.connection.pool_count(), 0);
-    assert_eq!(workspace.snapshot.connection_count(), 0);
+    assert_eq!(workspace.database.pool_count(), 0);
+    assert_eq!(workspace.state.lock().connection_count(), 0);
     // Both pools of the database are closed, also the one for executed statements.
     for pools in pools {
         assert!(pools.pool.is_closed());

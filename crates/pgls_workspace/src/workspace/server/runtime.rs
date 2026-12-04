@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::runtime::Runtime;
+use tokio::runtime::{EnterGuard, Runtime};
 
 use crate::{WORKER_STACK_SIZE_BYTES, WorkspaceError};
 
@@ -78,6 +78,12 @@ impl WorkspaceRuntime {
             }
         }
         futures::executor::block_on(task).map_err(|e| e.into())
+    }
+
+    /// Enters the runtime's context on this thread until the guard is dropped, so that what
+    /// spawns on the current runtime, like sqlx's pool maintenance, spawns on this one.
+    pub(crate) fn enter(&self) -> Result<EnterGuard<'_>, WorkspaceError> {
+        Ok(self.get()?.enter())
     }
 
     fn get(&self) -> Result<&Runtime, WorkspaceError> {
