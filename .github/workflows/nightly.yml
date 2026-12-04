@@ -137,10 +137,10 @@ jobs:
           SCALING_CALIBRATION_FACTOR: 30
 
   # Runs the LSP simulation (crates/pgls_lsp/tests/simulation.rs) for 10 minutes of random editor
-  # sessions with random delays of the server on every core, where the pull requests run 64
-  # sessions. It is
-  # built unoptimized like the tests, which keeps the server's work slow enough for the races of
-  # its concurrent work to show; the lsp_sessions fuzz target runs the same sessions optimized.
+  # sessions through the real transport on every core, where the pull requests run 64 sessions.
+  # It is built unoptimized like the tests, which keeps the server's work slow enough for the
+  # shell's concurrent work to interleave; the lsp_sessions fuzz target runs the same sessions
+  # optimized. The orders of the session's own events are explored by the scheduler's tests.
   simulation:
     name: LSP Simulation
     if: github.event_name != 'pull_request'
