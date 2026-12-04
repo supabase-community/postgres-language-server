@@ -2049,6 +2049,29 @@ VALUES
             .assert_no_errors();
     }
 
+    /// A keyword that needs an operand elsewhere can be a column label that ends a finished
+    /// statement, like `when` in `select d when`, so a statement keyword after it starts a
+    /// statement, also where a blank line cuts the statement from its query. Where the keyword is
+    /// an operand, like the column `insert` of the `SELECT INTO` after `and`, it stays one.
+    /// Found by the fuzz target `splitter_vs_parser`.
+    #[test]
+    fn statement_keyword_after_a_label_that_ends_a_statement() {
+        for label in [
+            "when", "else", "not", "in", "is", "between", "distinct", "using", "join", "set", "by",
+            "table",
+        ] {
+            Tester::from(format!("SELECT D {label} insert into e\n\nSELECT").as_str())
+                .expect_statements(vec![
+                    &format!("SELECT D {label}"),
+                    "insert into e",
+                    "SELECT",
+                ]);
+        }
+        Tester::from("select d and insert into e;")
+            .expect_statements(vec!["select d and insert into e;"])
+            .assert_no_errors();
+    }
+
     #[test]
     fn cte_after_terminated_create_stays_attached_to_insert() {
         Tester::from(
