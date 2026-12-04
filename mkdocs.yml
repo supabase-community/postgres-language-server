@@ -67,10 +67,11 @@ nav:
 plugins:
   - search
   - mike
-  # The docs generator lives in docs/codegen.
+  # The docs generator lives in docs/codegen, the README demos' sources in docs/demos.
   - exclude:
       glob:
         - codegen/**
+        - demos/**
   - redirects:
       # Database rule pages moved out of the linter rules folder in 0.27.
       redirect_maps:
