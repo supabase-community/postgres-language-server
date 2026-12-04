@@ -156,10 +156,9 @@ static STATEMENT_STARTS: &[StatementStart] = &[
         kind: SyntaxKind::CREATE_KW,
         query: false,
         after: &[PRIVILEGE],
-        // The elements of `CREATE SCHEMA s CREATE TABLE t (...) CREATE VIEW ...`, which psql
-        // sends as one statement, up to the `;`.
-        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L1517
-        within: &[SyntaxKind::SCHEMA_KW],
+        // In a `CREATE SCHEMA`, it starts a statement unless it creates an element of the
+        // schema, see [`Splitter::at_schema_element`].
+        within: &[],
     },
     StatementStart {
         kind: SyntaxKind::ALTER_KW,
@@ -237,6 +236,9 @@ impl Splitter<'_> {
                 (SyntaxKind::UPDATE_KW, SyntaxKind::SET_KW) => self.at_set_clause(),
                 (SyntaxKind::UPDATE_KW, next) => next != SyntaxKind::ONLY_KW && !is_col_id(next),
                 (SyntaxKind::ALTER_KW, next) => !ALTER_OBJECTS.contains(&next),
+                (SyntaxKind::CREATE_KW, _) => {
+                    within.contains(&SyntaxKind::SCHEMA_KW) && self.at_schema_element()
+                }
                 // Part of a clause, e.g. `WITH ORDINALITY`, `WITH CHECK` or `WITH TIME ZONE`.
                 (SyntaxKind::WITH_KW, _) => !self.at_cte(!within.contains(&SyntaxKind::ALTER_KW)),
                 _ => false,
@@ -261,6 +263,48 @@ impl Splitter<'_> {
             ),
             _ => false,
         }
+    }
+
+    /// Whether the `CREATE` at the current token creates an element of the `CREATE SCHEMA` it's
+    /// in, e.g. `CREATE SCHEMA s CREATE TABLE t (...) CREATE VIEW ...`, which psql sends as one
+    /// statement, up to the `;`. The elements are tables, indexes, sequences, triggers and views,
+    /// so any other `CREATE` starts a statement, e.g. the second one of `CREATE SCHEMA a CREATE
+    /// SCHEMA b`. The end of the text counts as an element, so a half-written one stays in the
+    /// schema. Looks at most three tokens ahead.
+    ///
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L1587
+    fn at_schema_element(&self) -> bool {
+        // `CREATE OR REPLACE` comes before a view or a trigger.
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11300
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L6015
+        let next = match self.nth(1) {
+            SyntaxKind::OR_KW if self.nth(2) == SyntaxKind::REPLACE_KW => self.nth(3),
+            next => next,
+        };
+        matches!(
+            next,
+            // `OptTemp`, before a table, sequence or view.
+            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L3749
+            SyntaxKind::TEMPORARY_KW
+                | SyntaxKind::TEMP_KW
+                | SyntaxKind::LOCAL_KW
+                | SyntaxKind::GLOBAL_KW
+                | SyntaxKind::UNLOGGED_KW
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L3612
+                | SyntaxKind::TABLE_KW
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8195
+                | SyntaxKind::UNIQUE_KW
+                | SyntaxKind::INDEX_KW
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L4946
+                | SyntaxKind::SEQUENCE_KW
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L6014
+                | SyntaxKind::CONSTRAINT_KW
+                | SyntaxKind::TRIGGER_KW
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11286
+                | SyntaxKind::RECURSIVE_KW
+                | SyntaxKind::VIEW_KW
+                | SyntaxKind::EOF
+        )
     }
 
     /// Whether the `WITH` at the current token starts common table expressions, rather than
