@@ -6,6 +6,10 @@ use pgls_text_size::TextRange;
 
 use crate::protobuf::Token;
 
+mod sentences;
+
+pub use sentences::RuleSentence;
+
 mod tables {
     include!(concat!(env!("OUT_DIR"), "/grammar_tables.rs"));
 }
