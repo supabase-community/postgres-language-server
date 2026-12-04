@@ -312,12 +312,7 @@ impl WorkspaceServer {
 
     /// Steps `event` at `now` into the locked `state`, and does its effects, see [`Self::run`].
     #[cfg(feature = "db")]
-    fn step(
-        &self,
-        state: &mut WorkspaceState,
-        now: Duration,
-        event: Event,
-    ) -> Option<(ConnectionKey, LoadId)> {
+    fn step(&self, state: &mut WorkspaceState, now: Duration, event: Event) -> Option<Effect> {
         let mut effects = Vec::new();
         state.step(now, event, &mut effects);
         self.run(effects)
@@ -332,18 +327,20 @@ impl WorkspaceServer {
 
     /// Does the effects of a step while the state is still locked. A [`Effect::DropConnection`]
     /// closes the pools then, which doesn't wait for anything, so that no request takes the pools
-    /// of a connection the state dropped. A [`Effect::LoadCatalog`] is returned, for the request
-    /// that stepped it to load without the lock.
+    /// of a connection the state dropped. A [`Effect::LoadCatalog`] or [`Effect::CheckDatabase`]
+    /// is returned, for the request that stepped it to do without the lock.
     #[cfg(feature = "db")]
-    fn run(&self, effects: Vec<Effect>) -> Option<(ConnectionKey, LoadId)> {
-        let mut load = None;
+    fn run(&self, effects: Vec<Effect>) -> Option<Effect> {
+        let mut request = None;
         for effect in effects {
             match effect {
                 Effect::DropConnection { key } => self.database.drop_connection(&key),
-                Effect::LoadCatalog { key, load: id } => load = Some((key, id)),
+                Effect::LoadCatalog { .. } | Effect::CheckDatabase { .. } => {
+                    request = Some(effect);
+                }
             }
         }
-        load
+        request
     }
 
     /// Without a database there are no effects.
@@ -431,7 +428,7 @@ impl WorkspaceServer {
                 }
                 CatalogStatus::Loading => {}
             }
-            if let Some((key, load)) = load {
+            if let Some(Effect::LoadCatalog { key, load }) = load {
                 drop(state);
                 return self.load_catalog(settings, key, fingerprint, load);
             }
@@ -702,14 +699,13 @@ impl WorkspaceServer {
     }
 
     /// Diagnostics from the database: EXPLAIN for top-level statements whose references are all
-    /// unchanged database objects, and plpgsql_check. With [`DatabaseChecks::Run`] it checks the
-    /// statements, reusing plpgsql_check's diagnostics of the functions it checked with the same
-    /// snapshot and settings, and keeps the results of each one in the document, with
-    /// [`DatabaseChecks::Reuse`] it returns what the last run found for the statements that are
-    /// unchanged since.
+    /// unchanged database objects, and plpgsql_check. With [`DatabaseChecks::Run`] it steps
+    /// [`Event::Check`], does the core's [`Effect::CheckDatabase`] (see [`Self::check_database`])
+    /// and steps its results back, which the core keeps in the document unless it changed
+    /// meanwhile. With [`DatabaseChecks::Reuse`] it returns what the last run found for the
+    /// statements that are unchanged since.
     ///
-    /// `None` if the request's `should_stop` stopped it: no new check starts then, and the ones
-    /// that run finish, since a query can't be stopped half way through.
+    /// `None` if the document changed or the request's `should_stop` stopped it.
     #[cfg(feature = "db")]
     fn database_diagnostics(
         &self,
@@ -720,9 +716,6 @@ impl WorkspaceServer {
         checks: DatabaseChecks,
         request: &AnalysisRequest,
     ) -> Result<Option<DatabaseDiagnostics>, WorkspaceError> {
-        let AnalysisRequest {
-            should_stop, now, ..
-        } = *request;
         // The statements that a run checks: the top-level ones outside the migration sections
         // that aren't linted. A reuse reads the results of the same ones, so that the occurrences
         // of a statement match and the current sections apply.
@@ -731,17 +724,54 @@ impl WorkspaceServer {
                 .filter(|(_, range)| !analysis.is_skipped(range.start()))
         };
         if checks == DatabaseChecks::Reuse {
-            return Ok(Some(
-                doc.cache().database_results().reuse(checked_statements()),
-            ));
+            return Ok(Some(doc.database_results().reuse(checked_statements())));
         }
 
+        let check = Event::Check {
+            path: path.clone(),
+            generation: doc.generation(),
+        };
+        let Some(Effect::CheckDatabase { path, generation }) =
+            self.step(&mut self.state.lock(), request.now, check)
+        else {
+            return Ok(None);
+        };
+        let Some(results) = self.check_database(settings, &path, doc, analysis, request)? else {
+            return Ok(None);
+        };
+        // The diagnostics of this pull are the results it keeps, at the statements' places.
+        let diagnostics = results.reuse(checked_statements());
+        let checked = Event::DatabaseChecked {
+            path,
+            generation,
+            results,
+        };
+        self.step(&mut self.state.lock(), request.now, checked);
+        Ok(Some(diagnostics))
+    }
+
+    /// Does an [`Effect::CheckDatabase`] of `doc` at `path`: checks its statements, reusing
+    /// plpgsql_check's diagnostics of the functions the last run checked with the same snapshot
+    /// and settings. No results if the checks are disabled or the database is unavailable.
+    ///
+    /// `None` if the request's `should_stop` stopped it: no new check starts then, and the ones
+    /// that run finish, since a query can't be stopped half way through.
+    #[cfg(feature = "db")]
+    fn check_database(
+        &self,
+        settings: &Settings,
+        path: &PgLSPath,
+        doc: &Document,
+        analysis: &DocumentAnalysis,
+        request: &AnalysisRequest,
+    ) -> Result<Option<DatabaseResults>, WorkspaceError> {
+        let AnalysisRequest {
+            should_stop, now, ..
+        } = *request;
         let typecheck_enabled = settings.typecheck.enabled;
         let plpgsql_check = settings.plpgsql_check.clone();
         if !typecheck_enabled && !plpgsql_check.enabled {
-            doc.cache()
-                .set_database_results(DatabaseResults::default(), doc.generation());
-            return Ok(Some(DatabaseDiagnostics::default()));
+            return Ok(Some(DatabaseResults::default()));
         }
 
         let snapshot = match self.catalog(&settings.db, now) {
@@ -753,9 +783,7 @@ impl WorkspaceServer {
                 if let Some(Err(err)) = unavailable {
                     debug!("Skipping database-backed diagnostics: {err}");
                 }
-                doc.cache()
-                    .set_database_results(DatabaseResults::default(), doc.generation());
-                return Ok(Some(DatabaseDiagnostics::default()));
+                return Ok(Some(DatabaseResults::default()));
             }
         };
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -763,15 +791,14 @@ impl WorkspaceServer {
             let pool = &pools.pool;
             // plpgsql_check finds the same for an unchanged function with the same snapshot and
             // settings, so the last run's diagnostics are reused.
-            let reuse_plpgsql_check = doc
-                .cache()
-                .database_results()
-                .checked_with
-                .as_ref()
-                .is_some_and(|(checked, settings)| {
-                    std::sync::Weak::ptr_eq(checked, &Arc::downgrade(&snapshot))
-                        && *settings == plpgsql_check
-                });
+            let reuse_plpgsql_check =
+                doc.database_results()
+                    .checked_with
+                    .as_ref()
+                    .is_some_and(|(checked, settings)| {
+                        std::sync::Weak::ptr_eq(checked, &Arc::downgrade(&snapshot))
+                            && *settings == plpgsql_check
+                    });
             // Only top-level statements are checked: the static typecheck rules cover the
             // statements of SQL function bodies, whose parameters they resolve.
             let input = doc
@@ -783,11 +810,7 @@ impl WorkspaceServer {
                     let cst = doc.tree(&stmt);
                     let statement = analysis.statement(range).cloned();
                     let reused = reuse_plpgsql_check
-                        .then(|| {
-                            doc.cache()
-                                .database_results()
-                                .plpgsql_check_diagnostics(stmt.id())
-                        })
+                        .then(|| doc.database_results().plpgsql_check_diagnostics(stmt.id()))
                         .flatten();
                     (stmt.id().clone(), range, ast, cst, statement, reused)
                 })
@@ -933,28 +956,18 @@ impl WorkspaceServer {
         }
 
         match db_diagnostics {
-            None => {
-                doc.cache()
-                    .set_database_results(DatabaseResults::default(), doc.generation());
-                Ok(Some(DatabaseDiagnostics::default()))
-            }
+            None => Ok(Some(DatabaseResults::default())),
             Some(Ok((checked_with, checked))) => {
-                // The diagnostics of this pull are the results it keeps, at the statements'
-                // places.
                 let mut results = DatabaseResults::new(checked);
                 results.checked_with = Some(checked_with);
-                let diagnostics = results.reuse(checked_statements());
-                doc.cache().set_database_results(results, doc.generation());
-                Ok(Some(diagnostics))
+                Ok(Some(results))
             }
             Some(Err(err @ WorkspaceError::DatabaseConnectionError(_))) => {
                 // Database-backed diagnostics are best-effort. If the connection is
                 // unreachable, keep publishing parser/static diagnostics instead of
                 // failing the whole edit-triggered diagnostics request.
                 debug!("Skipping database-backed diagnostics: {err}");
-                doc.cache()
-                    .set_database_results(DatabaseResults::default(), doc.generation());
-                Ok(Some(DatabaseDiagnostics::default()))
+                Ok(Some(DatabaseResults::default()))
             }
             Some(Err(err)) => Err(err),
         }

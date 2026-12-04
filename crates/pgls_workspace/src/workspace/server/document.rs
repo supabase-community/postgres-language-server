@@ -17,6 +17,8 @@ use pgls_templating::Template;
 use crate::diagnostics::FileTooLarge;
 use crate::workspace::ProjectKey;
 
+#[cfg(feature = "db")]
+use super::document_cache::DatabaseResults;
 use super::{
     document_cache::{ContentChange, DocumentCache, DocumentCacheStats, ParseResult, StaleEntries},
     statement_identifier::StatementId,
@@ -55,6 +57,13 @@ pub(crate) struct Document {
     /// Whether the content is larger than `max_size`. Then it is neither split nor parsed: the
     /// document has no statements, and its only diagnostic is [`FileTooLarge`].
     too_large: bool,
+    /// What the last run of the database checks found per statement. Only the core sets it, from
+    /// [`super::state::Event::DatabaseChecked`] of the document's generation. Unlike the cache,
+    /// only checking against the database again recomputes it. An edit drops the results of the
+    /// statements it removed, and the next run replaces all of it. The language server runs the
+    /// checks again whenever the settings or the database schema change.
+    #[cfg(feature = "db")]
+    database: DatabaseResults,
 }
 
 /// Hands out the generations of documents, see [`Document::generation`]. The open documents get
@@ -138,6 +147,8 @@ impl Document {
             edited_at: None,
             max_size,
             too_large: false,
+            #[cfg(feature = "db")]
+            database: DatabaseResults::default(),
         };
         document.read();
         document
@@ -205,6 +216,8 @@ impl Document {
             self.text(),
             &self.split.ranges,
         );
+        #[cfg(feature = "db")]
+        self.database.remove(&removed);
         self.cache.remove_statements(removed);
         stale
     }
@@ -269,8 +282,8 @@ impl Document {
         {
             let after = old_split.ranges.len().saturating_sub(changed.end);
             let added = changed.start..self.split.ranges.len().saturating_sub(after);
-            let text = self.text();
-            self.cache.statements_edited(
+            let text = text(&self.content, self.migration_script.preprocessed.as_ref());
+            self.database.edited(
                 self.split
                     .ranges
                     .get(added)
@@ -293,6 +306,8 @@ impl Document {
             self.text(),
             &self.split.ranges,
         );
+        #[cfg(feature = "db")]
+        self.database.remove(&removed);
         self.cache.remove_statements(removed);
         stale
     }
@@ -317,6 +332,19 @@ impl Document {
     /// What is cached for the document.
     pub(crate) fn cache(&self) -> &DocumentCache {
         &self.cache
+    }
+
+    /// What the last run of the database checks found, see [`DatabaseResults::reuse`].
+    #[cfg(feature = "db")]
+    pub(crate) fn database_results(&self) -> &DatabaseResults {
+        &self.database
+    }
+
+    /// Keeps what the database checks found for this content, see
+    /// [`super::state::Event::DatabaseChecked`].
+    #[cfg(feature = "db")]
+    pub(crate) fn set_database_results(&mut self, results: DatabaseResults) {
+        self.database = results;
     }
 
     /// Applies the migration tool, the template syntax and the size limit of `settings`. Returns
@@ -376,6 +404,8 @@ impl Document {
                 self.text(),
                 &self.split.ranges,
             );
+            #[cfg(feature = "db")]
+            self.database.remove(&removed);
             self.cache.remove_statements(removed);
         }
         stale
