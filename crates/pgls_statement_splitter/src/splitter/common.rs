@@ -258,9 +258,15 @@ impl Splitter<'_> {
                         }
                         if !continues {
                             // Noted either way: [`crate::split`] decides with Postgres' parser
-                            // whether it starts a statement after all.
+                            // whether it starts a statement after all. A keyword that needs an
+                            // operand can also be a name that ends a finished statement, like the
+                            // column label `when` in `select d when`.
                             if self.at_operand() {
-                                self.operand_keywords.push(self.current_pos);
+                                if self.after_name_keyword() && self.after_finished_statement() {
+                                    self.unfinished_keywords.push(self.current_pos);
+                                } else {
+                                    self.operand_keywords.push(self.current_pos);
+                                }
                             } else if self.after_unfinished_statement() {
                                 self.unfinished_keywords.push(self.current_pos);
                             } else {
