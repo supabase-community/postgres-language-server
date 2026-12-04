@@ -4,7 +4,6 @@ The VCS (Version Control System) integration is meant to take advantage of addit
 
 The integration is opt-in. You have to enable `vcs.enabled` and set `vcs.clientKind` in the configuration file:
 
-
 ```json
 {
   "vcs": {
@@ -18,8 +17,7 @@ This configuration doesn’t do anything per se. You need to opt-in the features
 
 ## Use the ignore file
 
-Enable `vcs.useIgnoreFile`, to to ignore all the files and directories listed in the project’s VCS ignore file as well as a `.ignore` file.
-
+Enable `vcs.useIgnoreFile`, to ignore all the files and directories listed in the project’s VCS ignore file as well as a `.ignore` file.
 
 ```json
 {

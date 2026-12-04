@@ -1,8 +1,8 @@
-## Manual installation
+# Manual Installation
 
 Directly installing the standalone CLI can be a great alternative if you are not already using a package manager.
 
-### Supported platforms
+## Supported platforms
 
 You have to pick the correct binary for your platform. The following table should help you do so.
 
@@ -17,12 +17,10 @@ You have to pick the correct binary for your platform. The following table shoul
 | x86_64 | Windows | `postgres-language-server_x86_64-pc-windows-msvc.exe` |
 | aarch64 | Windows | `postgres-language-server_aarch64-pc-windows-msvc.exe` |
 
-> **Note**: Use the Linux variant for Windows Subsystem for Linux (WSL).
+!!! note
+    Use the Linux variant for Windows Subsystem for Linux (WSL). The musl binary is statically linked: pick it on distributions without glibc, such as Alpine, or when you need a binary without system dependencies.
 
-> **Note**: The musl binary is statically linked. Pick it on distributions without glibc, such as Alpine, or when you need a binary without system dependencies.
-
-
-### Homebrew
+## Homebrew
 
 Postgres Language Server is available as a [Homebrew formula](https://formulae.brew.sh/formula/postgres-language-server) for macOS and Linux users.
 
@@ -30,7 +28,7 @@ Postgres Language Server is available as a [Homebrew formula](https://formulae.b
 brew install postgres-language-server
 ```
 
-### Nix
+## Nix
 
 The CLI is packaged in [nixpkgs](https://search.nixos.org/packages?query=postgres-language-server) as `postgres-language-server`:
 
@@ -44,7 +42,7 @@ nix run nixpkgs#postgres-language-server -- --version
 
 In a NixOS, home-manager or `devShell` configuration, add `pkgs.postgres-language-server` to the list of packages. The nixpkgs version can lag behind the latest GitHub release.
 
-### Using a published binary
+## Using a published binary
 
 To install postgres-language-server, grab the executable for your platform from the latest CLI release on GitHub and give it execution permission.
 
@@ -78,7 +76,7 @@ Invoke-WebRequest -Uri "https://github.com/supabase-community/postgres-language-
 
 Now you can use the Postgres Language Server by simply running `./postgres-language-server`.
 
-### Build from source
+## Build from source
 
 The CLI is not published to crates.io, so `cargo install postgres-language-server` does not work. To build it yourself, clone the repository with its submodule ([libpg_query](https://github.com/pganalyze/libpg_query) lives in `crates/pgls_query/vendor/libpg_query`):
 

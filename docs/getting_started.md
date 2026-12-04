@@ -12,7 +12,7 @@ Alternatively, most [editor integrations](guides/ide_setup.md) will manage the i
 
 ## Configuration
 
-We recommend creating a `postgres-language-server.jsonc` configuration file for each project. This eliminates repetitive CLI options and ensures that consistent configuration in your editor. Some options are only available from a configuration file. This step is optional though: if you are happy with the defaults, you don’t need a configuration file. To create the `postgres-language-server.jsonc` file, run the `init` command in the root folder of your project:
+We recommend creating a `postgres-language-server.jsonc` configuration file for each project. This eliminates repetitive CLI options and ensures a consistent configuration in your editor. Some options are only available from a configuration file. This step is optional though: if you are happy with the defaults, you don’t need a configuration file. To create the `postgres-language-server.jsonc` file, run the `init` command in the root folder of your project:
 
 ```sh
 postgres-language-server init
@@ -75,7 +75,7 @@ You can use your current `postgres-language-server` version instead of "latest" 
 
 ## Usage
 
-Lets get a quick overview of how to use the Postgres Language Server in your project.
+Let's get a quick overview of how to use the Postgres Language Server in your project.
 
 ### Command-line interface
 
