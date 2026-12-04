@@ -10,7 +10,7 @@ select pick(1)
 ```
 
 # Hover Results
-### `public.pick(i integer) → integer`  
+**`public.pick(i integer) → integer`**  
 ```plain  
 Function - Immutable - Security INVOKER  
 ```  

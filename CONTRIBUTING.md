@@ -56,7 +56,7 @@ just test-doc               # doc tests
 - **Codegen:** after changing rules, configuration or the workspace API, run `just gen-lint`. It regenerates the rule registry, configuration, JSON schema, TypeScript bindings and docs.
 - **Snapshot queries:** the introspection queries live in `crates/pgls_catalog/src/snapshot/queries/`. After changing one, run `cargo sqlx prepare --workspace` against the test database and commit the `.sqlx/` changes.
 - **Type checking:** the rules in `pgls_catalog::typing` and `pgls_resolve` port Postgres' parser. Link the Postgres function next to each port and only report what Postgres would certainly reject.
-- **Docs:** the documentation site lives in `docs/`. Preview it with `just serve-docs`.
+- **Docs:** the documentation site lives in `docs/`. Preview it with `just serve-docs`. `just demos` re-records the README demos from the VHS tapes in `docs/demos/`; after a release, the `Record README demos` workflow does it and opens a pull request.
 
 ## Engineering rules
 

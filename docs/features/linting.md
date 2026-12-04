@@ -18,7 +18,7 @@ Configure linting behavior in your `postgres-language-server.jsonc`:
     // Enable/disable the linter entirely
     "enabled": true,
     "rules": {
-      // Individual rule configuration: error, warn, info, hint, off
+      // Individual rule configuration: error, warn, info, off
       "banDropColumn": "error",
       "banDropTable": "warn",
       "addingRequiredField": "off"
@@ -31,21 +31,11 @@ Configure linting behavior in your `postgres-language-server.jsonc`:
 }
 ```
 
-The former nested form `"rules": { "safety": { ... } }` still works, but prints a deprecation warning. See [Configuration](../configuration.md) for the details.
+The nested form from before 0.27, `"rules": { "safety": { ... } }`, still works but prints a deprecation warning. See [Upgrading to 0.27](../guides/upgrading_to_0_27.md).
 
 ## Suppressing Diagnostics
 
-You can suppress specific diagnostics using comments:
-
-```sql
--- pgls-ignore banDropColumn: Intentionally dropping deprecated column
-ALTER TABLE users DROP COLUMN deprecated_field;
-
--- pgls-ignore banDropTable: Cleanup during migration
-DROP TABLE temp_migration_table;
-```
-
-For more details on suppressions check out [our guide](../guides/suppressions.md).
+A `-- pgls-ignore <rule>` comment suppresses a rule for the statement below it. See [Suppressions](../guides/suppressions.md).
 
 ## Schema-Aware Analysis
 
@@ -53,16 +43,7 @@ Some rules require a database connection to perform schema-aware analysis, like 
 
 ## CLI Usage
 
-The linter can also be used via the CLI for CI integration:
-
-```bash
-# Lint specific files
-postgres-language-server check migrations/
-```
-
-Which rules run is set in the configuration file, see above.
-
-See the [CLI Reference](../reference/cli.md) for more options, and check the guide on [linting migrations](../guides/checking_migrations.md).
+`postgres-language-server check` runs the linter on files and folders. See [Checking Migrations](../guides/checking_migrations.md) and the [CLI reference](../reference/cli.md#postgres-language-server-check).
 
 ## Autofix
 

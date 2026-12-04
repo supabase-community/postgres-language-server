@@ -9,7 +9,7 @@ create function getfoo() returns setof compfoo as $$ select fooid, fooname from 
 ```
 
 # Hover Results
-### `public.compfoo` (Custom Type)  
+**`public.compfoo` (Custom Type)**  
 ```plain  
 Attributes:
 - f1: int4
