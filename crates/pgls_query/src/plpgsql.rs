@@ -88,11 +88,21 @@ impl PlpgsqlParseResult {
 /// [`RAW_PARSE_DEFAULT`]: https://github.com/postgres/postgres/blob/REL_18_6/src/include/parser/parser.h#L41
 const RAW_PARSE_DEFAULT: i32 = 0;
 
+/// The `parse_mode`s of an assignment, `RAW_PARSE_PLPGSQL_ASSIGN1` to `RAW_PARSE_PLPGSQL_ASSIGN3`,
+/// by the number of dotted names of its target.
+const RAW_PARSE_PLPGSQL_ASSIGN: std::ops::RangeInclusive<i32> = 3..=5;
+
 impl PLpgSqlExpr {
     /// Whether the expression is a whole SQL statement, like the `SELECT ...` of
     /// `FOR r IN SELECT ...`, and not an expression like `x > 0`.
     pub fn is_statement(&self) -> bool {
         self.parse_mode == RAW_PARSE_DEFAULT
+    }
+
+    /// Whether the expression is a whole assignment, like `x := f(y)` or `r.a[1] = 0`, the
+    /// expression of `PLpgSQL_stmt_assign`.
+    pub fn is_assignment(&self) -> bool {
+        RAW_PARSE_PLPGSQL_ASSIGN.contains(&self.parse_mode)
     }
 }
 
@@ -336,7 +346,9 @@ mod tests {
             panic!("{assign:#?}");
         };
         // The expression of an assignment is the whole assignment.
-        assert_eq!(assign.expr.as_ref().unwrap().query, "result := a + b");
+        let expr = assign.expr.as_ref().unwrap();
+        assert_eq!(expr.query, "result := a + b");
+        assert!(expr.is_assignment() && !expr.is_statement());
         assert!(matches!(ret.node, Some(Node::StmtReturn(_))));
     }
 

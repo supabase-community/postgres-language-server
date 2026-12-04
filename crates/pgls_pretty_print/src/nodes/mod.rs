@@ -1,4 +1,5 @@
 pub(crate) mod clauses;
+pub(crate) mod plpgsql;
 mod prelude;
 mod utils;
 

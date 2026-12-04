@@ -5,6 +5,7 @@ mod emitter;
 mod identifiers;
 mod nodes;
 mod normalize;
+mod plpgsql;
 mod renderer;
 mod source;
 
@@ -21,6 +22,7 @@ pub use crate::config::{
     LogicalOperatorPlacement,
 };
 pub use crate::normalize::normalize_ast;
+pub use crate::plpgsql::{PlpgsqlRefusal, format_plpgsql_body};
 use crate::source::Source;
 
 /// Error type for formatting operations.
@@ -115,7 +117,8 @@ impl FormatResult {
 impl FormatConfig {
     /// Why formatting `sql` fails the round trip, if it parses as one statement and does:
     /// [`format_statement`] refuses it because its output doesn't parse back to the same
-    /// statement, or its output doesn't format to itself, see [`FormatResult::formats_to_itself`].
+    /// statement, or its output doesn't format to itself, see [`FormatResult::formats_to_itself`],
+    /// or its PL/pgSQL body doesn't, see [`Self::plpgsql_round_trip_failure`].
     /// Any other refusal is returned as the error: the statement stays as written, so nothing is
     /// checked. The oracle of the corpus test, the fuzz target `formatter_roundtrip` and the sweep
     /// over the grammar positions of the regression statements.
@@ -131,12 +134,41 @@ impl FormatConfig {
                 "formatting isn't idempotent\n{sql}\n---\n{}",
                 result.formatted
             ))),
-            Ok(_) => Ok(None),
+            Ok(_) => Ok(self.plpgsql_round_trip_failure(&ast, sql).unwrap_or(None)),
             Err(e @ (FormatError::ParseError { .. } | FormatError::BetaUnsupported { .. })) => {
                 Ok(Some(format!("the output doesn't round-trip: {e}\n{sql}")))
             }
             Err(e) => Err(e),
         }
+    }
+}
+
+#[cfg(feature = "testing")]
+impl FormatConfig {
+    /// Why formatting the PL/pgSQL body of `ast`, whose text is `sql`, fails the round trip: the
+    /// formatted body doesn't format to itself. [`format_plpgsql_body`] checks that it compiles
+    /// to the same function. The error is why the body stays as written.
+    pub fn plpgsql_round_trip_failure(
+        &self,
+        ast: &NodeEnum,
+        sql: &str,
+    ) -> Result<Option<String>, PlpgsqlRefusal> {
+        let body = format_plpgsql_body(ast, sql, self)?;
+        let mut formatted = ast.clone();
+        *formatted
+            .string_body_mut()
+            .ok_or(PlpgsqlRefusal::NotPlpgsql)? = format!("\n{body}\n");
+        let again = format_statement_unchecked(&formatted, self)
+            .map_err(|e| e.to_string())
+            .and_then(|output| {
+                format_plpgsql_body(&formatted, &output, self).map_err(|e| e.to_string())
+            });
+        Ok(match again {
+            Ok(again) if again == body => None,
+            again => Some(format!(
+                "formatting the PL/pgSQL body isn't idempotent: {again:?}\n{sql}\n---\n{body}"
+            )),
+        })
     }
 }
 

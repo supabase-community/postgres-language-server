@@ -64,6 +64,9 @@ pub(crate) struct EventEmitter {
     truncated_identifiers: HashMap<String, String>,
     /// The locations comments are attached to, in source order.
     node_locations: Vec<i32>,
+    /// The `INTO` clause of a PL/pgSQL `SELECT`, which the next `SELECT` writes after its select
+    /// list, see [`Self::set_select_into`].
+    select_into: Option<Vec<LayoutEvent>>,
 }
 
 impl EventEmitter {
@@ -105,7 +108,21 @@ impl EventEmitter {
             node_locations: Vec::new(),
             leading_line_comments_require_break: false,
             comments_after_separator: Vec::new(),
+            select_into: None,
         }
+    }
+
+    /// Hands the events of a PL/pgSQL `INTO target` to the `SELECT` emitted next, which writes
+    /// them after its select list, where PL/pgSQL code has them. The caller writes them at the end
+    /// of its statement if no `SELECT` took them: PL/pgSQL takes `INTO` from anywhere in the
+    /// statement.
+    pub(crate) fn set_select_into(&mut self, events: Option<Vec<LayoutEvent>>) {
+        self.select_into = events;
+    }
+
+    /// The events given to [`Self::set_select_into`], if no `SELECT` took them yet.
+    pub(crate) fn take_select_into(&mut self) -> Option<Vec<LayoutEvent>> {
+        self.select_into.take()
     }
 
     /// Comments anchored to a CASE's closing keyword rather than to a node inside its last branch.
