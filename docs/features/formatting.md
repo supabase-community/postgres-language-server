@@ -1,6 +1,7 @@
 # Formatting
 
-> **Preview Feature**: The formatter is currently in preview. We'd love feedback from early adopters! Please report any issues or unexpected output at [GitHub Issues](https://github.com/supabase-community/postgres-language-server/issues).
+!!! note "Preview"
+    The formatter is in preview. Please report unexpected output on [GitHub](https://github.com/supabase-community/postgres-language-server/issues).
 
 The language server provides SQL formatting that produces consistent, readable code. Built on Postgres' own parser, the formatter ensures 100% syntax compatibility with your SQL.
 
@@ -227,10 +228,6 @@ The file doesn't need to exist. Its path is used to apply the project configurat
 ### Formatting generated SQL
 
 To format the SQL that a tool like the Supabase CLI generates, run `format --write` after each generation. See [Formatting Declarative Schemas](../guides/formatting_declarative_schemas.md).
-
-## Editor Integration
-
-The formatter integrates with your editor via the Language Server Protocol. Use your editor's format document command (typically bound to a keyboard shortcut) to format SQL files.
 
 ## JavaScript API
 

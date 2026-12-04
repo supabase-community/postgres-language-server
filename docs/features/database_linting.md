@@ -4,6 +4,8 @@ The database linter analyzes your live Postgres database schema to detect perfor
 
 All database linting rules are powered by existing tools: [Splinter](https://github.com/supabase/splinter) and, if you turn it on, [pglinter](#pglinter).
 
+Run it with `postgres-language-server dblint`. It needs a [database connection](../guides/configure_database.md).
+
 ## Rules
 
 See the [Database Linter Rules Reference](../reference/database_rules.md) for the complete list of available rules and their descriptions.
@@ -128,33 +130,3 @@ Some rules are specifically designed for Supabase projects and will be automatic
 - API schema security
 - Supabase-specific extensions
 
-## CLI Usage
-
-The database linter can be run via the CLI:
-
-```bash
-# Run database linting
-postgres-language-server dblint
-```
-
-Which rules run is set in the configuration file.
-
-See the [CLI Reference](../reference/cli.md) for more options.
-
-## Database Connection
-
-The database linter requires a database connection to analyze the schema. Configure your connection in `postgres-language-server.jsonc`:
-
-```json
-{
-  "db": {
-    "host": "127.0.0.1",
-    "port": 5432,
-    "database": "postgres",
-    "username": "postgres",
-    "password": "postgres"
-  }
-}
-```
-
-See the [database connection guide](../guides/configure_database.md) for more details.
