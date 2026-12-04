@@ -1,4 +1,4 @@
-# Configure database connection
+# Database Connection
 
 The language server requires a database connection for schema-dependent features.
 

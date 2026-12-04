@@ -1,14 +1,6 @@
-# Getting Started
+# Quick Start
 
-The Postgres Language Server can be installed as a development dependency of your project, a standalone executable, or as an extension of your favorite editor.
-
-Install via your package manager if you use one:
-
-```sh
-pnpm add -D -E @postgres-language-server/cli
-```
-
-Alternatively, most [editor integrations](guides/ide_setup.md) will manage the installation for you, or you can install it as a [standalone executable](manual_installation.md).
+Install the CLI first, see [Installation](installation.md). Editor extensions install it for you, see [Use in your IDE](guides/ide_setup.md).
 
 ## Configuration
 
