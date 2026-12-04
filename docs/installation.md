@@ -1,10 +1,18 @@
-# Manual Installation
+# Installation
 
-Directly installing the standalone CLI can be a great alternative if you are not already using a package manager.
+The Postgres Language Server is one binary, `postgres-language-server`, that runs both the CLI and the language server. Most [editor extensions](guides/ide_setup.md) download it for you. To use the CLI, install it with one of the options below.
+
+## Package manager
+
+Install it as a development dependency of your project, so that everyone on the team and CI use the same version:
+
+```sh
+pnpm add -D -E @postgres-language-server/cli
+```
 
 ## Supported platforms
 
-You have to pick the correct binary for your platform. The following table should help you do so.
+The binaries of each release, by platform:
 
 | CPU Architecture | Operating System | Binary name |
 |------------------|------------------|-------------|
