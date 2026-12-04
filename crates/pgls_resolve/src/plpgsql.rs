@@ -18,6 +18,8 @@ use pgls_query::protobuf::{
     PLpgSqlVar, Token, p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
 };
 use pgls_query::{Identifier, NodeEnum, QualifiedName};
+use pgls_query_ext::{function_body::EmbeddedStatement, plpgsql_body::PlpgsqlBody};
+use rustc_hash::FxHashMap;
 
 use crate::{FunctionContext, FunctionParam};
 
@@ -235,6 +237,34 @@ impl FunctionContext {
                 })
                 .collect(),
         )
+    }
+
+    /// The statements and expressions of the PL/pgSQL body of `stmt`, whose text is `sql` and
+    /// whose compiled body is `function`, where [`PlpgsqlBody::locate`] found them, in source
+    /// order, each with the names in scope at it, see [`Self::plpgsql`]. Expressions that aren't
+    /// statements are `SELECT`s of their value, see [`EmbeddedStatement::into_select`]. The
+    /// context is `None` where [`Self::plpgsql`] can't read the function.
+    ///
+    /// Cost: O(body) to locate the expressions, and [`Self::plpgsql`].
+    pub fn plpgsql_statements(
+        stmt: &NodeEnum,
+        sql: &str,
+        function: &PLpgSqlFunction,
+    ) -> Vec<(EmbeddedStatement, Option<FunctionContext>)> {
+        let Some(body) = PlpgsqlBody::of(stmt, sql) else {
+            return Vec::new();
+        };
+        let mut contexts: FxHashMap<*const PLpgSqlExpr, FunctionContext> =
+            Self::plpgsql(stmt, function)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(expr, context)| (std::ptr::from_ref(expr), context))
+                .collect();
+        body.locate(function)
+            .into_embedded()
+            .into_iter()
+            .map(|(expr, embedded)| (embedded, contexts.remove(&std::ptr::from_ref(expr))))
+            .collect()
     }
 
     fn name_of(n: &CreateFunctionStmt) -> Option<String> {
