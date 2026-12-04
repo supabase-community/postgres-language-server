@@ -80,12 +80,10 @@ impl<'a> PlpgsqlEmitter<'a> {
         Some(())
     }
 
-    /// The statements of `stmts` that are written, without the `RETURN` that PL/pgSQL adds.
+    /// The statements of `stmts` that are written, without the `RETURN` that PL/pgSQL adds,
+    /// which has no line.
     fn written(stmts: &[PLpgSqlStmt]) -> Vec<&PLpgSqlStmt> {
-        stmts
-            .iter()
-            .filter(|stmt| !matches!(&stmt.node, Some(Stmt::StmtReturn(ret)) if ret.lineno == 0))
-            .collect()
+        stmts.iter().filter(|stmt| stmt.lineno() != 0).collect()
     }
 
     fn emit_block(&self, e: &mut EventEmitter, block: &PLpgSqlStmtBlock) -> Option<()> {
@@ -459,7 +457,10 @@ impl<'a> PlpgsqlEmitter<'a> {
                 let sql = ExprSql::of(expr);
                 let (target, value) = match &sql {
                     ExprSql::Assignment { target, value } => (target, ExprSql::values(value)),
-                    _ => return Some(Self::emit_written(e, &expr.query)),
+                    _ => {
+                        Self::emit_written(e, &expr.query);
+                        return Some(());
+                    }
                 };
                 match value.as_deref() {
                     Some([value]) => {
