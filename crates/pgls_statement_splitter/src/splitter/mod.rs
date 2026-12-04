@@ -16,7 +16,8 @@ pub(crate) struct SplitResult {
     /// The statement keywords after a token that needs an operand, see [`Splitter::at_operand`].
     pub operand_keywords: OperandKeywords,
     /// The statement keywords after a statement that doesn't parse, see
-    /// [`Splitter::after_unfinished_statement`].
+    /// [`Splitter::after_unfinished_statement`], or after a name that ends one that does, see
+    /// [`Splitter::after_name_keyword`].
     pub unfinished_keywords: OperandKeywords,
 }
 
@@ -162,7 +163,8 @@ pub(crate) struct Splitter<'a> {
     hold_back_statement_starts: bool,
     /// The tokens of the statement keywords after a token that needs an operand.
     operand_keywords: Vec<usize>,
-    /// The tokens of the statement keywords after a statement that doesn't parse.
+    /// The tokens of the statement keywords after a statement that doesn't parse, or after a
+    /// name that ends one that does.
     unfinished_keywords: Vec<usize>,
     /// How often [`Splitter::statement_parses`] parsed the start of the current
     /// statement.
