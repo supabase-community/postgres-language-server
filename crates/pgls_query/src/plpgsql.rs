@@ -619,15 +619,7 @@ mod tests {
         let action = function.action.as_ref().unwrap();
         // Lines are counted from the line of the opening `$$`.
         assert_eq!(action.lineno, 4);
-        let lines: Vec<_> = function
-            .statements()
-            .map(|stmt| match &stmt.node {
-                Some(Node::StmtAssign(stmt)) => stmt.lineno,
-                Some(Node::StmtIf(stmt)) => stmt.lineno,
-                Some(Node::StmtReturn(stmt)) => stmt.lineno,
-                node => panic!("{node:#?}"),
-            })
-            .collect();
+        let lines: Vec<_> = function.statements().map(PLpgSqlStmt::lineno).collect();
         // There are no columns or offsets.
         assert_eq!(lines, [5, 6, 7, 9]);
         let Some(Datum::Var(x)) = &function.datums[2].node else {
