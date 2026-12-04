@@ -91,7 +91,7 @@ const ACTIONS_MAX: usize = 60;
 const SESSION_BYTES_MAX: usize = 1024;
 
 /// The number of documents a session uses.
-const DOCUMENTS: usize = 3;
+pub(super) const DOCUMENTS: usize = 3;
 
 /// How long a request may take on the real clock. A request that waits for something that never
 /// happens takes all of it.
@@ -166,8 +166,8 @@ pub const SNIPPETS: &[&str] = &[
 static PANICS: AtomicUsize = AtomicUsize::new(0);
 
 /// A text as the client sees it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct ClientText(String);
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) struct ClientText(pub(super) String);
 
 impl ClientText {
     /// The byte offset of the character at `chars`, or of the end. An offset between `\r` and
@@ -244,9 +244,12 @@ impl ClientText {
         );
     }
 
-    /// Replaces the characters `start..end` with `insert`, and returns the range it replaced and
-    /// the new text.
-    fn edit(&self, start: usize, end: usize, insert: &str) -> (Range, ClientText) {
+    /// Replaces `length` characters at the character `start`, modulo the length of the text plus
+    /// one, with `insert`, and returns the range it replaced and the new text.
+    pub(super) fn edit(&self, start: usize, length: usize, insert: &str) -> (Range, ClientText) {
+        let chars = self.char_count();
+        let start = start % (chars + 1);
+        let end = (start + length).min(chars);
         let (start, end) = (self.byte_offset(start), self.byte_offset(end));
         let range = Range::new(self.position(start), self.position(end));
         let mut text = self.0.clone();
@@ -257,7 +260,7 @@ impl ClientText {
 
 /// A request of the client.
 #[derive(Clone, Copy, Debug)]
-enum RequestKind {
+pub(super) enum RequestKind {
     Hover,
     Completion,
     CodeAction,
@@ -443,7 +446,7 @@ impl RequestKind {
 
 /// What the session does to the database.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum DatabaseFault {
+pub(super) enum DatabaseFault {
     /// The test database, as the configuration file says.
     #[default]
     None,
@@ -457,7 +460,7 @@ enum DatabaseFault {
 /// What the editor does. `document` picks one of the open documents, modulo their number, and
 /// `start`, `end` and `at` pick characters modulo the length of its text.
 #[derive(Clone, Debug)]
-enum Action {
+pub(super) enum Action {
     /// Opens the document `slot` modulo [`DOCUMENTS`], unless it is open.
     Open {
         slot: usize,
@@ -626,7 +629,7 @@ pub struct Session {
     seed: u64,
     /// The longest delay of the server's [`Schedule`]; zero without delays.
     delay_max: Duration,
-    actions: Vec<Action>,
+    pub(super) actions: Vec<Action>,
 }
 
 impl Session {
@@ -774,15 +777,17 @@ impl Overrides {
 }
 
 /// An open document, as the client sees it.
-struct ClientDocument {
+#[derive(Clone, Debug, Hash)]
+pub(super) struct ClientDocument {
     /// The version the client opened the document with. The versions continue over the times a
     /// document is open, so that the client can tell which time diagnostics are for.
     opened_version: i32,
     /// The text of every version since the document was opened, by version. `None` if the
     /// client doesn't know it: after an edit out of range.
     texts: Vec<Option<ClientText>>,
-    /// The newest version the server published diagnostics for, and the diagnostics.
-    published: Option<(i32, Vec<Diagnostic>)>,
+    /// The newest version the server published diagnostics for, and the diagnostics, see
+    /// [`ClientDocument::sorted`].
+    published: Option<(i32, Vec<String>)>,
 }
 
 impl ClientDocument {
@@ -794,7 +799,7 @@ impl ClientDocument {
         }
     }
 
-    fn version(&self) -> i32 {
+    pub(super) fn version(&self) -> i32 {
         self.opened_version + i32::try_from(self.texts.len() - 1).unwrap()
     }
 
@@ -805,17 +810,17 @@ impl ClientDocument {
             .and_then(|version| self.texts.get(version))
     }
 
-    fn text(&self) -> &ClientText {
+    pub(super) fn text(&self) -> &ClientText {
         self.texts.last().unwrap().as_ref().unwrap()
     }
 
-    fn push(&mut self, text: Option<ClientText>) -> i32 {
+    pub(super) fn push(&mut self, text: Option<ClientText>) -> i32 {
         self.texts.push(text);
         self.version()
     }
 
     /// Checks diagnostics the server published for `version` of document `index`.
-    fn check_published(&mut self, index: usize, version: i32, diagnostics: Vec<Diagnostic>) {
+    fn check_published(&mut self, index: usize, version: i32, diagnostics: &[Diagnostic]) {
         if let Some((published, _)) = &self.published {
             assert!(
                 *published <= version,
@@ -823,18 +828,18 @@ impl ClientDocument {
             );
         }
         if let Some(Some(text)) = self.text_of(version) {
-            for diagnostic in &diagnostics {
+            for diagnostic in diagnostics {
                 text.check(
                     diagnostic.range,
                     &format!("diagnostic {:?}", diagnostic.message),
                 );
             }
         }
-        self.published = Some((version, diagnostics));
+        self.published = Some((version, Self::sorted(diagnostics)));
     }
 
     /// The diagnostics in an order that doesn't depend on the server.
-    fn sorted(diagnostics: &[Diagnostic]) -> Vec<String> {
+    pub(super) fn sorted(diagnostics: &[Diagnostic]) -> Vec<String> {
         let mut sorted: Vec<String> = diagnostics
             .iter()
             .map(|diagnostic| {
@@ -855,13 +860,17 @@ impl ClientDocument {
 /// time the document was open. The server publishes empty diagnostics without a version when it
 /// closes a document, which ends that time. A close that a reopen overtook publishes nothing, and
 /// the diagnostics of the reopened document end the times before.
-#[derive(Default)]
-struct DocumentSlot {
+///
+/// The scheduler's tests know which time a publish is for, and reopen with the same version.
+#[derive(Clone, Debug, Default, Hash)]
+pub(super) struct DocumentSlot {
     /// The times the document was open that the server may still publish diagnostics for, oldest
     /// first: those the client closed and whose close it hasn't read yet, then the open one.
-    opened: VecDeque<ClientDocument>,
+    pub(super) opened: VecDeque<ClientDocument>,
     /// Whether the last of `opened` is open.
-    is_open: bool,
+    pub(super) is_open: bool,
+    /// How many times the client opened the document; `opened` holds the last of them.
+    pub(super) opens: u32,
     /// The version the client opens the document with next.
     next_version: i32,
     /// Whether the last diagnostics the server published for the document were a close's.
@@ -869,44 +878,110 @@ struct DocumentSlot {
 }
 
 impl DocumentSlot {
-    fn open(&self) -> Option<&ClientDocument> {
+    pub(super) fn open(&self) -> Option<&ClientDocument> {
         self.opened.back().filter(|_| self.is_open)
     }
 
-    fn open_mut(&mut self) -> Option<&mut ClientDocument> {
+    pub(super) fn open_mut(&mut self) -> Option<&mut ClientDocument> {
         self.opened.back_mut().filter(|_| self.is_open)
     }
 
-    /// Checks diagnostics the server published for document `index`.
-    fn check_published(&mut self, index: usize, params: PublishDiagnosticsParams) {
+    /// The client opens the document with `text` at `version`.
+    pub(super) fn opened(&mut self, version: i32, text: String) {
+        self.opened.push_back(ClientDocument::new(version, text));
+        self.is_open = true;
+        self.opens += 1;
+    }
+
+    /// The client closes the document.
+    pub(super) fn closed(&mut self) {
+        self.next_version = self.open().unwrap().version() + 1;
+        self.is_open = false;
+    }
+
+    /// The document that `document` picks among the open ones of `slots`.
+    pub(super) fn pick(slots: &[DocumentSlot], document: usize) -> Option<usize> {
+        let open: Vec<usize> = (0..slots.len())
+            .filter(|&index| slots[index].is_open)
+            .collect();
+        (!open.is_empty()).then(|| open[document % open.len()])
+    }
+
+    /// Checks diagnostics the server published for document `index`, and returns the text of
+    /// their version. They are for the `open`th time the document was open if the caller knows
+    /// that; otherwise their version tells it, and a clear is for the oldest closed time.
+    pub(super) fn check_published(
+        &mut self,
+        index: usize,
+        open: Option<u32>,
+        params: PublishDiagnosticsParams,
+    ) -> Option<&ClientText> {
+        let first = self.opens - u32::try_from(self.opened.len()).unwrap() + 1;
+        let time = open.map(|open| open.checked_sub(first).map(|time| time as usize));
         match params.version {
             None => {
                 assert!(
                     params.diagnostics.is_empty(),
                     "diagnostics without a version: {params:?}"
                 );
-                assert!(
-                    self.opened.len() > usize::from(self.is_open),
-                    "the server closed document {index}, which is open or closed already"
-                );
-                self.opened.pop_front();
+                let Some(time) = time
+                    .unwrap_or(Some(0))
+                    .filter(|&time| time + usize::from(self.is_open) < self.opened.len())
+                else {
+                    panic!("the server closed document {index}, which is open or closed already")
+                };
+                self.opened.drain(..=time);
                 self.cleared = true;
+                None
             }
             Some(version) => {
-                let Some(time) = self
-                    .opened
-                    .iter()
-                    .position(|document| document.text_of(version).is_some())
-                else {
+                let had = |document: &ClientDocument| document.text_of(version).is_some();
+                let time = match time {
+                    Some(time) => time.filter(|&time| self.opened.get(time).is_some_and(had)),
+                    None => self.opened.iter().position(had),
+                };
+                let Some(time) = time else {
                     panic!(
                         "diagnostics of version {version} of document {index}, which is closed or which it never had: {params:?}"
                     );
                 };
                 self.opened.drain(..time);
-                self.opened[0].check_published(index, version, params.diagnostics);
                 self.cleared = false;
+                let document = &mut self.opened[0];
+                document.check_published(index, version, &params.diagnostics);
+                document.text_of(version)?.as_ref()
             }
         }
+    }
+
+    /// Checks, once the server is idle, that the last diagnostics of document `index` cleared
+    /// them if it is closed, and if it is open, are for its current version and equal those that
+    /// a fresh server published for its text, `expected`, see [`ClientDocument::sorted`].
+    pub(super) fn check_settled(&self, index: usize, expected: Option<Vec<String>>) {
+        let Some(document) = self.open() else {
+            assert!(
+                self.opens == 0 || self.cleared,
+                "the server didn't clear the diagnostics of the closed document {index}"
+            );
+            return;
+        };
+        let version = document.version();
+        let Some((published, diagnostics)) = &document.published else {
+            panic!("no diagnostics of document {index}");
+        };
+        assert_eq!(
+            *published, version,
+            "the last diagnostics of document {index} are for version {published}, not {version}"
+        );
+        let expected = expected.unwrap_or_else(|| {
+            panic!("the fresh server published no diagnostics of document {index}")
+        });
+        assert_eq!(
+            *diagnostics,
+            expected,
+            "the diagnostics of document {index} differ from a fresh server's for {:?}",
+            document.text().0
+        );
     }
 }
 
@@ -1318,10 +1393,7 @@ impl Simulation {
 
     /// The document that `document` picks among the open ones.
     fn pick(&self, document: usize) -> Option<usize> {
-        let open: Vec<usize> = (0..DOCUMENTS)
-            .filter(|&index| self.documents[index].is_open)
-            .collect();
-        (!open.is_empty()).then(|| open[document % open.len()])
+        DocumentSlot::pick(&self.documents, document)
     }
 
     fn text(&self, index: usize) -> ClientText {
@@ -1379,9 +1451,7 @@ impl Simulation {
                         },
                     )
                     .await;
-                let slot = &mut self.documents[index];
-                slot.opened.push_back(ClientDocument::new(version, text));
-                slot.is_open = true;
+                self.documents[index].opened(version, text);
             }
             Action::Edit {
                 document,
@@ -1392,10 +1462,7 @@ impl Simulation {
                 let Some(index) = self.pick(document) else {
                     return;
                 };
-                let current = self.text(index);
-                let chars = current.char_count();
-                let start = start % (chars + 1);
-                let (range, edited) = current.edit(start, (start + length).min(chars), &text);
+                let (range, edited) = self.text(index).edit(start, length, &text);
                 let version = self.documents[index].open_mut().unwrap().push(Some(edited));
                 let change = TextDocumentContentChangeEvent {
                     range: Some(range),
@@ -1481,9 +1548,7 @@ impl Simulation {
                         },
                     )
                     .await;
-                let slot = &mut self.documents[index];
-                slot.next_version = slot.open().unwrap().version() + 1;
-                slot.is_open = false;
+                self.documents[index].closed();
             }
             Action::Request {
                 document,
@@ -1619,7 +1684,7 @@ impl Simulation {
             .iter()
             .position(|uri| *uri == params.uri)
             .unwrap_or_else(|| panic!("diagnostics of an unknown document: {:?}", params.uri));
-        self.documents[index].check_published(index, params);
+        self.documents[index].check_published(index, None, params);
     }
 
     /// Settles the server and stops it, see [`Simulation::settle`].
@@ -1681,29 +1746,9 @@ impl Simulation {
         fresh.stop().await;
 
         for (index, slot) in self.documents.iter().enumerate() {
-            let Some(document) = slot.open() else {
-                assert!(
-                    slot.next_version == 0 || slot.cleared,
-                    "the server didn't clear the diagnostics of the closed document {index}"
-                );
-                continue;
-            };
-            let version = document.version();
-            let Some((published, diagnostics)) = &document.published else {
-                panic!("no diagnostics of document {index}");
-            };
-            assert_eq!(
-                *published, version,
-                "the last diagnostics of document {index} are for version {published}, not {version}"
-            );
-            let expected = expected[index].as_deref().unwrap_or_else(|| {
-                panic!("the fresh server published no diagnostics of document {index}")
-            });
-            assert_eq!(
-                ClientDocument::sorted(diagnostics),
-                ClientDocument::sorted(expected),
-                "the diagnostics of document {index} differ from a fresh server's for {:?}",
-                document.text().0
+            slot.check_settled(
+                index,
+                expected[index].as_deref().map(ClientDocument::sorted),
             );
         }
         self.check_panics();
