@@ -262,6 +262,31 @@ impl<'a> PlpgsqlBody<'a> {
         Some(self.embedded(query, found))
     }
 
+    /// Where in the statement libpg_query's PL/pgSQL parser rejects the body, see
+    /// [`pgls_query::Error::Plpgsql`]: the first token from the start of the line of the error
+    /// on whose text its message says it is at or near. The line can be one before the statement
+    /// that fails, so the token can be an earlier one with the same text. `None`
+    /// for an error without a line or a token, like `RETURN cannot have a parameter in function
+    /// returning void`, and if the token isn't in the body, like the `SELECT` that PL/pgSQL
+    /// writes for a `PERFORM`.
+    ///
+    /// Takes O(body).
+    pub fn error_range(&self, error: &pgls_query::Error) -> Option<TextRange> {
+        let pgls_query::Error::Plpgsql {
+            lineno: Some(lineno),
+            ..
+        } = error
+        else {
+            return None;
+        };
+        let near = error.near()?;
+        let line = self.line(*lineno)?;
+        let token = (self.token_index(line.start())..self.tokens.len())
+            .find(|&i| self.text(i) == near)
+            .and_then(|i| self.tokens.get(i))?;
+        Some(self.to_statement(token.range))
+    }
+
     /// The statement that plpgsql_check names `name` on line `lineno`, like `RETURN QUERY` or
     /// `IF`: from its words, or the first token of the line if it is a name like `assignment`.
     /// An `IF` or `ELSIF` goes up to its `THEN`, any other statement up to its `;` or the end of
@@ -1378,6 +1403,50 @@ end $$";
             body.statement_at(3, "assignment").map(|range| &sql[range]),
             Some("return query")
         );
+    }
+
+    #[test]
+    fn places_errors_at_their_token() {
+        let error_at = |sql: &str| {
+            let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+            let body = PlpgsqlBody::of(&ast, sql).expect("a PL/pgSQL body");
+            let error = pgls_query::parse_plpgsql(sql).unwrap_err();
+            body.error_range(&error).map(|range| sql[range].to_string())
+        };
+        for sql in [
+            "create function f() returns void language plpgsql as $$\nbegin\n  raise notice 'x' 'y';\nend $$",
+            "create function f() returns void language plpgsql as $body$\r\nbegin\r\n  raise notice 'x' 'y';\r\nend $body$",
+            "create function f() returns void language plpgsql as 'begin\n  raise notice ''x'' ''y'';\nend'",
+        ] {
+            let expected = if sql.contains("''y''") {
+                "''y''"
+            } else {
+                "'y'"
+            };
+            assert_eq!(error_at(sql).as_deref(), Some(expected), "{sql}");
+        }
+        // The error names line 1, the token is the first `from` after it.
+        let sql = "create function f() returns void language plpgsql as $$\nbegin\n  null; select from from;\nend $$";
+        let start = sql.find("from").unwrap();
+        let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let body = PlpgsqlBody::of(&ast, sql).unwrap();
+        let error = pgls_query::parse_plpgsql(sql).unwrap_err();
+        assert_eq!(
+            body.error_range(&error).map(std::ops::Range::<usize>::from),
+            Some(start..start + 4)
+        );
+        // Neither a token nor one that is in the body.
+        for sql in [
+            "create function f() returns void language plpgsql as $$\nbegin\n  return 1;\nend $$",
+            "create function f() returns void language plpgsql as $$\nbegin\n  null;\n",
+        ] {
+            if let Ok(ast) = pgls_query::parse(sql) {
+                let ast = ast.into_root().unwrap();
+                let body = PlpgsqlBody::of(&ast, sql).unwrap();
+                let error = pgls_query::parse_plpgsql(sql).unwrap_err();
+                assert_eq!(body.error_range(&error), None, "{sql}");
+            }
+        }
     }
 
     #[test]
