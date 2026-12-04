@@ -6,10 +6,11 @@ vim.o.fillchars = "eob: "
 vim.o.laststatus = 0
 vim.o.ruler = false
 vim.o.showmode = false
-vim.o.shortmess = vim.o.shortmess .. "IFc"
+vim.o.shortmess = vim.o.shortmess .. "IFcS"
 vim.o.completeopt = "menuone,noinsert,popup"
 vim.o.pumheight = 8
 vim.o.updatetime = 200
+vim.o.hlsearch = false
 
 vim.diagnostic.config({
   virtual_text = { prefix = "●", spacing = 2 },
@@ -31,6 +32,7 @@ vim.api.nvim_create_autocmd("LspAttach", {
     if client and client:supports_method("textDocument/completion") then
       vim.lsp.completion.enable(true, client.id, args.buf, { autotrigger = true })
     end
+    vim.lsp.inlay_hint.enable(true, { bufnr = args.buf })
   end,
 })
 

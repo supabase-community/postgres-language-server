@@ -4,5 +4,13 @@
   },
   "migrations": {
     "migrationsDir": "migrations"
+  },
+  "linter": {
+    "rules": {
+      "requireConcurrentIndexCreation": "warn"
+    }
+  },
+  "format": {
+    "enabled": true
   }
 }

@@ -1,6 +1,6 @@
 name: Record README demos
 
-# Re-records docs/images/cli-demo.png and docs/images/lsp-demo.gif with a released binary and opens
+# Re-records docs/images/cli-demo.gif and docs/images/lsp-demo.gif with a released binary and opens
 # a pull request with them. Run it after a release.
 on:
   workflow_dispatch:
@@ -48,7 +48,7 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email 'github-actions[bot]@users.noreply.github.com'
           git switch -c "$branch"
-          git add docs/images/cli-demo.png docs/images/lsp-demo.gif
+          git add docs/images/cli-demo.gif docs/images/lsp-demo.gif
           git commit -m "docs: re-record the README demos with $VERSION"
           git push origin "$branch"
           gh pr create --base main --head "$branch" \

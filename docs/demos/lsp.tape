@@ -1,28 +1,37 @@
-# The editor GIF of the README: Neovim with the language server against the demo database.
+# The editor demo of the README: Neovim with the language server against the demo database.
 # Run through `just demos`, which sets up the database.
 Output "docs/images/lsp-demo.gif"
 
 Set Shell "bash"
 Set FontFamily "DejaVu Sans Mono"
 Set FontSize 16
-Set Width 1000
-Set Height 400
+Set Width 1360
+Set Height 600
 Set Padding 16
 Set Theme "Catppuccin Mocha"
-Set TypingSpeed 90ms
+Set TypingSpeed 80ms
 
 Hide
-Type "cd $PGLS_DEMO_WORKSPACE && clear && nvim --clean -n -i NONE -u $PGLS_DEMO_NVIM queries.sql"
+Type "cd $PGLS_DEMO_WORKSPACE && clear && nvim --clean -n -i NONE -u $PGLS_DEMO_NVIM orders.sql"
 Enter
-# The server starts and loads the schema.
-Sleep 4s
+# The server starts, loads the schema and runs plpgsql_check.
+Sleep 5s
 Show
 
-# A diagnostic from the database: the column doesn't exist.
-Sleep 2s
+# Semantic highlighting, parameter names as inlay hints, a type check error and a plpgsql_check
+# error in a function body.
+Sleep 3s
 
-# Fix it with a completion. Typing a letter doesn't open the menu, so ask for it.
-Type "fm"
+# Hover a function: the overload the call resolves to.
+Type "/order_total"
+Enter
+Type "K"
+Sleep 3s
+Escape
+
+# Fix the column with a completion. Typing a letter doesn't open the menu, so ask for it.
+Type "/emial"
+Enter
 Type "ciwem"
 Ctrl+X
 Ctrl+O
@@ -31,8 +40,16 @@ Enter
 Escape
 Sleep 1.5s
 
+# Format a statement.
+Type "15G"
+Sleep 1s
+Type "gqq"
+Sleep 2.5s
+
 # Complete a table and a column.
-Type "oselect * from "
+Type "Go"
+Enter
+Type "select * from "
 Sleep 1.2s
 Type "or"
 Sleep 1s
@@ -46,7 +63,10 @@ Type " = 'shipped';"
 Escape
 Sleep 1s
 
-# Hover a table.
-Type "Fo"
-Type "K"
+# Expand `*` into the columns with a code action.
+Type "0f*"
+Type "gra"
+Sleep 2.5s
+Type "1"
+Enter
 Sleep 3s

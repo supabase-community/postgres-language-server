@@ -182,7 +182,7 @@ serve-docs:
     uv sync
     uv run zensical serve
 
-# Records the README demos (docs/images/cli-demo.png, docs/images/lsp-demo.gif) with VHS against a
+# Records the README demos (docs/images/cli-demo.gif, docs/images/lsp-demo.gif) with VHS against a
 # throwaway Postgres on port 54329. Pass a binary to record it instead of a release build.
 demos bin="":
     #!/usr/bin/env bash
