@@ -193,7 +193,7 @@ impl LanguageServer for LSPServer {
         self.session.setup_capabilities().await;
 
         // Diagnostics are disabled by default, so update them after fetching workspace config
-        self.session.update_all_diagnostics().await;
+        self.session.send(Event::Refresh.into()).await;
     }
 
     #[tracing::instrument(level = "info", skip_all)]
@@ -293,7 +293,7 @@ impl LanguageServer for LSPServer {
         // ones of the removed folders.
         self.session.reload_workspace_settings().await;
         self.session.setup_capabilities().await;
-        self.session.update_all_diagnostics().await;
+        self.session.send(Event::Refresh.into()).await;
     }
 
     #[tracing::instrument(level = "trace", skip_all)]

@@ -50,6 +50,12 @@ pub(crate) struct SessionState {
     outbox: VecDeque<u32>,
     /// Whether a publish is on its way to the client, see [`Event::Sent`].
     sending: bool,
+    /// The check whether the database is reachable, see [`Effect::Probe`].
+    probe: Probe,
+    /// Whether diagnostics, inlay hints or semantic tokens were computed while the database was
+    /// unreachable, so without it. Once a probe finds it reachable, every document is checked
+    /// again (#1371).
+    checked_without_database: bool,
     debounce: DebounceDurations,
     encoding: PositionEncoding,
 }
@@ -68,6 +74,15 @@ struct Slot {
     /// The version and diagnostics the client gets next for the document, no version and none
     /// for the clear of a close. It is in the outbox exactly when it is `Some`.
     pending: Option<(Option<i32>, Vec<lsp::Diagnostic>)>,
+}
+
+/// At most one probe is in flight, and one more waits for it: a burst of publishes probes twice.
+#[derive(Clone, Hash)]
+enum Probe {
+    Idle,
+    InFlight,
+    /// The probe in flight is answered, then the database of this document is probed again.
+    Wanted(Uri),
 }
 
 #[derive(Clone, Copy)]
@@ -112,6 +127,14 @@ pub(crate) enum Event {
     },
     /// The publish of the last [`Effect::Send`] was written to the client.
     Sent,
+    /// The [`Effect::Probe`] in flight found the database reachable or not.
+    Probed {
+        reachable: bool,
+    },
+    /// A request of `uri` found the database unreachable, and answered without it.
+    AnsweredWithoutDatabase {
+        uri: Uri,
+    },
 }
 
 /// What a step asks the task to do.
@@ -127,8 +150,11 @@ pub(crate) enum Effect {
         version: Option<i32>,
         diagnostics: Vec<lsp::Diagnostic>,
     },
-    /// Checks whether the database is reachable, after diagnostics were published for `uri`.
+    /// Checks whether the database of `uri` is reachable, and sends [`Event::Probed`]. One is in
+    /// flight at a time.
     Probe { uri: Uri },
+    /// Asks the client to request inlay hints and semantic tokens again.
+    RefreshEditorFeatures,
 }
 
 /// A change of a document of the workspace.
@@ -240,6 +266,8 @@ impl SessionState {
             next_run: 0,
             outbox: VecDeque::new(),
             sending: false,
+            probe: Probe::Idle,
+            checked_without_database: false,
             debounce,
             encoding,
         }
@@ -319,11 +347,9 @@ impl SessionState {
                 }
             }
             Event::Refresh => {
-                for slot in 0..self.slots.len() {
-                    if self.slots.get(slot).is_some_and(|s| s.open) {
-                        self.start(slot as u32, DatabaseChecks::Run, effects);
-                    }
-                }
+                // A run that still finds the database unreachable is probed after it publishes.
+                self.checked_without_database = false;
+                self.refresh(effects);
             }
             Event::Analysed {
                 slot,
@@ -369,11 +395,33 @@ impl SessionState {
                     .collect();
                 let version = Some(s.doc.version);
                 self.publish(slot, (version, diagnostics), effects);
-                effects.push(Effect::Probe { uri });
+                // A run skips the checks against a database it can't reach, and only an edit, a
+                // save or a refresh would run them again. A failed connection is backed off, so
+                // the probe finds the database unreachable whenever the run did.
+                self.probe(uri, effects);
             }
             Event::Sent => {
                 self.sending = false;
                 self.kick(effects);
+            }
+            Event::Probed { reachable } => {
+                self.probe = match std::mem::replace(&mut self.probe, Probe::Idle) {
+                    Probe::Wanted(uri) => {
+                        effects.push(Effect::Probe { uri });
+                        Probe::InFlight
+                    }
+                    Probe::Idle | Probe::InFlight => Probe::Idle,
+                };
+                if !reachable {
+                    self.checked_without_database = true;
+                } else if std::mem::take(&mut self.checked_without_database) {
+                    self.refresh(effects);
+                }
+            }
+            Event::AnsweredWithoutDatabase { uri } => {
+                // The database may be back already, which a probe before this didn't know.
+                self.checked_without_database = true;
+                self.probe(uri, effects);
             }
         }
     }
@@ -437,6 +485,29 @@ impl SessionState {
             version,
             line_index: Arc::new(LineIndex::new(text)),
         }
+    }
+
+    /// Checks whether the database of `uri` is reachable, after the probe in flight if there is
+    /// one.
+    fn probe(&mut self, uri: Uri, effects: &mut Vec<Effect>) {
+        self.probe = match self.probe {
+            Probe::Idle => {
+                effects.push(Effect::Probe { uri });
+                Probe::InFlight
+            }
+            Probe::InFlight | Probe::Wanted(_) => Probe::Wanted(uri),
+        };
+    }
+
+    /// Runs every open document again, and asks the client to request inlay hints and semantic
+    /// tokens again, which may have changed too.
+    fn refresh(&mut self, effects: &mut Vec<Effect>) {
+        for slot in 0..self.slots.len() {
+            if self.slots.get(slot).is_some_and(|s| s.open) {
+                self.start(slot as u32, DatabaseChecks::Run, effects);
+            }
+        }
+        effects.push(Effect::RefreshEditorFeatures);
     }
 
     /// Starts a run of the document in `slot`, which replaces its current run.
@@ -539,6 +610,7 @@ impl SessionState {
         use std::hash::Hash;
         let rank = |ids: &[u64], id: u64| ids.binary_search(&id).ok();
         (self.sending, &self.free, &self.outbox).hash(state);
+        (&self.probe, self.checked_without_database).hash(state);
         for (index, s) in self.slots.iter().enumerate() {
             if self.free.contains(&(index as u32)) {
                 continue;
@@ -880,6 +952,44 @@ mod tests {
             })]
         ));
         assert_eq!(state.next_deadline(), None);
+    }
+
+    /// #1371: a document checked while the database was down is checked again once a probe finds
+    /// it back, and a burst of publishes probes at most twice.
+    #[test]
+    fn a_document_checked_without_the_database_is_checked_again() {
+        let probes = |effects: &[Effect]| {
+            effects
+                .iter()
+                .filter(|effect| matches!(effect, Effect::Probe { .. }))
+                .count()
+        };
+        let mut state = state();
+        let run = open(&mut state, 0);
+        assert_eq!(probes(&analysed(&mut state, run)), 1);
+        let refreshed = run_of(&step(&mut state, Event::Refresh));
+        assert_eq!(probes(&analysed(&mut state, refreshed)), 0);
+        assert_eq!(
+            probes(&step(&mut state, Event::Probed { reachable: false })),
+            1
+        );
+        let back = step(&mut state, Event::Probed { reachable: true });
+        assert!(matches!(
+            back.as_slice(),
+            [Effect::Analyse(_), Effect::RefreshEditorFeatures]
+        ));
+    }
+
+    /// A request that answered without the database after a probe found it back is probed, so
+    /// that its answer is refreshed.
+    #[test]
+    fn a_request_without_the_database_is_probed() {
+        let mut state = state();
+        open(&mut state, 0);
+        let answered = step(&mut state, Event::AnsweredWithoutDatabase { uri: uri() });
+        assert!(matches!(answered.as_slice(), [Effect::Probe { .. }]));
+        let back = step(&mut state, Event::Probed { reachable: true });
+        assert!(matches!(back.last(), Some(Effect::RefreshEditorFeatures)));
     }
 
     /// A closed document's slot is reused once its clear is sent.

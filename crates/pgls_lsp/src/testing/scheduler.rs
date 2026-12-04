@@ -15,7 +15,16 @@
 //! - a request whose document is still current at its end read the text the client had when it
 //!   sent it (I9), and converts what it read with the line index of that text (I10);
 //! - whenever the server has nothing left to do, the client shows what a fresh session and
-//!   workspace publish for its texts (I5).
+//!   workspace publish for its texts (I5);
+//! - #1371: a probe that finds the database reachable after a run didn't, or after the session's
+//!   task learned that a request didn't, comes with a refresh: every document is checked again
+//!   and the client requests inlay hints and semantic tokens again. Whenever the server has
+//!   nothing left to do and the last probe found the database, nothing is left to refresh.
+//!
+//! The database is not real: whether a run or request finds it is the choice of when it goes down
+//! or comes back. A run that doesn't find it backs the workspace off, so the probe after it
+//! doesn't find it either, as the workspace's backoff guarantees. A request's backoff may expire
+//! before the next probe, so a request doesn't.
 
 #![allow(
     clippy::unwrap_used,
@@ -44,7 +53,9 @@ use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use tower_lsp_server::ls_types::{self as lsp, PublishDiagnosticsParams, Uri};
 
 use super::Server;
-use super::simulation::{Action, ClientDocument, ClientText, DOCUMENTS, DocumentSlot, Session};
+use super::simulation::{
+    Action, ClientDocument, ClientText, DOCUMENTS, DatabaseFault, DocumentSlot, Session,
+};
 use crate::documents::Document;
 use crate::session::{DebounceDurations, document_path};
 use crate::session_state::{Analyse, Effect, Event, SessionState, Write};
@@ -69,13 +80,15 @@ const STATES_MAX: usize = 16_000_000;
 const RANDOM_STEPS_MAX: usize = 10_000;
 
 /// What the client of the exhaustive exploration does at most: open the document `opens` times,
-/// change it up to `version`, change the configuration once, and send one request.
+/// change it up to `version`, change the configuration once, and send one request. With
+/// `database`, the database is down at first and comes back once.
 #[derive(Clone, Copy, Debug)]
 struct Bounds {
     opens: u32,
     version: i32,
     configure: bool,
     request: bool,
+    database: bool,
 }
 
 /// What the client sent that the session's task hasn't handled yet.
@@ -105,6 +118,10 @@ enum Message {
     IsCurrent {
         request: usize,
     },
+    /// A request of `doc` answered without the database.
+    AnsweredWithoutDatabase {
+        doc: usize,
+    },
 }
 
 /// One thing that can happen next.
@@ -125,6 +142,10 @@ enum Choice {
     Publish(usize),
     /// The clock advances to the core's next deadline, and the timer fires.
     AdvanceTo,
+    /// The database comes back.
+    DatabaseUp,
+    /// The probe in flight finds the database reachable or not.
+    Probed,
     /// A request reads the workspace, and asks whether its document is still current before it
     /// converts what it read.
     Read(usize),
@@ -309,7 +330,7 @@ impl Workspaces {
                 Effect::Send { diagnostics, .. } => {
                     published = Some(ClientDocument::sorted(&diagnostics));
                 }
-                Effect::Probe { .. } => {}
+                Effect::Probe { .. } | Effect::RefreshEditorFeatures => {}
             }
         }
         let diagnostics = published.expect("a fresh session publishes");
@@ -335,6 +356,21 @@ struct World {
     handled_opens: Vec<u32>,
     /// The simulated time since the session started.
     now: Duration,
+    /// Whether the database is reachable.
+    database: bool,
+    /// Whether a run didn't find the database since the last probe, which then doesn't find it
+    /// either.
+    backoff: bool,
+    /// Whether a probe is in flight.
+    probing: bool,
+    /// Whether a probe finds the database as soon as it starts: when the database can't go
+    /// down, the order of the probes only multiplies the states.
+    probes_at_once: bool,
+    /// Whether a run didn't find the database, or the task learned that a request didn't, since
+    /// the last refresh.
+    without_database: bool,
+    /// Whether the last probe found the database.
+    probed: bool,
     /// The requests sent, `None` once answered.
     requests: Vec<Option<Request>>,
     /// The choices so far, for the report of a failure.
@@ -354,6 +390,12 @@ impl World {
             client: vec![DocumentSlot::default(); documents],
             handled_opens: vec![0; documents],
             now: Duration::ZERO,
+            database: true,
+            backoff: false,
+            probing: false,
+            probes_at_once: false,
+            without_database: false,
+            probed: false,
             requests: Vec::new(),
             trace: Vec::new(),
         }
@@ -407,6 +449,8 @@ impl World {
             }
         }
         (&self.workspace, self.linter, self.configured).hash(&mut state);
+        (self.database, self.backoff, self.probing).hash(&mut state);
+        (self.without_database, self.probed).hash(&mut state);
         (&self.client, &self.handled_opens).hash(&mut state);
         state.finish()
     }
@@ -426,6 +470,9 @@ impl World {
         choices.extend((0..self.in_flight.len()).map(Choice::Publish));
         if self.core.next_deadline().is_some() {
             choices.push(Choice::AdvanceTo);
+        }
+        if self.probing {
+            choices.push(Choice::Probed);
         }
         for (index, request) in self.requests.iter().enumerate() {
             let Some(request) = request else {
@@ -459,6 +506,9 @@ impl World {
         }
         if bounds.configure && !self.configured {
             choices.push(Choice::Config);
+        }
+        if !self.database {
+            choices.push(Choice::DatabaseUp);
         }
         choices
     }
@@ -537,6 +587,9 @@ impl World {
                 self.deliver(message, workspaces);
             }
             Choice::Execute(index) => {
+                // What the database adds to the diagnostics isn't simulated.
+                self.backoff |= !self.reaches_database();
+                self.without_database |= self.backoff;
                 let analyse = &self.runs[index].0;
                 let doc = workspaces.doc(&analyse.uri);
                 let result = match &workspaces.live {
@@ -585,16 +638,42 @@ impl World {
                 self.now = self.core.next_deadline().unwrap();
                 self.step(Event::Timer, workspaces);
             }
+            Choice::DatabaseUp => self.database = true,
+            Choice::Probed => {
+                self.probing = false;
+                let reachable = self.database && !std::mem::take(&mut self.backoff);
+                self.probed = reachable;
+                self.step(Event::Probed { reachable }, workspaces);
+                self.check_refreshed();
+            }
             Choice::Read(index) => {
                 let request = self.requests[index].as_mut().unwrap();
+                let doc = request.doc;
                 request.read = Some(
                     self.workspace[request.doc]
                         .as_ref()
                         .map(|(_, text)| text.clone()),
                 );
+                if !self.reaches_database() {
+                    self.send(Message::AnsweredWithoutDatabase { doc });
+                }
                 self.send(Message::IsCurrent { request: index });
             }
         }
+    }
+
+    /// Whether a run or request finds the database now.
+    fn reaches_database(&self) -> bool {
+        self.database && !self.backoff
+    }
+
+    /// #1371: once a probe found the database, nothing checked without it is left, unless a run
+    /// didn't find it since, whose probe won't either.
+    fn check_refreshed(&self) {
+        assert!(
+            !(self.probed && !self.backoff && self.without_database),
+            "#1371: the database is back, but what was checked without it isn't again"
+        );
     }
 
     /// The task handles `message`.
@@ -617,6 +696,10 @@ impl World {
             Message::Save { doc } => Event::DidSave { uri: uri(doc) },
             Message::Close { doc } => Event::DidClose { uri: uri(doc) },
             Message::Refresh => Event::Refresh,
+            Message::AnsweredWithoutDatabase { doc } => {
+                self.without_database = true;
+                Event::AnsweredWithoutDatabase { uri: uri(doc) }
+            }
             Message::Snapshot { request } => {
                 let request = self.requests[request].as_mut().unwrap();
                 let snapshot = self.core.snapshot(&uri(request.doc));
@@ -678,8 +761,16 @@ impl World {
                         diagnostics,
                     });
                 }
-                Effect::Probe { .. } => {}
+                Effect::Probe { .. } => {
+                    assert!(!self.probing, "a probe started while another was in flight");
+                    self.probing = true;
+                }
+                Effect::RefreshEditorFeatures => self.without_database = false,
             }
+        }
+        if self.probing && self.probes_at_once {
+            self.probing = false;
+            self.step(Event::Probed { reachable: true }, workspaces);
         }
         for (doc, uri) in workspaces.uris.iter().enumerate() {
             let snapshot = self.core.snapshot(uri).map(|doc| doc.version);
@@ -725,12 +816,14 @@ impl World {
             && self.runs.is_empty()
             && self.in_flight.is_empty()
             && self.core.next_deadline().is_none()
+            && !self.probing
             && self.requests.iter().all(Option::is_none)
     }
 
     /// I5: the client shows what a fresh workspace finds for its texts, and the clear of every
     /// time a closed document was open.
     fn check_converged(&mut self, workspaces: &mut Workspaces) {
+        self.check_refreshed();
         for (doc, slot) in self.client.iter().enumerate() {
             let expected = slot
                 .open()
@@ -747,7 +840,9 @@ impl World {
     /// `max_version`, one configuration change and one request. Returns the states visited.
     fn explore(bounds: Bounds) -> usize {
         let mut workspaces = Workspaces::new(1, false);
-        let world = World::new(1);
+        let mut world = World::new(1);
+        world.database = !bounds.database;
+        world.probes_at_once = !bounds.database;
         let mut seen = FxHashSet::from_iter([world.fingerprint()]);
         let mut stack = vec![world];
         while let Some(mut world) = stack.pop() {
@@ -783,7 +878,7 @@ impl World {
     fn run_random(seed: u64) {
         let mut random = SplitMix64(seed);
         let bytes: Vec<u8> = (0..1024).map(|_| random.next() as u8).collect();
-        let session = Session::generate(&mut Unstructured::new(&bytes), false).unwrap();
+        let session = Session::generate(&mut Unstructured::new(&bytes), true).unwrap();
         let mut workspaces = Workspaces::new(DOCUMENTS, true);
         let mut world = World::new(DOCUMENTS);
         let mut actions = session.actions.into_iter();
@@ -858,6 +953,7 @@ impl World {
                 }
             }
             Action::SetLinter { enabled } => self.configure(enabled, workspaces),
+            Action::SetDatabase(fault) => self.database = matches!(fault, DatabaseFault::None),
             Action::ReloadConfiguration => self.send(Message::Refresh),
             _ => {}
         }
@@ -902,6 +998,7 @@ mod tests {
             version: 2,
             configure: true,
             request: false,
+            database: false,
         });
     }
 
@@ -913,6 +1010,19 @@ mod tests {
             version: 2,
             configure: false,
             request: true,
+            database: false,
+        });
+    }
+
+    /// #1371: a request, and the database, which is down at first and comes back.
+    #[test]
+    fn every_order_of_a_session_whose_database_comes_back() {
+        explore(Bounds {
+            opens: 1,
+            version: 2,
+            configure: false,
+            request: true,
+            database: true,
         });
     }
 
@@ -925,6 +1035,7 @@ mod tests {
             version: 2,
             configure: true,
             request: true,
+            database: false,
         });
     }
 
