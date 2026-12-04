@@ -32,6 +32,11 @@ const EMBEDDED_QUERY: &[SyntaxKind] = &[
     SyntaxKind::INSTEAD_KW,
 ];
 
+/// The most parts of a qualified name, `catalog.schema.table`; Postgres rejects more.
+///
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L19372
+const QUALIFIED_NAME_PARTS_MAX: usize = 3;
+
 /// A privilege of `GRANT` or `REVOKE`, e.g. `GRANT INSERT, UPDATE`.
 const PRIVILEGE: &[SyntaxKind] = &[
     SyntaxKind::GRANT_KW,
@@ -265,42 +270,81 @@ impl Splitter<'_> {
     /// in, e.g. `CREATE SCHEMA s CREATE TABLE t (...) CREATE VIEW ...`, which psql sends as one
     /// statement, up to the `;`. The elements are tables, indexes, sequences, triggers and views,
     /// so any other `CREATE` starts a statement, e.g. the second one of `CREATE SCHEMA a CREATE
-    /// SCHEMA b`. The end of the text counts as an element, so a half-written one stays in the
-    /// schema. Looks at most three tokens ahead.
+    /// SCHEMA b`, and so does a `CREATE TABLE ... AS`, see [`Splitter::at_create_table_as`]. The
+    /// end of the text counts as an element, so a half-written one stays in the schema. Looks at
+    /// most 16 tokens ahead.
     ///
     /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L1587
     fn at_schema_element(&self) -> bool {
         // `CREATE OR REPLACE` comes before a view or a trigger.
         // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11300
         // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L6015
-        let next = match self.nth(1) {
-            SyntaxKind::OR_KW if self.nth(2) == SyntaxKind::REPLACE_KW => self.nth(3),
-            next => next,
-        };
-        matches!(
-            next,
-            // `OptTemp`, before a table, sequence or view.
-            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L3749
-            SyntaxKind::TEMPORARY_KW
-                | SyntaxKind::TEMP_KW
-                | SyntaxKind::LOCAL_KW
-                | SyntaxKind::GLOBAL_KW
-                | SyntaxKind::UNLOGGED_KW
-                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L3612
-                | SyntaxKind::TABLE_KW
-                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8195
-                | SyntaxKind::UNIQUE_KW
-                | SyntaxKind::INDEX_KW
-                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L4946
-                | SyntaxKind::SEQUENCE_KW
-                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L6014
-                | SyntaxKind::CONSTRAINT_KW
-                | SyntaxKind::TRIGGER_KW
-                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11286
-                | SyntaxKind::RECURSIVE_KW
-                | SyntaxKind::VIEW_KW
-                | SyntaxKind::EOF
-        )
+        let mut n = 1;
+        if self.nth(1) == SyntaxKind::OR_KW && self.nth(2) == SyntaxKind::REPLACE_KW {
+            n = 3;
+        }
+        // `OptTemp`, before a table, sequence or view.
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L3749
+        if matches!(self.nth(n), SyntaxKind::LOCAL_KW | SyntaxKind::GLOBAL_KW) {
+            n += 1;
+        }
+        if matches!(
+            self.nth(n),
+            SyntaxKind::TEMPORARY_KW | SyntaxKind::TEMP_KW | SyntaxKind::UNLOGGED_KW
+        ) {
+            n += 1;
+        }
+        match self.nth(n) {
+            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L3612
+            SyntaxKind::TABLE_KW => !self.at_create_table_as(n + 1),
+            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8195
+            SyntaxKind::UNIQUE_KW
+            | SyntaxKind::INDEX_KW
+            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L4946
+            | SyntaxKind::SEQUENCE_KW
+            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L6014
+            | SyntaxKind::CONSTRAINT_KW
+            | SyntaxKind::TRIGGER_KW
+            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11286
+            | SyntaxKind::RECURSIVE_KW
+            | SyntaxKind::VIEW_KW
+            | SyntaxKind::EOF => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the `CREATE ... TABLE` whose name is the `n`th token ahead creates a table from a
+    /// query, `CREATE TABLE [IF NOT EXISTS] t [(a, b)] [USING ...] [WITH ...] ... AS ...`, rather
+    /// than `CREATE TABLE [IF NOT EXISTS] t (...)`, `t OF type` or `t PARTITION OF parent`. Of
+    /// the parentheses after the name, only the column list of a `CREATE TABLE ... AS` has a
+    /// `,` or `)` after its first name; a column definition has a type there. The end of the
+    /// text counts as no query. Looks at most up to the `n + 10`th token.
+    ///
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L4806
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L4837
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L4416
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L3814
+    fn at_create_table_as(&self, mut n: usize) -> bool {
+        if self.nth(n) == SyntaxKind::IF_KW && self.nth(n + 1) == SyntaxKind::NOT_KW {
+            n += 3;
+        }
+        // The `qualified_name`, of at most `catalog.schema.table`.
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17309
+        n += 1;
+        for _ in 1..QUALIFIED_NAME_PARTS_MAX {
+            if self.nth(n) != SyntaxKind::DOT {
+                break;
+            }
+            n += 2;
+        }
+        match self.nth(n) {
+            SyntaxKind::L_PAREN => {
+                is_col_id(self.nth(n + 1))
+                    && matches!(self.nth(n + 2), SyntaxKind::COMMA | SyntaxKind::R_PAREN)
+            }
+            SyntaxKind::OF_KW | SyntaxKind::PARTITION_KW | SyntaxKind::EOF => false,
+            _ => true,
+        }
     }
 
     /// Whether the `WITH` at the current token starts common table expressions, rather than
