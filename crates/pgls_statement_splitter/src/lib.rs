@@ -232,8 +232,10 @@ pub fn split_edited(old: &str, previous: &SplitResult, new: &str) -> SplitResult
 /// 2. Pick the region: the statements of `previous` that the change touches, plus
 ///    [`EDIT_CONTEXT_STATEMENTS`] on each side and the rest of the ranges of the first pass they
 ///    were cut out of, and split that part of `new` alone.
-/// 3. Check that the context statements come out of the region as before. If they don't, the
-///    change reaches beyond the region, or the region's start isn't a statement start.
+/// 3. Check that the context statements come out of the region as before, and the ones after
+///    the change cut out of a longer range of the first pass as before. If they don't, the
+///    change reaches beyond the region, the region's start isn't a statement start, or the first
+///    pass looks past the region's end.
 /// 4. Put the result together: `previous` before the region, the region, and `previous` after
 ///    the region, shifted by the change in length. The errors are combined the same way.
 fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitResult> {
@@ -400,6 +402,18 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
             .map(|range| shift(*range))
             .collect::<Option<Vec<_>>>()?;
         if region_ranges.get(region_ranges.len() - after_count..) != Some(expected.as_slice()) {
+            return None;
+        }
+        // They have to be cut out of a longer range of the first pass as before, too: the first
+        // pass looks a few tokens past the end of the region, where `with` at the end of the
+        // text starts a CTE but `with alter` doesn't, so it can cut a range at the last `with`
+        // of the region that the whole text keeps whole.
+        let recovered_in_region = region
+            .ranges
+            .get(region.ranges.len() - after_count..)?
+            .iter()
+            .map(|range| region.is_recovered(range.start()));
+        if !recovered_in_region.eq((after..last).map(recovered)) {
             return None;
         }
     }
@@ -707,6 +721,16 @@ mod tests {
         // explain is an unreserved keyword and remains usable as an identifier
         Tester::from("SELECT explain FROM contact;")
             .expect_statements(vec!["SELECT explain FROM contact;"]);
+
+        // A query in parentheses rather than the options, so the `select` after it starts a
+        // statement.
+        Tester::from("explain(SELECT)select").expect_statements(vec!["explain(SELECT)", "select"]);
+        Tester::from("explain ((select 1)) select 2")
+            .expect_statements(vec!["explain ((select 1))", "select 2"]);
+        Tester::from("explain (values (1)) select 2")
+            .expect_statements(vec!["explain (values (1))", "select 2"]);
+        Tester::from("explain (select 1) union select 2")
+            .expect_statements(vec!["explain (select 1) union select 2"]);
     }
 
     #[test]
@@ -1896,14 +1920,16 @@ VALUES
             .assert_no_errors();
     }
 
-    /// An `insert` after an operator is a column, not an `INSERT INTO` whose query the `select`
-    /// after it would be: the `select` starts a statement. Found by the `splitter_vs_parser` fuzz
-    /// target.
+    /// An `insert` after an operator or a `,` is a column, not an `INSERT INTO` whose query the
+    /// `select` after it would be: the `select` starts a statement. Found by the
+    /// `splitter_vs_parser` fuzz target.
     #[test]
     fn select_after_an_insert_that_is_an_operand() {
         for (first, next) in [
             ("SELECT-insert into x", "select"),
             ("SeLECT g%insert into t", "select"),
+            ("select a,insert into f", "select"),
+            ("INSERT INTO tbl SELECT 1, 2, \nINSERT INTO tbl", "SELECT 1"),
         ] {
             Tester::from(format!("{first}\n{next}").as_str())
                 .expect_statements(vec![first, next])
@@ -2283,6 +2309,23 @@ VALUES
         ]);
     }
 
+    /// A statement keyword after the `ALL` or `DISTINCT` of a set operation continues the
+    /// statement without a parse, so the statement's parses are left for the keyword after a
+    /// finished one. Found by the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn statement_keyword_after_set_operations() {
+        for first in [
+            "SELECT UNION SELECT UNION SELECT UNION SELECT UNION SELECT ALL",
+            "SELECT UNION ALL SELECT UNION ALL SELECT UNION ALL SELECT UNION ALL SELECT ALL",
+            "SELECT 1 INTERSECT DISTINCT SELECT 2 EXCEPT ALL SELECT 3 UNION DISTINCT SELECT 4 \
+             UNION ALL SELECT x.union all",
+        ] {
+            Tester::from(format!("{first} SELECT").as_str())
+                .expect_statements(vec![first, "SELECT"])
+                .assert_no_errors();
+        }
+    }
+
     /// `BEGIN` before a statement keyword is a transaction that misses its `;`.
     #[test]
     fn begin_without_semicolon() {
@@ -2291,6 +2334,15 @@ VALUES
                 .expect_statements(vec!["BEGIN", next])
                 .assert_no_errors();
         }
+    }
+
+    /// Outside `BEGIN ATOMIC`, `begin` is a name, so it opens no block up to an `END`.
+    #[test]
+    fn begin_as_a_name() {
+        Tester::from("SELECT begin i SELECT").expect_statements(vec!["SELECT begin i", "SELECT"]);
+        Tester::from("SELECT begin FROM t;\nSELECT 1;")
+            .expect_statements(vec!["SELECT begin FROM t;", "SELECT 1;"])
+            .assert_no_errors();
     }
 
     #[test]
@@ -2545,6 +2597,17 @@ VALUES
             let previous = split(old);
             assert_eq!(split_edited(old, &previous, new), split(new), "{new}");
         }
+    }
+
+    /// The first pass of the region looks past its end: `with` at the end of the text starts a
+    /// CTE, so it cuts `with` off `select-select with`, which the whole text keeps in one range
+    /// before `alter table`. `with` is cut out of that range by the recovery.
+    #[test]
+    fn split_edited_keeps_the_ranges_of_the_first_pass_at_the_end_of_the_region() {
+        let old = "-select\nwith s()select-select with\nalter table";
+        let new = "-select\nwith\rs()select-select with\nalter table";
+        let previous = split(old);
+        assert_eq!(split_edited(old, &previous, new), split(new));
     }
 
     #[test]

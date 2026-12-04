@@ -46,7 +46,8 @@ pub(super) fn emit_copy_stmt(e: &mut EventEmitter, n: &CopyStmt) {
         e.space();
     }
 
-    if !n.filename.is_empty() {
+    // `PROGRAM` takes a command, which may be `''`.
+    if n.is_program || !n.filename.is_empty() {
         emit_single_quoted_str(e, &n.filename);
     } else {
         emit_keyword(e, "STDOUT");
