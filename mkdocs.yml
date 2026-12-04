@@ -60,10 +60,7 @@ nav:
   - Reference:
       - CLI Commands: reference/cli.md
       - Linter Rules: reference/rules.md
-      - Linter Rule Sources: reference/rule_sources.md
       - Database Linter Rules: reference/database_rules.md
-      - Database Linter Rule Sources: reference/database_rule_sources.md
-      - Related Work: reference/related_work.md
       - Environment Variables: reference/env_variables.md
       - Editor Integration API: reference/editor_integration.md
       - Upgrading to 0.27: guides/upgrading_to_0_27.md
@@ -78,6 +75,9 @@ plugins:
   - redirects:
       # Database rule pages moved out of the linter rules folder in 0.27.
       redirect_maps:
+        reference/rule_sources.md: reference/rules.md
+        reference/database_rule_sources.md: reference/database_rules.md
+        reference/related_work.md: reference/rules.md
         manual_installation.md: installation.md
         reference/rules/auth-rls-initplan.md: reference/database-rules/auth-rls-initplan.md
         reference/rules/auth-users-exposed.md: reference/database-rules/auth-users-exposed.md

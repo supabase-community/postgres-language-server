@@ -55,8 +55,8 @@ fn generate_group(
         writeln!(content)?;
         writeln!(content)?;
     }
-    writeln!(content, "| Rule | Description |")?;
-    writeln!(content, "| --- | --- |")?;
+    writeln!(content, "| Rule | Description | Source |")?;
+    writeln!(content, "| --- | --- | --- |")?;
 
     for (rule_name, rule_metadata) in rules {
         let dashed_rule = rule_name.to_case(Case::Kebab);
@@ -77,9 +77,22 @@ fn generate_group(
 
         let summary = generate_rule_summary(rule_metadata.docs)?;
 
+        let sources = rule_metadata
+            .sources
+            .iter()
+            .map(|source| {
+                format!(
+                    "[{}]({})",
+                    source.to_namespaced_rule_name(),
+                    source.to_rule_url()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+
         write!(
             content,
-            "| [{rule_name}](./rules/{dashed_rule}.md){markers} | {summary} |"
+            "| [{rule_name}](./rules/{dashed_rule}.md){markers} | {summary} | {sources} |"
         )?;
 
         writeln!(content)?;
