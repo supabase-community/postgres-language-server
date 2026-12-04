@@ -9,8 +9,8 @@ use pgls_text_size::TextSize;
 /// The characters that start or end a token differently in the scanner: quotes, comments,
 /// parameters, string prefixes, numbers, line endings.
 const CHARACTERS: &[&str] = &[
-    "$", "'", "\"", "/", "*", "-", "\\", ":", "@", "e", "E", "U", "&", ";", ".", "0", "x", "\n",
-    "\r", " ", "a",
+    "$", "'", "\"", "/", "*", "-", "\\", ":", "@", "e", "E", "U", "&", "n", ";", ".", "0", "x",
+    "\n", "\r", " ", "a",
 ];
 
 /// Dollar quotes and their tags, which run longer.

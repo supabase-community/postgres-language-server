@@ -9,7 +9,7 @@ call app.hover_proc(1, 'x')
 ```
 
 # Hover Results
-### `app` - owned by postgres  
+**`app` - owned by postgres**  
 ```plain  
   
 ```  

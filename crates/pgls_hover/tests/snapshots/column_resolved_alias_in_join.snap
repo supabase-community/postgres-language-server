@@ -10,7 +10,7 @@ select o.name from hover_users u join hover_orgs o on o.id = u.id
 ```
 
 # Hover Results
-### `public.hover_orgs.name`  
+**`public.hover_orgs.name`**  
 ```plain  
 text - nullable
   

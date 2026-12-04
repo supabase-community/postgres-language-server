@@ -2,9 +2,176 @@
 source: crates/pgls_postgres_regress/tests/splitter.rs
 expression: report
 ---
-REL_15_19: 42185 recorded statements, 1 differences
+REL_15_19: 42185 recorded statements, 3 differences
+
+psql.sql:1382:1:
+  recorded 1382:1-1514:26 BEGIN \; SELECT 8 AS eight \; SELECT 9/0 AS nine \; ROLLBACK \; SELECT 10 AS ten…
+  splitter 1382:1-1382:9 BEGIN \;
+  splitter 1382:10-1382:30 SELECT 8 AS eight \;
+  splitter 1382:31-1382:52 SELECT 9/0 AS nine \;
+  splitter 1382:53-1382:64 ROLLBACK \;
+  splitter 1382:65-1382:83 SELECT 10 AS ten ;
+  splitter 1384:1-1384:10 ROLLBACK;
+  splitter 1388:1-1388:26 SELECT 'ok' AS "begin" \;
+  splitter 1389:1-1389:36 CREATE TABLE psql_comics(s TEXT) \;
+  splitter 1390:1-1390:57 INSERT INTO psql_comics VALUES ('Calvin'), ('hobbes') \;
+  splitter 1391:1-1391:31 COPY psql_comics FROM STDIN \;
+  splitter 1403:1-1403:19 SELECT 1 AS one \;
+  splitter 1403:20-1403:41 SELECT warn('1.5') \;
+  splitter 1403:42-1403:59 SELECT 2 AS two ;
+  splitter 1406:1-1406:26 DROP FUNCTION warn(TEXT);
+  splitter 1410:1-1410:4 foo
+  splitter 1412:1-1412:4 bar
+  splitter 1424:1-1424:28 CREATE TABLE foo(s TEXT) \;
+  splitter 1425:1-1425:10 ROLLBACK;
+  splitter 1427:1-1427:28 CREATE TABLE foo(s TEXT) \;
+  splitter 1428:1-1428:50 INSERT INTO foo(s) VALUES ('hello'), ('world') \;
+  splitter 1429:1-1429:8 COMMIT;
+  splitter 1431:1-1431:18 DROP TABLE foo \;
+  splitter 1432:1-1432:10 ROLLBACK;
+  splitter 1435:1-1435:32 SELECT * FROM foo ORDER BY 1 \;
+  splitter 1436:1-1436:18 DROP TABLE foo \;
+  splitter 1437:1-1437:8 COMMIT;
+  splitter 1443:1-1443:9 BEGIN \;
+  splitter 1444:1-1444:28 CREATE TABLE foo(s TEXT) \;
+  splitter 1445:1-1445:50 INSERT INTO foo(s) VALUES ('hello'), ('world') \;
+  splitter 1446:1-1446:8 COMMIT;
+  splitter 1448:1-1448:9 BEGIN \;
+  splitter 1449:1-1449:18 DROP TABLE foo \;
+  splitter 1450:1-1450:12 ROLLBACK \;
+  splitter 1453:1-1453:32 SELECT * FROM foo ORDER BY 1 \;
+  splitter 1454:1-1454:16 DROP TABLE foo;
+  splitter 1459:1-1463:21 CREATE FUNCTION psql_error(msg TEXT) RETURNS BOOLEAN AS $$ BEGIN RAISE EXCEPTION…
+  splitter 1469:1-1469:7 BEGIN;
+  splitter 1470:1-1470:34 CREATE TABLE bla(s NO_SUCH_TYPE);
+  splitter 1471:1-1471:26 CREATE TABLE bla(s TEXT);
+  splitter 1472:1-1472:28 SELECT psql_error('oops!');
+  splitter 1473:1-1473:47 INSERT INTO bla VALUES ('Calvin'), ('Hobbes');
+  splitter 1474:1-1474:8 COMMIT;
+  splitter 1476:1-1476:30 SELECT * FROM bla ORDER BY 1;
+  splitter 1478:1-1478:7 BEGIN;
+  splitter 1479:1-1479:34 INSERT INTO bla VALUES ('Susie');
+  splitter 1481:1-1481:38 INSERT INTO bla VALUES ('Rosalyn') \;
+  splitter 1482:1-1482:33 SELECT 'before error' AS show \;
+  splitter 1483:3-1483:32 SELECT psql_error('boum!') \;
+  splitter 1484:3-1484:34 SELECT 'after error' AS noshow;
+  splitter 1485:1-1485:37 INSERT INTO bla(s) VALUES ('Moe') \;
+  splitter 1486:3-1486:29 SELECT psql_error('bam!');
+  splitter 1487:1-1487:42 INSERT INTO bla VALUES ('Miss Wormwood');
+  splitter 1488:1-1488:8 COMMIT;
+  splitter 1489:1-1489:30 SELECT * FROM bla ORDER BY 1;
+  splitter 1496:1-1496:32 INSERT INTO bla VALUES ('Dad');
+  splitter 1497:1-1497:27 SELECT psql_error('bad!');
+  splitter 1499:1-1499:34 INSERT INTO bla VALUES ('Mum') \;
+  splitter 1500:1-1501:28 SELECT COUNT(*) AS "#mum" FROM bla WHERE s = 'Mum' \;
+  splitter 1502:1-1502:27 SELECT psql_error('bad!');
+  splitter 1503:1-1503:8 COMMIT;
+  splitter 1505:1-1506:28 SELECT COUNT(*) AS "#mum" FROM bla WHERE s = 'Mum' \;
+  splitter 1507:1-1507:30 SELECT * FROM bla ORDER BY 1;
+  splitter 1513:1-1513:16 DROP TABLE bla;
+  splitter 1514:1-1514:26 DROP FUNCTION psql_error;
 
 rules.sql:185:1:
   recorded 185:1-185:16 ** Remember the
   recorded 185:17-187:54 delete rule on rtest_v1: It says ** DO INSTEAD DELETE FROM rtest_t1 WHERE a = ol…
   splitter 185:1-187:54 ** Remember the delete rule on rtest_v1: It says ** DO INSTEAD DELETE FROM rtest…
+
+transactions.sql:532:1:
+  recorded 532:1-615:15 begin\; insert into i_table values(3)\; commit; rollback; -- we are not in a tra…
+  splitter 532:1-532:8 begin\;
+  splitter 532:9-532:40 insert into i_table values(3)\;
+  splitter 532:41-532:48 commit;
+  splitter 533:1-533:10 rollback;
+  splitter 534:1-534:8 begin\;
+  splitter 534:9-534:40 insert into i_table values(4)\;
+  splitter 534:41-534:50 rollback;
+  splitter 535:1-535:10 rollback;
+  splitter 539:1-539:11 select 1\;
+  splitter 539:12-539:19 begin\;
+  splitter 539:20-539:50 insert into i_table values(5);
+  splitter 540:1-540:8 commit;
+  splitter 541:1-541:11 select 1\;
+  splitter 541:12-541:19 begin\;
+  splitter 541:20-541:50 insert into i_table values(6);
+  splitter 542:1-542:10 rollback;
+  splitter 545:1-545:32 insert into i_table values(7)\;
+  splitter 545:33-545:41 commit\;
+  splitter 545:42-545:73 insert into i_table values(8)\;
+  splitter 545:74-545:85 select 1/0;
+  splitter 547:1-547:32 insert into i_table values(9)\;
+  splitter 547:33-547:43 rollback\;
+  splitter 547:44-547:53 select 2;
+  splitter 549:1-549:23 select * from i_table;
+  splitter 551:1-551:10 rollback;
+  splitter 554:1-554:11 SELECT 1\;
+  splitter 554:12-554:19 VACUUM;
+  splitter 555:1-555:11 SELECT 1\;
+  splitter 555:12-555:20 COMMIT\;
+  splitter 555:21-555:28 VACUUM;
+  splitter 558:1-558:11 SELECT 1\;
+  splitter 558:12-558:25 SAVEPOINT sp;
+  splitter 559:1-559:11 SELECT 1\;
+  splitter 559:12-559:20 COMMIT\;
+  splitter 559:21-559:34 SAVEPOINT sp;
+  splitter 560:1-560:27 ROLLBACK TO SAVEPOINT sp\;
+  splitter 560:28-560:37 SELECT 2;
+  splitter 561:1-561:11 SELECT 2\;
+  splitter 561:12-561:34 RELEASE SAVEPOINT sp\;
+  splitter 561:35-561:44 SELECT 3;
+  splitter 564:1-564:11 SELECT 1\;
+  splitter 564:12-564:19 BEGIN\;
+  splitter 564:20-564:34 SAVEPOINT sp\;
+  splitter 564:35-564:61 ROLLBACK TO SAVEPOINT sp\;
+  splitter 564:62-564:69 COMMIT;
+  splitter 569:1-569:28 SET TRANSACTION READ ONLY\;
+  splitter 569:29-569:46 COMMIT AND CHAIN;
+  splitter 570:1-570:28 SHOW transaction_read_only;
+  splitter 572:1-572:28 SET TRANSACTION READ ONLY\;
+  splitter 572:29-572:48 ROLLBACK AND CHAIN;
+  splitter 573:1-573:28 SHOW transaction_read_only;
+  splitter 575:1-575:32 CREATE TABLE trans_abc (a int);
+  splitter 578:1-578:35 INSERT INTO trans_abc VALUES (7)\;
+  splitter 578:36-578:44 COMMIT\;
+  splitter 578:45-578:79 INSERT INTO trans_abc VALUES (8)\;
+  splitter 578:80-578:97 COMMIT AND CHAIN;
+  splitter 579:1-579:35 INSERT INTO trans_abc VALUES (9)\;
+  splitter 579:36-579:46 ROLLBACK\;
+  splitter 579:47-579:82 INSERT INTO trans_abc VALUES (10)\;
+  splitter 579:83-579:102 ROLLBACK AND CHAIN;
+  splitter 582:1-582:36 INSERT INTO trans_abc VALUES (11)\;
+  splitter 582:37-582:55 COMMIT AND CHAIN\;
+  splitter 582:56-582:91 INSERT INTO trans_abc VALUES (12)\;
+  splitter 582:92-582:99 COMMIT;
+  splitter 583:1-583:36 INSERT INTO trans_abc VALUES (13)\;
+  splitter 583:37-583:57 ROLLBACK AND CHAIN\;
+  splitter 583:58-583:93 INSERT INTO trans_abc VALUES (14)\;
+  splitter 583:94-583:103 ROLLBACK;
+  splitter 586:1-586:52 START TRANSACTION ISOLATION LEVEL REPEATABLE READ\;
+  splitter 586:53-586:88 INSERT INTO trans_abc VALUES (15)\;
+  splitter 586:89-586:106 COMMIT AND CHAIN;
+  splitter 587:1-587:28 SHOW transaction_isolation;
+  splitter 588:1-588:8 COMMIT;
+  splitter 590:1-590:52 START TRANSACTION ISOLATION LEVEL REPEATABLE READ\;
+  splitter 590:53-590:88 INSERT INTO trans_abc VALUES (16)\;
+  splitter 590:89-590:108 ROLLBACK AND CHAIN;
+  splitter 591:1-591:28 SHOW transaction_isolation;
+  splitter 592:1-592:10 ROLLBACK;
+  splitter 594:1-594:54 SET default_transaction_isolation = 'read committed';
+  splitter 597:1-597:52 START TRANSACTION ISOLATION LEVEL REPEATABLE READ\;
+  splitter 597:53-597:88 INSERT INTO trans_abc VALUES (17)\;
+  splitter 597:89-597:97 COMMIT\;
+  splitter 597:98-597:133 INSERT INTO trans_abc VALUES (18)\;
+  splitter 597:134-597:151 COMMIT AND CHAIN;
+  splitter 598:1-598:28 SHOW transaction_isolation;
+  splitter 600:1-600:52 START TRANSACTION ISOLATION LEVEL REPEATABLE READ\;
+  splitter 600:53-600:88 INSERT INTO trans_abc VALUES (19)\;
+  splitter 600:89-600:99 ROLLBACK\;
+  splitter 600:100-600:135 INSERT INTO trans_abc VALUES (20)\;
+  splitter 600:136-600:155 ROLLBACK AND CHAIN;
+  splitter 601:1-601:28 SHOW transaction_isolation;
+  splitter 603:1-603:37 RESET default_transaction_isolation;
+  splitter 605:1-605:36 SELECT * FROM trans_abc ORDER BY 1;
+  splitter 607:1-607:22 DROP TABLE trans_abc;
+  splitter 613:1-613:7 begin;
+  splitter 614:1-614:12 select 1/0;
+  splitter 615:1-615:15 rollback to X;
