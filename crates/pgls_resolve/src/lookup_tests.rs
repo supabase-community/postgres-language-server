@@ -325,6 +325,7 @@ fn parameters_of_sql_functions_are_not_columns() {
             type_name: "int8".into(),
             is_array: false,
         }],
+        plpgsql: None,
     };
     let sql = "select u.name from public.users u where u.id = id";
     assert!(

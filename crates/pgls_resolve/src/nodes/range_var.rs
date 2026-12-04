@@ -154,6 +154,10 @@ pub(super) fn lookup_relation(r: &mut Resolver, n: &RangeVar) -> ResolvedRelatio
                 source,
             }
         }
+        Lookup::Missing if r.may_be_transition_table(schema) => {
+            r.depends_on_file();
+            unknown
+        }
         Lookup::Missing => {
             r.report(
                 FindingKind::UnknownRelation {

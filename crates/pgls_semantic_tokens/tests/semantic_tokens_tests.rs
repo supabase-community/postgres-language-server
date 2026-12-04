@@ -274,6 +274,7 @@ async fn function_parameters(test_db: PgPool) {
     let function = FunctionContext {
         function_name: "lookup".to_owned(),
         params: vec![param("user_id"), param("name")],
+        plpgsql: None,
     };
     assert_eq!(
         f.highlighted_in(

@@ -79,6 +79,7 @@ mod tests {
                     param(Some("names"), "text", true),
                     param(None, "int4", false),
                 ],
+                plpgsql: None,
             };
             Self { pool, function }
         }
