@@ -9,7 +9,7 @@ select now() from users
 ```
 
 # Hover Results
-### `pg_catalog.now() → timestamp with time zone`  
+**`pg_catalog.now() → timestamp with time zone`**  
 ```plain  
 Function - Stable - Security INVOKER  
 ```  
