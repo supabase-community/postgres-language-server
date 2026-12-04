@@ -1,8 +1,5 @@
 use std::num::NonZeroU64;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::Arc;
 
 use pgls_diagnostics::{Diagnostic, DiagnosticExt, serde::Diagnostic as SDiagnostic};
 use pgls_lexer::SyntaxKind;
@@ -60,40 +57,71 @@ pub(crate) struct Document {
     too_large: bool,
 }
 
-/// A generation that no document had before, see [`Document::generation`].
-fn next_generation() -> u64 {
-    static GENERATIONS: AtomicU64 = AtomicU64::new(0);
-    GENERATIONS.fetch_add(1, Ordering::Relaxed)
+/// Hands out the generations of documents, see [`Document::generation`]. The open documents get
+/// theirs from the one of [`super::state::WorkspaceState`].
+#[derive(Debug, Default)]
+pub(crate) struct Generations {
+    next: u64,
+}
+
+impl Generations {
+    /// A generation that no document of this counter had before.
+    pub(crate) fn next(&mut self) -> u64 {
+        let generation = self.next;
+        self.next += 1;
+        generation
+    }
+}
+
+/// What a document takes from the settings that apply to its file, see [`Document::open`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DocumentSettings {
+    /// The project whose settings they are.
+    pub(crate) project_key: ProjectKey,
+    /// The version of the settings they are from, see [`Document::has_migration_tool_of`].
+    pub(crate) settings_version: u64,
+    /// The migration tool that runs the file.
+    pub(crate) migration_tool: MigrationTool,
+    /// The format strings of a host language that the file is.
+    pub(crate) template: Template,
+    /// `files.maxSize`.
+    pub(crate) max_size: NonZeroU64,
 }
 
 impl Document {
     /// A document without a project, and so without a migration tool: it is one migration.
     #[cfg(test)]
-    pub(crate) fn new(content: String, version: i32) -> Document {
+    pub(crate) fn new(content: String, version: i32, generations: &mut Generations) -> Document {
         Self::open(
-            ProjectKey::default(),
-            0,
-            MigrationTool::Plain,
-            Template::None,
-            NonZeroU64::MAX,
+            DocumentSettings {
+                project_key: ProjectKey::default(),
+                settings_version: 0,
+                migration_tool: MigrationTool::Plain,
+                template: Template::None,
+                max_size: NonZeroU64::MAX,
+            },
             content,
             version,
+            generations,
         )
     }
 
-    /// A document of the project `project_key`, whose settings at `settings_version` make
-    /// `migration_tool` run the file, make it a `template`, and limit its size to `max_size`.
-    /// When the settings or the project change, [`Document::set_settings`] applies them.
+    /// A document whose `settings` make their migration tool run the file, make it a template,
+    /// and limit its size. When the settings or the project change, [`Document::set_settings`]
+    /// applies them. Its generations come from `generations`.
     pub(crate) fn open(
-        project_key: ProjectKey,
-        settings_version: u64,
-        migration_tool: MigrationTool,
-        template: Template,
-        max_size: NonZeroU64,
+        DocumentSettings {
+            project_key,
+            settings_version,
+            migration_tool,
+            template,
+            max_size,
+        }: DocumentSettings,
         content: String,
         version: i32,
+        generations: &mut Generations,
     ) -> Document {
-        let generation = next_generation();
+        let generation = generations.next();
         let mut document = Document {
             split: pgls_statement_splitter::split(""),
             diagnostics: Vec::new(),
@@ -160,9 +188,9 @@ impl Document {
     /// Splits the whole content again after it changed from `old_content` or the settings
     /// changed, unlike [`Document::update_content`], which splits only around the change.
     /// Returns what is no longer current in the cache, for the caller to drop.
-    fn reread(&mut self, old_content: &str) -> StaleEntries {
+    fn reread(&mut self, old_content: &str, generations: &mut Generations) -> StaleEntries {
         let (old_script, old_split) = self.read();
-        self.generation = next_generation();
+        self.generation = generations.next();
         self.edited_at = Some(TextSize::from(0));
         let stale = self.cache.content_changed(
             ContentChange {
@@ -183,12 +211,17 @@ impl Document {
 
     /// Replaces the content of the document. Returns what the change invalidated in its cache,
     /// for the caller to drop, see [`StaleEntries::drop_in_background`].
-    pub(crate) fn update_content(&mut self, content: String, version: i32) -> StaleEntries {
+    pub(crate) fn update_content(
+        &mut self,
+        content: String,
+        version: i32,
+        generations: &mut Generations,
+    ) -> StaleEntries {
         // A content larger than `max_size` has no statements to split the other version from.
         if self.too_large || self.exceeds_max_size(&content) {
             let old_content = std::mem::replace(&mut self.content, content);
             self.version = version;
-            return self.reread(&old_content);
+            return self.reread(&old_content, generations);
         }
         let migration_script = self.script(&content);
         // The text that is split is the content with the placeholders of the migration tool.
@@ -216,7 +249,7 @@ impl Document {
         let old_script = std::mem::replace(&mut self.migration_script, migration_script);
         let old_split = std::mem::replace(&mut self.split, split);
         self.version = version;
-        self.generation = next_generation();
+        self.generation = generations.next();
         self.edited_at = Some(unchanged);
 
         let ranges = &self.split.ranges;
@@ -286,16 +319,19 @@ impl Document {
         &self.cache
     }
 
-    /// Applies the migration tool, the template syntax and the size limit of the settings of
-    /// `project_key` at `settings_version`. Returns what the change invalidated in the cache, for
-    /// the caller to drop, see [`StaleEntries::drop_in_background`].
+    /// Applies the migration tool, the template syntax and the size limit of `settings`. Returns
+    /// what the change invalidated in the cache, for the caller to drop, see
+    /// [`StaleEntries::drop_in_background`].
     pub(crate) fn set_settings(
         &mut self,
-        project_key: ProjectKey,
-        settings_version: u64,
-        migration_tool: MigrationTool,
-        template: Template,
-        max_size: NonZeroU64,
+        DocumentSettings {
+            project_key,
+            settings_version,
+            migration_tool,
+            template,
+            max_size,
+        }: DocumentSettings,
+        generations: &mut Generations,
     ) -> StaleEntries {
         self.project_key = project_key;
         self.settings_version = settings_version;
@@ -307,7 +343,7 @@ impl Document {
             // Settings change rarely, so the copy is cheaper than keeping the statements' texts
             // apart from the content.
             let content = self.content.clone();
-            return self.reread(&content);
+            return self.reread(&content, generations);
         }
         let migration_script = self.script(&self.content);
         let resplit = migration_script.preprocessed != self.migration_script.preprocessed;
@@ -323,7 +359,7 @@ impl Document {
         // new settings before they reached the document, so the document gets a new generation:
         // requests that still run with the old tool are outdated and don't cache what they
         // compute. The parse results only depend on the text, and stay.
-        self.generation = next_generation();
+        self.generation = generations.next();
         let stale = self.cache.content_changed(
             ContentChange {
                 unchanged: TextSize::from(0),
@@ -354,16 +390,6 @@ impl Document {
         settings_version: u64,
     ) -> bool {
         self.project_key == project_key && self.settings_version == settings_version
-    }
-
-    /// Whether the document has the settings of `project_key` at `settings_version` or at a
-    /// later version.
-    pub(crate) fn has_settings_since(
-        &self,
-        project_key: ProjectKey,
-        settings_version: u64,
-    ) -> bool {
-        self.project_key == project_key && self.settings_version >= settings_version
     }
 
     pub(crate) fn project_key(&self) -> ProjectKey {
@@ -910,13 +936,16 @@ mod tests {
         /// embedded statements and parse results from the cache, and every range inside the text.
         fn equals_a_fresh_document(&self) -> Result<(), TestCaseError> {
             let fresh = Document::open(
-                self.project_key,
-                self.settings_version,
-                self.migration_tool,
-                self.template,
-                self.max_size,
+                DocumentSettings {
+                    project_key: self.project_key,
+                    settings_version: self.settings_version,
+                    migration_tool: self.migration_tool,
+                    template: self.template,
+                    max_size: self.max_size,
+                },
                 self.content.clone(),
                 self.version,
+                &mut Generations::default(),
             );
             let text = self.text();
             prop_assert_eq!(text, fresh.text());
@@ -1122,14 +1151,18 @@ mod tests {
             events in proptest::collection::vec(DocumentEvent::arbitrary(), 1..12),
         ) {
             let mut content = content;
+            let mut generations = Generations::default();
             let mut d = Document::open(
-                ProjectKey::default(),
-                0,
-                tool,
-                template,
-                max_size,
+                DocumentSettings {
+                    project_key: ProjectKey::default(),
+                    settings_version: 0,
+                    migration_tool: tool,
+                    template,
+                    max_size,
+                },
                 content.clone(),
                 0,
+                &mut generations,
             );
             d.equals_a_fresh_document()?;
             for (version, event) in (1..).zip(events) {
@@ -1138,15 +1171,19 @@ mod tests {
                         for change in &changes {
                             change.apply(&mut content);
                         }
-                        d.update_content(content.clone(), version).drop_in_background();
+                        d.update_content(content.clone(), version, &mut generations)
+                            .drop_in_background();
                     }
                     DocumentEvent::Settings(tool, template, max_size) => {
                         d.set_settings(
-                            ProjectKey::default(),
-                            version.unsigned_abs().into(),
-                            tool,
-                            template,
-                            max_size,
+                            DocumentSettings {
+                                project_key: ProjectKey::default(),
+                                settings_version: version.unsigned_abs().into(),
+                                migration_tool: tool,
+                                template,
+                                max_size,
+                            },
+                            &mut generations,
                         )
                         .drop_in_background();
                     }
@@ -1165,7 +1202,7 @@ mod tests {
     IMMUTABLE
     RETURNS NULL ON NULL INPUT;";
 
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         let stmts = d.statements().collect::<Vec<_>>();
 
@@ -1177,7 +1214,7 @@ mod tests {
     fn sql_function_body_sees_the_parameters() {
         let input =
             "CREATE FUNCTION add(a int, b int) RETURNS int AS 'SELECT a + $2;' LANGUAGE sql;";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         let results = d.walk_inputs();
 
@@ -1200,7 +1237,7 @@ mod tests {
     #[test]
     fn sql_function_body_with_several_statements() {
         let input = "create function f(a int) returns int language sql as $$\n  insert into t values (a);\n  select a;\n$$;";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         let results = d.walk_inputs();
 
@@ -1233,7 +1270,7 @@ mod tests {
             "create function return(p int) returns int return p + 1;",
             "create function f(return int) returns int return return + 1;",
         ] {
-            let d = Document::new(input.to_string(), 1);
+            let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
             let results = d.walk_inputs();
 
@@ -1248,7 +1285,7 @@ mod tests {
     #[test]
     fn empty_sql_function_body_has_no_syntax_error() {
         let input = "create function f() returns void language sql as $$ $$;";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         let results = d.walk_inputs();
 
@@ -1270,7 +1307,7 @@ BEGIN
 END;
 $$;";
 
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
         let results = d.walk_inputs();
 
         assert_eq!(results.len(), 1);
@@ -1305,7 +1342,7 @@ BEGIN
 END;
 $$;";
 
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
         let results = d.walk_inputs();
 
         assert_eq!(results.len(), 1);
@@ -1334,7 +1371,7 @@ BEGIN
 END;
 $$;";
 
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         let results1 = d.walk_inputs();
         assert_eq!(results1.len(), 1);
@@ -1350,7 +1387,7 @@ $$;";
     #[test]
     fn statements_have_their_text_and_range() {
         let input = "SELECT 1; INSERT INTO users VALUES (1);";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         let results = d.statements().collect::<Vec<_>>();
         assert_eq!(results.len(), 2);
@@ -1365,7 +1402,7 @@ $$;";
     #[test]
     fn hstore_delete_function_has_no_syntax_diagnostic() {
         let input = "SELECT delete(resource_attributes, 'gen_ai.system');";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         assert!(d.document_diagnostics().is_empty());
 
@@ -1378,7 +1415,7 @@ $$;";
     #[test]
     fn statements_parse_or_have_a_syntax_error() {
         let input = "SELECT 1; INVALID SYNTAX HERE;";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         let results = d.statements().collect::<Vec<_>>();
         assert_eq!(results.len(), 2);
@@ -1401,7 +1438,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;";
 
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
         let results = d.statements().collect::<Vec<_>>();
 
         assert_eq!(results.len(), 1);
@@ -1413,7 +1450,7 @@ $$ LANGUAGE plpgsql;";
     fn statements_of_a_sql_function_body_parse() {
         let input =
             "CREATE FUNCTION add(a int, b int) RETURNS int AS 'SELECT $1 + $2;' LANGUAGE sql;";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         let results = d.statements().collect::<Vec<_>>();
         assert_eq!(results.len(), 2);
@@ -1428,7 +1465,7 @@ $$ LANGUAGE plpgsql;";
     #[test]
     fn statements_near_a_completion() {
         let input = "SELECT * FROM users; INSERT INTO";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         // No completions after the semicolon of the first statement.
         assert_eq!(d.statements_near(20.into()).count(), 0);
@@ -1443,7 +1480,7 @@ $$ LANGUAGE plpgsql;";
     fn statements_at_yields_the_statements_at_the_position() {
         let input =
             "select 1;\ncreate function f() returns int language sql as 'select 2;';\nselect 3;";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
         let at = |needle: &str| {
             let position = TextSize::try_from(input.find(needle).unwrap()).unwrap();
             d.statements_at(position)
@@ -1472,14 +1509,15 @@ $$ LANGUAGE plpgsql;";
 
     #[test]
     fn keeps_the_parsed_statements_that_are_still_in_the_document() {
-        let mut d = Document::new("select 1;\nselect 2;".to_string(), 1);
+        let mut generations = Generations::default();
+        let mut d = Document::new("select 1;\nselect 2;".to_string(), 1, &mut generations);
         let first = StatementId::new("select 1;");
         let second = StatementId::new("select 2;");
         let first_ast = d.cache.parse(&first, d.generation);
         let second_ast = d.cache.parse(&second, d.generation);
         let first_tree = d.cache.tree(&first, d.generation);
 
-        d.update_content("select 1;\nselect 3;".to_string(), 2)
+        d.update_content("select 1;\nselect 3;".to_string(), 2, &mut generations)
             .drop_in_background();
 
         assert!(Arc::ptr_eq(
@@ -1501,7 +1539,7 @@ $$ LANGUAGE plpgsql;";
     fn statement_finds_the_statement_with_the_id() {
         let input =
             "SELECT 1; SELECT 2;\ncreate function f() returns int language sql as 'select 3;';";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         let all = d.statements().collect::<Vec<_>>();
         assert_eq!(all.len(), 4);
@@ -1555,13 +1593,14 @@ $$ LANGUAGE plpgsql;";
             .map(|i| statements[i % statements.len()])
             .collect::<Vec<_>>()
             .join("\n");
-        let mut d = Document::new(content.clone(), 0);
+        let mut generations = Generations::default();
+        let mut d = Document::new(content.clone(), 0, &mut generations);
         for version in 1..1_000 {
             let at = below(content.len() + 1);
             let end = (at + below(20)).min(content.len());
             let inserted = snippets[below(snippets.len())];
             content = format!("{}{inserted}{}", &content[..at], &content[end..]);
-            d.update_content(content.clone(), version)
+            d.update_content(content.clone(), version, &mut generations)
                 .drop_in_background();
 
             let whole = pgls_statement_splitter::split(&content);
@@ -1598,30 +1637,22 @@ $$ LANGUAGE plpgsql;";
             (1, "-- +goose ENVSUB ON"),
         ];
         let mut lines = lines.map(str::to_string);
-        let mut d = Document::open(
-            ProjectKey::default(),
-            0,
-            goose,
-            Template::None,
-            NonZeroU64::MAX,
-            lines.join("\n"),
-            0,
-        );
+        let settings = DocumentSettings {
+            project_key: ProjectKey::default(),
+            settings_version: 0,
+            migration_tool: goose,
+            template: Template::None,
+            max_size: NonZeroU64::MAX,
+        };
+        let mut generations = Generations::default();
+        let mut d = Document::open(settings, lines.join("\n"), 0, &mut generations);
         for (version, (line, text)) in (1..).zip(edits) {
             lines[line] = text.to_string();
             let content = lines.join("\n");
-            d.update_content(content.clone(), version)
+            d.update_content(content.clone(), version, &mut generations)
                 .drop_in_background();
 
-            let whole = Document::open(
-                ProjectKey::default(),
-                0,
-                goose,
-                Template::None,
-                NonZeroU64::MAX,
-                content.clone(),
-                0,
-            );
+            let whole = Document::open(settings, content.clone(), 0, &mut generations);
             assert_eq!(d.split, whole.split, "{content}");
             assert_eq!(d.text(), whole.text(), "{content}");
         }
@@ -1652,7 +1683,8 @@ $$ LANGUAGE plpgsql;";
             .map(|i| statements[i % statements.len()])
             .collect::<Vec<_>>()
             .join("\n");
-        let mut d = Document::new(content.clone(), 0);
+        let mut generations = Generations::default();
+        let mut d = Document::new(content.clone(), 0, &mut generations);
         let fill = |d: &Document| {
             for stmt in d.statements() {
                 d.tree(&stmt);
@@ -1665,7 +1697,7 @@ $$ LANGUAGE plpgsql;";
             let end = (at + below(30)).min(content.len());
             let inserted = snippets[below(snippets.len())];
             content = format!("{}{inserted}{}", &content[..at], &content[end..]);
-            d.update_content(content.clone(), version)
+            d.update_content(content.clone(), version, &mut generations)
                 .drop_in_background();
             // Nothing is cached for a statement that isn't in the document.
             let stats = d.cache_stats();
@@ -1740,10 +1772,11 @@ $$ LANGUAGE plpgsql;";
 
     #[test]
     fn requests_on_a_previous_version_add_nothing_to_the_cache() {
-        let previous = Document::new("select 1;\nselect 2;".into(), 1);
+        let mut generations = Generations::default();
+        let previous = Document::new("select 1;\nselect 2;".into(), 1, &mut generations);
         let mut current = previous.clone();
         current
-            .update_content("select 1;\nselect 3;".into(), 2)
+            .update_content("select 1;\nselect 3;".into(), 2, &mut generations)
             .drop_in_background();
         // `select 2;` is no longer in the document, so it stays out of the cache.
         for stmt in previous.statements() {
@@ -1770,10 +1803,11 @@ $$ LANGUAGE plpgsql;";
             server::document_cache::{CacheKey, MigrationContext, ResolvedStatement},
         };
 
-        let previous = Document::new("select 1;".into(), 1);
+        let mut generations = Generations::default();
+        let previous = Document::new("select 1;".into(), 1, &mut generations);
         let mut current = previous.clone();
         current
-            .update_content("select 2;".into(), 2)
+            .update_content("select 2;".into(), 2, &mut generations)
             .drop_in_background();
         let key = CacheKey::new(0, ProjectKey::default(), None);
         let context = MigrationContext::default();

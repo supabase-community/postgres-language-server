@@ -429,7 +429,7 @@ impl JsonSchema for ProjectKey {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct WorkspaceData<V> {
     /// [DenseSlotMap] is the slowest type in insertion/removal, but the fastest in iteration
     ///

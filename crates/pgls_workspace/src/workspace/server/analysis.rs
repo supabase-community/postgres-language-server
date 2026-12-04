@@ -127,7 +127,7 @@ impl WorkspaceServer {
                 .analyse(settings, path, doc, snapshot, &request)
                 .map(Arc::new);
         }
-        let key = self.cache_key(project_key, snapshot.as_ref());
+        let key = self.cache_key(project_key, doc, snapshot.as_ref());
         doc.cache().analysis(&key, doc.generation(), || {
             self.analyse(settings, path, doc, snapshot, &request)
         })

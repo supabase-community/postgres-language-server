@@ -133,7 +133,7 @@ mod tests {
     use pgls_completions::{CompletionItem, CompletionItemKind, CompletionText};
     use pgls_text_size::{TextRange, TextSize};
 
-    use crate::workspace::Document;
+    use crate::workspace::{Document, Generations};
 
     use super::{CompletionsResult, get_statement_for_completions};
 
@@ -147,7 +147,11 @@ mod tests {
         let pos: u32 = pos.try_into().unwrap();
 
         (
-            Document::new(sql.replace(QueryWithCursorPosition::cursor_marker(), ""), 5),
+            Document::new(
+                sql.replace(QueryWithCursorPosition::cursor_marker(), ""),
+                5,
+                &mut Generations::default(),
+            ),
             TextSize::new(pos),
         )
     }
@@ -383,7 +387,7 @@ mod tests {
     #[test]
     fn finds_the_statement_like_a_filter_over_all_statements() {
         let sql = "select 1;\nselect * from\nselect 2 select 3;\n\ncreate function f() returns int language sql as $$ select 4; select  $$;\ninsert into t values (1)\n\nupdate t set a = 1;select\n";
-        let doc = Document::new(sql.into(), 1);
+        let doc = Document::new(sql.into(), 1, &mut Generations::default());
         for position in 0..=sql.len() {
             let position = TextSize::new(position as u32);
             // The lookup before it filtered all statements: those that contain the position,
