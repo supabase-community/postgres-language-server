@@ -10,7 +10,6 @@ use pgls_configuration::{ConfigurationPathHint, PartialConfiguration};
 use pgls_fs::{ConfigName, FileSystem, PgLSPath};
 use pgls_line_index::{PositionEncoding, WideEncoding};
 use pgls_workspace::DynRef;
-use pgls_workspace::Workspace;
 use pgls_workspace::configuration::{
     ConfigurationLayers, ConfigurationNotice, ConfigureProjectParams, ConfiguredProject,
     NestedConfiguration, NestedConfigurationSearch, VcsIntegration, apply_nested_configurations,
@@ -22,6 +21,7 @@ use pgls_workspace::workspace::{
     FindProjectParams, GetFileContentParams, ProjectKey, RegisterProjectFolderParams,
     UnregisterProjectFolderParams,
 };
+use pgls_workspace::{Workspace, WorkspaceError};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 use std::future::Future;
@@ -556,6 +556,23 @@ impl Session {
         })
         .await;
         answer.await.ok().flatten()
+    }
+
+    /// Applies `write`, the `pgls/open_file`, `pgls/change_file` or `pgls/close_file` of the file
+    /// at `path`, between the messages sent before and after it. A document that the client has
+    /// open is only written by the steps of the [`SessionState`], so the write fails while one is
+    /// open at `path`.
+    pub(crate) async fn write_file(
+        self: &Arc<Self>,
+        path: PgLSPath,
+        write: impl FnOnce(&dyn Workspace) -> Result<(), WorkspaceError> + Send + 'static,
+    ) -> Result<(), WorkspaceError> {
+        let (reply, answer) = oneshot::channel();
+        let write = Box::new(write);
+        self.send(CoreMessage::Write { path, write, reply }).await;
+        answer
+            .await
+            .unwrap_or_else(|_| Err(WorkspaceError::runtime("the write of the file panicked")))
     }
 
     /// The text of `uri` after `changes`, made from the workspace's text.
@@ -1193,7 +1210,17 @@ pub(crate) enum CoreMessage {
         uri: Uri,
         reply: oneshot::Sender<Option<Document>>,
     },
+    /// A `pgls/open_file`, `pgls/change_file` or `pgls/close_file` of the file at `path`, which
+    /// the task applies unless a document at `path` is open, see [`Session::write_file`].
+    Write {
+        path: PgLSPath,
+        write: FileWrite,
+        reply: oneshot::Sender<Result<(), WorkspaceError>>,
+    },
 }
+
+/// The call of a `pgls/*` method that writes a file, see [`CoreMessage::Write`].
+type FileWrite = Box<dyn FnOnce(&dyn Workspace) -> Result<(), WorkspaceError> + Send>;
 
 impl From<Event> for CoreMessage {
     fn from(event: Event) -> Self {
@@ -1267,6 +1294,15 @@ impl CoreTask {
             }
             CoreMessage::Snapshot { uri, reply } => {
                 let _ = reply.send(self.state.snapshot(&uri));
+                return;
+            }
+            CoreMessage::Write { path, write, reply } => {
+                let result = if self.state.has_open(&path) {
+                    Err(WorkspaceError::protected_file(path.to_string_lossy()))
+                } else {
+                    write(&*session.workspace)
+                };
+                let _ = reply.send(result);
                 return;
             }
         };

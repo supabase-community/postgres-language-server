@@ -473,7 +473,38 @@ type Sessions = Arc<Mutex<FxHashMap<SessionKey, SessionHandle>>>;
 /// Helper method for wrapping a [Workspace] method in a `custom_method` for
 /// the [LSPServer]
 macro_rules! workspace_method {
-    ( $builder:ident, $method:ident ) => {
+    ( $builder:ident, open_file($params:ty) ) => {
+        workspace_method!($builder, @write open_file($params));
+    };
+    ( $builder:ident, change_file($params:ty) ) => {
+        workspace_method!($builder, @write change_file($params));
+    };
+    ( $builder:ident, close_file($params:ty) ) => {
+        workspace_method!($builder, @write close_file($params));
+    };
+    // The methods that write documents go through the session's task, see `Session::write_file`.
+    ( $builder:ident, @write $method:ident($params:ty) ) => {
+        $builder = $builder.custom_method(
+            concat!("pgls/", stringify!($method)),
+            |server: &LSPServer, params: $params| {
+                let span = tracing::trace_span!(concat!("pgls/", stringify!($method)), params = ?params).or_current();
+                tracing::info!("Received request: {}", stringify!($method));
+
+                let session = Arc::clone(&server.session);
+                async move {
+                    let path = params.path.clone();
+                    session
+                        .write_file(path, move |workspace| {
+                            let _guard = span.entered();
+                            workspace.$method(params)
+                        })
+                        .await
+                        .map_err(into_lsp_error)
+                }
+            },
+        );
+    };
+    ( $builder:ident, $method:ident($params:ty) ) => {
         $builder = $builder.custom_method(
             concat!("pgls/", stringify!($method)),
             |server: &LSPServer, params| {
@@ -636,7 +667,7 @@ impl ServerFactory {
         // Every method of the workspace is a request `pgls/<name>`, which `WorkspaceClient` sends.
         macro_rules! register_workspace_methods {
             ([$builder:ident] $($(#[$attr:meta])* fn $name:ident($params:ty) -> $result:ty;)*) => {
-                $(workspace_method!($builder, $name);)*
+                $(workspace_method!($builder, $name($params));)*
             };
         }
         pgls_workspace::for_each_workspace_method!(register_workspace_methods[builder]);
