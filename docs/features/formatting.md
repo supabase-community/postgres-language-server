@@ -229,10 +229,6 @@ The file doesn't need to exist. Its path is used to apply the project configurat
 
 To format the SQL that a tool like the Supabase CLI generates, run `format --write` after each generation. See [Formatting Declarative Schemas](../guides/formatting_declarative_schemas.md).
 
-## Editor Integration
-
-The formatter integrates with your editor via the Language Server Protocol. Use your editor's format document command (typically bound to a keyboard shortcut) to format SQL files.
-
 ## JavaScript API
 
 The `@postgres-language-server/wasm` package formats SQL in-process, with the same options as the `format` section of the configuration file:

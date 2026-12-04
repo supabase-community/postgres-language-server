@@ -97,15 +97,7 @@ From highest to lowest:
 
 ### Deprecated `linter.rules.safety` form
 
-The former nested form `linter.rules.safety.<rule>` is still accepted but prints a deprecation warning. Use `linter.rules.<rule>` instead.
-
-Removed rules:
-
-| Old rule | Replacement |
-| --- | --- |
-| `preferBigintOverInt` | `preferBigInt` with `{ "checkInt": true }` |
-| `preferBigintOverSmallint` | `preferBigInt` with `{ "checkSmallint": true }` |
-| `concurrentRefreshMatviewLock` | Dropped; `requireConcurrentRefreshMatview` covers it |
+The nested form `linter.rules.safety.<rule>` from before 0.27 still works but prints a deprecation warning. See [Upgrading to 0.27](guides/upgrading_to_0_27.md) for the new form and the removed rules.
 
 ## Where the configuration is loaded from
 
@@ -167,35 +159,7 @@ The entries can point at files in different places:
 
 ## Configuring a database connection
 
-Some tools that the Postgres Language Server provides are implemented as mere interfaces on top of functionality that is provided by the database itself. This ensures correctness, but requires an active connection to a Postgres database. We strongly recommend to only connect to a local development database.
-
-```json
-{
-  "$schema": "https://pg-language-server.com/latest/schema.json",
-  "db": {
-    "host": "127.0.0.1",
-    "port": 5432,
-    "username": "postgres",
-    "password": "postgres",
-    "database": "postgres",
-    "connTimeoutSecs": 10,
-    "allowStatementExecutionsAgainst": ["127.0.0.1:5432/*", "localhost:5432/*"]
-  }
-}
-```
-
-When you need to pass additional Postgres settings (e.g. `sslmode`, `options`,
-`application_name`) you can provide a connection string instead of the
-individual fields. The URI takes precedence over any other connection fields.
-
-```json
-{
-  "db": {
-    "connectionString": "postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable",
-    "allowStatementExecutionsAgainst": ["localhost:5432/*"]
-  }
-}
-```
+The `db` section sets the connection that type checking, completions, hover, PL/pgSQL checks and database linting use. See [Configure database connection](guides/configure_database.md).
 
 ## Nested configurations / monorepos
 
