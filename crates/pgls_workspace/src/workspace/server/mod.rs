@@ -147,6 +147,11 @@ pub struct WorkspaceServer {
     #[cfg(feature = "db")]
     started: Instant,
 
+    /// The time a test set, which [`WorkspaceServer::now`] reads instead of the clock's, see
+    /// [`WorkspaceServer::with_clock`].
+    #[cfg(all(feature = "db", feature = "testing"))]
+    clock: Option<Clock>,
+
     /// The statements that are being executed, to cancel them
     #[cfg(feature = "db")]
     running_statements: RunningStatements,
@@ -155,6 +160,25 @@ pub struct WorkspaceServer {
     /// checkpoints.
     #[cfg(test)]
     walked_statements: std::sync::atomic::AtomicUsize,
+}
+
+/// The time of a [`WorkspaceServer::with_clock`], shared with the test that advances it.
+#[cfg(all(feature = "db", feature = "testing"))]
+#[derive(Clone, Debug, Default)]
+pub struct Clock(Arc<Mutex<Duration>>);
+
+#[cfg(all(feature = "db", feature = "testing"))]
+impl Clock {
+    /// The time since the workspace started.
+    pub fn now(&self) -> Duration {
+        *self.0.lock()
+    }
+
+    /// Lets `duration` pass.
+    pub fn advance(&self, duration: Duration) {
+        let mut now = self.0.lock();
+        *now = now.saturating_add(duration);
+    }
 }
 
 /// The `Workspace` object is long-lived, so we want it to be able to cross
@@ -190,9 +214,22 @@ impl WorkspaceServer {
             document_caches: CacheBudget::new(DOCUMENT_CACHE_ENTRIES_MAX),
             database: Database::default(),
             started: Instant::now(),
+            #[cfg(feature = "testing")]
+            clock: None,
             running_statements: RunningStatements::default(),
             #[cfg(test)]
             walked_statements: Default::default(),
+        }
+    }
+
+    /// Create a new [Workspace] like [`Self::with_backoff`], whose time is that of `clock`: it
+    /// only passes when the test advances it, so that backoffs and idle deadlines pass without
+    /// waiting, at the times the test chooses.
+    #[cfg(all(feature = "db", feature = "testing"))]
+    pub fn with_clock(backoff: BackoffDurations, clock: Clock) -> Self {
+        Self {
+            clock: Some(clock),
+            ..Self::with_backoff(backoff)
         }
     }
 
@@ -213,6 +250,10 @@ impl WorkspaceServer {
     /// takes it as an argument.
     #[cfg(feature = "db")]
     fn now(&self) -> Duration {
+        #[cfg(feature = "testing")]
+        if let Some(clock) = &self.clock {
+            return clock.now();
+        }
         self.started.elapsed()
     }
 

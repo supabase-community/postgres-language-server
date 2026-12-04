@@ -50,7 +50,7 @@ use crate::{
         RegisterProjectFolderParams, StatementId, UnregisterProjectFolderParams,
         UpdateNestedSettingsParams, UpdateSettingsParams,
         server::{
-            WorkspaceServer,
+            BackoffDurations, Clock, WorkspaceServer,
             catalogs::CatalogStatus,
             connection_key::ConnectionKey,
             state::{Effect, Event},
@@ -624,37 +624,61 @@ ALTER TABLE users DROP COLUMN deprecated_field;"#;
     );
 }
 
+/// A database that refuses connections is backed off: the pulls during the backoff report the
+/// static diagnostics without connecting, and the first one after it connects again. The
+/// workspace's clock only moves when the test moves it, so the backoff ends exactly then.
 #[test]
 fn test_unreachable_database_diagnostics_keep_static_results_and_back_off() {
+    // A port that refuses connections.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     let mut conf = PartialConfiguration::init();
     conf.merge_with(PartialConfiguration {
         db: Some(PartialDatabaseConfiguration {
-            connection_string: Some(
-                "postgres://postgres:postgres@127.0.0.1:65432/postgres".to_string(),
-            ),
+            connection_string: Some(format!(
+                "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
+            )),
             conn_timeout_secs: Some(1),
             ..Default::default()
         }),
         ..Default::default()
     });
-
-    let (workspace, project_key) =
-        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let clock = Clock::default();
+    let backoff = BackoffDurations::default();
+    let workspace = WorkspaceServer::with_clock(backoff, clock.clone());
+    let project_key = workspace
+        .register_project_folder(RegisterProjectFolderParams {
+            path: None,
+            real_path: None,
+        })
+        .unwrap();
+    workspace
+        .update_settings(UpdateSettingsParams {
+            project_key,
+            configuration: conf,
+            gitignore_matches: vec![],
+            vcs_base_path: None,
+            workspace_directory: None,
+            replace: false,
+        })
+        .unwrap();
+    let key = ConnectionKey::from(&workspace.settings().get_settings(project_key).unwrap().db);
 
     let path = PgLSPath::new("test.sql");
-    let content = "drop table non_existing_table;";
-
     workspace
         .open_file(OpenFileParams {
             project_key,
             path: path.clone(),
-            content: content.into(),
+            content: "drop table non_existing_table;".into(),
             version: 1,
         })
         .expect("Unable to open test file");
 
     let pull_diagnostics = || {
-        workspace
+        let diagnostics = workspace
             .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
                 project_key,
                 path: path.clone(),
@@ -665,31 +689,37 @@ fn test_unreachable_database_diagnostics_keep_static_results_and_back_off() {
                 database_checks: DatabaseChecks::Run,
             })
             .expect("Unable to pull diagnostics")
-            .diagnostics
+            .diagnostics;
+        assert!(
+            diagnostics.iter().any(|d| d
+                .category()
+                .is_some_and(|c| c.name() == "lint/banDropTable")),
+            "Expected static lint diagnostics even when database is unreachable"
+        );
     };
+    // Whether the connection is backed off at `at`.
+    let backed_off = |at: Duration| {
+        matches!(
+            workspace.state.lock().catalog(&key, at),
+            CatalogStatus::Unavailable(_)
+        )
+    };
+    let tick = Duration::from_millis(1);
 
-    let diagnostics = pull_diagnostics();
-    assert!(
-        diagnostics.iter().any(|d| d
-            .category()
-            .is_some_and(|c| c.name() == "lint/banDropTable")),
-        "Expected static lint diagnostics even when database is unreachable"
-    );
+    pull_diagnostics();
+    assert!(backed_off(backoff.initial - tick));
+    assert!(!backed_off(backoff.initial));
+    // A pull during the backoff doesn't connect: a failure would back it off longer.
+    clock.advance(backoff.initial - tick);
+    pull_diagnostics();
+    assert!(!backed_off(backoff.initial));
 
-    let second_pull_started = Instant::now();
-    let diagnostics = pull_diagnostics();
-    let second_pull_elapsed = second_pull_started.elapsed();
-
-    assert!(
-        diagnostics.iter().any(|d| d
-            .category()
-            .is_some_and(|c| c.name() == "lint/banDropTable")),
-        "Expected static lint diagnostics during database retry backoff"
-    );
-    assert!(
-        second_pull_elapsed < Duration::from_millis(750),
-        "Expected diagnostics during database retry backoff to finish quickly, took {second_pull_elapsed:?}"
-    );
+    // The first pull after it connects again, fails again, and backs off twice as long.
+    clock.advance(tick);
+    pull_diagnostics();
+    let retry_at = backoff.initial + 2 * backoff.initial;
+    assert!(backed_off(retry_at - tick));
+    assert!(!backed_off(retry_at));
 }
 
 /// A connection that fails while the database checks run, after its catalog loaded, is backed
