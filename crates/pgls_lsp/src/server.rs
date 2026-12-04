@@ -535,9 +535,6 @@ pub struct ServerFactory {
     environment: Option<PartialDatabaseConfiguration>,
     /// How long the sessions' debounces wait.
     debounce: DebounceDurations,
-    /// The delays of the sessions at their await points, see [ServerFactory::with_schedule].
-    #[cfg(feature = "testing")]
-    schedule: Option<Arc<crate::Schedule>>,
 }
 
 impl ServerFactory {
@@ -551,8 +548,6 @@ impl ServerFactory {
             is_initialized: Arc::default(),
             environment: PartialDatabaseConfiguration::from_env(),
             debounce: DebounceDurations::default(),
-            #[cfg(feature = "testing")]
-            schedule: None,
         }
     }
 
@@ -565,14 +560,6 @@ impl ServerFactory {
     /// Debounces as `debounce` says, e.g. short ones for a test.
     pub fn with_debounce(mut self, debounce: DebounceDurations) -> Self {
         self.debounce = debounce;
-        self
-    }
-
-    /// Delays the work of the sessions at their await points as `schedule` says, so that a test
-    /// reaches more interleavings of it.
-    #[cfg(feature = "testing")]
-    pub fn with_schedule(mut self, schedule: crate::Schedule) -> Self {
-        self.schedule = Some(Arc::new(schedule));
         self
     }
 
@@ -595,8 +582,6 @@ impl ServerFactory {
 
         let environment = self.environment.clone();
         let debounce = self.debounce;
-        #[cfg(feature = "testing")]
-        let schedule = self.schedule.clone();
         let mut builder = LspService::build(move |client| {
             let mut session = Session::new(
                 session_key,
@@ -609,10 +594,6 @@ impl ServerFactory {
             );
             if let Some(path) = config_path {
                 session.set_config_path(path);
-            }
-            #[cfg(feature = "testing")]
-            if let Some(schedule) = schedule {
-                session.activity = crate::Activity::with_schedule(schedule);
             }
             let handle = Arc::new(session);
 
