@@ -1,8 +1,9 @@
 //! Drives the real [`SessionState`] through the orders in which a session's events can reach it:
 //! the client's messages, in the order it sent them, and the completions of the effects that the
-//! session's task starts (runs, publishes, debounces, and the queries of requests). Only *when*
-//! an effect completes is chosen here. What a run finds comes from a real workspace through
-//! [`Analyse::execute`], and the workspace's documents change by the [`Write`]s of the steps.
+//! session's task starts (runs, publishes, and the queries of requests), and the session's timer,
+//! on a simulated clock. Only *when* an effect completes or the timer fires is chosen here. What a
+//! run finds comes from a real workspace through [`Analyse::execute`], and the workspace's
+//! documents change by the [`Write`]s of the steps.
 //!
 //! [`World::explore`] tries every order of a small session on one document, with the bounds of
 //! the TLA+ model (`spec/`); [`World::run_random`] follows one seeded order of a session that
@@ -27,6 +28,7 @@ use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
+use std::time::Duration;
 
 use arbitrary::Unstructured;
 use pgls_configuration::database::PartialDatabaseConfiguration;
@@ -121,8 +123,8 @@ enum Choice {
     Complete(usize),
     /// A publish in flight reaches the client.
     Publish(usize),
-    /// The debounce of a document expires.
-    Fire(usize),
+    /// The clock advances to the core's next deadline, and the timer fires.
+    AdvanceTo,
     /// A request reads the workspace, and asks whether its document is still current before it
     /// converts what it read.
     Read(usize),
@@ -283,6 +285,7 @@ impl Workspaces {
         let mut published = None;
         let mut next = Vec::new();
         core.step(
+            Duration::ZERO,
             Event::DidOpen {
                 uri: self.uris[doc].clone(),
                 version: 0,
@@ -300,13 +303,13 @@ impl Workspaces {
                         run: analyse.run,
                         diagnostics: analyse.execute(workspace, *project_key),
                     };
-                    core.step(analysed, &mut next);
+                    core.step(Duration::ZERO, analysed, &mut next);
                     effects.extend(next.drain(..));
                 }
                 Effect::Send { diagnostics, .. } => {
                     published = Some(ClientDocument::sorted(&diagnostics));
                 }
-                Effect::Debounce { .. } | Effect::Probe { .. } => {}
+                Effect::Probe { .. } => {}
             }
         }
         let diagnostics = published.expect("a fresh session publishes");
@@ -330,8 +333,8 @@ struct World {
     client: Vec<DocumentSlot>,
     /// How many didOpens of each document the task handled: the time open a publish belongs to.
     handled_opens: Vec<u32>,
-    /// Whether a debounce of each document is pending.
-    debounce: Vec<bool>,
+    /// The simulated time since the session started.
+    now: Duration,
     /// The requests sent, `None` once answered.
     requests: Vec<Option<Request>>,
     /// The choices so far, for the report of a failure.
@@ -350,7 +353,7 @@ impl World {
             configured: false,
             client: vec![DocumentSlot::default(); documents],
             handled_opens: vec![0; documents],
-            debounce: vec![false; documents],
+            now: Duration::ZERO,
             requests: Vec::new(),
             trace: Vec::new(),
         }
@@ -379,7 +382,8 @@ impl World {
         }
         let rank = |ids: &[u64], id: u64| ids.binary_search(&id).ok();
         let mut state = FxHasher::default();
-        self.core.fingerprint(&mut state, &runs, &generations);
+        self.core
+            .fingerprint(&mut state, self.now, &runs, &generations);
         self.messages.hash(&mut state);
         for (analyse, result) in &self.runs {
             (analyse.slot, rank(&runs, analyse.run), result).hash(&mut state);
@@ -403,7 +407,7 @@ impl World {
             }
         }
         (&self.workspace, self.linter, self.configured).hash(&mut state);
-        (&self.client, &self.handled_opens, &self.debounce).hash(&mut state);
+        (&self.client, &self.handled_opens).hash(&mut state);
         state.finish()
     }
 
@@ -420,10 +424,8 @@ impl World {
             });
         }
         choices.extend((0..self.in_flight.len()).map(Choice::Publish));
-        for (doc, &debounce) in self.debounce.iter().enumerate() {
-            if debounce {
-                choices.push(Choice::Fire(doc));
-            }
+        if self.core.next_deadline().is_some() {
+            choices.push(Choice::AdvanceTo);
         }
         for (index, request) in self.requests.iter().enumerate() {
             let Some(request) = request else {
@@ -579,10 +581,9 @@ impl World {
                 self.receive(publish, workspaces);
                 self.step(Event::Sent, workspaces);
             }
-            Choice::Fire(doc) => {
-                self.debounce[doc] = false;
-                let uri = workspaces.uris[doc].clone();
-                self.step(Event::Debounced { uri }, workspaces);
+            Choice::AdvanceTo => {
+                self.now = self.core.next_deadline().unwrap();
+                self.step(Event::Timer, workspaces);
             }
             Choice::Read(index) => {
                 let request = self.requests[index].as_mut().unwrap();
@@ -646,7 +647,7 @@ impl World {
     /// Steps the core with `event` and does its effects as the session's task would start them.
     fn step(&mut self, event: Event, workspaces: &mut Workspaces) {
         let mut effects = Vec::new();
-        self.core.step(event, &mut effects);
+        self.core.step(self.now, event, &mut effects);
         for effect in effects {
             match effect {
                 Effect::Write(write) => {
@@ -655,16 +656,12 @@ impl World {
                         Write::Open { version, text, .. } | Write::Change { version, text, .. } => {
                             Some((*version, text.as_str().into()))
                         }
-                        Write::Close { .. } => {
-                            self.debounce[doc] = false;
-                            None
-                        }
+                        Write::Close { .. } => None,
                     };
                     if let Some((live, key)) = &workspaces.live {
                         write.apply(live, *key).unwrap();
                     }
                 }
-                Effect::Debounce { uri, .. } => self.debounce[workspaces.doc(&uri)] = true,
                 Effect::Analyse(analyse) => self.runs.push((analyse, None)),
                 Effect::Send {
                     uri,
@@ -727,7 +724,7 @@ impl World {
         self.messages.is_empty()
             && self.runs.is_empty()
             && self.in_flight.is_empty()
-            && !self.debounce.contains(&true)
+            && self.core.next_deadline().is_none()
             && self.requests.iter().all(Option::is_none)
     }
 
