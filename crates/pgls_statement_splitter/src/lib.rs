@@ -2266,6 +2266,15 @@ VALUES
         }
     }
 
+    /// Outside `BEGIN ATOMIC`, `begin` is a name, so it opens no block up to an `END`.
+    #[test]
+    fn begin_as_a_name() {
+        Tester::from("SELECT begin i SELECT").expect_statements(vec!["SELECT begin i", "SELECT"]);
+        Tester::from("SELECT begin FROM t;\nSELECT 1;")
+            .expect_statements(vec!["SELECT begin FROM t;", "SELECT 1;"])
+            .assert_no_errors();
+    }
+
     #[test]
     fn on_commit_delete_rows() {
         assert_splits_like_psql(&[

@@ -5,7 +5,6 @@ use super::{
     Splitter,
     ddl::{alter, create},
     dml::{cte, explain, query},
-    start::StatementStart,
 };
 
 #[derive(Debug)]
@@ -73,8 +72,8 @@ impl Splitter<'_> {
         SyntaxKind::END_KW,
     ];
 
-    /// Skips a `BEGIN ... END` block, e.g. the `BEGIN ATOMIC` body of a function, or a `CASE
-    /// ... END` expression, including the blocks and `CASE` expressions nested in it.
+    /// Skips the `BEGIN ATOMIC ... END` body of a function, or a `CASE ... END` expression,
+    /// including the `CASE` expressions nested in it.
     ///
     /// `CASE` also ends with `END`, so it opens a level just like `BEGIN`, which is how psql finds
     /// the end of the statement:
@@ -90,16 +89,13 @@ impl Splitter<'_> {
     /// The depth is a counter, so nesting costs neither stack nor memory, and every iteration
     /// moves by one token.
     fn block(&mut self) -> SplitterResult {
-        let begin = self.current() == SyntaxKind::BEGIN_KW;
-        let atomic = begin && self.look_ahead() == SyntaxKind::ATOMIC_KW;
-        let begin_opens = begin && !atomic;
+        let atomic = self.current() == SyntaxKind::BEGIN_KW;
         self.advance()?;
 
         let mut depth: usize = 1;
 
         loop {
             match self.current() {
-                SyntaxKind::BEGIN_KW if begin_opens && !self.at_label() => depth += 1,
                 SyntaxKind::CASE_KW if self.opens_case() => depth += 1,
                 SyntaxKind::END_KW
                     if !self.at_label()
@@ -111,9 +107,10 @@ impl Splitter<'_> {
                             )) =>
                 {
                     self.advance()?;
-                    // `END CASE` closes a PL/pgSQL `CASE` statement, the `CASE` does not open
-                    // another level.
-                    if begin {
+                    // A `case` after the `END` of a `CASE` expression is its column label without
+                    // `AS`, e.g. `SELECT CASE WHEN a THEN b END case;`, and does not open another
+                    // level.
+                    if atomic {
                         self.eat(SyntaxKind::CASE_KW)?;
                     }
                     depth -= 1;
@@ -231,29 +228,14 @@ impl Splitter<'_> {
                         within = within.map(Self::insert_query);
                     }
                 }
-                // `BEGIN` on its own or with a transaction mode starts a transaction, otherwise
-                // a block. Before a statement keyword, it's a transaction that misses its `;`:
-                // only `BEGIN ATOMIC` opens a block in SQL.
+                // Only `BEGIN ATOMIC` opens a block in SQL. Elsewhere `BEGIN` starts a
+                // transaction, or is a name, as `begin` is an unreserved keyword, e.g. the column
+                // in `SELECT begin i`.
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8859
                 // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11211
-                SyntaxKind::BEGIN_KW => match self.look_ahead() {
-                    next if StatementStart::of(next).is_some() => {
-                        self.advance()?;
-                    }
-                    SyntaxKind::SEMICOLON
-                    | SyntaxKind::TRANSACTION_KW
-                    | SyntaxKind::WORK_KW
-                    | SyntaxKind::ISOLATION_KW
-                    | SyntaxKind::READ_KW
-                    | SyntaxKind::WRITE_KW
-                    | SyntaxKind::ONLY_KW
-                    | SyntaxKind::DEFERRABLE_KW
-                    | SyntaxKind::NOT_KW => {
-                        self.advance()?;
-                    }
-                    _ => {
-                        self.block()?;
-                    }
-                },
+                SyntaxKind::BEGIN_KW if self.look_ahead() == SyntaxKind::ATOMIC_KW => {
+                    self.block()?;
+                }
                 kind => {
                     if let Some(start) = self.statement_start(&within) {
                         let prev = self.look_back();
