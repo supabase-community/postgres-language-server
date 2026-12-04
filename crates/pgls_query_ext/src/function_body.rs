@@ -58,9 +58,9 @@ pub enum Quoting {
 
 /// An escape in the source, and the bytes of the statement it stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Escape {
-    statement: TextRange,
-    source: TextRange,
+pub(crate) struct Escape {
+    pub(crate) statement: TextRange,
+    pub(crate) source: TextRange,
 }
 
 impl OffsetMap {
@@ -197,6 +197,59 @@ impl OffsetMap {
             quoting: self.quoting,
         }
     }
+
+    /// Like [`Self::slice`], for a text that is the part of the statement at `range` except where
+    /// it replaces parts of it: each of `replaced` maps a part of the text to the part of the
+    /// statement at `range` it stands for, relative to their starts, in order. The escapes of the
+    /// source in a replaced part become part of the replacement.
+    pub(crate) fn slice_replaced(&self, range: TextRange, replaced: &[Escape]) -> OffsetMap {
+        let slice = self.slice(range);
+        // Both kinds of escape at the part of the statement they cover, with the change of length
+        // from the statement to the text and from the statement to the source.
+        let mut parts: Vec<(TextRange, i64, i64)> = replaced
+            .iter()
+            .map(|part| {
+                let delta = i64::from(u32::from(part.statement.len()))
+                    - i64::from(u32::from(part.source.len()));
+                (part.source, delta, 0)
+            })
+            .chain(slice.escapes.iter().map(|escape| {
+                let delta = i64::from(u32::from(escape.source.len()))
+                    - i64::from(u32::from(escape.statement.len()));
+                (escape.statement, 0, delta)
+            }))
+            .collect();
+        parts.sort_by_key(|(part, ..)| (part.start(), part.end()));
+        let mut map = OffsetMap {
+            escapes: Vec::with_capacity(parts.len()),
+            quoting: self.quoting,
+        };
+        // How much longer the text is than the statement before the current part.
+        let mut shift = 0i64;
+        let mut parts = parts.into_iter().peekable();
+        while let Some((mut part, mut text_delta, mut source_delta)) = parts.next() {
+            // Parts that overlap, or touch an empty one, are one escape.
+            while let Some((next, next_text_delta, next_source_delta)) =
+                parts.next_if(|(next, ..)| {
+                    next.start() < part.end()
+                        || (next.start() == part.end() && (next.is_empty() || part.is_empty()))
+                })
+            {
+                part = part.cover(next);
+                text_delta += next_text_delta;
+                source_delta += next_source_delta;
+            }
+            let len = i64::from(u32::from(part.len()));
+            let size = |offset: i64| TextSize::from(u32::try_from(offset).unwrap_or_default());
+            map.push_escape(
+                size(i64::from(u32::from(part.start())) + shift),
+                size(len + text_delta),
+                size(len + source_delta),
+            );
+            shift += text_delta;
+        }
+        map
+    }
 }
 
 /// The statements of the body of the SQL function that `stmt` creates, in order. `sql` is the
@@ -275,7 +328,7 @@ impl Language {
 }
 
 /// The tokens of `sql` without comments.
-fn tokens(sql: &str) -> Option<Vec<ScanToken>> {
+pub(crate) fn tokens(sql: &str) -> Option<Vec<ScanToken>> {
     Some(
         pgls_query::scan(sql)
             .ok()?
@@ -287,13 +340,40 @@ fn tokens(sql: &str) -> Option<Vec<ScanToken>> {
 }
 
 /// A string body: its value, where the value is in the statement, and how they map.
-struct StringBody {
-    value: String,
-    range: TextRange,
-    offsets: OffsetMap,
+pub(crate) struct StringBody {
+    pub(crate) value: String,
+    pub(crate) range: TextRange,
+    pub(crate) offsets: OffsetMap,
 }
 
 impl StringBody {
+    /// The string constant at `tokens[index]` whose value is `value`, like the body of a function
+    /// after its `AS`. A `U&'...'` constant has the escape character of the `UESCAPE` clause after
+    /// it.
+    pub(crate) fn at(value: &str, tokens: &[ScanToken], index: usize, sql: &str) -> Option<Self> {
+        let string = tokens.get(index)?;
+        match string.token() {
+            Token::Sconst => string_constant(value, string.range()?, sql, None),
+            Token::Usconst => {
+                // Postgres rejects a statement whose escape character is invalid, so it has no
+                // body to find.
+                let escape = Identifier::unicode_escape(
+                    tokens
+                        .get(index + 1..)?
+                        .iter()
+                        .map_while(|token| Some((token.token(), token.text(sql)?))),
+                )?;
+                string_constant(
+                    value,
+                    string.range()?,
+                    sql,
+                    Some(u8::try_from(escape).ok()?),
+                )
+            }
+            _ => None,
+        }
+    }
+
     /// The statements of the body, split like Postgres splits it.
     fn statements(self) -> Vec<EmbeddedStatement> {
         let whole = TextRange::up_to(TextSize::of(self.value.as_str()));
@@ -342,7 +422,7 @@ fn statement_range(body: &str, stmt: &pgls_query::protobuf::RawStmt) -> Option<T
 
 /// The string constant after an `AS` token whose value is the `AS` option of the function. A
 /// default of a parameter can have the same text, so the value alone doesn't locate it.
-fn string_body(
+pub(crate) fn string_body(
     create_fn: &CreateFunctionStmt,
     tokens: &[ScanToken],
     sql: &str,
@@ -352,27 +432,7 @@ fn string_body(
         if as_token.token() != Token::As {
             return None;
         }
-        let string = tokens.get(i + 1)?;
-        match string.token() {
-            Token::Sconst => string_constant(value, string.range()?, sql, None),
-            Token::Usconst => {
-                // Postgres rejects a statement whose escape character is invalid, so it has no
-                // body to find.
-                let escape = Identifier::unicode_escape(
-                    tokens
-                        .get(i + 2..)?
-                        .iter()
-                        .map_while(|token| Some((token.token(), token.text(sql)?))),
-                )?;
-                string_constant(
-                    value,
-                    string.range()?,
-                    sql,
-                    Some(u8::try_from(escape).ok()?),
-                )
-            }
-            _ => None,
-        }
+        StringBody::at(value, tokens, i + 1, sql)
     })
 }
 
