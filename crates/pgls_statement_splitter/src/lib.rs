@@ -707,6 +707,16 @@ mod tests {
         // explain is an unreserved keyword and remains usable as an identifier
         Tester::from("SELECT explain FROM contact;")
             .expect_statements(vec!["SELECT explain FROM contact;"]);
+
+        // A query in parentheses rather than the options, so the `select` after it starts a
+        // statement.
+        Tester::from("explain(SELECT)select").expect_statements(vec!["explain(SELECT)", "select"]);
+        Tester::from("explain ((select 1)) select 2")
+            .expect_statements(vec!["explain ((select 1))", "select 2"]);
+        Tester::from("explain (values (1)) select 2")
+            .expect_statements(vec!["explain (values (1))", "select 2"]);
+        Tester::from("explain (select 1) union select 2")
+            .expect_statements(vec!["explain (select 1) union select 2"]);
     }
 
     #[test]

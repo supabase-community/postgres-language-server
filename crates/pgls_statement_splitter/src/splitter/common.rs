@@ -151,6 +151,21 @@ impl Splitter<'_> {
                 .is_some_and(|prev| self.ends_operand(prev))
     }
 
+    /// Whether the `(` at the current token opens a query in parentheses rather than a list of
+    /// names, e.g. the columns of `INSERT INTO t (...)` or the options of `EXPLAIN (...)`:
+    /// `SELECT` and `WITH` are reserved, a `(` can't start a name, and a name `values` isn't
+    /// followed by `(`. Looks at most two tokens ahead.
+    ///
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12827
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11986
+    pub(crate) fn at_parenthesised_query(&self) -> bool {
+        match self.look_ahead() {
+            SyntaxKind::SELECT_KW | SyntaxKind::WITH_KW | SyntaxKind::L_PAREN => true,
+            SyntaxKind::VALUES_KW => self.nth(2) == SyntaxKind::L_PAREN,
+            _ => false,
+        }
+    }
+
     pub(crate) fn parenthesis(&mut self) -> SplitterResult {
         // Without the `(`, e.g. in half-written SQL, there's no `)` to look for: the next one
         // could be statements away.
@@ -215,17 +230,10 @@ impl Splitter<'_> {
                 }
                 SyntaxKind::L_PAREN => {
                     // The query of `INSERT INTO t (SELECT ...)` in parentheses, rather than the
-                    // column list, whose columns are names: `SELECT` and `WITH` are reserved, a
-                    // `(` can't start a name, and a column `values` isn't followed by `(`.
+                    // column list.
                     // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12269
-                    let query = within.contains(&SyntaxKind::INSERT_KW)
-                        && match self.look_ahead() {
-                            SyntaxKind::SELECT_KW | SyntaxKind::WITH_KW | SyntaxKind::L_PAREN => {
-                                true
-                            }
-                            SyntaxKind::VALUES_KW => self.nth(2) == SyntaxKind::L_PAREN,
-                            _ => false,
-                        };
+                    let query =
+                        within.contains(&SyntaxKind::INSERT_KW) && self.at_parenthesised_query();
                     self.parenthesis()?;
                     if query {
                         within = within.map(Self::insert_query);
