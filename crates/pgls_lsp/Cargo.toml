@@ -14,6 +14,7 @@ version              = "0.0.0"
 [dependencies]
 anyhow                   = { workspace = true }
 arbitrary                = { workspace = true, optional = true }
+flate2                   = { workspace = true, optional = true }
 futures                  = "0.3.31"
 parking_lot              = "0.12.3"
 pgls_analyse             = { workspace = true }
@@ -49,7 +50,14 @@ tokio                   = { workspace = true, features = ["macros"] }
 # Counts what the server is doing, so that a test can wait until it's idle (see `Activity`), and
 # the client of `pgls_lsp::testing`, for tests that talk to the server in the same process, and
 # the simulated editor sessions of the simulation test and the `lsp_sessions` fuzz target.
-testing = ["dep:arbitrary", "dep:proptest", "dep:sqlx", "dep:tower"]
+testing = [
+  "dep:arbitrary",
+  "dep:flate2",
+  "dep:proptest",
+  "dep:sqlx",
+  "dep:tower",
+  "pgls_workspace/testing",
+]
 
 [lib]
 doctest = false
