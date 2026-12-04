@@ -67,28 +67,22 @@ pub(super) fn emit_transaction_stmt(e: &mut EventEmitter, n: &TransactionStmt) {
             e.token(TokenKind::PREPARE_KW);
             e.space();
             e.token(TokenKind::TRANSACTION_KW);
-            if !n.gid.is_empty() {
-                e.space();
-                emit_single_quoted_str(e, &n.gid);
-            }
+            e.space();
+            emit_single_quoted_str(e, &n.gid);
         }
         TransactionStmtKind::TransStmtCommitPrepared => {
             e.token(TokenKind::COMMIT_KW);
             e.space();
             e.token(TokenKind::PREPARED_KW);
-            if !n.gid.is_empty() {
-                e.space();
-                emit_single_quoted_str(e, &n.gid);
-            }
+            e.space();
+            emit_single_quoted_str(e, &n.gid);
         }
         TransactionStmtKind::TransStmtRollbackPrepared => {
             e.token(TokenKind::ROLLBACK_KW);
             e.space();
             e.token(TokenKind::PREPARED_KW);
-            if !n.gid.is_empty() {
-                e.space();
-                emit_single_quoted_str(e, &n.gid);
-            }
+            e.space();
+            emit_single_quoted_str(e, &n.gid);
         }
         TransactionStmtKind::Undefined => {}
     }
