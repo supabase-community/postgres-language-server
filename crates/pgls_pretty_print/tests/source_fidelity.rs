@@ -612,7 +612,7 @@ fn a_statement_whose_empty_string_the_ast_loses_is_left_as_written() {
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let result = format_statement(FormatStatementParams::new(&ast, sql, &config));
         assert!(
-            matches!(result, Err(FormatError::RenderError { .. })),
+            matches!(result, Err(FormatError::LostEmptyString)),
             "{sql}: {result:?}"
         );
     }
