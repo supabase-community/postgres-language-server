@@ -2114,6 +2114,33 @@ VALUES
         ]);
     }
 
+    /// `CREATE TABLE ... AS` is no element of a schema, unlike `CREATE TABLE t (...)`, `OF` and
+    /// `PARTITION OF`.
+    #[test]
+    fn create_schema_before_create_table_as() {
+        Tester::from("CREATE SCHEMA I CREATE TABLE c AS select")
+            .expect_statements(vec!["CREATE SCHEMA I", "CREATE TABLE c AS select"]);
+        for (schema, table) in [
+            (
+                "CREATE SCHEMA AUTHORIZATION r",
+                "CREATE TABLE schema_not_existing.view AS SELECT 1;",
+            ),
+            ("CREATE SCHEMA s", "CREATE UNLOGGED TABLE t AS SELECT 1;"),
+            (
+                "CREATE SCHEMA s",
+                "CREATE TEMP TABLE IF NOT EXISTS c.s.t (a, b) WITH (fillfactor = 70) AS SELECT 1, 2;",
+            ),
+        ] {
+            Tester::from(format!("{schema}\n  {table}").as_str())
+                .expect_statements(vec![schema, table]);
+        }
+        assert_splits_like_psql(&[
+            "CREATE SCHEMA s CREATE TABLE t (a int);",
+            "CREATE SCHEMA s CREATE TABLE IF NOT EXISTS s.t () CREATE TABLE u OF typ;",
+            "CREATE SCHEMA s CREATE TABLE t PARTITION OF p DEFAULT;",
+        ]);
+    }
+
     #[test]
     fn with_that_starts_no_cte() {
         assert_splits_like_psql(&[
