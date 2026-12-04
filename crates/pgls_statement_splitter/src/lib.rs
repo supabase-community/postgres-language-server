@@ -232,8 +232,10 @@ pub fn split_edited(old: &str, previous: &SplitResult, new: &str) -> SplitResult
 /// 2. Pick the region: the statements of `previous` that the change touches, plus
 ///    [`EDIT_CONTEXT_STATEMENTS`] on each side and the rest of the ranges of the first pass they
 ///    were cut out of, and split that part of `new` alone.
-/// 3. Check that the context statements come out of the region as before. If they don't, the
-///    change reaches beyond the region, or the region's start isn't a statement start.
+/// 3. Check that the context statements come out of the region as before, and the ones after
+///    the change cut out of a longer range of the first pass as before. If they don't, the
+///    change reaches beyond the region, the region's start isn't a statement start, or the first
+///    pass looks past the region's end.
 /// 4. Put the result together: `previous` before the region, the region, and `previous` after
 ///    the region, shifted by the change in length. The errors are combined the same way.
 fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitResult> {
@@ -400,6 +402,18 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
             .map(|range| shift(*range))
             .collect::<Option<Vec<_>>>()?;
         if region_ranges.get(region_ranges.len() - after_count..) != Some(expected.as_slice()) {
+            return None;
+        }
+        // They have to be cut out of a longer range of the first pass as before, too: the first
+        // pass looks a few tokens past the end of the region, where `with` at the end of the
+        // text starts a CTE but `with alter` doesn't, so it can cut a range at the last `with`
+        // of the region that the whole text keeps whole.
+        let recovered_in_region = region
+            .ranges
+            .get(region.ranges.len() - after_count..)?
+            .iter()
+            .map(|range| region.is_recovered(range.start()));
+        if !recovered_in_region.eq((after..last).map(recovered)) {
             return None;
         }
     }
@@ -2518,6 +2532,17 @@ VALUES
             let previous = split(old);
             assert_eq!(split_edited(old, &previous, new), split(new), "{new}");
         }
+    }
+
+    /// The first pass of the region looks past its end: `with` at the end of the text starts a
+    /// CTE, so it cuts `with` off `select-select with`, which the whole text keeps in one range
+    /// before `alter table`. `with` is cut out of that range by the recovery.
+    #[test]
+    fn split_edited_keeps_the_ranges_of_the_first_pass_at_the_end_of_the_region() {
+        let old = "-select\nwith s()select-select with\nalter table";
+        let new = "-select\nwith\rs()select-select with\nalter table";
+        let previous = split(old);
+        assert_eq!(split_edited(old, &previous, new), split(new));
     }
 
     #[test]
