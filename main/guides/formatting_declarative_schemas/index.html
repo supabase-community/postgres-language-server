@@ -1282,10 +1282,7 @@ postgres-language-server<span class="w"> </span>format<span class="w"> </span>su
 </code></pre></div>
 <p>Bodies written with <code>begin atomic</code> are stored as a parsed tree and are not affected.</p>
 <h2 id="checking-formatting-in-ci">Checking formatting in CI<a class="headerlink" href="#checking-formatting-in-ci" title="Permanent link">&para;</a></h2>
-<p>Without <code>--write</code>, <code>format</code> exits with a non-zero code if a file is not formatted. Run it in CI to catch a schema or migration that was generated but not formatted:</p>
-<div class="highlight"><pre><span></span><code>postgres-language-server<span class="w"> </span>format<span class="w"> </span>supabase/schemas<span class="w"> </span>supabase/migrations
-</code></pre></div>
-<p>To only check the files a pull request changes, run <code>postgres-language-server format --changed</code> instead. It checks every file changed compared to your default branch, in place of the paths (see <a href="../vcs_integration/#process-only-changed-files">Integrate with VCS</a>). See <a href="../continuous_integration/">Continuous Integration</a> to install the CLI in your pipeline, and <a href="../../features/formatting/">Formatting</a> for all formatter options.</p>
+<p>Run <code>postgres-language-server format supabase/schemas supabase/migrations</code> without <code>--write</code> in CI to catch a schema or migration that was generated but not formatted. See <a href="../continuous_integration/#checking-formatting">Continuous Integration</a>.</p>
 
 
 

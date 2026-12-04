@@ -642,17 +642,6 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#editor-integration" class="md-nav__link">
-    <span class="md-ellipsis">
-      <span class="md-typeset">
-        Editor Integration
-      </span>
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
   <a href="#javascript-api" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1436,17 +1425,6 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#editor-integration" class="md-nav__link">
-    <span class="md-ellipsis">
-      <span class="md-typeset">
-        Editor Integration
-      </span>
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
   <a href="#javascript-api" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1737,8 +1715,6 @@ postgres-language-server<span class="w"> </span>format<span class="w"> </span>mi
 <p>The file doesn't need to exist. Its path is used to apply the project configuration (for example, a path matching <code>files.ignore</code> is printed back unchanged) and to label diagnostics. If a statement cannot be formatted, it is printed unchanged, its diagnostics are written to stderr, and the command exits with a non-zero code. When the formatter is disabled, the input is printed unchanged. <code>--stdin-file-path</code> cannot be combined with file paths, <code>--write</code>, <code>--staged</code> or <code>--changed</code>.</p>
 <h3 id="formatting-generated-sql">Formatting generated SQL<a class="headerlink" href="#formatting-generated-sql" title="Permanent link">&para;</a></h3>
 <p>To format the SQL that a tool like the Supabase CLI generates, run <code>format --write</code> after each generation. See <a href="../../guides/formatting_declarative_schemas/">Formatting Declarative Schemas</a>.</p>
-<h2 id="editor-integration">Editor Integration<a class="headerlink" href="#editor-integration" title="Permanent link">&para;</a></h2>
-<p>The formatter integrates with your editor via the Language Server Protocol. Use your editor's format document command (typically bound to a keyboard shortcut) to format SQL files.</p>
 <h2 id="javascript-api">JavaScript API<a class="headerlink" href="#javascript-api" title="Permanent link">&para;</a></h2>
 <p>The <code>@postgres-language-server/wasm</code> package formats SQL in-process, with the same options as the <code>format</code> section of the configuration file:</p>
 <div class="highlight"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">format</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s2">"@postgres-language-server/wasm"</span><span class="p">;</span>

@@ -1323,7 +1323,7 @@
 <span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">run</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">postgres-language-server check sql/</span>
 </code></pre></div>
 <h2 id="checking-formatting">Checking formatting<a class="headerlink" href="#checking-formatting" title="Permanent link">&para;</a></h2>
-<p>Without <code>--write</code>, <code>postgres-language-server format</code> does not modify any file. It prints a diff for every statement that would change and exits with a non-zero code if any file is not formatted, so it fails the job:</p>
+<p>Without <code>--write</code>, <code>format</code> fails the job if a file is not formatted (see <a href="../../features/formatting/#check-mode">check mode</a>):</p>
 <div class="highlight"><pre><span></span><code><span class="nt">jobs</span><span class="p">:</span>
 <span class="w">  </span><span class="nt">format</span><span class="p">:</span>
 <span class="w">    </span><span class="nt">runs-on</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ubuntu-latest</span>
@@ -1334,7 +1334,6 @@
 <span class="w">          </span><span class="nt">version</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">latest</span>
 <span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">run</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">postgres-language-server format sql/</span>
 </code></pre></div>
-<p>Run <code>postgres-language-server format sql/ --write</code> locally to fix the reported files. See <a href="../../features/formatting/#check-mode">Formatting</a> for details.</p>
 <h2 id="checking-migrations">Checking migrations<a class="headerlink" href="#checking-migrations" title="Permanent link">&para;</a></h2>
 <p>A common use-case is to check your migration files. Check out <a href=".././checking_migrations/">the dedicated guide</a> for details.</p>
 

@@ -1377,25 +1377,13 @@
 <span class="w">  </span><span class="p">}</span>
 <span class="p">}</span>
 </code></pre></div>
-<p>The former nested form <code>"rules": { "safety": { ... } }</code> still works, but prints a deprecation warning. See <a href="../../configuration/">Configuration</a> for the details.</p>
+<p>The nested form from before 0.27, <code>"rules": { "safety": { ... } }</code>, still works but prints a deprecation warning. See <a href="../../guides/upgrading_to_0_27/">Upgrading to 0.27</a>.</p>
 <h2 id="suppressing-diagnostics">Suppressing Diagnostics<a class="headerlink" href="#suppressing-diagnostics" title="Permanent link">&para;</a></h2>
-<p>You can suppress specific diagnostics using comments:</p>
-<div class="highlight"><pre><span></span><code><span class="c1">-- pgls-ignore banDropColumn: Intentionally dropping deprecated column</span>
-<span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="k">DROP</span><span class="w"> </span><span class="k">COLUMN</span><span class="w"> </span><span class="n">deprecated_field</span><span class="p">;</span>
-
-<span class="c1">-- pgls-ignore banDropTable: Cleanup during migration</span>
-<span class="k">DROP</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">temp_migration_table</span><span class="p">;</span>
-</code></pre></div>
-<p>For more details on suppressions check out <a href="../../guides/suppressions/">our guide</a>.</p>
+<p>A <code>-- pgls-ignore &lt;rule&gt;</code> comment suppresses a rule for the statement below it. See <a href="../../guides/suppressions/">Suppressions</a>.</p>
 <h2 id="schema-aware-analysis">Schema-Aware Analysis<a class="headerlink" href="#schema-aware-analysis" title="Permanent link">&para;</a></h2>
 <p>Some rules require a database connection to perform schema-aware analysis, like the rules of the <code>typecheck</code> group described in <a href="../type_checking/">Type Checking</a>. If no connection is configured, they are skipped.</p>
 <h2 id="cli-usage">CLI Usage<a class="headerlink" href="#cli-usage" title="Permanent link">&para;</a></h2>
-<p>The linter can also be used via the CLI for CI integration:</p>
-<div class="highlight"><pre><span></span><code><span class="c1"># Lint specific files</span>
-postgres-language-server<span class="w"> </span>check<span class="w"> </span>migrations/
-</code></pre></div>
-<p>Which rules run is set in the configuration file, see above.</p>
-<p>See the <a href="../../reference/cli/">CLI Reference</a> for more options, and check the guide on <a href="../../guides/checking_migrations/">linting migrations</a>.</p>
+<p><code>postgres-language-server check</code> runs the linter on files and folders. See <a href="../../guides/checking_migrations/">Checking Migrations</a> and the <a href="../../reference/cli/#postgres-language-server-check">CLI reference</a>.</p>
 <h2 id="autofix">Autofix<a class="headerlink" href="#autofix" title="Permanent link">&para;</a></h2>
 <p>Some rules can fix the issues they report. The fixes come in two kinds:</p>
 <ul>

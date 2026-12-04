@@ -1402,34 +1402,11 @@ nix<span class="w"> </span>run<span class="w"> </span>nixpkgs#postgres-language-
 </code></pre></div>
 <p>In a NixOS, home-manager or <code>devShell</code> configuration, add <code>pkgs.postgres-language-server</code> to the list of packages. The nixpkgs version can lag behind the latest GitHub release.</p>
 <h2 id="using-a-published-binary">Using a published binary<a class="headerlink" href="#using-a-published-binary" title="Permanent link">&para;</a></h2>
-<p>To install postgres-language-server, grab the executable for your platform from the latest CLI release on GitHub and give it execution permission.</p>
-<div class="highlight"><pre><span></span><code><span class="c1"># macOS arm (M1 or newer)</span>
-curl<span class="w"> </span>-L<span class="w"> </span>https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_aarch64-apple-darwin<span class="w"> </span>-o<span class="w"> </span>postgres-language-server
+<p>Download the binary for your platform (see the <a href="#supported-platforms">table above</a>) from the latest release on GitHub and make it executable:</p>
+<div class="highlight"><pre><span></span><code>curl<span class="w"> </span>-L<span class="w"> </span>https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_aarch64-apple-darwin<span class="w"> </span>-o<span class="w"> </span>postgres-language-server
 chmod<span class="w"> </span>+x<span class="w"> </span>postgres-language-server
-
-<span class="c1"># macOS x86_64</span>
-curl<span class="w"> </span>-L<span class="w"> </span>https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_x86_64-apple-darwin<span class="w"> </span>-o<span class="w"> </span>postgres-language-server
-chmod<span class="w"> </span>+x<span class="w"> </span>postgres-language-server
-
-<span class="c1"># Linux (x86_64)</span>
-curl<span class="w"> </span>-L<span class="w"> </span>https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_x86_64-unknown-linux-gnu<span class="w"> </span>-o<span class="w"> </span>postgres-language-server
-chmod<span class="w"> </span>+x<span class="w"> </span>postgres-language-server
-
-<span class="c1"># Linux (x86_64, musl)</span>
-curl<span class="w"> </span>-L<span class="w"> </span>https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_x86_64-unknown-linux-musl<span class="w"> </span>-o<span class="w"> </span>postgres-language-server
-chmod<span class="w"> </span>+x<span class="w"> </span>postgres-language-server
-
-<span class="c1"># Linux (aarch64)</span>
-curl<span class="w"> </span>-L<span class="w"> </span>https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_aarch64-unknown-linux-gnu<span class="w"> </span>-o<span class="w"> </span>postgres-language-server
-chmod<span class="w"> </span>+x<span class="w"> </span>postgres-language-server
-
-<span class="c1"># Windows (x86_64, PowerShell)</span>
-Invoke-WebRequest<span class="w"> </span>-Uri<span class="w"> </span><span class="s2">"https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_x86_64-pc-windows-msvc.exe"</span><span class="w"> </span>-OutFile<span class="w"> </span><span class="s2">"postgres-language-server.exe"</span>
-
-<span class="c1"># Windows (aarch64, PowerShell)</span>
-Invoke-WebRequest<span class="w"> </span>-Uri<span class="w"> </span><span class="s2">"https://github.com/supabase-community/postgres-language-server/releases/latest/download/postgres-language-server_aarch64-pc-windows-msvc.exe"</span><span class="w"> </span>-OutFile<span class="w"> </span><span class="s2">"postgres-language-server.exe"</span>
 </code></pre></div>
-<p>Now you can use the Postgres Language Server by simply running <code>./postgres-language-server</code>.</p>
+<p>On Windows, download the <code>.exe</code> with <code>Invoke-WebRequest -Uri &lt;url&gt; -OutFile postgres-language-server.exe</code>.</p>
 <h2 id="build-from-source">Build from source<a class="headerlink" href="#build-from-source" title="Permanent link">&para;</a></h2>
 <p>The CLI is not published to crates.io, so <code>cargo install postgres-language-server</code> does not work. To build it yourself, clone the repository with its submodule (<a href="https://github.com/pganalyze/libpg_query">libpg_query</a> lives in <code>crates/pgls_query/vendor/libpg_query</code>):</p>
 <div class="highlight"><pre><span></span><code>git<span class="w"> </span>clone<span class="w"> </span>--recursive<span class="w"> </span>https://github.com/supabase-community/postgres-language-server
@@ -1449,7 +1426,6 @@ Invoke-WebRequest<span class="w"> </span>-Uri<span class="w"> </span><span class
 <div class="highlight"><pre><span></span><code>cargo<span class="w"> </span>build<span class="w"> </span>--release<span class="w"> </span>-p<span class="w"> </span>pgls_cli
 </code></pre></div>
 <p>The binary is <code>target/release/postgres-language-server</code>. A bare <code>cargo build</code> in the root builds the whole workspace, including the code generators and test tooling, which you don't need for the CLI.</p>
-<p>A clean release build takes about 4 minutes with <code>-j 6</code> on 8 cores and uses about 1.7 GB of disk in <code>target/</code>. The largest single process peaks at about 2.6 GB of RAM: <code>tree-sitter generate</code> needs about 2.5 GB.</p>
 
 
 
