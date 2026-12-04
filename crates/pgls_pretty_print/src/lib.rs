@@ -272,6 +272,16 @@ fn format_statement_once(
         identifiers::truncated_identifiers(source),
     )?;
 
+    // The AST has `""` for both `''` and a string that isn't written, like the file of `COPY t TO ''`
+    // and of `COPY t TO STDOUT`, so an output that lost an `''` can parse to the same AST.
+    let empty_strings = source.empty_string_count();
+    if empty_strings > 0 && Source::scan(&output).empty_string_count() < empty_strings {
+        return Err(FormatError::RenderError {
+            message: "the AST doesn't keep an empty string, the statement was left as written"
+                .to_string(),
+        });
+    }
+
     // BETA: Verify formatted output parses to semantically equivalent AST
     let parsed_output = pgls_query::parse(&output).map_err(|e| FormatError::ParseError {
         message: format!("Formatted SQL failed to parse: {e}"),
