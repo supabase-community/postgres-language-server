@@ -282,6 +282,25 @@ mod tests {
         }
     }
 
+    /// The `N` of a national character string `N'…'` is the keyword `NCHAR`, and the string is a
+    /// token of its own, as in Postgres' scanner, also after the prefix of a named parameter,
+    /// which the scanner reads as an operator. Found by `lexer_vs_scan` with `n'x'`.
+    #[test]
+    fn national_string_prefix_is_nchar() {
+        let lexed = lex("n'x'");
+        assert_eq!(lexed.kind(0), SyntaxKind::NCHAR_KW);
+        assert_eq!(lexed.text(0), "n");
+        assert_eq!(lexed.kind(1), SyntaxKind::STRING);
+        assert_eq!(lexed.text(1), "'x'");
+        for sql in [
+            "n'x'",
+            "select N'x', n'', n'a'\n'b', n 'x', nn'x', an'x', n",
+            "select $n'x', @n'x'",
+        ] {
+            assert_eq!(lex(sql).scanner_difference(), Ok(None), "{sql:?}");
+        }
+    }
+
     #[test]
     fn finds_lex_errors() {
         // Test with unterminated block comment

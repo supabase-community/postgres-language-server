@@ -41,7 +41,7 @@ pub(super) fn resolve_column_ref(r: &mut Resolver, n: &ColumnRef) {
             let reference = column_reference(r, item, name, n.location);
             let missing = item.is_some_and(|item| item.has_column(name) == Some(false));
             record(r, reference);
-            if missing && !may_be_function_call(r, name) {
+            if missing && !r.may_be_function_call(name) {
                 r.report(
                     FindingKind::UnknownColumn {
                         relation: Some(format!("{schema}.{relation}")),
@@ -109,7 +109,7 @@ fn resolve_qualified_column(r: &mut Resolver, qualifier: &str, name: &str, locat
         let reference = column_reference(r, Some(item), name, location);
         let missing = item.has_column(name) == Some(false);
         record(r, reference);
-        if missing && !may_be_function_call(r, name) {
+        if missing && !r.may_be_function_call(name) {
             r.report(
                 FindingKind::UnknownColumn {
                     relation: Some(qualifier.to_owned()),
@@ -151,7 +151,7 @@ fn resolve_qualified_column(r: &mut Resolver, qualifier: &str, name: &str, locat
             };
             if let Some(attributes) = attributes
                 && !attributes.iter().any(|attribute| attribute.name == name)
-                && !may_be_function_call(r, name)
+                && !r.may_be_function_call(name)
             {
                 r.report(
                     FindingKind::UnknownColumn {
@@ -243,20 +243,5 @@ fn column_reference(
 fn record(r: &mut Resolver, reference: Option<Reference>) {
     if let Some(reference) = reference {
         r.record(reference);
-    }
-}
-
-/// Postgres reads `t.name` as the function call `name(t)` when `t` has no column `name`
-/// ([`transformColumnRef`] falls back to [`ParseFuncOrColumn`]).
-///
-/// [`transformColumnRef`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_expr.c#L509
-/// [`ParseFuncOrColumn`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c#L90
-fn may_be_function_call(r: &Resolver, name: &str) -> bool {
-    match r.catalog.functions(None, name, r.search_path) {
-        Lookup::Found(overloads) => overloads
-            .iter()
-            .any(|overload| overload.min_args <= 1 && overload.max_args.is_none_or(|max| max >= 1)),
-        Lookup::Missing => false,
-        Lookup::Unknown => true,
     }
 }

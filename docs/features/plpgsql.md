@@ -19,16 +19,15 @@ For any `CREATE FUNCTION` statement with the language `PL/pgSQL`, the following 
 
 When `plpgsql_check` checks a function, it also reports its syntax errors at the offending token (only an error at the very end of the body still covers the whole body), so the language server no longer reports the `libpg_query` syntax error on the entire function body. The `libpg_query` error is still reported when `plpgsql_check` cannot check the function: when there is no database connection, the extension is not installed or the integration is disabled, the function cannot be created in the database, or no trigger uses a trigger function.
 
-The integration provides more detailed and actionable feedback compared to basic syntax checking, including:
+Beyond syntax errors, `plpgsql_check` reports:
 
-> - checks fields of referenced database objects and types inside embedded SQL
-> - validates you are using the correct types for function parameters
-> - identifies unused variables and function arguments, unmodified OUT arguments
-> - partial detection of dead code (code after an RETURN command)
-> - detection of missing RETURN command in function (common after exception handlers, complex logic)
-> - tries to identify unwanted hidden casts, which can be a performance issue like unused indexes
-> - ability to collect relations and functions used by function
-> - ability to check EXECUTE statements against SQL injection vulnerability
+- references to columns and types that don't exist inside embedded SQL
+- arguments of the wrong type in function calls
+- unused variables and arguments, and `OUT` arguments that are never set
+- dead code after a `RETURN`
+- a missing `RETURN`, common after exception handlers
+- hidden casts that can keep an index from being used
+- `EXECUTE` statements open to SQL injection
 
 You can always disable the integration if you do not want the language server to hit your development database.
 

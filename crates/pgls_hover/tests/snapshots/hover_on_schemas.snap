@@ -9,7 +9,7 @@ select * from auth.users;
 ```
 
 # Hover Results
-### `auth` - owned by postgres  
+**`auth` - owned by postgres**  
 ```plain  
   
 ```  
