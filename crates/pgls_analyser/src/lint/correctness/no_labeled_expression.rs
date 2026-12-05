@@ -84,15 +84,16 @@ impl LinterRule for NoLabeledExpression {
                     let range: TextRange = last.range()?;
                     Some(statement.source_range(range))
                 });
-            let span = label.or_else(|| plpgsql.expression_range(expr));
+            // The whole expression, where plpgsql_check reports the label too: at its start.
             diagnostics.push(
                 LinterDiagnostic::new(
                     rule_category!(),
-                    span,
+                    plpgsql.expression_range(expr),
                     markup! {
                         "The word "<Emphasis>{target.name}</Emphasis>" after this expression is a label."
                     },
                 )
+                .detail(label, "This word is the label.")
                 .note(
                     "Postgres reads it as the name of the expression's column, which PL/pgSQL drops. Complete the expression, or remove the word.",
                 ),
@@ -109,7 +110,7 @@ mod tests {
     }
 
     #[test]
-    fn points_at_the_label() {
+    fn points_at_the_expression() {
         assert_eq!(
             spans(
                 "create function f() returns void language plpgsql as $$
@@ -121,7 +122,7 @@ mod tests {
                   end if;
                 end $$"
             ),
-            ["x", "and", "\"Label\""]
+            ["v := 10 x", "v = 10 and", "v as \"Label\""]
         );
     }
 
@@ -130,7 +131,7 @@ mod tests {
     fn points_into_an_escaped_body() {
         assert_eq!(
             spans("do 'declare v text; begin v := ''a'' || ''b'' c; end'"),
-            ["c"]
+            ["v := ''a'' || ''b'' c"]
         );
     }
 }

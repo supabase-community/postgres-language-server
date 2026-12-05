@@ -33,9 +33,18 @@ $$;
 ```
 
 ```sh
-code-block.sql:3:13 lint/noLabeledExpression ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+code-block.sql:3:6 lint/noLabeledExpression ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
   ! The word and after this expression is a label.
+  
+    1 │ create function is_ten(v int) returns bool language plpgsql as $$
+    2 │ begin
+  > 3 │   if v = 10 and then
+      │      ^^^^^^^^^^
+    4 │     return true;
+    5 │   end if;
+  
+  i This word is the label.
   
     1 │ create function is_ten(v int) returns bool language plpgsql as $$
     2 │ begin

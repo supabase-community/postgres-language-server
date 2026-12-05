@@ -41,6 +41,8 @@ lint/noLabeledExpression ━━━━━━━━━━━━━━━━━━�
 
   × The word one after this expression is a label.
   
+  i This word is the label.
+  
   i Postgres reads it as the name of the expression's column, which PL/pgSQL drops. Complete the expression, or remove the word.
   
 
@@ -48,6 +50,8 @@ lint/noLabeledExpression ━━━━━━━━━━━━━━━━━━�
 lint/noLabeledExpression ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
   × The word x after this expression is a label.
+  
+  i This word is the label.
   
   i Postgres reads it as the name of the expression's column, which PL/pgSQL drops. Complete the expression, or remove the word.
   
@@ -57,6 +61,8 @@ lint/noLabeledExpression ━━━━━━━━━━━━━━━━━━�
 
   × The word and after this expression is a label.
   
+  i This word is the label.
+  
   i Postgres reads it as the name of the expression's column, which PL/pgSQL drops. Complete the expression, or remove the word.
   
 
@@ -64,6 +70,8 @@ lint/noLabeledExpression ━━━━━━━━━━━━━━━━━━�
 lint/noLabeledExpression ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
   × The word xx after this expression is a label.
+  
+  i This word is the label.
   
   i Postgres reads it as the name of the expression's column, which PL/pgSQL drops. Complete the expression, or remove the word.
   
@@ -73,6 +81,8 @@ lint/noLabeledExpression ━━━━━━━━━━━━━━━━━━�
 
   × The word next after this expression is a label.
   
+  i This word is the label.
+  
   i Postgres reads it as the name of the expression's column, which PL/pgSQL drops. Complete the expression, or remove the word.
   
 
@@ -80,6 +90,8 @@ lint/noLabeledExpression ━━━━━━━━━━━━━━━━━━�
 lint/noLabeledExpression ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
   × The word zero after this expression is a label.
+  
+  i This word is the label.
   
   i Postgres reads it as the name of the expression's column, which PL/pgSQL drops. Complete the expression, or remove the word.
   
@@ -89,6 +101,8 @@ lint/noLabeledExpression ━━━━━━━━━━━━━━━━━━�
 
   × The word y after this expression is a label.
   
+  i This word is the label.
+  
   i Postgres reads it as the name of the expression's column, which PL/pgSQL drops. Complete the expression, or remove the word.
   
 
@@ -96,5 +110,7 @@ lint/noLabeledExpression ━━━━━━━━━━━━━━━━━━�
 lint/noLabeledExpression ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
   × The word c after this expression is a label.
+  
+  i This word is the label.
   
   i Postgres reads it as the name of the expression's column, which PL/pgSQL drops. Complete the expression, or remove the word.
