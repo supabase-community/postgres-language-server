@@ -1,5 +1,4 @@
 -- Values of the variable's type, binary coercible to it, constants, and conversions that certainly fail.
--- catalog: builtin
 -- expect_no_diagnostics
 create function performance_casts_valid(n int, v varchar, flag boolean) returns text language plpgsql as $$
 declare

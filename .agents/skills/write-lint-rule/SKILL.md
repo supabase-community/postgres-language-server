@@ -18,7 +18,7 @@ description: Write or change a lint rule of pgls_analyser, from scaffolding to s
 ## Traps
 
 - Keep `version: "next"`; the release workflow replaces it.
-- The vendored libpg_query is Postgres 18 and parses syntax older servers reject. Where the server version matters, check `server_version_num()` of the catalog; specs set it with `-- server_version_num: 150000`, and `-- catalog: builtin` gives a rule outside `typecheck` the built-in catalog.
+- The vendored libpg_query is Postgres 18 and parses syntax older servers reject. Where the server version matters, check `server_version_num()` of the catalog; specs set it with `-- server_version_num: 150000`. Every spec gets the built-in catalog; `-- catalog: none` (or the docs code block tag `no_catalog`) runs it without a database.
 - The parser truncates identifiers to 63 bytes. For the text as written, read the tokens (`ctx.tokens()`, `pgls_query::scan`).
 - `ctx.stmt().iter()` walks every nested node (CTEs, subqueries, `ON CONFLICT`, ...).
 - Rules about locks, scans and rewrites skip tables created earlier in the same transaction: `ctx.is_new_relation(relation)`. Rules that only matter in migrations set `applies_to: pgls_analyse::AppliesTo::Migration`.

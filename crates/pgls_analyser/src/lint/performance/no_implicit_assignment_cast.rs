@@ -18,9 +18,9 @@ declare_lint_rule! {
     /// Values whose type is binary coercible to the variable's, like `varchar` to `text`, need
     /// no conversion, and the cast of a constant assigned to a variable, like `x numeric := 1`,
     /// is computed once. Neither is reported. The value of a `RETURN` or `RETURN NEXT` is cast to
-    /// the result type each time, a constant too. A conversion through text that certainly fails is reported by
-    /// `assignmentTypeMismatch`. The rule needs the types of a database connection, so it reports
-    /// nothing without one.
+    /// the result type each time, a constant too. A conversion through text that certainly fails
+    /// is reported by `assignmentTypeMismatch`. The rule needs the types of a database, so it
+    /// reports nothing without a connection.
     ///
     /// [`transformPLAssignStmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L2783
     /// [`get_cast_hashentry`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L7942
@@ -31,7 +31,7 @@ declare_lint_rule! {
     ///
     /// `count(*)` returns a `bigint`, which is cast to `int` each time:
     ///
-    /// ```sql,expect_diagnostic,ignore
+    /// ```sql,expect_diagnostic
     /// create function performance_count() returns int language plpgsql as $$
     /// declare
     ///   n int;
