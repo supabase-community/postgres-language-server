@@ -13,17 +13,31 @@ pub(crate) fn emit_with_options(e: &mut EventEmitter, options: &[Node]) {
 }
 
 /// Emits an option of `CREATE DATABASE` or `ALTER DATABASE`: `name value`, or `name = DEFAULT`,
-/// which has no value (`createdb_opt_name opt_equal DEFAULT`).
-/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11414
+/// which has no value (`createdb_opt_name opt_equal DEFAULT`). The parser makes a word, a keyword
+/// (`true`, `on`) or a string constant all a string (`opt_boolean_or_string`), so a string prints
+/// as a word where it can.
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11405
 pub(crate) fn emit_createdb_option(e: &mut EventEmitter, n: &Node) {
-    emit_node(e, n);
-    if let Some(NodeEnum::DefElem(def)) = n.node.as_ref()
-        && def.arg.is_none()
-    {
-        e.space();
-        e.token(TokenKind::IDENT("=".to_string()));
-        e.space();
-        e.token(TokenKind::DEFAULT_KW);
+    let Some(NodeEnum::DefElem(def)) = n.node.as_ref() else {
+        emit_node(e, n);
+        return;
+    };
+    match def.arg.as_ref().and_then(|arg| arg.node.as_ref()) {
+        Some(NodeEnum::String(value)) => {
+            emit_label_maybe_quoted(e, &def.defname);
+            e.space();
+            e.token(TokenKind::IDENT("=".to_string()));
+            e.space();
+            emit_word_or_string(e, &value.sval);
+        }
+        Some(_) => emit_node(e, n),
+        None => {
+            emit_node(e, n);
+            e.space();
+            e.token(TokenKind::IDENT("=".to_string()));
+            e.space();
+            e.token(TokenKind::DEFAULT_KW);
+        }
     }
 }
 
