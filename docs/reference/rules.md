@@ -24,8 +24,11 @@ Code that fails at runtime for reasons other than names or types.
 | [banUncommittedTransaction](./rules/ban-uncommitted-transaction.md) ✅ 🛠 🔧 | A transaction is started but never committed or rolled back. | [squawk/ban-uncommitted-transaction](https://squawkhq.com/docs/ban-uncommitted-transaction) |
 | [identifierTooLong](./rules/identifier-too-long.md) ✅ 🔧 | Identifiers longer than 63 bytes are silently truncated. | [squawk/identifier-too-long](https://squawkhq.com/docs/identifier-too-long) |
 | [invalidDropTypeSignature](./rules/invalid-drop-type-signature.md) ✅ | `DROP TYPE` and `DROP DOMAIN` don't take a parameter list. |  |
+| [noUnassignedOutParameters](./rules/no-unassigned-out-parameters.md) | `OUT` parameters of a PL/pgSQL function or procedure that its body never assigns. | [plpgsql_check/unmodified-out](https://github.com/okbob/plpgsql_check) |
 | [noUnreachableCode](./rules/no-unreachable-code.md) ✅ | Statements that control can never reach in a PL/pgSQL function or `DO` block. | [plpgsql_check/unreachable-code](https://github.com/okbob/plpgsql_check) |
+| [noUnreadParameters](./rules/no-unread-parameters.md) | Parameters of a PL/pgSQL function or procedure that its body assigns but never reads. | [plpgsql_check/never-read-parameter](https://github.com/okbob/plpgsql_check) |
 | [noUnreadVariables](./rules/no-unread-variables.md) | Variables of a PL/pgSQL function or `DO` block that are assigned but never read. | [plpgsql_check/never-read-variable](https://github.com/okbob/plpgsql_check) |
+| [noUnusedParameters](./rules/no-unused-parameters.md) | Parameters of a PL/pgSQL function or procedure that its body never uses. | [plpgsql_check/unused-parameter](https://github.com/okbob/plpgsql_check) |
 | [noUnusedVariables](./rules/no-unused-variables.md) | Variables that a PL/pgSQL function or `DO` block declares but never uses. | [plpgsql_check/unused-variable](https://github.com/okbob/plpgsql_check) |
 | [transactionNesting](./rules/transaction-nesting.md) | Detects problematic transaction nesting that could lead to unexpected behavior. | [squawk/transaction-nesting](https://squawkhq.com/docs/transaction-nesting) |
 

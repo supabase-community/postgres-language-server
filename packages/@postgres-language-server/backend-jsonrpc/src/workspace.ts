@@ -147,8 +147,11 @@ export type Category =
   | "lint/lockTimeoutWarning"
   | "lint/missingFromClauseEntry"
   | "lint/multipleAlterTable"
+  | "lint/noUnassignedOutParameters"
   | "lint/noUnreachableCode"
+  | "lint/noUnreadParameters"
   | "lint/noUnreadVariables"
+  | "lint/noUnusedParameters"
   | "lint/noUnusedVariables"
   | "lint/operatorTypeMismatch"
   | "lint/preferBigInt"
@@ -1398,13 +1401,25 @@ export interface LinterRules {
    */
   multipleAlterTable?: RuleConfiguration_for_Null;
   /**
+   * OUT parameters of a PL/pgSQL function or procedure that its body never assigns.
+   */
+  noUnassignedOutParameters?: RuleConfiguration_for_Null;
+  /**
    * Statements that control can never reach in a PL/pgSQL function or DO block.
    */
   noUnreachableCode?: RuleConfiguration_for_Null;
   /**
+   * Parameters of a PL/pgSQL function or procedure that its body assigns but never reads.
+   */
+  noUnreadParameters?: RuleConfiguration_for_Null;
+  /**
    * Variables of a PL/pgSQL function or DO block that are assigned but never read.
    */
   noUnreadVariables?: RuleConfiguration_for_Null;
+  /**
+   * Parameters of a PL/pgSQL function or procedure that its body never uses.
+   */
+  noUnusedParameters?: RuleConfiguration_for_Null;
   /**
    * Variables that a PL/pgSQL function or DO block declares but never uses.
    */
