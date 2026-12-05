@@ -121,77 +121,28 @@ pub(crate) fn emit_object_name(e: &mut EventEmitter, object_type: ObjectType, ob
         } else {
             emit_node(e, object);
         }
-    } else if object_type == ObjectType::ObjectTabconstraint {
-        // Format: CONSTRAINT constraint_name ON table_name
-        // The list has [table_name, constraint_name]
-        if let Some(NodeEnum::List(list)) = object.node.as_ref() {
-            if let [first, second] = list.items.as_slice() {
-                // Emit constraint name first (second element)
-                emit_node(e, second);
+    } else if matches!(
+        object_type,
+        ObjectType::ObjectTabconstraint
+            | ObjectType::ObjectPolicy
+            | ObjectType::ObjectRule
+            | ObjectType::ObjectTrigger
+    ) {
+        // Format: CONSTRAINT name ON table_name, where the list is the parts of the possibly
+        // qualified table name followed by the name: [schema, table, name]
+        let parts = match object.node.as_ref() {
+            Some(NodeEnum::List(list)) => list.items.split_last(),
+            _ => None,
+        };
+        match parts {
+            Some((name, table)) if !table.is_empty() => {
+                emit_node(e, name);
                 e.line(LineType::SoftOrSpace);
                 e.token(TokenKind::ON_KW);
                 e.space();
-                // Then table name (first element)
-                emit_node(e, first);
-            } else {
-                emit_node(e, object);
+                emit_dot_separated_list(e, table);
             }
-        } else {
-            emit_node(e, object);
-        }
-    } else if object_type == ObjectType::ObjectRule {
-        // Format: RULE rule_name ON table_name
-        // The list has [table_name, rule_name]
-        if let Some(NodeEnum::List(list)) = object.node.as_ref() {
-            if let [first, second] = list.items.as_slice() {
-                // Emit rule name first (second element)
-                emit_node(e, second);
-                e.line(LineType::SoftOrSpace);
-                e.token(TokenKind::ON_KW);
-                e.space();
-                // Then table name (first element)
-                emit_node(e, first);
-            } else {
-                emit_node(e, object);
-            }
-        } else {
-            emit_node(e, object);
-        }
-    } else if object_type == ObjectType::ObjectTrigger {
-        // Format: TRIGGER trigger_name ON table_name
-        // The list has [table_name, trigger_name]
-        if let Some(NodeEnum::List(list)) = object.node.as_ref() {
-            if let [first, second] = list.items.as_slice() {
-                // Emit trigger name first (second element)
-                emit_node(e, second);
-                e.line(LineType::SoftOrSpace);
-                e.token(TokenKind::ON_KW);
-                e.space();
-                // Then table name (first element)
-                emit_node(e, first);
-            } else {
-                emit_node(e, object);
-            }
-        } else {
-            emit_node(e, object);
-        }
-    } else if object_type == ObjectType::ObjectPolicy {
-        // Format: POLICY policy_name ON table_name
-        // The list has [table_name, policy_name]
-        if let Some(NodeEnum::List(list)) = object.node.as_ref() {
-            if let [first, second] = list.items.as_slice() {
-                // Emit policy name first (second element)
-                emit_node(e, second);
-                e.line(LineType::SoftOrSpace);
-                e.token(TokenKind::ON_KW);
-                e.space();
-                // Then table name (first element)
-                emit_node(e, first);
-            } else {
-                emit_node(e, object);
-            }
-        } else {
-            emit_node(e, object);
+            _ => emit_node(e, object),
         }
     } else if object_type == ObjectType::ObjectUserMapping {
         // A user mapping needs FOR before the role name
