@@ -171,18 +171,18 @@ pub(super) fn emit_isolation_level(e: &mut EventEmitter, def: &DefElem) {
     e.token(TokenKind::LEVEL_KW);
     e.take_trailing_comments_at(def.location);
 
-    if let Some(NodeEnum::AConst(level)) = level.and_then(|level| level.node.as_ref())
-        && let Some(a_const::Val::Sval(words)) = &level.val
+    if let Some(NodeEnum::AConst(constant)) = level.and_then(|level| level.node.as_ref())
+        && let Some(a_const::Val::Sval(words)) = &constant.val
     {
         e.space();
         // The level is written as keywords rather than through emit_node, so this is the only
         // place that can emit the comments written next to it. A comment after its first keyword
         // stays before the keyword it was written before, as in `read /* x */ committed`.
-        emit_with_comments_at(e, level.location, |e| {
+        emit_with_comments_at(e, constant.location, |e| {
             for (index, word) in words.sval.split_whitespace().enumerate() {
                 if index > 0 {
                     e.take_trailing_comments_before_keyword_at(
-                        level.location,
+                        constant.location,
                         &word.to_ascii_lowercase(),
                     );
                     e.space();
