@@ -279,13 +279,15 @@ report at `body_range()`, never at a guessed range. Skip the statements on line 
 adds, and plpgsql_check's pragmas (`PLpgSqlStmt::is_plpgsql_check_pragma`).
 
 A rule ported from plpgsql_check has `sources: &[RuleSource::PlpgsqlCheck("<id>")]`, the id of
-its row in the port catalogue, and a row in `PlPgSqlCheckIssue::rule`
-(`crates/pgls_plpgsql_check`): plpgsql_check's message mapped to the rule's category. The
-database check then drops that message for functions libpg_query parses, which the rule covers,
-and gives it the rule's category elsewhere. Write the messages, docs and specs yourself; if you
-copy text or tests from plpgsql_check, vendor its MIT notice like `crates/pgls_pglinter/vendor`.
-Add the rule to `PLPGSQL_FUNCTION_RULES` in `tests/postgres_regress.rs` and review its findings on
-Postgres' regression suite.
+its row in the port catalogue. Every port PR also adds the plpgsql_check message templates of its
+check to the map in `PlPgSqlCheckIssue::rule` (`crates/pgls_plpgsql_check`), so that the database
+check and the rule are one switch: the database check drops those messages for functions
+libpg_query parses, which the rule covers, and elsewhere gives them the rule's category, so that
+the rule's suppressions apply and they are only reported where the rule is enabled for the file.
+
+Write the messages, docs and specs yourself; if you copy text or tests from plpgsql_check, vendor
+its MIT notice like `crates/pgls_pglinter/vendor`. Add the rule to `PLPGSQL_FUNCTION_RULES` in
+`tests/postgres_regress.rs` and review its findings on Postgres' regression suite.
 
 Cost: `flow()` is O(statements) per function and `locations()` O(body), only when a rule reads
 them; 20,000 statements take 3 ms to follow in a release build. Without a function rule enabled the

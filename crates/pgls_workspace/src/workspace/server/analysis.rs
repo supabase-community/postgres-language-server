@@ -41,6 +41,21 @@ impl DocumentAnalysis {
         &self.result.diagnostics
     }
 
+    /// Whether a diagnostic of the database checks is reported. A plpgsql_check finding that
+    /// has the category of the lint rule that ports its check, see
+    /// `pgls_plpgsql_check::PlPgSqlCheckIssue::rule`, is that rule's: only reported where the rule
+    /// is enabled for the file. It is filtered here and not when the checks run, since their
+    /// results are reused while the rule configuration changes.
+    #[cfg(feature = "db")]
+    pub(crate) fn reports_database_diagnostic(
+        &self,
+        diagnostic: &impl pgls_diagnostics::Diagnostic,
+    ) -> bool {
+        diagnostic.category().is_none_or(|category| {
+            !category.name().starts_with("lint/") || self.result.enables(category)
+        })
+    }
+
     /// What the analyser learned about the statement at `range`, if it analysed it.
     #[cfg(feature = "db")]
     pub(crate) fn statement(&self, range: TextRange) -> Option<&pgls_analyser::StatementAnalysis> {
