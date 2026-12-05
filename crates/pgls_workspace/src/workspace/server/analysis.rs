@@ -41,18 +41,52 @@ impl DocumentAnalysis {
         &self.result.diagnostics
     }
 
-    /// Whether a diagnostic of the database checks is reported. A plpgsql_check finding that
-    /// has the category of the lint rule that ports its check, see
-    /// `pgls_plpgsql_check::PlPgSqlCheckIssue::rule`, is that rule's: only reported where the rule
-    /// is enabled for the file. It is filtered here and not when the checks run, since their
-    /// results are reused while the rule configuration changes.
+    /// Whether a diagnostic of the database checks of `doc` is reported. A plpgsql_check finding
+    /// that has the category of the lint rule that ports its check, see
+    /// `pgls_plpgsql_check::PlPgSqlCheckIssue::rule`, is that rule's check: it is reported only
+    /// where the rule is enabled for the file, and not where the rule reported a finding in the
+    /// same function at one of its sites, see [`pgls_plpgsql_check::RuleSites`], which is the same
+    /// finding. Where the rule is silent, like on a case it doesn't model, plpgsql_check's finding
+    /// stays. It is filtered here and not when the checks run, since their results are reused
+    /// while the rule configuration changes.
+    ///
+    /// Cost: for a finding with a rule's category, a scan of its function's text, a walk over
+    /// its statements, and a scan of the lint findings.
     #[cfg(feature = "db")]
     pub(crate) fn reports_database_diagnostic(
         &self,
+        doc: &Document,
         diagnostic: &impl pgls_diagnostics::Diagnostic,
     ) -> bool {
-        diagnostic.category().is_none_or(|category| {
-            !category.name().starts_with("lint/") || self.result.enables(category)
+        let Some(category) = diagnostic
+            .category()
+            .filter(|category| category.name().starts_with("lint/"))
+        else {
+            return true;
+        };
+        if !self.result.enables(category) {
+            return false;
+        }
+        let Some(span) = diagnostic.location().span else {
+            return true;
+        };
+        let Some((range, body, function)) = doc.plpgsql_body_at(span.start()) else {
+            return true;
+        };
+        let Some(span) = span.checked_sub(range.start()) else {
+            return true;
+        };
+        let sites =
+            pgls_plpgsql_check::RuleSites::of(span, &body, function.as_deref(), range.len());
+        !self.result.diagnostics.iter().any(|finding| {
+            use pgls_diagnostics::Diagnostic;
+            finding.category() == Some(category)
+                && finding
+                    .location()
+                    .span
+                    .filter(|finding| range.contains_range(*finding))
+                    .and_then(|finding| finding.checked_sub(range.start()))
+                    .is_some_and(|finding| sites.contains(finding))
         })
     }
 
@@ -315,5 +349,117 @@ impl WorkspaceServer {
             .filter(|diagnostic| !suppressions.is_suppressed(*diagnostic))
             .cloned()
             .collect()
+    }
+}
+
+#[cfg(all(test, feature = "db"))]
+mod tests {
+    use pgls_analyse::RuleKey;
+    use pgls_analyser::{AnalysisResult, LinterDiagnostic};
+    use pgls_diagnostics::{category, serde::Diagnostic as SDiagnostic};
+    use pgls_text_size::{TextRange, TextSize};
+
+    use super::DocumentAnalysis;
+    use crate::workspace::server::document::{Document, Generations};
+
+    /// Functions with a parameter that a rule can report in the header, a default in a `DECLARE`
+    /// section, which plpgsql_check reports on the line of its `BEGIN`, and a label on its own
+    /// line, which plpgsql_check reports on the line of its statement.
+    const SQL: &str = "create function f(unused int) returns int language plpgsql as $$
+begin
+  return 1;
+  return 2;
+end $$;
+create function g() returns int language plpgsql as $$
+declare
+  v int := 10 x;
+begin
+  return v;
+end $$;
+create function h() returns int language plpgsql as $$
+begin
+  <<outer>>
+  loop
+    exit outer;
+  end loop;
+  return 1;
+end $$;";
+
+    /// The range of the first `text` in [`SQL`] from `after` on.
+    #[expect(clippy::unwrap_used, reason = "a test fails on text that isn't in SQL")]
+    fn at(text: &str, after: &str) -> TextRange {
+        let after = SQL.find(after).unwrap();
+        let start = after + SQL[after..].find(text).unwrap();
+        TextRange::at(TextSize::try_from(start).unwrap(), TextSize::of(text))
+    }
+
+    /// Whether a plpgsql_check finding at `span`, relabelled to `noUnreachableCode`, is reported
+    /// next to the rule findings at `findings`, with the rule enabled or not.
+    fn reported(span: TextRange, findings: &[TextRange], enabled: bool) -> bool {
+        let doc = Document::new(SQL.to_string(), 1, &mut Generations::default());
+        let category = category!("lint/noUnreachableCode");
+        let analysis = DocumentAnalysis {
+            result: AnalysisResult {
+                diagnostics: findings
+                    .iter()
+                    .map(|span| LinterDiagnostic::new(category, Some(*span), "static"))
+                    .collect(),
+                enabled_rules: enabled
+                    .then(|| RuleKey::new("correctness", "noUnreachableCode"))
+                    .into_iter()
+                    .collect(),
+                ..AnalysisResult::default()
+            },
+            syntax_diagnostics: Vec::new(),
+            disabled_rules: Vec::new(),
+            skipped_sections: Vec::new(),
+        };
+        let database = SDiagnostic::new(LinterDiagnostic::new(category, Some(span), "database"));
+        analysis.reports_database_diagnostic(&doc, &database)
+    }
+
+    #[test]
+    fn findings_of_the_rule_on_the_same_line_are_dropped() {
+        let database = at("return 2;", "");
+        assert!(!reported(database, &[database], true));
+        // The rule is silent on that line, like on a case it doesn't model.
+        assert!(reported(database, &[at("return 1;", "")], true));
+        assert!(reported(database, &[], true));
+        // Disabled, the check is off.
+        assert!(!reported(database, &[], false));
+    }
+
+    /// plpgsql_check reports issues without a line, like an unused parameter, over the body; the
+    /// rule reports them at the parameter in the header.
+    #[test]
+    fn findings_without_a_line_match_anywhere_in_the_function() {
+        let body = at("begin\n  return 1;\n  return 2;\nend", "");
+        let parameter = at("unused", "");
+        assert!(!reported(body, &[parameter], true));
+        assert!(reported(body, &[], true));
+        // Not a finding of another function.
+        assert!(reported(body, &[at("v int", "function g")], true));
+        assert!(!reported(body, &[], false));
+    }
+
+    /// plpgsql_check reports a problem of a default on the line of its block's `BEGIN`; the rule
+    /// reports it at the default.
+    #[test]
+    fn findings_on_a_begin_line_match_its_declare_section() {
+        let begin = at("begin", "function g");
+        assert!(!reported(begin, &[at("10 x", "")], true));
+        assert!(reported(begin, &[], true));
+        // A finding in the body after `BEGIN` is on another line.
+        assert!(reported(begin, &[at("return v;", "")], true));
+    }
+
+    /// plpgsql_check reports a problem of a label on the line of its statement; the rule
+    /// reports it at the label, here on the line before.
+    #[test]
+    fn findings_on_a_statement_line_match_its_label() {
+        let statement = at("loop", "<<outer>>");
+        assert!(!reported(statement, &[at("<<outer>>", "")], true));
+        assert!(reported(statement, &[], true));
+        assert!(reported(statement, &[at("return 1;", "function h")], true));
     }
 }

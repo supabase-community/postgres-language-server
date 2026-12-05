@@ -5,6 +5,7 @@ use pgls_diagnostics::{
     Advices, Category, Diagnostic, LogCategory, MessageAndDescription, Severity, Visit, category,
 };
 use pgls_line_index::offset_of_char_position;
+use pgls_query::protobuf::PLpgSqlFunction;
 use pgls_query_ext::plpgsql_body::PlpgsqlBody;
 use pgls_text_size::{TextRange, TextSize};
 
@@ -94,22 +95,15 @@ fn message_with_detail_and_hint(issue: &PlPgSqlCheckIssue) -> MessageAndDescript
 impl PlPgSqlCheckResult {
     /// The diagnostics of the issues in the function with the body `body`, with spans in the
     /// statement. `relation` is the table that a trigger function was checked for. The issues
-    /// that a lint rule reports are dropped when the rules analysed the function
-    /// (`linted_statically`), and otherwise have the rule's category, see
-    /// [`PlPgSqlCheckIssue::rule`].
+    /// that a lint rule ports have the rule's category, see [`PlPgSqlCheckIssue::rule`].
     pub(crate) fn diagnostics(
         &self,
         body: &PlpgsqlBody<'_>,
         relation: Option<String>,
-        linted_statically: bool,
     ) -> Vec<PlPgSqlCheckDiagnostic> {
         self.issues
             .iter()
-            .filter_map(|issue| {
-                let rule = issue.rule();
-                if rule.is_some() && linted_statically {
-                    return None;
-                }
+            .map(|issue| {
                 let severity = match issue.level.as_str() {
                     "error" => Severity::Error,
                     "warning" => Severity::Warning,
@@ -117,8 +111,8 @@ impl PlPgSqlCheckResult {
                     _ => Severity::Information,
                 };
 
-                Some(PlPgSqlCheckDiagnostic {
-                    category: rule.unwrap_or(category!("plpgsql_check")),
+                PlPgSqlCheckDiagnostic {
+                    category: issue.rule().unwrap_or(category!("plpgsql_check")),
                     message: message_with_detail_and_hint(issue),
                     severity,
                     span: issue.span(body),
@@ -128,7 +122,7 @@ impl PlPgSqlCheckResult {
                         hint: issue.hint.clone(),
                         relation: relation.clone(),
                     },
-                })
+                }
             })
             .collect()
     }
@@ -137,11 +131,10 @@ impl PlPgSqlCheckResult {
 impl PlPgSqlCheckIssue {
     /// The lint rule that reports this issue without a database, by plpgsql_check's message
     /// ([`plpgsql_check_put_error`]): the rules ported from plpgsql_check, see
-    /// `RuleSource::PlpgsqlCheck`. Where the rules analysed the function, the issue is theirs,
-    /// and whether it is reported is up to their configuration. Elsewhere, like where libpg_query
-    /// can't parse a body without the catalog, the issue has the rule's category, so that the
-    /// rule's suppressions apply to it, and the workspace only reports it where the rule is
-    /// enabled for the file. Each port of a plpgsql_check check adds its messages here.
+    /// `RuleSource::PlpgsqlCheck`. The issue gets the rule's category, so that the rule's
+    /// suppressions apply to it. The workspace reports it only where the rule is enabled for the
+    /// file, and not where the rule reported a finding on the same line of the body, which is
+    /// the same finding. Each port of a plpgsql_check check adds its messages here.
     ///
     /// [`plpgsql_check_put_error`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/format.c#L577
     fn rule(&self) -> Option<&'static Category> {
@@ -181,13 +174,7 @@ impl PlPgSqlCheckIssue {
             {
                 return Some(range);
             }
-            let value = body.value();
-            let start = value.len() - value.trim_ascii_start().len();
-            let end = value.trim_ascii_end().len().max(start);
-            return Some(body.to_statement(TextRange::new(
-                TextSize::try_from(start).ok()?,
-                TextSize::try_from(end).ok()?,
-            )));
+            return body.content_range();
         };
 
         // The line number and the text come from the database. If they don't fit the body we have,
@@ -196,12 +183,94 @@ impl PlPgSqlCheckIssue {
         match &self.query {
             Some(query) => {
                 // The position is in the query, which is searched for from the statement's line.
-                let expression = body.find_expression(&query.text, lineno)?;
+                // plpgsql_check reports a problem of a default or a cursor query in a block's
+                // `DECLARE` section on the line of the block, its `BEGIN`, which is after the
+                // expression: the nearest line before it that has the expression.
+                let expression = body.find_expression(&query.text, lineno).or_else(|| {
+                    stmt.text
+                        .eq_ignore_ascii_case("statement block")
+                        .then(|| {
+                            (1..lineno)
+                                .rev()
+                                .find_map(|line| body.find_expression(&query.text, line))
+                        })
+                        .flatten()
+                })?;
                 let offset = offset_of_char_position(&query.text, query.position()?)?;
                 body.token_at(expression.range.start() + expression.offsets.to_source(offset))
             }
             None => body.statement_at(lineno, &stmt.text),
         }
+    }
+}
+
+/// Where a lint rule that ports a check of plpgsql_check reports the finding that a
+/// plpgsql_check diagnostic stands for, see [`PlPgSqlCheckIssue::rule`]: a finding of the rule in
+/// one of these ranges is the same finding. plpgsql_check reports by line, and
+///
+/// - an issue without a line, like an unused parameter, covers the body (see
+///   [`PlpgsqlBody::content_range`]); the rule may report it anywhere in the statement, like at
+///   the parameter in the header.
+/// - an issue on a statement's line is on that line, or at the statement's `<<label>>`, which is
+///   often on the line before it, like a shadowed label.
+/// - an issue on a block's `BEGIN` line may be in the `DECLARE` section of the block, like a
+///   problem of a default, see [`PLpgSqlFunction::declare_section_lines`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleSites {
+    /// Ranges of the statement.
+    ranges: Vec<TextRange>,
+}
+
+impl RuleSites {
+    /// The sites of a plpgsql_check diagnostic at `span` of a statement of length `statement`,
+    /// whose PL/pgSQL body is `body`, and `function` its parse tree, if libpg_query parsed it.
+    ///
+    /// Cost: O(statements) and a backward scan of the body's tokens per labelled statement.
+    pub fn of(
+        span: TextRange,
+        body: &PlpgsqlBody<'_>,
+        function: Option<&PLpgSqlFunction>,
+        statement: TextSize,
+    ) -> Self {
+        if Some(span) == body.content_range() {
+            return Self {
+                ranges: vec![TextRange::up_to(statement)],
+            };
+        }
+        let Some((lineno, line)) = body
+            .line_of(span.start())
+            .and_then(|lineno| Some((lineno, body.line_range(lineno)?)))
+        else {
+            return Self { ranges: vec![span] };
+        };
+        let mut ranges = vec![line];
+        let Some(function) = function else {
+            return Self { ranges };
+        };
+        let declare_section = function
+            .declare_section_lines(lineno)
+            .and_then(|lines| Some(line.cover(body.line_range(*lines.start())?)));
+        let labels = function
+            .action
+            .iter()
+            .filter(|block| block.lineno == lineno && !block.label.is_empty())
+            .map(|block| block.label.as_str())
+            .chain(
+                function
+                    .statements()
+                    .filter(|stmt| stmt.lineno() == lineno)
+                    .filter_map(|stmt| stmt.label()),
+            )
+            .filter_map(|label| body.label_before(line.end(), label));
+        ranges.extend(declare_section.into_iter().chain(labels));
+        Self { ranges }
+    }
+
+    /// Whether a finding at `finding` of the statement is at one of the sites.
+    pub fn contains(&self, finding: TextRange) -> bool {
+        self.ranges
+            .iter()
+            .any(|range| range.start() <= finding.end() && finding.start() <= range.end())
     }
 }
 
@@ -237,7 +306,7 @@ mod tests {
             let ast = pgls_query::parse(&self.sql).unwrap().into_root().unwrap();
             let body = PlpgsqlBody::of(&ast, &self.sql).expect("a PL/pgSQL body");
             result
-                .diagnostics(&body, None, false)
+                .diagnostics(&body, None)
                 .into_iter()
                 .map(|diagnostic| {
                     let text = diagnostic.span.map(|span| &self.sql[span]);
@@ -521,10 +590,9 @@ mod tests {
         );
     }
 
-    /// The issues that a lint rule reports are dropped where the rules analysed the function,
-    /// and otherwise have the rule's category.
+    /// The issues that a lint rule ports have the rule's category.
     #[test]
-    fn issues_of_lint_rules_are_dropped_or_relabelled() {
+    fn issues_of_lint_rules_are_relabelled() {
         let issue = |message: &str| PlPgSqlCheckIssue {
             level: "warning extra".to_string(),
             message: message.to_string(),
@@ -543,17 +611,36 @@ mod tests {
         let sql = "create function f() returns int language plpgsql as $$begin\n return 1;\n return 2;\nend$$";
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let body = PlpgsqlBody::of(&ast, sql).unwrap();
-        let categories = |linted_statically| {
-            result
-                .diagnostics(&body, None, linted_statically)
-                .iter()
-                .map(|diagnostic| diagnostic.category.name())
-                .collect::<Vec<_>>()
+        let categories: Vec<_> = result
+            .diagnostics(&body, None)
+            .iter()
+            .map(|diagnostic| diagnostic.category.name())
+            .collect();
+        assert_eq!(categories, ["lint/noUnreachableCode", "plpgsql_check"]);
+    }
+
+    /// plpgsql_check reports a problem of a default on the line of its block's `BEGIN`, with the
+    /// default's query.
+    #[test]
+    fn maps_the_query_of_a_default_above_its_block() {
+        let result = PlPgSqlCheckResult {
+            issues: vec![PlPgSqlCheckIssue {
+                level: "warning extra".to_string(),
+                message: "the expression has a label".to_string(),
+                detail: None,
+                hint: None,
+                statement: Some(Statement {
+                    line_number: "4".to_string(),
+                    text: "statement block".to_string(),
+                }),
+                query: Some(Query {
+                    position: "1".to_string(),
+                    text: "10 x".to_string(),
+                }),
+                sql_state: Some("42601".to_string()),
+            }],
         };
-        assert_eq!(categories(true), ["plpgsql_check"]);
-        assert_eq!(
-            categories(false),
-            ["lint/noUnreachableCode", "plpgsql_check"]
-        );
+        let function = Function::new("\nDECLARE\n  v int := 10 x;\nBEGIN\n  RETURN;\nEND");
+        assert_eq!(function.diagnostics(&result)[0].1, Some("10"));
     }
 }
