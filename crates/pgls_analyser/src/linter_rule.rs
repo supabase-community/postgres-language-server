@@ -27,6 +27,12 @@ pub trait LinterRule: RuleMeta + Sized {
     /// for a statement the rule reported, see [`crate::StatementAnalysis`].
     const REPORTS_DATABASE_ERROR: bool = false;
 
+    /// Whether the rule runs on the statements and expressions of PL/pgSQL function bodies, see
+    /// [`AnalysableStatement::is_plpgsql`]. Rules that report an error of the statement itself,
+    /// like the typecheck rules, do. Rules about running a migration, like those about locks or
+    /// the transaction of the file, don't: a body runs when the function is called.
+    const IN_PLPGSQL_BODIES: bool = false;
+
     /// Execute the rule on the given AST context
     fn run(rule_context: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic>;
 }

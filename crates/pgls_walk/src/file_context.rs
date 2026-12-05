@@ -7,7 +7,7 @@ use pgls_query::NodeEnum;
 use pgls_resolve::{Resolution, ResolveParams, resolve};
 use pgls_text_size::TextSize;
 
-use crate::AnalysableStatement;
+use crate::{AnalysableStatement, is_plain_query};
 
 /// What the resolution of each statement collects, besides its findings and output.
 #[derive(Debug, Clone, Copy, Default)]
@@ -26,6 +26,13 @@ pub struct AnalysedFileContext<'a> {
     pos: usize,
     stmt_count: usize,
     catalog: Catalog,
+    /// The catalog that the statements of a PL/pgSQL body see, once one of them changed it: the
+    /// catalog of the file with the changes of the statements of the body before them, see
+    /// [`Self::apply_body_statement`].
+    body_catalog: Option<Catalog>,
+    /// The catalog with the statements after the current one applied, once a statement of a
+    /// PL/pgSQL body had a finding, see [`Self::resolution`].
+    later_catalog: OnceCell<Catalog>,
     session: Session,
     /// Where each statement starts, and where the last statement ends, including the ones that
     /// don't parse.
@@ -45,6 +52,8 @@ impl<'a> AnalysedFileContext<'a> {
             pos: 0,
             stmt_count: stmts.len(),
             catalog,
+            body_catalog: None,
+            later_catalog: OnceCell::new(),
             session,
             starts: Vec::new(),
             end: None,
@@ -115,15 +124,17 @@ impl<'a> AnalysedFileContext<'a> {
             .unwrap_or_else(|| self.stmt_count() > 1)
     }
 
+    /// The catalog that the current statement sees: that of the file, or in a PL/pgSQL body,
+    /// with the changes of the statements of the body before it.
     pub fn catalog(&self) -> &Catalog {
-        &self.catalog
+        self.body_catalog.as_ref().unwrap_or(&self.catalog)
     }
 
     pub fn session(&self) -> &Session {
         &self.session
     }
 
-    /// The catalog after the statements.
+    /// The catalog of the file after the statements.
     pub fn into_catalog(self) -> Catalog {
         self.catalog
     }
@@ -150,7 +161,13 @@ impl<'a> AnalysedFileContext<'a> {
     /// that looks at the statement: lint rules, the editor features, and the catalog, which gets
     /// the columns of the relation a view or `CREATE TABLE AS` creates from its output.
     ///
-    /// Cost: one resolution of the statement, see [`resolve`].
+    /// A PL/pgSQL body runs when its function is called, after the statements of the file that
+    /// come after the function, like the `CREATE TABLE` of a table it fills, or the function it
+    /// calls. A finding of a statement of a body is only kept if it is also one with the catalog
+    /// after the rest of the file, see [`Self::later_catalog`].
+    ///
+    /// Cost: one resolution of the statement, see [`resolve`], and a second one for a statement
+    /// of a PL/pgSQL body with findings.
     pub fn resolution(&self, stmt: &AnalysableStatement) -> &Resolution {
         debug_assert!(
             self.stmts
@@ -158,26 +175,84 @@ impl<'a> AnalysedFileContext<'a> {
                 .is_some_and(|current| std::ptr::eq(*current, &*stmt.root)),
             "the resolution is that of the current statement"
         );
-        self.resolve(&stmt.root, stmt.function.as_ref(), stmt.sql.as_deref())
+        self.resolution.get_or_init(|| {
+            let function = stmt.function.as_ref();
+            let sql = stmt.sql.as_deref();
+            let mut resolution = self.resolve_with(&stmt.root, self.catalog(), function, sql);
+            if stmt.is_plpgsql() && !resolution.findings.is_empty() {
+                let later =
+                    self.resolve_with(&stmt.root, self.later_catalog(), function, sql);
+                resolution
+                    .findings
+                    .retain(|finding| later.findings.contains(finding));
+            }
+            resolution
+        })
     }
 
-    fn resolve(
+    fn resolve(&self, stmt: &NodeEnum) -> &Resolution {
+        self.resolution
+            .get_or_init(|| self.resolve_with(stmt, self.catalog(), None, None))
+    }
+
+    fn resolve_with(
         &self,
         stmt: &NodeEnum,
+        catalog: &Catalog,
         function: Option<&pgls_resolve::FunctionContext>,
         sql: Option<&str>,
-    ) -> &Resolution {
-        self.resolution.get_or_init(|| {
-            resolve(ResolveParams {
-                stmt,
-                catalog: &self.catalog,
-                search_path: self.session.search_path(),
-                function,
-                sql,
-                collect_references: self.resolve_options.collect_references,
-                collect_lookups: self.resolve_options.collect_lookups,
-            })
+    ) -> Resolution {
+        resolve(ResolveParams {
+            stmt,
+            catalog,
+            search_path: self.session.search_path(),
+            function,
+            sql,
+            collect_references: self.resolve_options.collect_references,
+            collect_lookups: self.resolve_options.collect_lookups,
         })
+    }
+
+    /// The catalog of the file with the statements after the current one applied, which a
+    /// function sees when it is called after them. Statements of function bodies are applied
+    /// too, and the search path is that of the current statement: it may know objects that
+    /// don't exist then, which only drops findings. Computed once per section, the
+    /// first time it is needed; a later statement then sees objects that the statements
+    /// between them created too, which its catalog has as well.
+    ///
+    /// Cost: a copy of the catalog's maps, and applying the rest of the section.
+    fn later_catalog(&self) -> &Catalog {
+        self.later_catalog.get_or_init(|| {
+            let mut catalog = self.catalog.clone();
+            for stmt in self.later_stmts() {
+                catalog.apply(stmt, self.session.search_path(), None);
+            }
+            catalog
+        })
+    }
+
+    /// Applies `stmt`, the current statement, a statement of a PL/pgSQL body, to the catalog
+    /// that the later statements of the body see, but not to that of the file: the body runs
+    /// when the function is called. Plain queries, like PL/pgSQL's expressions, change nothing.
+    ///
+    /// Cost: a copy of the catalog's maps for the first statement of a body that changes it.
+    pub fn apply_body_statement(&mut self, stmt: &AnalysableStatement) {
+        debug_assert!(stmt.is_plpgsql(), "only the statements of PL/pgSQL bodies");
+        if is_plain_query(&stmt.root) {
+            return;
+        }
+        let output = creates_relation_from_query(&stmt.root)
+            .then(|| self.resolution(stmt).output.as_ref()?.columns())
+            .flatten();
+        let catalog = self
+            .body_catalog
+            .get_or_insert_with(|| self.catalog.clone());
+        catalog.apply(&stmt.root, self.session.search_path(), output.as_deref());
+    }
+
+    /// The statements of a PL/pgSQL body ended: the next statement sees the catalog of the file.
+    pub fn end_body(&mut self) {
+        self.body_catalog = None;
     }
 
     /// Moves to the next statement.
@@ -195,7 +270,7 @@ impl<'a> AnalysedFileContext<'a> {
         if runs && let Some(stmt) = self.stmts.get(self.pos) {
             if updates_catalog {
                 let output = creates_relation_from_query(stmt)
-                    .then(|| self.resolve(stmt, None, None).output.as_ref()?.columns())
+                    .then(|| self.resolve(stmt).output.as_ref()?.columns())
                     .flatten();
                 self.catalog
                     .apply(stmt, self.session.search_path(), output.as_deref());
