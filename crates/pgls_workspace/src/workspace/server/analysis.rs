@@ -43,11 +43,13 @@ impl DocumentAnalysis {
 
     /// Whether a diagnostic of the database checks of `doc` is reported. A plpgsql_check finding
     /// that has the category of the lint rule that ports its check, see
-    /// `pgls_plpgsql_check::PlPgSqlCheckIssue::rule`, is that rule's check: it is reported only
-    /// where the rule is enabled for the file, and not where the rule reported a finding in the
-    /// same function at one of its sites, see [`pgls_plpgsql_check::RuleSites`], which is the same
-    /// finding. Where the rule is silent, like on a case it doesn't model, plpgsql_check's finding
-    /// stays. It is filtered here and not when the checks run, since their results are reused
+    /// `pgls_plpgsql_check::PlPgSqlCheckIssue::rule`, is that rule's check: it is dropped where the
+    /// settings or the request explicitly turn the rule off, see [`Self::turns_off`], and where
+    /// the rule reported a finding in the same function at one of its sites, see
+    /// [`pgls_plpgsql_check::RuleSites`], which is the same finding. A rule that is only off by
+    /// default, like the advice rules that aren't recommended, doesn't silence plpgsql_check: its
+    /// finding stays, with the rule's category, as where the rule is silent on a case it doesn't
+    /// model. It is filtered here and not when the checks run, since their results are reused
     /// while the rule configuration changes.
     ///
     /// Cost: for a finding with a rule's category, a scan of its function's text, a walk over
@@ -64,7 +66,7 @@ impl DocumentAnalysis {
         else {
             return true;
         };
-        if !self.result.enables(category) {
+        if self.turns_off(category) {
             return false;
         }
         let Some(span) = diagnostic.location().span else {
@@ -88,6 +90,21 @@ impl DocumentAnalysis {
                     .and_then(|finding| finding.checked_sub(range.start()))
                     .is_some_and(|finding| sites.contains(finding))
         })
+    }
+
+    /// Whether the settings or the request explicitly turn off the lint rule whose diagnostics
+    /// have `category`, like `lint/noUnreachableCode`: its level or its group's is `off`, or
+    /// `skip` names it, see [`Self::disabled_rules`]. Not a rule that is only off by default.
+    #[cfg(feature = "db")]
+    fn turns_off(&self, category: &pgls_diagnostics::Category) -> bool {
+        let Some(name) = category.name().strip_prefix("lint/") else {
+            return false;
+        };
+        let Some(group) = pgls_analyser::METADATA.group_of(name) else {
+            return false;
+        };
+        let rule = pgls_analyse::RuleKey::new(group, name);
+        self.disabled_rules.iter().any(|filter| *filter == rule)
     }
 
     /// What the analyser learned about the statement at `range`, if it analysed it.
@@ -354,7 +371,7 @@ impl WorkspaceServer {
 
 #[cfg(all(test, feature = "db"))]
 mod tests {
-    use pgls_analyse::RuleKey;
+    use pgls_analyse::RuleFilter;
     use pgls_analyser::{AnalysisResult, LinterDiagnostic};
     use pgls_diagnostics::{category, serde::Diagnostic as SDiagnostic};
     use pgls_text_size::{TextRange, TextSize};
@@ -402,8 +419,12 @@ end $$;";
     }
 
     /// Whether a plpgsql_check finding at `span`, relabelled to `noUnreachableCode`, is reported
-    /// next to the rule findings at `findings`, with the rule enabled or not.
-    fn reported(span: TextRange, findings: &[TextRange], enabled: bool) -> bool {
+    /// next to the rule findings at `findings`, where `disabled` turns rules off explicitly.
+    fn reported_with(
+        span: TextRange,
+        findings: &[TextRange],
+        disabled: &[RuleFilter<'static>],
+    ) -> bool {
         let doc = Document::new(SQL.to_string(), 1, &mut Generations::default());
         let category = category!("lint/noUnreachableCode");
         let analysis = DocumentAnalysis {
@@ -412,29 +433,50 @@ end $$;";
                     .iter()
                     .map(|span| LinterDiagnostic::new(category, Some(*span), "static"))
                     .collect(),
-                enabled_rules: enabled
-                    .then(|| RuleKey::new("correctness", "noUnreachableCode"))
-                    .into_iter()
-                    .collect(),
                 ..AnalysisResult::default()
             },
             syntax_diagnostics: Vec::new(),
-            disabled_rules: Vec::new(),
+            disabled_rules: disabled.to_vec(),
             skipped_sections: Vec::new(),
         };
         let database = SDiagnostic::new(LinterDiagnostic::new(category, Some(span), "database"));
         analysis.reports_database_diagnostic(&doc, &database)
     }
 
+    /// [`reported_with`], with the rule explicitly turned off in the configuration or not.
+    fn reported(span: TextRange, findings: &[TextRange], enabled: bool) -> bool {
+        let disabled = [RuleFilter::Rule("correctness", "noUnreachableCode")];
+        reported_with(span, findings, if enabled { &[] } else { &disabled })
+    }
+
     #[test]
     fn findings_of_the_rule_on_the_same_line_are_dropped() {
         let database = at("return 2;", "");
         assert!(!reported(database, &[database], true));
-        // The rule is silent on that line, like on a case it doesn't model.
+        // The rule is silent on that line, like on a case it doesn't model, or off by default
+        // and so not run.
         assert!(reported(database, &[at("return 1;", "")], true));
         assert!(reported(database, &[], true));
-        // Disabled, the check is off.
+    }
+
+    /// The check is off only where the settings or the request turn the rule off explicitly:
+    /// the rule's level, its group's, or `skip`, which name it by rule or by group.
+    #[test]
+    fn findings_of_explicitly_disabled_rules_are_dropped() {
+        let database = at("return 2;", "");
         assert!(!reported(database, &[], false));
+        assert!(!reported_with(
+            database,
+            &[],
+            &[RuleFilter::Group("correctness")]
+        ));
+        // Another rule or group turned off.
+        assert!(reported_with(
+            database,
+            &[],
+            &[RuleFilter::Rule("correctness", "banDropColumn")]
+        ));
+        assert!(reported_with(database, &[], &[RuleFilter::Group("style")]));
     }
 
     /// plpgsql_check reports issues without a line, like an unused parameter, over the body; the
