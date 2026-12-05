@@ -592,8 +592,17 @@ fn continues_schema_elements(fragment: &Lexed, pieces: &[TextRange]) -> bool {
 /// This is what a missing `;` between two statements looks like. Without the
 /// check, `SELECT ... FROM t` followed by a blank line and `BEGIN;` would be
 /// kept whole, because PostgreSQL happily reads `BEGIN` as a table alias.
+///
+/// A piece after the first that starts with `(` continues the one before it, though: in a
+/// fragment that parses, Postgres reads it as the subquery of `EXISTS` or the arguments of a
+/// call, e.g. `WHERE exists` and `(SELECT 1)` each parse, `exists` being a column.
 fn splits_into_valid_statements(fragment: &str, pieces: &[TextRange]) -> bool {
-    pieces.len() > 1 && pieces.iter().all(|piece| parses(&fragment[*piece]))
+    pieces.len() > 1
+        && !pieces
+            .iter()
+            .skip(1)
+            .any(|piece| fragment[*piece].starts_with('('))
+        && pieces.iter().all(|piece| parses(&fragment[*piece]))
 }
 
 #[cfg(test)]
@@ -1817,6 +1826,24 @@ VALUES
     fn blank_line_splits_when_both_halves_are_valid_statements() {
         Tester::from("SELECT a FROM t\n\nBEGIN;")
             .expect_statements(vec!["SELECT a FROM t", "BEGIN;"]);
+    }
+
+    /// `where exists` and `where f` parse, the name being a column, and so does `(select 1);`,
+    /// but Postgres reads a `(` after a blank line as the subquery of `EXISTS` or the arguments
+    /// of a call. A line comment before the blank line changes nothing.
+    #[test]
+    fn blank_line_before_a_parenthesis() {
+        for sql in [
+            "select * from p where exists\n\n  (select 1);",
+            "select * from p t1 where exists-- x\n\n  (select 1 from p t2 where t1.a = t2.a);",
+            "select * from p where not exists -- x\n-- y\n\n  (select 1);",
+            "select * from p where f\n\n  ((select true));",
+            "select greatest\n\n  ((select 1));",
+        ] {
+            Tester::from(sql)
+                .assert_single_statement()
+                .assert_no_errors();
+        }
     }
 
     /// `alter`, `insert`, `update` and `delete` are unreserved, so they can name a column or a
