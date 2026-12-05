@@ -1,1 +1,1 @@
-ALTER FUNCTION f(int) SUPPORT s.f_support;
+ALTER FUNCTION f SUPPORT s.f_support;
