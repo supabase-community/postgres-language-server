@@ -686,3 +686,21 @@ fn a_carriage_return_ends_a_line_comment() {
         "select\n  -\n  --\n  p --}\n;"
     );
 }
+
+/// A column named like a clause keyword, as `set`, read as the keyword: the comment after it led
+/// the cast's type, and the passes moved it back and forth. Found by the sweep over the grammar
+/// positions with a comment at each token boundary.
+#[test]
+fn a_comment_after_a_column_named_like_a_keyword_stays_after_the_column() {
+    for sql in [
+        "select (set -- x\n::int) from t",
+        "select (set -- x\n::int || a) from t",
+    ] {
+        for output in format_both_layouts(sql) {
+            assert!(
+                output.contains("set -- x\n") || output.contains("set\" -- x\n"),
+                "{sql:?}:\n{output}"
+            );
+        }
+    }
+}
