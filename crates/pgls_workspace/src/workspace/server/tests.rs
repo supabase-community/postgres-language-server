@@ -3192,6 +3192,127 @@ async fn completions_offer_the_parameters_of_a_sql_function_in_its_body(test_db:
 }
 
 #[pgls_test_utils::db_test]
+async fn completions_offer_the_variables_in_scope_in_a_plpgsql_body(test_db: PgPool) {
+    test_db
+        .execute("create table plpgsql_users (id int primary key, name text);")
+        .await
+        .expect("setup sql failed");
+
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("test.sql");
+
+    // The parameters and variables offered at the `|` in the body, as `label: detail`, each
+    // checked to replace what is typed before the cursor.
+    let names = |body: &str| {
+        let content = format!(
+            "select 1;\ncreate function f(user_id int) returns int language plpgsql as $$\ndeclare\n  total int := 0;\n  user_name text;\nbegin\n{body}\n  return total;\nend $$;"
+        );
+        let at = content.find('|').expect("a cursor");
+        let content = content.replace('|', "");
+        workspace
+            .open_file(OpenFileParams {
+                project_key,
+                path: path.clone(),
+                content: content.clone(),
+                version: 1,
+            })
+            .expect("Unable to open test file");
+        let position = TextSize::new(u32::try_from(at).unwrap());
+        let completions = workspace
+            .get_completions(crate::features::completions::GetCompletionsParams {
+                project_key,
+                path: path.clone(),
+                position,
+            })
+            .expect("Unable to request completions");
+        workspace
+            .close_file(crate::workspace::CloseFileParams {
+                project_key,
+                path: path.clone(),
+            })
+            .expect("Unable to close test file");
+        let typed = content[..at]
+            .rfind(|c: char| !c.is_alphanumeric() && c != '_')
+            .map_or(0, |start| start + 1);
+        completions
+            .items
+            .into_iter()
+            .filter(|item| {
+                matches!(
+                    item.kind,
+                    pgls_completions::CompletionItemKind::Parameter
+                        | pgls_completions::CompletionItemKind::Variable
+                )
+            })
+            .map(|item| {
+                let edit = item.completion_text.expect("a text edit");
+                assert_eq!(
+                    edit.range,
+                    TextRange::new(TextSize::new(u32::try_from(typed).unwrap()), position),
+                    "{body}"
+                );
+                format!("{}: {}", item.label, item.detail.unwrap_or_default())
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // The condition of an `IF`.
+    assert_eq!(
+        names("  if tot| > 0 then\n    total := 1;\n  end if;"),
+        ["total: int4"]
+    );
+    // The body of a loop, and its variable.
+    assert_eq!(
+        names("  for i in 1..10 loop\n    total := total + i|;\n  end loop;"),
+        ["i: int4"]
+    );
+    // An assignment.
+    assert_eq!(
+        names("  total := us|;"),
+        ["user_id: int4", "user_name: text"]
+    );
+    // A SQL statement, whose `INTO` target PL/pgSQL blanks.
+    assert_eq!(
+        names("  select count(*) into total from plpgsql_users where id = user_i|;"),
+        ["user_id: int4"]
+    );
+    // An exception handler sees `SQLSTATE` and `SQLERRM`.
+    assert_eq!(
+        names("  total := 1;\nexception when others then\n  raise notice '%', sqlerr|;"),
+        ["sqlerrm: text"]
+    );
+    // A nested block's variable hides the parameter, and is out of scope after the block.
+    assert_eq!(
+        names("  declare user_id text; begin\n    total := length(user_i|);\n  end;"),
+        ["user_id: text"]
+    );
+    assert_eq!(
+        names("  declare inner_count int; begin null; end;\n  total := inner_c|;"),
+        Vec::<String>::new()
+    );
+    // Between statements, nothing.
+    assert_eq!(
+        names("  total := 1;\n  |\n  total := 2;"),
+        Vec::<String>::new()
+    );
+}
+
+#[pgls_test_utils::db_test]
 async fn completions_see_the_ddl_before_the_statement(test_db: PgPool) {
     test_db
         .execute("create schema auth; create table auth.users (id serial primary key);")

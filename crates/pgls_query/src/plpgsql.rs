@@ -92,6 +92,12 @@ impl PlpgsqlParseResult {
 /// [`RAW_PARSE_DEFAULT`]: https://github.com/postgres/postgres/blob/REL_18_6/src/include/parser/parser.h#L41
 const RAW_PARSE_DEFAULT: i32 = 0;
 
+/// The start of the name of the variable that a `CASE` with a test expression compares its
+/// `WHEN` values with, `__Case__Variable_<n>__` ([`make_case`]).
+///
+/// [`make_case`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L4122
+pub const CASE_VARIABLE_PREFIX: &str = "__Case__Variable_";
+
 impl PLpgSqlExpr {
     /// Whether the expression is a whole SQL statement, like the `SELECT ...` of
     /// `FOR r IN SELECT ...`, and not an expression like `x > 0`.

@@ -6,7 +6,7 @@ use pgls_lexer::SyntaxKind;
 use pgls_pretty_print::Terminator;
 use pgls_query_ext::{
     diagnostics::SyntaxDiagnostic,
-    function_body::{EmbeddedKind, OffsetMap},
+    function_body::{EmbeddedKind, OffsetMap, function_body_location},
 };
 use pgls_statement_splitter::{SplitResult, TextChange};
 use pgls_suppressions::Suppressions;
@@ -644,6 +644,29 @@ impl Document {
             .filter(move |stmt| stmt.completes_at(position))
     }
 
+    /// Whether `position` is in the body of the PL/pgSQL function that the top-level statement
+    /// `stmt` creates, and the body compiles. Its statements and expressions are embedded
+    /// statements, and the rest of it is PL/pgSQL: keywords, labels and declarations.
+    ///
+    /// Cost: a scan of `stmt` to find its body.
+    pub(crate) fn in_plpgsql_body(&self, stmt: &DocumentStatement, position: TextSize) -> bool {
+        if stmt.is_embedded()
+            || !matches!(
+                self.cache.plpgsql_parse(&stmt.id, self.generation),
+                Some(Ok(Some(_)))
+            )
+        {
+            return false;
+        }
+        let parsed = self.parse(stmt);
+        let Ok(pgls_query::NodeEnum::CreateFunctionStmt(create_fn)) = parsed.as_ref().as_deref()
+        else {
+            return false;
+        };
+        function_body_location(create_fn, self.sql(stmt))
+            .is_some_and(|(body, _)| (body + stmt.range.start()).contains_inclusive(position))
+    }
+
     /// The first statement with the id `id`. Only the top-level statement that it is or that it
     /// is embedded in is parsed.
     ///
@@ -891,8 +914,14 @@ impl DocumentStatement {
     /// ```sql
     /// select * from users; | <-- no autocompletions here.
     /// ```
+    ///
+    /// A statement or expression of a PL/pgSQL body ends before the `;` or keyword that follows
+    /// it, so it only completes up to its end.
     fn completes_at(&self, position: TextSize) -> bool {
         let range = self.range;
+        if self.is_plpgsql() {
+            return range.contains_inclusive(position);
+        }
         let measuring_range = if self.id.content().ends_with(';') {
             range
         } else {
