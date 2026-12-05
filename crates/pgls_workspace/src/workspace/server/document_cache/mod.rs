@@ -32,8 +32,8 @@ mod walk;
 pub(crate) use budget::CacheBudget;
 #[cfg(feature = "db")]
 pub(crate) use database::{DatabaseDiagnostics, DatabaseResults, StatementDatabaseResult};
-use parse::{ParseEntries, PgQueryStore};
 pub(crate) use parse::{Embedded, ParseResult, PlpgsqlParseResult};
+use parse::{ParseEntries, PgQueryStore};
 use tree::TreeSitterStore;
 pub(crate) use walk::{ContentChange, MigrationContext, ResolvedStatement, WalkCache};
 

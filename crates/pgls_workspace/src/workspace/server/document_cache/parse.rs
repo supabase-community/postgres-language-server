@@ -139,31 +139,31 @@ impl PgQueryStore {
             return Arc::clone(existing);
         }
         let sql = statement.content();
-        let embedded: Arc<[Embedded]> =
-            match self.get_or_cache_ast(statement, &may_insert).as_ref() {
-                Ok(ast) => match self.get_or_cache_plpgsql_parse(statement, &may_insert) {
-                    Some(Ok(Some(function))) => {
-                        FunctionContext::plpgsql_statements(ast, sql, &function)
-                            .into_iter()
-                            .map(|(embedded, context)| (embedded, context.map(Arc::new)))
-                            .collect()
-                    }
-                    Some(_) => Arc::default(),
-                    None => {
-                        let context = match ast.as_ref() {
-                            pgls_query::NodeEnum::CreateFunctionStmt(create_fn) => {
-                                FunctionContext::from_create_function(create_fn).map(Arc::new)
-                            }
-                            _ => None,
-                        };
-                        sql_function_body(ast, sql)
-                            .into_iter()
-                            .map(|embedded| (embedded, context.clone()))
-                            .collect()
-                    }
-                },
-                Err(_) => Arc::default(),
-            };
+        let embedded: Arc<[Embedded]> = match self.get_or_cache_ast(statement, &may_insert).as_ref()
+        {
+            Ok(ast) => match self.get_or_cache_plpgsql_parse(statement, &may_insert) {
+                Some(Ok(Some(function))) => {
+                    FunctionContext::plpgsql_statements(ast, sql, &function)
+                        .into_iter()
+                        .map(|(embedded, context)| (embedded, context.map(Arc::new)))
+                        .collect()
+                }
+                Some(_) => Arc::default(),
+                None => {
+                    let context = match ast.as_ref() {
+                        pgls_query::NodeEnum::CreateFunctionStmt(create_fn) => {
+                            FunctionContext::from_create_function(create_fn).map(Arc::new)
+                        }
+                        _ => None,
+                    };
+                    sql_function_body(ast, sql)
+                        .into_iter()
+                        .map(|embedded| (embedded, context.clone()))
+                        .collect()
+                }
+            },
+            Err(_) => Arc::default(),
+        };
         let mut cache = self.embedded_db.lock();
         if may_insert() {
             cache.insert(statement.clone(), Arc::clone(&embedded));

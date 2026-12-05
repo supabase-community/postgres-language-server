@@ -17,7 +17,7 @@ use pgls_walk::{
 
 use super::{
     WorkspaceServer,
-    document::{Document, DocumentStatement, StatementWalkInput},
+    document::{Document, DocumentStatement, PlpgsqlVariables, StatementWalkInput},
     document_cache::{CacheKey, MigrationContext, ResolvedStatement, WalkCache},
 };
 use crate::settings::Settings;
@@ -402,7 +402,7 @@ impl WorkspaceServer {
     /// has no reference to a variable.
     ///
     /// Cost: O(function at `position`) to locate its declarations, see
-    /// [`Document::plpgsql_declarations`], and the resolved statements of the function, see
+    /// [`Document::plpgsql_variables`], and the resolved statements of the function, see
     /// [`Self::resolved_statements`].
     pub(super) fn plpgsql_variable_at(
         &self,
@@ -411,9 +411,12 @@ impl WorkspaceServer {
         position: TextSize,
     ) -> Option<PlpgsqlVariableUses> {
         let function = doc.statements_at(position).next()?;
-        let declarations = doc.plpgsql_declarations(&function)?;
+        let PlpgsqlVariables {
+            declarations,
+            returned,
+        } = doc.plpgsql_variables(&function)?;
         // The uses of every variable of the function, by the index of its datum.
-        let mut uses = Vec::new();
+        let mut uses = returned;
         for statements in self.resolved_statements(request, doc, function.range()) {
             for resolved in statements.iter() {
                 let stmt = &resolved.stmt;
@@ -442,6 +445,7 @@ impl WorkspaceServer {
                 }
             }
         }
+        uses.sort_by_key(|(range, _)| range.start());
         let on = |range: &TextRange| range.contains_inclusive(position);
         let dno = declarations
             .iter()

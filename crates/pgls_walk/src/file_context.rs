@@ -180,8 +180,7 @@ impl<'a> AnalysedFileContext<'a> {
             let sql = stmt.sql.as_deref();
             let mut resolution = self.resolve_with(&stmt.root, self.catalog(), function, sql);
             if stmt.is_plpgsql() && !resolution.findings.is_empty() {
-                let later =
-                    self.resolve_with(&stmt.root, self.later_catalog(), function, sql);
+                let later = self.resolve_with(&stmt.root, self.later_catalog(), function, sql);
                 resolution
                     .findings
                     .retain(|finding| later.findings.contains(finding));

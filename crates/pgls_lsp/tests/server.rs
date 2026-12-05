@@ -711,7 +711,7 @@ end $$;
     };
 
     // On `total` in `return total + 1`.
-    let definition: Option<lsp::GotoDefinitionResponse> = server
+    let definition: Option<Option<lsp::GotoDefinitionResponse>> = server
         .request(
             "textDocument/definition",
             "definition",
@@ -724,11 +724,13 @@ end $$;
         .await?;
     assert_eq!(
         definition,
-        Some(lsp::GotoDefinitionResponse::Array(vec![location(2, 2, 7)]))
+        Some(Some(lsp::GotoDefinitionResponse::Array(vec![location(
+            2, 2, 7
+        )])))
     );
 
     // On the declaration of `total`.
-    let references: Option<Vec<lsp::Location>> = server
+    let references: Option<Option<Vec<lsp::Location>>> = server
         .request(
             "textDocument/references",
             "references",
@@ -744,11 +746,11 @@ end $$;
         .await?;
     assert_eq!(
         references,
-        Some(vec![location(2, 2, 7), location(4, 9, 14)])
+        Some(Some(vec![location(2, 2, 7), location(4, 9, 14)]))
     );
 
     // `f` is no variable.
-    let definition: Option<lsp::GotoDefinitionResponse> = server
+    let definition: Option<Option<lsp::GotoDefinitionResponse>> = server
         .request(
             "textDocument/definition",
             "definition",
@@ -759,7 +761,7 @@ end $$;
             },
         )
         .await?;
-    assert_eq!(definition, None);
+    assert_eq!(definition, Some(None));
 
     server.shutdown().await?;
     reader.abort();

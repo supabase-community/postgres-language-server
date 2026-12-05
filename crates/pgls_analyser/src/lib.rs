@@ -705,10 +705,7 @@ end $$;\n"
         for i in 0..functions {
             let text = function(i);
             let text = text.trim_end();
-            let range = TextRange::at(
-                start.try_into().unwrap(),
-                TextSize::of(text),
-            );
+            let range = TextRange::at(start.try_into().unwrap(), TextSize::of(text));
             let root = pgls_query::parse(text).unwrap().into_root().unwrap();
             let body = AnalysableStatement::function_body(&root, text, range);
             assert_eq!(body.len(), 4, "{body:?}");
@@ -738,9 +735,7 @@ end $$;\n"
         let in_bodies = result
             .diagnostics
             .iter()
-            .filter(|diagnostic| {
-                !diagnostic.get_category_name().starts_with("lint/require")
-            })
+            .filter(|diagnostic| !diagnostic.get_category_name().starts_with("lint/require"))
             .count();
         assert_eq!(in_bodies, 0, "{:?}", result.diagnostics.first());
         assert!(elapsed < std::time::Duration::from_secs(60), "{elapsed:?}");

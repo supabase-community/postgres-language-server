@@ -146,9 +146,7 @@ fn resolve_values(r: &mut Resolver, n: &SelectStmt, coerce: bool) -> Option<Quer
         .map(|(index, first)| {
             let star = match first.node.as_ref() {
                 Some(NodeEnum::ColumnRef(column)) => column.star_qualifier().is_some(),
-                Some(NodeEnum::AIndirection(indirection)) => {
-                    indirection.star_qualifier().is_some()
-                }
+                Some(NodeEnum::AIndirection(indirection)) => indirection.star_qualifier().is_some(),
                 _ => false,
             };
             if star {

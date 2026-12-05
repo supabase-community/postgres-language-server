@@ -384,6 +384,39 @@ impl<'a> PlpgsqlBody<'a> {
             .collect()
     }
 
+    /// The variable that a `RETURN` or `RETURN NEXT` returns by name, like `RETURN x` or
+    /// `RETURN outer.x`, by the index of its datum, and where the statement names it, label
+    /// included. PL/pgSQL keeps the number of the variable instead of an expression
+    /// ([`make_return_stmt`], [`make_return_next_stmt`]). `location` is where [`Self::locate`]
+    /// found the statement. `None` for other statements and a statement that wasn't found.
+    ///
+    /// [`make_return_stmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3355
+    /// [`make_return_next_stmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3437
+    pub fn returned_variable(
+        &self,
+        location: &StatementLocation<'_>,
+    ) -> Option<(usize, TextRange)> {
+        let (retvarno, keywords) = match &location.stmt.node {
+            Some(Node::StmtReturn(stmt)) if stmt.expr.is_none() => (stmt.retvarno, 1),
+            Some(Node::StmtReturnNext(stmt)) if stmt.expr.is_none() => (stmt.retvarno, 2),
+            _ => return None,
+        };
+        let dno = usize::try_from(retvarno).ok()?;
+        let range = location.range?;
+        let start = self
+            .offsets
+            .to_statement(range.start().checked_sub(self.range.start())?);
+        // The name is between the keywords and the `;`.
+        let first = self.token_index(start);
+        let name: Vec<usize> = (first..self.window_end(first))
+            .filter(|&i| !self.is_comment(i))
+            .skip(keywords)
+            .collect();
+        let start = self.tokens.get(*name.first()?)?.range.start();
+        let end = self.tokens.get(*name.last()?)?.range.end();
+        Some((dno, self.to_statement(TextRange::new(start, end))))
+    }
+
     /// Where the statements, expressions and variables of `function`, the parse tree of this
     /// body, are in the statement. Each expression is searched for after the one before it, from
     /// the line of its statement, so that the same text twice on a line is told apart.
@@ -1146,7 +1179,10 @@ end $$";
         let source = &sql[assignment.range];
         // `SELECT ` stands for the target and the `:=`, the value maps to itself.
         let value = TextSize::of("SELECT  ");
-        assert_eq!(&source[usize::from(assignment.offsets.to_source(value))..], "x * 2");
+        assert_eq!(
+            &source[usize::from(assignment.offsets.to_source(value))..],
+            "x * 2"
+        );
         assert_eq!(assignment.offsets.to_source(TextSize::from(3)), 0.into());
         assert_eq!(
             assignment.offsets.to_statement(TextSize::of("x := x")),
@@ -1404,6 +1440,29 @@ returns record language plpgsql as $$ begin end $$";
             names,
             [Some("a"), Some("\"B\""), None, Some("c"), Some("d")]
         );
+    }
+
+    #[test]
+    fn locates_returned_variables() {
+        let sql = "create function f() returns setof int language plpgsql as $$
+<<outer>>
+declare
+  x int := 1;
+begin
+  if x > 0 then return next x; end if;
+  return next /* c */ outer.x;
+  return;
+end $$";
+        let (body, function) = parse(sql);
+        let locations = body.locate(&function);
+        let returned: Vec<_> = locations
+            .statements
+            .iter()
+            .filter_map(|location| body.returned_variable(location))
+            .map(|(dno, range)| (dno, &sql[range]))
+            .collect();
+        // `x` is the second datum, after `found`.
+        assert_eq!(returned, [(1, "x"), (1, "outer.x")]);
     }
 
     #[test]
