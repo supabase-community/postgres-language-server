@@ -4,5 +4,7 @@ input_file: crates/pgls_pretty_print/tests/data/single/constraint_exclusion_qual
 ---
 create table t (
   a int,
-  exclude using gist (a with operator(pg_catalog.&&), b with =)
+  b int,
+  c int,
+  exclude using gist (a with operator(pg_catalog.&&), b with operator(s.=), c with =)
 );
