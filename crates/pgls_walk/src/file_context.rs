@@ -12,10 +12,33 @@ use crate::{AnalysableStatement, is_plain_query};
 /// What the resolution of each statement collects, besides its findings and output.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ResolveOptions {
-    /// Whether to collect the [`Resolution::references`].
-    pub collect_references: bool,
+    /// Of which statements to collect the [`Resolution::references`].
+    pub collect_references: CollectReferences,
     /// Whether to collect the [`Resolution::lookups`].
     pub collect_lookups: bool,
+}
+
+/// Of which statements the resolution collects the [`Resolution::references`]. Ordered from
+/// fewer to more, so that the options of several readers combine with `max`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CollectReferences {
+    #[default]
+    None,
+    /// The statements of function bodies, see [`AnalysableStatement::function`].
+    InBodies,
+    All,
+}
+
+impl CollectReferences {
+    /// Whether to collect the references of a statement, which is in a function body if
+    /// `in_body`.
+    fn of(self, in_body: bool) -> bool {
+        match self {
+            Self::None => false,
+            Self::InBodies => in_body,
+            Self::All => true,
+        }
+    }
 }
 
 /// State of the file being analysed, as seen by the current statement.
@@ -178,9 +201,16 @@ impl<'a> AnalysedFileContext<'a> {
         self.resolution.get_or_init(|| {
             let function = stmt.function.as_ref();
             let sql = stmt.sql.as_deref();
-            let mut resolution = self.resolve_with(&stmt.root, self.catalog(), function, sql);
+            let references = self
+                .resolve_options
+                .collect_references
+                .of(function.is_some());
+            let mut resolution =
+                self.resolve_with(&stmt.root, self.catalog(), function, sql, references);
             if stmt.is_plpgsql() && !resolution.findings.is_empty() {
-                let later = self.resolve_with(&stmt.root, self.later_catalog(), function, sql);
+                // Only for the findings.
+                let later =
+                    self.resolve_with(&stmt.root, self.later_catalog(), function, sql, false);
                 resolution
                     .findings
                     .retain(|finding| later.findings.contains(finding));
@@ -190,8 +220,10 @@ impl<'a> AnalysedFileContext<'a> {
     }
 
     fn resolve(&self, stmt: &NodeEnum) -> &Resolution {
-        self.resolution
-            .get_or_init(|| self.resolve_with(stmt, self.catalog(), None, None))
+        self.resolution.get_or_init(|| {
+            let references = self.resolve_options.collect_references.of(false);
+            self.resolve_with(stmt, self.catalog(), None, None, references)
+        })
     }
 
     fn resolve_with(
@@ -200,6 +232,7 @@ impl<'a> AnalysedFileContext<'a> {
         catalog: &Catalog,
         function: Option<&pgls_resolve::FunctionContext>,
         sql: Option<&str>,
+        collect_references: bool,
     ) -> Resolution {
         resolve(ResolveParams {
             stmt,
@@ -207,7 +240,7 @@ impl<'a> AnalysedFileContext<'a> {
             search_path: self.session.search_path(),
             function,
             sql,
-            collect_references: self.resolve_options.collect_references,
+            collect_references,
             collect_lookups: self.resolve_options.collect_lookups,
         })
     }

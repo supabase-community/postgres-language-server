@@ -1,4 +1,4 @@
-use crate::{LinterDiagnostic, LinterRule, LinterRuleContext};
+use crate::{CollectReferences, LinterDiagnostic, LinterRule, LinterRuleContext};
 use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_catalog::Behavior;
 use pgls_console::markup;
@@ -62,7 +62,7 @@ declare_lint_rule! {
 impl LinterRule for VolatilityMismatch {
     type Options = ();
 
-    const READS_REFERENCES: bool = true;
+    const READS_REFERENCES: CollectReferences = CollectReferences::InBodies;
 
     const IN_PLPGSQL_BODIES: bool = true;
 
