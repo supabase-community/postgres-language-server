@@ -118,6 +118,7 @@ pub type NoUnreachableCode =
     <lint::correctness::no_unreachable_code::NoUnreachableCode as crate::LinterRule>::Options;
 pub type OperatorTypeMismatch =
     <lint::typecheck::operator_type_mismatch::OperatorTypeMismatch as crate::LinterRule>::Options;
+pub type PlpgsqlReturnTypeMismatch = < lint :: typecheck :: plpgsql_return_type_mismatch :: PlpgsqlReturnTypeMismatch as crate :: LinterRule > :: Options ;
 pub type PreferBigInt = <lint::style::prefer_big_int::PreferBigInt as crate::LinterRule>::Options;
 pub type PreferIdentity =
     <lint::style::prefer_identity::PreferIdentity as crate::LinterRule>::Options;

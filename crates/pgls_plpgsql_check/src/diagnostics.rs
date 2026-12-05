@@ -150,9 +150,22 @@ impl PlPgSqlCheckIssue {
                 }
                 _ => Some(category!("lint/assignmentTypeMismatch")),
             },
+            // A composite value returned as a number is converted like an assignment.
             // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L2654
-            "cannot assign scalar variable to composite target" => {
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L2089
+            "cannot assign scalar variable to composite target"
+            | "cannot return composite value from function returning number" => {
                 Some(category!("lint/assignmentTypeMismatch"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L2108
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L2128
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L977
+            "cannot return non-composite value from function returning composite type"
+            | "structure of query does not match function result type"
+            | "returned record type does not match expected record type"
+            | "wrong result type supplied in RETURN NEXT"
+            | "wrong record type supplied in RETURN NEXT" => {
+                Some(category!("lint/plpgsqlReturnTypeMismatch"))
             }
             // `cannot cast composite value of "%s" type to a scalar value of "%s" type`
             // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/assign.c#L275
@@ -640,7 +653,8 @@ mod tests {
         assert_eq!(categories, ["lint/noUnreachableCode", "plpgsql_check"]);
     }
 
-    /// plpgsql_check's warnings on assignments are the findings of two rules, by their hint.
+    /// plpgsql_check's warnings on assignments are the findings of two rules, by their hint, and
+    /// its errors on the structure of results that of `plpgsqlReturnTypeMismatch`.
     #[test]
     fn assignment_casts_are_relabelled_by_their_hint() {
         let issue = |message: &str, hint: Option<&str>| PlPgSqlCheckIssue {
@@ -673,6 +687,10 @@ mod tests {
                     None,
                 ),
                 issue("too few attributes for target variables", None),
+                issue(
+                    "structure of query does not match function result type",
+                    None,
+                ),
             ],
         };
         let sql = "create function f() returns int language plpgsql as $$declare x int;\nbegin x := 1;\n return x;\nend$$";
@@ -689,7 +707,8 @@ mod tests {
                 "lint/noImplicitAssignmentCast",
                 "lint/assignmentTypeMismatch",
                 "lint/assignmentTypeMismatch",
-                "lint/intoTargetMismatch"
+                "lint/intoTargetMismatch",
+                "lint/plpgsqlReturnTypeMismatch"
             ]
         );
     }

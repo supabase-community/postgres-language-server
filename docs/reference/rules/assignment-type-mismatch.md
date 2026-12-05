@@ -17,8 +17,9 @@ then the input of the variable's type ([`transformPLAssignStmt`](https://github.
 rejects, which fail with `22P02 invalid_text_representation` when they run, for every
 value but `NULL`, like a `boolean`, a date or a `uuid` assigned to an `int`, a row or an
 array to a number or a `boolean`, and a number or a date to a row or an array. It checks
-assignments (`x := value`), the defaults of variables, and the variables of `INTO` and of
-a `FOR` loop over a query.
+assignments (`x := value`), the defaults of variables, the variables of `INTO` and of a
+`FOR` loop over a query, and the values that `RETURN` and `RETURN NEXT` return as a scalar
+result.
 
 ## Examples
 
@@ -69,7 +70,7 @@ code-block.sql:5:3 lint/assignmentTypeMismatch ━━━━━━━━━━━
   
   i There is no assignment cast from boolean to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
   
-  i Convert the value explicitly, or change the type of the variable.
+  i Convert the value explicitly, or change the type of the variable or of the result.
   
 
 ```

@@ -60,7 +60,7 @@ lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━�
   
   i There is no assignment cast from date to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
   
-  i Convert the value explicitly, or change the type of the variable.
+  i Convert the value explicitly, or change the type of the variable or of the result.
   
 
 
@@ -70,7 +70,7 @@ lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━�
   
   i There is no assignment cast from boolean to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
   
-  i Convert the value explicitly, or change the type of the variable.
+  i Convert the value explicitly, or change the type of the variable or of the result.
   
 
 
@@ -80,7 +80,7 @@ lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━�
   
   i There is no assignment cast from record to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
   
-  i Convert the value explicitly, or change the type of the variable.
+  i Convert the value explicitly, or change the type of the variable or of the result.
   
 
 
@@ -90,7 +90,7 @@ lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━�
   
   i There is no assignment cast from integer to integer[], so PL/pgSQL converts the value through its text, which integer[] doesn't accept. It fails when it runs.
   
-  i Convert the value explicitly, or change the type of the variable.
+  i Convert the value explicitly, or change the type of the variable or of the result.
   
 
 
@@ -100,7 +100,7 @@ lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━�
   
   i There is no assignment cast from uuid to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
   
-  i Convert the value explicitly, or change the type of the variable.
+  i Convert the value explicitly, or change the type of the variable or of the result.
   
 
 
@@ -110,7 +110,7 @@ lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━�
   
   i There is no assignment cast from boolean to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
   
-  i Convert the value explicitly, or change the type of the variable.
+  i Convert the value explicitly, or change the type of the variable or of the result.
   
 
 
@@ -120,7 +120,7 @@ lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━�
   
   i There is no assignment cast from integer[] to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
   
-  i Convert the value explicitly, or change the type of the variable.
+  i Convert the value explicitly, or change the type of the variable or of the result.
   
 
 
@@ -130,7 +130,7 @@ lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━�
   
   i There is no assignment cast from boolean to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
   
-  i Convert the value explicitly, or change the type of the variable.
+  i Convert the value explicitly, or change the type of the variable or of the result.
   
 
 
@@ -140,4 +140,4 @@ lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━�
   
   i There is no assignment cast from record to boolean, so PL/pgSQL converts the value through its text, which boolean doesn't accept. It fails when it runs.
   
-  i Convert the value explicitly, or change the type of the variable.
+  i Convert the value explicitly, or change the type of the variable or of the result.

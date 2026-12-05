@@ -151,6 +151,7 @@ export type Category =
   | "lint/noImplicitAssignmentCast"
   | "lint/noUnreachableCode"
   | "lint/operatorTypeMismatch"
+  | "lint/plpgsqlReturnTypeMismatch"
   | "lint/preferBigInt"
   | "lint/preferIdentity"
   | "lint/preferJsonb"
@@ -1417,6 +1418,10 @@ export interface LinterRules {
    * An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates.
    */
   operatorTypeMismatch?: RuleConfiguration_for_Null;
+  /**
+   * A PL/pgSQL function returns a row that doesn't match its declared result.
+   */
+  plpgsqlReturnTypeMismatch?: RuleConfiguration_for_Null;
   /**
    * Prefer BIGINT over smaller integer types.
    */
