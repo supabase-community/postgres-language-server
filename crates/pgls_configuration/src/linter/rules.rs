@@ -451,9 +451,27 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
+        group: "performance",
+        name: "noConstantExecute",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noUndefinedExecuteParameters",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
         group: "correctness",
         name: "noUnreachableCode",
         recommended: true,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noUnusedExecuteParameters",
+        recommended: false,
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
@@ -654,6 +672,7 @@ pub const LINTER_GROUPS: &[&str] = &[
     "correctness",
     "safety",
     "destructive",
+    "performance",
     "style",
     "typecheck",
     "nursery",
@@ -924,9 +943,20 @@ pub struct Rules {
     #[doc = "Multiple ALTER TABLE statements on the same table should be combined into a single statement."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multiple_alter_table: Option<RuleConfiguration<pgls_analyser::options::MultipleAlterTable>>,
+    #[doc = "A PL/pgSQL EXECUTE of a string constant without parameters, which can be a plain SQL statement."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_constant_execute: Option<RuleConfiguration<pgls_analyser::options::NoConstantExecute>>,
+    #[doc = "A $n in the SQL of a PL/pgSQL EXECUTE that its USING clause passes no value for."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_undefined_execute_parameters:
+        Option<RuleConfiguration<pgls_analyser::options::NoUndefinedExecuteParameters>>,
     #[doc = "Statements that control can never reach in a PL/pgSQL function or DO block."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unreachable_code: Option<RuleConfiguration<pgls_analyser::options::NoUnreachableCode>>,
+    #[doc = "A value of the USING clause of a PL/pgSQL EXECUTE that its SQL never reads."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unused_execute_parameters:
+        Option<RuleConfiguration<pgls_analyser::options::NoUnusedExecuteParameters>>,
     #[doc = "An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operator_type_mismatch:
@@ -1286,8 +1316,20 @@ impl Rules {
                 .multiple_alter_table
                 .as_ref()
                 .map(RuleConfiguration::level),
+            "noConstantExecute" => self
+                .no_constant_execute
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noUndefinedExecuteParameters" => self
+                .no_undefined_execute_parameters
+                .as_ref()
+                .map(RuleConfiguration::level),
             "noUnreachableCode" => self
                 .no_unreachable_code
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noUnusedExecuteParameters" => self
+                .no_unused_execute_parameters
                 .as_ref()
                 .map(RuleConfiguration::level),
             "operatorTypeMismatch" => self
@@ -1679,8 +1721,20 @@ impl Rules {
                 .multiple_alter_table
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
+            "noConstantExecute" => self
+                .no_constant_execute
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noUndefinedExecuteParameters" => self
+                .no_undefined_execute_parameters
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
             "noUnreachableCode" => self
                 .no_unreachable_code
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noUnusedExecuteParameters" => self
+                .no_unused_execute_parameters
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "operatorTypeMismatch" => self
@@ -2513,6 +2567,9 @@ pub struct Groups {
     #[doc = "Code that loses data or breaks existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destructive: Option<RulePlainConfiguration>,
+    #[doc = "Valid code that is slower than it needs to be. Not enabled by the recommended preset."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub performance: Option<RulePlainConfiguration>,
     #[doc = "Schema design preferences. Not enabled by the recommended preset."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub style: Option<RulePlainConfiguration>,
@@ -2530,6 +2587,7 @@ impl Groups {
             "correctness" => self.correctness,
             "safety" => self.safety,
             "destructive" => self.destructive,
+            "performance" => self.performance,
             "style" => self.style,
             "typecheck" => self.typecheck,
             "nursery" => self.nursery,
