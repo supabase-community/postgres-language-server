@@ -5297,11 +5297,11 @@ end $$;
         blocks.into_iter().next().unwrap()
     };
 
-    // A variable in a statement of the body, and where it is declared.
+    // A variable in a statement of the body, and where it is declared, with its type as written.
     for needle in ["total + i", "total int"] {
         let block = hover(needle);
         assert!(block.contains("`total`"), "{block}");
-        assert!(block.contains("int4 - variable"), "{block}");
+        assert!(block.contains("int - variable"), "{block}");
         assert!(block.contains("line 3 of function hover_totals"), "{block}");
     }
     let block = hover("i;\n");
