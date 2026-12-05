@@ -11,6 +11,7 @@ check:
   lint/banCreateDomainWithConstraint: 1
   lint/creatingEnum: 1
   lint/multipleAlterTable: 109
+  lint/noConstantExecute: 1
   lint/preferBigInt: 264
   lint/preferRobustStmts: 75
   lint/preferTimestamptz: 2

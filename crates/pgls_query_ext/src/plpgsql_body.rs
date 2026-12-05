@@ -112,6 +112,20 @@ pub struct StatementLocation<'f> {
     pub expressions: Vec<ExpressionLocation<'f>>,
 }
 
+impl StatementLocation<'_> {
+    /// Where `expr`, one of the statement's expressions, is, see
+    /// [`ExpressionLocation::statement`]. `None` where it wasn't found.
+    ///
+    /// Cost: O(expressions of the statement).
+    pub fn expression(&self, expr: &PLpgSqlExpr) -> Option<&EmbeddedStatement> {
+        self.expressions
+            .iter()
+            .find(|location| std::ptr::eq(location.expr, expr))?
+            .statement
+            .as_ref()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExpressionLocation<'f> {
     pub expr: &'f PLpgSqlExpr,
