@@ -161,6 +161,21 @@ impl PlPgSqlCheckIssue {
             "cannot COPY to/from client in PL/pgSQL" => {
                 Some(category!("lint/noCopyClientInFunction"))
             }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L2818
+            "query has no destination for result data" => Some(category!("lint/requireSelectInto")),
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L2836
+            "query does not return data" => Some(category!("lint/noIntoWithoutReturning")),
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L1441
+            message if message.ends_with(" is not allowed in a non volatile function") => {
+                Some(category!("lint/noWriteInStableFunction"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/assign.c#L108
+            message
+                if message.starts_with("variable \"")
+                    && message.ends_with("\" is declared CONSTANT") =>
+            {
+                Some(category!("lint/noConstantAssignment"))
+            }
             _ => None,
         }
     }

@@ -147,11 +147,14 @@ export type Category =
   | "lint/lockTimeoutWarning"
   | "lint/missingFromClauseEntry"
   | "lint/multipleAlterTable"
+  | "lint/noConstantAssignment"
   | "lint/noCopyClientInFunction"
+  | "lint/noIntoWithoutReturning"
   | "lint/noReraiseOutsideHandler"
   | "lint/noStackedDiagnosticsOutsideHandler"
   | "lint/noTransactionControlInFunction"
   | "lint/noUnreachableCode"
+  | "lint/noWriteInStableFunction"
   | "lint/operatorTypeMismatch"
   | "lint/preferBigInt"
   | "lint/preferIdentity"
@@ -173,6 +176,7 @@ export type Category =
   | "lint/requireIdleInTransactionTimeout"
   | "lint/requireOperatorSchema"
   | "lint/requireRelationSchema"
+  | "lint/requireSelectInto"
   | "lint/requireSeparateConstraintValidation"
   | "lint/requireStatementTimeout"
   | "lint/requireTableSchema"
@@ -1400,9 +1404,17 @@ export interface LinterRules {
    */
   multipleAlterTable?: RuleConfiguration_for_Null;
   /**
+   * A CONSTANT variable passed to an output parameter of a procedure.
+   */
+  noConstantAssignment?: RuleConfiguration_for_Null;
+  /**
    * COPY FROM STDIN or COPY TO STDOUT in PL/pgSQL.
    */
   noCopyClientInFunction?: RuleConfiguration_for_Null;
+  /**
+   * INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING.
+   */
+  noIntoWithoutReturning?: RuleConfiguration_for_Null;
   /**
    * RAISE without parameters outside an exception handler.
    */
@@ -1419,6 +1431,10 @@ export interface LinterRules {
    * Statements that control can never reach in a PL/pgSQL function or DO block.
    */
   noUnreachableCode?: RuleConfiguration_for_Null;
+  /**
+   * A statement that writes in a STABLE or IMMUTABLE PL/pgSQL function.
+   */
+  noWriteInStableFunction?: RuleConfiguration_for_Null;
   /**
    * An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates.
    */
@@ -1507,6 +1523,10 @@ export interface LinterRules {
    * Relations in queries should be schema-qualified.
    */
   requireRelationSchema?: RuleConfiguration_for_Null;
+  /**
+   * A query in PL/pgSQL whose rows go nowhere.
+   */
+  requireSelectInto?: RuleConfiguration_for_Null;
   /**
    * Validating a constraint in the same transaction it was added as NOT VALID defeats the purpose.
    */
