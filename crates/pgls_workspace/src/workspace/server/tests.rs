@@ -4716,6 +4716,30 @@ end $$;
     assert_eq!(&content[span], "missing");
 }
 
+/// The SQL of a constant `EXECUTE` is typechecked like a statement of the body, without the
+/// function's variables: `n` is a column there.
+#[pgls_test_utils::db_test]
+async fn constant_dynamic_sql_of_a_plpgsql_body_is_typechecked(test_db: PgPool) {
+    let content = "create table plpgsql_dynamic_t (a int);
+create function plpgsql_dynamic_f(n int) returns void language plpgsql as $$
+begin
+  execute 'delete from plpgsql_dynamic_t where a = $1' using n;
+end $$;
+";
+    let diagnostics = typecheck_diagnostics(&test_db, content);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+
+    let content = content.replace("where a = $1", "where a = n");
+    let diagnostics = typecheck_diagnostics(&test_db, &content);
+    let unknown_column: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.category().map(|c| c.name()) == Some("lint/unknownColumn"))
+        .collect();
+    assert_eq!(unknown_column.len(), 1, "{diagnostics:#?}");
+    let span = unknown_column[0].location().span.expect("a span");
+    assert_eq!(&content[span], "n");
+}
+
 #[test]
 fn test_no_concurrently_fix_next_to_an_unparsable_statement() {
     // The file has two statements, even if the second only parses on Postgres 18.

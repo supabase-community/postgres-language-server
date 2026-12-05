@@ -42,6 +42,12 @@ pub enum EmbeddedKind {
     PlpgsqlStatement,
     /// An expression of a PL/pgSQL body, like the condition of an `IF` or an assignment.
     PlpgsqlExpression,
+    /// A statement of the dynamic SQL of a PL/pgSQL body whose query is a string constant, like
+    /// `select 1` in `EXECUTE 'select 1'`, see
+    /// [`PLpgSqlExpr::string_constant`](pgls_query::protobuf::PLpgSqlExpr::string_constant).
+    /// Postgres parses it when the statement runs, without the variables and parameters of the
+    /// function; its `$n` are the values of the `USING` clause.
+    PlpgsqlDynamicStatement,
 }
 
 impl EmbeddedStatement {
@@ -69,7 +75,9 @@ impl EmbeddedKind {
     pub fn is_plpgsql(self) -> bool {
         matches!(
             self,
-            EmbeddedKind::PlpgsqlStatement | EmbeddedKind::PlpgsqlExpression
+            EmbeddedKind::PlpgsqlStatement
+                | EmbeddedKind::PlpgsqlExpression
+                | EmbeddedKind::PlpgsqlDynamicStatement
         )
     }
 }
@@ -129,6 +137,11 @@ impl OffsetMap {
             statement: TextRange::at(statement_offset, statement_len),
             source: TextRange::at(source_offset, source_len),
         });
+    }
+
+    /// The escapes of the source, in order.
+    pub(crate) fn escapes(&self) -> &[Escape] {
+        &self.escapes
     }
 
     /// Whether the text of the statement is the source text as it is, so that offsets and
@@ -260,7 +273,7 @@ impl OffsetMap {
     /// The map of the part of the statement at `range`, relative to its start. `range` doesn't
     /// cut through what an escape stands for, since it is on character boundaries. A gap at the
     /// start or the end of `range` is outside of it.
-    fn slice(&self, range: TextRange) -> OffsetMap {
+    pub(crate) fn slice(&self, range: TextRange) -> OffsetMap {
         let source_start = self.to_source(range.start());
         OffsetMap {
             escapes: self
@@ -478,8 +491,25 @@ impl StringBody {
 
     /// The statements of the body, split like Postgres splits it.
     fn statements(self) -> Vec<EmbeddedStatement> {
+        self.statement_ranges()
+            .into_iter()
+            .map(|range| EmbeddedStatement {
+                sql: self.value[range].to_owned(),
+                range: self.offsets.range_to_source(range) + self.range.start(),
+                offsets: self.offsets.slice(range),
+                kind: EmbeddedKind::SqlBody,
+            })
+            .collect()
+    }
+
+    /// Where the statements of the value are in it, split like Postgres splits it
+    /// ([`pg_parse_query`]). A value with a single statement, or one that doesn't parse, is a
+    /// single statement over the whole value, so that its syntax error is reported for it.
+    ///
+    /// [`pg_parse_query`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/tcop/postgres.c#L604
+    pub(crate) fn statement_ranges(&self) -> Vec<TextRange> {
         let whole = TextRange::up_to(TextSize::of(self.value.as_str()));
-        let ranges = match pgls_query::parse(&self.value) {
+        match pgls_query::parse(&self.value) {
             Ok(parsed) if parsed.protobuf.stmts.len() > 1 => parsed
                 .protobuf
                 .stmts
@@ -489,16 +519,7 @@ impl StringBody {
             // An empty body has no statements.
             Ok(parsed) if parsed.protobuf.stmts.is_empty() => Vec::new(),
             _ => vec![whole],
-        };
-        ranges
-            .into_iter()
-            .map(|range| EmbeddedStatement {
-                sql: self.value[range].to_owned(),
-                range: self.offsets.range_to_source(range) + self.range.start(),
-                offsets: self.offsets.slice(range),
-                kind: EmbeddedKind::SqlBody,
-            })
-            .collect()
+        }
     }
 }
 
@@ -541,7 +562,7 @@ pub(crate) fn string_body(
 
 /// The body in the string constant at `range` of `sql`, if its value is `value`. `unicode_escape`
 /// is the escape character of a `U&'...'` constant.
-fn string_constant(
+pub(crate) fn string_constant(
     value: &str,
     range: TextRange,
     sql: &str,
