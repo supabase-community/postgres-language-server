@@ -304,6 +304,18 @@ Write the messages, docs and specs yourself; if you copy text or tests from plpg
 its MIT notice like `crates/pgls_pglinter/vendor`. Add the rule to `PLPGSQL_FUNCTION_RULES` in
 `tests/postgres_regress.rs` and review its findings on Postgres' regression suite.
 
+Then update the oracle snapshot. `plpgsql_check_agrees_with_static_ports` in
+`tests/postgres_regress.rs`, a database test on Linux, runs the extension and every rule on the
+PL/pgSQL functions of Postgres' regression suite and of libpg_query's PL/pgSQL regression files. It
+snapshots, per rule, how often both report a finding at one of its `RuleSites`, and how often only
+the extension or only the rule does, with each one-sided finding. The extension's findings that no
+rule ports are counted by message. A port moves its messages from that count to its rule's row:
+run the test with `INSTA_UPDATE=always` against `just db`, and explain each finding left on one side
+in the PR. There is one snapshot per Postgres major. Your database writes its major's. For the
+others, the failing `Test` jobs keep theirs in the artifact
+`snapshots-ubuntu-22.04-postgres-<major>`: `gh run download <run> -n <artifact> -D crates`, then
+rename the `.snap.new` files to `.snap`.
+
 Cost: `flow()` is O(statements) per function and `locations()` O(body), only when a rule reads
 them; 20,000 statements take 3 ms to follow in a release build. Without a function rule enabled the
 analyser parses nothing more.
