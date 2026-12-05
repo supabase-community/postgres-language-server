@@ -26,10 +26,10 @@ use pgls_migrations::{Direction, Unit};
 use pgls_text_edit::RangeEdit;
 use pgls_text_size::{TextRange, TextSize};
 
-static TYPECHECK_CATALOG: OnceLock<Arc<pgls_catalog::CatalogBase>> = OnceLock::new();
+static BUILTIN_CATALOG: OnceLock<Arc<pgls_catalog::CatalogBase>> = OnceLock::new();
 
-fn typecheck_catalog() -> Arc<pgls_catalog::CatalogBase> {
-    TYPECHECK_CATALOG
+fn builtin_catalog() -> Arc<pgls_catalog::CatalogBase> {
+    BUILTIN_CATALOG
         .get_or_init(|| {
             let database_url = pgls_test_utils::db::database_url().unwrap_or_else(|error| panic!("{error}"));
             let runtime = tokio::runtime::Runtime::new().expect("failed to create test database runtime");
@@ -39,12 +39,12 @@ fn typecheck_catalog() -> Arc<pgls_catalog::CatalogBase> {
                     .await
                     .unwrap_or_else(|error| {
                         panic!(
-                            "typecheck specs need the test database at {database_url}; run `just db` ({error})"
+                            "specs need the test database at {database_url}; run `just db` ({error})"
                         )
                     });
                 pgls_catalog::Snapshot::load(&pool).await.unwrap_or_else(|error| {
                     panic!(
-                        "typecheck specs need the test database at {database_url}; run `just db` ({error})"
+                        "specs need the test database at {database_url}; run `just db` ({error})"
                     )
                 })
             });
@@ -122,17 +122,17 @@ fn rule_test(fixture: Fixture<std::io::Result<String>>) {
         .unwrap_or_else(|_| panic!("Failed to read file: {full_path} "))
         .clone();
 
-    let options = Spec {
+    let spec = Spec {
         rule: &rule,
         query: &query,
-    }
-    .options();
+    };
+    let options = spec.options();
     let analyser = Analyser::new(AnalyserConfig {
         options: &options,
         filter,
     });
     let is_typecheck = group == pgls_analyser::TYPECHECK_GROUP;
-    let catalog = spec_catalog(&query, is_typecheck);
+    let catalog = spec.catalog();
 
     let results = analyse(&analyser, &query, is_typecheck, catalog.clone());
 
@@ -159,16 +159,19 @@ struct Spec<'a> {
 }
 
 impl Spec<'_> {
+    /// The value of the first `-- <name>` directive line of the spec, e.g. `-- catalog: none`.
+    fn directive(&self, name: &str) -> Option<&str> {
+        self.query
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(name).map(str::trim))
+    }
+
     /// The linter options of the spec. A `-- options: <json>` line sets the options of its rule,
     /// e.g. `-- options: {"report": "possible"}`: they are read as `linter.rules.<rule>.options`
     /// of the configuration and passed to the analyser like the workspace does.
     fn options(&self) -> LinterOptions {
         let mut options = LinterOptions::default();
-        let Some(json) = self
-            .query
-            .lines()
-            .find_map(|line| line.strip_prefix("-- options:"))
-        else {
+        let Some(json) = self.directive("-- options:") else {
             return options;
         };
         let rule_options: serde_json::Value =
@@ -182,51 +185,28 @@ impl Spec<'_> {
             .push_to_analyser_rules(&pgls_analyser::METADATA, &mut options.rules);
         options
     }
-}
 
-/// A spec of a lint rule can set the server version with a `-- server_version: <major>` line.
-/// Its rules then see an otherwise empty database snapshot of that version.
-fn server_version_catalog(query: &str) -> Option<Arc<pgls_catalog::CatalogBase>> {
-    let major = query.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix("-- server_version:")
-            .map(|major| major.trim().parse().expect("a major version"))
-    })?;
-    let snapshot = pgls_catalog::Snapshot {
-        version: pgls_catalog::Version {
-            version_num: Some(major * 10000),
-            major_version: Some(major),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    Some(Arc::new(pgls_catalog::CatalogBase::new(Arc::new(snapshot))))
-}
-
-/// The catalog of a spec: the built-in catalog of the test database for typecheck specs and for
-/// specs with a `-- catalog: builtin` line. A `-- server_version_num: 110000` line makes it the
-/// catalog of that server version, since the test database can be of any version. Other specs
-/// get the catalog of [`server_version_catalog`], if any.
-fn spec_catalog(query: &str, is_typecheck: bool) -> Option<Arc<pgls_catalog::CatalogBase>> {
-    let directive = |name: &str| {
-        query
-            .lines()
-            .find_map(|line| line.trim().strip_prefix(name).map(str::trim))
-    };
-    if !is_typecheck && directive("-- catalog:") != Some("builtin") {
-        return server_version_catalog(query);
+    /// The catalog of the spec: the built-in catalog of the test database, which every rule gets,
+    /// like it gets the database snapshot in the workspace. A `-- server_version_num: 110000` line
+    /// makes it the catalog of that server version, since the test database can be of any
+    /// version. A `-- catalog: none` line runs the spec without a database, like the CLI without
+    /// a connection.
+    fn catalog(&self) -> Option<Arc<pgls_catalog::CatalogBase>> {
+        if self.directive("-- catalog:") == Some("none") {
+            return None;
+        }
+        let catalog = builtin_catalog();
+        let Some(version) = self.directive("-- server_version_num:") else {
+            return Some(catalog);
+        };
+        let version_num: i64 = version
+            .parse()
+            .unwrap_or_else(|_| panic!("Invalid server_version_num `{version}`"));
+        let mut snapshot = pgls_catalog::Snapshot::clone(catalog.snapshot());
+        snapshot.version.version_num = Some(version_num);
+        snapshot.version.major_version = Some(version_num / 10_000);
+        Some(Arc::new(pgls_catalog::CatalogBase::new(Arc::new(snapshot))))
     }
-    let catalog = typecheck_catalog();
-    let Some(version) = directive("-- server_version_num:") else {
-        return Some(catalog);
-    };
-    let version_num: i64 = version
-        .parse()
-        .unwrap_or_else(|_| panic!("Invalid server_version_num `{version}`"));
-    let mut snapshot = pgls_catalog::Snapshot::clone(catalog.snapshot());
-    snapshot.version.version_num = Some(version_num);
-    snapshot.version.major_version = Some(version_num / 10_000);
-    Some(Arc::new(pgls_catalog::CatalogBase::new(Arc::new(snapshot))))
 }
 
 fn analyse(
