@@ -28,11 +28,11 @@ check:
   lint/requireConcurrentIndexCreation: 1
   lint/requireFunctionSchema: 276
   lint/requireIdleInTransactionTimeout: 31
-  lint/requireOperatorSchema: 141
+  lint/requireOperatorSchema: 144
   lint/requireRelationSchema: 110
   lint/requireStatementTimeout: 31
   lint/requireTableSchema: 30
-  lint/requireTypeSchema: 184
+  lint/requireTypeSchema: 186
   lint/transactionNesting: 34
   syntax: 9
 format:
