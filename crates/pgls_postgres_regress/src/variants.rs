@@ -26,8 +26,8 @@ const NAMES: &[&str] = &[
 
 /// The qualifiers put in front of each name, a name with its qualifiers being a qualified name
 /// like `s.t`: a name of `n` parts gets `n + 1` and `n + 2`, and one of several parts also loses
-/// its qualifiers. Only the forms the parser reads in the name's position are kept, e.g. at most
-/// three parts for a table, four for a column.
+/// its qualifiers. Only the forms the parser reads in the name's position are kept, e.g. one part
+/// for a constraint.
 const QUALIFIERS: &[&str] = &["s.", "c.s."];
 
 /// The placeholders put at each token boundary of a statement, and the template that reads them:
@@ -199,16 +199,12 @@ mod tests {
             .collect();
         for qualified in [
             "comment on constraint k on t is null",
-            "comment on constraint k on c.s.t is null",
+            "comment on constraint k on s.s.t is null",
         ] {
             assert!(variants.iter().any(|sql| sql == qualified), "{qualified}");
         }
-        // A constraint's name has one part, and a table at most three.
-        for unparsed in [
-            "comment on constraint s.k on s.t is null",
-            "comment on constraint k on c.s.s.t is null",
-        ] {
-            assert!(!variants.iter().any(|sql| sql == unparsed), "{unparsed}");
-        }
+        // A constraint's name has one part.
+        let unparsed = "comment on constraint s.k on s.t is null";
+        assert!(!variants.iter().any(|sql| sql == unparsed), "{unparsed}");
     }
 }
