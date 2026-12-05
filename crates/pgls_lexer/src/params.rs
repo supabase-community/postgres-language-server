@@ -169,9 +169,7 @@ pub fn convert_to_positional_params_with_metadata(text: &str) -> NamedParameterC
                 _ if previous == Some(SyntaxKind::ON_KW) => {
                     !on_introduces_condition(&lexed, token_idx)
                 }
-                _ if previous == Some(SyntaxKind::EQ) => {
-                    assigns_database_option(&lexed, token_idx)
-                }
+                _ if previous == Some(SyntaxKind::EQ) => assigns_database_option(&lexed, token_idx),
                 _ if previous.is_some_and(|kind| IDENTIFIER_CONTEXT.contains(&kind)) => true,
                 _ => false,
             };
