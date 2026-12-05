@@ -132,9 +132,9 @@ impl PlPgSqlCheckIssue {
     /// The lint rule that reports this issue without a database, by plpgsql_check's message
     /// ([`plpgsql_check_put_error`]): the rules ported from plpgsql_check, see
     /// `RuleSource::PlpgsqlCheck`. The issue gets the rule's category, so that the rule's
-    /// suppressions apply to it. The workspace reports it only where the rule is enabled for the
-    /// file, and not where the rule reported a finding on the same line of the body, which is
-    /// the same finding. Each port of a plpgsql_check check adds its messages here.
+    /// suppressions apply to it. The workspace drops it where the settings explicitly turn the
+    /// rule off, not where it is only off by default, and where the rule reported the same
+    /// finding, see [`RuleSites`]. Each port of a plpgsql_check check adds its messages here.
     ///
     /// [`plpgsql_check_put_error`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/format.c#L577
     fn rule(&self) -> Option<&'static Category> {
