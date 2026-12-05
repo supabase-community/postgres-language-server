@@ -82,6 +82,9 @@ pub struct FunctionContext {
     pub params: Vec<FunctionParam>,
     /// The names in scope at an expression of a PL/pgSQL function, `None` in a SQL function.
     pub plpgsql: Option<PlpgsqlScope>,
+    /// The volatility that the function declares, `VOLATILE` if it declares none. `None` for a
+    /// procedure and a `DO` block, which have none.
+    pub volatility: Option<pgls_catalog::Behavior>,
 }
 
 pub struct ResolveParams<'a> {
@@ -279,6 +282,17 @@ pub enum Reference {
         /// arguments. Expanded variadic arguments all go to the variadic parameter.
         arguments: Vec<ResolvedCallArgument>,
     },
+    /// An operator, like `+` in `a + b` or `=` in `a IN (b, c)`, at the location of its
+    /// expression. Where an expression applies several operators, like `>=` and `<=` for
+    /// `BETWEEN`, only the first one has a reference, and the `=` that `CASE x WHEN y` compares
+    /// with has none.
+    Operator {
+        /// The location of the operator expression in the statement.
+        location: i32,
+        /// The span of the operator.
+        span: Option<TextRange>,
+        operator: pgls_catalog::OperatorInfo,
+    },
     /// A column reference, like `name`, `u.name`, or `public.users.name`.
     Column {
         /// The location of the column reference in the statement.
@@ -406,6 +420,7 @@ impl Reference {
     pub fn location(&self) -> i32 {
         match self {
             Self::Function { location, .. }
+            | Self::Operator { location, .. }
             | Self::Column { location, .. }
             | Self::Relation { location, .. }
             | Self::Type { location, .. }
@@ -423,6 +438,7 @@ impl Reference {
     pub fn span(&self) -> Option<TextRange> {
         match self {
             Self::Function { span, .. }
+            | Self::Operator { span, .. }
             | Self::Column { span, .. }
             | Self::Relation { span, .. }
             | Self::Type { span, .. }

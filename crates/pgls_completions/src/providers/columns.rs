@@ -1308,6 +1308,7 @@ mod tests {
                 param("names", "text", true),
             ],
             plpgsql: None,
+            volatility: None,
         };
         let items = complete(crate::CompletionParams {
             catalog: Some(&catalog),

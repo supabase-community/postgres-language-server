@@ -481,6 +481,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
+        group: "performance",
+        name: "preferLowerVolatility",
+        recommended: false,
+        severity: Severity::Information,
+    },
+    LinterRuleMetadata {
         group: "safety",
         name: "preferRobustStmts",
         recommended: false,
@@ -648,12 +654,19 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
         recommended: true,
         severity: Severity::Error,
     },
+    LinterRuleMetadata {
+        group: "typecheck",
+        name: "volatilityMismatch",
+        recommended: false,
+        severity: Severity::Warning,
+    },
 ];
 #[doc = r" All linter groups."]
 pub const LINTER_GROUPS: &[&str] = &[
     "correctness",
     "safety",
     "destructive",
+    "performance",
     "style",
     "typecheck",
     "nursery",
@@ -940,6 +953,10 @@ pub struct Rules {
     #[doc = "Prefer JSONB over JSON types."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefer_jsonb: Option<RuleConfiguration<pgls_analyser::options::PreferJsonb>>,
+    #[doc = "A VOLATILE PL/pgSQL function that could be declared STABLE."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefer_lower_volatility:
+        Option<RuleConfiguration<pgls_analyser::options::PreferLowerVolatility>>,
     #[doc = "Prefer statements with guards for robustness in migrations."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefer_robust_stmts: Option<RuleConfiguration<pgls_analyser::options::PreferRobustStmts>>,
@@ -1039,6 +1056,9 @@ pub struct Rules {
     #[doc = "A type does not exist."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unknown_type: Option<RuleConfiguration<pgls_analyser::options::UnknownType>>,
+    #[doc = "A query in an IMMUTABLE or STABLE function that is more volatile than the function."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volatility_mismatch: Option<RuleConfiguration<pgls_analyser::options::VolatilityMismatch>>,
     #[doc = r" Deprecated: configure rules directly in `linter.rules`, and groups in"]
     #[doc = r" `linter.groups`."]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1297,6 +1317,10 @@ impl Rules {
             "preferBigInt" => self.prefer_big_int.as_ref().map(RuleConfiguration::level),
             "preferIdentity" => self.prefer_identity.as_ref().map(RuleConfiguration::level),
             "preferJsonb" => self.prefer_jsonb.as_ref().map(RuleConfiguration::level),
+            "preferLowerVolatility" => self
+                .prefer_lower_volatility
+                .as_ref()
+                .map(RuleConfiguration::level),
             "preferRobustStmts" => self
                 .prefer_robust_stmts
                 .as_ref()
@@ -1385,6 +1409,10 @@ impl Rules {
             "unknownRelation" => self.unknown_relation.as_ref().map(RuleConfiguration::level),
             "unknownSchema" => self.unknown_schema.as_ref().map(RuleConfiguration::level),
             "unknownType" => self.unknown_type.as_ref().map(RuleConfiguration::level),
+            "volatilityMismatch" => self
+                .volatility_mismatch
+                .as_ref()
+                .map(RuleConfiguration::level),
             _ => None,
         }
     }
@@ -1699,6 +1727,10 @@ impl Rules {
                 .prefer_jsonb
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
+            "preferLowerVolatility" => self
+                .prefer_lower_volatility
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
             "preferRobustStmts" => self
                 .prefer_robust_stmts
                 .as_ref()
@@ -1809,6 +1841,10 @@ impl Rules {
                 .and_then(RuleConfiguration::get_options),
             "unknownType" => self
                 .unknown_type
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "volatilityMismatch" => self
+                .volatility_mismatch
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             _ => None,
@@ -2513,6 +2549,9 @@ pub struct Groups {
     #[doc = "Code that loses data or breaks existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destructive: Option<RulePlainConfiguration>,
+    #[doc = "Valid code that is slower than it needs to be. Not enabled by the recommended preset."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub performance: Option<RulePlainConfiguration>,
     #[doc = "Schema design preferences. Not enabled by the recommended preset."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub style: Option<RulePlainConfiguration>,
@@ -2530,6 +2569,7 @@ impl Groups {
             "correctness" => self.correctness,
             "safety" => self.safety,
             "destructive" => self.destructive,
+            "performance" => self.performance,
             "style" => self.style,
             "typecheck" => self.typecheck,
             "nursery" => self.nursery,

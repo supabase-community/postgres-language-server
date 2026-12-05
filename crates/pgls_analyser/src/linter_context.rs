@@ -2,7 +2,9 @@ use std::cell::OnceCell;
 
 use pgls_analyse::{GroupCategory, RuleCategory, RuleGroup, RuleMetadata};
 use pgls_catalog::{Catalog, Session};
-use pgls_resolve::{Finding, FunctionContext, QueryOutput, Resolution, SearchPathLookup};
+use pgls_resolve::{
+    Finding, FunctionContext, QueryOutput, Reference, Resolution, SearchPathLookup,
+};
 
 use pgls_query::protobuf::{PLpgSqlExpr, PLpgSqlFunction, RangeVar, ScanToken, Token};
 use pgls_query_ext::plpgsql_body::{PlpgsqlBody, PlpgsqlLocations};
@@ -119,6 +121,21 @@ where
         self.statement.lookups(self.file_context)
     }
 
+    /// The names of the current statement that resolve to exactly one object, see
+    /// [`Resolution::references`]. Empty without a database snapshot, like
+    /// [`Self::resolution`].
+    ///
+    /// Empty unless the rule sets [`LinterRule::READS_REFERENCES`] for the statement.
+    pub fn references(&self) -> &[Reference] {
+        debug_assert!(
+            R::READS_REFERENCES != crate::CollectReferences::None,
+            "rule {} reads references without READS_REFERENCES",
+            R::METADATA.name
+        );
+        self.resolution()
+            .map_or(&[], |resolution| resolution.references.as_slice())
+    }
+
     /// The output of the current statement's query, see [`Resolution::output`]. Unlike
     /// [`Self::resolution`], also without a database snapshot, where the catalog knows the
     /// objects that the file creates. The statement is resolved on the first call.
@@ -205,11 +222,17 @@ impl<'a> StatementContext<'a> {
     }
 
     /// Sets the parse tree of the PL/pgSQL function that the statement creates or is, see
-    /// [`AnalysableStatement::plpgsql_function`].
-    pub fn with_plpgsql(mut self, function: Option<&'a PLpgSqlFunction>) -> Self {
+    /// [`AnalysableStatement::plpgsql_function`], and the statements of its body, see
+    /// [`AnalysableStatement::body_statements`].
+    pub fn with_plpgsql(
+        mut self,
+        function: Option<&'a PLpgSqlFunction>,
+        body: &'a [AnalysableStatement],
+    ) -> Self {
         self.plpgsql = function.map(|function| PlpgsqlFunctionContext {
             stmt: self.stmt,
             function,
+            body_statements: body,
             body: OnceCell::new(),
             locations: OnceCell::new(),
             flow: OnceCell::new(),
@@ -269,6 +292,7 @@ impl<'a> StatementContext<'a> {
 pub struct PlpgsqlFunctionContext<'a> {
     stmt: &'a AnalysableStatement,
     function: &'a PLpgSqlFunction,
+    body_statements: &'a [AnalysableStatement],
     body: OnceCell<Option<PlpgsqlBody<'a>>>,
     locations: OnceCell<Option<PlpgsqlLocations<'a>>>,
     flow: OnceCell<PlpgsqlFlow>,
@@ -279,6 +303,13 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     /// libpg_query's parse tree of the function, see [`pgls_query::parse_plpgsql`].
     pub fn function(&self) -> &'a PLpgSqlFunction {
         self.function
+    }
+
+    /// The statements and expressions of the body as the analyser lints them, already parsed,
+    /// see [`AnalysableStatement::body_statements`]. Empty where the caller passed none, like
+    /// for a `DO` block.
+    pub fn body_statements(&self) -> &'a [AnalysableStatement] {
+        self.body_statements
     }
 
     /// The body in the text of the statement. `None` without the text, or where it can't be

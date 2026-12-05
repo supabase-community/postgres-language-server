@@ -202,7 +202,7 @@ impl FunctionContext {
         stmt: &NodeEnum,
         function: &'f PLpgSqlFunction,
     ) -> Option<Vec<(&'f PLpgSqlExpr, FunctionContext)>> {
-        let (function_name, params) = match stmt {
+        let (function_name, params, volatility) = match stmt {
             NodeEnum::CreateFunctionStmt(n) => {
                 let params = n
                     .parameters
@@ -212,9 +212,9 @@ impl FunctionContext {
                         _ => None,
                     })
                     .collect::<Option<Vec<_>>>()?;
-                (Self::name_of(n)?, params)
+                (Self::name_of(n)?, params, Self::volatility_of(n))
             }
-            NodeEnum::DoStmt(_) => (DO_BLOCK_LABEL.to_owned(), Vec::new()),
+            NodeEnum::DoStmt(_) => (DO_BLOCK_LABEL.to_owned(), Vec::new(), None),
             _ => return None,
         };
         let (names, scopes) =
@@ -232,6 +232,7 @@ impl FunctionContext {
                             block,
                             declared_before,
                         }),
+                        volatility,
                     };
                     (expr, context)
                 })

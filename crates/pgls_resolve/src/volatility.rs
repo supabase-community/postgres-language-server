@@ -1,5 +1,5 @@
-//! Whether an expression calls a volatile function, like Postgres' [`contain_volatile_functions`]
-//! on the expression that parse analysis makes of it.
+//! Whether an expression or a query calls a volatile function, like Postgres'
+//! [`contain_volatile_functions`] on what parse analysis makes of it.
 //!
 //! [`contain_volatile_functions`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/util/clauses.c#L552
 
@@ -10,7 +10,7 @@ use pgls_query::{NodeEnum, protobuf};
 use super::{expr::infer_expr, resolver::Resolver};
 use pgls_catalog::Behavior;
 use pgls_catalog::typing::{Decision, Type, TypeId, normalize_type_name};
-use pgls_catalog::{FunctionInfo, Lookup, OperatorKind};
+use pgls_catalog::{FunctionInfo, Lookup, OperatorKind, RelationKind};
 
 /// How many nodes of an expression [`contains_volatile_functions`] visits. A column default or a
 /// `USING` expression has a few dozen; ten thousand only stops generated input, and visiting them
@@ -31,9 +31,15 @@ const FIRST_NORMAL_OBJECT_ID: i64 = 16384;
 /// The functions, operators and casts of the expression follow [`check_functions_in_node`]: a
 /// function call is volatile if every function it may call is, and not volatile if none of
 /// them is and the call passes every argument (Postgres passes the defaults of the others, which
-/// may be volatile). Built-in operators and casts are never volatile; the volatility of operators
-/// and casts of the user isn't in the catalog. Literals cast to a type become constants while
-/// parsing. Anything else, like a sublink or a column, is unknown.
+/// may be volatile). Built-in operators and casts are never volatile, the volatility of the
+/// operators of the user is that of their function, and that of their casts isn't in the
+/// catalog. Literals cast to a type become constants while parsing. Columns and parameters are
+/// values, which are never volatile.
+///
+/// `expr` can also be a `SELECT`, like the queries of a function body: then its subqueries,
+/// CTEs and the functions in its `FROM` count too ([`query_tree_walker`]). A table is read, which
+/// isn't volatile, but a view runs its query, which isn't checked, and `FOR UPDATE`, set
+/// operations and window clauses aren't modelled. Anything else is unknown.
 ///
 /// The planner folds constants first, so `coalesce(1, random())` loses its volatile call. The
 /// expression is checked as written, so such calls still count as volatile.
@@ -41,6 +47,7 @@ const FIRST_NORMAL_OBJECT_ID: i64 = 16384;
 /// [`contain_volatile_functions`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/util/clauses.c#L552
 /// [`ATExecAddColumn`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L7546
 /// [`check_functions_in_node`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/nodes/nodeFuncs.c#L1906
+/// [`query_tree_walker`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/nodes/nodeFuncs.c#L2696
 pub fn contains_volatile_functions(
     expr: &NodeEnum,
     catalog: &Catalog,
@@ -48,6 +55,9 @@ pub fn contains_volatile_functions(
 ) -> Decision<bool> {
     let mut resolver = Resolver::new(catalog, search_path, None, None);
     let mut stack = vec![expr];
+    // The names of the CTEs of the queries visited so far. A query is visited before its `FROM`,
+    // so a name in it that is one of them is a CTE.
+    let mut ctes = Vec::new();
     let mut visited = 0;
     let mut unknown = false;
     while let Some(node) = stack.pop() {
@@ -58,7 +68,7 @@ pub fn contains_volatile_functions(
             );
             return Decision::Unknown;
         }
-        match node_volatility(&mut resolver, node) {
+        match node_volatility(&mut resolver, node, &mut ctes) {
             Decision::Known(true) => return Decision::Known(true),
             Decision::Known(false) => {}
             Decision::Unknown => unknown = true,
@@ -72,8 +82,13 @@ pub fn contains_volatile_functions(
     }
 }
 
-/// Whether the node itself, without its children, calls a volatile function.
-fn node_volatility(r: &mut Resolver<'_>, node: &NodeEnum) -> Decision<bool> {
+/// Whether the node itself, without its children, calls a volatile function. Adds the names of
+/// the CTEs of a query to `ctes`.
+fn node_volatility<'a>(
+    r: &mut Resolver<'_>,
+    node: &'a NodeEnum,
+    ctes: &mut Vec<&'a str>,
+) -> Decision<bool> {
     match node {
         NodeEnum::AConst(_)
         | NodeEnum::SqlvalueFunction(_)
@@ -91,7 +106,70 @@ fn node_volatility(r: &mut Resolver<'_>, node: &NodeEnum) -> Decision<bool> {
         | NodeEnum::AStar(_)
         | NodeEnum::NamedArgExpr(_)
         | NodeEnum::CaseWhen(_)
-        | NodeEnum::List(_) => Decision::Known(false),
+        | NodeEnum::List(_)
+        | NodeEnum::ColumnRef(_)
+        | NodeEnum::ParamRef(_)
+        | NodeEnum::ResTarget(_)
+        | NodeEnum::RangeSubselect(_)
+        | NodeEnum::RangeFunction(_)
+        | NodeEnum::CommonTableExpr(_) => Decision::Known(false),
+        NodeEnum::SelectStmt(select) => {
+            if !select.locking_clause.is_empty()
+                || select.into_clause.is_some()
+                || select.larg.is_some()
+                || select.rarg.is_some()
+                || !select.window_clause.is_empty()
+            {
+                return Decision::Unknown;
+            }
+            ctes.extend(
+                select
+                    .with_clause
+                    .iter()
+                    .flat_map(|with| &with.ctes)
+                    .filter_map(|cte| match &cte.node {
+                        Some(NodeEnum::CommonTableExpr(cte)) => Some(cte.ctename.as_str()),
+                        _ => None,
+                    }),
+            );
+            Decision::Known(false)
+        }
+        NodeEnum::RangeVar(relation) => {
+            if relation.schemaname.is_empty() && ctes.contains(&relation.relname.as_str()) {
+                return Decision::Known(false);
+            }
+            let name = QualifiedName::of_range_var(relation);
+            match r.catalog.relation(name.schema, name.name, r.search_path) {
+                Lookup::Found(relation)
+                    if matches!(
+                        relation.kind,
+                        RelationKind::Table
+                            | RelationKind::PartitionedTable
+                            | RelationKind::MaterializedView
+                            | RelationKind::ForeignTable
+                    ) =>
+                {
+                    Decision::Known(false)
+                }
+                _ => Decision::Unknown,
+            }
+        }
+        // `JOIN ... USING` and `NATURAL JOIN` compare with `=` ([`transformJoinUsingClause`]).
+        //
+        // [`transformJoinUsingClause`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_clause.c#L1305
+        NodeEnum::JoinExpr(join) if join.is_natural || !join.using_clause.is_empty() => {
+            operator_volatility(r.catalog, None, "=", OperatorKind::Infix, r.search_path)
+        }
+        NodeEnum::JoinExpr(_) => Decision::Known(false),
+        // `x = ANY (SELECT ...)` and the like compare with their operator.
+        NodeEnum::SubLink(link) => match QualifiedName::of(&link.oper_name) {
+            Some(QualifiedName { schema, name, .. }) => {
+                operator_volatility(r.catalog, schema, name, OperatorKind::Infix, r.search_path)
+            }
+            None if link.oper_name.is_empty() => Decision::Known(false),
+            None => Decision::Unknown,
+        },
+        NodeEnum::SortBy(sort) if sort.use_op.is_empty() => Decision::Known(false),
         NodeEnum::FuncCall(call) => call_volatility(r.catalog, call, r.search_path),
         NodeEnum::TypeCast(cast) => cast_volatility(r, cast),
         NodeEnum::AExpr(expr) => a_expr_volatility(r.catalog, expr, r.search_path),
@@ -115,7 +193,59 @@ fn push_children<'a>(node: &'a NodeEnum, stack: &mut Vec<&'a NodeEnum>) {
         }
     };
     match node {
-        NodeEnum::FuncCall(call) => call.args.iter().for_each(|arg| push(Some(arg))),
+        NodeEnum::FuncCall(call) => {
+            call.args.iter().for_each(|arg| push(Some(arg)));
+            call.agg_order.iter().for_each(|item| push(Some(item)));
+            push(call.agg_filter.as_deref());
+            if let Some(window) = &call.over {
+                window
+                    .partition_clause
+                    .iter()
+                    .for_each(|item| push(Some(item)));
+                window.order_clause.iter().for_each(|item| push(Some(item)));
+                push(window.start_offset.as_deref());
+                push(window.end_offset.as_deref());
+            }
+        }
+        NodeEnum::SelectStmt(select) => {
+            select
+                .distinct_clause
+                .iter()
+                .for_each(|item| push(Some(item)));
+            select.target_list.iter().for_each(|item| push(Some(item)));
+            select.from_clause.iter().for_each(|item| push(Some(item)));
+            push(select.where_clause.as_deref());
+            select.group_clause.iter().for_each(|item| push(Some(item)));
+            push(select.having_clause.as_deref());
+            select.values_lists.iter().for_each(|item| push(Some(item)));
+            select.sort_clause.iter().for_each(|item| push(Some(item)));
+            push(select.limit_offset.as_deref());
+            push(select.limit_count.as_deref());
+            select
+                .with_clause
+                .iter()
+                .flat_map(|with| &with.ctes)
+                .for_each(|cte| push(Some(cte)));
+        }
+        NodeEnum::ResTarget(target) => push(target.val.as_deref()),
+        NodeEnum::JoinExpr(join) => {
+            push(join.larg.as_deref());
+            push(join.rarg.as_deref());
+            push(join.quals.as_deref());
+        }
+        NodeEnum::RangeSubselect(subselect) => push(subselect.subquery.as_deref()),
+        // Each function is a list of the call and its column definitions.
+        NodeEnum::RangeFunction(function) => function.functions.iter().for_each(|item| {
+            if let Some(NodeEnum::List(list)) = &item.node {
+                push(list.items.first());
+            }
+        }),
+        NodeEnum::SubLink(link) => {
+            push(link.testexpr.as_deref());
+            push(link.subselect.as_deref());
+        }
+        NodeEnum::SortBy(sort) => push(sort.node.as_deref()),
+        NodeEnum::CommonTableExpr(cte) => push(cte.ctequery.as_deref()),
         NodeEnum::NamedArgExpr(arg) => push(arg.arg.as_deref()),
         NodeEnum::TypeCast(cast) => push(cast.arg.as_deref()),
         NodeEnum::AExpr(expr) => {
@@ -168,16 +298,9 @@ fn call_volatility(
     call: &protobuf::FuncCall,
     search_path: &[String],
 ) -> Decision<bool> {
-    // Aggregates and window functions are not allowed in a default, and calls with `VARIADIC`
-    // aren't modelled.
-    if call.agg_star
-        || call.agg_distinct
-        || call.agg_within_group
-        || call.func_variadic
-        || call.agg_filter.is_some()
-        || call.over.is_some()
-        || !call.agg_order.is_empty()
-    {
+    // The arguments of ordered-set aggregates and calls with `VARIADIC` aren't modelled.
+    // `count(*)` calls the aggregate without arguments.
+    if call.agg_within_group || call.func_variadic {
         return Decision::Unknown;
     }
     let Some(QualifiedName { schema, name, .. }) = QualifiedName::of(&call.funcname) else {
@@ -313,7 +436,8 @@ fn a_expr_volatility(
     }
 }
 
-/// An operator is not volatile if every operator it may resolve to is built in.
+/// An operator is not volatile if every operator it may resolve to is built in or has a function
+/// that isn't volatile.
 fn operator_volatility(
     catalog: &Catalog,
     schema: Option<&str>,
@@ -324,10 +448,12 @@ fn operator_volatility(
     let candidates = catalog.operator_candidates(schema, name, kind, search_path);
     if candidates.complete
         && !candidates.items.is_empty()
-        && candidates
-            .items
-            .iter()
-            .all(|operator| (1..FIRST_NORMAL_OBJECT_ID).contains(&operator.oid))
+        && candidates.items.iter().all(|operator| {
+            (1..FIRST_NORMAL_OBJECT_ID).contains(&operator.oid)
+                || operator
+                    .volatility
+                    .is_some_and(|volatility| volatility != Behavior::Volatile)
+        })
     {
         Decision::Known(false)
     } else {
@@ -369,7 +495,94 @@ mod tests {
         assert_eq!(volatility("1::my_type"), Decision::Unknown);
         assert_eq!(volatility("now()"), Decision::Unknown);
         assert_eq!(volatility("1 + 1"), Decision::Unknown);
-        assert_eq!(volatility("(select 1)"), Decision::Unknown);
+        assert_eq!(volatility("(select 1)"), Decision::Known(false));
+        assert_eq!(volatility("(select a from t)"), Decision::Unknown);
+    }
+
+    /// The volatility of the queries of a file that creates `t`, the view `w`, the stable
+    /// function `s` and the volatile function `v`, on a database with the operators `=` and `>`
+    /// and the volatile operator `public.===`.
+    fn query_volatility(sql: &str) -> Decision<bool> {
+        let search_path = ["public".to_owned()];
+        let operator =
+            |oid: i64, schema: &str, name: &str, volatility: &str| pgls_catalog::PostgresOperator {
+                oid,
+                schema: schema.into(),
+                name: name.into(),
+                kind: "infix".into(),
+                left: 23,
+                right: 23,
+                result: 16,
+                volatility: volatility.into(),
+            };
+        let snapshot = pgls_catalog::Snapshot {
+            operators: vec![
+                operator(96, "pg_catalog", "=", "i"),
+                operator(521, "pg_catalog", ">", "i"),
+                operator(20000, "public", "===", "v"),
+            ],
+            typing_metadata: true,
+            ..Default::default()
+        };
+        let mut catalog = Catalog::from_snapshot(snapshot);
+        for ddl in [
+            "create table t (a int)",
+            "create view w as select 1 as a",
+            "create function s(int) returns int stable language sql as 'select 1'",
+            "create function v() returns int language sql as 'select 1'",
+        ] {
+            let stmt = pgls_query::parse(ddl).unwrap().into_root().unwrap();
+            catalog.apply(&stmt, &search_path, None);
+        }
+        let stmt = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        contains_volatile_functions(&stmt, &catalog, &search_path)
+    }
+
+    #[test]
+    fn queries() {
+        assert_eq!(query_volatility("select 1 from t"), Decision::Known(false));
+        assert_eq!(query_volatility("select s(1)"), Decision::Known(false));
+        assert_eq!(
+            query_volatility("select s(a) from t"),
+            Decision::Known(false)
+        );
+        assert_eq!(
+            query_volatility(
+                "with c as (select a from t) select s(a), (select a from c limit 1) from c join t using (a) where a > 0 order by a"
+            ),
+            Decision::Known(false)
+        );
+        assert_eq!(
+            query_volatility("select a from t where a = any (select s(a) from t)"),
+            Decision::Known(false)
+        );
+        assert_eq!(
+            query_volatility("select * from s(1)"),
+            Decision::Known(false)
+        );
+        assert_eq!(query_volatility("select v() from t"), Decision::Known(true));
+        assert_eq!(
+            query_volatility("select a from t where exists (select from s(v()))"),
+            Decision::Known(true)
+        );
+        assert_eq!(
+            query_volatility("select a from t where a === 1"),
+            Decision::Unknown
+        );
+        // A view runs its query, which isn't checked.
+        assert_eq!(query_volatility("select a from w"), Decision::Unknown);
+        assert_eq!(
+            query_volatility("select a from t for update"),
+            Decision::Unknown
+        );
+        assert_eq!(
+            query_volatility("select a from t union select 1"),
+            Decision::Unknown
+        );
+        assert_eq!(
+            query_volatility("insert into t values (1)"),
+            Decision::Unknown
+        );
     }
 
     #[test]

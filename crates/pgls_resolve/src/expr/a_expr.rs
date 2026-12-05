@@ -280,6 +280,7 @@ pub(super) fn infer_a_expr(r: &mut Resolver<'_>, n: &pgls_query::protobuf::AExpr
         );
         match selection {
             Selection::Match(o) => {
+                r.record_operator(&o.operator, n.location);
                 if let Some(left) = left.as_ref() {
                     record_enum_operands(r, &o.operator, (lexpr, left), (rexpr, &right));
                 }

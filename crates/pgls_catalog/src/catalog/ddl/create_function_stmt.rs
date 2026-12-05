@@ -4,7 +4,6 @@ use pgls_query::{
     protobuf::{CreateFunctionStmt, FunctionParameterMode as Mode},
 };
 
-use super::alter_function_stmt::volatility_option;
 use crate::Behavior;
 use crate::catalog::{Catalog, overlay::function_info};
 use crate::lookup::{ColumnInfo, FunctionKind};
@@ -128,7 +127,7 @@ pub(super) fn apply_create_function_stmt(
     function.return_columns = return_columns;
     // Functions are volatile unless they say otherwise (`CreateFunction`):
     // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/functioncmds.c#L1083
-    function.volatility = Some(volatility_option(&n.options).unwrap_or(Behavior::Volatile));
+    function.volatility = Some(Behavior::of_options(&n.options).unwrap_or(Behavior::Volatile));
     let return_type = if n.is_procedure {
         // Procedures return `record` with output parameters and `void` without (`CreateFunction`):
         // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/functioncmds.c#L1188

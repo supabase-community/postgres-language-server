@@ -45,7 +45,8 @@ use rayon::prelude::*;
 /// Findings on statements Postgres accepted only because an earlier statement of the file failed,
 /// or in PL/pgSQL bodies, which Postgres checks only when the function runs, on errors that the
 /// test expects then. The linter assumes every statement succeeds, like a migration that stops at
-/// the first error.
+/// the first error. Also the functions that a test declares more stable than they are on
+/// purpose, which Postgres doesn't check.
 const KNOWN_ARTEFACTS: &[(&str, &str, &str)] = &[
     (
         "triggers",
@@ -75,6 +76,18 @@ const KNOWN_ARTEFACTS: &[(&str, &str, &str)] = &[
         "UPDATE notnull_tbl1 SET a = 100 WHERE b = 1",
         "`ALTER COLUMN a ADD GENERATED ALWAYS AS IDENTITY` fails because `a` has an invalid NOT \
          NULL constraint, so `a` is no identity column",
+    ),
+    (
+        "vacuum",
+        "CREATE FUNCTION wrap_do_analyze",
+        "`wrap_do_analyze` is declared IMMUTABLE so that an index expression can call the \
+         VOLATILE `do_analyze`, to test `ANALYZE` while an index is built",
+    ),
+    (
+        "sqljson",
+        "CREATE FUNCTION mood_to_json",
+        "`mood_to_json` is declared IMMUTABLE while `to_json` is STABLE, for a cast that the test \
+         needs",
     ),
 ];
 
@@ -445,8 +458,10 @@ fn truncate(sql: &str, max: usize) -> String {
 
 /// The rules over whole PL/pgSQL functions, which report advice on functions Postgres accepts,
 /// like unreachable code.
-const PLPGSQL_FUNCTION_RULES: &[RuleFilter<'static>] =
-    &[RuleFilter::Rule("correctness", "noUnreachableCode")];
+const PLPGSQL_FUNCTION_RULES: &[RuleFilter<'static>] = &[
+    RuleFilter::Rule("correctness", "noUnreachableCode"),
+    RuleFilter::Rule("performance", "preferLowerVolatility"),
+];
 
 /// Runs the rules over whole PL/pgSQL functions on the functions and `DO` blocks Postgres
 /// accepted, on the newest version, and snapshots what they report, for review: each finding must

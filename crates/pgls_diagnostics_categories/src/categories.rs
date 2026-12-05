@@ -90,6 +90,7 @@ define_categories! {
     "lint/preferBigInt": "https://pg-language-server.com/latest/reference/rules/prefer-big-int/",
     "lint/preferIdentity": "https://pg-language-server.com/latest/reference/rules/prefer-identity/",
     "lint/preferJsonb": "https://pg-language-server.com/latest/reference/rules/prefer-jsonb/",
+    "lint/preferLowerVolatility": "https://pg-language-server.com/latest/reference/rules/prefer-lower-volatility/",
     "lint/preferRobustStmts": "https://pg-language-server.com/latest/reference/rules/prefer-robust-stmts/",
     "lint/preferTextField": "https://pg-language-server.com/latest/reference/rules/prefer-text-field/",
     "lint/preferTimestamptz": "https://pg-language-server.com/latest/reference/rules/prefer-timestamptz/",
@@ -118,6 +119,7 @@ define_categories! {
     "lint/unknownRelation": "https://pg-language-server.com/latest/reference/rules/unknown-relation/",
     "lint/unknownSchema": "https://pg-language-server.com/latest/reference/rules/unknown-schema/",
     "lint/unknownType": "https://pg-language-server.com/latest/reference/rules/unknown-type/",
+    "lint/volatilityMismatch": "https://pg-language-server.com/latest/reference/rules/volatility-mismatch/",
     // end lint rules
     // pglinter rules start
     // Meta diagnostics

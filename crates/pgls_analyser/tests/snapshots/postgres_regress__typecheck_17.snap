@@ -43,6 +43,8 @@ plpgsql.sql:2229:1 (body)
   `excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in exception handlers, which Postgres checks when they run
 plpgsql.sql:2229:1 (body)
   `excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in exception handlers, which Postgres checks when they run
+sqljson.sql:158:1 (body)
+  `mood_to_json` is declared IMMUTABLE while `to_json` is STABLE, for a cast that the test needs
 transactions.sql:108:1
   `DROP TABLE writetest` fails in a read-only session, so the table still exists
 transactions.sql:110:1
@@ -57,6 +59,8 @@ triggers.sql:713:1 (body)
   `ALTER TABLE main_table DROP COLUMN b` is rolled back, so the trigger function of `main_view` still finds `b`
 triggers.sql:713:1 (body)
   `ALTER TABLE main_table DROP COLUMN b` is rolled back, so the trigger function of `main_view` still finds `b`
+vacuum.sql:51:1 (body)
+  `wrap_do_analyze` is declared IMMUTABLE so that an index expression can call the VOLATILE `do_analyze`, to test `ANALYZE` while an index is built
 
 Findings
 aggregates.sql:23:1 42P01 unknownRelation
