@@ -533,7 +533,8 @@ export type CompletionItemKind =
   | "schema"
   | "policy"
   | "role"
-  | "keyword";
+  | "keyword"
+  | "variable";
 export interface OnHoverParams {
   path: PgLSPath;
   position: TextSize;
