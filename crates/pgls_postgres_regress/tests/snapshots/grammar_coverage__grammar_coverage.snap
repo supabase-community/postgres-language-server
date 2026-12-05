@@ -1,0 +1,173 @@
+---
+source: crates/pgls_postgres_regress/tests/grammar_coverage.rs
+expression: report
+---
+180229 regression statements use 2308 of 3435 rules and 6162 of 26163 pairs
+with the sentences of the rules and pairs that parse: 3411 of 3435 rules and 21423 of 26163 pairs
+
+The rules the regression statements don't use:
+AexprConst: func_name '(' func_arg_list opt_sort_clause ')' Sconst | func_name PARAM | func_name '(' func_arg_list opt_sort_clause ')' PARAM | ConstTypename PARAM | ConstInterval PARAM opt_interval | ConstInterval '(' Iconst ')' PARAM
+AlterDatabaseStmt: ALTER DATABASE name WITH createdb_opt_list | ALTER DATABASE name REFRESH COLLATION VERSION_P
+AlterEnumStmt: ALTER TYPE_P any_name DROP VALUE_P Sconst
+AlterExtensionContentsStmt: ALTER EXTENSION name add_drop object_type_name name | ALTER EXTENSION name add_drop object_type_any_name any_name | ALTER EXTENSION name add_drop AGGREGATE aggregate_with_argtypes | ALTER EXTENSION name add_drop CAST '(' Typename AS Typename ')' | ALTER EXTENSION name add_drop DOMAIN_P Typename | ALTER EXTENSION name add_drop FUNCTION function_with_argtypes | ALTER EXTENSION name add_drop OPERATOR operator_with_argtypes | ALTER EXTENSION name add_drop OPERATOR CLASS any_name USING name | ALTER EXTENSION name add_drop OPERATOR FAMILY any_name USING name | ALTER EXTENSION name add_drop PROCEDURE function_with_argtypes | ALTER EXTENSION name add_drop ROUTINE function_with_argtypes | ALTER EXTENSION name add_drop TRANSFORM FOR Typename LANGUAGE name | ALTER EXTENSION name add_drop TYPE_P Typename
+AlterExtensionStmt: ALTER EXTENSION name UPDATE alter_extension_opt_list
+AlterFunctionStmt: ALTER ROUTINE function_with_argtypes alterfunc_opt_list opt_restrict
+AlterObjectDependsStmt: ALTER FUNCTION function_with_argtypes opt_no DEPENDS ON EXTENSION name | ALTER PROCEDURE function_with_argtypes opt_no DEPENDS ON EXTENSION name | ALTER ROUTINE function_with_argtypes opt_no DEPENDS ON EXTENSION name | ALTER TRIGGER name ON qualified_name opt_no DEPENDS ON EXTENSION name | ALTER MATERIALIZED VIEW qualified_name opt_no DEPENDS ON EXTENSION name | ALTER INDEX qualified_name opt_no DEPENDS ON EXTENSION name
+AlterObjectSchemaStmt: ALTER EXTENSION name SET SCHEMA name | ALTER PROCEDURE function_with_argtypes SET SCHEMA name | ALTER ROUTINE function_with_argtypes SET SCHEMA name | ALTER SEQUENCE IF_P EXISTS qualified_name SET SCHEMA name | ALTER VIEW qualified_name SET SCHEMA name | ALTER VIEW IF_P EXISTS qualified_name SET SCHEMA name | ALTER MATERIALIZED VIEW IF_P EXISTS qualified_name SET SCHEMA name
+AlterOptRoleElem: PASSWORD PARAM | ENCRYPTED PASSWORD PARAM | UNENCRYPTED PASSWORD Sconst | VALID UNTIL Sconst
+AlterOwnerStmt: ALTER DOMAIN_P any_name OWNER TO RoleSpec | ALTER PROCEDURE function_with_argtypes OWNER TO RoleSpec | ALTER ROUTINE function_with_argtypes OWNER TO RoleSpec
+AlterRoleSetStmt: ALTER ROLE ALL opt_in_database SetResetClause | ALTER USER RoleSpec opt_in_database SetResetClause | ALTER USER ALL opt_in_database SetResetClause
+AlterSystemStmt: ALTER SYSTEM_P SET generic_set | ALTER SYSTEM_P RESET generic_reset
+AlterTSConfigurationStmt: ALTER TEXT_P SEARCH CONFIGURATION any_name ALTER MAPPING FOR name_list REPLACE any_name any_with any_name
+AlterTableStmt: ALTER TABLE IF_P EXISTS relation_expr partition_cmd | ALTER TABLE ALL IN_P TABLESPACE name OWNED BY role_list SET TABLESPACE name opt_nowait | ALTER INDEX IF_P EXISTS qualified_name alter_table_cmds | ALTER INDEX ALL IN_P TABLESPACE name OWNED BY role_list SET TABLESPACE name opt_nowait | ALTER SEQUENCE IF_P EXISTS qualified_name alter_table_cmds | ALTER VIEW IF_P EXISTS qualified_name alter_table_cmds | ALTER MATERIALIZED VIEW IF_P EXISTS qualified_name alter_table_cmds | ALTER MATERIALIZED VIEW ALL IN_P TABLESPACE name OWNED BY role_list SET TABLESPACE name opt_nowait
+ClusterStmt: CLUSTER '(' utility_option_list ')' qualified_name cluster_index_specification | CLUSTER '(' utility_option_list ')'
+CommentStmt: COMMENT ON PROCEDURE function_with_argtypes IS comment_text | COMMENT ON ROUTINE function_with_argtypes IS comment_text | COMMENT ON TRANSFORM FOR Typename LANGUAGE name IS comment_text | COMMENT ON OPERATOR CLASS any_name USING name IS comment_text | COMMENT ON OPERATOR FAMILY any_name USING name IS comment_text | COMMENT ON CAST '(' Typename AS Typename ')' IS comment_text
+ConstBit: BitWithLength | BitWithoutLength
+ConstTypename: ConstBit
+ConstraintAttr: NOT DEFERRABLE
+CreateAssertionStmt: CREATE ASSERTION any_name CHECK '(' a_expr ')' ConstraintAttributeSpec
+CreateExtensionStmt: CREATE EXTENSION name opt_with create_extension_opt_list | CREATE EXTENSION IF_P NOT EXISTS name opt_with create_extension_opt_list
+CreateForeignTableStmt: CREATE FOREIGN TABLE IF_P NOT EXISTS qualified_name '(' OptTableElementList ')' OptInherit SERVER name create_generic_options | CREATE FOREIGN TABLE IF_P NOT EXISTS qualified_name PARTITION OF qualified_name OptTypedTableElementList PartitionBoundSpec SERVER name create_generic_options
+CreateOptRoleElem: IN_P GROUP_P role_list
+CreatePLangStmt: CREATE opt_or_replace opt_trusted opt_procedural LANGUAGE name
+CreateSchemaStmt: CREATE SCHEMA IF_P NOT EXISTS opt_single_name AUTHORIZATION RoleSpec OptSchemaEltList
+CreateStmt: CREATE OptTemp TABLE IF_P NOT EXISTS qualified_name PARTITION OF qualified_name OptTypedTableElementList PartitionBoundSpec OptPartitionSpec table_access_method_clause OptWith OnCommitOption OptTableSpace
+DeallocateStmt: DEALLOCATE PREPARE ALL
+DefACLAction: REVOKE GRANT OPTION FOR privileges ON defacl_privilege_target FROM grantee_list opt_drop_behavior
+DefACLOption: FOR USER role_list
+DiscardStmt: DISCARD TEMPORARY | DISCARD PLANS
+DropTableSpaceStmt: DROP TABLESPACE IF_P EXISTS name
+DropTransformStmt: DROP TRANSFORM opt_if_exists FOR Typename LANGUAGE name opt_drop_behavior
+DropdbStmt: DROP DATABASE IF_P EXISTS name
+ExclusionConstraintElem: index_elem WITH OPERATOR '(' any_operator ')'
+ExplainStmt: EXPLAIN analyze_keyword opt_verbose ExplainableStmt | EXPLAIN VERBOSE ExplainableStmt
+ExplainableStmt: RefreshMatViewStmt
+I_or_F_const: Iconst | FCONST
+MathOp: '-' | '/' | '%' | '^'
+NotifyStmt: NOTIFY ColId ',' Sconst
+Numeric: DEC opt_type_modifiers
+NumericOnly: '+' FCONST
+OptNoLog: UNLOGGED
+OptTableSpaceOwner: OWNER RoleSpec
+OptTemp: LOCAL TEMPORARY | LOCAL TEMP | GLOBAL TEMPORARY | GLOBAL TEMP
+OptTempTableName: TEMPORARY opt_table qualified_name | LOCAL TEMPORARY opt_table qualified_name | LOCAL TEMP opt_table qualified_name | GLOBAL TEMPORARY opt_table qualified_name | GLOBAL TEMP opt_table qualified_name | UNLOGGED opt_table qualified_name
+RenameStmt: ALTER GROUP_P RoleId RENAME TO RoleId | ALTER POLICY IF_P EXISTS name ON qualified_name RENAME TO name | ALTER PROCEDURE function_with_argtypes RENAME TO name | ALTER TABLE IF_P EXISTS relation_expr RENAME TO name | ALTER SEQUENCE qualified_name RENAME TO name | ALTER SEQUENCE IF_P EXISTS qualified_name RENAME TO name | ALTER VIEW IF_P EXISTS qualified_name RENAME TO name | ALTER MATERIALIZED VIEW qualified_name RENAME TO name | ALTER MATERIALIZED VIEW IF_P EXISTS qualified_name RENAME TO name | ALTER VIEW IF_P EXISTS qualified_name RENAME opt_column name TO name | ALTER MATERIALIZED VIEW qualified_name RENAME opt_column name TO name | ALTER MATERIALIZED VIEW IF_P EXISTS qualified_name RENAME opt_column name TO name | ALTER USER RoleId RENAME TO RoleId
+RoleSpec: SESSION_USER
+SecLabelStmt: SECURITY LABEL opt_provider ON COLUMN any_name IS security_label | SECURITY LABEL opt_provider ON TYPE_P Typename IS security_label | SECURITY LABEL opt_provider ON DOMAIN_P Typename IS security_label | SECURITY LABEL opt_provider ON AGGREGATE aggregate_with_argtypes IS security_label | SECURITY LABEL opt_provider ON FUNCTION function_with_argtypes IS security_label | SECURITY LABEL opt_provider ON LARGE_P OBJECT_P NumericOnly IS security_label | SECURITY LABEL opt_provider ON PROCEDURE function_with_argtypes IS security_label | SECURITY LABEL opt_provider ON ROUTINE function_with_argtypes IS security_label
+SeqOptElem: LOGGED | NO MAXVALUE | NO MINVALUE | SEQUENCE NAME_P any_name | UNLOGGED
+SignedIconst: '+' Iconst
+SimpleTypename: ConstInterval '(' Iconst ')'
+TransitionRowOrTable: ROW
+TriggerFuncArg: FCONST
+Typename: SETOF SimpleTypename ARRAY '[' Iconst ']' | SimpleTypename ARRAY | SETOF SimpleTypename ARRAY
+VariableShowStmt: SHOW TRANSACTION ISOLATION LEVEL | SHOW SESSION AUTHORIZATION | SHOW ALL
+a_expr: NOT_LA a_expr | a_expr ILIKE a_expr ESCAPE a_expr | a_expr NOT_LA ILIKE a_expr ESCAPE a_expr | a_expr NOT_LA SIMILAR TO a_expr | a_expr NOT_LA SIMILAR TO a_expr ESCAPE a_expr | UNIQUE opt_unique_null_treatment select_with_parens | a_expr IS NOT NORMALIZED | a_expr IS NOT unicode_normal_form NORMALIZED
+aggregate_with_argtypes_list: aggregate_with_argtypes_list ',' aggregate_with_argtypes
+alter_extension_opt_item: TO NonReservedWord_or_Sconst
+alter_extension_opt_list: alter_extension_opt_list alter_extension_opt_item | /* empty */
+alter_identity_column_option: RESTART opt_with NumericOnly
+alter_table_cmd: ENABLE_P REPLICA TRIGGER name | ENABLE_P TRIGGER ALL | ENABLE_P TRIGGER USER | ENABLE_P ALWAYS RULE name
+alterfunc_opt_list: alterfunc_opt_list common_func_opt_item
+analyze_keyword: ANALYSE
+any_with: WITH_LA
+arg_class: IN_P OUT_P
+b_expr: '+' b_expr | b_expr '/' b_expr | b_expr '%' b_expr | b_expr '<' b_expr | b_expr '>' b_expr | b_expr '=' b_expr | b_expr LESS_EQUALS b_expr | b_expr GREATER_EQUALS b_expr | b_expr NOT_EQUALS b_expr | qual_Op b_expr | b_expr IS DISTINCT FROM b_expr | b_expr IS NOT DISTINCT FROM b_expr | b_expr IS DOCUMENT_P | b_expr IS NOT DOCUMENT_P
+bare_label_keyword: ABORT_P | ABSENT | ABSOLUTE_P | ACCESS | ACTION | ADD_P | ADMIN | AFTER | AGGREGATE | ALL | ALSO | ALTER | ALWAYS | ANALYSE | ANALYZE | AND | ANY | ASC | ASENSITIVE | ASSERTION | ASSIGNMENT | ASYMMETRIC | AT | ATOMIC | ATTACH | ATTRIBUTE | AUTHORIZATION | BACKWARD | BEFORE | BEGIN_P | BETWEEN | BIGINT | BINARY | BIT | BOOLEAN_P | BOTH | BREADTH | BY | CACHE | CALL | CALLED | CASCADE | CASCADED | CASE | CAST | CATALOG_P | CHAIN | CHARACTERISTICS | CHECK | CHECKPOINT | CLASS | CLOSE | CLUSTER | COALESCE | COLLATE | COLLATION | COLUMN | COLUMNS | COMMENT | COMMENTS | COMMIT | COMMITTED | COMPRESSION | CONCURRENTLY | CONDITIONAL | CONFIGURATION | CONFLICT | CONNECTION | CONSTRAINT | CONSTRAINTS | CONTENT_P | CONTINUE_P | CONVERSION_P | COPY | COST | CROSS | CSV | CUBE | CURRENT_P | CURRENT_CATALOG | CURRENT_DATE | CURRENT_ROLE | CURRENT_SCHEMA | CURRENT_TIME | CURRENT_TIMESTAMP | CURRENT_USER | CURSOR | CYCLE | DATA_P | DATABASE | DEALLOCATE | DEC | DECIMAL_P | DECLARE | DEFAULT | DEFAULTS | DEFERRABLE | DEFERRED | DEFINER | DELETE_P | DELIMITER | DELIMITERS | DEPENDS | DEPTH | DESC | DETACH | DICTIONARY | DISABLE_P | DISCARD | DISTINCT | DO | DOCUMENT_P | DOMAIN_P | DOUBLE_P | DROP | EACH | ELSE | EMPTY_P | ENABLE_P | ENCODING | ENCRYPTED | END_P | ENFORCED | ENUM_P | ERROR_P | ESCAPE | EVENT | EXCLUDE | EXCLUDING | EXCLUSIVE | EXECUTE | EXISTS | EXPLAIN | EXPRESSION | EXTENSION | EXTERNAL | EXTRACT | FALSE_P | FAMILY | FINALIZE | FIRST_P | FLOAT_P | FOLLOWING | FORCE | FOREIGN | FORMAT | FORWARD | FREEZE | FULL | FUNCTION | FUNCTIONS | GENERATED | GLOBAL | GRANTED | GREATEST | GROUPING | GROUPS | HANDLER | HEADER_P | HOLD | IDENTITY_P | IF_P | ILIKE | IMMEDIATE | IMMUTABLE | IMPLICIT_P | IMPORT_P | IN_P | INCLUDE | INCLUDING | INCREMENT | INDENT | INDEX | INDEXES | INHERIT | INHERITS | INITIALLY | INLINE_P | INNER_P | INOUT | INPUT_P | INSENSITIVE | INSERT | INSTEAD | INT_P | INTEGER | INTERVAL | INVOKER | IS | ISOLATION | JOIN | JSON | JSON_ARRAY | JSON_ARRAYAGG | JSON_EXISTS | JSON_OBJECT | JSON_OBJECTAGG | JSON_QUERY | JSON_SCALAR | JSON_SERIALIZE | JSON_TABLE | JSON_VALUE | KEEP | KEY | KEYS | LABEL | LANGUAGE | LARGE_P | LAST_P | LATERAL_P | LEADING | LEAKPROOF | LEAST | LEFT | LEVEL | LIKE | LISTEN | LOAD | LOCAL | LOCALTIME | LOCALTIMESTAMP | LOCATION | LOCK_P | LOCKED | LOGGED | MAPPING | MATCH | MATCHED | MATERIALIZED | MAXVALUE | MERGE | MERGE_ACTION | METHOD | MINVALUE | MODE | MOVE | NAME_P | NAMES | NATIONAL | NATURAL | NCHAR | NESTED | NEW | NEXT | NFC | NFD | NFKC | NFKD | NO | NONE | NORMALIZE | NORMALIZED | NOT | NOTHING | NOTIFY | NOWAIT | NULL_P | NULLIF | NULLS_P | NUMERIC | OBJECT_P | OBJECTS_P | OF | OFF | OIDS | OLD | OMIT | ONLY | OPERATOR | OPTION | OPTIONS | OR | ORDINALITY | OTHERS | OUT_P | OUTER_P | OVERLAY | OVERRIDING | OWNED | OWNER | PARALLEL | PARAMETER | PARSER | PARTIAL | PARTITION | PASSING | PASSWORD | PATH | PERIOD | PLACING | PLAN | PLANS | POLICY | POSITION | PRECEDING | PREPARE | PREPARED | PRESERVE | PRIMARY | PRIOR | PRIVILEGES | PROCEDURAL | PROCEDURE | PROCEDURES | PROGRAM | PUBLICATION | QUOTE | QUOTES | RANGE | READ | REAL | REASSIGN | RECURSIVE | REF_P | REFERENCES | REFERENCING | REFRESH | REINDEX | RELATIVE_P | RELEASE | RENAME | REPEATABLE | REPLACE | REPLICA | RESET | RESTART | RESTRICT | RETURN | RETURNS | REVOKE | RIGHT | ROLE | ROLLBACK | ROLLUP | ROUTINE | ROUTINES | ROW | ROWS | RULE | SAVEPOINT | SCALAR | SCHEMA | SCHEMAS | SCROLL | SEARCH | SECURITY | SELECT | SEQUENCE | SEQUENCES | SERIALIZABLE | SERVER | SESSION | SESSION_USER | SET | SETOF | SETS | SHARE | SHOW | SIMILAR | SIMPLE | SKIP | SMALLINT | SNAPSHOT | SOME | SOURCE | SQL_P | STABLE | STANDALONE_P | START | STATEMENT | STATISTICS | STDIN | STDOUT | STORAGE | STORED | STRICT_P | STRING_P | STRIP_P | SUBSCRIPTION | SUBSTRING | SUPPORT | SYMMETRIC | SYSID | SYSTEM_P | SYSTEM_USER | TABLE | TABLES | TABLESAMPLE | TABLESPACE | TARGET | TEMP | TEMPLATE | TEMPORARY | TEXT_P | THEN | TIES | TIME | TIMESTAMP | TRAILING | TRANSACTION | TRANSFORM | TREAT | TRIGGER | TRIM | TRUE_P | TRUNCATE | TRUSTED | TYPES_P | UESCAPE | UNBOUNDED | UNCOMMITTED | UNCONDITIONAL | UNENCRYPTED | UNIQUE | UNKNOWN | UNLISTEN | UNLOGGED | UNTIL | UPDATE | USER | USING | VACUUM | VALID | VALIDATE | VALIDATOR | VALUE_P | VALUES | VARCHAR | VARIADIC | VERBOSE | VERSION_P | VIEW | VIEWS | VIRTUAL | VOLATILE | WHEN | WHITESPACE_P | WORK | WRAPPER | WRITE | XML_P | XMLATTRIBUTES | XMLCONCAT | XMLELEMENT | XMLEXISTS | XMLFOREST | XMLNAMESPACES | XMLPARSE | XMLPI | XMLROOT | XMLSERIALIZE | XMLTABLE | YES_P | ZONE
+character: NATIONAL CHARACTER opt_varying | NATIONAL CHAR_P opt_varying | NCHAR opt_varying
+col_name_keyword: BETWEEN | BIGINT | BIT | CHAR_P | CHARACTER | COALESCE | DEC | DECIMAL_P | EXISTS | EXTRACT | FLOAT_P | GREATEST | GROUPING | INOUT | INTEGER | JSON_ARRAY | JSON_ARRAYAGG | JSON_EXISTS | JSON_OBJECT | JSON_OBJECTAGG | JSON_QUERY | JSON_SCALAR | JSON_SERIALIZE | JSON_TABLE | JSON_VALUE | LEAST | MERGE_ACTION | NATIONAL | NCHAR | NORMALIZE | NULLIF | OVERLAY | POSITION | PRECISION | REAL | SETOF | SMALLINT | SUBSTRING | TIME | TREAT | TRIM | VARCHAR | XMLATTRIBUTES | XMLCONCAT | XMLELEMENT | XMLEXISTS | XMLFOREST | XMLNAMESPACES | XMLPARSE | XMLPI | XMLROOT | XMLSERIALIZE
+common_func_opt_item: EXTERNAL SECURITY DEFINER | EXTERNAL SECURITY INVOKER | ROWS NumericOnly
+copy_delimiter: opt_using DELIMITERS Sconst
+copy_opt_item: BINARY | FORCE NOT NULL_P columnList | FORCE NOT NULL_P '*' | FORCE NULL_P columnList | FORCE NULL_P '*'
+create_extension_opt_item: SCHEMA name | VERSION_P NonReservedWord_or_Sconst | FROM NonReservedWord_or_Sconst | CASCADE
+create_extension_opt_list: create_extension_opt_list create_extension_opt_item | /* empty */
+createdb_opt_item: createdb_opt_name opt_equal DEFAULT
+createdb_opt_name: CONNECTION LIMIT | LOCATION | OWNER | TABLESPACE
+cursor_options: cursor_options ASENSITIVE
+dostmt_opt_item: LANGUAGE Sconst
+drop_option_list: drop_option_list ',' drop_option
+extended_relation_expr: ONLY '(' qualified_name ')'
+extract_arg: Sconst
+extract_list: PARAM FROM a_expr
+fdw_option: NO HANDLER
+fetch_args: FORWARD opt_from_in cursor_name | FORWARD SignedIconst opt_from_in cursor_name
+first_or_next: NEXT
+for_locking_clause: FOR READ ONLY
+for_locking_items: for_locking_items for_locking_item
+for_locking_strength: FOR KEY SHARE
+foreign_server_version: VERSION_P NULL_P
+func_application: func_name '(' ALL func_arg_list opt_sort_clause ')'
+func_arg_list_opt: /* empty */
+func_expr_common_subexpr: OVERLAY '(' func_arg_list_opt ')' | TREAT '(' a_expr AS Typename ')'
+func_expr_windowless: json_aggregate_func
+function_with_argtypes: type_func_name_keyword | ColId indirection
+handler_name: name attrs
+insert_rest: '(' insert_column_list ')' OVERRIDING override_kind VALUE_P SelectStmt
+iso_level: READ UNCOMMITTED
+json_wrapper_behavior: WITHOUT ARRAY WRAPPER | WITH CONDITIONAL ARRAY WRAPPER
+key_match: MATCH PARTIAL
+limit_clause: LIMIT select_limit_value ',' select_offset_value | FETCH first_or_next row_or_rows ONLY
+merge_insert: INSERT OVERRIDING override_kind VALUE_P merge_values_clause
+object_type_name: DATABASE | TABLESPACE
+offset_clause: OFFSET select_fetch_first_value row_or_rows
+opclass_purpose: FOR SEARCH
+oper_argtypes: '(' Typename ')'
+operator_def_arg: NumericOnly | Sconst
+operator_with_argtypes_list: operator_with_argtypes_list ',' operator_with_argtypes
+opt_all_clause: ALL
+opt_asymmetric: ASYMMETRIC
+opt_binary: BINARY
+opt_encoding: Sconst | DEFAULT | /* empty */
+opt_enum_val_list: /* empty */
+opt_equal: '='
+opt_float: '(' Iconst ')'
+opt_for_locking_clause: for_locking_clause
+opt_in_database: IN_P DATABASE name
+opt_inline_handler: INLINE_P handler_name
+opt_no: NO | /* empty */
+opt_nowait_or_skip: SKIP LOCKED
+opt_opfamily: FAMILY any_name
+opt_procedural: PROCEDURAL
+opt_program: PROGRAM
+opt_restart_seqs: CONTINUE_P IDENTITY_P
+opt_restrict: RESTRICT
+opt_select_limit: select_limit
+opt_transaction_chain: AND NO CHAIN
+opt_trusted: TRUSTED
+opt_using: USING | /* empty */
+opt_validator: validator_clause
+opt_verbose: VERBOSE
+opt_with: WITH_LA
+parameter_name: dotted_colid_list
+parameter_name_list: parameter_name | parameter_name_list ',' parameter_name
+path_opt: /* empty */
+privilege: ALTER SYSTEM_P
+privilege_target: SEQUENCE qualified_name_list | ROUTINE function_with_argtypes_list | PARAMETER parameter_name_list | ALL SEQUENCES IN_P SCHEMA name_list
+privileges: ALL PRIVILEGES '(' columnList ')'
+qual_Op: OPERATOR '(' any_operator ')'
+qual_all_Op: OPERATOR '(' any_operator ')'
+reserved_keyword: ALL | ANALYSE | AND | AS | ASC | ASYMMETRIC | BOTH | CASE | CAST | CHECK | COLLATE | COLUMN | CREATE | CURRENT_CATALOG | CURRENT_DATE | CURRENT_ROLE | CURRENT_TIME | CURRENT_TIMESTAMP | CURRENT_USER | DEFERRABLE | DISTINCT | DO | ELSE | EXCEPT | FETCH | FOR | FOREIGN | GRANT | GROUP_P | HAVING | IN_P | INITIALLY | INTERSECT | INTO | LATERAL_P | LEADING | LIMIT | LOCALTIME | LOCALTIMESTAMP | NOT | OFFSET | ONLY | OR | ORDER | PLACING | PRIMARY | REFERENCES | RETURNING | SELECT | SESSION_USER | SOME | SYMMETRIC | SYSTEM_USER | TABLE | THEN | TO | TRAILING | UNION | UNIQUE | USING | VARIADIC | WHEN | WHERE | WINDOW | WITH
+reset_rest: TRANSACTION ISOLATION LEVEL
+row: ROW '(' expr_list ')' | ROW '(' ')'
+schema_stmt: GrantStmt
+security_label: NULL_P
+select_fetch_first_value: '+' I_or_F_const | '-' I_or_F_const
+select_limit_value: ALL
+set_rest_more: var_name FROM CURRENT_P | CATALOG_P Sconst | SCHEMA Sconst | SCHEMA PARAM | NAMES opt_encoding | ROLE PARAM | SESSION AUTHORIZATION PARAM | SESSION AUTHORIZATION DEFAULT | TRANSACTION SNAPSHOT Sconst
+set_statistics_value: DEFAULT
+stmt: AlterExtensionStmt | AlterExtensionContentsStmt | AlterObjectDependsStmt | AlterSystemStmt | CreateAssertionStmt | CreateExtensionStmt | DropTransformStmt
+sub_type: SOME
+subquery_Op: OPERATOR '(' any_operator ')' | NOT_LA ILIKE
+substr_list: a_expr FOR a_expr FROM a_expr
+table_ref: LATERAL_P json_table opt_alias_clause
+transaction_mode_list: transaction_mode_list transaction_mode_item
+transform_element_list: TO SQL_P WITH FUNCTION function_with_argtypes ',' FROM SQL_P WITH FUNCTION function_with_argtypes | FROM SQL_P WITH FUNCTION function_with_argtypes | TO SQL_P WITH FUNCTION function_with_argtypes
+transform_type_list: transform_type_list ',' FOR TYPE_P Typename
+type_func_name_keyword: AUTHORIZATION | CROSS | ILIKE | INNER_P | IS | NATURAL | NOTNULL | OUTER_P | OVERLAPS | SIMILAR | TABLESAMPLE
+unreserved_keyword: ABORT_P | ABSENT | ABSOLUTE_P | ACCESS | AFTER | AGGREGATE | ALSO | ALTER | ALWAYS | ASENSITIVE | ASSERTION | ASSIGNMENT | AT | ATOMIC | ATTACH | ATTRIBUTE | BACKWARD | BEFORE | BEGIN_P | BREADTH | BY | CALL | CALLED | CASCADE | CATALOG_P | CHAIN | CHARACTERISTICS | CHECKPOINT | CLOSE | CLUSTER | COMMENTS | COMMIT | COMPRESSION | CONDITIONAL | CONFIGURATION | CONFLICT | CONNECTION | CONSTRAINTS | CONTINUE_P | CONVERSION_P | CUBE | CURRENT_P | DATABASE | DEALLOCATE | DECLARE | DEFAULTS | DEFERRED | DEFINER | DELIMITERS | DEPENDS | DEPTH | DETACH | DISABLE_P | DISCARD | DOMAIN_P | DROP | EACH | EMPTY_P | ENABLE_P | ENCRYPTED | ENFORCED | ENUM_P | EVENT | EXCLUDE | EXCLUDING | EXCLUSIVE | EXPRESSION | EXTENSION | FILTER | FINALIZE | FOLLOWING | FORCE | FORWARD | FUNCTIONS | GENERATED | GLOBAL | GROUPS | HANDLER | HOLD | IF_P | IMMEDIATE | IMMUTABLE | IMPLICIT_P | IMPORT_P | INCLUDE | INCLUDING | INCREMENT | INDENT | INDEXES | INHERITS | INLINE_P | INSENSITIVE | INSTEAD | INVOKER | ISOLATION | KEEP | KEYS | LANGUAGE | LARGE_P | LISTEN | LOAD | LOCK_P | LOCKED | LOGGED | MAPPING | MATERIALIZED | MERGE | METHOD | MOVE | NAMES | NEXT | NO | NORMALIZED | NOTIFY | NOWAIT | NULLS_P | OF | OMIT | OPERATOR | OPTION | OPTIONS | OTHERS | OVER | OVERRIDING | OWNED | PARAMETER | PARTIAL | PARTITION | PASSING | PERIOD | PLAN | PLANS | POLICY | PRECEDING | PREPARE | PREPARED | PRESERVE | PRIOR | PRIVILEGES | PROCEDURAL | PROCEDURES | PROGRAM | PUBLICATION | QUOTES | READ | REASSIGN | RECURSIVE | REFERENCING | REINDEX | RELATIVE_P | RELEASE | RENAME | REPEATABLE | RESET | RESTART | RETURN | RETURNS | REVOKE | ROLLBACK | ROLLUP | ROUTINE | RULE | SAVEPOINT | SCALAR | SCHEMA | SCHEMAS | SCROLL | SEARCH | SECURITY | SEQUENCE | SERVER | SESSION | SETS | SHARE | SHOW | SKIP | STABLE | STANDALONE_P | STATISTICS | STDIN | STDOUT | SUBSCRIPTION | SUPPORT | SYSID | TEMP | TEMPORARY | TIES | TRANSACTION | TRANSFORM | TRUSTED | TYPES_P | UESCAPE | UNCOMMITTED | UNCONDITIONAL | UNENCRYPTED | UNLISTEN | UNLOGGED | UNTIL | VACUUM | VALIDATE | VALIDATOR | VARYING | VIRTUAL | VOLATILE | WHITESPACE_P | WITHIN | WITHOUT | WORK | WRAPPER | WRITE | ZONE
+validator_clause: VALIDATOR handler_name | NO VALIDATOR
+var_value: PARAM
+xml_namespace_list: xml_namespace_list ',' xml_namespace_el
+xml_whitespace_option: PRESERVE WHITESPACE_P | STRIP_P WHITESPACE_P
+xmlexists_argument: PASSING c_expr xml_passing_mech
+xmltable_column_option_el: IDENT b_expr | NULL_P
+zone_value: PARAM | IDENT | ConstInterval Sconst opt_interval | ConstInterval '(' Iconst ')' Sconst | LOCAL
