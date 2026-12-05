@@ -625,11 +625,20 @@ ALTER TABLE users DROP COLUMN deprecated_field;"#;
 /// Code written for plpgsql_check turns its checks off with pragmas and in-comment options,
 /// which suppress the rules that port them: `noUnreachableCode` ports one of its extra warnings.
 /// A pragma holds to the end of its list of statements, and a `pgls-ignore` in its scope still
-/// counts as used.
+/// counts as used. Without a database, so that the result doesn't depend on whether it has
+/// plpgsql_check: its checks report a call of `plpgsql_check_pragma` that doesn't resolve.
 #[test]
 fn plpgsql_check_pragmas_suppress_the_rules_that_port_its_checks() {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            disable_connection: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
     let (workspace, project_key) =
-        get_test_workspace(None).expect("Unable to create test workspace");
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
 
     let path = PgLSPath::new("test.sql");
     let content = r#"create function off_to_the_end() returns int language plpgsql as $$
