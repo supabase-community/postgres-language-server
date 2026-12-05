@@ -207,14 +207,7 @@ impl<'a> StatementContext<'a> {
     /// Sets the parse tree of the PL/pgSQL function that the statement creates or is, see
     /// [`AnalysableStatement::plpgsql_function`].
     pub fn with_plpgsql(mut self, function: Option<&'a PLpgSqlFunction>) -> Self {
-        self.plpgsql = function.map(|function| PlpgsqlFunctionContext {
-            stmt: self.stmt,
-            function,
-            body: OnceCell::new(),
-            locations: OnceCell::new(),
-            flow: OnceCell::new(),
-            expressions: OnceCell::new(),
-        });
+        self.plpgsql = function.map(|function| PlpgsqlFunctionContext::new(self.stmt, function));
         self
     }
 
@@ -276,6 +269,18 @@ pub struct PlpgsqlFunctionContext<'a> {
 }
 
 impl<'a> PlpgsqlFunctionContext<'a> {
+    /// The function `function` that `stmt` creates or is, before any analysis.
+    pub(crate) fn new(stmt: &'a AnalysableStatement, function: &'a PLpgSqlFunction) -> Self {
+        Self {
+            stmt,
+            function,
+            body: OnceCell::new(),
+            locations: OnceCell::new(),
+            flow: OnceCell::new(),
+            expressions: OnceCell::new(),
+        }
+    }
+
     /// libpg_query's parse tree of the function, see [`pgls_query::parse_plpgsql`].
     pub fn function(&self) -> &'a PLpgSqlFunction {
         self.function

@@ -296,6 +296,11 @@ unused parameter, anywhere in the `CREATE`, header included. A new kind of site 
 model or a body libpg_query can't parse, plpgsql_check's finding is kept, so a rule needn't cover
 every case of the check: report where those rules match, and skip the cases you can't decide.
 
+plpgsql_check's pragmas and in-comment options, like `disable:extra_warnings`, suppress the rules
+whose source has a check of that class (`PlpgsqlCheckScope` in the analyser, applied by
+`pgls_suppressions`). The class of each catalogue id is in `PlpgsqlCheckSwitch::of_check`
+(`crates/pgls_analyse`); a port needs no change there as long as it uses the catalogue's id.
+
 Put the rule in the group that matches its meaning, like `performance` for an implicit cast:
 every rule reads the catalog (`ctx.catalog()`) when a database snapshot exists, so needing the
 catalog is no reason to put a rule in `typecheck`, which is for errors Postgres raises.
