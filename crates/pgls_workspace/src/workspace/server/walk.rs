@@ -415,6 +415,8 @@ fn in_database(references: &[Reference], others: &[Reference]) -> bool {
             Reference::Type { type_info, .. } | Reference::EnumLiteral { type_info, .. } => {
                 type_info.origin == Origin::Database
             }
+            // The catalog only has the operators of the database.
+            Reference::Operator { .. } => true,
             // Parameters and variables belong to a function of the file.
             Reference::Parameter { .. } | Reference::Variable { .. } => false,
             // The columns of a `*` can come from objects that the file changed, and so can the

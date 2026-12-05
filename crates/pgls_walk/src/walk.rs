@@ -881,6 +881,7 @@ select * from scratch;";
             function_name: "create_and_insert".to_string(),
             params: Vec::new(),
             plpgsql: None,
+            volatility: None,
         };
         let mut stmts = Vec::new();
         let statement_ranges = pgls_statement_splitter::split(sql).ranges;

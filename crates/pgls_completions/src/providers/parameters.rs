@@ -80,6 +80,7 @@ mod tests {
                     param(None, "int4", false),
                 ],
                 plpgsql: None,
+                volatility: None,
             };
             Self { pool, function }
         }

@@ -12,12 +12,12 @@ use pgls_query_ext::function_body::Language;
 
 use super::{Resolver, resolve_node_enum};
 use crate::{FindingKind, FunctionContext, FunctionParam, ReturnMismatch};
-use pgls_catalog::Lookup;
 use pgls_catalog::TypeKind;
 use pgls_catalog::typing::{
     CoercionContext, Decision, Polymorphic, Type, TypeId, can_coerce, format_type_with_search_path,
     normalize_type_name, resolve_unknown_outputs,
 };
+use pgls_catalog::{Behavior, Lookup};
 
 /// The pseudo-types besides [`Polymorphic`] ones. Functions returning a pseudo-type have no
 /// fixed shape, and polymorphic arguments make Postgres skip the check of the body.
@@ -227,7 +227,16 @@ impl FunctionContext {
             function_name: QualifiedName::of(&n.funcname)?.name.to_owned(),
             params,
             plpgsql: None,
+            volatility: Self::volatility_of(n),
         })
+    }
+
+    /// The volatility that `n` declares, `VOLATILE` if it declares none ([`CreateFunction`]).
+    /// `None` for a procedure.
+    ///
+    /// [`CreateFunction`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/functioncmds.c#L1083
+    pub(crate) fn volatility_of(n: &CreateFunctionStmt) -> Option<Behavior> {
+        (!n.is_procedure).then(|| Behavior::of_options(&n.options).unwrap_or(Behavior::Volatile))
     }
 }
 
