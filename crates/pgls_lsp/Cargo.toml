@@ -49,15 +49,9 @@ tokio                   = { workspace = true, features = ["macros"] }
 [features]
 # Counts what the server is doing, so that a test can wait until it's idle (see `Activity`), and
 # the client of `pgls_lsp::testing`, for tests that talk to the server in the same process, and
-# the simulated editor sessions of the simulation test and the `lsp_sessions` fuzz target.
-testing = [
-  "dep:arbitrary",
-  "dep:flate2",
-  "dep:proptest",
-  "dep:sqlx",
-  "dep:tower",
-  "pgls_workspace/testing",
-]
+# the simulated editor sessions of the simulation test and the `lsp_sessions` fuzz target, and the
+# seeded simulation with the simulated databases of `pgls_workspace`.
+testing = ["dep:arbitrary", "dep:flate2", "dep:proptest", "dep:sqlx", "dep:tower", "pgls_workspace/testing"]
 
 [lib]
 doctest = false

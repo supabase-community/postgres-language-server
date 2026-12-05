@@ -376,7 +376,7 @@ impl Faults {
     }
 
     fn folder(folder: &str) -> PathBuf {
-        PathBuf::from(document_path(&Server::uri(folder)))
+        document_path(&Server::uri(folder))
     }
 
     /// The key of the cache of a fresh analysis of `text` in document `doc`: the settings, the
