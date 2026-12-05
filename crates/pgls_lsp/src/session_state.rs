@@ -684,7 +684,7 @@ impl SessionState {
 }
 
 /// What tells two states apart, for the exhaustive exploration of the simulation tests.
-#[cfg(all(test, feature = "testing"))]
+#[cfg(feature = "testing")]
 impl SessionState {
     /// Appends the run ids and generations that the documents refer to.
     pub(crate) fn ids(&self, runs: &mut Vec<u64>, generations: &mut Vec<u64>) {

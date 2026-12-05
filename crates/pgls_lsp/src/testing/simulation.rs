@@ -696,7 +696,6 @@ impl SplitMix64 {
         x ^ (x >> 31)
     }
 
-    #[cfg(test)]
     pub(super) fn pick<T: Copy>(&mut self, items: &[T]) -> T {
         items[(self.next() % items.len() as u64) as usize]
     }
