@@ -14,7 +14,8 @@
 //! the session's steps in the middle of a catalog load, a check or a statement.
 //!
 //! Checked after every step: the scheduler's checks of the session (I1, I2, I9, I10, a document
-//! has the same generation in the session and the workspace) and the invariants of the
+//! has the same generation in the session and the workspace, and I9 on the live workspace for a
+//! request's read) and the invariants of the
 //! workspace's core that hold whatever the shell does (W1, W3, see
 //! [`WorkspaceServer::check_core`]), and that at most one catalog load of a database is in flight
 //! (W2, by the simulated database). At every settle, which repairs
@@ -53,9 +54,9 @@ use pgls_workspace::workspace::server::simulated::{
 };
 use pgls_workspace::workspace::server::{BackoffDurations, Clock, WorkspaceServer};
 use pgls_workspace::workspace::{
-    InvalidateSchemaCacheParams, NestedSettingsParams, ProjectKey, RegisterProjectFolderParams,
-    SchemaCacheScope, StatementId, UnregisterProjectFolderParams, UpdateNestedSettingsParams,
-    UpdateSettingsParams,
+    GetFileContentParams, InvalidateSchemaCacheParams, NestedSettingsParams, ProjectKey,
+    RegisterProjectFolderParams, SchemaCacheScope, StatementId, UnregisterProjectFolderParams,
+    UpdateNestedSettingsParams, UpdateSettingsParams,
 };
 use tower_lsp_server::ls_types::Uri;
 
@@ -598,12 +599,27 @@ impl Workspaces {
     ) -> bool {
         let generation = request.snapshot.as_ref().and_then(|doc| doc.generation);
         let text_len = TextSize::of(&*request.text);
+        let project_key = Self::project_key(live, fallback, uri);
+        let path = PgLSPath::new(document_path(uri));
         let result = live.pull_inlay_hints(PullInlayHintsParams {
-            project_key: Self::project_key(live, fallback, uri),
-            path: PgLSPath::new(document_path(uri)),
+            project_key,
+            path: path.clone(),
             range: TextRange::new(TextSize::from(0), text_len),
             generation,
         });
+        // I9 on the live workspace: a read pinned to the snapshot's generation reads the client's
+        // text or nothing, also when the session changed the document while the read waited for
+        // the database (#1503).
+        if let Ok(text) = live.get_file_content(GetFileContentParams {
+            project_key,
+            path,
+            generation,
+        }) {
+            assert_eq!(
+                text, *request.text,
+                "I9: a read pinned to the snapshot's generation read another text"
+            );
+        }
         matches!(result, Err(WorkspaceError::DatabaseConnectionError(_)))
     }
 
