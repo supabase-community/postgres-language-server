@@ -5,7 +5,7 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::ArgumentMode;
+use super::{ArgumentMode, Behavior};
 use crate::{CastMethod, OperatorKind, TypeKind, typing::CoercionContext};
 
 /// A value of a catalog column with a fixed set of codes.
@@ -153,6 +153,15 @@ impl CatalogCode for CastMethod {
 impl CatalogCode for OperatorKind {
     const CODES: &'static [(Self, &'static str)] =
         &[(Self::Prefix, "prefix"), (Self::Infix, "infix")];
+}
+
+/// `pg_proc.provolatile`, which `operators.sql` gives for the function of an operator.
+impl CatalogCode for Behavior {
+    const CODES: &'static [(Self, &'static str)] = &[
+        (Self::Immutable, "i"),
+        (Self::Stable, "s"),
+        (Self::Volatile, "v"),
+    ];
 }
 
 /// The `mode` that `functions.sql` gives for `pg_proc.proargmodes`.

@@ -28,8 +28,9 @@ pub use linter_registry::{
 };
 pub use linter_rule::{LinterDiagnostic, LinterRule, RuleFix, RuleScope};
 pub use pgls_walk::{
-    AnalysableStatement, AnalysedFileContext, Direction, ResolveOptions, STOP_CHECK_INTERVAL, Unit,
-    UnparsableStatement, Walk, WalkParams, WalkState, is_plain_query, walk_statements,
+    AnalysableStatement, AnalysedFileContext, CollectReferences, Direction, ResolveOptions,
+    STOP_CHECK_INTERVAL, Unit, UnparsableStatement, Walk, WalkParams, WalkState, is_plain_query,
+    walk_statements,
 };
 
 pub static METADATA: LazyLock<MetadataRegistry> = LazyLock::new(|| {
@@ -202,6 +203,11 @@ impl<'a> Analyser<'a> {
             })
             .collect();
         let collect_lookups = rules.iter().any(|rule| rule.reads_lookups);
+        let collect_references = rules
+            .iter()
+            .map(|rule| rule.reads_references)
+            .max()
+            .unwrap_or_default();
         let function_rules = rules
             .iter()
             .any(|rule| rule.scope == RuleScope::PlpgsqlFunction);
@@ -237,7 +243,7 @@ impl<'a> Analyser<'a> {
             from: None,
             checkpoints: &[],
             resolve: ResolveOptions {
-                collect_references: false,
+                collect_references,
                 collect_lookups,
             },
             should_stop,
@@ -268,8 +274,13 @@ impl<'a> Analyser<'a> {
             let plpgsql_function = (function_rules && stmt.function.is_none())
                 .then(|| stmt.plpgsql_function())
                 .flatten();
+            let body = if plpgsql_function.is_some() {
+                stmt.body_statements(&params.stmts)
+            } else {
+                &[]
+            };
             let statement = StatementContext::new(stmt, collect_lookups)
-                .with_plpgsql(plpgsql_function.as_deref());
+                .with_plpgsql(plpgsql_function.as_deref(), body);
             let plpgsql = stmt.is_plpgsql();
             // The pragmas of plpgsql_check in a PL/pgSQL body are calls of its function, like
             // `PERFORM plpgsql_check_pragma('disable:check')`, which no rule reports.
@@ -380,6 +391,18 @@ fn debug_assert_in_statement(diagnostic: &LinterDiagnostic, stmt: &AnalysableSta
 
 #[cfg(test)]
 pub(crate) fn spanned_texts(group: &str, rule: &str, sql: &str) -> Vec<String> {
+    spanned_texts_of(group, rule, sql, false)
+}
+
+/// Like [`spanned_texts`], with the statements of function bodies after their function, like the
+/// workspace passes them.
+#[cfg(test)]
+pub(crate) fn spanned_texts_with_bodies(group: &str, rule: &str, sql: &str) -> Vec<String> {
+    spanned_texts_of(group, rule, sql, true)
+}
+
+#[cfg(test)]
+fn spanned_texts_of(group: &str, rule: &str, sql: &str, bodies: bool) -> Vec<String> {
     let rule_filter = pgls_analyse::RuleFilter::Rule(group, rule);
     let options = LinterOptions::default();
     let analyser = Analyser::new(AnalyserConfig {
@@ -389,13 +412,14 @@ pub(crate) fn spanned_texts(group: &str, rule: &str, sql: &str) -> Vec<String> {
             ..Default::default()
         },
     });
-    // Each statement, so that later ones see the objects that earlier ones create.
+    // Each statement, so that later ones see the objects that earlier ones create, followed by
+    // the statements of its function body if `bodies`.
     let stmts = pgls_query::parse(sql)
         .unwrap()
         .protobuf
         .stmts
         .into_iter()
-        .map(|raw| {
+        .flat_map(|raw| {
             let start = usize::try_from(raw.stmt_location).unwrap();
             let end = match raw.stmt_len {
                 0 => sql.len(),
@@ -405,7 +429,12 @@ pub(crate) fn spanned_texts(group: &str, rule: &str, sql: &str) -> Vec<String> {
             let start = TextSize::from(u32::try_from(end - text.len()).unwrap());
             let range = TextRange::at(start, TextSize::of(text));
             let root = pgls_query::parse(text).unwrap().into_root().unwrap();
-            AnalysableStatement::new(root, range).with_sql(text)
+            let body = if bodies {
+                AnalysableStatement::function_body(&root, text, range)
+            } else {
+                Vec::new()
+            };
+            std::iter::once(AnalysableStatement::new(root, range).with_sql(text)).chain(body)
         })
         .collect();
     analyser
@@ -795,9 +824,10 @@ create function g() returns void language plpgsql as 'begin perform ''x'' || mis
 
     /// Linting a PL/pgSQL function costs O(statements and expressions of its body): each is
     /// resolved once with the names in scope at it, and its scope costs a copy of the function's
-    /// parameters. 4,000 functions with four statements and expressions each, with every rule and
-    /// typechecking on. In a release build, 20,000 such functions (100,000 statements) take
-    /// 5.3 s.
+    /// parameters. The rules over whole functions read the statements that the walk parsed, and
+    /// don't parse them again. 4,000 functions with four statements and expressions each, with
+    /// every rule and typechecking on. In a release build, 20,000 such functions (100,000
+    /// statements) take 5.3 s.
     #[test]
     fn plpgsql_bodies_are_linted_in_linear_time() {
         use pgls_text_size::TextSize;
@@ -846,10 +876,21 @@ end $$;\n"
         });
         let elapsed = started.elapsed();
         assert_eq!(result.statements.len(), functions * 5);
+        // Each function only reads, so it could be STABLE.
+        let could_be_stable = |diagnostic: &&LinterDiagnostic| {
+            diagnostic.get_category_name() == "lint/preferLowerVolatility"
+        };
+        assert_eq!(
+            result.diagnostics.iter().filter(could_be_stable).count(),
+            functions
+        );
         let in_bodies = result
             .diagnostics
             .iter()
-            .filter(|diagnostic| !diagnostic.get_category_name().starts_with("lint/require"))
+            .filter(|diagnostic| {
+                !diagnostic.get_category_name().starts_with("lint/require")
+                    && !could_be_stable(diagnostic)
+            })
             .count();
         assert_eq!(in_bodies, 0, "{:?}", result.diagnostics.first());
         assert!(elapsed < std::time::Duration::from_secs(60), "{elapsed:?}");

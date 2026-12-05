@@ -873,6 +873,17 @@
             }
           ]
         },
+        "performance": {
+          "description": "Valid code that is slower than it needs to be. Not enabled by the recommended preset.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RulePlainConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "safety": {
           "description": "Valid code that may be dangerous against a live database: locks, rewrites, or blocking.",
           "anyOf": [
@@ -1766,6 +1777,17 @@
             }
           ]
         },
+        "preferLowerVolatility": {
+          "description": "A VOLATILE PL/pgSQL function that could be declared STABLE.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "preferRobustStmts": {
           "description": "Prefer statements with guards for robustness in migrations.",
           "anyOf": [
@@ -2084,6 +2106,17 @@
         },
         "unknownType": {
           "description": "A type does not exist.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "volatilityMismatch": {
+          "description": "A query in an IMMUTABLE or STABLE function that is more volatile than the function.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
