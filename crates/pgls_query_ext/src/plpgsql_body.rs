@@ -263,9 +263,12 @@ impl<'a> PlpgsqlBody<'a> {
     }
 
     /// The range in the statement of the last `<<label>>` that ends at `offset` of the statement
-    /// or before it.
+    /// or before it. `label` is the name as PL/pgSQL reads it ([`opt_block_label`]), so
+    /// `<<Outer>>` is `outer` and `<<"Outer">>` is `Outer`.
     ///
     /// Cost: O(body).
+    ///
+    /// [`opt_block_label`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2448
     pub fn label_before(&self, offset: TextSize, label: &str) -> Option<TextRange> {
         let offset = self
             .offsets
@@ -275,7 +278,8 @@ impl<'a> PlpgsqlBody<'a> {
             .partition_point(|token| token.range.end() <= offset);
         (0..end.saturating_sub(2)).rev().find_map(|i| {
             (self.text(i) == "<<"
-                && self.text(i + 1).eq_ignore_ascii_case(label)
+                && self.is_word(i + 1)
+                && Identifier::new(self.text(i + 1)).name() == label
                 && self.text(i + 2) == ">>")
                 .then(|| {
                     let start = self.tokens.get(i)?.range.start();
@@ -395,32 +399,6 @@ impl<'a> PlpgsqlBody<'a> {
             self.tokens.get(start)?.range.start(),
             self.tokens.get(end)?.range.end(),
         )))
-    }
-
-    /// The labels of the blocks and loops of the body, `<<name>>` ([`opt_block_label`]), in
-    /// source order: each name as PL/pgSQL reads it, and where it is in the statement. A word
-    /// between `<<` and `>>` in an expression, shifted both ways, reads as a label too.
-    ///
-    /// Takes O(body).
-    ///
-    /// [`opt_block_label`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2448
-    pub fn labels(&self) -> Vec<(String, TextRange)> {
-        let is_operator = |index: usize, operator: &str| {
-            self.tokens
-                .get(index)
-                .is_some_and(|token| token.kind == Token::Op)
-                && self.text(index) == operator
-        };
-        (1..self.tokens.len())
-            .filter(|&i| is_operator(i - 1, "<<") && self.is_word(i) && is_operator(i + 1, ">>"))
-            .filter_map(|i| {
-                let token = self.tokens.get(i)?;
-                Some((
-                    Identifier::new(self.text(i)).name(),
-                    self.to_statement(token.range),
-                ))
-            })
-            .collect()
     }
 
     /// Where the statements, expressions and variables of `function`, the parse tree of this
@@ -1320,27 +1298,20 @@ end'";
     }
 
     #[test]
-    fn finds_labels() {
+    fn finds_labels_by_their_name() {
         let sql = r#"do $$ <<"Outer">>
 declare x int;
 begin
-  <<inner>>loop exit inner; end loop;
+  <<Inner>>loop exit inner; end loop;
   << "User" >> for i in 1..2 loop null; end loop;
 end $$"#;
         let (body, _) = parse(sql);
-        let labels: Vec<_> = body
-            .labels()
-            .into_iter()
-            .map(|(name, range)| (name, &sql[range]))
-            .collect();
-        assert_eq!(
-            labels,
-            [
-                ("Outer".to_string(), r#""Outer""#),
-                ("inner".to_string(), "inner"),
-                ("User".to_string(), r#""User""#),
-            ]
-        );
+        let end = TextSize::of(sql);
+        let label = |name| body.label_before(end, name).map(|range| &sql[range]);
+        assert_eq!(label("Outer"), Some(r#"<<"Outer">>"#));
+        assert_eq!(label("outer"), None);
+        assert_eq!(label("inner"), Some("<<Inner>>"));
+        assert_eq!(label("User"), Some(r#"<< "User" >>"#));
     }
 
     #[test]

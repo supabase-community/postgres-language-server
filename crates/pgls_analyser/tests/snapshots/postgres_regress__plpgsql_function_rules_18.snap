@@ -5,7 +5,7 @@ expression: "format!(\"{functions} PL/pgSQL functions and DO blocks\\n\\n{}\",\n
 500 PL/pgSQL functions and DO blocks
 
 numerology.sql:85 noShadowedVariables: i
-plpgsql.sql:1011 noReservedKeywordNames: outer
+plpgsql.sql:1011 noReservedKeywordNames: <<outer>>
 plpgsql.sql:1027 noShadowedVariables: rec
 plpgsql.sql:1518 noShadowedVariables: i
 plpgsql.sql:1879 noShadowedParameters: rc

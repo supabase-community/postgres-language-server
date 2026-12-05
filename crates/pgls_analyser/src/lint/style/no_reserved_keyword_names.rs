@@ -5,7 +5,6 @@ use pgls_diagnostics::Severity;
 use pgls_query::NodeEnum;
 use pgls_text_size::TextRange;
 use pgls_tokenizer::KeywordCategory;
-use rustc_hash::FxHashMap;
 
 declare_lint_rule! {
     /// A parameter, variable or label of a PL/pgSQL function or `DO` block whose name is a
@@ -118,28 +117,24 @@ impl LinterRule for NoReservedKeywordNames {
             }
         }
 
-        // Labels, in source order: of the function's block, then of its statements. The n-th
-        // label of a name is the n-th `<<name>>` of the body.
+        // Labels, at their `<<label>>`: of the function's block, then of its statements, each
+        // the last one before the end of the statement's line.
         let function = plpgsql.function();
         let labels = function
             .action
             .iter()
-            .map(|action| action.label.as_str())
-            .chain(function.statements().filter_map(|stmt| stmt.label()))
-            .filter(|label| is_reserved(label));
-        let mut found: FxHashMap<String, Vec<TextRange>> = FxHashMap::default();
-        for (name, range) in plpgsql.body().map(|body| body.labels()).unwrap_or_default() {
-            found.entry(name).or_default().push(range);
-        }
-        let mut seen: FxHashMap<&str, usize> = FxHashMap::default();
-        for label in labels {
-            let nth = seen.entry(label).or_default();
-            let span = found
-                .get(label)
-                .and_then(|ranges| ranges.get(*nth))
-                .copied()
+            .map(|action| (action.lineno, action.label.as_str()))
+            .chain(
+                function
+                    .statements()
+                    .filter_map(|stmt| Some((stmt.lineno(), stmt.label()?))),
+            )
+            .filter(|(_, label)| is_reserved(label));
+        for (lineno, label) in labels {
+            let span = plpgsql
+                .body()
+                .and_then(|body| body.label_before(body.line_range(lineno)?.end(), label))
                 .or_else(|| plpgsql.body_range());
-            *nth += 1;
             report(span, "label", label);
         }
         diagnostics
@@ -168,9 +163,9 @@ mod tests {
                 r#""user""#,
                 r#""table""#,
                 r#""select""#,
-                "outer",
-                "left",
-                "left"
+                "<<outer>>",
+                "<<left>>",
+                "<<left>>"
             ]
         );
     }
