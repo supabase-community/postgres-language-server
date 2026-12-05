@@ -421,6 +421,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
         severity: Severity::Error,
     },
     LinterRuleMetadata {
+        group: "correctness",
+        name: "invalidFormatString",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
         group: "typecheck",
         name: "invalidMerge",
         recommended: true,
@@ -454,6 +460,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
         group: "correctness",
         name: "noUnreachableCode",
         recommended: true,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noUnusedFormatArguments",
+        recommended: false,
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
@@ -908,6 +920,10 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invalid_drop_type_signature:
         Option<RuleConfiguration<pgls_analyser::options::InvalidDropTypeSignature>>,
+    #[doc = "A format() call whose format string Postgres rejects."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invalid_format_string:
+        Option<RuleConfiguration<pgls_analyser::options::InvalidFormatString>>,
     #[doc = "A MERGE, or merge_action(), that Postgres rejects."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invalid_merge: Option<RuleConfiguration<pgls_analyser::options::InvalidMerge>>,
@@ -927,6 +943,10 @@ pub struct Rules {
     #[doc = "Statements that control can never reach in a PL/pgSQL function or DO block."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unreachable_code: Option<RuleConfiguration<pgls_analyser::options::NoUnreachableCode>>,
+    #[doc = "A format() call passes an argument that its format string never reads."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unused_format_arguments:
+        Option<RuleConfiguration<pgls_analyser::options::NoUnusedFormatArguments>>,
     #[doc = "An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operator_type_mismatch:
@@ -1269,6 +1289,10 @@ impl Rules {
                 .invalid_drop_type_signature
                 .as_ref()
                 .map(RuleConfiguration::level),
+            "invalidFormatString" => self
+                .invalid_format_string
+                .as_ref()
+                .map(RuleConfiguration::level),
             "invalidMerge" => self.invalid_merge.as_ref().map(RuleConfiguration::level),
             "invalidSelectInto" => self
                 .invalid_select_into
@@ -1288,6 +1312,10 @@ impl Rules {
                 .map(RuleConfiguration::level),
             "noUnreachableCode" => self
                 .no_unreachable_code
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noUnusedFormatArguments" => self
+                .no_unused_format_arguments
                 .as_ref()
                 .map(RuleConfiguration::level),
             "operatorTypeMismatch" => self
@@ -1659,6 +1687,10 @@ impl Rules {
                 .invalid_drop_type_signature
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
+            "invalidFormatString" => self
+                .invalid_format_string
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
             "invalidMerge" => self
                 .invalid_merge
                 .as_ref()
@@ -1681,6 +1713,10 @@ impl Rules {
                 .and_then(RuleConfiguration::get_options),
             "noUnreachableCode" => self
                 .no_unreachable_code
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noUnusedFormatArguments" => self
+                .no_unused_format_arguments
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "operatorTypeMismatch" => self

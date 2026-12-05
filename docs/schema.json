@@ -1656,6 +1656,17 @@
             }
           ]
         },
+        "invalidFormatString": {
+          "description": "A format() call whose format string Postgres rejects.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "invalidMerge": {
           "description": "A MERGE, or merge_action(), that Postgres rejects.",
           "anyOf": [
@@ -1713,6 +1724,17 @@
         },
         "noUnreachableCode": {
           "description": "Statements that control can never reach in a PL/pgSQL function or DO block.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noUnusedFormatArguments": {
+          "description": "A format() call passes an argument that its format string never reads.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"

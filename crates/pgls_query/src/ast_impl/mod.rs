@@ -6,6 +6,7 @@ mod constraint;
 mod create_function_stmt;
 mod def_elem;
 mod do_stmt;
+mod func_call;
 mod node;
 mod object_type;
 mod plpgsql_datum;
