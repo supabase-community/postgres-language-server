@@ -1873,8 +1873,8 @@ async fn test_database_checks_report_up_when_down_repeats_the_statement(test_db:
 }
 
 /// plpgsql_check's "unreachable code" is `noUnreachableCode`'s check: one finding per case, under
-/// the rule's category, also when the last run's results are reused, and none where the
-/// configuration disables the rule. Where the rule reports the same line, plpgsql_check's finding
+/// the rule's category, also when the last run's results are reused, none where the
+/// configuration turns the rule off, and plpgsql_check's where the rule is only off by default. Where the rule reports the same line, plpgsql_check's finding
 /// is dropped. Where the rule is silent, because libpg_query can't parse the function without the
 /// catalog or because it doesn't model the case, plpgsql_check's finding stays.
 #[cfg(all(test, target_os = "linux"))]
@@ -1998,6 +1998,19 @@ $$;";
         ..Default::default()
     };
     assert_eq!(diagnostics(Some(disabled)), [vec![], vec![]]);
+
+    // Off by default, without the recommended rules, the rule doesn't run and doesn't silence
+    // plpgsql_check: its findings stay, with the rule's category.
+    let not_recommended = pgls_configuration::Rules {
+        recommended: Some(false),
+        ..Default::default()
+    };
+    let kept = vec![
+        ("lint/noUnreachableCode", "return 2;"),
+        ("lint/noUnreachableCode", "return 3;"),
+        ("lint/noUnreachableCode", "return 0;"),
+    ];
+    assert_eq!(diagnostics(Some(not_recommended)), [kept.clone(), kept]);
 }
 
 /// A statement that an edit moved into a Down section without `lintDown` isn't reported from the
