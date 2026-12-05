@@ -103,7 +103,7 @@ impl AnalysableStatement {
     }
 }
 
-#[cfg(feature = "testing")]
+#[cfg(any(test, feature = "testing"))]
 impl AnalysableStatement {
     /// The statements of the body of the function that `root` creates, whose text `sql` is at
     /// `range` in the file, like the workspace analyses them: those of a SQL body with the

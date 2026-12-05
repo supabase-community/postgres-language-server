@@ -14,10 +14,10 @@ check:
   lint/preferBigInt: 264
   lint/preferRobustStmts: 75
   lint/preferTimestamptz: 2
-  lint/requireColumnQualifier: 8
-  lint/requireFunctionSchema: 167
-  lint/requireOperatorSchema: 65
-  lint/requireRelationSchema: 6
+  lint/requireColumnQualifier: 13
+  lint/requireFunctionSchema: 177
+  lint/requireOperatorSchema: 101
+  lint/requireRelationSchema: 17
   lint/requireTableSchema: 5
   lint/requireTypeSchema: 176
   lint/runningStatementWhileHoldingAccessExclusive: 353

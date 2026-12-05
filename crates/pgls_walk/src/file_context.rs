@@ -3,7 +3,7 @@
 use std::cell::OnceCell;
 
 use pgls_catalog::{Catalog, Session};
-use pgls_query::NodeEnum;
+use pgls_query::{NodeEnum, protobuf::AlterTableType};
 use pgls_resolve::{Resolution, ResolveParams, resolve};
 use pgls_text_size::TextSize;
 
@@ -212,18 +212,26 @@ impl<'a> AnalysedFileContext<'a> {
         })
     }
 
-    /// The catalog of the file with the statements after the current one applied, which a
-    /// function sees when it is called after them. Statements of function bodies are applied
-    /// too, and the search path is that of the current statement: it may know objects that
-    /// don't exist then, which only drops findings. Computed once per section, the
-    /// first time it is needed; a later statement then sees objects that the statements
-    /// between them created too, which its catalog has as well.
+    /// The catalog of the file with the objects that the statements after the current one
+    /// create, which a function may see when it is called between them. Statements that drop
+    /// objects or columns are left out, since the function may be called before them, like a
+    /// test that drops its tables at the end. Statements of function bodies are applied too, and
+    /// the search path is that of the current statement: it may know objects that never exist
+    /// together, which only drops findings. Computed once per section, the first time it is
+    /// needed; a later statement then sees objects that the statements between them created
+    /// too, which its catalog has as well.
     ///
     /// Cost: a copy of the catalog's maps, and applying the rest of the section.
     fn later_catalog(&self) -> &Catalog {
         self.later_catalog.get_or_init(|| {
             let mut catalog = self.catalog.clone();
-            for stmt in self.later_stmts() {
+            let drops = |stmt: &NodeEnum| {
+                matches!(stmt, NodeEnum::DropStmt(_))
+                    || stmt
+                        .alter_table_commands()
+                        .any(|cmd| cmd.subtype() == AlterTableType::AtDropColumn)
+            };
+            for stmt in self.later_stmts().iter().filter(|stmt| !drops(stmt)) {
                 catalog.apply(stmt, self.session.search_path(), None);
             }
             catalog
