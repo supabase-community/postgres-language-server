@@ -1,5 +1,4 @@
 -- Values that PL/pgSQL converts to the type of their variable each time they are assigned.
--- catalog: builtin
 create function performance_casts(n int, flag boolean) returns int language plpgsql as $$
 declare
   -- expect_lint/noImplicitAssignmentCast

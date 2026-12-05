@@ -18,8 +18,8 @@ variables of `INTO` and of a `FOR` loop over a query.
 Values whose type is binary coercible to the variable's, like `varchar` to `text`, need
 no conversion, and the cast of a constant, like `x numeric := 1`, is computed once. Neither
 is reported. A conversion through text that certainly fails is reported by
-`assignmentTypeMismatch`. The rule needs the types of a database connection, so it reports
-nothing without one.
+`assignmentTypeMismatch`. The rule needs the types of a database, so it reports nothing
+without a connection.
 
 ## Examples
 
@@ -39,6 +39,22 @@ $$;
 ```
 
 ```sh
+code-block.sql:5:3 lint/noImplicitAssignmentCast ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  ! Variable n is of type integer but the value is of type bigint.
+  
+    3 │   n int;
+    4 │ begin
+  > 5 │   select count(*) into n from pg_class;
+      │   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    6 │   return n;
+    7 │ end
+  
+  i PL/pgSQL casts the value from bigint to integer each time.
+  
+  i Give the variable the type of the value, or compute the value in the type of the variable.
+  
+
 ```
 
 ### Valid
