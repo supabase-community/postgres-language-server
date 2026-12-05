@@ -36,6 +36,7 @@ check:
   lint/requireConcurrentIndexCreation: 6
   lint/requireConcurrentIndexDeletion: 3
   lint/requireFunctionSchema: 293
+  lint/requireFunctionSearchPath: 77
   lint/requireIdleInTransactionTimeout: 46
   lint/requireOperatorSchema: 385
   lint/requireRelationSchema: 33

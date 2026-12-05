@@ -17,6 +17,7 @@ mod select_stmt;
 mod star;
 mod type_cast;
 mod vacuum_stmt;
+mod variable_set_stmt;
 
 pub use alter_domain_stmt::AlterDomainKind;
 pub use alter_table_stmt::ConstraintSite;

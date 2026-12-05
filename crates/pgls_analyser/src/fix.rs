@@ -73,6 +73,16 @@ impl<'a> StatementTokens<'a> {
         Some(self.range(self.at(offset)?))
     }
 
+    /// The range of the name after the first `FUNCTION` or `PROCEDURE` keyword, e.g. `app.f` in
+    /// `CREATE FUNCTION app.f(a int)`: its tokens up to the `(` of the parameters.
+    pub fn function_name(&self) -> Option<TextRange> {
+        let keyword = self.find_any(&[Token::Function, Token::Procedure])?;
+        let open = (keyword + 1..self.tokens.len())
+            .find(|&index| self.kind(index) == Some(Token::Ascii40))?;
+        let last = open.checked_sub(1).filter(|&last| last > keyword)?;
+        Some(self.range(keyword + 1).cover(self.range(last)))
+    }
+
     /// The closing parenthesis that matches the opening one at `open`.
     pub fn closing_paren(&self, open: usize) -> Option<usize> {
         let mut depth = 0usize;
