@@ -111,10 +111,13 @@ pub(crate) fn get_statement_for_completions(
              * select 1 |select 1;
              *
              * This is however ok if the current statement is a child of the previous one,
-             * such as in CREATE FUNCTION bodies.
+             * such as in CREATE FUNCTION bodies, or inside it, such as the SQL of an EXECUTE
+             * inside its string constant.
              */
             if prev_stmt.as_ref().is_some_and(|prev| {
-                current_stmt.range().contains(position) && !current_stmt.is_embedded_in(prev)
+                current_stmt.range().contains(position)
+                    && !current_stmt.is_embedded_in(prev)
+                    && !prev.range().contains_range(current_stmt.range())
             }) {
                 return None;
             }
@@ -356,6 +359,21 @@ mod tests {
         let (stmt, _) = get_statement_for_completions(&doc, position).expect("Expected Statement");
 
         assert_eq!(doc.sql(&stmt).trim(), "select  from cool;")
+    }
+
+    #[test]
+    fn identifies_constant_dynamic_sql() {
+        let sql = format!(
+            "create function one() returns void language plpgsql as $$\nbegin\n  execute 'select {} from cool';\nend $$;",
+            QueryWithCursorPosition::cursor_marker()
+        );
+
+        let (doc, position) = get_doc_and_pos(&sql);
+
+        let (stmt, _) = get_statement_for_completions(&doc, position).expect("Expected Statement");
+
+        assert!(stmt.is_plpgsql());
+        assert_eq!(doc.sql(&stmt), "select  from cool");
     }
 
     #[test]
