@@ -32,7 +32,8 @@ use pgls_query::protobuf::{
 use pgls_text_size::{TextRange, TextSize};
 
 use crate::function_body::{
-    EmbeddedKind, EmbeddedStatement, Escape, Language, OffsetMap, StringBody, string_body, tokens,
+    EmbeddedKind, EmbeddedStatement, Escape, Language, OffsetMap, StringBody, string_body,
+    string_constant, tokens,
 };
 
 /// How many steps [`PlpgsqlBody::locate`] takes: about four per statement and one per
@@ -82,19 +83,28 @@ pub struct PlpgsqlLocations<'f> {
 
 impl<'f> PlpgsqlLocations<'f> {
     /// The statements and expressions that were found, of the statements and of the variables'
-    /// defaults, in source order, each with its expression.
+    /// defaults, and the statements of constant dynamic SQL, in source order, each with its
+    /// expression: for dynamic SQL, the query of its statement.
     pub fn into_embedded(self) -> Vec<(&'f PLpgSqlExpr, EmbeddedStatement)> {
-        let statements = self
-            .statements
-            .into_iter()
-            .flat_map(|stmt| stmt.expressions);
+        let statements = self.statements.into_iter().flat_map(|stmt| {
+            let dynamic = stmt.stmt.dynamic_query().map(|query| {
+                stmt.dynamic_sql
+                    .into_iter()
+                    .map(move |statement| (query, statement))
+            });
+            stmt.expressions
+                .into_iter()
+                .filter_map(|expression| Some((expression.expr, expression.statement?)))
+                .chain(dynamic.into_iter().flatten())
+        });
         let variables = self
             .variables
             .into_iter()
             .flat_map(|variable| variable.expressions);
         let mut embedded: Vec<_> = statements
-            .chain(variables)
-            .filter_map(|expression| Some((expression.expr, expression.statement?)))
+            .chain(
+                variables.filter_map(|expression| Some((expression.expr, expression.statement?))),
+            )
             .collect();
         embedded.sort_by_key(|(_, stmt)| (stmt.range.start(), stmt.range.end()));
         embedded
@@ -110,6 +120,10 @@ pub struct StatementLocation<'f> {
     pub range: Option<TextRange>,
     /// The expressions of [`PLpgSqlStmt::expressions`], in source order.
     pub expressions: Vec<ExpressionLocation<'f>>,
+    /// The statements of the SQL that the statement runs, if it runs dynamic SQL whose query is
+    /// a single string constant, see [`PLpgSqlStmt::dynamic_query`]: inside the constant, split
+    /// like Postgres splits it, see [`EmbeddedKind::PlpgsqlDynamicStatement`].
+    pub dynamic_sql: Vec<EmbeddedStatement>,
 }
 
 impl StatementLocation<'_> {
@@ -455,6 +469,7 @@ impl<'a> PlpgsqlBody<'a> {
                         stmt,
                         range: None,
                         expressions: Vec::new(),
+                        dynamic_sql: Vec::new(),
                     });
                     starts.push(None);
                     stack.extend(Self::steps(stmt, index).into_iter().rev());
@@ -494,10 +509,19 @@ impl<'a> PlpgsqlBody<'a> {
                     let found = self.line(lineno).and_then(|line| {
                         self.find(&expr.query, line.start().max(cursor), line.end())
                     });
+                    let location = statements.get_mut(index);
                     let statement = found.map(|found| {
                         cursor = found.range.end();
                         if let Some(start @ None) = starts.get_mut(index) {
                             *start = Some(found.range.start());
+                        }
+                        if let Some(location) = location.filter(|location| {
+                            location
+                                .stmt
+                                .dynamic_query()
+                                .is_some_and(|query| std::ptr::eq(query, expr))
+                        }) {
+                            location.dynamic_sql = self.dynamic_sql(expr, &found);
                         }
                         self.expression(expr, found)
                     });
@@ -980,6 +1004,58 @@ impl<'a> PlpgsqlBody<'a> {
         }
     }
 
+    /// The statements of the SQL that `query`, the query of a statement that runs dynamic SQL,
+    /// `found` in the statement, stands for, if it is a single string constant, see
+    /// [`EmbeddedKind::PlpgsqlDynamicStatement`]. The offsets map through the escapes of the
+    /// constant and those of the body.
+    ///
+    /// Cost: a scan and a parse of the query, and a parse of its SQL.
+    fn dynamic_sql(&self, query: &PLpgSqlExpr, found: &Found) -> Vec<EmbeddedStatement> {
+        let Some(value) = query.string_constant() else {
+            return Vec::new();
+        };
+        let first = self.token_index(found.range.start());
+        let last = self.token_index(found.range.end());
+        let tokens: Vec<usize> = (first..last).filter(|&i| !self.is_comment(i)).collect();
+        let (string, unicode_escape) = match tokens.as_slice() {
+            [string] => (*string, None),
+            // `U&'...' UESCAPE '!'`.
+            [string, rest @ ..] => {
+                let escape = pgls_query::Identifier::unicode_escape(rest.iter().map(|&i| {
+                    let kind = self.tokens.get(i).map_or(Token::Nul, |token| token.kind);
+                    (kind, self.text(i))
+                }));
+                (*string, escape.and_then(|escape| u8::try_from(escape).ok()))
+            }
+            [] => return Vec::new(),
+        };
+        let Some(token) = self.tokens.get(string) else {
+            return Vec::new();
+        };
+        let unicode_escape = match token.kind {
+            Token::Usconst => Some(unicode_escape.unwrap_or(b'\\')),
+            _ => None,
+        };
+        let Some(constant) = string_constant(&value, token.range, &self.value, unicode_escape)
+        else {
+            return Vec::new();
+        };
+        constant
+            .statement_ranges()
+            .into_iter()
+            .map(|range| {
+                let found = Found {
+                    range: constant.offsets.range_to_source(range) + constant.range.start(),
+                    replaced: constant.offsets.slice(range).escapes().to_vec(),
+                };
+                let sql = value
+                    .get(std::ops::Range::<usize>::from(range))
+                    .unwrap_or_default();
+                self.embedded(sql, found, EmbeddedKind::PlpgsqlDynamicStatement)
+            })
+            .collect()
+    }
+
     /// The expression `found` in the statement.
     fn embedded(&self, query: &str, found: Found, kind: EmbeddedKind) -> EmbeddedStatement {
         let offsets = self.offsets.slice_replaced(found.range, &found.replaced);
@@ -1271,6 +1347,69 @@ end $$";
         assert_eq!(
             expressions(sql)[1],
             ("select 1 from t".into(), "select 1 from t".into())
+        );
+    }
+
+    /// The SQL of each statement of constant dynamic SQL, and its text in `sql`.
+    fn dynamic_sql(sql: &str) -> Vec<(String, String)> {
+        let (body, function) = parse(sql);
+        body.locate(&function)
+            .statements
+            .into_iter()
+            .flat_map(|stmt| stmt.dynamic_sql)
+            .map(|stmt| {
+                assert_eq!(
+                    stmt.kind,
+                    crate::function_body::EmbeddedKind::PlpgsqlDynamicStatement
+                );
+                (stmt.sql, sql[stmt.range].to_owned())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn locates_constant_dynamic_sql() {
+        let sql = r"create function f(n int) returns setof int language plpgsql as $f$
+declare r record; c refcursor;
+begin
+  execute 'select 1; select ''a''' using n;
+  for r in execute E'select \'b\\\'' loop end loop;
+  return query execute $q$select 'c'$q$;
+  open c for execute U&'select !0064' uescape '!';
+  execute 'select '
+    'e' -- continued
+    'f';
+  execute 'select ' || n;
+  execute format('select %s', n);
+end $f$";
+        assert_eq!(
+            dynamic_sql(sql),
+            [
+                ("select 1;".into(), "select 1;".into()),
+                ("select 'a'".into(), "select ''a''".into()),
+                (r"select 'b\'".into(), r"select \'b\\\'".into()),
+                ("select 'c'".into(), "select 'c'".into()),
+                ("select d".into(), "select !0064".into()),
+                (
+                    "select ef".into(),
+                    "select '\n    'e' -- continued\n    'f".into()
+                ),
+            ]
+        );
+
+        // The quotes of the constant are doubled again in a quoted body.
+        let sql = "create function f() returns void language plpgsql as 'begin execute ''select ''''a'''', b''; end'";
+        assert_eq!(
+            dynamic_sql(sql),
+            [("select 'a', b".into(), "select ''''a'''', b".into())]
+        );
+        let (body, function) = parse(sql);
+        let locations = body.locate(&function);
+        let stmt = &locations.statements[0].dynamic_sql[0];
+        let b = TextSize::of("select 'a', ");
+        assert_eq!(
+            &sql[stmt.range][usize::from(stmt.offsets.to_source(b))..],
+            "b"
         );
     }
 

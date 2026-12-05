@@ -18,7 +18,10 @@ use pgls_query::protobuf::{
     p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
 };
 use pgls_query::{Identifier, NodeEnum, QualifiedName};
-use pgls_query_ext::{function_body::EmbeddedStatement, plpgsql_body::PlpgsqlBody};
+use pgls_query_ext::{
+    function_body::{EmbeddedKind, EmbeddedStatement},
+    plpgsql_body::PlpgsqlBody,
+};
 use rustc_hash::FxHashMap;
 
 use crate::{FunctionContext, FunctionParam};
@@ -123,6 +126,25 @@ pub(crate) enum PlpgsqlName {
 }
 
 impl PlpgsqlScope {
+    /// The scope of the dynamic SQL of a PL/pgSQL function, like `select 1` in
+    /// `EXECUTE 'select 1'`, which Postgres parses when the statement runs, without the names of
+    /// the function ([`exec_dynquery_with_params`]).
+    ///
+    /// [`exec_dynquery_with_params`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L8959
+    fn without_names() -> Self {
+        Self {
+            names: Arc::new(PlpgsqlNames {
+                variables: Vec::new(),
+                blocks: Vec::new(),
+                aliases: Some(Vec::new()),
+                variable_conflict: VariableConflict::Error,
+                dml_trigger: false,
+            }),
+            block: 0,
+            declared_before: 0,
+        }
+    }
+
     /// The blocks around the expression, innermost first.
     fn blocks(&self) -> impl Iterator<Item = &Block> {
         let blocks = &self.names.blocks;
@@ -243,7 +265,9 @@ impl FunctionContext {
     /// whose compiled body is `function`, where [`PlpgsqlBody::locate`] found them, in source
     /// order, each with the names in scope at it, see [`Self::plpgsql`]. Expressions that aren't
     /// statements are `SELECT`s of their value, see [`EmbeddedStatement::into_select`]. The
-    /// context is `None` where [`Self::plpgsql`] can't read the function.
+    /// statements of constant dynamic SQL see none of the function's names or parameters, see
+    /// [`EmbeddedKind::PlpgsqlDynamicStatement`]. The context is `None` where [`Self::plpgsql`]
+    /// can't read the function.
     ///
     /// Cost: O(body) to locate the expressions, and [`Self::plpgsql`].
     pub fn plpgsql_statements(
@@ -260,10 +284,21 @@ impl FunctionContext {
                 .into_iter()
                 .map(|(expr, context)| (std::ptr::from_ref(expr), context))
                 .collect();
+        let dynamic = contexts.values().next().map(|context| FunctionContext {
+            function_name: context.function_name.clone(),
+            params: Vec::new(),
+            plpgsql: Some(PlpgsqlScope::without_names()),
+        });
         body.locate(function)
             .into_embedded()
             .into_iter()
-            .map(|(expr, embedded)| (embedded, contexts.remove(&std::ptr::from_ref(expr))))
+            .map(|(expr, embedded)| {
+                let context = match embedded.kind {
+                    EmbeddedKind::PlpgsqlDynamicStatement => dynamic.clone(),
+                    _ => contexts.remove(&std::ptr::from_ref(expr)),
+                };
+                (embedded, context)
+            })
             .collect()
     }
 

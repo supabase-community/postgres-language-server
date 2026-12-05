@@ -17,8 +17,8 @@ check:
   lint/preferTimestamptz: 2
   lint/requireColumnQualifier: 13
   lint/requireFunctionSchema: 177
-  lint/requireOperatorSchema: 101
-  lint/requireRelationSchema: 17
+  lint/requireOperatorSchema: 102
+  lint/requireRelationSchema: 18
   lint/requireTableSchema: 5
   lint/requireTypeSchema: 176
   lint/runningStatementWhileHoldingAccessExclusive: 353
