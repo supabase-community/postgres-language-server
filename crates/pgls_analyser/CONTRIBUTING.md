@@ -285,9 +285,13 @@ adds, and plpgsql_check's pragmas (`PLpgSqlStmt::is_plpgsql_check_pragma`).
 A rule ported from plpgsql_check has `sources: &[RuleSource::PlpgsqlCheck("<id>")]`, the id of
 its row in the port catalogue. Every port PR also adds the plpgsql_check message templates of its
 check to the map in `PlPgSqlCheckIssue::rule` (`crates/pgls_plpgsql_check`), so that the database
-check and the rule are one switch: the database check drops those messages for functions
-libpg_query parses, which the rule covers, and elsewhere gives them the rule's category, so that
-the rule's suppressions apply and they are only reported where the rule is enabled for the file.
+check and the rule are one switch. Those plpgsql_check findings get the rule's category, so the
+rule's suppressions apply to them. The workspace reports them only where the rule is enabled for
+the file, and drops one where the rule reported a finding in the same function on the same line of
+the body (`DocumentAnalysis::reports_database_diagnostic`). Where the rule stays silent, like on a
+case it doesn't model or a body libpg_query can't parse, plpgsql_check's finding is kept, so a rule
+needn't cover every case of the check: report at the line plpgsql_check reports, and skip the
+cases you can't decide.
 
 Write the messages, docs and specs yourself; if you copy text or tests from plpgsql_check, vendor
 its MIT notice like `crates/pgls_pglinter/vendor`. Add the rule to `PLPGSQL_FUNCTION_RULES` in
