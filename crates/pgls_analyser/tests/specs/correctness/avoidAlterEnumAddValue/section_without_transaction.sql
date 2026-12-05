@@ -1,3 +1,4 @@
+-- catalog: none
 -- section: up transaction:false
 ALTER TYPE status ADD VALUE 'archived';
 
