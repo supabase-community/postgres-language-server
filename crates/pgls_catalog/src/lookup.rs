@@ -354,6 +354,8 @@ pub struct OperatorInfo {
     pub left: Option<TypeId>,
     pub right: Option<TypeId>,
     pub result: Option<TypeId>,
+    /// The volatility of the operator's function. `None` when unknown.
+    pub volatility: Option<Behavior>,
 }
 
 /// A cast implementation from pg_cast.
