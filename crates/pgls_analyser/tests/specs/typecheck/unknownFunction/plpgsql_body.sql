@@ -9,7 +9,7 @@ begin
     return;
   end if;
   -- expect_lint/unknownFunction
-  if not is_negatif(amount) then
+  if not is_negatif(amount, 0) then
     raise exception 'invalid amount';
   end if;
 end $$;

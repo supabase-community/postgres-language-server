@@ -25,7 +25,7 @@
 
 use pgls_query::NodeEnum;
 use pgls_query::protobuf::{
-    DefElem, PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, Token, p_lpg_sql_datum,
+    PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, Token, p_lpg_sql_datum,
     p_lpg_sql_stmt::Node,
 };
 use pgls_query::{CASE_VARIABLE_PREFIX, Identifier};
@@ -187,29 +187,17 @@ impl<'a> PlpgsqlBody<'a> {
     /// `stmt` is. `sql` is the text of `stmt`. `None` for other statements, and if the body can't
     /// be found in `sql` or scanned, like a string with an invalid escape.
     pub fn of(stmt: &NodeEnum, sql: &'a str) -> Option<Self> {
+        if Language::of_statement(stmt) != Some(Language::PlPgSql) {
+            return None;
+        }
+        let tokens = tokens(sql)?;
         let body = match stmt {
-            NodeEnum::CreateFunctionStmt(create_fn) => {
-                if Language::of(create_fn) != Some(Language::PlPgSql) {
-                    return None;
-                }
-                string_body(create_fn, &tokens(sql)?, sql)?
-            }
-            NodeEnum::DoStmt(do_stmt) => {
-                let option = |name: &str| {
-                    DefElem::find(&do_stmt.args, name)
-                        .and_then(|option| option.arg.as_deref()?.string_value())
-                };
-                // `DO` defaults to PL/pgSQL. Like `CREATE FUNCTION`, Postgres looks the name up
-                // as the grammar left it.
-                if option("language").is_some_and(|language| language != "plpgsql") {
-                    return None;
-                }
-                let value = option("as")?;
-                // The language can be a string constant too, which can't be the body.
-                let tokens = tokens(sql)?;
+            NodeEnum::CreateFunctionStmt(create_fn) => string_body(create_fn, &tokens, sql)?,
+            _ => {
+                let value = stmt.string_body()?;
+                // The language of a `DO` can be a string constant too, which can't be the body.
                 (0..tokens.len()).find_map(|i| StringBody::at(value, &tokens, i, sql))?
             }
-            _ => return None,
         };
         let StringBody {
             value,
@@ -667,13 +655,13 @@ impl<'a> PlpgsqlBody<'a> {
 
     /// Where `datum` is declared, by its name on its line, and its expressions after the name.
     fn variable<'f>(&self, datum: &'f PLpgSqlDatum) -> VariableLocation<'f> {
-        let (refname, lineno) = match &datum.node {
-            Some(p_lpg_sql_datum::Node::Var(var)) => (var.refname.as_str(), var.lineno),
-            Some(p_lpg_sql_datum::Node::Row(row)) => (row.refname.as_str(), row.lineno),
-            Some(p_lpg_sql_datum::Node::Rec(rec)) => (rec.refname.as_str(), rec.lineno),
-            Some(p_lpg_sql_datum::Node::Recfield(_)) | None => ("", 0),
+        let refname = match &datum.node {
+            Some(p_lpg_sql_datum::Node::Var(var)) => var.refname.as_str(),
+            Some(p_lpg_sql_datum::Node::Row(row)) => row.refname.as_str(),
+            Some(p_lpg_sql_datum::Node::Rec(rec)) => rec.refname.as_str(),
+            Some(p_lpg_sql_datum::Node::Recfield(_)) | None => "",
         };
-        let line = self.line(lineno);
+        let line = datum.lineno().and_then(|lineno| self.line(lineno));
         let name = line.and_then(|line| {
             let first = self.token_index(line.start());
             let last = self.token_index(line.end());
@@ -1109,7 +1097,10 @@ end $$";
         let source = &sql[assignment.range];
         // `SELECT ` stands for the target and the `:=`, the value maps to itself.
         let value = TextSize::of("SELECT  ");
-        assert_eq!(&source[usize::from(assignment.offsets.to_source(value))..], "x * 2");
+        assert_eq!(
+            &source[usize::from(assignment.offsets.to_source(value))..],
+            "x * 2"
+        );
         assert_eq!(assignment.offsets.to_source(TextSize::from(3)), 0.into());
         assert_eq!(
             assignment.offsets.to_statement(TextSize::of("x := x")),

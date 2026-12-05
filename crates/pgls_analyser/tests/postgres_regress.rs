@@ -42,9 +42,23 @@ use pgls_query::{Node, NodeEnum, protobuf};
 use pgls_text_size::{TextRange, TextSize};
 use rayon::prelude::*;
 
-/// Findings on statements Postgres accepted only because an earlier statement of the file failed.
-/// The linter assumes every statement succeeds, like a migration that stops at the first error.
+/// Findings on statements Postgres accepted only because an earlier statement of the file failed,
+/// or in PL/pgSQL bodies, which Postgres checks only when the function runs, on errors that the
+/// test expects then. The linter assumes every statement succeeds, like a migration that stops at
+/// the first error.
 const KNOWN_ARTEFACTS: &[(&str, &str, &str)] = &[
+    (
+        "triggers",
+        "argstr := argstr || TG_argv[i]",
+        "`ALTER TABLE main_table DROP COLUMN b` is rolled back, so the trigger function of \
+         `main_view` still finds `b`",
+    ),
+    (
+        "plpgsql",
+        "create function excpt_test",
+        "`excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in \
+         exception handlers, which Postgres checks when they run",
+    ),
     (
         "transactions",
         "writetest",

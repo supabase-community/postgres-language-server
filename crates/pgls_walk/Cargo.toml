@@ -21,7 +21,6 @@ tracing         = { workspace = true }
 
 [dev-dependencies]
 pgls_statement_splitter = { workspace = true }
-pgls_walk               = { workspace = true, features = ["testing"] }
 
 [features]
 # `AnalysableStatement::function_body`, the statements of function bodies as the workspace
