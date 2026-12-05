@@ -12,7 +12,8 @@ use pgls_fs::PgLSPath;
 use pgls_resolve::{ColumnSource, Reference};
 use pgls_text_size::{TextRange, TextSize};
 use pgls_walk::{
-    AnalysableStatement, AnalysedFileContext, ResolveOptions, STOP_CHECK_INTERVAL, Unit, WalkParams,
+    AnalysableStatement, AnalysedFileContext, CollectReferences, ResolveOptions,
+    STOP_CHECK_INTERVAL, Unit, WalkParams,
 };
 
 use super::{
@@ -167,7 +168,7 @@ impl WorkspaceServer {
                 checkpoints: &checkpoints,
                 // The references of the statements, which the editor features read.
                 resolve: ResolveOptions {
-                    collect_references: true,
+                    collect_references: CollectReferences::All,
                     collect_lookups: false,
                 },
                 should_stop: &should_stop,

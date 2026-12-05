@@ -268,6 +268,9 @@ in the same registry, configuration and walk as the other rules. `ctx.stmt()` is
   it, and the statement before it in its list, plus whether control falls off the end.
 - `expressions()`: the names in scope at each expression (`FunctionContext::plpgsql`), to resolve
   it.
+- `body_statements()`: the statements and expressions of the body as the analyser lints them,
+  already parsed. Read their trees instead of parsing the expressions again; one that is missing
+  (not found, or doesn't parse) makes the count differ from `function().expressions()`.
 
 The analyses are computed on first use and shared by the rules, nothing when no such rule is
 enabled. A shared analysis is a type in `pgls_query_ext` next to `plpgsql_flow.rs`, indexed by

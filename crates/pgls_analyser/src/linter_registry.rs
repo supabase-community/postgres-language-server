@@ -63,8 +63,8 @@ pub struct RegistryLinterRule {
     pub name: &'static str,
     /// Whether the rule reads the names looked up through the search path.
     pub reads_lookups: bool,
-    /// Whether the rule reads the names that resolve to exactly one object.
-    pub reads_references: bool,
+    /// Of which statements the rule reads the names that resolve to exactly one object.
+    pub reads_references: crate::CollectReferences,
     /// See [`LinterRule::REPORTS_DATABASE_ERROR`].
     pub reports_database_error: bool,
     /// See [`LinterRule::SCOPE`].

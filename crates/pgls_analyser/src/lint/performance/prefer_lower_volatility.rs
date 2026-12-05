@@ -8,7 +8,6 @@ use pgls_query::protobuf::{
     CreateFunctionStmt, DefElem, PLpgSqlGetdiagKind, PLpgSqlStmt, p_lpg_sql_stmt::Node,
 };
 use pgls_query::{NodeEnum, QualifiedName};
-use pgls_query_ext::plpgsql_body::ExpressionLocation;
 use pgls_resolve::contains_volatile_functions;
 use pgls_text_size::{TextRange, TextSize};
 
@@ -83,44 +82,40 @@ impl LinterRule for PreferLowerVolatility {
         let Some(plpgsql) = ctx.plpgsql() else {
             return Vec::new();
         };
-        let Some(locations) = plpgsql.locations() else {
+        let function = plpgsql.function();
+        if !function.statements().all(Self::is_stable_statement) {
             return Vec::new();
-        };
+        }
+        // The queries and expressions of the body, as the analyser parsed them for the rules
+        // that run on each. One of them that wasn't found or doesn't parse is unknown.
+        let body: Vec<_> = plpgsql
+            .body_statements()
+            .iter()
+            .filter(|stmt| stmt.is_plpgsql())
+            .collect();
+        if body.len() != function.expressions().count() {
+            return Vec::new();
+        }
         let search_path = ctx.session().search_path();
-        let is_stable = |expressions: &[ExpressionLocation<'_>]| {
-            expressions.iter().all(|expression| {
-                let Some(statement) = &expression.statement else {
-                    return false;
-                };
-                let Some(root) = pgls_query::parse(&statement.sql)
-                    .ok()
-                    .and_then(|parsed| parsed.into_root())
-                else {
-                    return false;
-                };
-                contains_volatile_functions(&root, ctx.catalog(), search_path)
-                    == Decision::Known(false)
-            })
-        };
-        let statements_are_stable = locations.statements.iter().all(|location| {
+        let is_stable = body.iter().all(|stmt| match &*stmt.root {
             // plpgsql_check's pragmas change nothing.
-            location.stmt.is_plpgsql_check_pragma()
-                || (Self::is_stable_statement(location.stmt)
-                    && location.expressions.len() == location.stmt.expressions().len()
-                    && is_stable(&location.expressions))
+            NodeEnum::SelectStmt(select) if select.is_plpgsql_check_pragma(true) => true,
+            root => {
+                contains_volatile_functions(root, ctx.catalog(), search_path)
+                    == Decision::Known(false)
+            }
         });
-        let variables_are_stable = locations.variables.iter().all(|location| {
-            location.expressions.len() == location.datum.expressions().len()
-                && is_stable(&location.expressions)
-        });
-        if !statements_are_stable || !variables_are_stable {
+        if !is_stable {
             return Vec::new();
         }
 
         let function_name = QualifiedName::of(&create.funcname)
             .map(|name| name.name)
             .unwrap_or_default();
-        let span = Self::volatile_option_range(create, ctx.sql()).or_else(|| plpgsql.body_range());
+        // Where the volatility is declared or would be, which costs no scan of the body.
+        let span = Self::option_keyword_range(create, ctx.sql(), "volatility", "volatile")
+            .or_else(|| Self::option_keyword_range(create, ctx.sql(), "language", "language"))
+            .or_else(|| plpgsql.body_range());
         vec![
             LinterDiagnostic::new(
                 rule_category!(),
@@ -153,7 +148,8 @@ impl PreferLowerVolatility {
     }
 
     /// Whether the statement itself, without its expressions, could run in a `STABLE` function:
-    /// not dynamic SQL, transaction control, a notice or a read of the call stack.
+    /// not dynamic SQL, transaction control, a procedure call, a notice or a read of the call
+    /// stack.
     fn is_stable_statement(stmt: &PLpgSqlStmt) -> bool {
         if stmt.dynamic_query().is_some() {
             return false;
@@ -174,13 +170,43 @@ impl PreferLowerVolatility {
         }
     }
 
-    /// Where the `VOLATILE` of the function is, if it declares it.
-    fn volatile_option_range(create: &CreateFunctionStmt, sql: Option<&str>) -> Option<TextRange> {
-        let option = DefElem::find(&create.options, "volatility")?;
+    /// Where the keyword of the option `name` of the function is, like the `VOLATILE` of
+    /// `volatility` or the `LANGUAGE` of `language`, if the function has the option and the
+    /// keyword is at its location.
+    fn option_keyword_range(
+        create: &CreateFunctionStmt,
+        sql: Option<&str>,
+        name: &str,
+        keyword: &str,
+    ) -> Option<TextRange> {
+        let option = DefElem::find(&create.options, name)?;
         let start = TextSize::from(u32::try_from(option.location).ok()?);
-        let range = TextRange::at(start, TextSize::of("volatile"));
+        let range = TextRange::at(start, TextSize::of(keyword));
         sql?.get(std::ops::Range::<usize>::from(range))?
-            .eq_ignore_ascii_case("volatile")
+            .eq_ignore_ascii_case(keyword)
             .then_some(range)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn spans(sql: &str) -> Vec<String> {
+        crate::spanned_texts_with_bodies("performance", "preferLowerVolatility", sql)
+    }
+
+    /// The finding is where the function declares its volatility, or where it would.
+    #[test]
+    fn points_at_the_volatility_or_the_language() {
+        assert_eq!(
+            spans(
+                "create function one() returns int Volatile language plpgsql as $$
+                begin return 1; end $$"
+            ),
+            ["Volatile"]
+        );
+        assert_eq!(
+            spans("create function one() returns int LANGUAGE plpgsql as 'begin return 1; end'"),
+            ["LANGUAGE"]
+        );
     }
 }

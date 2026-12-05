@@ -38,19 +38,15 @@ $$;
 ```
 
 ```sh
-code-block.sql:2:70 lint/preferLowerVolatility ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+code-block.sql:2:48 lint/preferLowerVolatility ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
   i first_user_name only reads the database and calls nothing volatile, so it could be STABLE.
   
     1 │ create table users (id int, name text);
   > 2 │ create function first_user_name() returns text language plpgsql as $$
-      │                                                                      
-  > 3 │ begin
-  > 4 │   return (select name from users order by id limit 1);
-  > 5 │ end
-  > 6 │ $$;
-      │ 
-    7 │ 
+      │                                                ^^^^^^^^
+    3 │ begin
+    4 │   return (select name from users order by id limit 1);
   
   i Postgres calls a VOLATILE function for every row, and never to compute the value of an index scan.
   
