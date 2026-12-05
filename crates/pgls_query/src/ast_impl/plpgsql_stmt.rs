@@ -158,6 +158,38 @@ impl PLpgSqlStmt {
         }
     }
 
+    /// The variables that the statement assigns, as indices into
+    /// [`PLpgSqlFunction::datums`](crate::protobuf::PLpgSqlFunction::datums): the target of an
+    /// assignment, of `INTO` and of `FETCH`, the variable of a `FOR` or `FOREACH` loop, the
+    /// targets of `GET DIAGNOSTICS`, the cursor variable of `OPEN`, and the row of the variables
+    /// that `CALL` passes to `OUT` parameters. A target may be a row of variables, like that of
+    /// `INTO a, b`, or a field of a record.
+    pub fn targets(&self) -> Vec<usize> {
+        let Some(node) = &self.node else {
+            return Vec::new();
+        };
+        // libpg_query writes -1 for a target that the statement doesn't have, like the `INTO` of a
+        // statement without one.
+        let dnos = match node {
+            Node::StmtAssign(stmt) => vec![stmt.varno],
+            Node::StmtFori(stmt) => vec![stmt.var_dno],
+            Node::StmtFors(stmt) => vec![stmt.var_dno],
+            Node::StmtForc(stmt) => vec![stmt.var_dno],
+            Node::StmtDynfors(stmt) => vec![stmt.var_dno],
+            Node::StmtForeachA(stmt) => vec![stmt.varno],
+            Node::StmtExecsql(stmt) => vec![stmt.target_dno],
+            Node::StmtDynexecute(stmt) => vec![stmt.target_dno],
+            Node::StmtFetch(stmt) => vec![stmt.target_dno],
+            Node::StmtCall(stmt) => vec![stmt.target_dno],
+            Node::StmtOpen(stmt) => vec![stmt.curvar],
+            Node::StmtGetdiag(stmt) => stmt.diag_items.iter().map(|item| item.target).collect(),
+            _ => Vec::new(),
+        };
+        dnos.into_iter()
+            .filter_map(|dno| usize::try_from(dno).ok())
+            .collect()
+    }
+
     /// Whether the statement is a `PERFORM` of a pragma of the plpgsql_check extension, like
     /// `PERFORM plpgsql_check_pragma('disable:check')` or `PERFORM 'PRAGMA:disable:check'`, see
     /// [`SelectStmt::is_plpgsql_check_pragma`](crate::protobuf::SelectStmt::is_plpgsql_check_pragma).

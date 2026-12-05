@@ -24,6 +24,7 @@ Code that fails at runtime for reasons other than names or types.
 | [banUncommittedTransaction](./rules/ban-uncommitted-transaction.md) ✅ 🛠 🔧 | A transaction is started but never committed or rolled back. | [squawk/ban-uncommitted-transaction](https://squawkhq.com/docs/ban-uncommitted-transaction) |
 | [identifierTooLong](./rules/identifier-too-long.md) ✅ 🔧 | Identifiers longer than 63 bytes are silently truncated. | [squawk/identifier-too-long](https://squawkhq.com/docs/identifier-too-long) |
 | [invalidDropTypeSignature](./rules/invalid-drop-type-signature.md) ✅ | `DROP TYPE` and `DROP DOMAIN` don't take a parameter list. |  |
+| [noUnassignedRecord](./rules/no-unassigned-record.md) ✅ | A `record` variable of a PL/pgSQL function or `DO` block whose fields are used, but that is never assigned. | [plpgsql_check/record-not-assigned](https://github.com/okbob/plpgsql_check) |
 | [noUnreachableCode](./rules/no-unreachable-code.md) ✅ | Statements that control can never reach in a PL/pgSQL function or `DO` block. | [plpgsql_check/unreachable-code](https://github.com/okbob/plpgsql_check) |
 | [transactionNesting](./rules/transaction-nesting.md) | Detects problematic transaction nesting that could lead to unexpected behavior. | [squawk/transaction-nesting](https://squawkhq.com/docs/transaction-nesting) |
 
@@ -147,13 +148,15 @@ Code that fails at runtime because of names or types.
 | [generatedColumnAssignment](./rules/generated-column-assignment.md) ✅ 🔌 | An `INSERT` or `UPDATE` assigns a value to a generated column or a `GENERATED ALWAYS` identity column. |  |
 | [insertColumnMismatch](./rules/insert-column-mismatch.md) ✅ 🔌 | An `INSERT` has a different number of target columns than values. |  |
 | [intoTargetMismatch](./rules/into-target-mismatch.md) 🔌 | A query of a PL/pgSQL function or `DO` block returns more or fewer columns than the variables it is assigned to. | [plpgsql_check/into-target-count](https://github.com/okbob/plpgsql_check) |
+| [invalidCallArgument](./rules/invalid-call-argument.md) ✅ 🔌 | A `CALL` in a PL/pgSQL function or `DO` block passes something other than a variable to an output parameter of the procedure. | [plpgsql_check/call-out-not-writable](https://github.com/okbob/plpgsql_check) |
 | [invalidCast](./rules/invalid-cast.md) ✅ 🔌 | An explicit cast is not permitted between the source and target types. |  |
 | [invalidMerge](./rules/invalid-merge.md) ✅ 🔌 | A `MERGE`, or `merge_action()`, that Postgres rejects. |  |
 | [invalidSelectInto](./rules/invalid-select-into.md) ✅ 🔌 | A `SELECT ... INTO` that Postgres rejects. |  |
 | [missingFromClauseEntry](./rules/missing-from-clause-entry.md) ✅ 🔌 | A column is qualified with a name that is not in the `FROM` clause. |  |
 | [operatorTypeMismatch](./rules/operator-type-mismatch.md) ✅ 🔌 | An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates. |  |
 | [plpgsqlReturnTypeMismatch](./rules/plpgsql-return-type-mismatch.md) ✅ 🔌 | A PL/pgSQL function returns a row that doesn't match its declared result. | [plpgsql_check/return-composite-mismatch](https://github.com/okbob/plpgsql_check), [plpgsql_check/return-query-structure](https://github.com/okbob/plpgsql_check), [plpgsql_check/return-next-type](https://github.com/okbob/plpgsql_check) |
-| [unknownColumn](./rules/unknown-column.md) ✅ 🔌 | A column does not exist on the relation or record it is taken from. |  |
+| [plpgsqlTypeMismatch](./rules/plpgsql-type-mismatch.md) ✅ 🔌 | A `FOREACH` loop of a PL/pgSQL function or `DO` block over a value that isn't an array, or with a loop variable that doesn't match its `SLICE`. | [plpgsql_check/foreach-not-array](https://github.com/okbob/plpgsql_check) |
+| [unknownColumn](./rules/unknown-column.md) ✅ 🔌 | A column does not exist on the relation or record it is taken from. | [plpgsql_check/record-no-field](https://github.com/okbob/plpgsql_check) |
 | [unknownFunction](./rules/unknown-function.md) ✅ 🔌 | No function with this name accepts this number of arguments. |  |
 | [unknownRelation](./rules/unknown-relation.md) ✅ 🔌 | A table, view, or materialized view does not exist. |  |
 | [unknownSchema](./rules/unknown-schema.md) ✅ 🔌 | A schema does not exist. |  |

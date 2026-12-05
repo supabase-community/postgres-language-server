@@ -473,16 +473,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
         file_context: &AnalysedFileContext,
     ) -> Option<&ResolvedExpression> {
         let expressions = self.expressions();
-        let index = *self
-            .expression_indices
-            .get_or_init(|| {
-                expressions
-                    .iter()
-                    .enumerate()
-                    .map(|(index, (expr, _))| (std::ptr::from_ref(*expr), index))
-                    .collect()
-            })
-            .get(&std::ptr::from_ref(expr))?;
+        let index = self.expression_index(expr)?;
         self.resolved
             .get_or_init(|| expressions.iter().map(|_| OnceCell::new()).collect())
             .get(index)?
@@ -502,6 +493,26 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                 Some(ResolvedExpression { statement, output })
             })
             .as_ref()
+    }
+
+    /// The names in scope at `expr`, an expression of the function, see [`Self::expressions`].
+    pub fn scope(&self, expr: &PLpgSqlExpr) -> Option<&FunctionContext> {
+        let index = self.expression_index(expr)?;
+        self.expressions().get(index).map(|(_, scope)| scope)
+    }
+
+    /// The index of `expr` in [`Self::expressions`].
+    fn expression_index(&self, expr: &PLpgSqlExpr) -> Option<usize> {
+        self.expression_indices
+            .get_or_init(|| {
+                self.expressions()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (expr, _))| (std::ptr::from_ref(*expr), index))
+                    .collect()
+            })
+            .get(&std::ptr::from_ref(expr))
+            .copied()
     }
 
     /// The statements that assign the rows of a query to a list of variables: `INTO` of a SQL
