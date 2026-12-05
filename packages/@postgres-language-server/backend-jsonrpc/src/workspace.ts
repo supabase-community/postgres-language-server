@@ -384,6 +384,10 @@ export interface CheckDatabaseConnectionResult {
    * Why the configured databases cannot be used, one message per database that can't.
    */
   errors: string[];
+  /**
+   * In how many milliseconds the first of the databases that can't be used is tried again, if they are backed off. A check before then finds them unusable without connecting.
+   */
+  retry_after_ms?: number;
 }
 export interface CodeActionsParams {
   cursor_position: TextSize;

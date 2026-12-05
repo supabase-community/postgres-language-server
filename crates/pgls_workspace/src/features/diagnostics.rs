@@ -97,6 +97,10 @@ pub struct CheckDatabaseConnectionParams {
 pub struct CheckDatabaseConnectionResult {
     /// Why the configured databases cannot be used, one message per database that can't.
     pub errors: Vec<String>,
+    /// In how many milliseconds the first of the databases that can't be used is tried again,
+    /// if they are backed off. A check before then finds them unusable without connecting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

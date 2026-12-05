@@ -674,13 +674,21 @@ impl Session {
         let params = features::diagnostics::CheckDatabaseConnectionParams {
             project_key: self.project_key(&document_path(&uri)),
         };
-        let reachable = self
+        let connection = self
             .spawn_blocking(move || workspace.check_database_connection(params))
-            .await
-            .is_ok_and(|connection| {
-                connection.is_ok_and(|connection| connection.errors.is_empty())
-            });
-        self.send(Event::Probed { reachable }.into()).await;
+            .await;
+        let (reachable, retry_after) = match connection {
+            Ok(Ok(connection)) => (
+                connection.errors.is_empty(),
+                connection.retry_after_ms.map(Duration::from_millis),
+            ),
+            _ => (false, None),
+        };
+        let probed = Event::Probed {
+            reachable,
+            retry_after,
+        };
+        self.send(probed.into()).await;
     }
 
     /// Runs `work` on the runtime, as a job of [`Activity`].
