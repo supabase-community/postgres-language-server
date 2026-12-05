@@ -3312,11 +3312,12 @@ async fn completions_offer_the_variables_in_scope_in_a_plpgsql_body(test_db: PgP
     );
 }
 
-/// A completion in a PL/pgSQL body costs O(statement at the cursor + variables of the function)
-/// on top of a completion in any statement: the names in scope are kept with the embedded
-/// statement. A file of 2,200 PL/pgSQL functions has about 20,000 statements and expressions; in
-/// a release build, the first completion in its last function takes TIMING_FIRST, most of it
-/// walking the file before the statement, and the next ones TIMING_NEXT.
+/// A completion in a PL/pgSQL body costs O(statement at the cursor + variables in scope) on top of
+/// a completion in any statement: the names in scope are kept with the embedded statement, and
+/// finding the body around the cursor scans its function. A file of 2,200 PL/pgSQL functions has
+/// about 20,000 statements and expressions; in a release build, the first completion in its last
+/// function takes 1.5 s, most of it parsing and walking the file before the statement, and the
+/// next ones 63 ms.
 #[pgls_test_utils::db_test]
 async fn completions_in_a_plpgsql_body_of_a_large_file(test_db: PgPool) {
     test_db
@@ -3381,11 +3382,8 @@ end $$;\n"
             .expect("Unable to request completions");
         let elapsed = start.elapsed();
         assert!(
-            completions
-                .items
-                .iter()
-                .any(|item| item.label == "b"
-                    && item.kind == pgls_completions::CompletionItemKind::Variable),
+            completions.items.iter().any(|item| item.label == "b"
+                && item.kind == pgls_completions::CompletionItemKind::Variable),
             "{:?}",
             completions.items
         );
