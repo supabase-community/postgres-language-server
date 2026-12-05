@@ -17,6 +17,7 @@ mod parse;
 mod plpgsql;
 mod scan;
 mod split;
+mod unknown_types;
 
 pub use ast_impl::{AlterDomainKind, ConstraintSite};
 pub use deparse::*;

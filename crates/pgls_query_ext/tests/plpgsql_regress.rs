@@ -4,7 +4,7 @@
 //!
 //! An expression found where its text isn't its query fails the test (`PlpgsqlBody::misplaced`).
 //! The statements and expressions that aren't found are snapshotted per version, so that a change
-//! shows up in review.
+//! shows up in review, and so are the bodies that libpg_query can't parse without a catalog.
 
 #![allow(
     clippy::unwrap_used,
@@ -29,6 +29,8 @@ struct Report {
     expressions: usize,
     /// The statements and expressions that weren't found, one line each.
     unlocated: Vec<String>,
+    /// The bodies that libpg_query can't parse without a catalog, one line each.
+    without_catalog: Vec<String>,
     /// The expressions found where their text isn't their query.
     misplaced: Vec<String>,
 }
@@ -46,16 +48,22 @@ impl Report {
         let Some(body) = PlpgsqlBody::of(&root, sql) else {
             return;
         };
-        let Ok(parsed) = pgls_query::parse_plpgsql(sql) else {
-            return;
+        let (line, _) = file.line_col(statement);
+        let at = format!("{}:{line}", file.name);
+        let parsed = match pgls_query::parse_plpgsql(sql) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                if error.is_false_positive_without_catalog() {
+                    self.without_catalog.push(format!("{at}: {error}"));
+                }
+                return;
+            }
         };
         let Some(function) = parsed.function() else {
             return;
         };
         let locations = body.locate(function);
         self.bodies += 1;
-        let (line, _) = file.line_col(statement);
-        let at = format!("{}:{line}", file.name);
         for (query, text) in body.misplaced(&locations) {
             self.misplaced
                 .push(format!("{at}: {query:?} found at {text:?}"));
@@ -117,14 +125,15 @@ fn plpgsql_bodies_are_located() {
         let mut snapshot = String::new();
         writeln!(
             snapshot,
-            "{} bodies, {} statements, {} expressions, {} not located",
+            "{} bodies, {} statements, {} expressions, {} not located, {} not parsed without a catalog",
             report.bodies,
             report.statements,
             report.expressions,
-            report.unlocated.len()
+            report.unlocated.len(),
+            report.without_catalog.len()
         )
         .unwrap();
-        for line in &report.unlocated {
+        for line in report.unlocated.iter().chain(&report.without_catalog) {
             writeln!(snapshot, "{line}").unwrap();
         }
         insta::assert_snapshot!(format!("plpgsql_locations_{}", version.major), snapshot);
