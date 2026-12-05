@@ -53,6 +53,17 @@ impl LinterRule for AmbiguousColumn {
                         .note(markup! { "It matches columns of "{candidates}"." }),
                     )
                 }
+                FindingKind::VariableConflict { name, relations } => {
+                    let relations = relations.join(", ");
+                    Some(
+                        LinterDiagnostic::new(
+                            rule_category!(),
+                            finding.span,
+                            markup! { "Column reference "<Emphasis>{name}</Emphasis>" is ambiguous." },
+                        )
+                        .note(markup! { "It could refer to either a PL/pgSQL variable or a column of "{relations}"." }),
+                    )
+                }
                 _ => None,
             })
             .collect()

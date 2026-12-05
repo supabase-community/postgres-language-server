@@ -24,6 +24,7 @@ insta = { workspace = true }
 pgls_catalog          = { workspace = true, features = ["db"] }
 pgls_postgres_regress = { workspace = true }
 pgls_test_utils       = { workspace = true }
+serde_json            = { workspace = true }
 sqlx                  = { workspace = true }
 
 [lib]

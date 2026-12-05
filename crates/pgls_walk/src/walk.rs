@@ -824,6 +824,7 @@ mod tests {
         let function = pgls_resolve::FunctionContext {
             function_name: "create_and_insert".to_string(),
             params: Vec::new(),
+            plpgsql: None,
         };
         let mut stmts = Vec::new();
         let statement_ranges = pgls_statement_splitter::split(sql).ranges;

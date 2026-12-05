@@ -136,6 +136,7 @@ fn function_references_in(
                     format!("type {}.{}", type_info.schema, type_info.name)
                 }
                 Reference::Parameter { index, .. } => format!("parameter {index}"),
+                Reference::Variable { index, .. } => format!("variable {index}"),
                 Reference::EnumLiteral { type_info, .. } => {
                     format!("enum literal {}.{}", type_info.schema, type_info.name)
                 }
@@ -919,6 +920,7 @@ async fn parameter_references(test_db: PgPool) {
     let function = FunctionContext {
         function_name: "lookup".to_owned(),
         params: vec![param("user_id"), param("name")],
+        plpgsql: None,
     };
     assert_eq!(
         function_references_in(
