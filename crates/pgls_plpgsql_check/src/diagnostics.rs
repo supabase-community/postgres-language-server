@@ -689,7 +689,10 @@ mod tests {
         let function = Function::new("\nDECLARE\n  v int := 10 x;\nBEGIN\n  RETURN;\nEND");
         let (diagnostic, _) = function.diagnostics(&result).remove(0);
         assert_eq!(diagnostic.category.name(), "lint/noLabeledExpression");
-        let ast = pgls_query::parse(&function.sql).unwrap().into_root().unwrap();
+        let ast = pgls_query::parse(&function.sql)
+            .unwrap()
+            .into_root()
+            .unwrap();
         let body = PlpgsqlBody::of(&ast, &function.sql).unwrap();
         let tree = pgls_query::parse_plpgsql(&function.sql)
             .unwrap()
