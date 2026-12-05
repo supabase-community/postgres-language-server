@@ -12,12 +12,12 @@ use pgls_query_ext::function_body::Language;
 
 use super::{Resolver, resolve_node_enum};
 use crate::{FindingKind, FunctionContext, FunctionParam, ReturnMismatch};
-use pgls_catalog::Lookup;
 use pgls_catalog::TypeKind;
 use pgls_catalog::typing::{
     CoercionContext, Decision, Polymorphic, Type, TypeId, can_coerce, format_type_with_search_path,
     normalize_type_name, resolve_unknown_outputs,
 };
+use pgls_catalog::{Catalog, Lookup};
 
 /// The pseudo-types besides [`Polymorphic`] ones. Functions returning a pseudo-type have no
 /// fixed shape, and polymorphic arguments make Postgres skip the check of the body.
@@ -37,19 +37,22 @@ const OTHER_PSEUDO_TYPES: &[&str] = &[
 ];
 
 /// The result a function is declared to return.
-enum Declared {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeclaredResult {
     Void,
     Value {
         /// The type as shown in messages.
         label: String,
         /// The number of columns the final statement must return, if known.
-        shape: Option<Shape>,
+        shape: Option<ResultShape>,
         /// Where to report a mismatch.
         location: i32,
     },
 }
 
-enum Shape {
+/// The columns of a function's result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResultShape {
     /// Exactly one column of this type.
     Scalar(Option<TypeId>),
     /// One column per attribute, or a single column holding the whole row of type `row`.
@@ -57,6 +60,59 @@ enum Shape {
         row: Option<TypeId>,
         attributes: Vec<Option<TypeId>>,
     },
+}
+
+impl DeclaredResult {
+    /// The result that the function `n` creates is declared to return: by its `OUT` and
+    /// `TABLE` parameters, or else its return type. Each row of a `SETOF` function has the
+    /// shape. `None` if the types can't be read.
+    pub fn of(n: &CreateFunctionStmt, catalog: &Catalog, search_path: &[String]) -> Option<Self> {
+        let params: Vec<&FunctionParameter> = n
+            .parameters
+            .iter()
+            .map(|param| match &param.node {
+                Some(NodeEnum::FunctionParameter(param)) => Some(param.as_ref()),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        let r = Resolver::new(catalog, search_path, None, None);
+        declared_result(&r, n, &params)
+    }
+}
+
+impl ResultShape {
+    /// How the columns of a row that a PL/pgSQL function returns differ from the declared ones,
+    /// if they certainly do. PL/pgSQL matches them by position, and each type must be the
+    /// declared one, not one that converts to it ([`build_attrmap_by_position`]). A scalar
+    /// result is a row of one column.
+    ///
+    /// [`build_attrmap_by_position`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/common/attmap.c#L75
+    pub fn row_mismatch(&self, found: &[Option<Type>]) -> Option<ReturnMismatch> {
+        let expected = match self {
+            ResultShape::Scalar(ty) => std::slice::from_ref(ty),
+            ResultShape::Row { attributes, .. } => attributes.as_slice(),
+        };
+        if expected.len() != found.len() {
+            return Some(ReturnMismatch::ColumnCount {
+                expected: expected.len(),
+                found: found.len(),
+            });
+        }
+        expected
+            .iter()
+            .zip(found)
+            .enumerate()
+            .find_map(|(position, (expected, found))| {
+                let (Some(expected), Some(found @ Type::Named(id))) = (expected, found) else {
+                    return None;
+                };
+                (expected != id).then(|| ReturnMismatch::ColumnType {
+                    position: Some(position + 1),
+                    expected: Type::Named(expected.clone()),
+                    found: found.clone(),
+                })
+            })
+    }
 }
 
 pub(super) fn resolve_create_function_stmt(r: &mut Resolver, n: &CreateFunctionStmt) {
@@ -81,7 +137,7 @@ pub(super) fn resolve_create_function_stmt(r: &mut Resolver, n: &CreateFunctionS
     {
         return;
     }
-    let Some(Declared::Value {
+    let Some(DeclaredResult::Value {
         label,
         shape,
         location,
@@ -144,7 +200,7 @@ pub(super) fn resolve_create_function_stmt(r: &mut Resolver, n: &CreateFunctionS
 /// [`check_sql_stmt_retval`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/functions.c#L2150
 /// [`check_sql_fn_retval`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/functions.c#L2116
 /// [`coerce_fn_result_column`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/functions.c#L2520
-fn compare(r: &Resolver, shape: &Shape, found: &[Option<Type>]) -> Option<ReturnMismatch> {
+fn compare(r: &Resolver, shape: &ResultShape, found: &[Option<Type>]) -> Option<ReturnMismatch> {
     // `None` if it is unknown whether the column can be assigned.
     let assignable = |found: &Option<Type>, expected: &Option<TypeId>| -> Option<bool> {
         let (found, expected) = (found.as_ref()?, expected.as_ref()?);
@@ -161,7 +217,7 @@ fn compare(r: &Resolver, shape: &Shape, found: &[Option<Type>]) -> Option<Return
         })
     };
     match shape {
-        Shape::Scalar(expected) => match found {
+        ResultShape::Scalar(expected) => match found {
             [found] => match assignable(found, expected)? {
                 true => None,
                 false => column_type(None, expected, found),
@@ -171,7 +227,7 @@ fn compare(r: &Resolver, shape: &Shape, found: &[Option<Type>]) -> Option<Return
                 found: found.len(),
             }),
         },
-        Shape::Row { row, attributes } => {
+        ResultShape::Row { row, attributes } => {
             // A single column may hold the whole row.
             if let [single] = found {
                 match assignable(single, row)? {
@@ -271,7 +327,7 @@ fn declared_result(
     r: &Resolver,
     n: &CreateFunctionStmt,
     params: &[&FunctionParameter],
-) -> Option<Declared> {
+) -> Option<DeclaredResult> {
     let outputs: Vec<&TypeName> = params
         .iter()
         .filter(|param| {
@@ -287,9 +343,9 @@ fn declared_result(
         [] => declared_type(r, n.return_type.as_ref()?),
         // A single output parameter is the result.
         [output] => declared_type(r, output),
-        [first, ..] => Some(Declared::Value {
+        [first, ..] => Some(DeclaredResult::Value {
             label: "record".into(),
-            shape: Some(Shape::Row {
+            shape: Some(ResultShape::Row {
                 row: r.catalog.builtin_type("record"),
                 attributes: outputs
                     .iter()
@@ -301,7 +357,7 @@ fn declared_result(
     }
 }
 
-fn declared_type(r: &Resolver, type_name: &TypeName) -> Option<Declared> {
+fn declared_type(r: &Resolver, type_name: &TypeName) -> Option<DeclaredResult> {
     let QualifiedName { schema, name, .. } = QualifiedName::of(&type_name.names)?;
     let is_array = !type_name.array_bounds.is_empty();
     let builtin = schema.is_none_or(|schema| schema == "pg_catalog");
@@ -317,10 +373,10 @@ fn declared_type(r: &Resolver, type_name: &TypeName) -> Option<Declared> {
         label.push_str("[]");
     }
     if builtin && !is_array && name == "void" {
-        return Some(Declared::Void);
+        return Some(DeclaredResult::Void);
     }
     if builtin && !is_array && is_pseudo_type_name(name) {
-        return Some(Declared::Value {
+        return Some(DeclaredResult::Value {
             label,
             shape: None,
             location: type_name.location,
@@ -337,21 +393,24 @@ fn declared_type(r: &Resolver, type_name: &TypeName) -> Option<Declared> {
             .unwrap_or(label);
     }
     let shape = if is_array {
-        Some(Shape::Scalar(id))
+        Some(ResultShape::Scalar(id))
     } else {
         match type_info.kind {
             // Postgres treats domains as scalars, even over composite types.
             Some(TypeKind::Composite) => {
-                type_info.attributes.as_ref().map(|attributes| Shape::Row {
-                    row: id,
-                    attributes: attributes
-                        .iter()
-                        .map(|attribute| match &attribute.ty {
-                            Some(Type::Named(ty)) => Some(ty.clone()),
-                            _ => None,
-                        })
-                        .collect(),
-                })
+                type_info
+                    .attributes
+                    .as_ref()
+                    .map(|attributes| ResultShape::Row {
+                        row: id,
+                        attributes: attributes
+                            .iter()
+                            .map(|attribute| match &attribute.ty {
+                                Some(Type::Named(ty)) => Some(ty.clone()),
+                                _ => None,
+                            })
+                            .collect(),
+                    })
             }
             Some(
                 TypeKind::Base
@@ -359,20 +418,23 @@ fn declared_type(r: &Resolver, type_name: &TypeName) -> Option<Declared> {
                 | TypeKind::Enum
                 | TypeKind::Range
                 | TypeKind::Multirange,
-            ) => Some(Shape::Scalar(id)),
+            ) => Some(ResultShape::Scalar(id)),
             Some(TypeKind::Pseudo) => None,
             // Without metadata, attributes mean a composite type.
             None if type_info.attributes.is_some() => {
-                type_info.attributes.as_ref().map(|attributes| Shape::Row {
-                    row: id,
-                    attributes: vec![None; attributes.len()],
-                })
+                type_info
+                    .attributes
+                    .as_ref()
+                    .map(|attributes| ResultShape::Row {
+                        row: id,
+                        attributes: vec![None; attributes.len()],
+                    })
             }
-            None if type_info.schema == "pg_catalog" => Some(Shape::Scalar(id)),
+            None if type_info.schema == "pg_catalog" => Some(ResultShape::Scalar(id)),
             None => None,
         }
     };
-    Some(Declared::Value {
+    Some(DeclaredResult::Value {
         label,
         shape,
         location: type_name.location,

@@ -475,6 +475,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
         severity: Severity::Error,
     },
     LinterRuleMetadata {
+        group: "typecheck",
+        name: "plpgsqlReturnTypeMismatch",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
         group: "style",
         name: "preferBigInt",
         recommended: false,
@@ -951,6 +957,10 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operator_type_mismatch:
         Option<RuleConfiguration<pgls_analyser::options::OperatorTypeMismatch>>,
+    #[doc = "A PL/pgSQL function returns a row that doesn't match its declared result."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plpgsql_return_type_mismatch:
+        Option<RuleConfiguration<pgls_analyser::options::PlpgsqlReturnTypeMismatch>>,
     #[doc = "Prefer BIGINT over smaller integer types."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefer_big_int: Option<RuleConfiguration<pgls_analyser::options::PreferBigInt>>,
@@ -1320,6 +1330,10 @@ impl Rules {
                 .map(RuleConfiguration::level),
             "operatorTypeMismatch" => self
                 .operator_type_mismatch
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "plpgsqlReturnTypeMismatch" => self
+                .plpgsql_return_type_mismatch
                 .as_ref()
                 .map(RuleConfiguration::level),
             "preferBigInt" => self.prefer_big_int.as_ref().map(RuleConfiguration::level),
@@ -1721,6 +1735,10 @@ impl Rules {
                 .and_then(RuleConfiguration::get_options),
             "operatorTypeMismatch" => self
                 .operator_type_mismatch
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "plpgsqlReturnTypeMismatch" => self
+                .plpgsql_return_type_mismatch
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "preferBigInt" => self

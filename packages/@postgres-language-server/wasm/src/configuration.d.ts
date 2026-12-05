@@ -778,6 +778,10 @@ export interface LinterRules {
    */
   operatorTypeMismatch?: RuleConfiguration_for_Null;
   /**
+   * A PL/pgSQL function returns a row that doesn't match its declared result.
+   */
+  plpgsqlReturnTypeMismatch?: RuleConfiguration_for_Null;
+  /**
    * Prefer BIGINT over smaller integer types.
    */
   preferBigInt?: RuleConfiguration_for_PreferBigIntOptions;
