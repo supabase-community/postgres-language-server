@@ -99,9 +99,7 @@ impl PLpgSqlFunction {
     ///
     /// [`exec_stmt_fori`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2696
     pub fn maintained_variables(&self) -> Vec<usize> {
-        use crate::protobuf::{
-            PLpgSqlPromiseType, p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node,
-        };
+        use crate::protobuf::{PLpgSqlPromiseType, p_lpg_sql_datum::Node as Datum};
 
         let loops = self.statements().filter_map(|stmt| match &stmt.node {
             Some(Node::StmtFori(stmt)) => Some(stmt.var_dno),
