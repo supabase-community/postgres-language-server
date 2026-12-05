@@ -449,14 +449,14 @@ impl<'a> PlpgsqlBody<'a> {
                     .expressions
                     .first()
                     .and_then(|expression| self.blanked_into(expression, first, end));
-                list(self.into_names(into, end), stmt.target_dno)
+                list(self.target_names(into, end), stmt.target_dno)
             }
             Some(Node::StmtDynexecute(stmt)) if stmt.into => list(
-                self.into_names(self.top_level_into(first, end), end),
+                self.target_names(self.top_level_into(first, end), end),
                 stmt.target_dno,
             ),
             Some(Node::StmtFetch(stmt)) if !stmt.is_move => list(
-                self.into_names(self.top_level_into(first, end), end),
+                self.target_names(self.top_level_into(first, end), end),
                 stmt.target_dno,
             ),
             Some(Node::StmtGetdiag(stmt)) => {
@@ -555,8 +555,8 @@ impl<'a> PlpgsqlBody<'a> {
     }
 
     /// The words of each name of the `INTO [STRICT] target` at `into`, before `end`.
-    fn into_names(&self, into: Option<usize>, end: usize) -> Option<Vec<Vec<usize>>> {
-        self.into_target(into?, end).map(|(names, _)| names)
+    fn target_names(&self, into: Option<usize>, end: usize) -> Option<Vec<Vec<usize>>> {
+        self.read_into_target(into?, end).map(|(names, _)| names)
     }
 
     /// The words of each variable of the loop whose keyword is at `first`, a list of names
@@ -1133,15 +1133,15 @@ impl<'a> PlpgsqlBody<'a> {
     /// The index of the token after the `INTO [STRICT] target` at `index`, which PL/pgSQL reads
     /// in [`read_into_target`]: a variable, or a list of them, each with its fields.
     ///
-    /// [`read_into_target`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3606
+    /// [`read_into_target`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3590
     fn skip_into_target(&self, index: usize, end: usize) -> Option<usize> {
-        let (_, after) = self.into_target(index, end)?;
+        let (_, after) = self.read_into_target(index, end)?;
         self.skip_comments(after, end)
     }
 
     /// The words of each name of the `INTO [STRICT] target` at `index`, before `end`, see
     /// [`Self::names_at`], and the index of the token after the last one.
-    fn into_target(&self, index: usize, end: usize) -> Option<(Vec<Vec<usize>>, usize)> {
+    fn read_into_target(&self, index: usize, end: usize) -> Option<(Vec<Vec<usize>>, usize)> {
         let mut i = self.skip_comments(index + 1, end)?;
         if self.is_keyword(i, "strict") {
             i += 1;
