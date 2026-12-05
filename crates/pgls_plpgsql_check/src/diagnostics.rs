@@ -144,9 +144,30 @@ impl PlPgSqlCheckIssue {
     ///
     /// [`plpgsql_check_put_error`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/format.c#L577
     fn rule(&self) -> Option<&'static Category> {
-        match self.message.as_str() {
+        let message = self.message.as_str();
+        match message {
             // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1567
             "unreachable code" => Some(category!("lint/noUnreachableCode")),
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L762
+            "the expression has a label" => Some(category!("lint/noLabeledExpression")),
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L1168
+            "expression is not pure expression" => Some(category!("lint/noQueryInExpression")),
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L919
+            "detected \"SELECT expr INTO variable\"" => Some(category!("lint/preferAssignment")),
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L2524
+            "obsolete setting of refcursor or cursor variable" => {
+                Some(category!("lint/noRefcursorName"))
+            }
+            // `query "%s" returned %d columns`, and Postgres' error on an assignment, `assignment
+            // source returned %d columns`, which plpgsql_check passes on.
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/typdesc.c#L434
+            _ if (message.starts_with("query \"")
+                || message.starts_with("assignment source returned "))
+                && message.ends_with(" columns")
+                && !message.ends_with(" 0 columns") =>
+            {
+                Some(category!("lint/noMultiColumnExpression"))
+            }
             _ => None,
         }
     }
@@ -524,7 +545,12 @@ mod tests {
             sql_state: Some("00000".to_string()),
         };
         let result = PlPgSqlCheckResult {
-            issues: vec![issue("unreachable code"), issue("unused variable \"x\"")],
+            issues: vec![
+                issue("unreachable code"),
+                issue("unused variable \"x\""),
+                issue("query \"a, b\" returned 2 columns"),
+                issue("assignment source returned 0 columns"),
+            ],
         };
         let sql = "create function f() returns int language plpgsql as $$begin\n return 1;\n return 2;\nend$$";
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
@@ -536,10 +562,15 @@ mod tests {
                 .map(|diagnostic| diagnostic.category.name())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(categories(true), ["plpgsql_check"]);
+        assert_eq!(categories(true), ["plpgsql_check", "plpgsql_check"]);
         assert_eq!(
             categories(false),
-            ["lint/noUnreachableCode", "plpgsql_check"]
+            [
+                "lint/noUnreachableCode",
+                "plpgsql_check",
+                "lint/noMultiColumnExpression",
+                "plpgsql_check"
+            ]
         );
     }
 }
