@@ -35,7 +35,14 @@ check:
   lint/transactionNesting: 34
   syntax: 9
 format:
-  format: 496
+  would reformat: 491
+format errors: 5
+  named parameters not restored: 5
+    test/sql/plpgsql_regress/plpgsql_copy.sql:36
+    test/sql/plpgsql_regress/plpgsql_copy.sql:41
+    test/sql/plpgsql_regress/plpgsql_copy.sql:47
+    test/sql/plpgsql_regress/plpgsql_copy.sql:50
+    test/sql/plpgsql_regress/plpgsql_copy.sql:54
 reformatted files: 60
   test/sql/deparse-depesz/12-explains.d/01-base.sql
   test/sql/deparse-depesz/12-explains.d/02-analyze.sql
