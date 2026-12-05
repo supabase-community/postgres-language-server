@@ -843,9 +843,10 @@ create function g() returns void language plpgsql as 'begin perform ''x'' || mis
         use pgls_text_size::TextSize;
 
         let functions = 4_000;
+        // STABLE, which they are, so that preferLowerVolatility has nothing to report.
         let function = |i: usize| {
             format!(
-                "create function f{i}(a int4) returns int4 language plpgsql as $$
+                "create function f{i}(a int4) returns int4 stable language plpgsql as $$
 declare
   b int4 := a + {i};
 begin
