@@ -106,7 +106,7 @@ fn emit_multi_assign_clause(
         }
 
         match node.node.as_ref() {
-            Some(NodeEnum::ResTarget(target)) => emit_column_name_with_indirection(e, target),
+            Some(NodeEnum::ResTarget(target)) => emit_column_name(e, target),
             _ => emit_node(e, node),
         }
     }

@@ -277,6 +277,27 @@ impl EventEmitter {
         self.emit_trailing_comments(before_keyword);
     }
 
+    /// Emits and consumes the comments after `location` that were written before `keyword`, a
+    /// keyword of the node at `location` after its first token, as in `true on /* c */ error`.
+    pub(crate) fn take_trailing_comments_before_keyword_at(
+        &mut self,
+        location: i32,
+        keyword: &str,
+    ) {
+        let Some(comments) = self.trailing_comments.get_mut(&location) else {
+            return;
+        };
+        let (before_keyword, rest): (Vec<_>, Vec<_>) = std::mem::take(comments)
+            .into_iter()
+            .partition(|comment| comment.before_keyword.as_deref() == Some(keyword));
+        if rest.is_empty() {
+            self.trailing_comments.remove(&location);
+        } else {
+            *comments = rest;
+        }
+        self.emit_trailing_comments(before_keyword);
+    }
+
     /// Emits and consumes the comments before `location` the way trailing comments of the previous
     /// node are emitted.
     pub(crate) fn take_leading_comments_as_trailing_at(&mut self, location: i32) {

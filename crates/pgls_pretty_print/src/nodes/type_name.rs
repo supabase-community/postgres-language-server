@@ -321,16 +321,35 @@ fn emit_interval_type_modifiers(e: &mut EventEmitter, n: &TypeName) -> bool {
         None => return false,
     };
 
+    // The modifiers are written as words rather than through emit_node, so this is the only place
+    // that can emit the comments written next to them. The range is at its first field, and a
+    // comment after that field stays before the word it was written before, as in `day /* x */ to
+    // second`.
     if !field_words.is_empty() {
+        let location = match n.typmods.first().and_then(|range| range.node.as_ref()) {
+            Some(pgls_query::NodeEnum::AConst(range)) => range.location,
+            _ => -1,
+        };
         e.space();
-        emit_keyword_sequence(e, field_words);
+        emit_with_comments_at(e, location, |e| {
+            for (index, word) in field_words.iter().enumerate() {
+                if index > 0 {
+                    e.take_trailing_comments_before_keyword_at(location, word);
+                    e.space();
+                }
+                e.token(TokenKind::TYPE_IDENT((*word).to_string()));
+            }
+        });
     }
 
-    if let Some(precision) = precision_value
+    if let Some(precision_node) = n.typmods.get(1)
+        && let Some(precision) = precision_value
         && precision != INTERVAL_FULL_PRECISION
     {
         e.token(TokenKind::L_PAREN);
-        e.token(TokenKind::IDENT(precision.to_string()));
+        emit_node_with(e, precision_node, |e, _| {
+            e.token(TokenKind::IDENT(precision.to_string()))
+        });
         e.token(TokenKind::R_PAREN);
     }
 
