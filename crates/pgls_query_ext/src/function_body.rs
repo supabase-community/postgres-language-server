@@ -44,6 +44,26 @@ pub enum EmbeddedKind {
     PlpgsqlExpression,
 }
 
+impl EmbeddedStatement {
+    /// The statement `SELECT value`, for an expression of a PL/pgSQL body whose `value` is a
+    /// suffix of the statement's text, see [`PLpgSqlExpr::value`]. Postgres parses the value like
+    /// a `SELECT` without its keyword, so findings on the statement are findings on the value.
+    /// `SELECT ` stands for what comes before the value in the source, like the target of an
+    /// assignment.
+    ///
+    /// [`PLpgSqlExpr::value`]: pgls_query::protobuf::PLpgSqlExpr::value
+    pub fn into_select(self, value: &str) -> Self {
+        const SELECT: &str = "SELECT ";
+        debug_assert!(self.sql.ends_with(value), "the value ends the statement");
+        let removed = TextSize::of(self.sql.as_str()) - TextSize::of(value);
+        Self {
+            sql: format!("{SELECT}{value}"),
+            offsets: self.offsets.replace_prefix(removed, TextSize::of(SELECT)),
+            ..self
+        }
+    }
+}
+
 impl EmbeddedKind {
     /// Whether the statement is part of a PL/pgSQL body.
     pub fn is_plpgsql(self) -> bool {
@@ -143,6 +163,43 @@ impl OffsetMap {
             escaped.push(c);
         }
         Cow::Owned(escaped)
+    }
+
+    /// The map of the statement whose first `removed` bytes are replaced by `inserted` bytes,
+    /// which stand for the source of the removed ones. `removed` is on a token boundary, so no
+    /// escape spans it.
+    fn replace_prefix(&self, removed: TextSize, inserted: TextSize) -> OffsetMap {
+        let kept = self
+            .escapes
+            .partition_point(|escape| escape.statement.start() < removed);
+        debug_assert!(
+            self.escapes
+                .get(..kept)
+                .unwrap_or_default()
+                .iter()
+                .all(|escape| escape.statement.end() <= removed),
+            "no escape spans the end of the prefix"
+        );
+        let prefix = Escape {
+            statement: TextRange::up_to(inserted),
+            source: TextRange::up_to(self.to_source(removed)),
+        };
+        let escapes = std::iter::once(prefix)
+            .chain(
+                self.escapes
+                    .get(kept..)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|escape| Escape {
+                        statement: escape.statement - removed + inserted,
+                        source: escape.source,
+                    }),
+            )
+            .collect();
+        OffsetMap {
+            escapes,
+            quoting: self.quoting,
+        }
     }
 
     /// The offset in the source of `offset` in the statement. An offset inside the bytes that an
@@ -344,12 +401,31 @@ impl Language {
         let Some(language) = create_fn.option_value("language") else {
             return create_fn.sql_body.is_some().then_some(Self::Sql);
         };
-        Some(match language {
+        Some(Self::named(language))
+    }
+
+    /// The language of the body of a `CREATE FUNCTION` or `DO` statement, see [`Self::of`]. A
+    /// `DO` block without `LANGUAGE` is PL/pgSQL, like in [`ExecuteDoStmt`].
+    ///
+    /// [`ExecuteDoStmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/functioncmds.c#L2084
+    pub fn of_statement(statement: &pgls_query::NodeEnum) -> Option<Self> {
+        match statement {
+            pgls_query::NodeEnum::CreateFunctionStmt(create_fn) => Self::of(create_fn),
+            pgls_query::NodeEnum::DoStmt(stmt) => Some(Self::named(
+                stmt.option_value("language").unwrap_or("plpgsql"),
+            )),
+            _ => None,
+        }
+    }
+
+    /// The language named `name`, as the grammar left it.
+    fn named(name: &str) -> Self {
+        match name {
             "sql" => Self::Sql,
             "plpgsql" => Self::PlPgSql,
             "internal" => Self::Internal,
             _ => Self::Other,
-        })
+        }
     }
 
     /// The language of the `DO` block `do_stmt`, PL/pgSQL without `LANGUAGE`. Like
@@ -1287,6 +1363,27 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(language(input), expected, "{input}");
         }
+    }
+
+    #[test]
+    fn a_do_block_is_plpgsql_unless_it_names_a_language() {
+        let language = |input: &str| {
+            Language::of_statement(&pgls_query::parse(input).unwrap().into_root().unwrap())
+        };
+        assert_eq!(language("do $$ begin end $$"), Some(Language::PlPgSql));
+        assert_eq!(
+            language("do language plpgsql $$ begin end $$"),
+            Some(Language::PlPgSql)
+        );
+        assert_eq!(
+            language("do language plpython3u $$ pass $$"),
+            Some(Language::Other)
+        );
+        assert_eq!(
+            language("create function f() returns int language sql as 'select 1'"),
+            Some(Language::Sql)
+        );
+        assert_eq!(language("select 1"), None);
     }
 
     #[test]

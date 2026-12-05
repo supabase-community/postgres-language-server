@@ -673,11 +673,12 @@ impl Document {
                 .cache
                 .embedded(&root_id, self.generation)
                 .iter()
-                .map(|embedded| DocumentStatement {
+                .map(|(embedded, function)| DocumentStatement {
                     id: root_id.create_child(&embedded.sql),
                     range: embedded.range + range.start(),
                     offsets: embedded.offsets.clone(),
                     kind: Some(embedded.kind),
+                    function: function.clone(),
                 })
                 .collect();
             std::iter::once(DocumentStatement::top_level(root_id, *range)).chain(embedded)
@@ -700,16 +701,6 @@ impl Document {
         self.cache.tree(&stmt.id, self.generation)
     }
 
-    /// The SQL function whose body `id` is a statement of. Its parameters are in scope there.
-    pub(crate) fn function(&self, id: &StatementId) -> Option<pgls_resolve::FunctionContext> {
-        let parent = self.cache.parse(&id.parent()?, self.generation);
-        let Ok(pgls_query::NodeEnum::CreateFunctionStmt(create_fn)) = parent.as_ref().as_deref()
-        else {
-            return None;
-        };
-        pgls_resolve::FunctionContext::from_create_function(create_fn)
-    }
-
     /// The parse tree of the PL/pgSQL function that the statement `id` creates, from the cache.
     /// `None` for other statements, and where libpg_query can't parse the body, also only for
     /// lack of a catalog.
@@ -724,27 +715,33 @@ impl Document {
     }
 
     /// What the walk takes of `stmt`: the statement if it parses, its syntax error, and the
-    /// statement again if it is a top-level statement that doesn't parse. Nothing of a statement
-    /// of a PL/pgSQL body, see [`DocumentStatement::is_plpgsql`].
+    /// statement again if it is a top-level statement that doesn't parse. A statement of a
+    /// PL/pgSQL body has no syntax error of its own, since the body compiled: one that doesn't
+    /// parse, or whose function can't be read, is left out.
     pub(crate) fn walk_input(&self, stmt: DocumentStatement) -> StatementWalkInput {
-        if stmt.is_plpgsql() {
+        let plpgsql = stmt.is_plpgsql();
+        let DocumentStatement {
+            id,
+            range,
+            offsets,
+            function,
+            ..
+        } = stmt;
+        if plpgsql && function.is_none() {
             return StatementWalkInput {
                 analysable: None,
                 syntax_error: None,
                 unparsable: None,
             };
         }
-        let DocumentStatement {
-            id, range, offsets, ..
-        } = stmt;
         let maybe_node = self.cache.parse(&id, self.generation);
 
-        let mut plpgsql = None;
+        let mut plpgsql_function = None;
         let (ast_option, syntax_error) = match &*maybe_node {
             Ok(node) => {
                 let plpgsql_result = self.cache.plpgsql_parse(&id, self.generation);
                 if let Some(Ok(function)) = &plpgsql_result {
-                    plpgsql.clone_from(function);
+                    plpgsql_function.clone_from(function);
                 }
                 if let Some(Err(diag)) = plpgsql_result {
                     // offset the pgpsql diagnostic from the parent statement start
@@ -754,6 +751,7 @@ impl Document {
                     (Some(node.clone()), None)
                 }
             }
+            Err(_) if plpgsql => (None, None),
             Err(diag) => (None, Some(diag.clone().span(range))),
         };
         // A template placeholder that can't be read where it is makes the statement a syntax
@@ -774,8 +772,6 @@ impl Document {
                 sql: id.content().to_owned(),
             });
 
-        let function = self.function(&id);
-
         StatementWalkInput {
             analysable: ast_option.map(|root| {
                 let conversion =
@@ -790,8 +786,8 @@ impl Document {
                     offsets,
                     ..AnalysableStatement::new(root, range).with_sql(id.content())
                 }
-                .with_function(function)
-                .with_plpgsql(plpgsql)
+                .with_function(function.as_deref().cloned())
+                .with_plpgsql(plpgsql_function)
                 .with_identifier_parameters(conversion.has_identifier_parameters)
                 // psql fills in the string of a `:'name'` when it runs the statement.
                 // Two arguments of a template that got the same placeholder are one parameter.
@@ -835,6 +831,9 @@ pub(crate) struct DocumentStatement {
     offsets: OffsetMap,
     /// What an embedded statement is, `None` for a top-level statement.
     kind: Option<EmbeddedKind>,
+    /// The function whose body the statement is in, see
+    /// [`Embedded`](super::document_cache::Embedded).
+    function: Option<Arc<pgls_resolve::FunctionContext>>,
 }
 
 impl DocumentStatement {
@@ -844,14 +843,20 @@ impl DocumentStatement {
             range,
             offsets: OffsetMap::default(),
             kind: None,
+            function: None,
         }
     }
 
-    /// Whether the statement is a statement or an expression of a PL/pgSQL body. The analyser,
-    /// the formatter and executing a statement skip them: their SQL refers to the function's
-    /// variables, which nothing resolves yet.
+    /// Whether the statement is a statement or an expression of a PL/pgSQL body. The formatter
+    /// and executing a statement skip them: their SQL refers to the function's variables.
     pub(crate) fn is_plpgsql(&self) -> bool {
         self.kind.is_some_and(EmbeddedKind::is_plpgsql)
+    }
+
+    /// The function whose body the statement is in: its parameters, and in a PL/pgSQL body the
+    /// names in scope at the statement.
+    pub(crate) fn function(&self) -> Option<&pgls_resolve::FunctionContext> {
+        self.function.as_deref()
     }
 
     /// The id of the statement, which clients pass back to execute it.
@@ -1464,9 +1469,17 @@ $$;";
         let d = Document::new(input.to_string(), 1, &mut Generations::default());
         let results = d.walk_inputs();
 
-        // The function, and the expressions `5` and `x * 2` of its body, which the walk skips.
+        // The function, and the expressions `5` and `x * 2` of its body, with `x` in scope.
         assert_eq!(results.len(), 3);
-        assert!(results[1..].iter().all(|input| input.analysable.is_none()));
+        let expressions: Vec<_> = results[1..]
+            .iter()
+            .map(|input| {
+                let stmt = input.analysable.as_ref().unwrap();
+                assert!(stmt.is_plpgsql() && input.syntax_error.is_none());
+                stmt.sql.as_deref().unwrap()
+            })
+            .collect();
+        assert_eq!(expressions, ["SELECT 5", "SELECT x * 2"]);
         let StatementWalkInput {
             analysable: ast,
             syntax_error: diagnostic,
@@ -1604,20 +1617,21 @@ end $$;";
         assert_eq!(
             d.embedded(),
             [
-                (Expression, "n * 2", "n * 2".to_owned()),
+                // Expressions are `SELECT`s of their value.
+                (Expression, "n * 2", "SELECT n * 2".to_owned()),
                 (
                     Statement,
                     "select count(*) into total from t where a = n",
                     // PL/pgSQL blanks the `INTO` target.
                     "select count(*)            from t where a = n".to_owned()
                 ),
-                (Expression, "total > 0", "total > 0".to_owned()),
+                (Expression, "total > 0", "SELECT total > 0".to_owned()),
                 (
                     Statement,
                     "insert into log values (total)",
                     "insert into log values (total)".to_owned()
                 ),
-                (Expression, "total + 1", "total + 1".to_owned()),
+                (Expression, "total + 1", "SELECT total + 1".to_owned()),
             ]
         );
 
@@ -1626,8 +1640,8 @@ end $$;";
         assert_eq!(
             d.embedded(),
             [
-                (Expression, "''a''", "'a'".to_owned()),
-                (Expression, "x = ''b''", "x = 'b'".to_owned()),
+                (Expression, "''a''", "SELECT 'a'".to_owned()),
+                (Expression, "x = ''b''", "SELECT x = 'b'".to_owned()),
                 (Statement, "perform 1", "SELECT 1".to_owned()),
             ]
         );
@@ -1644,7 +1658,7 @@ end $$;";
         let d = Document::new(input.to_string(), 1, &mut Generations::default());
         let checks: Vec<_> = d
             .statements()
-            .filter(|stmt| d.sql(stmt) == "n > 0")
+            .filter(|stmt| d.sql(stmt) == "SELECT n > 0")
             .collect();
         let [first, second] = checks.as_slice() else {
             panic!("{checks:?}");
@@ -1660,7 +1674,7 @@ end $$;";
     }
 
     #[test]
-    fn statements_of_a_plpgsql_body_are_neither_walked_nor_executed() {
+    fn statements_of_a_plpgsql_body_are_walked_but_not_executed() {
         let input = "create function f(n int) returns int language plpgsql as $$
 begin
   insert into log values (n);
@@ -1672,8 +1686,9 @@ end $$;";
         for stmt in &statements[1..] {
             assert!(stmt.is_plpgsql());
             let input = d.walk_input(stmt.clone());
-            assert!(input.analysable.is_none() && input.syntax_error.is_none());
-            assert!(input.unparsable.is_none());
+            let analysable = input.analysable.expect("the walk gets the statement");
+            assert!(analysable.is_plpgsql(), "{analysable:?}");
+            assert!(input.syntax_error.is_none() && input.unparsable.is_none());
         }
         let cursor = TextSize::try_from(input.find("log").unwrap()).unwrap();
         let actions = crate::features::code_actions::execute_statement::execute_statement_actions(
