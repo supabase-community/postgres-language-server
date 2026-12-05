@@ -141,6 +141,14 @@ impl PlPgSqlCheckIssue {
         match self.message.as_str() {
             // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1567
             "unreachable code" => Some(category!("lint/noUnreachableCode")),
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1189
+            "RAISE without parameters cannot be used outside an exception handler" => {
+                Some(category!("lint/noReraiseOutsideHandler"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1303
+            "GET STACKED DIAGNOSTICS cannot be used outside an exception handler" => {
+                Some(category!("lint/noStackedDiagnosticsOutsideHandler"))
+            }
             _ => None,
         }
     }

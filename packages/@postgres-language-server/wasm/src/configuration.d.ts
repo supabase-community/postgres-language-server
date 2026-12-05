@@ -758,6 +758,14 @@ export interface LinterRules {
    */
   multipleAlterTable?: RuleConfiguration_for_Null;
   /**
+   * RAISE without parameters outside an exception handler.
+   */
+  noReraiseOutsideHandler?: RuleConfiguration_for_Null;
+  /**
+   * GET STACKED DIAGNOSTICS outside an exception handler.
+   */
+  noStackedDiagnosticsOutsideHandler?: RuleConfiguration_for_Null;
+  /**
    * Statements that control can never reach in a PL/pgSQL function or DO block.
    */
   noUnreachableCode?: RuleConfiguration_for_Null;

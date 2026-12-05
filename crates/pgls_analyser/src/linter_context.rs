@@ -305,6 +305,14 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             .as_ref()
     }
 
+    /// Where the statement at `index` of [`PLpgSqlFunction::statements`] is, or else the body:
+    /// where a rule reports a finding on the statement.
+    pub fn statement_range(&self, index: usize) -> Option<TextRange> {
+        self.locations()
+            .and_then(|locations| locations.statements.get(index)?.range)
+            .or_else(|| self.body_range())
+    }
+
     /// Where control can go in the function, see [`PlpgsqlFlow`]. Its statements are in the order
     /// of [`PLpgSqlFunction::statements`].
     ///
