@@ -522,8 +522,8 @@ mod tests {
                 "create database d with owner = owner_",
             ),
             (
-                "alter database d set search_path = $path",
-                "alter database d set search_path = path ",
+                "alter database d set search_path = $tenant",
+                "alter database d set search_path = tenant ",
             ),
             (
                 "select * from t where owner = :owner",
