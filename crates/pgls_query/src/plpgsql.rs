@@ -6,14 +6,11 @@ use regex::Regex;
 
 use crate::bindings::*;
 use crate::error::*;
-use crate::protobuf::{
-    self, PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, p_lpg_sql_datum,
-    p_lpg_sql_stmt::Node,
-};
+use crate::protobuf::{self, PLpgSqlFunction};
 
 /// Parses the PL/pgSQL functions of the `CREATE FUNCTION`, `CREATE PROCEDURE` and `DO` statements
 /// in `stmt`, one per statement, and returns libpg_query's parse trees of them. Their SQL
-/// statements and expressions are kept as text, see [`PLpgSqlExpr`].
+/// statements and expressions are kept as text, see [`protobuf::PLpgSqlExpr`].
 ///
 /// # Example
 ///
@@ -39,11 +36,7 @@ pub fn parse_plpgsql(stmt: &str) -> Result<PlpgsqlParseResult> {
         let message = unsafe { CStr::from_ptr((*result.error).message) }
             .to_string_lossy()
             .to_string();
-        let context = unsafe { (*result.error).context };
-        let lineno = (!context.is_null())
-            .then(|| Error::plpgsql_lineno(&unsafe { CStr::from_ptr(context) }.to_string_lossy()))
-            .flatten();
-        Err(Error::Plpgsql { message, lineno })
+        Err(Error::Parse(message))
     } else {
         let data = unsafe {
             std::slice::from_raw_parts(result.parse_tree.data as *const u8, result.parse_tree.len)
@@ -86,246 +79,6 @@ impl PlpgsqlParseResult {
     }
 }
 
-/// The `parse_mode` of an expression that is a whole SQL statement, [`RAW_PARSE_DEFAULT`]. The
-/// others are expressions and assignments, like `x > 0` and `x := f(y)`.
-///
-/// [`RAW_PARSE_DEFAULT`]: https://github.com/postgres/postgres/blob/REL_18_6/src/include/parser/parser.h#L41
-const RAW_PARSE_DEFAULT: i32 = 0;
-
-/// The `parse_mode` of an expression, `RAW_PARSE_PLPGSQL_EXPR`, which Postgres parses like a
-/// `SELECT` without its keyword ([`PLpgSQL_Expr`]).
-///
-/// [`PLpgSQL_Expr`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17560
-const RAW_PARSE_PLPGSQL_EXPR: i32 = 2;
-
-/// The `parse_mode`s of an assignment `target := value`, `RAW_PARSE_PLPGSQL_ASSIGN1` to `3` by
-/// the number of names of its target ([`PLAssignStmt`]).
-///
-/// [`PLAssignStmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17597
-const RAW_PARSE_PLPGSQL_ASSIGN: std::ops::RangeInclusive<i32> = 3..=5;
-
-impl PLpgSqlExpr {
-    /// Whether the expression is a whole SQL statement, like the `SELECT ...` of
-    /// `FOR r IN SELECT ...`, and not an expression like `x > 0`.
-    pub fn is_statement(&self) -> bool {
-        self.parse_mode == RAW_PARSE_DEFAULT
-    }
-
-    /// The value of an expression that isn't a statement, a suffix of its query: the query of
-    /// an expression like `x > 0`, and what comes after the `:=` or `=` of an assignment
-    /// `target := value`, whose target can have subscripts. Postgres parses both like a `SELECT`
-    /// without its keyword. `None` for a statement, and for an assignment that doesn't scan.
-    ///
-    /// Cost: a scan of the query of an assignment.
-    pub fn value(&self) -> Option<&str> {
-        match self.parse_mode {
-            RAW_PARSE_PLPGSQL_EXPR => Some(&self.query),
-            mode if RAW_PARSE_PLPGSQL_ASSIGN.contains(&mode) => {
-                let scanned = crate::scan(&self.query).ok()?;
-                let mut depth = 0usize;
-                let equals = scanned.tokens.iter().find(|token| {
-                    match token.token() {
-                        protobuf::Token::Ascii91 => depth += 1,
-                        protobuf::Token::Ascii93 => depth = depth.saturating_sub(1),
-                        protobuf::Token::ColonEquals | protobuf::Token::Ascii61 => {
-                            return depth == 0;
-                        }
-                        _ => {}
-                    }
-                    false
-                })?;
-                self.query.get(usize::try_from(equals.end).ok()?..)
-            }
-            _ => None,
-        }
-    }
-}
-
-impl PLpgSqlFunction {
-    /// The statements of the function's body, depth first in source order, nested ones
-    /// included: those of blocks, branches, loops and exception handlers.
-    pub fn statements(&self) -> impl Iterator<Item = &PLpgSqlStmt> {
-        let mut stack: Vec<&PLpgSqlStmt> = Vec::new();
-        if let Some(action) = &self.action {
-            let handlers = action.exceptions.iter().flat_map(|block| &block.exc_list);
-            stack.extend(handlers.flat_map(|handler| &handler.action).rev());
-            stack.extend(action.body.iter().rev());
-        }
-        std::iter::from_fn(move || {
-            let stmt = stack.pop()?;
-            let mut children = stmt.children();
-            children.reverse();
-            stack.extend(children);
-            Some(stmt)
-        })
-    }
-
-    /// The expressions of the function: the defaults and cursor queries of its variables, and
-    /// those of [`Self::statements`].
-    pub fn expressions(&self) -> impl Iterator<Item = &PLpgSqlExpr> {
-        self.datums
-            .iter()
-            .flat_map(PLpgSqlDatum::expressions)
-            .chain(self.statements().flat_map(PLpgSqlStmt::expressions))
-    }
-}
-
-impl PLpgSqlDatum {
-    /// The default value of a variable, and the query of a cursor variable.
-    pub fn expressions(&self) -> Vec<&PLpgSqlExpr> {
-        match &self.node {
-            Some(p_lpg_sql_datum::Node::Var(var)) => [&var.default_val, &var.cursor_explicit_expr]
-                .into_iter()
-                .flatten()
-                .collect(),
-            Some(p_lpg_sql_datum::Node::Row(row)) => row.default_val.iter().collect(),
-            Some(p_lpg_sql_datum::Node::Rec(rec)) => rec.default_val.iter().collect(),
-            Some(p_lpg_sql_datum::Node::Recfield(_)) | None => Vec::new(),
-        }
-    }
-}
-
-impl PLpgSqlStmt {
-    /// The statements directly nested in this one, in source order.
-    pub fn children(&self) -> Vec<&PLpgSqlStmt> {
-        match &self.node {
-            Some(Node::StmtBlock(block)) => {
-                let handlers = block.exceptions.iter().flat_map(|block| &block.exc_list);
-                block
-                    .body
-                    .iter()
-                    .chain(handlers.flat_map(|handler| &handler.action))
-                    .collect()
-            }
-            Some(Node::StmtIf(stmt)) => stmt
-                .then_body
-                .iter()
-                .chain(stmt.elsif_list.iter().flat_map(|elsif| &elsif.stmts))
-                .chain(&stmt.else_body)
-                .collect(),
-            Some(Node::StmtCase(stmt)) => stmt
-                .case_when_list
-                .iter()
-                .flat_map(|when| &when.stmts)
-                .chain(&stmt.else_stmts)
-                .collect(),
-            Some(Node::StmtLoop(stmt)) => stmt.body.iter().collect(),
-            Some(Node::StmtWhile(stmt)) => stmt.body.iter().collect(),
-            Some(Node::StmtFori(stmt)) => stmt.body.iter().collect(),
-            Some(Node::StmtFors(stmt)) => stmt.body.iter().collect(),
-            Some(Node::StmtForc(stmt)) => stmt.body.iter().collect(),
-            Some(Node::StmtForeachA(stmt)) => stmt.body.iter().collect(),
-            Some(Node::StmtDynfors(stmt)) => stmt.body.iter().collect(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// The expressions of this statement, not those of the statements nested in it.
-    pub fn expressions(&self) -> Vec<&PLpgSqlExpr> {
-        let Some(node) = &self.node else {
-            return Vec::new();
-        };
-        let (exprs, lists): (Vec<&Option<PLpgSqlExpr>>, Vec<&Vec<PLpgSqlExpr>>) = match node {
-            Node::StmtBlock(_)
-            | Node::StmtLoop(_)
-            | Node::StmtGetdiag(_)
-            | Node::StmtClose(_)
-            | Node::StmtCommit(_)
-            | Node::StmtRollback(_) => (vec![], vec![]),
-            Node::StmtAssign(stmt) => (vec![&stmt.expr], vec![]),
-            Node::StmtIf(stmt) => {
-                let mut exprs = vec![&stmt.cond];
-                exprs.extend(stmt.elsif_list.iter().map(|elsif| &elsif.cond));
-                (exprs, vec![])
-            }
-            Node::StmtCase(stmt) => {
-                let mut exprs = vec![&stmt.t_expr];
-                exprs.extend(stmt.case_when_list.iter().map(|when| &when.expr));
-                (exprs, vec![])
-            }
-            Node::StmtWhile(stmt) => (vec![&stmt.cond], vec![]),
-            Node::StmtFori(stmt) => (vec![&stmt.lower, &stmt.upper, &stmt.step], vec![]),
-            Node::StmtFors(stmt) => (vec![&stmt.query], vec![]),
-            Node::StmtForc(stmt) => (vec![&stmt.argquery], vec![]),
-            Node::StmtForeachA(stmt) => (vec![&stmt.expr], vec![]),
-            Node::StmtExit(stmt) => (vec![&stmt.cond], vec![]),
-            Node::StmtReturn(stmt) => (vec![&stmt.expr], vec![]),
-            Node::StmtReturnNext(stmt) => (vec![&stmt.expr], vec![]),
-            Node::StmtReturnQuery(stmt) => (vec![&stmt.query, &stmt.dynquery], vec![&stmt.params]),
-            Node::StmtRaise(stmt) => (
-                stmt.options.iter().map(|option| &option.expr).collect(),
-                vec![&stmt.params],
-            ),
-            Node::StmtAssert(stmt) => (vec![&stmt.cond, &stmt.message], vec![]),
-            Node::StmtExecsql(stmt) => (vec![&stmt.sqlstmt], vec![]),
-            Node::StmtDynexecute(stmt) => (vec![&stmt.query], vec![&stmt.params]),
-            Node::StmtDynfors(stmt) => (vec![&stmt.query], vec![&stmt.params]),
-            Node::StmtOpen(stmt) => (
-                vec![&stmt.argquery, &stmt.query, &stmt.dynquery],
-                vec![&stmt.params],
-            ),
-            Node::StmtFetch(stmt) => (vec![&stmt.expr], vec![]),
-            Node::StmtPerform(stmt) => (vec![&stmt.expr], vec![]),
-            Node::StmtCall(stmt) => (vec![&stmt.expr], vec![]),
-        };
-        exprs
-            .into_iter()
-            .flatten()
-            .chain(lists.into_iter().flatten())
-            .collect()
-    }
-
-    /// The line of the statement, counted from the line of the opening `$$`. 0 for a statement
-    /// that PL/pgSQL adds, like the `RETURN` at the end of a function.
-    pub fn lineno(&self) -> i32 {
-        let Some(node) = &self.node else {
-            return 0;
-        };
-        match node {
-            Node::StmtBlock(stmt) => stmt.lineno,
-            Node::StmtAssign(stmt) => stmt.lineno,
-            Node::StmtIf(stmt) => stmt.lineno,
-            Node::StmtCase(stmt) => stmt.lineno,
-            Node::StmtLoop(stmt) => stmt.lineno,
-            Node::StmtWhile(stmt) => stmt.lineno,
-            Node::StmtFori(stmt) => stmt.lineno,
-            Node::StmtFors(stmt) => stmt.lineno,
-            Node::StmtForc(stmt) => stmt.lineno,
-            Node::StmtForeachA(stmt) => stmt.lineno,
-            Node::StmtExit(stmt) => stmt.lineno,
-            Node::StmtReturn(stmt) => stmt.lineno,
-            Node::StmtReturnNext(stmt) => stmt.lineno,
-            Node::StmtReturnQuery(stmt) => stmt.lineno,
-            Node::StmtRaise(stmt) => stmt.lineno,
-            Node::StmtAssert(stmt) => stmt.lineno,
-            Node::StmtExecsql(stmt) => stmt.lineno,
-            Node::StmtDynexecute(stmt) => stmt.lineno,
-            Node::StmtDynfors(stmt) => stmt.lineno,
-            Node::StmtGetdiag(stmt) => stmt.lineno,
-            Node::StmtOpen(stmt) => stmt.lineno,
-            Node::StmtFetch(stmt) => stmt.lineno,
-            Node::StmtClose(stmt) => stmt.lineno,
-            Node::StmtPerform(stmt) => stmt.lineno,
-            Node::StmtCall(stmt) => stmt.lineno,
-            Node::StmtCommit(stmt) => stmt.lineno,
-            Node::StmtRollback(stmt) => stmt.lineno,
-        }
-    }
-
-    /// The expression whose value is the SQL statement that this statement runs, if it runs
-    /// dynamic SQL: `EXECUTE`, `FOR ... IN EXECUTE`, `RETURN QUERY EXECUTE` and
-    /// `OPEN ... FOR EXECUTE`.
-    pub fn dynamic_query(&self) -> Option<&PLpgSqlExpr> {
-        match self.node.as_ref()? {
-            Node::StmtDynexecute(stmt) => stmt.query.as_ref(),
-            Node::StmtDynfors(stmt) => stmt.query.as_ref(),
-            Node::StmtReturnQuery(stmt) => stmt.dynquery.as_ref(),
-            Node::StmtOpen(stmt) => stmt.dynquery.as_ref(),
-            _ => None,
-        }
-    }
-}
-
 /// Messages libpg_query reports on valid PL/pgSQL functions because it compiles them without a
 /// catalog: it only knows the types of `pg_catalog`, reads an unknown type in `public` as
 /// `record`, so an array of one as `_record`, which a variable can't have, finds no element type
@@ -351,42 +104,12 @@ static COMPOSITE_TYPE_ERROR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"\\?"([^"\\]+\.[^"\\]+)\\?" is not a known variable"#).unwrap());
 
 impl Error {
-    /// The line of the body in the context of an error of [`parse_plpgsql`], `compilation of
-    /// PL/pgSQL function "f" near line 3` ([`plpgsql_compile_error_callback`]), counted like
-    /// [`PLpgSqlStmt::lineno`]. It is the line of the statement that PL/pgSQL located last, so
-    /// the error is on it or after it: PL/pgSQL locates a SQL statement only after it parsed
-    /// it, and a block only at its end. libpg_query doesn't keep the position of the error in
-    /// the body (`internalpos`).
-    ///
-    /// [`plpgsql_compile_error_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L885
-    fn plpgsql_lineno(context: &str) -> Option<i32> {
-        context
-            .lines()
-            .find(|line| line.starts_with("compilation of PL/pgSQL function "))?
-            .rsplit_once(" near line ")?
-            .1
-            .parse()
-            .ok()
-    }
-
-    /// The text of the token that the message of a syntax error says it is at or near, like
-    /// `retur` of `syntax error at or near "retur"` ([`scanner_yyerror`], [`plpgsql_yyerror`]).
-    ///
-    /// [`scanner_yyerror`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L1222
-    /// [`plpgsql_yyerror`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_scanner.c#L534
-    pub fn near(&self) -> Option<&str> {
-        let (Error::Parse(message) | Error::Plpgsql { message, .. }) = self else {
-            return None;
-        };
-        message.split_once(" at or near \"")?.1.strip_suffix('"')
-    }
-
     /// Whether [`parse_plpgsql`] reports this error on a function that may be valid, because
     /// libpg_query compiles it without a catalog: it doesn't know the fields of a composite type
     /// or any type outside `pg_catalog`.
     pub fn is_false_positive_without_catalog(&self) -> bool {
         match self {
-            Error::Plpgsql { message, .. } => {
+            Error::Parse(message) => {
                 COMPOSITE_TYPE_ERROR_RE.is_match(message)
                     || NO_CATALOG_ERRORS
                         .iter()
@@ -400,7 +123,10 @@ impl Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protobuf::{PLpgSqlStmtBlock, p_lpg_sql_datum::Node as Datum};
+    use crate::protobuf::{
+        PLpgSqlDatum, PLpgSqlStmt, PLpgSqlStmtBlock, p_lpg_sql_datum::Node as Datum,
+        p_lpg_sql_stmt::Node,
+    };
 
     /// The body of the one function of `sql`.
     fn body(sql: &str) -> PLpgSqlStmtBlock {
@@ -499,39 +225,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             err,
-            Error::Plpgsql {
-                message: r#"syntax error at or near "retur""#.to_string(),
-                lineno: Some(1),
-            }
-        );
-        assert_eq!(err.near(), Some("retur"));
-    }
-
-    #[test]
-    fn keeps_the_line_of_the_error() {
-        let line_and_token = |body: &str| {
-            let err = parse_plpgsql(&format!(
-                "create function f() returns void language plpgsql as $$\n{body}$$"
-            ))
-            .unwrap_err();
-            let Error::Plpgsql { lineno, .. } = err else {
-                panic!("{err:?}");
-            };
-            (lineno, err.near().map(str::to_owned))
-        };
-        assert_eq!(
-            line_and_token("begin\n  null;\n  raise notice 'x' 'y';\nend\n"),
-            (Some(4), Some("'y'".to_owned()))
-        );
-        // A line before the error: PL/pgSQL locates a SQL statement after it parsed it, the
-        // block at its end, and `NULL` not at all.
-        assert_eq!(
-            line_and_token("begin\n  null;\n  select from from;\nend\n"),
-            (Some(1), Some("from".to_owned()))
-        );
-        assert_eq!(
-            line_and_token("begin\n  null;\n  return 1;\nend\n"),
-            (Some(4), None)
+            Error::Parse(r#"syntax error at or near "retur""#.to_string())
         );
     }
 
@@ -729,10 +423,33 @@ mod tests {
         let lines: Vec<_> = function.statements().map(PLpgSqlStmt::lineno).collect();
         // There are no columns or offsets.
         assert_eq!(lines, [5, 6, 7, 9]);
+        let lines: Vec<_> = function.datums.iter().map(PLpgSqlDatum::lineno).collect();
+        // The parameter and `found` are declared by PL/pgSQL.
+        assert_eq!(lines, [Some(0), Some(0), Some(3)]);
         let Some(Datum::Var(x)) = &function.datums[2].node else {
             panic!("{function:#?}");
         };
         assert_eq!((x.refname.as_str(), x.lineno), ("x", 3));
+    }
+
+    #[test]
+    fn has_the_labels_of_blocks_and_loops() {
+        let result = parse_plpgsql(
+            "create function f() returns void language plpgsql as $$
+            <<outer>>
+            declare i int;
+            begin
+              <<ints>> for i in 1..3 loop
+                exit outer when i > 1;
+              end loop;
+              for i in 1..3 loop null; end loop;
+            end $$",
+        )
+        .unwrap();
+        let function = result.function().unwrap();
+        let labels: Vec<_> = function.statements().map(PLpgSqlStmt::label).collect();
+        // The label of `EXIT` names the block, it doesn't declare one.
+        assert_eq!(labels, [Some("outer"), Some("ints"), None, None, None]);
     }
 
     #[test]
@@ -788,18 +505,12 @@ mod tests {
     #[test]
     fn recognises_composite_type_errors() {
         assert!(
-            Error::Plpgsql {
-                message: r#""v_row.id" is not a known variable"#.to_string(),
-                lineno: None,
-            }
-            .is_false_positive_without_catalog()
+            Error::Parse(r#""v_row.id" is not a known variable"#.to_string())
+                .is_false_positive_without_catalog()
         );
         assert!(
-            !Error::Plpgsql {
-                message: r#""v_id" is not a known variable"#.to_string(),
-                lineno: None,
-            }
-            .is_false_positive_without_catalog()
+            !Error::Parse(r#""v_id" is not a known variable"#.to_string())
+                .is_false_positive_without_catalog()
         );
     }
 
@@ -815,42 +526,5 @@ mod tests {
             let err = parse_plpgsql(input).expect_err(input);
             assert!(err.is_false_positive_without_catalog(), "{input}: {err}");
         }
-    }
-
-    #[test]
-    fn values_of_expressions_and_assignments() {
-        let result = parse_plpgsql(
-            "create function f(a int) returns int language plpgsql as $$
-            declare
-              x int := a + 1;
-              arr int[];
-              r record;
-            begin
-              x := x * 2;
-              arr[x = 1] = 3;
-              r.f := 'a:=b';
-              perform x;
-              if x > 0 then return x; end if;
-            end $$",
-        )
-        .unwrap();
-        let function = result.function().unwrap();
-        let values: Vec<_> = function
-            .expressions()
-            .map(|expr| (expr.query.as_str(), expr.value()))
-            .collect();
-        assert_eq!(
-            values,
-            [
-                ("a + 1", Some("a + 1")),
-                ("x := x * 2", Some(" x * 2")),
-                // The `=` of a subscript isn't that of the assignment.
-                ("arr[x = 1] = 3", Some(" 3")),
-                ("r.f := 'a:=b'", Some(" 'a:=b'")),
-                ("SELECT x", None),
-                // `RETURN x` returns the variable, without an expression.
-                ("x > 0", Some("x > 0")),
-            ]
-        );
     }
 }
