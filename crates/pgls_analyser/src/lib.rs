@@ -783,6 +783,63 @@ create function g() returns void language plpgsql as 'begin perform ''x'' || mis
         assert_eq!(texts, ["missing_a", "missing_b", "missing_c", "missing_d"]);
     }
 
+    /// Every rule gets the catalog, and `typecheck` only switches the typecheck rules: here
+    /// `avoidAlterEnumAddValue` reads the server version from it either way.
+    #[test]
+    fn every_rule_gets_the_catalog() {
+        let sql = "alter type my_enum add value 'new_value';\nselect * from missing;";
+        let rules = [
+            RuleFilter::Rule("correctness", "avoidAlterEnumAddValue"),
+            RuleFilter::Rule("typecheck", "unknownRelation"),
+        ];
+        let options = LinterOptions::default();
+        let analyser = Analyser::new(crate::AnalyserConfig {
+            options: &options,
+            filter: AnalysisFilter::from_enabled_rules(&rules),
+        });
+        let postgres_11 = pgls_catalog::Snapshot {
+            version: pgls_catalog::Version {
+                version_num: Some(110_000),
+                major_version: Some(11),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let catalog_base = std::sync::Arc::new(pgls_catalog::CatalogBase::new(
+            std::sync::Arc::new(postgres_11),
+        ));
+        let rules_reported = |typecheck: bool| {
+            let stmts = pgls_statement_splitter::split(sql)
+                .ranges
+                .into_iter()
+                .map(|range| {
+                    let text = &sql[range];
+                    let root = pgls_query::parse(text).unwrap().into_root().unwrap();
+                    AnalysableStatement::new(root, range).with_sql(text)
+                })
+                .collect();
+            let mut rules: Vec<_> = analyser
+                .analyse(crate::AnalyserParams {
+                    stmts,
+                    catalog_base: Some(catalog_base.clone()),
+                    search_path: vec!["public".into()],
+                    typecheck,
+                    ..Default::default()
+                })
+                .diagnostics
+                .iter()
+                .map(LinterDiagnostic::get_category_name)
+                .collect();
+            rules.sort_unstable();
+            rules
+        };
+        assert_eq!(
+            rules_reported(true),
+            ["lint/avoidAlterEnumAddValue", "lint/unknownRelation"]
+        );
+        assert_eq!(rules_reported(false), ["lint/avoidAlterEnumAddValue"]);
+    }
+
     /// The catalog of a fresh database of the newest Postgres of the regression fixtures.
     fn regress_catalog() -> std::sync::Arc<pgls_catalog::CatalogBase> {
         let version = pgls_postgres_regress::versions().pop().unwrap();
