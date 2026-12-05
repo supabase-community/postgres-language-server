@@ -3312,6 +3312,92 @@ async fn completions_offer_the_variables_in_scope_in_a_plpgsql_body(test_db: PgP
     );
 }
 
+/// A completion in a PL/pgSQL body costs O(statement at the cursor + variables of the function)
+/// on top of a completion in any statement: the names in scope are kept with the embedded
+/// statement. A file of 2,200 PL/pgSQL functions has about 20,000 statements and expressions; in
+/// a release build, the first completion in its last function takes TIMING_FIRST, most of it
+/// walking the file before the statement, and the next ones TIMING_NEXT.
+#[pgls_test_utils::db_test]
+async fn completions_in_a_plpgsql_body_of_a_large_file(test_db: PgPool) {
+    test_db
+        .execute("create table plpgsql_timing (id int);")
+        .await
+        .expect("setup sql failed");
+
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("test.sql");
+
+    let functions = 2_200;
+    let content = (0..functions)
+        .map(|i| {
+            format!(
+                "create function f{i}(a int) returns int language plpgsql as $$
+declare
+  b int := a + {i};
+begin
+  insert into plpgsql_timing values (a);
+  if b > 0 then
+    b := b + 1;
+  end if;
+  for i in 1..b loop b := b - i; end loop;
+  return b;
+end $$;\n"
+            )
+        })
+        .collect::<String>();
+    let position = TextSize::new(u32::try_from(content.rfind("b > 0").unwrap() + 1).unwrap());
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content,
+            version: 1,
+        })
+        .expect("Unable to open test file");
+
+    let complete = || {
+        let start = Instant::now();
+        let completions = workspace
+            .get_completions(crate::features::completions::GetCompletionsParams {
+                project_key,
+                path: path.clone(),
+                position,
+            })
+            .expect("Unable to request completions");
+        let elapsed = start.elapsed();
+        assert!(
+            completions
+                .items
+                .iter()
+                .any(|item| item.label == "b"
+                    && item.kind == pgls_completions::CompletionItemKind::Variable),
+            "{:?}",
+            completions.items
+        );
+        elapsed
+    };
+    let first = complete();
+    let next = complete();
+    eprintln!("first completion: {first:?}, next: {next:?}");
+    assert!(first < Duration::from_secs(60), "{first:?}");
+    assert!(next < Duration::from_secs(5), "{next:?}");
+}
+
 #[pgls_test_utils::db_test]
 async fn completions_see_the_ddl_before_the_statement(test_db: PgPool) {
     test_db
