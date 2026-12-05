@@ -3,3 +3,25 @@ source: crates/pgls_analyser/tests/postgres_regress.rs
 expression: "format!(\"{functions} PL/pgSQL functions and DO blocks\\n\\n{}\",\nfindings.join(\"\\n\"))"
 ---
 500 PL/pgSQL functions and DO blocks
+
+numerology.sql:85 noShadowedVariables: i
+plpgsql.sql:1011 noReservedKeywordNames: <<outer>>
+plpgsql.sql:1027 noShadowedVariables: rec
+plpgsql.sql:1518 noShadowedVariables: i
+plpgsql.sql:1879 noShadowedParameters: rc
+plpgsql.sql:2069 noShadowedParameters: p1
+plpgsql.sql:2546 noShadowedParameters: in1
+plpgsql.sql:2547 noShadowedParameters: out1
+plpgsql.sql:2558 noShadowedParameters: in1
+plpgsql.sql:2559 noShadowedParameters: out1
+plpgsql.sql:2573 noShadowedVariables: f1
+plpgsql.sql:2583 noShadowedParameters: in1
+plpgsql.sql:2586 noShadowedParameters: in1
+plpgsql.sql:2586 noShadowedVariables: in1
+plpgsql.sql:2597 noShadowedVariables: f1
+plpgsql.sql:2617 noShadowedParameters: f1
+plpgsql.sql:2844 noShadowedParameters: param1
+plpgsql.sql:2848 noShadowedParameters: param1
+plpgsql.sql:2848 noShadowedVariables: param1
+plpgsql.sql:3015 noShadowedVariables: c1
+plpgsql.sql:3891 noShadowedVariables: x

@@ -447,6 +447,55 @@ fn inner_variables_shadow_outer_ones() {
     assert_eq!(body.output_types(), [vec![int4()], vec![int8()]]);
 }
 
+/// The declarations of a body, each with the variable it shadows, as `name@line` and the
+/// shadowed variable's line.
+#[test]
+fn declarations_know_the_variables_they_shadow() {
+    let sql = "create function f(a int) returns void language plpgsql as $$
+declare x int; found int; c cursor (x int, y int) for select x, y; y int;
+begin
+  declare x int; a int; begin
+    for x in 1..2 loop null; end loop;
+  end;
+exception when others then
+  declare sqlerrm text; begin null; end;
+end $$";
+    let parsed = pgls_query::parse_plpgsql(sql).unwrap();
+    let stmt = pgls_query::parse(sql).unwrap().into_root().unwrap();
+    let scopes = PlpgsqlNames::of(&stmt, parsed.function().unwrap()).unwrap();
+    let declarations: Vec<_> = scopes
+        .names
+        .declarations()
+        .into_iter()
+        .map(|(declared, shadowed)| {
+            (
+                format!("{}@{}", declared.name, declared.lineno),
+                shadowed.map(|shadowed| shadowed.lineno),
+            )
+        })
+        .collect();
+    assert_eq!(
+        declarations,
+        [
+            // `found` shadows the variable that PL/pgSQL declares, on no line. The parameter `a`
+            // is no variable.
+            ("x@2".to_string(), None),
+            ("found@2".to_string(), Some(0)),
+            ("c@2".to_string(), None),
+            ("y@2".to_string(), None),
+            ("x@4".to_string(), Some(2)),
+            ("a@4".to_string(), None),
+            ("x@5".to_string(), Some(4)),
+            // `SQLERRM` of the exception handler, declared on the line of `EXCEPTION`.
+            ("sqlerrm@8".to_string(), Some(7)),
+            // The argument of the cursor shadows the variable of the cursor's block declared
+            // before it, not the one declared after it.
+            ("x@2".to_string(), Some(2)),
+            ("y@2".to_string(), None),
+        ]
+    );
+}
+
 #[test]
 fn defaults_only_see_earlier_declarations() {
     // `id` in the default of `a` is not the variable declared after it.

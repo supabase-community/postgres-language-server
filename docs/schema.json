@@ -1711,6 +1711,39 @@
             }
           ]
         },
+        "noReservedKeywordNames": {
+          "description": "A parameter, variable or label of a PL/pgSQL function or DO block whose name is a reserved keyword of SQL.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noShadowedParameters": {
+          "description": "A variable of a PL/pgSQL function that has the name of a parameter of the function.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noShadowedVariables": {
+          "description": "A variable of a PL/pgSQL function or DO block that has the name of a variable of an enclosing block.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "noUnreachableCode": {
           "description": "Statements that control can never reach in a PL/pgSQL function or DO block.",
           "anyOf": [
