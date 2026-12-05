@@ -505,7 +505,7 @@ impl CatalogFunctions {
                     !self.names.is_empty(),
                 )
                 .unwrap_or_else(|error| {
-                    !check_function_bodies || error.is_false_positive_without_catalog()
+                    !check_function_bodies || error.is_false_positive_without_catalog(sql)
                 })
             });
         if may_change_catalog {
