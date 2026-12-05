@@ -1113,7 +1113,10 @@ end $$";
         let source = &sql[assignment.range];
         // `SELECT ` stands for the target and the `:=`, the value maps to itself.
         let value = TextSize::of("SELECT  ");
-        assert_eq!(&source[usize::from(assignment.offsets.to_source(value))..], "x * 2");
+        assert_eq!(
+            &source[usize::from(assignment.offsets.to_source(value))..],
+            "x * 2"
+        );
         assert_eq!(assignment.offsets.to_source(TextSize::from(3)), 0.into());
         assert_eq!(
             assignment.offsets.to_statement(TextSize::of("x := x")),
