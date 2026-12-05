@@ -2283,6 +2283,7 @@ dependencies = [
  "pgls_lexer",
  "pgls_line_index",
  "pgls_migrations",
+ "pgls_plpgsql_check",
  "pgls_postgres_regress",
  "pgls_query",
  "pgls_query_ext",
