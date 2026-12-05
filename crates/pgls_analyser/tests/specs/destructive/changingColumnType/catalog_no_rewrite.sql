@@ -1,7 +1,6 @@
 -- Binary coercible changes, and changes that keep the type, don't rewrite the table. The table is
 -- created in a transaction of its own, since a table created in the same transaction isn't
 -- reported either way.
--- catalog: builtin
 -- expect_no_diagnostics
 begin;
 create table recipes (id int8, name varchar(20), body text, network cidr);
