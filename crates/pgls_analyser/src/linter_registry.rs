@@ -63,6 +63,8 @@ pub struct RegistryLinterRule {
     pub name: &'static str,
     /// Whether the rule reads the names looked up through the search path.
     pub reads_lookups: bool,
+    /// Whether the rule reads the names that resolve to exactly one object.
+    pub reads_references: bool,
     /// See [`LinterRule::REPORTS_DATABASE_ERROR`].
     pub reports_database_error: bool,
     /// See [`LinterRule::SCOPE`].
@@ -131,6 +133,7 @@ impl RegistryLinterRule {
             group: <R::Group as RuleGroup>::NAME,
             name: R::METADATA.name,
             reads_lookups: R::READS_LOOKUPS,
+            reads_references: R::READS_REFERENCES,
             reports_database_error: R::REPORTS_DATABASE_ERROR,
             scope: R::SCOPE,
             in_plpgsql_bodies: R::IN_PLPGSQL_BODIES,

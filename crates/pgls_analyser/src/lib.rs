@@ -223,6 +223,7 @@ impl<'a> Analyser<'a> {
             })
             .collect();
         let collect_lookups = rules.iter().any(|rule| rule.reads_lookups);
+        let collect_references = rules.iter().any(|rule| rule.reads_references);
         let function_rules = rules
             .iter()
             .any(|rule| rule.scope == RuleScope::PlpgsqlFunction);
@@ -258,7 +259,7 @@ impl<'a> Analyser<'a> {
             from: None,
             checkpoints: &[],
             resolve: ResolveOptions {
-                collect_references: false,
+                collect_references,
                 collect_lookups,
             },
             should_stop,

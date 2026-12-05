@@ -72,6 +72,12 @@ Code that loses data or breaks existing clients.
 | [renamingObject](./rules/renaming-object.md) 🛠 | Renaming an object or an enum value may break existing clients. | [squawk/renaming-object](https://squawkhq.com/docs/renaming-object) |
 | [renamingTable](./rules/renaming-table.md) 🛠 | Renaming tables may break existing queries and application code. | [squawk/renaming-table](https://squawkhq.com/docs/renaming-table) |
 
+## Performance
+
+| Rule | Description | Source |
+| --- | --- | --- |
+| [preferLowerVolatility](./rules/prefer-lower-volatility.md) | A `VOLATILE` PL/pgSQL function that could be declared `STABLE`. | [plpgsql_check/volatility-too-high](https://github.com/okbob/plpgsql_check) |
+
 ## Safety
 
 Valid code that may be dangerous against a live database: locks, rewrites, or blocking.
@@ -150,6 +156,7 @@ Code that fails at runtime because of names or types.
 | [unknownRelation](./rules/unknown-relation.md) ✅ 🔌 | A table, view, or materialized view does not exist. |  |
 | [unknownSchema](./rules/unknown-schema.md) ✅ 🔌 | A schema does not exist. |  |
 | [unknownType](./rules/unknown-type.md) ✅ 🔌 | A type does not exist. |  |
+| [volatilityMismatch](./rules/volatility-mismatch.md) 🔌 | A query in an `IMMUTABLE` or `STABLE` function that is more volatile than the function. | [plpgsql_check/volatility-too-low](https://github.com/okbob/plpgsql_check) |
 
 [//]: # (END RULES_INDEX)
 

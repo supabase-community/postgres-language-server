@@ -2,7 +2,9 @@ use std::cell::OnceCell;
 
 use pgls_analyse::{GroupCategory, RuleCategory, RuleGroup, RuleMetadata};
 use pgls_catalog::{Catalog, Session};
-use pgls_resolve::{Finding, FunctionContext, QueryOutput, Resolution, SearchPathLookup};
+use pgls_resolve::{
+    Finding, FunctionContext, QueryOutput, Reference, Resolution, SearchPathLookup,
+};
 
 use pgls_query::protobuf::{PLpgSqlExpr, PLpgSqlFunction, RangeVar, ScanToken, Token};
 use pgls_query_ext::plpgsql_body::{PlpgsqlBody, PlpgsqlLocations};
@@ -117,6 +119,21 @@ where
             R::METADATA.name
         );
         self.statement.lookups(self.file_context)
+    }
+
+    /// The names of the current statement that resolve to exactly one object, see
+    /// [`Resolution::references`]. Empty without a database snapshot, like
+    /// [`Self::resolution`].
+    ///
+    /// Empty unless the rule sets [`LinterRule::READS_REFERENCES`].
+    pub fn references(&self) -> &[Reference] {
+        debug_assert!(
+            R::READS_REFERENCES,
+            "rule {} reads references without READS_REFERENCES",
+            R::METADATA.name
+        );
+        self.resolution()
+            .map_or(&[], |resolution| resolution.references.as_slice())
     }
 
     /// The output of the current statement's query, see [`Resolution::output`]. Unlike

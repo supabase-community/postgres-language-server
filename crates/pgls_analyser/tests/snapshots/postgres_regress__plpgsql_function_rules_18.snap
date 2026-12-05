@@ -3,3 +3,507 @@ source: crates/pgls_analyser/tests/postgres_regress.rs
 expression: "format!(\"{functions} PL/pgSQL functions and DO blocks\\n\\n{}\",\nfindings.join(\"\\n\"))"
 ---
 500 PL/pgSQL functions and DO blocks
+
+aggregates.sql:1133 preferLowerVolatility: 
+begin
+	if state is null then
+		return NULL;
+	else
+		return state.total / state.count;
+	end if;
+end
+
+aggregates.sql:1144 preferLowerVolatility: 
+begin
+	if state is null then
+		return NULL;
+	else
+		return state.total;
+	end if;
+end
+
+aggregates.sql:1261 preferLowerVolatility: 
+begin
+	if state is null then
+		return NULL;
+	else
+		return state / 2;
+	end if;
+end
+
+aggregates.sql:1298 preferLowerVolatility: 
+BEGIN
+    IF $1 IS NULL THEN
+       RAISE 'erroneously called with NULL argument';
+    END IF;
+    RETURN NULL;
+END
+aggregates.sql:1434 preferLowerVolatility: 
+BEGIN
+    IF $1 IS NULL THEN
+       RAISE 'erroneously called with NULL argument';
+    END IF;
+    RETURN NULL;
+END
+case.sql:191 preferLowerVolatility: volatile
+case.sql:231 preferLowerVolatility: volatile
+case.sql:234 preferLowerVolatility: begin return array_eq($1, $2); end
+collate.icu.utf8.sql:281 preferLowerVolatility:  begin return $1 < $2; end 
+collate.icu.utf8.sql:297 preferLowerVolatility: 
+declare
+  xx text := x;
+  yy text := y;
+begin
+  return xx < yy;
+end
+
+collate.icu.utf8.sql:309 preferLowerVolatility: 
+declare
+  xx text COLLATE "POSIX" := x;
+  yy text := y;
+begin
+  return xx < yy;
+end
+
+collate.linux.utf8.sql:287 preferLowerVolatility:  begin return $1 < $2; end 
+collate.linux.utf8.sql:303 preferLowerVolatility: 
+declare
+  xx text := x;
+  yy text := y;
+begin
+  return xx < yy;
+end
+
+collate.linux.utf8.sql:315 preferLowerVolatility: 
+declare
+  xx text COLLATE "POSIX" := x;
+  yy text := y;
+begin
+  return xx < yy;
+end
+
+create_view.sql:577 preferLowerVolatility: 
+declare
+    rec1 record;
+begin
+    for rec1 in select * from tt14t
+    loop
+        return next rec1;
+    end loop;
+end;
+
+domain.sql:625 preferLowerVolatility: 
+declare v pos_int;
+begin
+    return p1;
+end
+domain.sql:633 preferLowerVolatility: 
+declare v pos_int := 0;
+begin
+    return p1;
+end
+domain.sql:714 preferLowerVolatility: 
+declare
+  x numeric(4,2)[1];
+begin
+  x[1] := $1;
+  return x[1];
+end
+domain.sql:727 preferLowerVolatility: 
+declare
+  x mynums;
+begin
+  x[1] := $1;
+  return x[1];
+end
+domain.sql:740 preferLowerVolatility: 
+declare
+  x mynums2;
+begin
+  x[1] := $1;
+  return x[1];
+end
+domain.sql:770 preferLowerVolatility: 
+declare
+  x orderedpair := '{1,2}';
+begin
+  x[2] := $1;
+  return x[2];
+end
+fast_default.sql:23 preferLowerVolatility: 
+BEGIN
+  RETURN (SELECT CASE
+               WHEN m.id = c.relfilenode THEN 'Unchanged'
+               ELSE 'Rewritten'
+               END
+           FROM m, pg_class AS c, pg_namespace AS s
+           WHERE c.relname = 't'
+               AND c.relnamespace = s.oid
+               AND s.nspname = 'fast_default');
+END;
+
+groupingsets.sql:46 preferLowerVolatility: 
+    begin
+      return query select v, i from generate_series(1,3) i;
+    end;
+  
+plpgsql.sql:1091 preferLowerVolatility: 
+declare
+    rec		record;
+    sltype	char(2);
+    retval	text;
+begin
+    select into rec * from WSlot where slotname = $1;
+    if not found then
+        return '''';
+    end if;
+    if rec.slotlink = '''' then
+        return ''-'';
+    end if;
+    sltype := substr(rec.slotlink, 1, 2);
+    if sltype = ''PH'' then
+        select into rec * from PHone where slotname = rec.slotlink;
+	retval := ''Phone '' || trim(rec.slotname);
+	if rec.comment != '''' then
+	    retval := retval || '' ('';
+	    retval := retval || rec.comment;
+	    retval := retval || '')'';
+	end if;
+	return retval;
+    end if;
+    if sltype = ''IF'' then
+	declare
+	    syrow	System%RowType;
+	    ifrow	IFace%ROWTYPE;
+        begin
+	    select into ifrow * from IFace where slotname = rec.slotlink;
+	    select into syrow * from System where name = ifrow.sysname;
+	    retval := syrow.name || '' IF '';
+	    retval := retval || ifrow.ifname;
+	    if syrow.comment != '''' then
+	        retval := retval || '' ('';
+		retval := retval || syrow.comment;
+		retval := retval || '')'';
+	    end if;
+	    return retval;
+	end;
+    end if;
+    return rec.slotlink;
+end;
+
+plpgsql.sql:1490 preferLowerVolatility: 
+DECLARE
+	rec RECORD;
+BEGIN
+	FOR rec IN select * from found_test_tbl LOOP
+		RETURN NEXT rec;
+	END LOOP;
+	RETURN;
+END;
+plpgsql.sql:1502 preferLowerVolatility: 
+DECLARE
+	row found_test_tbl%ROWTYPE;
+BEGIN
+	FOR row IN select * from found_test_tbl LOOP
+		RETURN NEXT row;
+	END LOOP;
+	RETURN;
+END;
+plpgsql.sql:1514 preferLowerVolatility: 
+DECLARE
+	i int;
+BEGIN
+	FOR i IN $1 .. $2 LOOP
+		RETURN NEXT i + 1;
+	END LOOP;
+	RETURN;
+END;
+plpgsql.sql:1526 preferLowerVolatility: 
+DECLARE
+	retval RECORD;
+BEGIN
+	IF $1 > 10 THEN
+		SELECT INTO retval 5, 10, 15;
+		RETURN NEXT retval;
+		RETURN NEXT retval;
+	ELSE
+		SELECT INTO retval 50, 5::numeric, ''xxx''::text;
+		RETURN NEXT retval;
+		RETURN NEXT retval;
+	END IF;
+	RETURN;
+END;
+plpgsql.sql:1545 preferLowerVolatility: 
+DECLARE
+	retval RECORD;
+BEGIN
+	IF $1 > 10 THEN
+		SELECT INTO retval 5, 10, 15;
+		RETURN retval;
+	ELSE
+		SELECT INTO retval 50, 5::numeric, ''xxx''::text;
+		RETURN retval;
+	END IF;
+END;
+plpgsql.sql:1565 preferLowerVolatility: 
+begin
+  return x + 1;
+end
+plpgsql.sql:1575 preferLowerVolatility: 
+begin
+  return array[x + 1, x + 2];
+end
+plpgsql.sql:1584 preferLowerVolatility: 
+begin
+  return x[1];
+end
+plpgsql.sql:1595 preferLowerVolatility: 
+begin
+  return x;
+end
+plpgsql.sql:1612 preferLowerVolatility: 
+begin
+  return array[lower(x), upper(x)];
+end
+plpgsql.sql:1621 preferLowerVolatility: 
+begin
+  return array[x, y];
+end
+plpgsql.sql:1630 preferLowerVolatility: 
+begin
+  return array[lower(x), upper(x), y, z];
+end
+plpgsql.sql:1647 preferLowerVolatility: 
+begin
+  return x;
+end
+plpgsql.sql:1659 preferLowerVolatility: 
+begin
+  x := a || b;
+  y := array[c, d];
+end
+plpgsql.sql:1688 preferLowerVolatility: 
+begin
+  j := i+1;
+  return;
+end
+plpgsql.sql:1697 preferLowerVolatility: 
+begin
+  i := i+1;
+end
+plpgsql.sql:1707 preferLowerVolatility: 
+begin
+  j := i+1;
+  return next;
+  j := i+2;
+  return next;
+  return;
+end
+plpgsql.sql:1720 preferLowerVolatility: 
+begin
+  j := i;
+  j := j+1;
+  k := 'foo';
+end
+plpgsql.sql:1732 preferLowerVolatility: 
+begin
+  j := i+1;
+  k := 'foo';
+  return next;
+  j := j+1;
+  k := 'foot';
+  return next;
+end
+plpgsql.sql:1746 preferLowerVolatility: 
+begin
+  j := i;
+  k := array[j,j];
+  return;
+end
+plpgsql.sql:1758 preferLowerVolatility: 
+begin
+  j := lower(i);
+  k := array[lower(i),upper(i)];
+  return;
+end
+plpgsql.sql:1868 preferLowerVolatility: 
+declare
+    rc refcursor;
+begin
+    open rc for select a from rc_test;
+    return rc;
+end
+
+plpgsql.sql:1890 preferLowerVolatility: 
+begin
+    open rc for select a from rc_test;
+    return rc;
+end
+
+plpgsql.sql:1937 preferLowerVolatility: 
+declare
+    rc constant refcursor;
+begin
+    open rc for select a from rc_test;
+    return rc;
+end
+
+plpgsql.sql:1949 preferLowerVolatility: 
+declare
+    rc constant refcursor := 'my_cursor_name';
+begin
+    open rc for select a from rc_test;
+    return rc;
+end
+
+plpgsql.sql:2176 preferLowerVolatility: 
+begin
+    perform 2+2;
+end;
+plpgsql.sql:2544 preferLowerVolatility: 
+declare
+in1 int;
+out1 int;
+begin
+end
+
+plpgsql.sql:2556 preferLowerVolatility: 
+declare
+in1 int;
+out1 int;
+begin
+end
+
+plpgsql.sql:2616 preferLowerVolatility: 
+declare f1 int; begin return 1; end 
+plpgsql.sql:3088 preferLowerVolatility: 
+declare
+  v compostype;
+begin
+  v := (1, 'hello');
+  return v;
+end;
+
+plpgsql.sql:3100 preferLowerVolatility: 
+declare
+  v record;
+begin
+  v := (1, 'hello'::varchar);
+  return v;
+end;
+
+plpgsql.sql:3112 preferLowerVolatility: 
+begin
+  return (1, 'hello'::varchar);
+end;
+
+plpgsql.sql:3121 preferLowerVolatility: 
+begin
+  return (1, 'hello');
+end;
+
+plpgsql.sql:3141 preferLowerVolatility: 
+declare
+  v record;
+begin
+  v := (1, 'hello');
+  return v;
+end;
+
+plpgsql.sql:3153 preferLowerVolatility: 
+begin
+  return (1, 'hello');
+end;
+
+plpgsql.sql:3189 preferLowerVolatility: 
+declare x int := 42;
+begin
+  return x;
+end;
+
+plpgsql.sql:3201 preferLowerVolatility: 
+declare
+  v compostype;
+begin
+  v := (1, 'hello');
+  return v;
+end;
+
+plpgsql.sql:3623 preferLowerVolatility: 
+BEGIN
+  IF fail THEN
+    RAISE EXCEPTION 'fail ...';
+  END IF;
+  error_code := 1;
+  new_id := 1;
+  RETURN;
+END;
+
+plpgsql.sql:3643 preferLowerVolatility: 
+DECLARE
+  arr text[];
+  lr text;
+  i integer;
+BEGIN
+  arr := array[array['foo','bar'], array['baz', 'quux']];
+  lr := 'fool';
+  i := 1;
+  -- use sub-SELECTs to make expressions non-simple
+  arr[(SELECT i)][(SELECT i+1)] := (SELECT lr);
+  RETURN arr;
+END;
+
+plpgsql.sql:3662 preferLowerVolatility: 
+declare
+   i integer NOT NULL := 0;
+begin
+  begin
+    i := (SELECT NULL::integer);  -- should throw error
+  exception
+    WHEN OTHERS THEN
+      i := (SELECT 1::integer);
+  end;
+  return i;
+end;
+
+plpgsql.sql:3730 preferLowerVolatility: 
+begin
+  return $1;
+end
+plpgsql.sql:4122 preferLowerVolatility: 
+declare res orderedarray;
+begin
+  res := array[x1, x2];
+  res[2] := x3;
+  return res;
+end
+plpgsql.sql:4293 preferLowerVolatility: 
+declare
+  fn_oid regprocedure;
+begin
+  get diagnostics fn_oid = pg_routine_oid;
+  return fn_oid;
+end;
+
+rangefuncs.sql:174 preferLowerVolatility: DECLARE rngfuncint int; BEGIN SELECT rngfuncid into rngfuncint FROM rngfunc WHERE rngfuncid = $1; RETURN rngfuncint; END;
+rangefuncs.sql:185 preferLowerVolatility: DECLARE rngfunctup rngfunc%ROWTYPE; BEGIN SELECT * into rngfunctup FROM rngfunc WHERE rngfuncid = $1; RETURN rngfunctup; END;
+select_distinct.sql:131 preferLowerVolatility: 
+  BEGIN
+    RETURN a;
+  END;
+
+select_distinct.sql:142 preferLowerVolatility: 
+  BEGIN
+    RETURN a;
+  END;
+
+select_parallel.sql:13 preferLowerVolatility: begin return $1; end
+select_parallel.sql:377 preferLowerVolatility: volatile
+select_parallel.sql:500 preferLowerVolatility: declare x int[];
+  begin
+    x[1] := $1;
+    x[2] := $2;
+    return x;
+  end
+sqljson.sql:523 preferLowerVolatility: VOLATILE
+transactions.sql:331 preferLowerVolatility: volatile

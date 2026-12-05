@@ -22,6 +22,10 @@ pub trait LinterRule: RuleMeta + Sized {
     /// name resolution of each statement, only when an enabled rule reads them.
     const READS_LOOKUPS: bool = false;
 
+    /// Whether the rule reads [`LinterRuleContext::references`]. The references are collected
+    /// by the name resolution of each statement, only when an enabled rule reads them.
+    const READS_REFERENCES: bool = false;
+
     /// Whether the rule reports an error that Postgres also raises when it prepares the
     /// statement, without a position. The database check doesn't report Postgres' error again
     /// for a statement the rule reported, see [`crate::StatementAnalysis`].
