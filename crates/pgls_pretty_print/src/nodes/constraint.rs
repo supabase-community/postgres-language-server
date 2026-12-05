@@ -10,7 +10,9 @@ pub(super) fn emit_constraint(e: &mut EventEmitter, n: &Constraint) {
 
 /// A constraint of `ALTER DOMAIN ... ADD`.
 pub(super) fn emit_domain_constraint(e: &mut EventEmitter, n: &Constraint) {
-    emit_constraint_of(e, n, Owner::Domain);
+    // ALTER DOMAIN calls this helper directly rather than emit_node, so this is the only place
+    // that can emit the comments written next to its constraint.
+    emit_with_comments_at(e, n.location, |e| emit_constraint_of(e, n, Owner::Domain));
 }
 
 /// What a constraint belongs to. The parse tree can't tell a domain's `NOT NULL` from a table's

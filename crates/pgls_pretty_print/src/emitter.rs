@@ -263,18 +263,43 @@ impl EventEmitter {
     /// Emits and consumes the comments before `location` that were written before `keyword`,
     /// the way trailing comments of the previous node are emitted.
     pub(crate) fn take_comments_before_keyword_at(&mut self, location: i32, keyword: &str) {
-        let Some(comments) = self.leading_comments.get_mut(&location) else {
-            return;
+        let before_keyword =
+            Self::remove_before_keyword(&mut self.leading_comments, location, keyword);
+        self.emit_trailing_comments(before_keyword);
+    }
+
+    /// Emits and consumes the comments after `location` that were written before `keyword`.
+    ///
+    /// A node whose parent writes keywords after it, like the column of `ALTER COLUMN c TYPE int`,
+    /// holds the comments written after each of them that no node follows. Taken before each
+    /// keyword, they stay where they were written.
+    pub(crate) fn take_trailing_comments_before_keyword_at(
+        &mut self,
+        location: i32,
+        keyword: &str,
+    ) {
+        let before_keyword =
+            Self::remove_before_keyword(&mut self.trailing_comments, location, keyword);
+        self.emit_trailing_comments(before_keyword);
+    }
+
+    fn remove_before_keyword(
+        comments_by_location: &mut HashMap<i32, Vec<Comment>>,
+        location: i32,
+        keyword: &str,
+    ) -> Vec<Comment> {
+        let Some(comments) = comments_by_location.get_mut(&location) else {
+            return Vec::new();
         };
         let (before_keyword, rest): (Vec<_>, Vec<_>) = std::mem::take(comments)
             .into_iter()
             .partition(|comment| comment.before_keyword.as_deref() == Some(keyword));
         if rest.is_empty() {
-            self.leading_comments.remove(&location);
+            comments_by_location.remove(&location);
         } else {
             *comments = rest;
         }
-        self.emit_trailing_comments(before_keyword);
+        before_keyword
     }
 
     /// Emits and consumes the comments before `location` the way trailing comments of the previous
