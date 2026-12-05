@@ -36,7 +36,11 @@ pub fn parse_plpgsql(stmt: &str) -> Result<PlpgsqlParseResult> {
         let message = unsafe { CStr::from_ptr((*result.error).message) }
             .to_string_lossy()
             .to_string();
-        Err(Error::Parse(message))
+        let context = unsafe { (*result.error).context };
+        let lineno = (!context.is_null())
+            .then(|| Error::plpgsql_lineno(&unsafe { CStr::from_ptr(context) }.to_string_lossy()))
+            .flatten();
+        Err(Error::Plpgsql { message, lineno })
     } else {
         let data = unsafe {
             std::slice::from_raw_parts(result.parse_tree.data as *const u8, result.parse_tree.len)
@@ -104,12 +108,42 @@ static COMPOSITE_TYPE_ERROR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"\\?"([^"\\]+\.[^"\\]+)\\?" is not a known variable"#).unwrap());
 
 impl Error {
+    /// The line of the body in the context of an error of [`parse_plpgsql`], `compilation of
+    /// PL/pgSQL function "f" near line 3` ([`plpgsql_compile_error_callback`]), counted like
+    /// [`PLpgSqlStmt::lineno`]. It is the line of the statement that PL/pgSQL located last, so
+    /// the error is on it or after it: PL/pgSQL locates a SQL statement only after it parsed
+    /// it, and a block only at its end. libpg_query doesn't keep the position of the error in
+    /// the body (`internalpos`).
+    ///
+    /// [`plpgsql_compile_error_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L885
+    fn plpgsql_lineno(context: &str) -> Option<i32> {
+        context
+            .lines()
+            .find(|line| line.starts_with("compilation of PL/pgSQL function "))?
+            .rsplit_once(" near line ")?
+            .1
+            .parse()
+            .ok()
+    }
+
+    /// The text of the token that the message of a syntax error says it is at or near, like
+    /// `retur` of `syntax error at or near "retur"` ([`scanner_yyerror`], [`plpgsql_yyerror`]).
+    ///
+    /// [`scanner_yyerror`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L1222
+    /// [`plpgsql_yyerror`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_scanner.c#L534
+    pub fn near(&self) -> Option<&str> {
+        let (Error::Parse(message) | Error::Plpgsql { message, .. }) = self else {
+            return None;
+        };
+        message.split_once(" at or near \"")?.1.strip_suffix('"')
+    }
+
     /// Whether [`parse_plpgsql`] reports this error on a function that may be valid, because
     /// libpg_query compiles it without a catalog: it doesn't know the fields of a composite type
     /// or any type outside `pg_catalog`.
     pub fn is_false_positive_without_catalog(&self) -> bool {
         match self {
-            Error::Parse(message) => {
+            Error::Plpgsql { message, .. } => {
                 COMPOSITE_TYPE_ERROR_RE.is_match(message)
                     || NO_CATALOG_ERRORS
                         .iter()
@@ -225,7 +259,39 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             err,
-            Error::Parse(r#"syntax error at or near "retur""#.to_string())
+            Error::Plpgsql {
+                message: r#"syntax error at or near "retur""#.to_string(),
+                lineno: Some(1),
+            }
+        );
+        assert_eq!(err.near(), Some("retur"));
+    }
+
+    #[test]
+    fn keeps_the_line_of_the_error() {
+        let line_and_token = |body: &str| {
+            let err = parse_plpgsql(&format!(
+                "create function f() returns void language plpgsql as $$\n{body}$$"
+            ))
+            .unwrap_err();
+            let Error::Plpgsql { lineno, .. } = err else {
+                panic!("{err:?}");
+            };
+            (lineno, err.near().map(str::to_owned))
+        };
+        assert_eq!(
+            line_and_token("begin\n  null;\n  raise notice 'x' 'y';\nend\n"),
+            (Some(4), Some("'y'".to_owned()))
+        );
+        // A line before the error: PL/pgSQL locates a SQL statement after it parsed it, the
+        // block at its end, and `NULL` not at all.
+        assert_eq!(
+            line_and_token("begin\n  null;\n  select from from;\nend\n"),
+            (Some(1), Some("from".to_owned()))
+        );
+        assert_eq!(
+            line_and_token("begin\n  null;\n  return 1;\nend\n"),
+            (Some(4), None)
         );
     }
 
@@ -505,12 +571,18 @@ mod tests {
     #[test]
     fn recognises_composite_type_errors() {
         assert!(
-            Error::Parse(r#""v_row.id" is not a known variable"#.to_string())
-                .is_false_positive_without_catalog()
+            Error::Plpgsql {
+                message: r#""v_row.id" is not a known variable"#.to_string(),
+                lineno: None,
+            }
+            .is_false_positive_without_catalog()
         );
         assert!(
-            !Error::Parse(r#""v_id" is not a known variable"#.to_string())
-                .is_false_positive_without_catalog()
+            !Error::Plpgsql {
+                message: r#""v_id" is not a known variable"#.to_string(),
+                lineno: None,
+            }
+            .is_false_positive_without_catalog()
         );
     }
 

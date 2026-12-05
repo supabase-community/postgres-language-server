@@ -3281,15 +3281,16 @@ $$;
                     if msg.diagnostics.iter().any(|d| {
                         d.message
                             .contains("Invalid statement: syntax error at or near \"declre\"")
+                            // At the token, not over the whole body.
                             && d.range
                                 == Range {
                                     start: Position {
-                                        line: 5,
-                                        character: 9,
+                                        line: 6,
+                                        character: 4,
                                     },
                                     end: Position {
-                                        line: 11,
-                                        character: 0,
+                                        line: 6,
+                                        character: 10,
                                     },
                                 }
                     }) {
