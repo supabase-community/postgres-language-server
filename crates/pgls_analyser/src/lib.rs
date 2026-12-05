@@ -675,15 +675,74 @@ mod tests {
         assert_eq!(stopped.diagnostics.len(), 127);
     }
 
+    /// Findings in PL/pgSQL bodies are at their text in the file, also in an expression, which
+    /// is analysed as a `SELECT` of its value, and in a body quoted with `'`.
+    #[test]
+    fn findings_in_plpgsql_bodies_are_at_their_text() {
+        let sql = "create function f(n int) returns int language plpgsql as $$
+declare
+  total int;
+begin
+  select count(*) into total from pg_class where relpages = missing_a;
+  total := total + missing_b;
+  if missing_c > 0 then return total; end if;
+  return 0;
+end $$;
+create function g() returns void language plpgsql as 'begin perform ''x'' || missing_d; end';";
+        let mut stmts = Vec::new();
+        for range in pgls_statement_splitter::split(sql).ranges {
+            let text = &sql[range];
+            let root = pgls_query::parse(text).unwrap().into_root().unwrap();
+            let body = AnalysableStatement::function_body(&root, text, range);
+            stmts.push(AnalysableStatement::new(root, range).with_sql(text));
+            stmts.extend(body);
+        }
+        let rule_filter = RuleFilter::Rule("typecheck", "unknownColumn");
+        let options = LinterOptions::default();
+        let analyser = Analyser::new(crate::AnalyserConfig {
+            options: &options,
+            filter: AnalysisFilter {
+                enabled_rules: Some(slice::from_ref(&rule_filter)),
+                ..Default::default()
+            },
+        });
+        let result = analyser.analyse(crate::AnalyserParams {
+            stmts,
+            catalog_base: Some(regress_catalog()),
+            search_path: vec!["public".into()],
+            typecheck: true,
+            ..Default::default()
+        });
+        let texts: Vec<_> = result
+            .diagnostics
+            .iter()
+            .map(|diagnostic| {
+                &sql[pgls_diagnostics::Diagnostic::location(diagnostic)
+                    .span
+                    .unwrap()]
+            })
+            .collect();
+        assert_eq!(texts, ["missing_a", "missing_b", "missing_c", "missing_d"]);
+    }
+
+    /// The catalog of a fresh database of the newest Postgres of the regression fixtures.
+    fn regress_catalog() -> std::sync::Arc<pgls_catalog::CatalogBase> {
+        let version = pgls_postgres_regress::versions().pop().unwrap();
+        let snapshot: pgls_catalog::Snapshot =
+            serde_json::from_str(&version.catalog_json()).unwrap();
+        std::sync::Arc::new(pgls_catalog::CatalogBase::new(std::sync::Arc::new(
+            snapshot,
+        )))
+    }
+
     /// Linting a PL/pgSQL function costs O(statements and expressions of its body): each is
     /// resolved once with the names in scope at it, and its scope costs a copy of the function's
     /// parameters. 4,000 functions with four statements and expressions each, with every rule and
-    /// typechecking on. In a release build, a file of 20,000 such functions (100,000 statements)
-    /// takes about 2.4 s to analyse, about 1.1 s more than the same file without the bodies.
+    /// typechecking on. In a release build, 20,000 such functions (100,000 statements) take
+    /// 5.3 s.
     #[test]
     fn plpgsql_bodies_are_linted_in_linear_time() {
         use pgls_text_size::TextSize;
-        use std::sync::Arc;
 
         let functions = 4_000;
         let function = |i: usize| {
@@ -705,10 +764,7 @@ end $$;\n"
         for i in 0..functions {
             let text = function(i);
             let text = text.trim_end();
-            let range = TextRange::at(
-                start.try_into().unwrap(),
-                TextSize::of(text),
-            );
+            let range = TextRange::at(start.try_into().unwrap(), TextSize::of(text));
             let root = pgls_query::parse(text).unwrap().into_root().unwrap();
             let body = AnalysableStatement::function_body(&root, text, range);
             assert_eq!(body.len(), 4, "{body:?}");
@@ -717,9 +773,6 @@ end $$;\n"
             start += text.len() + 1;
         }
         assert_eq!(start, sql.len());
-        let version = pgls_postgres_regress::versions().pop().unwrap();
-        let snapshot: pgls_catalog::Snapshot =
-            serde_json::from_str(&version.catalog_json()).unwrap();
         let options = LinterOptions::default();
         let analyser = Analyser::new(crate::AnalyserConfig {
             options: &options,
@@ -728,7 +781,7 @@ end $$;\n"
         let started = std::time::Instant::now();
         let result = analyser.analyse(crate::AnalyserParams {
             stmts,
-            catalog_base: Some(Arc::new(pgls_catalog::CatalogBase::new(Arc::new(snapshot)))),
+            catalog_base: Some(regress_catalog()),
             search_path: vec!["public".into()],
             typecheck: true,
             ..Default::default()
@@ -738,9 +791,7 @@ end $$;\n"
         let in_bodies = result
             .diagnostics
             .iter()
-            .filter(|diagnostic| {
-                !diagnostic.get_category_name().starts_with("lint/require")
-            })
+            .filter(|diagnostic| !diagnostic.get_category_name().starts_with("lint/require"))
             .count();
         assert_eq!(in_bodies, 0, "{:?}", result.diagnostics.first());
         assert!(elapsed < std::time::Duration::from_secs(60), "{elapsed:?}");
