@@ -222,15 +222,10 @@ mod tests {
             .remove(0);
         assert!(function.returns_at_end());
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::parse_plpgsql;
 
     #[test]
     fn declare_sections_end_at_their_begin() {
-        let function = parse_plpgsql(
+        let function = crate::parse_plpgsql(
             "create function f() returns int language plpgsql as $$
 declare
   a int := 1;

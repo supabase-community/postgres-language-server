@@ -130,8 +130,7 @@ impl LinterRule for RequireReturn {
         } else {
             "Control reaches the end of this function without a RETURN."
         };
-        // At the head of the body, on the line where plpgsql_check's finding starts, so that the
-        // database check takes it for this one.
+        // At the head of the body, where plpgsql_check's finding, which covers the body, starts.
         let body = plpgsql.body();
         let span = body
             .and_then(PlpgsqlBody::head)
