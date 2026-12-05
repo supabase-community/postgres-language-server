@@ -3278,8 +3278,8 @@ async fn completions_offer_the_variables_in_scope_in_a_plpgsql_body(test_db: PgP
     );
     // The body of a loop, and its variable.
     assert_eq!(
-        names("  for i in 1..10 loop\n    total := total + i|;\n  end loop;"),
-        ["i: int4"]
+        names("  for counter in 1..10 loop\n    total := total + coun|;\n  end loop;"),
+        ["counter: int4"]
     );
     // An assignment.
     assert_eq!(
@@ -3298,7 +3298,7 @@ async fn completions_offer_the_variables_in_scope_in_a_plpgsql_body(test_db: PgP
     );
     // A nested block's variable hides the parameter, and is out of scope after the block.
     assert_eq!(
-        names("  declare user_id text; begin\n    total := length(user_i|);\n  end;"),
+        names("  declare user_id text; begin\n    user_name := user_i|;\n  end;"),
         ["user_id: text"]
     );
     assert_eq!(
