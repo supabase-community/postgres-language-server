@@ -686,3 +686,58 @@ fn a_carriage_return_ends_a_line_comment() {
         "select\n  -\n  --\n  p --}\n;"
     );
 }
+
+/// Comments before a command are attached to the command's first node, which it writes after its
+/// keywords, and came out after `add column`: one moved to the line before on the next pass, two
+/// never settled (#1583).
+#[test]
+fn comments_before_an_alter_table_command_stay_before_it() {
+    for (sql, expected) in [
+        (
+            "alter table t\n-- one\n-- two\nadd column a text,\nadd column b text;",
+            "alter table t\n  -- one\n  -- two\n  add column a text,\n  add column b text;",
+        ),
+        (
+            "alter table t\nadd column a text,\n-- one\n-- two\nadd column b text;",
+            "alter table t\n  add column a text,\n  -- one\n  -- two\n  add column b text;",
+        ),
+        (
+            "alter table t\n-- one\nadd column a text,\nadd column b text;",
+            "alter table t\n  -- one\n  add column a text,\n  add column b text;",
+        ),
+        (
+            "alter table t\n-- one\nalter column a type int,\n-- two\ndrop column b,\n\
+             -- three\nadd constraint c check (a > 0);",
+            "alter table t\n  -- one\n  alter column a type int,\n  -- two\n  drop column b,\n  \
+             -- three\n  add constraint c check (a > 0);",
+        ),
+        (
+            "alter table t /* c */ add column a text",
+            "alter table t\n  /* c */ add column a text;",
+        ),
+    ] {
+        assert_eq!(format_idempotently(sql, &FormatConfig::default()), expected);
+    }
+}
+
+/// The parameter list writes each parameter with a typed emitter, which never took the comments of
+/// the parameter's location, so a comment before a parameter couldn't be placed (#1583).
+#[test]
+fn comments_before_a_function_parameter_stay_before_it() {
+    for (sql, expected) in [
+        (
+            "create function f(\n  a int,\n  -- one\n  -- two\n  b int\n) returns int language sql as $$ select 1 $$;",
+            "create function\nf(\n  a int,\n  -- one\n  -- two\n  b int\n)\nreturns int\nlanguage sql\nas $$ select 1 $$;",
+        ),
+        (
+            "create function f(\n  a int,\n  -- one\n  b int\n) returns int language sql as $$ select 1 $$;",
+            "create function\nf(\n  a int,\n  -- one\n  b int\n)\nreturns int\nlanguage sql\nas $$ select 1 $$;",
+        ),
+        (
+            "create function f(\n  -- one\n  a int,\n  b int\n) returns int language sql as $$ select 1 $$;",
+            "create function\nf(\n  -- one\n  a int,\n  b int\n)\nreturns int\nlanguage sql\nas $$ select 1 $$;",
+        ),
+    ] {
+        assert_eq!(format_idempotently(sql, &FormatConfig::default()), expected);
+    }
+}
