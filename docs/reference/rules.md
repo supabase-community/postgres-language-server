@@ -24,6 +24,8 @@ Code that fails at runtime for reasons other than names or types.
 | [banUncommittedTransaction](./rules/ban-uncommitted-transaction.md) ✅ 🛠 🔧 | A transaction is started but never committed or rolled back. | [squawk/ban-uncommitted-transaction](https://squawkhq.com/docs/ban-uncommitted-transaction) |
 | [identifierTooLong](./rules/identifier-too-long.md) ✅ 🔧 | Identifiers longer than 63 bytes are silently truncated. | [squawk/identifier-too-long](https://squawkhq.com/docs/identifier-too-long) |
 | [invalidDropTypeSignature](./rules/invalid-drop-type-signature.md) ✅ | `DROP TYPE` and `DROP DOMAIN` don't take a parameter list. |  |
+| [noReraiseOutsideHandler](./rules/no-reraise-outside-handler.md) ✅ | `RAISE` without parameters outside an exception handler. | [plpgsql_check/raise-outside-handler](https://github.com/okbob/plpgsql_check) |
+| [noStackedDiagnosticsOutsideHandler](./rules/no-stacked-diagnostics-outside-handler.md) ✅ | `GET STACKED DIAGNOSTICS` outside an exception handler. | [plpgsql_check/getdiag-outside-handler](https://github.com/okbob/plpgsql_check) |
 | [noUnreachableCode](./rules/no-unreachable-code.md) ✅ | Statements that control can never reach in a PL/pgSQL function or `DO` block. | [plpgsql_check/unreachable-code](https://github.com/okbob/plpgsql_check) |
 | [transactionNesting](./rules/transaction-nesting.md) | Detects problematic transaction nesting that could lead to unexpected behavior. | [squawk/transaction-nesting](https://squawkhq.com/docs/transaction-nesting) |
 

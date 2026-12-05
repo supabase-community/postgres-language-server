@@ -1711,6 +1711,28 @@
             }
           ]
         },
+        "noReraiseOutsideHandler": {
+          "description": "RAISE without parameters outside an exception handler.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noStackedDiagnosticsOutsideHandler": {
+          "description": "GET STACKED DIAGNOSTICS outside an exception handler.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "noUnreachableCode": {
           "description": "Statements that control can never reach in a PL/pgSQL function or DO block.",
           "anyOf": [
