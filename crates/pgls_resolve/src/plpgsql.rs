@@ -13,9 +13,9 @@
 use std::sync::Arc;
 
 use pgls_query::protobuf::{
-    CreateFunctionStmt, DefElem, DoStmt, KeywordKind, PLpgSqlExpr, PLpgSqlFunction,
-    PLpgSqlPromiseType, PLpgSqlResolveOption, PLpgSqlStmt, PLpgSqlTrigtype, PLpgSqlTypeType,
-    PLpgSqlVar, Token, p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
+    CreateFunctionStmt, KeywordKind, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlPromiseType,
+    PLpgSqlResolveOption, PLpgSqlStmt, PLpgSqlTrigtype, PLpgSqlTypeType, PLpgSqlVar, Token,
+    p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
 };
 use pgls_query::{Identifier, NodeEnum, QualifiedName};
 
@@ -200,7 +200,7 @@ impl FunctionContext {
         stmt: &NodeEnum,
         function: &'f PLpgSqlFunction,
     ) -> Option<Vec<(&'f PLpgSqlExpr, FunctionContext)>> {
-        let (function_name, params, body) = match stmt {
+        let (function_name, params) = match stmt {
             NodeEnum::CreateFunctionStmt(n) => {
                 let params = n
                     .parameters
@@ -210,13 +210,13 @@ impl FunctionContext {
                         _ => None,
                     })
                     .collect::<Option<Vec<_>>>()?;
-                (Self::name_of(n)?, params, n.option_value("as"))
+                (Self::name_of(n)?, params)
             }
-            NodeEnum::DoStmt(n) => (DO_BLOCK_LABEL.to_owned(), Vec::new(), Self::do_body(n)),
+            NodeEnum::DoStmt(_) => (DO_BLOCK_LABEL.to_owned(), Vec::new()),
             _ => return None,
         };
         let (names, scopes) =
-            PlpgsqlNamesBuilder::build(function, &function_name, params.len(), body);
+            PlpgsqlNamesBuilder::build(function, &function_name, params.len(), stmt.string_body());
         let names = Arc::new(names);
         Some(
             scopes
@@ -239,10 +239,6 @@ impl FunctionContext {
 
     fn name_of(n: &CreateFunctionStmt) -> Option<String> {
         Some(QualifiedName::of(&n.funcname)?.name.to_owned())
-    }
-
-    fn do_body(n: &DoStmt) -> Option<&str> {
-        DefElem::find(&n.args, "as")?.arg.as_deref()?.string_value()
     }
 }
 
@@ -461,8 +457,7 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
                     | Stmt::StmtForeachA(_)
                     | Stmt::StmtDynfors(_),
                 ) => {
-                    let label = Self::loop_label(stmt);
-                    let loop_ = self.push_block(Some(block), label, []);
+                    let loop_ = self.push_block(Some(block), stmt.label().unwrap_or_default(), []);
                     let children = stmt.children();
                     stack.extend(children.into_iter().rev().map(|child| (child, loop_)));
                 }
@@ -554,17 +549,6 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
                 .map(|stmt| (stmt, handler_block)),
         );
         stack.extend(body.rev().map(|stmt| (stmt, body_block)));
-    }
-
-    fn loop_label(stmt: &PLpgSqlStmt) -> &str {
-        match &stmt.node {
-            Some(Stmt::StmtLoop(n)) => &n.label,
-            Some(Stmt::StmtWhile(n)) => &n.label,
-            Some(Stmt::StmtFors(n)) => &n.label,
-            Some(Stmt::StmtForeachA(n)) => &n.label,
-            Some(Stmt::StmtDynfors(n)) => &n.label,
-            _ => "",
-        }
     }
 
     /// The names that `name ALIAS FOR ...` declarations in `body` declare. PL/pgSQL reads its
