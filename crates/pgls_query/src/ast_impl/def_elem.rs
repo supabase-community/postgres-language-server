@@ -89,7 +89,7 @@ impl TypeName {
     /// parser doesn't produce.
     ///
     /// [`TypeNameToString`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_type.c#L439
-    fn to_name_string(&self) -> Option<String> {
+    pub(crate) fn to_name_string(&self) -> Option<String> {
         if self.names.is_empty() {
             return None;
         }

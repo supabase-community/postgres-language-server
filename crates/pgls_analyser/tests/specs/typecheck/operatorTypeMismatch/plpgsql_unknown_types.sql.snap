@@ -1,0 +1,27 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+create function compare(u auth.users, roles app_role[], n int4, d date) returns bool language plpgsql as $$
+declare
+  v auth.users;
+  granted app_role[] := roles;
+begin
+  -- The types of `u`, `v`, `roles` and `granted` are unknown without a catalog.
+  if u = v or granted = roles or roles[1] = d then
+    return true;
+  end if;
+  -- expect_lint/operatorTypeMismatch
+  return n = d;
+end $$;
+
+```
+
+# Diagnostics
+lint/operatorTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Operator does not exist: integer = date
+  
+  i No operator matches the given name and argument types. You might need to add explicit type casts.

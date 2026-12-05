@@ -522,7 +522,8 @@ $$;
 
     #[test]
     fn ignores_plpgsql_errors_libpg_query_makes_up_without_a_catalog() {
-        let input = "create function f() returns void language plpgsql as $$ declare u auth.users; begin end $$";
+        // libpg_query doesn't know the fields of `auth.users`.
+        let input = "create function f() returns void language plpgsql as $$ declare u auth.users; begin u.id := 1; end $$";
         let store = PgQueryStore::new();
         let res = store.get_or_cache_plpgsql_parse(&StatementId::new(input), || true);
         assert!(matches!(res, Some(Ok(None))), "{res:?}");
