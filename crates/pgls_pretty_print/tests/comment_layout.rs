@@ -530,6 +530,93 @@ fn a_comment_before_a_ddl_keyword_stays_before_the_keyword() {
     }
 }
 
+/// The form of NORMALIZE, the isolation level of BEGIN and SET TRANSACTION, the namespaces of
+/// XMLTABLE, a cast in FROM, the row of a multi-column assignment and the marks of a CTE's CYCLE
+/// are printed by their statement, without `emit_node`. The comments attached to them were never
+/// emitted, and the statement was refused.
+#[test]
+fn a_comment_next_to_a_word_its_statement_prints_itself_stays_there() {
+    for (sql, expected) in [
+        (
+            "select normalize('foo', -- x\nnfkd)",
+            &[",", "-- x", "nfkd"][..],
+        ),
+        ("select normalize(b, nfd/* x */)", &["nfd", "/* x */", ")"]),
+        (
+            "select 'foo' is -- x\nnfkc normalized",
+            &["is", "-- x", "nfkc"],
+        ),
+        (
+            "select 'foo' is nfkc -- x\nnormalized",
+            &["nfkc", "-- x", "normalized"],
+        ),
+        (
+            "begin isolation /* x */level serializable",
+            &["isolation", "/* x */", "level"],
+        ),
+        (
+            "begin isolation level /* x */serializable",
+            &["level", "/* x */", "serializable"],
+        ),
+        (
+            "begin isolation -- x\nlevel serializable",
+            &["isolation", "-- x", "level"],
+        ),
+        (
+            "begin isolation level -- x\nserializable",
+            &["level", "-- x", "serializable"],
+        ),
+        (
+            "begin isolation level read -- x\ncommitted",
+            &["read", "-- x", "committed"],
+        ),
+        (
+            "set transaction isolation level /* x */serializable",
+            &["level", "/* x */", "serializable"],
+        ),
+        (
+            "set transaction isolation level repeatable /* x */read",
+            &["repeatable", "/* x */", "read"],
+        ),
+        (
+            "select * from xmltable(-- x\nxmlnamespaces(default 'u'), '/r' passing 'x' columns a int)",
+            &["(", "-- x", "xmlnamespaces"],
+        ),
+        (
+            "select * from xmltable(xmlnamespaces(-- x\ndefault 'u'), '/r' passing 'x' columns a int)",
+            &["(", "-- x", "default"],
+        ),
+        (
+            "select * from xmltable(xmlnamespaces(default -- x\n'u'), '/r' passing 'x' columns a int)",
+            &["default", "-- x", "'u'"],
+        ),
+        (
+            "select * from a, /* x */cast(1 as int4) as i4",
+            &[",", "/* x */", "cast"],
+        ),
+        (
+            "update t set (c, b) = /* x */('car', a + b)",
+            &["=", "/* x */", "("],
+        ),
+        (
+            "insert into t values (1) on conflict (k) do update set (a, b) = /* x */(excluded.a, 1)",
+            &["=", "/* x */", "("],
+        ),
+        (
+            "with recursive s(a) as (select 1) cycle a set c to point '(1,1)' -- x\n\
+             default point '(0,0)' using p select * from s",
+            &["'(1,1)'", "-- x", "default"],
+        ),
+        (
+            "with recursive s(a) as (select 1) cycle a set c to point /* x */ '(1,1)' \
+             default point '(0,0)' using p select * from s",
+            &["point", "/* x */", "'(1,1)'"],
+        ),
+    ] {
+        assert_comment_tokens(sql, expected);
+    }
+}
+
 fn assert_comment_tokens(sql: &str, expected: &[&str]) {
     for output in format_both_layouts(sql) {
         let scan = pgls_query::scan(&output).unwrap();

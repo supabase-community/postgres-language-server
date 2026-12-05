@@ -373,10 +373,12 @@ fn emit_sql_syntax_call(e: &mut EventEmitter, n: &FuncCall) -> bool {
             e.token(TokenKind::NORMALIZE_KW);
             open_call_arguments(e);
             emit_node(e, string);
-            if let Some(form) = form {
+            if let Some((node, form)) = form {
                 e.token(TokenKind::COMMA);
                 e.line(LineType::SoftOrSpace);
-                e.token(form);
+                // The form is written as a keyword rather than through emit_node, so this is the
+                // only place that can emit the comments written next to it.
+                emit_node_with(e, node, |e, _| e.token(form));
             }
             close_call_arguments(e);
         }
@@ -388,11 +390,13 @@ fn emit_sql_syntax_call(e: &mut EventEmitter, n: &FuncCall) -> bool {
             emit_parenthesized_unless_simple(e, string);
             e.space();
             e.token(TokenKind::IS_KW);
-            e.space();
-            if let Some(form) = form {
-                e.token(form);
+            if let Some((node, form)) = form {
+                // The call is at IS, so the comments written between IS and the form trail it.
+                e.take_trailing_comments_at(n.location);
                 e.space();
+                emit_node_with(e, node, |e, _| e.token(form));
             }
+            e.space();
             e.token(TokenKind::NORMALIZED_KW);
             e.token(TokenKind::R_PAREN);
         }
@@ -460,12 +464,12 @@ fn emit_sql_syntax_call(e: &mut EventEmitter, n: &FuncCall) -> bool {
     true
 }
 
-/// The optional normalization form argument of `NORMALIZE` and `IS NORMALIZED`: `Some(None)` when
-/// there is none, `None` when the arguments are not a form the syntax can spell.
-fn optional_normalization_form(args: &[Node]) -> Option<Option<TokenKind>> {
+/// The optional normalization form argument of `NORMALIZE` and `IS NORMALIZED`, with its keyword:
+/// `Some(None)` when there is none, `None` when the arguments are not a form the syntax can spell.
+fn optional_normalization_form(args: &[Node]) -> Option<Option<(&Node, TokenKind)>> {
     match args {
         [] => Some(None),
-        [form] => normalization_form(form).map(Some),
+        [form] => normalization_form(form).map(|keyword| Some((form, keyword))),
         _ => None,
     }
 }
