@@ -18,6 +18,9 @@ impl<'a> Identifier<'a> {
     /// See <https://github.com/postgres/postgres/blob/REL_18_6/src/include/pg_config_manual.h#L29>.
     pub const NAME_BYTES_MAX: usize = 63;
 
+    /// The most names [`Self::split_names`] reads: `catalog.schema.relation`.
+    const SPLIT_NAMES_MAX: usize = 3;
+
     /// The identifier `text`. A `U&"..."` identifier has the escape character `\`, see
     /// [`Self::from_tokens`] for one with a `UESCAPE` clause.
     pub fn new(text: &'a str) -> Self {
@@ -112,6 +115,69 @@ impl<'a> Identifier<'a> {
     /// [`truncate_identifier`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scansup.c#L93
     pub fn truncate(name: &str) -> &str {
         &name[..name.floor_char_boundary(Self::NAME_BYTES_MAX)]
+    }
+
+    /// The names of a dotted name in a string, like `public.users` of `'public.users'::regclass`:
+    /// an unquoted name downcased, a quoted one without its quotes and with `""` unescaped, both
+    /// truncated to 63 bytes, and the whitespace around them skipped. `None` where Postgres
+    /// rejects the syntax, for an empty string, and for more than three names, which no relation
+    /// has. Port of [`SplitIdentifierString`], which [`stringToQualifiedNameList`] calls with `.`.
+    ///
+    /// [`SplitIdentifierString`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/varlena.c#L3581
+    /// [`stringToQualifiedNameList`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/regproc.c#L1797
+    pub fn split_names(text: &str) -> Option<Vec<String>> {
+        // `scanner_isspace`.
+        let is_space = |byte: u8| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
+        let bytes = text.as_bytes();
+        let skip_spaces = |mut i: usize| {
+            while bytes.get(i).copied().is_some_and(is_space) {
+                i += 1;
+            }
+            i
+        };
+        let mut i = skip_spaces(0);
+        let mut names = Vec::new();
+        loop {
+            if names.len() == Self::SPLIT_NAMES_MAX {
+                return None;
+            }
+            let name = if bytes.get(i) == Some(&b'"') {
+                let mut name = String::new();
+                let mut start = i + 1;
+                // Each round moves past a quote, so it ends.
+                loop {
+                    let end = start + text.get(start..)?.find('"')?;
+                    name.push_str(text.get(start..end)?);
+                    if bytes.get(end + 1) == Some(&b'"') {
+                        name.push('"');
+                        start = end + 2;
+                    } else {
+                        i = end + 1;
+                        break;
+                    }
+                }
+                name
+            } else {
+                let start = i;
+                while bytes
+                    .get(i)
+                    .is_some_and(|&byte| byte != b'.' && !is_space(byte))
+                {
+                    i += 1;
+                }
+                if i == start {
+                    return None;
+                }
+                text.get(start..i)?.to_ascii_lowercase()
+            };
+            names.push(Self::truncate(&name).to_owned());
+            i = skip_spaces(i);
+            match bytes.get(i) {
+                Some(b'.') => i = skip_spaces(i + 1),
+                None => return Some(names),
+                Some(_) => return None,
+            }
+        }
     }
 
     /// The name a `U&"..."` identifier stands for, with `escape` as its escape character, or
@@ -276,5 +342,23 @@ mod tests {
         // Unicode escapes are counted after unescaping.
         let escaped = format!("U&\"{}\\00E9\"", "a".repeat(61));
         assert_eq!(name(&escaped), format!("{}é", "a".repeat(61)));
+    }
+
+    #[test]
+    fn names_in_strings_are_split_like_postgres_does() {
+        let split = Identifier::split_names;
+        assert_eq!(split("Users"), Some(vec!["users".to_owned()]));
+        assert_eq!(
+            split(" public . \"My \"\"Table\"\"\" "),
+            Some(vec!["public".to_owned(), "My \"Table\"".to_owned()])
+        );
+        assert_eq!(
+            split("db.s.t"),
+            Some(vec!["db".to_owned(), "s".to_owned(), "t".to_owned()])
+        );
+        for invalid in ["", " ", "a.", ".a", "a b", "\"a", "a.b.c.d"] {
+            assert_eq!(split(invalid), None, "{invalid}");
+        }
+        assert_eq!(split(&"x".repeat(70)), Some(vec!["x".repeat(63)]));
     }
 }

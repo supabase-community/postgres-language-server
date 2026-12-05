@@ -106,6 +106,7 @@ pub type InvalidMerge =
     <lint::typecheck::invalid_merge::InvalidMerge as crate::LinterRule>::Options;
 pub type InvalidSelectInto =
     <lint::typecheck::invalid_select_into::InvalidSelectInto as crate::LinterRule>::Options;
+pub type InvalidSequenceReference = < lint :: typecheck :: invalid_sequence_reference :: InvalidSequenceReference as crate :: LinterRule > :: Options ;
 pub type LockTimeoutWarning =
     <lint::safety::lock_timeout_warning::LockTimeoutWarning as crate::LinterRule>::Options;
 pub type MissingFromClauseEntry = < lint :: typecheck :: missing_from_clause_entry :: MissingFromClauseEntry as crate :: LinterRule > :: Options ;

@@ -67,6 +67,20 @@ pub enum RelationKind {
     Other,
 }
 
+impl RelationKind {
+    /// The kind as a noun with its article, e.g. "a view", for diagnostic messages.
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Table => "a table",
+            Self::PartitionedTable => "a partitioned table",
+            Self::View => "a view",
+            Self::MaterializedView => "a materialized view",
+            Self::ForeignTable => "a foreign table",
+            Self::Other => "a relation",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnInfo {
     pub name: String,
