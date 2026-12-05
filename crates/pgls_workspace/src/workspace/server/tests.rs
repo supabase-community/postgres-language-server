@@ -762,6 +762,60 @@ fn the_connection_check_says_when_a_backed_off_database_is_tried_again() {
     }
 }
 
+/// A pull says when it couldn't use the database of its settings, so that the language server
+/// checks the document again once the database is back. Without a database, it doesn't.
+#[test]
+fn a_pull_says_that_it_ran_without_the_database() {
+    // A port that refuses connections.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let pull = |db: PartialDatabaseConfiguration| {
+        let mut conf = PartialConfiguration::init();
+        conf.merge_with(PartialConfiguration {
+            db: Some(db),
+            ..Default::default()
+        });
+        let (workspace, project_key) =
+            get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+        let path = PgLSPath::new("test.sql");
+        workspace
+            .open_file(OpenFileParams {
+                project_key,
+                path: path.clone(),
+                content: "select 1;".into(),
+                version: 1,
+            })
+            .expect("Unable to open test file");
+        workspace
+            .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+                project_key,
+                path,
+                categories: RuleCategories::all(),
+                max_diagnostics: 100,
+                only: vec![],
+                skip: vec![],
+                database_checks: DatabaseChecks::Run,
+            })
+            .expect("Unable to pull diagnostics")
+    };
+    let unreachable = pull(PartialDatabaseConfiguration {
+        connection_string: Some(format!(
+            "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
+        )),
+        conn_timeout_secs: Some(1),
+        ..Default::default()
+    });
+    assert!(unreachable.without_database);
+    let disabled = pull(PartialDatabaseConfiguration {
+        disable_connection: Some(true),
+        ..Default::default()
+    });
+    assert!(!disabled.without_database);
+}
+
 /// A connection that fails while the database checks run, after its catalog loaded, is backed
 /// off like one that fails while the catalog loads.
 #[test]
