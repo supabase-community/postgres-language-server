@@ -1960,6 +1960,17 @@
             }
           ]
         },
+        "requireReturn": {
+          "description": "PL/pgSQL functions whose control can reach the end of the body without a RETURN.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "requireSeparateConstraintValidation": {
           "description": "Validating a constraint in the same transaction it was added as NOT VALID defeats the purpose.",
           "anyOf": [

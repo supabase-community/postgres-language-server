@@ -173,12 +173,11 @@ mod tests {
             ("create procedure p(inout a int)", true),
             ("create function f() returns event_trigger", true),
         ] {
-            let function = crate::parse_plpgsql(&format!(
-                "{sql} language plpgsql as $$begin null; end$$"
-            ))
-            .unwrap()
-            .into_functions()
-            .remove(0);
+            let function =
+                crate::parse_plpgsql(&format!("{sql} language plpgsql as $$begin null; end$$"))
+                    .unwrap()
+                    .into_functions()
+                    .remove(0);
             assert_eq!(function.returns_at_end(), returns_at_end, "{sql}");
             let added_return = function
                 .statements()

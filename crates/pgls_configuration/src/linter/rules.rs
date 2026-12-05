@@ -585,7 +585,7 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     LinterRuleMetadata {
         group: "correctness",
         name: "requireReturn",
-        recommended: false,
+        recommended: true,
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
@@ -1008,7 +1008,7 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub require_relation_schema:
         Option<RuleConfiguration<pgls_analyser::options::RequireRelationSchema>>,
-    #[doc = "Succinct description of the rule."]
+    #[doc = "PL/pgSQL functions whose control can reach the end of the body without a RETURN."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub require_return: Option<RuleConfiguration<pgls_analyser::options::RequireReturn>>,
     #[doc = "Validating a constraint in the same transaction it was added as NOT VALID defeats the purpose."]
