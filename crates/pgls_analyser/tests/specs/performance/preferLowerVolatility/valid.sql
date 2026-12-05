@@ -1,4 +1,3 @@
--- catalog: builtin
 create table users (id int, name text, created_at timestamptz);
 create view user_names as select name from users;
 
