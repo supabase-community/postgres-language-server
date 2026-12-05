@@ -186,7 +186,7 @@ impl PgQueryStore {
 
         let r = pgls_query::parse_plpgsql(statement.content())
             .or_else(|e| {
-                if e.is_false_positive_without_catalog() {
+                if e.is_false_positive_without_catalog(statement.content()) {
                     Ok(())
                 } else {
                     Err(e)
@@ -474,6 +474,14 @@ $$;
     #[test]
     fn ignores_plpgsql_errors_libpg_query_makes_up_without_a_catalog() {
         let input = "create function f() returns void language plpgsql as $$ declare u auth.users; begin end $$";
+        let store = PgQueryStore::new();
+        let res = store.get_or_cache_plpgsql_parse(&StatementId::new(input), || true);
+        assert!(matches!(res, Some(Ok(()))), "{res:?}");
+    }
+
+    #[test]
+    fn ignores_enum_variables_in_a_multiple_item_into_list() {
+        let input = "create function f() returns void language plpgsql as $$ declare m mood; x int; begin select 'sad', 1 into m, x; end $$";
         let store = PgQueryStore::new();
         let res = store.get_or_cache_plpgsql_parse(&StatementId::new(input), || true);
         assert!(matches!(res, Some(Ok(()))), "{res:?}");
