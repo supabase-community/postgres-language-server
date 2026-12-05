@@ -492,6 +492,26 @@ mod tests {
     }
 
     #[test]
+    fn database_options_after_an_equals_sign_are_words() {
+        for (input, expected) in [
+            (
+                "create database d with owner = :owner",
+                "create database d with owner = owner_",
+            ),
+            (
+                "alter database d set search_path = $path",
+                "alter database d set search_path = path ",
+            ),
+            (
+                "select * from t where owner = :owner",
+                "select * from t where owner = $1    ",
+            ),
+        ] {
+            assert_eq!(convert_to_positional_params(input), expected);
+        }
+    }
+
+    #[test]
     fn parameters_after_commas_outside_of_from_lists_are_values() {
         for input in [
             "select :a, :b from t",
