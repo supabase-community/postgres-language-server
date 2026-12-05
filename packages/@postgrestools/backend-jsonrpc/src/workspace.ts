@@ -166,6 +166,7 @@ export type Category =
   | "lint/requireConcurrentReindex"
   | "lint/requireEnumValueOrdering"
   | "lint/requireFunctionSchema"
+  | "lint/requireFunctionSearchPath"
   | "lint/requireIdleInTransactionTimeout"
   | "lint/requireOperatorSchema"
   | "lint/requireRelationSchema"
@@ -1094,6 +1095,10 @@ export interface LinterGroups {
    */
   safety?: RulePlainConfiguration;
   /**
+   * Code that can be exploited or that depends on an attacker-controlled search path. Not enabled by the recommended preset.
+   */
+  security?: RulePlainConfiguration;
+  /**
    * Schema design preferences. Not enabled by the recommended preset.
    */
   style?: RulePlainConfiguration;
@@ -1475,6 +1480,10 @@ export interface LinterRules {
    * Function calls should be schema-qualified.
    */
   requireFunctionSchema?: RuleConfiguration_for_Null;
+  /**
+   * A SQL or PL/pgSQL function or procedure without a safe search_path of its own.
+   */
+  requireFunctionSearchPath?: RuleConfiguration_for_Null;
   /**
    * Dangerous lock statements should be preceded by SET idle_in_transaction_session_timeout.
    */

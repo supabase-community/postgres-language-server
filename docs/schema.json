@@ -884,6 +884,17 @@
             }
           ]
         },
+        "security": {
+          "description": "Code that can be exploited or that depends on an attacker-controlled search path. Not enabled by the recommended preset.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RulePlainConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "style": {
           "description": "Schema design preferences. Not enabled by the recommended preset.",
           "anyOf": [
@@ -1918,6 +1929,17 @@
         },
         "requireFunctionSchema": {
           "description": "Function calls should be schema-qualified.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "requireFunctionSearchPath": {
+          "description": "A SQL or PL/pgSQL function or procedure without a safe search_path of its own.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"

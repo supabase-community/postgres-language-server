@@ -16,6 +16,7 @@ check:
   lint/preferTimestamptz: 272
   lint/requireColumnQualifier: 382
   lint/requireFunctionSchema: 3784
+  lint/requireFunctionSearchPath: 336
   lint/requireIdleInTransactionTimeout: 372
   lint/requireOperatorSchema: 3843
   lint/requireRelationSchema: 405

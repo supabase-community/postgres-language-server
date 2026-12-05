@@ -27,6 +27,7 @@ check:
   lint/requireColumnQualifier: 60
   lint/requireConcurrentIndexCreation: 1
   lint/requireFunctionSchema: 276
+  lint/requireFunctionSearchPath: 136
   lint/requireIdleInTransactionTimeout: 31
   lint/requireOperatorSchema: 141
   lint/requireRelationSchema: 110
