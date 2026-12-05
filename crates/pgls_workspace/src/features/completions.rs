@@ -124,12 +124,7 @@ pub(crate) fn get_statement_for_completions(
 
         prev_stmt
     }?;
-    // Between the statements of a PL/pgSQL body, like in its declarations, nothing is completed.
-    if doc.in_plpgsql_body(&stmt, position) {
-        return None;
-    }
-    let tree = doc.tree(&stmt);
-    Some((stmt, tree))
+    doc.completion_statement(stmt, position)
 }
 
 #[cfg(test)]
@@ -415,6 +410,52 @@ end $$;";
         }
         // The rest of the function is the `CREATE FUNCTION`.
         assert_eq!(at("returns", 2).as_deref(), Some(sql));
+    }
+
+    #[test]
+    fn completes_in_plpgsql_bodies_that_do_not_compile_from_their_text() {
+        let sql = "select 1;
+create function one(n int) returns int language plpgsql as $$
+declare
+  total int := n;
+begin
+  select count(*) into total from users where id = 
+  return total;
+end $$;";
+        let doc = Document::new(sql.to_owned(), 1, &mut Generations::default());
+        let position = sql.find("id = ").unwrap() + "id = ".len();
+        let (stmt, tree) = get_statement_for_completions(&doc, TextSize::new(position as u32))
+            .expect("the statement at the cursor");
+        assert_eq!(
+            &sql[stmt.range()],
+            "select count(*) into total from users where id = "
+        );
+        assert_eq!(doc.sql(&stmt), &sql[stmt.range()]);
+        assert_eq!(tree.root_node().end_byte(), doc.sql(&stmt).len());
+        let function = stmt.function().expect("the function");
+        assert_eq!(function.params.len(), 1);
+        let names: Vec<_> = function
+            .plpgsql
+            .as_ref()
+            .expect("the names in scope")
+            .visible_variables()
+            .into_iter()
+            .map(|variable| (variable.name.as_str(), variable.type_name.as_deref()))
+            .collect();
+        assert_eq!(names, [("total", Some("int")), ("found", Some("bool"))]);
+        // The statement isn't one of the document's: the walk and the rules don't see it.
+        assert!(doc.statements().all(|other| other.id() != stmt.id()));
+
+        // Between statements and in the declarations, nothing; outside of the body, the
+        // `CREATE FUNCTION`.
+        let at = |needle: &str| {
+            let position = sql.find(needle).expect(needle);
+            get_statement_for_completions(&doc, TextSize::new(position as u32))
+                .map(|(stmt, _)| sql[stmt.range()].to_owned())
+        };
+        assert_eq!(at("total int"), None);
+        assert_eq!(at("end $$"), None);
+        assert_eq!(at("returns").as_deref(), sql.get(10..));
     }
 
     #[test]
