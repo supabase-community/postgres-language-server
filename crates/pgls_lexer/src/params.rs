@@ -169,6 +169,9 @@ pub fn convert_to_positional_params_with_metadata(text: &str) -> NamedParameterC
                 _ if previous == Some(SyntaxKind::ON_KW) => {
                     !on_introduces_condition(&lexed, token_idx)
                 }
+                _ if previous == Some(SyntaxKind::EQ) => {
+                    assigns_database_option(&lexed, token_idx)
+                }
                 _ if previous.is_some_and(|kind| IDENTIFIER_CONTEXT.contains(&kind)) => true,
                 _ => false,
             };
@@ -349,6 +352,26 @@ fn on_introduces_condition(lexed: &crate::Lexed<'_>, token_idx: usize) -> bool {
         first = Some(kind);
     }
     first == Some(SyntaxKind::MERGE_KW)
+}
+
+/// Whether the `=` before the named parameter at `token_idx` assigns an option of CREATE or ALTER
+/// DATABASE, like in `create database d with owner = :owner` or `alter database d set x = :x`. Its
+/// value is a word or a string constant, never an expression, like after `TO`.
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11405
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L1667
+fn assigns_database_option(lexed: &crate::Lexed<'_>, token_idx: usize) -> bool {
+    let (mut first, mut second) = (None, None);
+    for kind in (0..token_idx)
+        .rev()
+        .map(|idx| lexed.kind(idx))
+        .take_while(|kind| *kind != SyntaxKind::SEMICOLON)
+        .filter(|kind| !kind.is_trivia())
+    {
+        second = first;
+        first = Some(kind);
+    }
+    matches!(first, Some(SyntaxKind::CREATE_KW | SyntaxKind::ALTER_KW))
+        && second == Some(SyntaxKind::DATABASE_KW)
 }
 
 fn previous_non_trivia_kind(lexed: &crate::Lexed<'_>, token_idx: usize) -> Option<SyntaxKind> {
