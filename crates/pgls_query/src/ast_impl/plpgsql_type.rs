@@ -1,0 +1,44 @@
+use crate::protobuf::PLpgSqlType;
+
+/// The OIDs of the types of the string category, `S` ([`pg_type.dat`]): `name`, `text`, `bpchar`
+/// and `varchar`. libpg_query only knows the built-in types, so a type of an extension in this
+/// category, like `citext`, has no OID in its tree.
+///
+/// [`pg_type.dat`]: https://github.com/postgres/postgres/blob/REL_18_6/src/include/catalog/pg_type.dat#L50-L290
+const STRING_TYPE_OIDS: [u32; 4] = [19, 25, 1042, 1043];
+
+impl PLpgSqlType {
+    /// Whether the type is a built-in string type: `text`, `varchar`, `char(n)` or `name`, not an
+    /// array of one.
+    pub fn is_string(&self) -> bool {
+        STRING_TYPE_OIDS.contains(&self.typoid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::protobuf::p_lpg_sql_datum::Node;
+
+    #[test]
+    fn string_types() {
+        let result = crate::parse_plpgsql(
+            "create function f(a text, b varchar(3), c character(2), d name, e pg_catalog.text, \
+             f \"char\", g text[], h int, i public.text, j citext) returns void language plpgsql \
+             as $$ begin end $$",
+        )
+        .unwrap();
+        let strings: Vec<_> = result
+            .function()
+            .unwrap()
+            .datums
+            .iter()
+            .filter_map(|datum| match &datum.node {
+                Some(Node::Var(var)) => Some((var.refname.as_str(), var.datatype.as_ref()?)),
+                _ => None,
+            })
+            .filter(|(_, datatype)| datatype.is_string())
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(strings, ["a", "b", "c", "d", "e"]);
+    }
+}

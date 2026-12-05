@@ -25,6 +25,8 @@ Code that fails at runtime for reasons other than names or types.
 | [identifierTooLong](./rules/identifier-too-long.md) ✅ 🔧 | Identifiers longer than 63 bytes are silently truncated. | [squawk/identifier-too-long](https://squawkhq.com/docs/identifier-too-long) |
 | [invalidDropTypeSignature](./rules/invalid-drop-type-signature.md) ✅ | `DROP TYPE` and `DROP DOMAIN` don't take a parameter list. |  |
 | [noUnreachableCode](./rules/no-unreachable-code.md) ✅ | Statements that control can never reach in a PL/pgSQL function or `DO` block. | [plpgsql_check/unreachable-code](https://github.com/okbob/plpgsql_check) |
+| [noUnreadVariables](./rules/no-unread-variables.md) | Variables of a PL/pgSQL function or `DO` block that are assigned but never read. | [plpgsql_check/never-read-variable](https://github.com/okbob/plpgsql_check) |
+| [noUnusedVariables](./rules/no-unused-variables.md) | Variables that a PL/pgSQL function or `DO` block declares but never uses. | [plpgsql_check/unused-variable](https://github.com/okbob/plpgsql_check) |
 | [transactionNesting](./rules/transaction-nesting.md) | Detects problematic transaction nesting that could lead to unexpected behavior. | [squawk/transaction-nesting](https://squawkhq.com/docs/transaction-nesting) |
 
 ## Destructive
@@ -113,6 +115,7 @@ Security issues in new DDL.
 
 | Rule | Description | Source |
 | --- | --- | --- |
+| [noUnsafeDynamicSql](./rules/no-unsafe-dynamic-sql.md) | A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoting it. | [plpgsql_check/sql-injection](https://github.com/okbob/plpgsql_check) |
 | [requireFunctionSearchPath](./rules/require-function-search-path.md) | A SQL or PL/pgSQL function or procedure without a safe `search_path` of its own. | [plpgsql_check/no-search-path](https://github.com/okbob/plpgsql_check), [plpgsql_check/search-path-catalog-first](https://github.com/okbob/plpgsql_check), [plpgsql_check/search-path-pg-temp](https://github.com/okbob/plpgsql_check) |
 
 ## Style

@@ -28,6 +28,8 @@ mod plpgsql;
 pub use plpgsql::{PlpgsqlNames, PlpgsqlScope, PlpgsqlVariable, VariableConflict};
 #[cfg(test)]
 mod plpgsql_tests;
+mod plpgsql_usage;
+pub use plpgsql_usage::PlpgsqlUsage;
 #[cfg(test)]
 mod reference_tests;
 mod resolver;

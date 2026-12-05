@@ -1733,6 +1733,39 @@
             }
           ]
         },
+        "noUnreadVariables": {
+          "description": "Variables of a PL/pgSQL function or DO block that are assigned but never read.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noUnsafeDynamicSql": {
+          "description": "A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoting it.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noUnusedVariables": {
+          "description": "Variables that a PL/pgSQL function or DO block declares but never uses.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "operatorTypeMismatch": {
           "description": "An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates.",
           "anyOf": [

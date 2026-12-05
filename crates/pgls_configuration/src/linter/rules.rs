@@ -457,6 +457,24 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
+        group: "correctness",
+        name: "noUnreadVariables",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "security",
+        name: "noUnsafeDynamicSql",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noUnusedVariables",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
         group: "typecheck",
         name: "operatorTypeMismatch",
         recommended: true,
@@ -934,6 +952,16 @@ pub struct Rules {
     #[doc = "Statements that control can never reach in a PL/pgSQL function or DO block."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unreachable_code: Option<RuleConfiguration<pgls_analyser::options::NoUnreachableCode>>,
+    #[doc = "Variables of a PL/pgSQL function or DO block that are assigned but never read."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unread_variables: Option<RuleConfiguration<pgls_analyser::options::NoUnreadVariables>>,
+    #[doc = "A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoting it."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unsafe_dynamic_sql:
+        Option<RuleConfiguration<pgls_analyser::options::NoUnsafeDynamicSql>>,
+    #[doc = "Variables that a PL/pgSQL function or DO block declares but never uses."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unused_variables: Option<RuleConfiguration<pgls_analyser::options::NoUnusedVariables>>,
     #[doc = "An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operator_type_mismatch:
@@ -1299,6 +1327,18 @@ impl Rules {
                 .map(RuleConfiguration::level),
             "noUnreachableCode" => self
                 .no_unreachable_code
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noUnreadVariables" => self
+                .no_unread_variables
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noUnsafeDynamicSql" => self
+                .no_unsafe_dynamic_sql
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noUnusedVariables" => self
+                .no_unused_variables
                 .as_ref()
                 .map(RuleConfiguration::level),
             "operatorTypeMismatch" => self
@@ -1696,6 +1736,18 @@ impl Rules {
                 .and_then(RuleConfiguration::get_options),
             "noUnreachableCode" => self
                 .no_unreachable_code
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noUnreadVariables" => self
+                .no_unread_variables
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noUnsafeDynamicSql" => self
+                .no_unsafe_dynamic_sql
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noUnusedVariables" => self
+                .no_unused_variables
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "operatorTypeMismatch" => self

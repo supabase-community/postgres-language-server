@@ -149,8 +149,30 @@ impl PlPgSqlCheckIssue {
             | "The \"pg_temp\" is not included in the SEARCH_PATH." => {
                 Some(category!("lint/requireFunctionSearchPath"))
             }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L2538
+            "text type variable is not sanitized" => Some(category!("lint/noUnsafeDynamicSql")),
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/report.c#L231
+            _ if self.message_is("unused variable \"%s\"") => {
+                Some(category!("lint/noUnusedVariables"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/report.c#L259
+            _ if self.message_is("never read variable \"%s\"") => {
+                Some(category!("lint/noUnreadVariables"))
+            }
             _ => None,
         }
+    }
+
+    /// Whether the message is plpgsql_check's message `template` with a name in place of its
+    /// `%s`, like `unused variable "x"` of `unused variable "%s"`.
+    fn message_is(&self, template: &str) -> bool {
+        let Some((prefix, suffix)) = template.split_once("%s") else {
+            return self.message == template;
+        };
+        self.message
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+            .is_some_and(|name| !name.is_empty())
     }
 
     /// The range of the issue in the statement that holds `body`.
@@ -609,7 +631,11 @@ mod tests {
             sql_state: Some("00000".to_string()),
         };
         let result = PlPgSqlCheckResult {
-            issues: vec![issue("unreachable code"), issue("unused variable \"x\"")],
+            issues: vec![
+                issue("unreachable code"),
+                issue("unused variable \"x\""),
+                issue("variable \"x\" is unused"),
+            ],
         };
         let sql = "create function f() returns int language plpgsql as $$begin\n return 1;\n return 2;\nend$$";
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
@@ -619,7 +645,14 @@ mod tests {
             .iter()
             .map(|diagnostic| diagnostic.category.name())
             .collect();
-        assert_eq!(categories, ["lint/noUnreachableCode", "plpgsql_check"]);
+        assert_eq!(
+            categories,
+            [
+                "lint/noUnreachableCode",
+                "lint/noUnusedVariables",
+                "plpgsql_check"
+            ]
+        );
     }
 
     /// plpgsql_check reports a problem of a default on the line of its block's `BEGIN`, with the
@@ -649,9 +682,10 @@ mod tests {
 
     /// The search path issues, which have no line, are the rule's. The schema that PUBLIC can
     /// create in isn't: the rule doesn't report it, and a finding of the rule on the same
-    /// function would drop it.
+    /// function would drop it. Nor is an injection in an expression that isn't simple, which
+    /// `noUnsafeDynamicSql` doesn't look into.
     #[test]
-    fn search_path_issues_are_relabelled() {
+    fn security_issues_are_relabelled() {
         let issue = |message: &str| PlPgSqlCheckIssue {
             level: "security extra".to_string(),
             message: message.to_string(),
@@ -667,6 +701,8 @@ mod tests {
                 issue("The \"pg_catalog\" is not at first position in the SEARCH_PATH."),
                 issue("The \"pg_temp\" is not included in the SEARCH_PATH."),
                 issue("There is a schema \"public\" in SEARCH_PATH, where PUBLIC can create."),
+                issue("text type variable is not sanitized"),
+                issue("the expression is not SQL injection safe"),
             ],
         };
         let sql = "create function f() returns int language plpgsql as $$begin\n return 1;\nend$$";
@@ -683,6 +719,8 @@ mod tests {
                 "lint/requireFunctionSearchPath",
                 "lint/requireFunctionSearchPath",
                 "lint/requireFunctionSearchPath",
+                "plpgsql_check",
+                "lint/noUnsafeDynamicSql",
                 "plpgsql_check"
             ]
         );
