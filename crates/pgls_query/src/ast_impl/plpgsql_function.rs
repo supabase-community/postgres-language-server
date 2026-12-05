@@ -1,4 +1,4 @@
-use crate::protobuf::{PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt};
+use crate::protobuf::{PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, p_lpg_sql_datum};
 
 impl PLpgSqlFunction {
     /// The statements of the function's body, depth first in source order, nested ones
@@ -26,6 +26,30 @@ impl PLpgSqlFunction {
             .iter()
             .flat_map(PLpgSqlDatum::expressions)
             .chain(self.statements().flat_map(PLpgSqlStmt::expressions))
+    }
+
+    /// The datums that the target `dno` of an `INTO`, a `FETCH` or a query loop assigns to, in
+    /// source order: the fields of a row, which PL/pgSQL makes of a list of variables
+    /// ([`read_into_scalar_list`], [`make_scalar_list1`]), and the datum itself otherwise. Empty
+    /// for a `dno` that isn't one.
+    ///
+    /// [`read_into_scalar_list`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3650
+    /// [`make_scalar_list1`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3731
+    pub fn target_datums(&self, dno: i32) -> Vec<usize> {
+        let Some(datum) = usize::try_from(dno)
+            .ok()
+            .and_then(|dno| self.datums.get(dno).map(|datum| (dno, datum)))
+        else {
+            return Vec::new();
+        };
+        match &datum.1.node {
+            Some(p_lpg_sql_datum::Node::Row(row)) => row
+                .fields
+                .iter()
+                .filter_map(|field| usize::try_from(field.varno).ok())
+                .collect(),
+            _ => vec![datum.0],
+        }
     }
 }
 
