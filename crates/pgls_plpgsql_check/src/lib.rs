@@ -28,6 +28,10 @@ pub struct PlPgSqlCheckParams<'a> {
     pub use_incomment_options: bool,
     pub incomment_options_usage_warning: bool,
     pub constant_tracing: bool,
+    /// Whether the lint rules over whole PL/pgSQL functions could analyse the function, because
+    /// libpg_query parsed its body. The issues they report are then theirs: plpgsql_check's are
+    /// dropped, see [`PlPgSqlCheckIssue::rule`].
+    pub linted_statically: bool,
 }
 
 /// Why [`check`] failed.
@@ -349,7 +353,7 @@ pub async fn check(
     let mut diagnostics = Vec::new();
     for (result, relation) in results {
         let result: PlPgSqlCheckResult = serde_json::from_str(&result)?;
-        diagnostics.extend(result.diagnostics(&function.body, relation));
+        diagnostics.extend(result.diagnostics(&function.body, relation, params.linted_statically));
     }
     Ok(Some(diagnostics))
 }
@@ -389,6 +393,7 @@ mod tests {
             use_incomment_options: true,
             incomment_options_usage_warning: false,
             constant_tracing: true,
+            linted_statically: false,
         })
         .await?;
         let diagnostics = checked.ok_or("skipped")?;
@@ -455,6 +460,7 @@ mod tests {
             use_incomment_options: true,
             incomment_options_usage_warning: false,
             constant_tracing: true,
+            linted_statically: false,
         })
         .await
         .expect("plpgsql_check must not run");

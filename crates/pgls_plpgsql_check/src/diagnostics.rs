@@ -1,7 +1,9 @@
 use std::io;
 
 use pgls_console::markup;
-use pgls_diagnostics::{Advices, Diagnostic, LogCategory, MessageAndDescription, Severity, Visit};
+use pgls_diagnostics::{
+    Advices, Category, Diagnostic, LogCategory, MessageAndDescription, Severity, Visit, category,
+};
 use pgls_line_index::offset_of_char_position;
 use pgls_query_ext::plpgsql_body::PlpgsqlBody;
 use pgls_text_size::{TextRange, TextSize};
@@ -10,8 +12,11 @@ use crate::{PlPgSqlCheckIssue, PlPgSqlCheckResult, Query};
 
 /// A specialized diagnostic for plpgsql_check.
 #[derive(Clone, Debug, Diagnostic)]
-#[diagnostic(category = "plpgsql_check")]
 pub struct PlPgSqlCheckDiagnostic {
+    /// `plpgsql_check`, or the category of the lint rule that reports the issue without a
+    /// database, see [`PlPgSqlCheckIssue::rule`].
+    #[category]
+    pub category: &'static Category,
     #[location(span)]
     pub span: Option<TextRange>,
     #[description]
@@ -88,15 +93,23 @@ fn message_with_detail_and_hint(issue: &PlPgSqlCheckIssue) -> MessageAndDescript
 
 impl PlPgSqlCheckResult {
     /// The diagnostics of the issues in the function with the body `body`, with spans in the
-    /// statement. `relation` is the table that a trigger function was checked for.
+    /// statement. `relation` is the table that a trigger function was checked for. The issues
+    /// that a lint rule reports are dropped when the rules analysed the function
+    /// (`linted_statically`), and otherwise have the rule's category, see
+    /// [`PlPgSqlCheckIssue::rule`].
     pub(crate) fn diagnostics(
         &self,
         body: &PlpgsqlBody<'_>,
         relation: Option<String>,
+        linted_statically: bool,
     ) -> Vec<PlPgSqlCheckDiagnostic> {
         self.issues
             .iter()
-            .map(|issue| {
+            .filter_map(|issue| {
+                let rule = issue.rule();
+                if rule.is_some() && linted_statically {
+                    return None;
+                }
                 let severity = match issue.level.as_str() {
                     "error" => Severity::Error,
                     "warning" => Severity::Warning,
@@ -104,7 +117,8 @@ impl PlPgSqlCheckResult {
                     _ => Severity::Information,
                 };
 
-                PlPgSqlCheckDiagnostic {
+                Some(PlPgSqlCheckDiagnostic {
+                    category: rule.unwrap_or(category!("plpgsql_check")),
                     message: message_with_detail_and_hint(issue),
                     severity,
                     span: issue.span(body),
@@ -114,13 +128,29 @@ impl PlPgSqlCheckResult {
                         hint: issue.hint.clone(),
                         relation: relation.clone(),
                     },
-                }
+                })
             })
             .collect()
     }
 }
 
 impl PlPgSqlCheckIssue {
+    /// The lint rule that reports this issue without a database, by plpgsql_check's message
+    /// ([`plpgsql_check_put_error`]): the rules ported from plpgsql_check, see
+    /// `RuleSource::PlpgsqlCheck`. Where the rules analysed the function, the issue is theirs,
+    /// and whether it is reported is up to their configuration. Elsewhere, like where libpg_query
+    /// can't parse a body without the catalog, the issue has the rule's category, so that the
+    /// rule's suppressions apply to it.
+    ///
+    /// [`plpgsql_check_put_error`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/format.c#L577
+    fn rule(&self) -> Option<&'static Category> {
+        match self.message.as_str() {
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1567
+            "unreachable code" => Some(category!("lint/noUnreachableCode")),
+            _ => None,
+        }
+    }
+
     /// The range of the issue in the statement that holds `body`.
     fn span(&self, body: &PlpgsqlBody<'_>) -> Option<TextRange> {
         let Some(stmt) = &self.statement else {
@@ -193,7 +223,7 @@ mod tests {
             let ast = pgls_query::parse(&self.sql).unwrap().into_root().unwrap();
             let body = PlpgsqlBody::of(&ast, &self.sql).expect("a PL/pgSQL body");
             result
-                .diagnostics(&body, None)
+                .diagnostics(&body, None, false)
                 .into_iter()
                 .map(|diagnostic| {
                     let text = diagnostic.span.map(|span| &self.sql[span]);
@@ -474,6 +504,42 @@ mod tests {
         assert_eq!(
             diagnostic.advices.hint.as_deref(),
             Some("Use gen_random_uuid() or validate the input first.")
+        );
+    }
+
+    /// The issues that a lint rule reports are dropped where the rules analysed the function,
+    /// and otherwise have the rule's category.
+    #[test]
+    fn issues_of_lint_rules_are_dropped_or_relabelled() {
+        let issue = |message: &str| PlPgSqlCheckIssue {
+            level: "warning extra".to_string(),
+            message: message.to_string(),
+            detail: None,
+            hint: None,
+            statement: Some(Statement {
+                line_number: "3".to_string(),
+                text: "RETURN".to_string(),
+            }),
+            query: None,
+            sql_state: Some("00000".to_string()),
+        };
+        let result = PlPgSqlCheckResult {
+            issues: vec![issue("unreachable code"), issue("unused variable \"x\"")],
+        };
+        let sql = "create function f() returns int language plpgsql as $$begin\n return 1;\n return 2;\nend$$";
+        let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let body = PlpgsqlBody::of(&ast, sql).unwrap();
+        let categories = |linted_statically| {
+            result
+                .diagnostics(&body, None, linted_statically)
+                .iter()
+                .map(|diagnostic| diagnostic.category.name())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(categories(true), ["plpgsql_check"]);
+        assert_eq!(
+            categories(false),
+            ["lint/noUnreachableCode", "plpgsql_check"]
         );
     }
 }

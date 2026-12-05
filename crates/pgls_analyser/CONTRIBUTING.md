@@ -200,7 +200,7 @@ declare_lint_rule! {
 
 If a **lint** rule is inspired by an existing rule from other ecosystems (Squawk etc.), you can add a new metadata to the macro called `source`. Its value is `&'static [RuleSource]`, which is a reference to a slice of `RuleSource` elements, each representing a different source.
 
-If you're implementing a lint rule that matches the behaviour of the Squawk rule `ban-drop-column`, you'll use the variant `::Squawk` and pass the name of the rule:
+The sources are `Squawk`, `Eugene`, `Pgfence` and `PlpgsqlCheck`. If you're implementing a lint rule that matches the behaviour of the Squawk rule `ban-drop-column`, you'll use the variant `::Squawk` and pass the name of the rule:
 
 ```rust
 use pgls_analyse::{declare_lint_rule, RuleSource};
@@ -250,6 +250,46 @@ impl LinterRule for ExampleRule {
     }
 }
 ```
+
+#### Rules over whole PL/pgSQL functions
+
+A rule that needs a whole PL/pgSQL function, like unreachable code or unused variables, sets
+`const SCOPE: RuleScope = RuleScope::PlpgsqlFunction;`. It runs once per `CREATE FUNCTION` and
+`CREATE PROCEDURE` in `LANGUAGE plpgsql` and per PL/pgSQL `DO` block whose body libpg_query parses,
+in the same registry, configuration and walk as the other rules. `ctx.stmt()` is the `CREATE` or
+`DO` statement (parameters, `RETURNS`, volatility, `SET` options), `ctx.catalog()` and
+`ctx.session()` are as before it, and `ctx.plpgsql()` has the function:
+
+- `function()`: libpg_query's tree, `PLpgSqlFunction`. Statements are indexed in the order of
+  `PLpgSqlFunction::statements()`, variables by `dno`.
+- `locations()`: where its statements, expressions and variables are in the statement
+  (`PlpgsqlLocations`, same statement order). `body_range()`: the body.
+- `flow()`: `PlpgsqlFlow`, per statement whether control can reach it, whether it continues after
+  it, and the statement before it in its list, plus whether control falls off the end.
+- `expressions()`: the names in scope at each expression (`FunctionContext::plpgsql`), to resolve
+  it.
+
+The analyses are computed on first use and shared by the rules, nothing when no such rule is
+enabled. A shared analysis is a type in `pgls_query_ext` next to `plpgsql_flow.rs`, indexed by
+statement or `dno` in flat arrays and walked with an explicit stack and a `*_max` limit; add one
+there, and a lazily computed accessor to `PlpgsqlFunctionContext`, when two rules need it.
+
+Report at a located range: `locations().statements[i].range`, `variables[dno].name`. Without one,
+report at `body_range()`, never at a guessed range. Skip the statements on line 0, which PL/pgSQL
+adds, and plpgsql_check's pragmas (`PLpgSqlStmt::is_plpgsql_check_pragma`).
+
+A rule ported from plpgsql_check has `sources: &[RuleSource::PlpgsqlCheck("<id>")]`, the id of
+its row in the port catalogue, and a row in `PlPgSqlCheckIssue::rule`
+(`crates/pgls_plpgsql_check`): plpgsql_check's message mapped to the rule's category. The
+database check then drops that message for functions libpg_query parses, which the rule covers,
+and gives it the rule's category elsewhere. Write the messages, docs and specs yourself; if you
+copy text or tests from plpgsql_check, vendor its MIT notice like `crates/pgls_pglinter/vendor`.
+Add the rule to `PLPGSQL_FUNCTION_RULES` in `tests/postgres_regress.rs` and review its findings on
+Postgres' regression suite.
+
+Cost: `flow()` is O(statements) per function and `locations()` O(body), only when a rule reads
+them; 20,000 statements take 3 ms to follow in a release build. Without a function rule enabled the
+analyser parses nothing more.
 
 ### Document the rule
 

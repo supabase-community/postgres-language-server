@@ -147,6 +147,7 @@ export type Category =
   | "lint/lockTimeoutWarning"
   | "lint/missingFromClauseEntry"
   | "lint/multipleAlterTable"
+  | "lint/noUnreachableCode"
   | "lint/operatorTypeMismatch"
   | "lint/preferBigInt"
   | "lint/preferIdentity"
@@ -1394,6 +1395,10 @@ export interface LinterRules {
    * Multiple ALTER TABLE statements on the same table should be combined into a single statement.
    */
   multipleAlterTable?: RuleConfiguration_for_Null;
+  /**
+   * Statements that control can never reach in a PL/pgSQL function or DO block.
+   */
+  noUnreachableCode?: RuleConfiguration_for_Null;
   /**
    * An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates.
    */

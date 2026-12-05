@@ -449,6 +449,64 @@ fn truncate(sql: &str, max: usize) -> String {
     }
 }
 
+/// The rules over whole PL/pgSQL functions, which report advice on functions Postgres accepts,
+/// like unreachable code.
+const PLPGSQL_FUNCTION_RULES: &[RuleFilter<'static>] =
+    &[RuleFilter::Rule("correctness", "noUnreachableCode")];
+
+/// Runs the rules over whole PL/pgSQL functions on the functions and `DO` blocks Postgres
+/// accepted, on the newest version, and snapshots what they report, for review: each finding must
+/// be right. The analyser checks in debug builds that their spans are in their statement.
+#[test]
+fn plpgsql_function_rules_on_accepted_functions() {
+    let version = pgls_postgres_regress::versions()
+        .pop()
+        .expect("the regression suite of a version");
+    let catalog = catalog(&version);
+    let options = LinterOptions::default();
+    let analyser = Analyser::new(AnalyserConfig {
+        options: &options,
+        filter: AnalysisFilter::from_enabled_rules(PLPGSQL_FUNCTION_RULES),
+    });
+    let mut functions = 0;
+    let mut findings = Vec::new();
+    for file in version.files() {
+        let Statements {
+            stmts, unparsable, ..
+        } = Statements::accepted(&file);
+        functions += stmts
+            .iter()
+            .filter(|stmt| stmt.function.is_none() && stmt.plpgsql_function().is_some())
+            .count();
+        let diagnostics = analyser
+            .analyse(AnalyserParams {
+                stmts,
+                unparsable,
+                catalog_base: Some(catalog.clone()),
+                search_path: vec!["public".into()],
+                ..Default::default()
+            })
+            .diagnostics;
+        findings.extend(diagnostics.iter().map(|diagnostic| {
+            let span = diagnostic.location().span.expect("findings have a span");
+            let (line, _) = file.line_col_at(span.start());
+            format!(
+                "{}.sql:{line} {}: {}",
+                file.name,
+                diagnostic.get_category_name().trim_start_matches("lint/"),
+                &file.source[span]
+            )
+        }));
+    }
+    insta::assert_snapshot!(
+        format!("plpgsql_function_rules_{}", version.major),
+        format!(
+            "{functions} PL/pgSQL functions and DO blocks\n\n{}",
+            findings.join("\n")
+        )
+    );
+}
+
 /// Compares the output columns that the resolver infers with the types that Postgres described
 /// for each accepted statement that returns rows ([`pgls_postgres_regress::Statement::output_types`]),
 /// on every version, against the catalog of a fresh database on that version.

@@ -812,7 +812,18 @@ impl WorkspaceServer {
                     let reused = reuse_plpgsql_check
                         .then(|| doc.database_results().plpgsql_check_diagnostics(stmt.id()))
                         .flatten();
-                    (stmt.id().clone(), range, ast, cst, statement, reused)
+                    // The rules over whole PL/pgSQL functions analyse the functions that
+                    // libpg_query parses.
+                    let linted_statically = doc.plpgsql_function(stmt.id()).is_some();
+                    (
+                        stmt.id().clone(),
+                        range,
+                        ast,
+                        cst,
+                        statement,
+                        reused,
+                        linted_statically,
+                    )
                 })
                 .collect::<Vec<_>>();
             let checked_with = (Arc::downgrade(&snapshot), plpgsql_check.clone());
@@ -831,49 +842,110 @@ impl WorkspaceServer {
                             .take_while(move |_| {
                                 std::future::ready(!stopped.load(Ordering::Relaxed))
                             })
-                            .map(|(id, range, ast, cst, statement, reused)| {
-                                let pool = pool.clone();
-                                let statement_pool = statement_pool.clone();
-                                let path = path.clone();
-                                let snapshot = Arc::clone(&snapshot);
-                                let plpgsql_check = plpgsql_check.clone();
+                            .map(
+                                |(id, range, ast, cst, statement, reused, linted_statically)| {
+                                    let pool = pool.clone();
+                                    let statement_pool = statement_pool.clone();
+                                    let path = path.clone();
+                                    let snapshot = Arc::clone(&snapshot);
+                                    let plpgsql_check = plpgsql_check.clone();
 
-                                async move {
-                                    let mut result = StatementDatabaseResult::default();
-                                    // The spans are relative to the statement, see `DatabaseResults`.
-                                    let relative = |span: TextRange| {
-                                        span.checked_sub(range.start())
-                                            .unwrap_or(TextRange::up_to(range.len()))
-                                    };
-                                    let path = path.as_path().display().to_string();
-                                    let Some(ast) = ast else {
-                                        return Ok((id, range, result));
-                                    };
+                                    async move {
+                                        let mut result = StatementDatabaseResult::default();
+                                        // The spans are relative to the statement, see `DatabaseResults`.
+                                        let relative = |span: TextRange| {
+                                            span.checked_sub(range.start())
+                                                .unwrap_or(TextRange::up_to(range.len()))
+                                        };
+                                        let path = path.as_path().display().to_string();
+                                        let Some(ast) = ast else {
+                                            return Ok((id, range, result));
+                                        };
 
-                                    let statement = statement.filter(|statement| {
-                                        typecheck_enabled && statement.database_only
-                                    });
-                                    if let Some(statement) = statement {
-                                        let conversion = convert_to_positional_params_with_metadata(
-                                            id.content(),
-                                        );
+                                        let statement = statement.filter(|statement| {
+                                            typecheck_enabled && statement.database_only
+                                        });
+                                        if let Some(statement) = statement {
+                                            let conversion =
+                                                convert_to_positional_params_with_metadata(
+                                                    id.content(),
+                                                );
 
-                                        if !conversion.has_identifier_parameters {
-                                            let typecheck =
-                                                pgls_typecheck::check_sql(TypecheckParams {
-                                                    conn: &statement_pool,
-                                                    sql: conversion.sql.as_str(),
+                                            if !conversion.has_identifier_parameters {
+                                                let typecheck =
+                                                    pgls_typecheck::check_sql(TypecheckParams {
+                                                        conn: &statement_pool,
+                                                        sql: conversion.sql.as_str(),
+                                                        ast: &ast,
+                                                        tree: &cst,
+                                                        search_path: &statement.search_path,
+                                                        duplicate_assignments_reported: statement
+                                                            .reported_database_error,
+                                                    })
+                                                    .await?;
+
+                                                if let Some(diagnostic) = typecheck {
+                                                    let span = database_span(
+                                                        diagnostic.location().span,
+                                                        id.content(),
+                                                        range,
+                                                    );
+                                                    result.diagnostics.push(SDiagnostic::new(
+                                                        diagnostic
+                                                            .with_file_path(path.clone())
+                                                            .with_file_span(relative(span)),
+                                                    ));
+                                                }
+                                            }
+                                        }
+
+                                        if let Some(diagnostics) = reused {
+                                            result.plpgsql_checked = true;
+                                            result.diagnostics.extend(diagnostics);
+                                        } else if plpgsql_check.enabled {
+                                            let checked = pgls_plpgsql_check::check(
+                                                pgls_plpgsql_check::PlPgSqlCheckParams {
+                                                    conn: &pool,
+                                                    sql: id.content(),
                                                     ast: &ast,
-                                                    tree: &cst,
-                                                    search_path: &statement.search_path,
-                                                    duplicate_assignments_reported: statement
-                                                        .reported_database_error,
-                                                })
-                                                .await?;
+                                                    snapshot: snapshot.as_ref(),
+                                                    fatal_errors: plpgsql_check.fatal_errors,
+                                                    other_warnings: plpgsql_check.other_warnings,
+                                                    extra_warnings: plpgsql_check.extra_warnings,
+                                                    performance_warnings: plpgsql_check
+                                                        .performance_warnings,
+                                                    security_warnings: plpgsql_check
+                                                        .security_warnings,
+                                                    compatibility_warnings: plpgsql_check
+                                                        .compatibility_warnings,
+                                                    without_warnings: plpgsql_check
+                                                        .without_warnings,
+                                                    all_warnings: plpgsql_check.all_warnings,
+                                                    use_incomment_options: plpgsql_check
+                                                        .use_incomment_options,
+                                                    incomment_options_usage_warning: plpgsql_check
+                                                        .incomment_options_usage_warning,
+                                                    constant_tracing: plpgsql_check
+                                                        .constant_tracing,
+                                                    linted_statically,
+                                                },
+                                            )
+                                            .await;
+                                            let diagnostics = match checked {
+                                                Ok(Some(diagnostics)) => {
+                                                    result.plpgsql_checked = true;
+                                                    diagnostics
+                                                }
+                                                Ok(None) => Vec::new(),
+                                                Err(err) => {
+                                                    debug!("plpgsql_check failed: {err}");
+                                                    Vec::new()
+                                                }
+                                            };
 
-                                            if let Some(diagnostic) = typecheck {
+                                            for diagnostic in diagnostics {
                                                 let span = database_span(
-                                                    diagnostic.location().span,
+                                                    diagnostic.span,
                                                     id.content(),
                                                     range,
                                                 );
@@ -884,62 +956,11 @@ impl WorkspaceServer {
                                                 ));
                                             }
                                         }
+
+                                        Ok::<_, sqlx::Error>((id, range, result))
                                     }
-
-                                    if let Some(diagnostics) = reused {
-                                        result.plpgsql_checked = true;
-                                        result.diagnostics.extend(diagnostics);
-                                    } else if plpgsql_check.enabled {
-                                        let checked = pgls_plpgsql_check::check(
-                                            pgls_plpgsql_check::PlPgSqlCheckParams {
-                                                conn: &pool,
-                                                sql: id.content(),
-                                                ast: &ast,
-                                                snapshot: snapshot.as_ref(),
-                                                fatal_errors: plpgsql_check.fatal_errors,
-                                                other_warnings: plpgsql_check.other_warnings,
-                                                extra_warnings: plpgsql_check.extra_warnings,
-                                                performance_warnings: plpgsql_check
-                                                    .performance_warnings,
-                                                security_warnings: plpgsql_check.security_warnings,
-                                                compatibility_warnings: plpgsql_check
-                                                    .compatibility_warnings,
-                                                without_warnings: plpgsql_check.without_warnings,
-                                                all_warnings: plpgsql_check.all_warnings,
-                                                use_incomment_options: plpgsql_check
-                                                    .use_incomment_options,
-                                                incomment_options_usage_warning: plpgsql_check
-                                                    .incomment_options_usage_warning,
-                                                constant_tracing: plpgsql_check.constant_tracing,
-                                            },
-                                        )
-                                        .await;
-                                        let diagnostics = match checked {
-                                            Ok(Some(diagnostics)) => {
-                                                result.plpgsql_checked = true;
-                                                diagnostics
-                                            }
-                                            Ok(None) => Vec::new(),
-                                            Err(err) => {
-                                                debug!("plpgsql_check failed: {err}");
-                                                Vec::new()
-                                            }
-                                        };
-
-                                        for diagnostic in diagnostics {
-                                            let span =
-                                                database_span(diagnostic.span, id.content(), range);
-                                            result.diagnostics.push(SDiagnostic::new(
-                                                diagnostic
-                                                    .with_file_path(path.clone())
-                                                    .with_file_span(relative(span)),
-                                            ));
-                                        }
-                                    }
-
-                                    Ok::<_, sqlx::Error>((id, range, result))
-                                }
-                            })
+                                },
+                            )
                             // In document order, for `DatabaseResults`.
                             .buffered(10)
                             .try_collect::<Vec<_>>()
