@@ -140,7 +140,8 @@ impl PlPgSqlCheckIssue {
     /// `RuleSource::PlpgsqlCheck`. Where the rules analysed the function, the issue is theirs,
     /// and whether it is reported is up to their configuration. Elsewhere, like where libpg_query
     /// can't parse a body without the catalog, the issue has the rule's category, so that the
-    /// rule's suppressions apply to it.
+    /// rule's suppressions apply to it, and the workspace only reports it where the rule is
+    /// enabled for the file. Each port of a plpgsql_check check adds its messages here.
     ///
     /// [`plpgsql_check_put_error`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/format.c#L577
     fn rule(&self) -> Option<&'static Category> {
