@@ -1,4 +1,3 @@
--- catalog: builtin
 create table users (id int, name text, created_at timestamptz);
 
 -- expect_lint/preferLowerVolatility
