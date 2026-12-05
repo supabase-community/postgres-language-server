@@ -24,10 +24,10 @@ const NAMES: &[&str] = &[
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaé",
 ];
 
-/// The qualifiers put in front of each name, a name with its qualifiers being a qualified name
-/// like `s.t`: a name of `n` parts gets `n + 1` and `n + 2`, and one of several parts also loses
-/// its qualifiers. Only the forms the parser reads in the name's position are kept, e.g. one part
-/// for a constraint.
+/// The qualifiers put in front of each name, so a name of `n` parts gets `n + 1` and `n + 2`: `t`
+/// becomes `s.t` and `c.s.t`. A qualified name also loses its qualifiers, `s.t` becomes `t`. Only
+/// the forms that the parser reads in the name's position are kept, e.g. a constraint's name keeps
+/// one part.
 const QUALIFIERS: &[&str] = &["s.", "c.s."];
 
 /// The placeholders put at each token boundary of a statement, and the template that reads them:
@@ -91,7 +91,9 @@ impl Variant {
             // `left`, and goes on with any keyword after a dot, e.g. `s.select`.
             let part = kind == SyntaxKind::IDENT || kind.keyword_category().is_some();
             match (qualified.last_mut(), previous) {
-                (Some((name, last)), Some(SyntaxKind::DOT)) if part && name.end + 1 == range.start => {
+                (Some((name, last)), Some(SyntaxKind::DOT))
+                    if part && name.end + 1 == range.start =>
+                {
                     name.end = range.end;
                     *last = range.start;
                 }
@@ -141,7 +143,9 @@ impl Variant {
         });
         let requalified = qualified.iter().step_by(step).filter_map(|(range, last)| {
             let name = sql.get(range.clone())?;
-            let unqualified = (*last > range.start).then(|| sql.get(*last..range.end)).flatten();
+            let unqualified = (*last > range.start)
+                .then(|| sql.get(*last..range.end))
+                .flatten();
             let forms = QUALIFIERS
                 .iter()
                 .map(move |qualifier| format!("{qualifier}{name}"))
