@@ -713,11 +713,21 @@ mod tests {
     #[test]
     fn finds_string_placeholders_in_either_quoting() {
         let conversion = convert_to_positional_params_with_metadata("DO LANGUAGE plpgsql :'body'");
-        let found = |kind, text| conversion.string_replacement(kind, text).map(String::as_str);
+        let found = |kind, text| {
+            conversion
+                .string_replacement(kind, text)
+                .map(String::as_str)
+        };
 
         assert_eq!(found(SyntaxKind::STRING, "':body'"), Some(":'body'"));
-        assert_eq!(found(SyntaxKind::DOLLAR_QUOTED_STRING, "$$:body$$"), Some(":'body'"));
-        assert_eq!(found(SyntaxKind::DOLLAR_QUOTED_STRING, "$b$:body$b$"), Some(":'body'"));
+        assert_eq!(
+            found(SyntaxKind::DOLLAR_QUOTED_STRING, "$$:body$$"),
+            Some(":'body'")
+        );
+        assert_eq!(
+            found(SyntaxKind::DOLLAR_QUOTED_STRING, "$b$:body$b$"),
+            Some(":'body'")
+        );
         assert_eq!(found(SyntaxKind::DOLLAR_QUOTED_STRING, "$$:other$$"), None);
         assert_eq!(found(SyntaxKind::DOLLAR_QUOTED_STRING, "$$"), None);
         assert_eq!(found(SyntaxKind::IDENT, "':body'"), None);
