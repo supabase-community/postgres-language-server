@@ -147,8 +147,10 @@ export type Category =
   | "lint/lockTimeoutWarning"
   | "lint/missingFromClauseEntry"
   | "lint/multipleAlterTable"
+  | "lint/noCopyClientInFunction"
   | "lint/noReraiseOutsideHandler"
   | "lint/noStackedDiagnosticsOutsideHandler"
+  | "lint/noTransactionControlInFunction"
   | "lint/noUnreachableCode"
   | "lint/operatorTypeMismatch"
   | "lint/preferBigInt"
@@ -1398,6 +1400,10 @@ export interface LinterRules {
    */
   multipleAlterTable?: RuleConfiguration_for_Null;
   /**
+   * COPY FROM STDIN or COPY TO STDOUT in PL/pgSQL.
+   */
+  noCopyClientInFunction?: RuleConfiguration_for_Null;
+  /**
    * RAISE without parameters outside an exception handler.
    */
   noReraiseOutsideHandler?: RuleConfiguration_for_Null;
@@ -1405,6 +1411,10 @@ export interface LinterRules {
    * GET STACKED DIAGNOSTICS outside an exception handler.
    */
   noStackedDiagnosticsOutsideHandler?: RuleConfiguration_for_Null;
+  /**
+   * Transaction control that PL/pgSQL rejects when it runs.
+   */
+  noTransactionControlInFunction?: RuleConfiguration_for_Null;
   /**
    * Statements that control can never reach in a PL/pgSQL function or DO block.
    */

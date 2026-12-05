@@ -1,6 +1,6 @@
 //! Where control can go in a PL/pgSQL function: which statements it can reach, which statements
 //! it can continue after, whether it can reach the end of the body, and which statements run in
-//! an exception handler.
+//! an exception handler or in a subtransaction.
 //!
 //! The analysis only claims that control can't get somewhere when no path leads there, whatever
 //! the values of the conditions: an `IF` continues if any of its branches does, a `WHILE` or `FOR`
@@ -60,6 +60,13 @@ pub struct StatementFlow {
     ///
     /// [`exec_stmt_block`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L1919
     pub in_handler: bool,
+    /// Whether the statement is in the body of a block with an `EXCEPTION` clause, at any depth:
+    /// it runs in the subtransaction of that block ([`exec_stmt_block`]), which a `COMMIT` or
+    /// `ROLLBACK` can't end. The statements of the block's handlers run after its subtransaction
+    /// ended.
+    ///
+    /// [`exec_stmt_block`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L1663
+    pub in_subtransaction: bool,
 }
 
 /// A compound statement whose lists of statements the walk of [`PlpgsqlFlow::of`] is in.
@@ -86,6 +93,9 @@ struct Frame<'f> {
     /// Whether the compound statement is in an exception handler, see
     /// [`StatementFlow::in_handler`].
     in_handler: bool,
+    /// Whether the compound statement is in a subtransaction, see
+    /// [`StatementFlow::in_subtransaction`].
+    in_subtransaction: bool,
     /// Whether the lists after the first are exception handlers: those of a block.
     has_handlers: bool,
     /// Whether control continues after the statement: from the end of a list or by an `EXIT`.
@@ -127,6 +137,7 @@ impl<'f> Frame<'f> {
             live: true,
             reachable,
             in_handler: false,
+            in_subtransaction: false,
             has_handlers: false,
             continues: false,
         }
@@ -135,6 +146,12 @@ impl<'f> Frame<'f> {
     /// Whether the statements of the current list are in an exception handler.
     fn list_in_handler(&self) -> bool {
         self.in_handler || (self.has_handlers && self.list > 0)
+    }
+
+    /// Whether the statements of the current list are in a subtransaction: the body of a block
+    /// with handlers.
+    fn list_in_subtransaction(&self) -> bool {
+        self.in_subtransaction || (self.has_handlers && self.list == 0 && self.lists.len() > 1)
     }
 
     /// The frame of the compound statement `stmt`, `None` if it has no statements nested in it.
@@ -233,15 +250,18 @@ impl PlpgsqlFlow {
             let index = statements.len();
             let reachable = frame.reachable && frame.live;
             let in_handler = frame.list_in_handler();
+            let in_subtransaction = frame.list_in_subtransaction();
             statements.push(StatementFlow {
                 reachable,
                 continues: true,
                 previous: frame.previous.replace(index),
                 in_handler,
+                in_subtransaction,
             });
             if let Some(nested) = Frame::of(index, stmt, reachable) {
                 stack.push(Frame {
                     in_handler,
+                    in_subtransaction,
                     ..nested
                 });
                 continue;
@@ -293,7 +313,8 @@ impl PlpgsqlFlow {
     }
 
     /// The flow of `function` when it can't be followed: every statement may be reached,
-    /// continued after and be in an exception handler.
+    /// continued after and be in an exception handler, and none is known to be in a
+    /// subtransaction.
     fn unknown(function: &PLpgSqlFunction) -> Self {
         let statements = function
             .statements()
@@ -302,6 +323,7 @@ impl PlpgsqlFlow {
                 continues: true,
                 previous: None,
                 in_handler: true,
+                in_subtransaction: false,
             })
             .collect();
         Self {
@@ -476,6 +498,41 @@ $$",
                 (15, true),
             ]
         );
+    }
+
+    #[test]
+    fn statements_of_blocks_with_handlers_are_in_a_subtransaction() {
+        let (flow, lines) = flow_of(
+            "create procedure p() language plpgsql as $$begin
+ commit;
+ begin
+  commit;
+  begin
+   commit;
+  end;
+ exception when others then
+  commit;
+ end;
+ begin
+  begin
+   null;
+  exception when others then
+   commit;
+  end;
+ exception when others then
+  null;
+ end;
+end
+$$",
+        );
+        let in_subtransaction: Vec<i32> = lines
+            .into_iter()
+            .zip(&flow.statements)
+            .filter(|(lineno, flow)| *lineno > 0 && flow.in_subtransaction)
+            .map(|(lineno, _)| lineno)
+            .collect();
+        // `NULL` is no statement.
+        assert_eq!(in_subtransaction, [4, 5, 6, 12, 15]);
     }
 
     #[test]

@@ -1711,6 +1711,17 @@
             }
           ]
         },
+        "noCopyClientInFunction": {
+          "description": "COPY FROM STDIN or COPY TO STDOUT in PL/pgSQL.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "noReraiseOutsideHandler": {
           "description": "RAISE without parameters outside an exception handler.",
           "anyOf": [
@@ -1724,6 +1735,17 @@
         },
         "noStackedDiagnosticsOutsideHandler": {
           "description": "GET STACKED DIAGNOSTICS outside an exception handler.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noTransactionControlInFunction": {
+          "description": "Transaction control that PL/pgSQL rejects when it runs.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
