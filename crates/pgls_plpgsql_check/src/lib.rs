@@ -2,7 +2,7 @@ mod diagnostics;
 
 use std::borrow::Cow;
 
-pub use diagnostics::PlPgSqlCheckDiagnostic;
+pub use diagnostics::{PlPgSqlCheckDiagnostic, RuleSites};
 use pgls_query::QualifiedName;
 use pgls_query::protobuf::{CreateFunctionStmt, FunctionParameterMode, Token, TypeName};
 use pgls_query_ext::function_body::Language;
