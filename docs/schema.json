@@ -1744,6 +1744,17 @@
             }
           ]
         },
+        "noUnsafeDynamicSql": {
+          "description": "A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoting it.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "noUnusedVariables": {
           "description": "Variables that a PL/pgSQL function or DO block declares but never uses.",
           "anyOf": [

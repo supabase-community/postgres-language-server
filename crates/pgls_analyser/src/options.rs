@@ -115,6 +115,8 @@ pub type NoUnreachableCode =
     <lint::correctness::no_unreachable_code::NoUnreachableCode as crate::LinterRule>::Options;
 pub type NoUnreadVariables =
     <lint::correctness::no_unread_variables::NoUnreadVariables as crate::LinterRule>::Options;
+pub type NoUnsafeDynamicSql =
+    <lint::security::no_unsafe_dynamic_sql::NoUnsafeDynamicSql as crate::LinterRule>::Options;
 pub type NoUnusedVariables =
     <lint::correctness::no_unused_variables::NoUnusedVariables as crate::LinterRule>::Options;
 pub type OperatorTypeMismatch =

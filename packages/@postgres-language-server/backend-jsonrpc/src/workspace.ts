@@ -149,6 +149,7 @@ export type Category =
   | "lint/multipleAlterTable"
   | "lint/noUnreachableCode"
   | "lint/noUnreadVariables"
+  | "lint/noUnsafeDynamicSql"
   | "lint/noUnusedVariables"
   | "lint/operatorTypeMismatch"
   | "lint/preferBigInt"
@@ -1410,6 +1411,10 @@ export interface LinterRules {
    * Variables of a PL/pgSQL function or DO block that are assigned but never read.
    */
   noUnreadVariables?: RuleConfiguration_for_Null;
+  /**
+   * A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoting it.
+   */
+  noUnsafeDynamicSql?: RuleConfiguration_for_Null;
   /**
    * Variables that a PL/pgSQL function or DO block declares but never uses.
    */

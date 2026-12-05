@@ -87,6 +87,7 @@ define_categories! {
     "lint/multipleAlterTable": "https://pg-language-server.com/latest/reference/rules/multiple-alter-table/",
     "lint/noUnreachableCode": "https://pg-language-server.com/latest/reference/rules/no-unreachable-code/",
     "lint/noUnreadVariables": "https://pg-language-server.com/latest/reference/rules/no-unread-variables/",
+    "lint/noUnsafeDynamicSql": "https://pg-language-server.com/latest/reference/rules/no-unsafe-dynamic-sql/",
     "lint/noUnusedVariables": "https://pg-language-server.com/latest/reference/rules/no-unused-variables/",
     "lint/operatorTypeMismatch": "https://pg-language-server.com/latest/reference/rules/operator-type-mismatch/",
     "lint/preferBigInt": "https://pg-language-server.com/latest/reference/rules/prefer-big-int/",

@@ -4,9 +4,19 @@ expression: "format!(\"{functions} PL/pgSQL functions and DO blocks\\n\\n{}\",\n
 ---
 500 PL/pgSQL functions and DO blocks
 
+alter_table.sql:1685 noUnsafeDynamicSql: p_ddl
 domain.sql:626 noUnusedVariables: v
 domain.sql:634 noUnreadVariables: v
 encoding.sql:105 noUnusedVariables: len
+explain.sql:19 noUnsafeDynamicSql: $1
+explain.sql:44 noUnsafeDynamicSql: $1
+gin.sql:87 noUnsafeDynamicSql: query_sql
+gin.sql:99 noUnsafeDynamicSql: query_sql
+gin.sql:111 noUnsafeDynamicSql: query_sql
+incremental_sort.sql:24 noUnsafeDynamicSql: query
+incremental_sort.sql:41 noUnsafeDynamicSql: query
+interval.sql:671 noUnsafeDynamicSql: expr
+join_hash.sql:46 noUnsafeDynamicSql: query
 plpgsql.sql:252 noUnreadVariables: sysrec
 plpgsql.sql:280 noUnreadVariables: dummy
 plpgsql.sql:279 noUnusedVariables: hname
@@ -17,6 +27,9 @@ plpgsql.sql:1920 noUnreadVariables: nonsense
 plpgsql.sql:1966 noUnreadVariables: nonsense
 plpgsql.sql:1986 noUnreadVariables: nonsense
 plpgsql.sql:2043 noUnreadVariables: c1
+plpgsql.sql:2202 noUnsafeDynamicSql: $1
+plpgsql.sql:2205 noUnsafeDynamicSql: $1
+plpgsql.sql:2207 noUnsafeDynamicSql: $1
 plpgsql.sql:2546 noUnusedVariables: in1
 plpgsql.sql:2547 noUnusedVariables: out1
 plpgsql.sql:2558 noUnusedVariables: in1

@@ -770,6 +770,10 @@ export interface LinterRules {
    */
   noUnreadVariables?: RuleConfiguration_for_Null;
   /**
+   * A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoting it.
+   */
+  noUnsafeDynamicSql?: RuleConfiguration_for_Null;
+  /**
    * Variables that a PL/pgSQL function or DO block declares but never uses.
    */
   noUnusedVariables?: RuleConfiguration_for_Null;
