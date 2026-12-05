@@ -26,7 +26,9 @@ use pgls_fs::PgLSPath;
 use pgls_line_index::{LineIndex, PositionEncoding};
 use pgls_workspace::Workspace;
 use pgls_workspace::WorkspaceError;
-use pgls_workspace::features::diagnostics::{DatabaseChecks, PullFileDiagnosticsParams};
+use pgls_workspace::features::diagnostics::{
+    CheckDatabaseConnectionResult, DatabaseChecks, PullFileDiagnosticsParams,
+};
 use pgls_workspace::workspace::{ChangeFileParams, CloseFileParams, OpenFileParams, ProjectKey};
 use rustc_hash::FxHashMap;
 use tower_lsp_server::ls_types::{self as lsp, Uri};
@@ -163,6 +165,24 @@ pub(crate) enum Event {
     AnsweredWithoutDatabase {
         uri: Uri,
     },
+}
+
+impl Event {
+    /// The [`Event::Probed`] of what the check of the connection of a probe returned. A check
+    /// that failed finds the database unreachable, and so does a workspace that doesn't say when
+    /// it retries (`retry_after_ms`), without a time to probe again.
+    pub(crate) fn probed(checked: Result<CheckDatabaseConnectionResult, WorkspaceError>) -> Self {
+        match checked {
+            Ok(connection) => Event::Probed {
+                reachable: connection.errors.is_empty(),
+                retry_after: connection.retry_after_ms.map(Duration::from_millis),
+            },
+            Err(_) => Event::Probed {
+                reachable: false,
+                retry_after: None,
+            },
+        }
+    }
 }
 
 /// What a step asks the task to do.
