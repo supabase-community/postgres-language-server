@@ -1,0 +1,13 @@
+---
+source: crates/pgls_query_ext/tests/plpgsql_regress.rs
+expression: snapshot
+---
+487 bodies, 1771 statements, 1704 expressions, 8 not located
+plpgsql:1917: expression "$1, $2"
+plpgsql:1963: expression "$1 AS param1, $2 AS param12"
+plpgsql:1983: expression "$1 AS param1, $2 AS param2"
+plpgsql:2041: expression "42/0 AS p1, 77 AS p2"
+plpgsql:2053: expression "77, 42"
+plpgsql:2067: expression "p1 AS p1, p2 AS p2, 2 AS debug"
+plpgsql:2923: expression "5, 7"
+plpgsql:2923: expression "9, 10"
