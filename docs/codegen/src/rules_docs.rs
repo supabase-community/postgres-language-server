@@ -422,6 +422,10 @@ struct CodeBlockTest {
     /// Whether to ignore this code block.
     ignore: bool,
 
+    /// Whether the example runs without a database, like a spec with `-- catalog: none`, for
+    /// the behaviour of a rule that doesn't know the server version or the objects.
+    no_catalog: bool,
+
     /// The number of lines in this code block.
     line_count: u32,
 
@@ -444,6 +448,7 @@ impl FromStr for CodeBlockTest {
             tag: String::new(),
             expect_diagnostic: false,
             ignore: false,
+            no_catalog: false,
             line_count: 0,
             hidden_lines: vec![],
         };
@@ -453,6 +458,7 @@ impl FromStr for CodeBlockTest {
                 // Other attributes
                 "expect_diagnostic" => test.expect_diagnostic = true,
                 "ignore" => test.ignore = true,
+                "no_catalog" => test.no_catalog = true,
                 // Regard as language tags, last one wins
                 _ => test.tag = token.to_string(),
             }
@@ -522,13 +528,14 @@ fn print_diagnostics(
         };
     }
 
-    // Typecheck rules need a database. Examples run against the built-in catalog of a fresh
-    // database on the latest supported Postgres, and create everything else themselves.
+    // Every rule gets the database, like in the workspace, and the typecheck rules only run with
+    // one. Examples run against the built-in catalog of a fresh database on the latest supported
+    // Postgres, and create everything else themselves.
     let is_typecheck = group == pgls_analyser::TYPECHECK_GROUP;
     let diagnostics = analyser
         .analyse(pgls_analyser::AnalyserParams {
             stmts,
-            catalog_base: is_typecheck.then(|| Arc::clone(catalog)),
+            catalog_base: (!test.no_catalog).then(|| Arc::clone(catalog)),
             search_path: vec!["public".into()],
             typecheck: is_typecheck,
             ..Default::default()
