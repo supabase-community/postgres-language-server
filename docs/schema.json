@@ -1656,6 +1656,17 @@
             }
           ]
         },
+        "invalidCallArgument": {
+          "description": "A CALL in a PL/pgSQL function or DO block passes something other than a variable to an output parameter of the procedure.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "invalidCast": {
           "description": "An explicit cast is not permitted between the source and target types.",
           "anyOf": [
@@ -1744,6 +1755,17 @@
             }
           ]
         },
+        "noUnassignedRecord": {
+          "description": "A record variable of a PL/pgSQL function or DO block whose fields are used, but that is never assigned.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "noUnreachableCode": {
           "description": "Statements that control can never reach in a PL/pgSQL function or DO block.",
           "anyOf": [
@@ -1768,6 +1790,17 @@
         },
         "plpgsqlReturnTypeMismatch": {
           "description": "A PL/pgSQL function returns a row that doesn't match its declared result.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "plpgsqlTypeMismatch": {
+          "description": "A FOREACH loop of a PL/pgSQL function or DO block over a value that isn't an array, or with a loop variable that doesn't match its SLICE.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"

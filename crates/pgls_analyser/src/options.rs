@@ -102,6 +102,8 @@ pub type InsertColumnMismatch =
     <lint::typecheck::insert_column_mismatch::InsertColumnMismatch as crate::LinterRule>::Options;
 pub type IntoTargetMismatch =
     <lint::typecheck::into_target_mismatch::IntoTargetMismatch as crate::LinterRule>::Options;
+pub type InvalidCallArgument =
+    <lint::typecheck::invalid_call_argument::InvalidCallArgument as crate::LinterRule>::Options;
 pub type InvalidCast = <lint::typecheck::invalid_cast::InvalidCast as crate::LinterRule>::Options;
 pub type InvalidDropTypeSignature = < lint :: correctness :: invalid_drop_type_signature :: InvalidDropTypeSignature as crate :: LinterRule > :: Options ;
 pub type InvalidMerge =
@@ -114,11 +116,15 @@ pub type MissingFromClauseEntry = < lint :: typecheck :: missing_from_clause_ent
 pub type MultipleAlterTable =
     <lint::safety::multiple_alter_table::MultipleAlterTable as crate::LinterRule>::Options;
 pub type NoImplicitAssignmentCast = < lint :: performance :: no_implicit_assignment_cast :: NoImplicitAssignmentCast as crate :: LinterRule > :: Options ;
+pub type NoUnassignedRecord =
+    <lint::correctness::no_unassigned_record::NoUnassignedRecord as crate::LinterRule>::Options;
 pub type NoUnreachableCode =
     <lint::correctness::no_unreachable_code::NoUnreachableCode as crate::LinterRule>::Options;
 pub type OperatorTypeMismatch =
     <lint::typecheck::operator_type_mismatch::OperatorTypeMismatch as crate::LinterRule>::Options;
 pub type PlpgsqlReturnTypeMismatch = < lint :: typecheck :: plpgsql_return_type_mismatch :: PlpgsqlReturnTypeMismatch as crate :: LinterRule > :: Options ;
+pub type PlpgsqlTypeMismatch =
+    <lint::typecheck::plpgsql_type_mismatch::PlpgsqlTypeMismatch as crate::LinterRule>::Options;
 pub type PreferBigInt = <lint::style::prefer_big_int::PreferBigInt as crate::LinterRule>::Options;
 pub type PreferIdentity =
     <lint::style::prefer_identity::PreferIdentity as crate::LinterRule>::Options;

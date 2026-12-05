@@ -168,6 +168,18 @@ impl PlpgsqlScope {
             .or_else(|| self.may_be_alias(name).then_some(PlpgsqlName::Alias))
     }
 
+    /// The variable that the unqualified `name` certainly means at the expression. `None` if it
+    /// means none, like a parameter, or may be an `ALIAS FOR` another one.
+    pub fn variable_named(&self, name: &str) -> Option<&PlpgsqlVariable> {
+        if self.may_be_alias(name) {
+            return None;
+        }
+        let index = self
+            .blocks()
+            .find_map(|block| self.variable_in(block, name))?;
+        self.variable(index)
+    }
+
     /// The variable `name` of the block labelled `label`, as in `label.name`. `None` if no
     /// enclosing block has the label, or it has no such variable.
     pub(crate) fn labelled_variable(&self, label: &str, name: &str) -> Option<usize> {
