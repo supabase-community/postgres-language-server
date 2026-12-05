@@ -686,3 +686,24 @@ fn a_carriage_return_ends_a_line_comment() {
         "select\n  -\n  --\n  p --}\n;"
     );
 }
+
+/// A comment after a `]` was printed before the next node, as after a subscript, `a[1] -- x`. But
+/// brackets that hold no node, like the bounds of `int[]`, end the node before them, and the next
+/// node may follow a keyword its parent prints first: the comment of `cast(a as int[]) -- x` went
+/// after the `as` of the outer cast, then back to `int[]`, and the formatter gave up. Found by the
+/// sweep over the grammar positions with a comment at each token boundary.
+#[test]
+fn a_comment_after_empty_brackets_stays_after_them() {
+    for sql in [
+        "select a::a-- x\n[]::a",
+        "select array[-- x\n]::a",
+        "select ('{}'::a[])[-- x\n1]",
+        "create function f(a[-- x\n]) returns a language sql as 'select 1'",
+        "create table t (a a[]-- x\n) partition by list (a)",
+        "prepare p(a[]) as -- x\ninsert into t values ($1)",
+    ] {
+        for output in format_both_layouts(sql) {
+            assert!(output.contains("-- x"), "{sql:?} lost a comment:\n{output}");
+        }
+    }
+}
