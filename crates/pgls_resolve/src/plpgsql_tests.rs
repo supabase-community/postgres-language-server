@@ -259,6 +259,22 @@ fn trigger_variables_are_in_scope() {
 }
 
 #[test]
+fn record_stars_in_values_have_unknown_columns() {
+    // `NEW.*` stands for the columns of the row, which aren't known.
+    Body::after(
+        "create table measurement (city_id int, logdate date, peaktemp int, unitsales int);
+         create table measurement_y2007 (city_id int, logdate date, peaktemp int, unitsales int);",
+        "create function tg() returns trigger language plpgsql as $$
+        begin
+          insert into measurement_y2007 (city_id, logdate, peaktemp, unitsales) values (new.*);
+          insert into measurement_y2007 values ((new).*);
+          return null;
+        end $$",
+    )
+    .assert_valid();
+}
+
+#[test]
 fn out_parameters_are_variables() {
     // Several `OUT` parameters make PL/pgSQL add a row datum of them, on line -1.
     let body = Body::new(

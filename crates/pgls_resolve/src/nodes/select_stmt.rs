@@ -125,8 +125,11 @@ fn resolve_set_operation(r: &mut Resolver, n: &SelectStmt) -> Option<QueryOutput
 
 /// `VALUES` names its columns `column1`, `column2`, ..., and types each as the common type of
 /// its rows. With `coerce`, the values are coerced to it. Port of [`transformValuesClause`].
+/// A value `x.*` or `(x).*` stands for the fields of `x` ([`transformExpressionList`]), like
+/// `NEW.*` in a trigger function: its columns, and the width of the output, are unknown.
 ///
 /// [`transformValuesClause`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L1532
+/// [`transformExpressionList`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_target.c#L220
 fn resolve_values(r: &mut Resolver, n: &SelectStmt, coerce: bool) -> Option<QueryOutput> {
     let mut first_row = None;
     for row in &n.values_lists {
@@ -141,6 +144,23 @@ fn resolve_values(r: &mut Resolver, n: &SelectStmt, coerce: bool) -> Option<Quer
         .iter()
         .enumerate()
         .map(|(index, first)| {
+            let star = match first.node.as_ref() {
+                Some(NodeEnum::ColumnRef(column)) => column.star_qualifier().is_some(),
+                Some(NodeEnum::AIndirection(indirection)) => {
+                    indirection.star_qualifier().is_some()
+                }
+                _ => false,
+            };
+            if star {
+                let location = node_location(first).unwrap_or(-1);
+                return TargetOutput {
+                    location,
+                    entry_location: location,
+                    span: None,
+                    star: None,
+                    columns: None,
+                };
+            }
             let values: Vec<Option<&NodeEnum>> = n
                 .values_lists
                 .iter()

@@ -40,6 +40,8 @@ declare_lint_rule! {
 impl LinterRule for IdentifierTooLong {
     type Options = ();
 
+    const IN_PLPGSQL_BODIES: bool = true;
+
     fn run(ctx: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic> {
         // The parser already truncated the names in the syntax tree, so we read the tokens.
         let Some(sql) = ctx.sql() else {
