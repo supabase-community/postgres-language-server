@@ -155,6 +155,10 @@ impl PlPgSqlCheckIssue {
             {
                 Some(category!("lint/preferLowerVolatility"))
             }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/expr_walk.c#L408
+            message if message.starts_with('"') && message.ends_with("\" is not a sequence") => {
+                Some(category!("lint/invalidSequenceReference"))
+            }
             _ => None,
         }
     }
@@ -628,10 +632,10 @@ mod tests {
         assert_eq!(categories, ["lint/noUnreachableCode", "plpgsql_check"]);
     }
 
-    /// plpgsql_check's volatility findings have the categories of `volatilityMismatch` and
-    /// `preferLowerVolatility`.
+    /// plpgsql_check's volatility and sequence findings have the categories of
+    /// `volatilityMismatch`, `preferLowerVolatility` and `invalidSequenceReference`.
     #[test]
-    fn volatility_issues_are_relabelled() {
+    fn catalog_issues_are_relabelled() {
         let issue = |message: &str| PlPgSqlCheckIssue {
             level: "warning".to_string(),
             message: message.to_string(),
@@ -644,6 +648,7 @@ mod tests {
         let rules: Vec<_> = [
             "routine is marked as IMMUTABLE, but expression is STABLE",
             "routine is marked as VOLATILE, should be STABLE",
+            "\"orders\" is not a sequence",
         ]
         .into_iter()
         .map(|message| issue(message).rule().map(Category::name))
@@ -652,7 +657,8 @@ mod tests {
             rules,
             [
                 Some("lint/volatilityMismatch"),
-                Some("lint/preferLowerVolatility")
+                Some("lint/preferLowerVolatility"),
+                Some("lint/invalidSequenceReference")
             ]
         );
     }
