@@ -19,7 +19,10 @@ check:
   lint/creatingEnum: 1
   lint/lockTimeoutWarning: 2
   lint/multipleAlterTable: 3
+  lint/noMultiColumnExpression: 1
+  lint/noQueryInExpression: 5
   lint/noUnreachableCode: 13
+  lint/preferAssignment: 2
   lint/preferBigInt: 25
   lint/preferIdentity: 1
   lint/preferRobustStmts: 30
