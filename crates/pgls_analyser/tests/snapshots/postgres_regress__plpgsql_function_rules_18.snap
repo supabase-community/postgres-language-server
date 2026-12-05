@@ -4,29 +4,44 @@ expression: "format!(\"{functions} PL/pgSQL functions and DO blocks\\n\\n{}\",\n
 ---
 500 PL/pgSQL functions and DO blocks
 
+aggregates.sql:1295 noUnusedParameters: int4
+aggregates.sql:1430 noUnusedParameters: int8
+aggregates.sql:1464 noUnusedParameters: x
 domain.sql:626 noUnusedVariables: v
 domain.sql:634 noUnreadVariables: v
+drop_if_exists.sql:287 noUnusedParameters: int
+drop_if_exists.sql:288 noUnusedParameters: text
 encoding.sql:105 noUnusedVariables: len
+guc.sql:247 noUnusedParameters: int
+guc.sql:264 noUnusedParameters: int
 plpgsql.sql:252 noUnreadVariables: sysrec
 plpgsql.sql:280 noUnreadVariables: dummy
 plpgsql.sql:279 noUnusedVariables: hname
 plpgsql.sql:340 noUnusedVariables: xname
 plpgsql.sql:652 noUnreadVariables: dummy
 plpgsql.sql:804 noUnreadVariables: dummy
+plpgsql.sql:1647 noUnusedParameters: y
+plpgsql.sql:1877 noUnusedParameters: rc
 plpgsql.sql:1920 noUnreadVariables: nonsense
 plpgsql.sql:1966 noUnreadVariables: nonsense
 plpgsql.sql:1986 noUnreadVariables: nonsense
 plpgsql.sql:2043 noUnreadVariables: c1
+plpgsql.sql:2544 noUnassignedOutParameters: out1
+plpgsql.sql:2543 noUnusedParameters: in1
 plpgsql.sql:2546 noUnusedVariables: in1
 plpgsql.sql:2547 noUnusedVariables: out1
+plpgsql.sql:2556 noUnassignedOutParameters: out1
+plpgsql.sql:2555 noUnusedParameters: in1
 plpgsql.sql:2558 noUnusedVariables: in1
 plpgsql.sql:2559 noUnusedVariables: out1
 plpgsql.sql:2570 noUnusedVariables: f1
 plpgsql.sql:2573 noUnusedVariables: f1
+plpgsql.sql:2580 noUnusedParameters: in1
 plpgsql.sql:2583 noUnusedVariables: in1
 plpgsql.sql:2586 noUnusedVariables: in1
 plpgsql.sql:2596 noUnusedVariables: f1
 plpgsql.sql:2597 noUnusedVariables: c1
+plpgsql.sql:2615 noUnusedParameters: f1
 plpgsql.sql:2617 noUnusedVariables: f1
 plpgsql.sql:2625 noUnreadVariables: x
 plpgsql.sql:2647 noUnreadVariables: x
@@ -36,7 +51,9 @@ plpgsql.sql:3017 noUnreadVariables: r2
 plpgsql.sql:3611 noUnreadVariables: v_var
 plpgsql.sql:3757 noUnreadVariables: x
 plpgsql.sql:3758 noUnreadVariables: x
+plpgsql.sql:4292 noUnusedParameters: text
 plpgsql.sql:4373 noUnreadVariables: v_test
 plpgsql.sql:4511 noUnusedVariables: n
 plpgsql.sql:4532 noUnreadVariables: x
 triggers.sql:465 noUnusedVariables: rec
+updatable_views.sql:1514 noUnusedParameters: anyelement

@@ -1711,6 +1711,17 @@
             }
           ]
         },
+        "noUnassignedOutParameters": {
+          "description": "OUT parameters of a PL/pgSQL function or procedure that its body never assigns.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "noUnreachableCode": {
           "description": "Statements that control can never reach in a PL/pgSQL function or DO block.",
           "anyOf": [
@@ -1722,8 +1733,30 @@
             }
           ]
         },
+        "noUnreadParameters": {
+          "description": "Parameters of a PL/pgSQL function or procedure that its body assigns but never reads.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "noUnreadVariables": {
           "description": "Variables of a PL/pgSQL function or DO block that are assigned but never read.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noUnusedParameters": {
+          "description": "Parameters of a PL/pgSQL function or procedure that its body never uses.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
