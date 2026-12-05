@@ -285,8 +285,11 @@ A rule ported from plpgsql_check has `sources: &[RuleSource::PlpgsqlCheck("<id>"
 its row in the port catalogue. Every port PR also adds the plpgsql_check message templates of its
 check to the map in `PlPgSqlCheckIssue::rule` (`crates/pgls_plpgsql_check`), so that the database
 check and the rule are one switch. Those plpgsql_check findings get the rule's category, so the
-rule's suppressions apply to them. The workspace reports them only where the rule is enabled for
-the file, and drops one where the rule reported a finding in the same function at one of the
+rule's suppressions apply to them. The workspace drops them where the configuration or the
+request explicitly turns the rule off (its level or its group's is `off`, or `skip` names it), but
+not where the rule is only off by default: the ported advice rules aren't recommended, and
+plpgsql_check's findings must not disappear because of that. It also drops one where the rule
+reported a finding in the same function at one of the
 sites that plpgsql_check's line stands for (`pgls_plpgsql_check::RuleSites`): that line; the whole
 located range of a statement that starts on it, also its later lines; the `<<label>>` of a
 statement on it; the `DECLARE` section of a block whose `BEGIN` is on it, where
