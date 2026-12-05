@@ -7,6 +7,7 @@ use pgls_pretty_print::Terminator;
 use pgls_query_ext::{
     diagnostics::SyntaxDiagnostic,
     function_body::{EmbeddedKind, OffsetMap},
+    plpgsql_body::PlpgsqlBody,
 };
 use pgls_statement_splitter::{SplitResult, TextChange};
 use pgls_suppressions::Suppressions;
@@ -701,17 +702,24 @@ impl Document {
         self.cache.tree(&stmt.id, self.generation)
     }
 
-    /// The parse tree of the PL/pgSQL function that the statement `id` creates, from the cache.
-    /// `None` for other statements, and where libpg_query can't parse the body, also only for
-    /// lack of a catalog.
-    pub(crate) fn plpgsql_function(
-        &self,
-        id: &StatementId,
-    ) -> Option<Arc<pgls_query::protobuf::PLpgSqlFunction>> {
-        self.cache
-            .plpgsql_parse(id, self.generation)?
-            .ok()
-            .flatten()
+    /// The range of the top-level statement that contains `offset`, and the PL/pgSQL body of the
+    /// function or `DO` block it is, if it is one.
+    ///
+    /// Cost: O(log statements) to find it, and a scan of the statement for the body.
+    #[cfg(feature = "db")]
+    pub(crate) fn plpgsql_body_at(&self, offset: TextSize) -> Option<(TextRange, PlpgsqlBody<'_>)> {
+        let ranges = &self.split.ranges;
+        let range = *ranges
+            .get(
+                ranges
+                    .partition_point(|range| range.start() <= offset)
+                    .checked_sub(1)?,
+            )
+            .filter(|range| range.contains_inclusive(offset))?;
+        let text = self.text().get(std::ops::Range::<usize>::from(range))?;
+        let ast = self.cache.parse(&StatementId::new(text), self.generation);
+        let body = PlpgsqlBody::of(ast.as_ref().as_ref().ok()?, text)?;
+        Some((range, body))
     }
 
     /// What the walk takes of `stmt`: the statement if it parses, its syntax error, and the
