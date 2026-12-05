@@ -15,7 +15,7 @@ use tracing::warn;
 use super::{
     ActionCategory, CodeAction, CodeActionKind, EditAction, RangeEdit, SUPPRESSION_ACTION_CATEGORY,
 };
-use crate::workspace::Document;
+use crate::workspace::{Document, DocumentSettings, Generations};
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -25,6 +25,11 @@ pub struct FixFileParams {
     pub fix_file_mode: FixFileMode,
     pub only: Vec<RuleSelector>,
     pub skip: Vec<RuleSelector>,
+    /// The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has
+    /// another one, the request fails with `DocumentChanged`. `None` reads the content the file
+    /// has.
+    #[serde(default)]
+    pub generation: Option<u64>,
 }
 
 /// Which fixes `fix_file` applies.
@@ -123,14 +128,18 @@ pub(crate) fn fix_file(
     let mut converged = false;
     // Not the open document itself: it shares its cache with its clones, and the passes would
     // drop what the cache keeps for the open content.
+    let mut generations = Generations::default();
     let mut doc = Document::open(
-        open.project_key(),
-        open.settings_version(),
-        open.migration_tool(),
-        open.template(),
-        open.max_size(),
+        DocumentSettings {
+            project_key: open.project_key(),
+            settings_version: open.settings_version(),
+            migration_tool: open.migration_tool(),
+            template: open.template(),
+            max_size: open.max_size(),
+        },
         code,
         0,
+        &mut generations,
     );
     for pass in 1..=MAX_PASSES {
         let diagnostics = lint(&doc);
@@ -186,7 +195,8 @@ pub(crate) fn fix_file(
         fixes_applied += applied;
         // `pass` is at most `MAX_PASSES`.
         let version = i32::try_from(pass).unwrap_or(i32::MAX);
-        doc.update_content(code, version).drop_in_background();
+        doc.update_content(code, version, &mut generations)
+            .drop_in_background();
     }
     if !converged {
         warn!(

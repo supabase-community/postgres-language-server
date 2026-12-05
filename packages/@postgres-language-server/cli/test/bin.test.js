@@ -1,6 +1,8 @@
 import { describe, expect, it } from "bun:test";
-import { spawn } from "node:child_process";
-import { dirname, join } from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { copyFileSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -57,5 +59,42 @@ describe("postgres-language-server bin", () => {
     });
 
     expect(result.code).not.toBe(0);
+  });
+});
+
+// The shim reads `ldd --version` to tell musl from glibc. These run a copy of it outside the
+// workspace, so no platform package resolves, on a stubbed x64 Linux with a fake `ldd` first on
+// the PATH, and check which platform package it then asks for.
+describe.skipIf(process.platform === "win32")("postgres-language-server bin platform", () => {
+  const resolvePackage = (lddScript) => {
+    const dir = mkdtempSync(join(tmpdir(), "pgls-bin-"));
+    writeFileSync(join(dir, "ldd"), `#!/bin/sh\n${lddScript}\n`, { mode: 0o755 });
+    const preload = join(dir, "linux-x64.cjs");
+    writeFileSync(
+      preload,
+      'Object.defineProperty(process, "platform", { value: "linux" });\n' +
+        'Object.defineProperty(process, "arch", { value: "x64" });\n',
+    );
+    const shim = join(dir, "postgres-language-server");
+    copyFileSync(binPath, shim);
+    const { PGLS_BINARY: _binary, ...env } = process.env;
+    const result = spawnSync("node", ["-r", preload, shim, "--version"], {
+      encoding: "utf8",
+      env: { ...env, PATH: `${dir}${delimiter}${env.PATH}` },
+    });
+    return result.stderr.match(/Cannot find module '(@postgres-language-server\/[^/']+)/)?.[1];
+  };
+
+  it("picks the musl package when ldd is musl's", () => {
+    // musl's ldd prints its version to stderr and exits 1
+    expect(resolvePackage("echo 'musl libc (x86_64)' >&2; exit 1")).toBe(
+      "@postgres-language-server/cli-x86_64-linux-musl",
+    );
+  });
+
+  it("picks the gnu package when ldd is glibc's", () => {
+    expect(resolvePackage("echo 'ldd (Ubuntu GLIBC 2.35-0ubuntu3.8) 2.35'")).toBe(
+      "@postgres-language-server/cli-x86_64-linux-gnu",
+    );
   });
 });

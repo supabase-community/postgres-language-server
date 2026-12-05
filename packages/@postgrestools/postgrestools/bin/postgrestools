@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 const { platform, arch, env } = process;
+const { execSync } = require("child_process");
 
 const PLATFORMS = {
   win32: {
@@ -24,6 +25,7 @@ function isMusl() {
   let stdout;
   try {
     stdout = execSync("ldd --version", {
+      encoding: "utf8",
       stdio: [
         "ignore", // stdin
         "pipe", // stdout – glibc systems print here

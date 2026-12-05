@@ -1,42 +1,39 @@
-use crate::activity::{Activity, AwaitPoint};
+use crate::activity::{Activity, Job};
 use crate::adapters::negotiated_encoding;
-use crate::diagnostics::LspError;
 use crate::documents::Document;
-use crate::utils;
+use crate::session_state::{Analyse, Effect, Event, SessionState, Write};
+use crate::utils::apply_document_changes;
 use anyhow::Result;
-use futures::StreamExt;
-use futures::stream::FuturesUnordered;
 use parking_lot::{Mutex, RwLock};
-use pgls_analyse::RuleCategoriesBuilder;
 use pgls_configuration::database::PartialDatabaseConfiguration;
 use pgls_configuration::{ConfigurationPathHint, PartialConfiguration};
-use pgls_diagnostics::{DiagnosticExt, Error};
 use pgls_fs::{ConfigName, FileSystem, PgLSPath};
 use pgls_line_index::{PositionEncoding, WideEncoding};
-use pgls_workspace::Workspace;
+use pgls_workspace::DynRef;
 use pgls_workspace::configuration::{
     ConfigurationLayers, ConfigurationNotice, ConfigureProjectParams, ConfiguredProject,
     NestedConfiguration, NestedConfigurationSearch, VcsIntegration, apply_nested_configurations,
     configure_project, is_searched_for_configuration,
 };
 use pgls_workspace::features;
-use pgls_workspace::features::diagnostics::DatabaseChecks;
 use pgls_workspace::settings::FilesSettings;
 use pgls_workspace::workspace::{
-    FindProjectParams, ProjectKey, RegisterProjectFolderParams, UnregisterProjectFolderParams,
+    CloseFileParams, FindProjectParams, GetFileContentParams, ProjectKey,
+    RegisterProjectFolderParams, UnregisterProjectFolderParams,
 };
-use pgls_workspace::{DynRef, WorkspaceError};
+use pgls_workspace::{Workspace, WorkspaceError};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU8};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
-use tokio::sync::Notify;
 use tokio::sync::OnceCell;
-use tokio::task::{AbortHandle, JoinHandle};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tower_lsp_server::ls_types::Uri;
 use tower_lsp_server::ls_types::{self, ClientCapabilities};
 use tower_lsp_server::ls_types::{
@@ -107,17 +104,10 @@ pub(crate) struct Session {
     /// File system to read files inside the workspace
     pub(crate) fs: DynRef<'static, dyn FileSystem>,
 
-    documents: RwLock<FxHashMap<ls_types::Uri, Arc<Document>>>,
-
-    /// Held to write while a didOpen, didChange or didClose changes a document in the workspace
-    /// and in `documents`, and to read while a request takes its document or checks that it is
-    /// still current, see [`Session::document_snapshot`]. A request doesn't hold it while it reads
-    /// the workspace, so it never holds up an edit.
-    document_writes: tokio::sync::RwLock<()>,
-
-    /// The document that the newest close of each URL removed, while that close waits to clear
-    /// its diagnostics, see [`Session::close_document`].
-    closing: Mutex<FxHashMap<ls_types::Uri, Arc<Document>>>,
+    /// Sends to the task that owns the [`SessionState`], see [`Session::send`].
+    core: mpsc::Sender<(CoreMessage, Job)>,
+    /// The receiver of `core`, until the task starts.
+    core_receiver: Mutex<Option<mpsc::Receiver<(CoreMessage, Job)>>>,
 
     pub(crate) cancellation: Arc<Notify>,
 
@@ -160,8 +150,8 @@ pub(crate) struct Session {
     /// Two transitions really can run at the same time — the server runs on a multi-threaded
     /// runtime and tower-lsp handles several messages concurrently — and a burst of client
     /// requests would otherwise run one full reload and one type check pass per message. That an
-    /// older transition's diagnostics never replace a newer one's holds either way, see
-    /// [`Document::publishes_run`].
+    /// older transition's diagnostics never replace a newer one's holds either way: only the
+    /// current run of a document publishes, see [`SessionState`].
     ///
     /// What it is *not* needed for is the applied layer itself: that is read immediately before the
     /// synchronous `update_settings` call, so the transition that writes last always writes the
@@ -175,39 +165,11 @@ pub(crate) struct Session {
     #[cfg(test)]
     max_running_transitions: std::sync::atomic::AtomicUsize,
 
-    /// Per-URL pending debounced diagnostic tasks.
-    ///
-    /// When `did_change` or `did_save` fires, any pending task for the URL is aborted
-    /// before a new task is spawned. This ensures that only one analysis run
-    /// fires at the end of a rapid-fire burst rather than one per keystroke.
-    diagnostic_debounce: Arc<Mutex<FxHashMap<ls_types::Uri, PendingDiagnostics>>>,
-
-    /// Set when diagnostics, inlay hints or semantic tokens were computed while the database was
-    /// unreachable, so without it. The next diagnostics run that finds it reachable checks every
-    /// document again and asks the client to request inlay hints and semantic tokens again.
-    checked_without_database: AtomicBool,
-
     /// How long the debounces wait.
     debounce: DebounceDurations,
 
-    /// Held while diagnostics are checked to be current and then published, and while the
-    /// diagnostics of a closed document are cleared. Without it, a run that found its document
-    /// current could publish after a newer run or after the close.
-    pub(crate) publishing: tokio::sync::Mutex<()>,
-
-    /// The number of the last diagnostics run that started, see [`Document::publishes_run`].
-    diagnostics_runs: AtomicU64,
-
     /// The work in flight, which tests wait for.
     pub(crate) activity: Activity,
-}
-
-/// A debounced diagnostic task that hasn't started yet.
-struct PendingDiagnostics {
-    handle: AbortHandle,
-    /// Whether it checks against the database. A change that replaces the task keeps a pending
-    /// check, see [`Session::schedule_diagnostics`].
-    database_checks: DatabaseChecks,
 }
 
 /// The parameters provided by the client in the "initialize" request
@@ -287,15 +249,15 @@ impl Session {
         environment: Option<PartialDatabaseConfiguration>,
         debounce: DebounceDurations,
     ) -> Self {
-        let documents = Default::default();
+        let (core, core_receiver) = mpsc::channel(EVENTS_QUEUED_MAX);
         Self {
             key,
             client,
             initialize_params: OnceCell::default(),
             workspace,
             configuration_status: AtomicU8::new(ConfigurationStatus::Missing as u8),
-            documents,
-            closing: Mutex::default(),
+            core,
+            core_receiver: Mutex::new(Some(core_receiver)),
             fs,
             cancellation,
             config_path: None,
@@ -315,12 +277,7 @@ impl Session {
             running_transitions: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             max_running_transitions: std::sync::atomic::AtomicUsize::new(0),
-            diagnostic_debounce: Arc::new(Mutex::new(FxHashMap::default())),
-            checked_without_database: AtomicBool::new(false),
             debounce,
-            publishing: tokio::sync::Mutex::new(()),
-            document_writes: tokio::sync::RwLock::new(()),
-            diagnostics_runs: AtomicU64::new(0),
             activity: Activity::default(),
         }
     }
@@ -502,7 +459,7 @@ impl Session {
             session.reload_scheduled.store(false, Ordering::Release);
             session.reload_workspace_settings().await;
             session.setup_capabilities().await;
-            session.update_all_diagnostics().await;
+            session.send(Event::Refresh.into()).await;
         });
     }
 
@@ -563,209 +520,184 @@ impl Session {
         }
     }
 
-    /// Computes diagnostics for the file matching the provided url and publishes
-    /// them to the client. Called from [`handlers::text_document`] when a file's
-    /// contents changes.
+    /// Sends `message` to the task that owns the [`SessionState`], and starts the task with the
+    /// first message. The task handles the messages in the order they are sent. A handler sends
+    /// its message before anything else: the transport starts the handlers in the order the
+    /// client sent the messages, and tokio's bounded channel hands out its places in the order
+    /// they are asked for, so the task sees them in the client's order.
     ///
-    /// With [`DatabaseChecks::Reuse`], the checks against the database don't run: the
-    /// diagnostics of the unchanged statements are those of the last run. They run when the file
-    /// is opened or saved, and when the settings or the database schema change.
-    #[tracing::instrument(level = "trace", skip_all, fields(url = display(url.as_str()), diagnostic_count), err)]
-    pub(crate) async fn update_diagnostics(
+    /// While the channel is full, the sender waits, and with it the transport, which then stops
+    /// reading the client's messages.
+    pub(crate) async fn send(self: &Arc<Self>, message: CoreMessage) {
+        if let Some(receiver) = self.core_receiver.lock().take() {
+            // The client's messages come after `initialize`, which negotiates the encoding.
+            let core = CoreTask {
+                state: SessionState::new(self.debounce, self.position_encoding()),
+                start: tokio::time::Instant::now(),
+                timer: None,
+            };
+            tokio::spawn(core.run(Arc::downgrade(self), receiver));
+        }
+        let job = self.activity.job();
+        if self.core.capacity() == 0 {
+            debug!("{EVENTS_QUEUED_MAX} events are queued, waiting for the session to handle one");
+        }
+        if self.core.send((message, job)).await.is_err() {
+            error!("the task of the session's documents stopped");
+        }
+    }
+
+    /// The current state of the document `uri`, if it is open, after every message sent before.
+    pub(crate) async fn snapshot(self: &Arc<Self>, uri: &Uri) -> Option<Document> {
+        let (reply, answer) = oneshot::channel();
+        self.send(CoreMessage::Snapshot {
+            uri: uri.clone(),
+            reply,
+        })
+        .await;
+        answer.await.ok().flatten()
+    }
+
+    /// Applies `write`, the `pgls/open_file`, `pgls/change_file` or `pgls/close_file` of the file
+    /// at `path`, between the messages sent before and after it. A document that the client has
+    /// open is only written by the steps of the [`SessionState`], so the write fails while one is
+    /// open at `path`.
+    pub(crate) async fn write_file<R: Send + 'static>(
+        self: &Arc<Self>,
+        path: PgLSPath,
+        write: impl FnOnce(&dyn Workspace) -> Result<R, WorkspaceError> + Send + 'static,
+    ) -> Result<R, WorkspaceError> {
+        let (reply, answer) = oneshot::channel();
+        let write: FileWrite = Box::new(move |workspace| {
+            let _ = reply.send(workspace.and_then(write));
+        });
+        self.send(CoreMessage::Write { path, write }).await;
+        answer
+            .await
+            .unwrap_or_else(|_| Err(WorkspaceError::runtime("the write of the file panicked")))
+    }
+
+    /// Makes the change of the workspace's documents of a step of the [`SessionState`], and
+    /// returns the generation of the text the workspace has after it. A write that fails, e.g.
+    /// panics, closes the file, so that no read works on a text that the session's line index
+    /// isn't of.
+    fn write_document(&self, write: Write) -> Option<u64> {
+        let uri = write.uri().clone();
+        let path = PgLSPath::new(document_path(&uri));
+        let project_key = self.project_key(&path);
+        let written = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            write.apply(&*self.workspace, project_key)
+        }));
+        match written {
+            Ok(Ok(generation)) => generation,
+            failed => {
+                error!("Failed to update the document {}: {failed:?}", uri.as_str());
+                let close = CloseFileParams { project_key, path };
+                let _ =
+                    std::panic::catch_unwind(AssertUnwindSafe(|| self.workspace.close_file(close)));
+                None
+            }
+        }
+    }
+
+    /// The text of `uri` after `changes`, made from the workspace's text.
+    fn changed_text(
         &self,
-        url: ls_types::Uri,
-        database_checks: DatabaseChecks,
-    ) -> Result<(), LspError> {
-        let pgls_path = self.file_path(&url)?;
-        let doc = self.document(&url)?;
-        let captured_version = doc.version;
-        let run = self.next_diagnostics_run();
+        uri: &Uri,
+        changes: Vec<ls_types::TextDocumentContentChangeEvent>,
+    ) -> Option<String> {
+        let path = PgLSPath::new(document_path(uri));
+        let params = GetFileContentParams {
+            project_key: self.project_key(&path),
+            path,
+            generation: None,
+        };
+        match self.workspace.get_file_content(params) {
+            Ok(text) => Some(apply_document_changes(
+                self.position_encoding(),
+                text,
+                changes,
+            )),
+            Err(err) => {
+                error!("Failed to change {}: {err}", uri.as_str());
+                None
+            }
+        }
+    }
+
+    /// Does a diagnostics run of the [`SessionState`] on the blocking thread pool, and reports
+    /// its result back.
+    async fn analyse(self: Arc<Self>, analyse: Analyse) {
         if self.configuration_status().is_error() && !self.notified_broken_configuration() {
             self.set_notified_broken_configuration();
             self.client
                     .show_message(MessageType::WARNING, "The configuration file has errors. PgLSP will report only parsing errors until the configuration is fixed.")
                     .await;
         }
-
-        let categories = RuleCategoriesBuilder::default().all();
-
-        let diagnostics: Vec<ls_types::Diagnostic> = {
-            // The analysis takes long on large files, so it runs off the async runtime. It stops
-            // early if the document changes meanwhile.
-            let workspace = Arc::clone(&self.workspace);
-            let params = features::diagnostics::PullFileDiagnosticsParams {
-                project_key: self.project_key(&pgls_path),
-                path: pgls_path.clone(),
-                max_diagnostics: u32::MAX,
-                categories: categories.build(),
-                only: Vec::new(),
-                skip: Vec::new(),
-                database_checks,
-            };
-            let result = self
-                .spawn_blocking(move || workspace.pull_file_diagnostics(params))
-                .await
-                .map_err(anyhow::Error::from)??;
-
-            // The workspace and the session take a change one after the other, so the
-            // workspace may have analysed another version, or stopped because of a change. Its
-            // diagnostics don't fit the line index of this one; the change publishes its own.
-            if result
-                .version
-                .is_some_and(|version| version != captured_version)
-                || !self.is_current_document(&url, &doc)
-            {
-                debug!(
-                    "discarding the diagnostics of version {:?} of {}: the document is at version {captured_version}",
-                    result.version,
-                    url.as_str(),
-                );
-                return Ok(());
-            }
-
-            result
-                .diagnostics
-                .into_iter()
-                .filter_map(|d| {
-                    match utils::diagnostic_to_lsp(
-                        d,
-                        &url,
-                        &doc.line_index,
-                        self.position_encoding(),
-                        None,
-                    ) {
-                        Ok(diag) => Some(diag),
-                        Err(err) => {
-                            error!("failed to convert diagnostic to LSP: {err:?}");
-                            None
-                        }
-                    }
-                })
-                .collect()
-        };
-
-        self.activity.pause(AwaitPoint::Publish).await;
-        if !self.publish_run(url, &doc, run, diagnostics).await {
-            return Ok(());
-        }
-
-        // A run skips the checks against a database it can't reach, and only an edit, a save or
-        // a configuration change would run them again. A failed connection is backed off, so the
-        // check finds the database unreachable whenever the run did.
-        let workspace = Arc::clone(&self.workspace);
-        let params = features::diagnostics::CheckDatabaseConnectionParams {
-            project_key: self.project_key(&pgls_path),
-        };
-        let reachable = self
-            .spawn_blocking(move || workspace.check_database_connection(params))
+        let (slot, run) = (analyse.slot, analyse.run);
+        let session = Arc::clone(&self);
+        let diagnostics = self
+            .spawn_blocking(move || {
+                let project_key = session.project_key(&document_path(&analyse.uri));
+                analyse.execute(&*session.workspace, project_key)
+            })
             .await
-            .is_ok_and(|connection| {
-                connection.is_ok_and(|connection| connection.errors.is_empty())
+            .unwrap_or_else(|err| {
+                error!("A diagnostics run failed: {err}");
+                None
             });
-        if !reachable {
-            self.checked_without_database.store(true, Ordering::Relaxed);
-        } else if self.checked_without_database.swap(false, Ordering::Relaxed) {
-            Box::pin(self.update_all_diagnostics()).await;
-        }
-
-        Ok(())
-    }
-
-    /// The number of a diagnostics run that starts now, see [`Document::publishes_run`]. It is
-    /// taken before the run reads the settings: a run that starts after a settings change
-    /// acquires the number of every run before it, so a newer number never has older settings.
-    pub(crate) fn next_diagnostics_run(&self) -> u64 {
-        self.diagnostics_runs.fetch_add(1, Ordering::AcqRel) + 1
-    }
-
-    /// Publishes the diagnostics that the run `run` computed for `doc`, and returns whether it
-    /// did. They are outdated if a change, or closing and opening the document again, which can
-    /// reset its version to the same or a lower number, replaced `doc`, or if a newer run
-    /// published already.
-    pub(crate) async fn publish_run(
-        &self,
-        url: ls_types::Uri,
-        doc: &Arc<Document>,
-        run: u64,
-        diagnostics: Vec<ls_types::Diagnostic>,
-    ) -> bool {
-        let _publishing = self.publishing.lock().await;
-        if !self.is_current_document(&url, doc) || !doc.publishes_run(run) {
-            debug!(
-                "discarding stale diagnostics of run {run} for version {} of {}",
-                doc.version,
-                url.as_str(),
-            );
-            return false;
-        }
-        self.publish_diagnostics(url, diagnostics, Some(doc.version))
-            .await;
-        true
-    }
-
-    /// Forgets the document `url` and clears its diagnostics in the client, as a didClose does
-    /// after it closed the file in the workspace.
-    #[cfg(test)]
-    pub(crate) async fn close_document(&self, url: ls_types::Uri) {
-        if let Some(closed) = self.forget_document(&url) {
-            self.clear_closed_document(url, closed).await;
-        }
-    }
-
-    /// Forgets the document `url`, and returns it unless it was forgotten already, e.g. by a
-    /// second didClose, whose close cleared its diagnostics already.
-    pub(crate) fn forget_document(&self, url: &ls_types::Uri) -> Option<Arc<Document>> {
-        // Forgotten before the close waits: the workspace closed the file already, so a request
-        // that the transport handles meanwhile would take the document as current and fail. A
-        // diagnostics run that found it current before publishes before the clear of
-        // [`Session::clear_closed_document`].
-        let closed = self.documents.write().remove(url)?;
-        self.closing.lock().insert(url.clone(), Arc::clone(&closed));
-        Some(closed)
-    }
-
-    /// Clears the diagnostics of the document `closed` at `url`, which
-    /// [`Session::forget_document`] forgot.
-    pub(crate) async fn clear_closed_document(&self, url: ls_types::Uri, closed: Arc<Document>) {
-        self.activity.pause(AwaitPoint::Close).await;
-        let _publishing = self.publishing.lock().await;
-        // The transport handles several messages at once, so a didOpen of `url` can overtake this
-        // close while it waits. The reopened document keeps its diagnostics: its own run publishes
-        // them, possibly before this close, and clearing them would leave the open document
-        // without any until the next edit. If the client closed it again meanwhile, that close
-        // clears them, and a clear of this one would come after the reopened document's
-        // diagnostics as a second one.
-        let newest = {
-            let mut closing = self.closing.lock();
-            let newest = closing
-                .get(&url)
-                .is_some_and(|newest| Arc::ptr_eq(newest, &closed));
-            if newest {
-                closing.remove(&url);
-            }
-            newest
+        let analysed = Event::Analysed {
+            slot,
+            run,
+            diagnostics,
         };
-        if !newest || self.documents.read().contains_key(&url) {
-            debug!(
-                "keeping the diagnostics of {}, which was opened again",
-                url.as_str()
-            );
-            return;
-        }
-        self.publish_diagnostics(url, Vec::new(), None).await;
+        self.send(analysed.into()).await;
     }
 
-    /// Sends the diagnostics of `url` to the client.
-    async fn publish_diagnostics(
-        &self,
-        url: ls_types::Uri,
-        diagnostics: Vec<ls_types::Diagnostic>,
+    /// Sends the diagnostics of `uri` to the client.
+    async fn publish(
+        self: Arc<Self>,
+        uri: Uri,
         version: Option<i32>,
+        diagnostics: Vec<ls_types::Diagnostic>,
     ) {
         self.client
-            .publish_diagnostics(url, diagnostics, version)
+            .publish_diagnostics(uri, diagnostics, version)
             .await;
         self.activity.diagnostics_published();
+        self.send(Event::Sent.into()).await;
+    }
+
+    /// Checks whether the database of `uri` is reachable, see [`Effect::Probe`].
+    async fn probe(self: Arc<Self>, uri: Uri) {
+        let workspace = Arc::clone(&self.workspace);
+        let params = features::diagnostics::CheckDatabaseConnectionParams {
+            project_key: self.project_key(&document_path(&uri)),
+        };
+        let connection = self
+            .spawn_blocking(move || workspace.check_database_connection(params))
+            .await;
+        let (reachable, retry_after) = match connection {
+            Ok(Ok(connection)) => (
+                connection.errors.is_empty(),
+                connection.retry_after_ms.map(Duration::from_millis),
+            ),
+            _ => (false, None),
+        };
+        let probed = Event::Probed {
+            reachable,
+            retry_after,
+        };
+        self.send(probed.into()).await;
+    }
+
+    /// Runs `work` on the runtime, as a job of [`Activity`].
+    pub(crate) fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
+        let job = self.activity.job();
+        tokio::spawn(async move {
+            let _job = job;
+            work.await;
+        })
     }
 
     /// Runs `work` on tokio's blocking thread pool, so that the runtime keeps handling messages
@@ -776,18 +708,24 @@ impl Session {
         R: Send + 'static,
     {
         let job = self.activity.job();
-        let activity = self.activity.clone();
         tokio::task::spawn_blocking(move || {
             let _job = job;
-            activity.pause_blocking(AwaitPoint::Blocking);
             work()
         })
     }
 
-    /// Records that inlay hints or semantic tokens were requested while the database was
-    /// unreachable, so that the client is asked to request them again once it is reachable.
-    pub(crate) fn checked_without_database(&self) {
-        self.checked_without_database.store(true, Ordering::Relaxed);
+    /// Tells the [`SessionState`] that a request of `uri` on the blocking thread pool answered
+    /// without the database, so that the client is asked to request it again once the database is
+    /// back.
+    pub(crate) fn answered_without_database(&self, uri: &Uri) {
+        let event = Event::AnsweredWithoutDatabase { uri: uri.clone() }.into();
+        if self
+            .core
+            .blocking_send((event, self.activity.job()))
+            .is_err()
+        {
+            error!("the task of the session's documents stopped");
+        }
     }
 
     /// Asks the client to request inlay hints and semantic tokens again, if it supports that.
@@ -810,9 +748,7 @@ impl Session {
         }
         // The client answers these requests asynchronously, so don't wait for it.
         let client = self.client.clone();
-        let job = self.activity.job();
-        tokio::spawn(async move {
-            let _job = job;
+        self.spawn(async move {
             if inlay_hints && let Err(err) = client.inlay_hint_refresh().await {
                 error!("Failed to refresh inlay hints: {err}");
             }
@@ -820,152 +756,6 @@ impl Session {
                 error!("Failed to refresh semantic tokens: {err}");
             }
         });
-    }
-
-    /// Schedules a debounced diagnostic update for the given URL.
-    ///
-    /// If a diagnostic task for `url` is already pending it is aborted first,
-    /// resetting the debounce window. A new task is spawned that waits
-    /// [`DebounceDurations::diagnostics`] before calling [`Self::update_diagnostics`].
-    /// This prevents a rapid-fire `textDocument/didChange` burst from queuing
-    /// one analysis run per keystroke.
-    ///
-    /// With [`DatabaseChecks::Run`], after a save, it waits
-    /// [`DebounceDurations::database_checks`]. A change while that task is pending replaces it
-    /// with one that still checks against the database, after
-    /// [`DebounceDurations::diagnostics`]: the checks run once the user stops typing.
-    pub(crate) fn schedule_diagnostics(
-        self: &Arc<Self>,
-        url: ls_types::Uri,
-        database_checks: DatabaseChecks,
-    ) {
-        // Cancel any pending task for this URL, and keep its checks against the database.
-        let pending = self.diagnostic_debounce.lock().remove(&url);
-        let pending_checks = pending.map(|pending| {
-            pending.handle.abort();
-            pending.database_checks
-        });
-        let delay = match database_checks {
-            DatabaseChecks::Run => self.debounce.database_checks,
-            DatabaseChecks::Reuse => self.debounce.diagnostics,
-        };
-        let database_checks = match pending_checks {
-            Some(DatabaseChecks::Run) => DatabaseChecks::Run,
-            _ => database_checks,
-        };
-
-        let session = Arc::clone(self);
-        let url_clone = url.clone();
-        // Aborting the task drops the job with it.
-        let job = self.activity.job();
-        let join_handle = tokio::spawn(async move {
-            let _job = job;
-            tokio::time::sleep(delay).await;
-            session.activity.pause(AwaitPoint::Debounce).await;
-            // Remove our own entry so stale handles don't accumulate.
-            session.diagnostic_debounce.lock().remove(&url_clone);
-            if let Err(err) = session.update_diagnostics(url_clone, database_checks).await {
-                error!("Failed to update diagnostics: {}", err);
-            }
-        });
-
-        self.diagnostic_debounce.lock().insert(
-            url,
-            PendingDiagnostics {
-                handle: join_handle.abort_handle(),
-                database_checks,
-            },
-        );
-    }
-
-    /// Cancels any pending debounced diagnostic task for `url`.
-    ///
-    /// Called from `did_close` to ensure no diagnostics are published after
-    /// the document has been closed.
-    pub(crate) fn cancel_pending_diagnostics(&self, url: &ls_types::Uri) {
-        if let Some(pending) = self.diagnostic_debounce.lock().remove(url) {
-            pending.handle.abort();
-        }
-    }
-
-    /// Updates diagnostics for every [`Document`] in this [`Session`], and asks the client to
-    /// request inlay hints and semantic tokens again.
-    pub(crate) async fn update_all_diagnostics(&self) {
-        // Everything is computed again. A run that still finds the database unreachable records
-        // that again.
-        self.checked_without_database
-            .store(false, Ordering::Relaxed);
-        self.activity.pause(AwaitPoint::Refresh).await;
-        let mut futures: FuturesUnordered<_> = self
-            .documents
-            .read()
-            .keys()
-            .map(|url| self.update_diagnostics(url.clone(), DatabaseChecks::Run))
-            .collect();
-
-        while let Some(result) = futures.next().await {
-            if let Err(e) = result {
-                error!("Error while updating diagnostics: {}", e);
-            }
-        }
-
-        // Whatever invalidated the diagnostics of every document may have changed the inlay
-        // hints and semantic tokens too.
-        self.refresh_editor_features();
-    }
-
-    /// Get a [`Document`] matching the provided [`ls_types::Uri`]
-    ///
-    /// If document does not exist, result is [WorkspaceError::NotFound]
-    pub(crate) fn document(&self, url: &ls_types::Uri) -> Result<Arc<Document>, Error> {
-        self.documents
-            .read()
-            .get(url)
-            .cloned()
-            .ok_or_else(|| WorkspaceError::not_found().with_file_path(url.to_string()))
-    }
-
-    /// Set the [`Document`] for the provided [`ls_types::Uri`]
-    ///
-    /// Used by [`handlers::text_document] to synchronize documents with the client.
-    pub(crate) fn insert_document(&self, url: ls_types::Uri, document: Document) {
-        self.documents.write().insert(url, Arc::new(document));
-    }
-
-    /// Holds off requests from taking a document or checking it while the caller changes it in
-    /// the workspace and in the session, see [`Session::document_snapshot`].
-    pub(crate) async fn write_document(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
-        self.document_writes.write().await
-    }
-
-    /// The open document at `url`, whose text the workspace has until a didOpen, didChange or
-    /// didClose writes it. Each of them changes the document in the workspace and in the session
-    /// under [`Session::write_document`], so if [`Session::is_current_snapshot`] finds the
-    /// document current after a read of the workspace, the read was of the document's text.
-    pub(crate) async fn document_snapshot(&self, url: &ls_types::Uri) -> Option<Arc<Document>> {
-        let _writes = self.document_writes.read().await;
-        self.document(url).ok()
-    }
-
-    /// Whether `doc` of [`Session::document_snapshot`] is still the open document at `url`.
-    pub(crate) async fn is_current_snapshot(
-        &self,
-        url: &ls_types::Uri,
-        doc: &Arc<Document>,
-    ) -> bool {
-        let _writes = self.document_writes.read().await;
-        self.is_current_document(url, doc)
-    }
-
-    /// Whether `doc` is still the open document at `url`, so that a result computed for it is
-    /// up to date. Every open and change of the document stores another one, also when the
-    /// document is closed and opened again with the same version. The caller holds `doc`, so no
-    /// other document can have its address.
-    pub(crate) fn is_current_document(&self, url: &ls_types::Uri, doc: &Arc<Document>) -> bool {
-        self.documents
-            .read()
-            .get(url)
-            .is_some_and(|current| Arc::ptr_eq(current, doc))
     }
 
     pub(crate) fn file_path(&self, url: &ls_types::Uri) -> Result<PgLSPath> {
@@ -1086,7 +876,6 @@ impl Session {
         };
 
         self.set_configuration_status(ConfigurationStatus::Loading);
-        self.activity.pause(AwaitPoint::ConfigurationReload).await;
         let previous_files = std::mem::take(&mut *self.configuration_files.write());
         let mut status = ConfigurationStatus::Loaded;
         let mut projects = Vec::new();
@@ -1356,7 +1145,7 @@ impl Session {
         #[cfg(test)]
         tokio::task::yield_now().await;
         self.load_workspace_settings().await;
-        self.update_all_diagnostics().await;
+        self.send(Event::Refresh.into()).await;
         self.configuration_status()
     }
 
@@ -1436,6 +1225,153 @@ impl Session {
     }
 }
 
+/// How many messages the task of the [`SessionState`] queues at most, see [`Session::send`]. A full
+/// queue makes the handlers wait instead of dropping a message, which pushes back on the
+/// transport and so on the client. An editor sends a few messages per keystroke, so 1024 is far
+/// more than a burst queues, and it bounds the text the queued changes hold.
+const EVENTS_QUEUED_MAX: usize = 1024;
+
+/// A message to the task that owns the [`SessionState`].
+pub(crate) enum CoreMessage {
+    Event(Event),
+    /// A `didChange`, whose new text the task makes from the workspace's, which only it changes.
+    Change {
+        uri: Uri,
+        version: i32,
+        changes: Vec<ls_types::TextDocumentContentChangeEvent>,
+    },
+    Snapshot {
+        uri: Uri,
+        reply: oneshot::Sender<Option<Document>>,
+    },
+    /// A `pgls/open_file`, `pgls/change_file` or `pgls/close_file` of the file at `path`, which
+    /// the task applies unless a document at `path` is open, see [`Session::write_file`].
+    Write {
+        path: PgLSPath,
+        write: FileWrite,
+    },
+}
+
+/// The call of a `pgls/*` method that writes a file, see [`CoreMessage::Write`]. It gets the
+/// workspace, or the error that refuses the write, and answers the request itself.
+type FileWrite = Box<dyn FnOnce(Result<&dyn Workspace, WorkspaceError>) + Send>;
+
+impl From<Event> for CoreMessage {
+    fn from(event: Event) -> Self {
+        Self::Event(event)
+    }
+}
+
+/// The task that owns the [`SessionState`]: it steps it with each message and at each deadline,
+/// and does the effects.
+struct CoreTask {
+    state: SessionState,
+    /// When the session started, which the state's times count from.
+    start: tokio::time::Instant,
+    /// Held while a deadline is pending, so that tests wait for its run.
+    timer: Option<Job>,
+}
+
+impl CoreTask {
+    /// Handles the messages of `receiver` until the session is dropped. It holds the session only
+    /// while it handles a message, as the session holds the sender.
+    async fn run(
+        mut self,
+        session: Weak<Session>,
+        mut receiver: mpsc::Receiver<(CoreMessage, Job)>,
+    ) {
+        let mut effects = Vec::new();
+        loop {
+            let deadline = self.state.next_deadline().map(|at| self.start + at);
+            let received = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, receiver.recv()).await,
+                None => Ok(receiver.recv().await),
+            };
+            let (message, _job) = match received {
+                Ok(Some((message, job))) => (message, Some(job)),
+                Ok(None) => return,
+                // The deadline's job ends with its step.
+                Err(_) => (Event::Timer.into(), self.timer.take()),
+            };
+            let Some(session) = session.upgrade() else {
+                return;
+            };
+            // A panic loses the effects of the message, and may leave the state inconsistent,
+            // but the session goes on.
+            let handled = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                self.handle(&session, message, &mut effects);
+            }));
+            if handled.is_err() {
+                error!("The session's documents panicked while handling a message");
+            }
+            effects.clear();
+            if self.state.next_deadline().is_none() {
+                self.timer = None;
+            } else if self.timer.is_none() {
+                self.timer = Some(session.activity.job());
+            }
+        }
+    }
+
+    fn handle(&mut self, session: &Arc<Session>, message: CoreMessage, effects: &mut Vec<Effect>) {
+        let event = match message {
+            CoreMessage::Event(event) => event,
+            CoreMessage::Change {
+                uri,
+                version,
+                changes,
+            } => {
+                let Some(text) = session.changed_text(&uri, changes) else {
+                    return;
+                };
+                Event::DidChange { uri, version, text }
+            }
+            CoreMessage::Snapshot { uri, reply } => {
+                let _ = reply.send(self.state.snapshot(&uri));
+                return;
+            }
+            CoreMessage::Write { path, write } => {
+                if self.state.has_open(&path) {
+                    write(Err(WorkspaceError::protected_file(path.to_string_lossy())));
+                } else {
+                    write(Ok(&*session.workspace));
+                }
+                return;
+            }
+        };
+        let write = |write| session.write_document(write);
+        self.state.step(self.start.elapsed(), event, write, effects);
+        for effect in effects.drain(..) {
+            // Each effect on its own, so that one that panics doesn't lose the others.
+            let applied =
+                std::panic::catch_unwind(AssertUnwindSafe(|| self.apply(session, effect)));
+            if applied.is_err() {
+                error!("The session's documents panicked while applying an effect");
+            }
+        }
+    }
+
+    /// Starts an effect.
+    fn apply(&mut self, session: &Arc<Session>, effect: Effect) {
+        match effect {
+            Effect::Analyse(analyse) => {
+                session.spawn(Arc::clone(session).analyse(analyse));
+            }
+            Effect::Send {
+                uri,
+                version,
+                diagnostics,
+            } => {
+                session.spawn(Arc::clone(session).publish(uri, version, diagnostics));
+            }
+            Effect::Probe { uri } => {
+                session.spawn(Arc::clone(session).probe(uri));
+            }
+            Effect::RefreshEditorFeatures => session.refresh_editor_features(),
+        }
+    }
+}
+
 /// A path as a glob pattern that matches only it: with `/` as the separator, and the characters
 /// that globs treat specially in brackets.
 fn escape_glob(path: &Path) -> String {
@@ -1474,7 +1410,7 @@ impl Drop for RunningTransition<'_> {
 /// often the path of a file, or the same for every cell of a notebook. The workspace keys
 /// documents by path, so they would otherwise share the document of that file, and closing them
 /// would close it.
-fn document_path(url: &ls_types::Uri) -> PathBuf {
+pub(crate) fn document_path(url: &ls_types::Uri) -> PathBuf {
     if !url.scheme().as_str().eq_ignore_ascii_case("file") {
         return PathBuf::from(url.as_str());
     }
@@ -1494,6 +1430,30 @@ mod tests {
     use tower_lsp_server::ls_types::Uri;
 
     use super::document_path;
+
+    /// [`Session::send`] relies on tokio's bounded channel handing out its places in the order the
+    /// senders first asked for one, whatever order they are polled in afterwards.
+    #[tokio::test]
+    async fn the_channel_keeps_the_order_of_its_senders() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        sender.send(0).await.unwrap();
+        let mut sends: Vec<_> = (1..=8).map(|i| Some(Box::pin(sender.send(i)))).collect();
+        for send in sends.iter_mut().flatten() {
+            assert!(futures::poll!(send).is_pending());
+        }
+        let mut received = Vec::new();
+        while received.len() <= sends.len() {
+            received.push(receiver.recv().await.unwrap());
+            for send in sends.iter_mut().rev() {
+                if let Some(pending) = send
+                    && futures::poll!(pending).is_ready()
+                {
+                    *send = None;
+                }
+            }
+        }
+        assert_eq!(received, (0..=8).collect::<Vec<_>>());
+    }
 
     fn path(uri: &str) -> std::path::PathBuf {
         document_path(&Uri::from_str(uri).expect("a valid URI"))

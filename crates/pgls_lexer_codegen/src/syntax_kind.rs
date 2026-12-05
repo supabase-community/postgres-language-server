@@ -78,6 +78,7 @@ pub(crate) fn syntax_kind_mod() -> proc_macro2::TokenStream {
     let mut from_kw_match_arms: Vec<TokenStream> = Vec::new();
     let mut is_kw_match_arms: Vec<TokenStream> = Vec::new();
     let mut keyword_category_match_arms: Vec<TokenStream> = Vec::new();
+    let mut bare_label_match_arms: Vec<TokenStream> = Vec::new();
 
     let mut is_trivia_match_arms: Vec<TokenStream> = Vec::new();
     let mut description_match_arms: Vec<TokenStream> = Vec::new();
@@ -98,6 +99,11 @@ pub(crate) fn syntax_kind_mod() -> proc_macro2::TokenStream {
         keyword_category_match_arms.push(quote! {
             SyntaxKind::#kind_ident => Some(pgls_tokenizer::KeywordCategory::#category)
         });
+        if keyword.bare_label {
+            bare_label_match_arms.push(quote! {
+                SyntaxKind::#kind_ident => true
+            });
+        }
         let description = format!("\"{}\"", name.to_uppercase());
         description_match_arms.push(quote! {
             SyntaxKind::#kind_ident => #description
@@ -178,6 +184,15 @@ pub(crate) fn syntax_kind_mod() -> proc_macro2::TokenStream {
                 match self {
                     #(#keyword_category_match_arms),*,
                     _ => None
+                }
+            }
+
+            /// Whether the token is a keyword that's a column label without `AS`, see
+            /// [`pgls_tokenizer::Keyword::bare_label`].
+            pub fn is_bare_label(&self) -> bool {
+                match self {
+                    #(#bare_label_match_arms),*,
+                    _ => false
                 }
             }
 

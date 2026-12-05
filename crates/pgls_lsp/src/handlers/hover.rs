@@ -20,6 +20,7 @@ pub(crate) fn on_hover(
         project_key,
         path,
         position: get_cursor_position(session, doc, position)?,
+        generation: doc.generation,
     }) {
         Ok(result) => {
             tracing::debug!("Found hover items: {:#?}", result);

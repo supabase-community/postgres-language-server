@@ -1,7 +1,8 @@
 use crate::capabilities::server_capabilities;
 use crate::documents::Document;
 use crate::handlers;
-use crate::session::{DebounceDurations, Session, SessionHandle, SessionKey};
+use crate::session::{CoreMessage, DebounceDurations, Session, SessionHandle, SessionKey};
+use crate::session_state::Event;
 use crate::utils::{into_lsp_error, panic_to_lsp_error};
 use futures::FutureExt;
 use futures::future::ready;
@@ -36,27 +37,21 @@ pub struct LSPServer {
 impl RefUnwindSafe for LSPServer {}
 
 impl LSPServer {
-    /// Runs a request on the state of a document on the blocking thread pool, so that it doesn't
-    /// hold up the runtime that applies the edits.
+    /// Runs a request on the state of a document after the messages the client sent before, on
+    /// the blocking thread pool, so that it doesn't hold up the runtime that applies the edits.
     ///
-    /// `read` reads what the request needs from the workspace, and `convert` turns it into the
-    /// response. The session can apply a change to the workspace while `read` runs, and then the
-    /// workspace's offsets are of another text than the document's line index, so `convert` only
-    /// runs if the document is still the same afterwards. Otherwise the request fails with
-    /// `ContentModified`, which tells the client to ask again. As the session changes a document
-    /// in the workspace and in the session at once, see [`Session::document_snapshot`], the
-    /// workspace still had the document's text when `read` finished if the document is still
-    /// current then.
+    /// `request` reads the workspace with the document's generation, so the workspace reads
+    /// exactly the text that the document's line index is of, and converts what it read with
+    /// that index. If the session changed or closed the document since, the workspace answers
+    /// `DocumentChanged` instead, and the request fails with `ContentModified`, which tells the
+    /// client to ask again.
     ///
-    /// When the client cancels the request, tower-lsp drops this future, which tells `read` to
+    /// When the client cancels the request, tower-lsp drops this future, which tells `request` to
     /// stop through [`pgls_workspace::cancellation`].
-    async fn run_document_request<R: Send + 'static, T: Send + 'static>(
+    async fn run_document_request<T: Send + 'static>(
         &self,
         uri: &Uri,
-        read: impl FnOnce(&Session, &Document) -> Result<R, crate::diagnostics::LspError>
-        + Send
-        + 'static,
-        convert: impl FnOnce(&Session, &Document, R) -> Result<T, crate::diagnostics::LspError>
+        request: impl FnOnce(&Session, &Document) -> Result<T, crate::diagnostics::LspError>
         + Send
         + 'static,
     ) -> LspResult<T> {
@@ -69,27 +64,22 @@ impl LSPServer {
             }
         }
 
-        let Some(doc) = self.session.document_snapshot(uri).await else {
+        let Some(doc) = self.session.snapshot(uri).await else {
             return Err(into_lsp_error(WorkspaceError::not_found()));
         };
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
-        let (doc, read) = self
-            .spawn_handler(move |session| {
-                let read = pgls_workspace::cancellation::with_cancellation(cancelled, || {
-                    read(session, &doc)
-                });
-                (doc, read)
-            })
-            .await?;
-        // `read` fails, too, when the client closed the document meanwhile.
-        if !self.session.is_current_snapshot(uri, &doc).await {
-            return Err(jsonrpc::Error::content_modified());
-        }
-        let read = read.map_err(into_lsp_error)?;
-        self.spawn_handler(move |session| convert(session, &doc, read))
-            .await?
-            .map_err(into_lsp_error)
+        self.spawn_handler(move |session| {
+            pgls_workspace::cancellation::with_cancellation(cancelled, || request(session, &doc))
+        })
+        .await?
+        .map_err(|err| {
+            if err.is_document_changed() {
+                jsonrpc::Error::content_modified()
+            } else {
+                into_lsp_error(err)
+            }
+        })
     }
 
     /// Runs `work` on the blocking thread pool, in the span of the request. A panic fails the
@@ -191,7 +181,7 @@ impl LanguageServer for LSPServer {
         self.session.setup_capabilities().await;
 
         // Diagnostics are disabled by default, so update them after fetching workspace config
-        self.session.update_all_diagnostics().await;
+        self.session.send(Event::Refresh.into()).await;
     }
 
     #[tracing::instrument(level = "info", skip_all)]
@@ -231,31 +221,40 @@ impl LanguageServer for LSPServer {
     #[tracing::instrument(level = "trace", skip_all)]
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
         let _handled = self.session.activity.notification();
-        handlers::text_document::did_open(&self.session, params)
-            .await
-            .ok();
+        let TextDocumentItem {
+            uri, version, text, ..
+        } = params.text_document;
+        let event = Event::DidOpen { uri, version, text };
+        self.session.send(event.into()).await;
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
         let _handled = self.session.activity.notification();
-        if let Err(e) = handlers::text_document::did_change(&self.session, params).await {
-            error!("{}", e);
+        let message = CoreMessage::Change {
+            uri: params.text_document.uri,
+            version: params.text_document.version,
+            changes: params.content_changes,
         };
+        self.session.send(message).await;
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
         let _handled = self.session.activity.notification();
-        handlers::text_document::did_save(&self.session, params);
+        let event = Event::DidSave {
+            uri: params.text_document.uri,
+        };
+        self.session.send(event.into()).await;
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         let _handled = self.session.activity.notification();
-        handlers::text_document::did_close(&self.session, params)
-            .await
-            .ok();
+        let event = Event::DidClose {
+            uri: params.text_document.uri,
+        };
+        self.session.send(event.into()).await;
     }
 
     async fn did_change_workspace_folders(&self, params: DidChangeWorkspaceFoldersParams) {
@@ -282,7 +281,7 @@ impl LanguageServer for LSPServer {
         // ones of the removed folders.
         self.session.reload_workspace_settings().await;
         self.session.setup_capabilities().await;
-        self.session.update_all_diagnostics().await;
+        self.session.send(Event::Refresh.into()).await;
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
@@ -293,11 +292,9 @@ impl LanguageServer for LSPServer {
             .uri
             .clone();
         let result = self
-            .run_document_request(
-                &uri,
-                move |session, doc| handlers::hover::on_hover(session, doc, params),
-                |_, _, contents| Ok(contents),
-            )
+            .run_document_request(&uri, move |session, doc| {
+                handlers::hover::on_hover(session, doc, params)
+            })
             .await?;
         Ok(result.map(|contents| Hover {
             contents,
@@ -308,11 +305,10 @@ impl LanguageServer for LSPServer {
     #[tracing::instrument(level = "trace", skip_all)]
     async fn inlay_hint(&self, params: InlayHintParams) -> LspResult<Option<Vec<InlayHint>>> {
         let uri = params.text_document.uri.clone();
-        self.run_document_request(
-            &uri,
-            move |session, doc| handlers::inlay_hints::pull_inlay_hints(session, doc, params),
-            |session, doc, hints| Ok(handlers::inlay_hints::inlay_hints(session, doc, hints)),
-        )
+        self.run_document_request(&uri, move |session, doc| {
+            let hints = handlers::inlay_hints::pull_inlay_hints(session, doc, params)?;
+            Ok(handlers::inlay_hints::inlay_hints(session, doc, hints))
+        })
         .await
     }
 
@@ -323,18 +319,13 @@ impl LanguageServer for LSPServer {
     ) -> LspResult<Option<SemanticTokensResult>> {
         let uri = params.text_document.uri;
         let url = uri.clone();
-        self.run_document_request(
-            &uri,
-            move |session, doc| {
-                handlers::semantic_tokens::pull_semantic_tokens(session, doc, &url, None)
-            },
-            |session, doc, tokens| {
-                Ok(
-                    handlers::semantic_tokens::semantic_tokens(session, doc, tokens)
-                        .map(SemanticTokensResult::Tokens),
-                )
-            },
-        )
+        self.run_document_request(&uri, move |session, doc| {
+            let tokens = handlers::semantic_tokens::pull_semantic_tokens(session, doc, &url, None)?;
+            Ok(
+                handlers::semantic_tokens::semantic_tokens(session, doc, tokens)
+                    .map(SemanticTokensResult::Tokens),
+            )
+        })
         .await
     }
 
@@ -345,40 +336,29 @@ impl LanguageServer for LSPServer {
     ) -> LspResult<Option<SemanticTokensRangeResult>> {
         let uri = params.text_document.uri;
         let url = uri.clone();
-        self.run_document_request(
-            &uri,
-            move |session, doc| {
-                handlers::semantic_tokens::pull_semantic_tokens(
-                    session,
-                    doc,
-                    &url,
-                    Some(params.range),
-                )
-            },
-            |session, doc, tokens| {
-                Ok(
-                    handlers::semantic_tokens::semantic_tokens(session, doc, tokens)
-                        .map(SemanticTokensRangeResult::Tokens),
-                )
-            },
-        )
+        self.run_document_request(&uri, move |session, doc| {
+            let range = Some(params.range);
+            let tokens =
+                handlers::semantic_tokens::pull_semantic_tokens(session, doc, &url, range)?;
+            Ok(
+                handlers::semantic_tokens::semantic_tokens(session, doc, tokens)
+                    .map(SemanticTokensRangeResult::Tokens),
+            )
+        })
         .await
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn completion(&self, params: CompletionParams) -> LspResult<Option<CompletionResponse>> {
         let uri = params.text_document_position.text_document.uri.clone();
-        self.run_document_request(
-            &uri,
-            move |session, doc| handlers::completions::pull_completions(session, doc, params),
-            |session, doc, completions| {
-                Ok(Some(handlers::completions::get_completions(
-                    session,
-                    doc,
-                    completions,
-                )))
-            },
-        )
+        self.run_document_request(&uri, move |session, doc| {
+            let completions = handlers::completions::pull_completions(session, doc, params)?;
+            Ok(Some(handlers::completions::get_completions(
+                session,
+                doc,
+                completions,
+            )))
+        })
         .await
     }
 
@@ -386,13 +366,10 @@ impl LanguageServer for LSPServer {
     async fn code_action(&self, params: CodeActionParams) -> LspResult<Option<CodeActionResponse>> {
         let uri = params.text_document.uri.clone();
         let result = self
-            .run_document_request(
-                &uri,
-                move |session, doc| Ok(handlers::code_actions::pull_actions(session, doc, params)?),
-                |session, doc, actions| {
-                    Ok(handlers::code_actions::get_actions(session, doc, actions)?)
-                },
-            )
+            .run_document_request(&uri, move |session, doc| {
+                let actions = handlers::code_actions::pull_actions(session, doc, params)?;
+                Ok(handlers::code_actions::get_actions(session, doc, actions)?)
+            })
             .await?;
         tracing::trace!("Got {} Code Action(s)", result.len());
         Ok(Some(result))
@@ -418,11 +395,10 @@ impl LanguageServer for LSPServer {
         params: DocumentFormattingParams,
     ) -> LspResult<Option<Vec<TextEdit>>> {
         let uri = params.text_document.uri.clone();
-        self.run_document_request(
-            &uri,
-            move |session, _| handlers::formatting::pull_formatting(session, params),
-            handlers::formatting::formatting,
-        )
+        self.run_document_request(&uri, move |session, doc| {
+            let formatted = handlers::formatting::pull_formatting(session, doc, params)?;
+            handlers::formatting::formatting(session, doc, formatted)
+        })
         .await
     }
 
@@ -432,11 +408,10 @@ impl LanguageServer for LSPServer {
         params: DocumentRangeFormattingParams,
     ) -> LspResult<Option<Vec<TextEdit>>> {
         let uri = params.text_document.uri.clone();
-        self.run_document_request(
-            &uri,
-            move |session, doc| handlers::formatting::pull_range_formatting(session, doc, params),
-            handlers::formatting::formatting,
-        )
+        self.run_document_request(&uri, move |session, doc| {
+            let formatted = handlers::formatting::pull_range_formatting(session, doc, params)?;
+            handlers::formatting::formatting(session, doc, formatted)
+        })
         .await
     }
 }
@@ -462,7 +437,38 @@ type Sessions = Arc<Mutex<FxHashMap<SessionKey, SessionHandle>>>;
 /// Helper method for wrapping a [Workspace] method in a `custom_method` for
 /// the [LSPServer]
 macro_rules! workspace_method {
-    ( $builder:ident, $method:ident ) => {
+    ( $builder:ident, open_file($params:ty) ) => {
+        workspace_method!($builder, @write open_file($params));
+    };
+    ( $builder:ident, change_file($params:ty) ) => {
+        workspace_method!($builder, @write change_file($params));
+    };
+    ( $builder:ident, close_file($params:ty) ) => {
+        workspace_method!($builder, @write close_file($params));
+    };
+    // The methods that write documents go through the session's task, see `Session::write_file`.
+    ( $builder:ident, @write $method:ident($params:ty) ) => {
+        $builder = $builder.custom_method(
+            concat!("pgls/", stringify!($method)),
+            |server: &LSPServer, params: $params| {
+                let span = tracing::trace_span!(concat!("pgls/", stringify!($method)), params = ?params).or_current();
+                tracing::info!("Received request: {}", stringify!($method));
+
+                let session = Arc::clone(&server.session);
+                async move {
+                    let path = params.path.clone();
+                    session
+                        .write_file(path, move |workspace| {
+                            let _guard = span.entered();
+                            workspace.$method(params)
+                        })
+                        .await
+                        .map_err(into_lsp_error)
+                }
+            },
+        );
+    };
+    ( $builder:ident, $method:ident($params:ty) ) => {
         $builder = $builder.custom_method(
             concat!("pgls/", stringify!($method)),
             |server: &LSPServer, params| {
@@ -524,9 +530,6 @@ pub struct ServerFactory {
     environment: Option<PartialDatabaseConfiguration>,
     /// How long the sessions' debounces wait.
     debounce: DebounceDurations,
-    /// The delays of the sessions at their await points, see [ServerFactory::with_schedule].
-    #[cfg(feature = "testing")]
-    schedule: Option<Arc<crate::Schedule>>,
 }
 
 impl ServerFactory {
@@ -540,8 +543,6 @@ impl ServerFactory {
             is_initialized: Arc::default(),
             environment: PartialDatabaseConfiguration::from_env(),
             debounce: DebounceDurations::default(),
-            #[cfg(feature = "testing")]
-            schedule: None,
         }
     }
 
@@ -554,14 +555,6 @@ impl ServerFactory {
     /// Debounces as `debounce` says, e.g. short ones for a test.
     pub fn with_debounce(mut self, debounce: DebounceDurations) -> Self {
         self.debounce = debounce;
-        self
-    }
-
-    /// Delays the work of the sessions at their await points as `schedule` says, so that a test
-    /// reaches more interleavings of it.
-    #[cfg(feature = "testing")]
-    pub fn with_schedule(mut self, schedule: crate::Schedule) -> Self {
-        self.schedule = Some(Arc::new(schedule));
         self
     }
 
@@ -584,8 +577,6 @@ impl ServerFactory {
 
         let environment = self.environment.clone();
         let debounce = self.debounce;
-        #[cfg(feature = "testing")]
-        let schedule = self.schedule.clone();
         let mut builder = LspService::build(move |client| {
             let mut session = Session::new(
                 session_key,
@@ -598,10 +589,6 @@ impl ServerFactory {
             );
             if let Some(path) = config_path {
                 session.set_config_path(path);
-            }
-            #[cfg(feature = "testing")]
-            if let Some(schedule) = schedule {
-                session.activity = crate::Activity::with_schedule(schedule);
             }
             let handle = Arc::new(session);
 
@@ -644,7 +631,7 @@ impl ServerFactory {
         // Every method of the workspace is a request `pgls/<name>`, which `WorkspaceClient` sends.
         macro_rules! register_workspace_methods {
             ([$builder:ident] $($(#[$attr:meta])* fn $name:ident($params:ty) -> $result:ty;)*) => {
-                $(workspace_method!($builder, $name);)*
+                $(workspace_method!($builder, $name($params));)*
             };
         }
         pgls_workspace::for_each_workspace_method!(register_workspace_methods[builder]);
@@ -693,19 +680,15 @@ impl ServerConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diagnostics::LspError;
-    use crate::documents::Document;
     use crate::session::SessionHandle;
-    use futures::{StreamExt, poll};
+    use futures::StreamExt;
     use pgls_configuration::PartialConfiguration;
     use pgls_fs::{ConfigName, OsFileSystem, PgLSPath};
     use pgls_text_size::TextSize;
-    use pgls_workspace::features::diagnostics::DatabaseChecks;
-    use pgls_workspace::workspace::{GetFileContentParams, IsPathIgnoredParams, OpenFileParams};
+    use pgls_workspace::workspace::{GetFileContentParams, IsPathIgnoredParams};
     use serde_json::json;
     use std::future::ready;
     use std::path::Path;
-    use std::pin::pin;
     use tower_lsp_server::ls_types::Uri;
 
     /// A session backed by a real working directory, whose project every configuration reload
@@ -744,6 +727,15 @@ mod tests {
             .expect("a valid configuration")
     }
 
+    fn open_event(uri: &Uri, text: &str) -> CoreMessage {
+        Event::DidOpen {
+            uri: uri.clone(),
+            version: 0,
+            text: text.to_string(),
+        }
+        .into()
+    }
+
     fn is_ignored(session: &SessionHandle, path: &Path) -> bool {
         session
             .workspace
@@ -754,119 +746,9 @@ mod tests {
             .expect("is_path_ignored")
     }
 
-    /// A result computed for a document is outdated once the document is closed and opened again,
-    /// even with the same version.
-    #[tokio::test]
-    async fn reopened_documents_are_not_current() {
-        let working_directory = tempfile::tempdir().unwrap();
-        let (_service, session, _socket) = session_in(working_directory.path());
-        let url =
-            Uri::from_file_path(working_directory.path().join("document.sql")).expect("a file url");
-
-        session.insert_document(url.clone(), Document::new(1, "select 1;"));
-        let opened = session.document(&url).expect("the document is open");
-        assert!(session.is_current_document(&url, &opened));
-
-        session.close_document(url.clone()).await;
-        assert!(!session.is_current_document(&url, &opened));
-
-        session.insert_document(url.clone(), Document::new(1, "select 1;"));
-        assert!(!session.is_current_document(&url, &opened));
-    }
-
-    /// The transport handles several messages at once, so a didOpen can overtake a didClose of the
-    /// same document while the close waits for a publish. The close keeps the reopened document.
-    #[tokio::test]
-    async fn a_close_keeps_the_document_reopened_while_it_waits() {
-        let working_directory = tempfile::tempdir().unwrap();
-        let (_service, session, _socket) = session_in(working_directory.path());
-        let url =
-            Uri::from_file_path(working_directory.path().join("document.sql")).expect("a file url");
-        session.insert_document(url.clone(), Document::new(0, "select 1;"));
-
-        // A run of the document publishes, and the client reads slowly.
-        let publishing = session.publishing.lock().await;
-        let mut close = pin!(session.close_document(url.clone()));
-        assert!(
-            poll!(&mut close).is_pending(),
-            "the close waits for the publish"
-        );
-        session.insert_document(url.clone(), Document::new(0, "select 1;"));
-        let reopened = session.document(&url).expect("the document is open");
-        drop(publishing);
-        close.await;
-
-        assert!(
-            session.is_current_document(&url, &reopened),
-            "the close removed the reopened document"
-        );
-    }
-
-    /// A close that waits for a publish can be overtaken by a reopen and a second close of the
-    /// document. The second close clears the diagnostics, and the first clears nothing: the
-    /// reopened document may have published meanwhile, and the client would read its clear as the
-    /// second close's and then get one more.
-    #[tokio::test]
-    async fn a_close_overtaken_by_a_reopen_and_a_close_clears_nothing() {
-        let working_directory = tempfile::tempdir().unwrap();
-        let (_service, session, _socket) = session_in(working_directory.path());
-        let url =
-            Uri::from_file_path(working_directory.path().join("document.sql")).expect("a file url");
-        session.insert_document(url.clone(), Document::new(0, "select 1;"));
-
-        // A run of another document publishes, and the client reads slowly.
-        let publishing = session.publishing.lock().await;
-        let mut first = pin!(session.close_document(url.clone()));
-        assert!(
-            poll!(&mut first).is_pending(),
-            "the close waits for the publish"
-        );
-        session.insert_document(url.clone(), Document::new(1, "select 1;"));
-        let mut second = pin!(session.close_document(url.clone()));
-        assert!(
-            poll!(&mut second).is_pending(),
-            "the close waits for the publish"
-        );
-        drop(publishing);
-        first.await;
-        second.await;
-
-        assert_eq!(
-            session.activity.progress().diagnostics_published,
-            1,
-            "the closes cleared the diagnostics more than once"
-        );
-    }
-
-    /// A close that waits for a publish forgets its document before it waits. The didClose
-    /// handler closed the file in the workspace already, so a request that the transport handles
-    /// meanwhile mustn't take the document as current: its handler fails on the closed file.
-    #[tokio::test]
-    async fn a_close_forgets_the_document_before_it_waits() {
-        let working_directory = tempfile::tempdir().unwrap();
-        let (_service, session, _socket) = session_in(working_directory.path());
-        let url =
-            Uri::from_file_path(working_directory.path().join("document.sql")).expect("a file url");
-        session.insert_document(url.clone(), Document::new(0, "select 1;"));
-
-        // A run of another document publishes, and the client reads slowly.
-        let publishing = session.publishing.lock().await;
-        let mut close = pin!(session.close_document(url.clone()));
-        assert!(
-            poll!(&mut close).is_pending(),
-            "the close waits for the publish"
-        );
-        assert!(
-            session.document(&url).is_err(),
-            "the closed document is current while its close waits"
-        );
-        drop(publishing);
-        close.await;
-    }
-
     /// The transport handles several messages at once, so the client can close a document while a
-    /// request on it runs. The handler then fails, as the file is gone, and the request answers
-    /// `ContentModified` instead of that error.
+    /// request on it runs. The workspace then no longer has the generation the handler reads, and
+    /// the request answers `ContentModified`.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_request_on_a_document_closed_meanwhile_answers_content_modified() {
         let working_directory = tempfile::tempdir().unwrap();
@@ -875,45 +757,36 @@ mod tests {
         tokio::spawn(stream.for_each(|_| ready(())));
         let url =
             Uri::from_file_path(working_directory.path().join("document.sql")).expect("a file url");
-        let path = session.file_path(&url).unwrap();
-        session
-            .workspace
-            .open_file(OpenFileParams {
-                project_key: session.project_key(&path),
-                path: path.clone(),
-                version: 0,
-                content: "select 1;".to_string(),
-            })
-            .unwrap();
-        session.insert_document(url.clone(), Document::new(0, "select 1;"));
+        session.send(open_event(&url, "select 1;")).await;
 
         let hovered = url.clone();
+        let closing = Arc::clone(&session);
         let result = service
             .inner()
-            .run_document_request(
-                &url,
-                move |session, doc| {
-                    // The didClose of the document, while the handler runs.
-                    session.workspace.close_file(workspace::CloseFileParams {
-                        project_key: session.project_key(&path),
-                        path,
-                    })?;
-                    tokio::runtime::Handle::current()
-                        .block_on(session.close_document(hovered.clone()));
-                    handlers::hover::on_hover(
-                        session,
-                        doc,
-                        HoverParams {
-                            text_document_position_params: TextDocumentPositionParams {
-                                text_document: TextDocumentIdentifier { uri: hovered },
-                                position: Position::new(0, 0),
-                            },
-                            work_done_progress_params: WorkDoneProgressParams::default(),
+            .run_document_request(&url, move |session, doc| {
+                // The didClose of the document, while the handler runs.
+                let runtime = tokio::runtime::Handle::current();
+                runtime.block_on(
+                    closing.send(
+                        Event::DidClose {
+                            uri: hovered.clone(),
+                        }
+                        .into(),
+                    ),
+                );
+                assert!(runtime.block_on(closing.snapshot(&hovered)).is_none());
+                handlers::hover::on_hover(
+                    session,
+                    doc,
+                    HoverParams {
+                        text_document_position_params: TextDocumentPositionParams {
+                            text_document: TextDocumentIdentifier { uri: hovered },
+                            position: Position::new(0, 0),
                         },
-                    )
-                },
-                |_, _, contents| Ok(contents),
-            )
+                        work_done_progress_params: WorkDoneProgressParams::default(),
+                    },
+                )
+            })
             .await;
 
         assert_eq!(
@@ -922,10 +795,11 @@ mod tests {
         );
     }
 
-    /// A change that the session applies after a request took its document gives the workspace
-    /// a text that the document's line index wasn't built from. Converting the workspace's
-    /// offsets with that index would panic in debug builds and give wrong positions in release
-    /// builds, so the request answers `ContentModified` before it converts anything.
+    /// #1503: a change that the session applies after a request took its snapshot gives the
+    /// workspace a text that the snapshot's line index wasn't built from. Converting the
+    /// workspace's offsets with that index would panic in debug builds and give wrong positions in
+    /// release builds. The read names the snapshot's generation, so the workspace refuses it, and
+    /// the request answers `ContentModified` before it converts anything.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_request_on_a_document_changed_meanwhile_converts_nothing() {
         let working_directory = tempfile::tempdir().unwrap();
@@ -934,104 +808,46 @@ mod tests {
         tokio::spawn(stream.for_each(|_| ready(())));
         let url =
             Uri::from_file_path(working_directory.path().join("document.sql")).expect("a file url");
-        let path = session.file_path(&url).unwrap();
         // The end of the new text is inside the second `ä` of the old one.
-        session
-            .workspace
-            .open_file(OpenFileParams {
-                project_key: session.project_key(&path),
-                path: path.clone(),
-                version: 0,
-                content: "select 'ää';".to_string(),
-            })
-            .unwrap();
-        session.insert_document(url.clone(), Document::new(0, "select 'ää';"));
+        session.send(open_event(&url, "select 'ää';")).await;
 
         let changed = url.clone();
         let changing = Arc::clone(&session);
         let result = service
             .inner()
-            .run_document_request(
-                &url,
-                move |session, _| {
-                    // The didChange of the document, before the request reads the workspace.
-                    tokio::runtime::Handle::current()
-                        .block_on(handlers::text_document::did_change(
-                            &changing,
-                            DidChangeTextDocumentParams {
-                                text_document: VersionedTextDocumentIdentifier {
-                                    uri: changed.clone(),
-                                    version: 1,
-                                },
-                                content_changes: vec![TextDocumentContentChangeEvent {
-                                    range: None,
-                                    range_length: None,
-                                    text: "select 123;".into(),
-                                }],
-                            },
-                        ))
-                        .map_err(LspError::from)?;
-                    Ok(session.workspace.get_file_content(GetFileContentParams {
-                        project_key: session.project_key(&path),
-                        path,
-                    })?)
-                },
-                |session, doc, text| {
-                    let end = TextSize::try_from(text.len()).expect("a short text");
-                    Ok(crate::adapters::to_lsp::position(
-                        &doc.line_index,
-                        end,
-                        session.position_encoding(),
-                    )?)
-                },
-            )
+            .run_document_request(&url, move |session, doc| {
+                // The didChange of the document, before the request reads the workspace.
+                let runtime = tokio::runtime::Handle::current();
+                runtime.block_on(
+                    changing.send(
+                        Event::DidChange {
+                            uri: changed.clone(),
+                            version: 1,
+                            text: "select 123;".into(),
+                        }
+                        .into(),
+                    ),
+                );
+                let current = runtime.block_on(changing.snapshot(&changed));
+                assert_eq!(current.map(|doc| doc.version), Some(1));
+                let path = session.file_path(&changed)?;
+                let text = session.workspace.get_file_content(GetFileContentParams {
+                    project_key: session.project_key(&path),
+                    path,
+                    generation: doc.generation,
+                })?;
+                let end = TextSize::try_from(text.len()).expect("a short text");
+                Ok(crate::adapters::to_lsp::position(
+                    &doc.line_index,
+                    end,
+                    session.position_encoding(),
+                )?)
+            })
             .await;
 
         assert_eq!(
             result.map(drop).map_err(|error| error.code),
             Err(jsonrpc::ErrorCode::ContentModified)
-        );
-    }
-
-    /// A diagnostics run that finishes after a newer one doesn't replace its diagnostics, e.g. one
-    /// that started before the linter was disabled and publishes after the refresh without it.
-    /// The document is the same, so only the order the runs started in tells them apart.
-    #[tokio::test]
-    async fn older_diagnostics_runs_dont_replace_newer_ones() {
-        let working_directory = tempfile::tempdir().unwrap();
-        let (_service, session, socket) = session_in(working_directory.path());
-        let (stream, _sink) = socket.split();
-        tokio::spawn(stream.for_each(|_| ready(())));
-        let path = working_directory.path().join("document.sql");
-        let url = Uri::from_file_path(&path).expect("a file url");
-        session
-            .workspace
-            .open_file(OpenFileParams {
-                project_key: session.project_key(&path),
-                path: PgLSPath::new(&path),
-                version: 0,
-                content: "drop table t;".to_string(),
-            })
-            .expect("open_file");
-        session.insert_document(url.clone(), Document::new(0, "drop table t;"));
-        let document = session.document(&url).expect("the document is open");
-
-        let older = session.next_diagnostics_run();
-        session
-            .update_diagnostics(url.clone(), DatabaseChecks::Reuse)
-            .await
-            .expect("the newer run publishes");
-        assert!(
-            !session
-                .publish_run(url.clone(), &document, older, Vec::new())
-                .await,
-            "the older run replaced the diagnostics of the newer one"
-        );
-        assert!(
-            session
-                .publish_run(url, &document, session.next_diagnostics_run(), Vec::new())
-                .await,
-            "a run that starts after them publishes"
         );
     }
 
@@ -1081,18 +897,11 @@ mod tests {
         // A transition refreshes the diagnostics of every open document, so give it one to publish.
         let document = working_directory.path().join("document.sql");
         session
-            .workspace
-            .open_file(OpenFileParams {
-                project_key: session.project_key(&document),
-                path: PgLSPath::new(&document),
-                version: 0,
-                content: "select 1;".to_string(),
-            })
-            .expect("open_file");
-        session.insert_document(
-            Uri::from_file_path(&document).expect("a file url"),
-            Document::new(0, "select 1;"),
-        );
+            .send(open_event(
+                &Uri::from_file_path(&document).expect("a file url"),
+                "select 1;",
+            ))
+            .await;
 
         let (stream, _sink) = socket.split();
         tokio::spawn(stream.for_each(|_| ready(())));

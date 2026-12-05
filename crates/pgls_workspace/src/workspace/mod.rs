@@ -29,6 +29,16 @@ pub struct OpenFileParams {
     pub version: i32,
 }
 
+/// What `open_file` did.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct OpenFileResult {
+    /// The generation of the file's content, `None` if the workspace ignores the file. It is
+    /// unique across all files and contents, and a change of the settings keeps it. The reads
+    /// that take a `generation` then work on exactly this content.
+    pub generation: Option<u64>,
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CloseFileParams {
@@ -43,6 +53,14 @@ pub struct ChangeFileParams {
     pub path: PgLSPath,
     pub version: i32,
     pub content: String,
+}
+
+/// What `change_file` did.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ChangeFileResult {
+    /// The generation of the new content, see [`OpenFileResult::generation`].
+    pub generation: Option<u64>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -74,6 +92,10 @@ pub struct UpdateSettingsParams {
 pub struct GetFileContentParams {
     pub project_key: ProjectKey,
     pub path: PgLSPath,
+    /// The content to read, see [`OpenFileResult::generation`]. If the file has another one, the
+    /// request fails with `DocumentChanged`. `None` reads the content the file has.
+    #[serde(default)]
+    pub generation: Option<u64>,
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Default, Deserialize, Serialize)]
@@ -250,14 +272,15 @@ macro_rules! for_each_workspace_method {
             fn update_nested_settings($crate::workspace::UpdateNestedSettingsParams)
                 -> $crate::workspace::UpdateNestedSettingsResult;
 
-            /// Add a new file to the workspace
-            fn open_file($crate::workspace::OpenFileParams) -> ();
+            /// Add a new file to the workspace, and return the generation of its content
+            fn open_file($crate::workspace::OpenFileParams) -> $crate::workspace::OpenFileResult;
 
             /// Remove a file from the workspace
             fn close_file($crate::workspace::CloseFileParams) -> ();
 
-            /// Change the content of an open file
-            fn change_file($crate::workspace::ChangeFileParams) -> ();
+            /// Change the content of an open file, and return the generation of the new content
+            fn change_file($crate::workspace::ChangeFileParams)
+                -> $crate::workspace::ChangeFileResult;
 
             /// Return the content of a file
             fn get_file_content($crate::workspace::GetFileContentParams) -> String;
@@ -351,13 +374,15 @@ impl<'app, W: Workspace + ?Sized> FileGuard<'app, W> {
             path: self.path.clone(),
             version,
             content,
-        })
+        })?;
+        Ok(())
     }
 
     pub fn get_file_content(&self) -> Result<String, WorkspaceError> {
         self.workspace.get_file_content(GetFileContentParams {
             project_key: self.project_key,
             path: self.path.clone(),
+            generation: None,
         })
     }
 
@@ -429,7 +454,7 @@ impl JsonSchema for ProjectKey {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct WorkspaceData<V> {
     /// [DenseSlotMap] is the slowest type in insertion/removal, but the fastest in iteration
     ///

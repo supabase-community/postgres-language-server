@@ -29,14 +29,23 @@ theme:
         icon: lucide/moon
         name: Switch to light mode
 
+extra_css:
+  - stylesheets/extra.css
+
 extra:
   version:
     provider: mike
 
 nav:
-  - Getting Started: getting_started.md
-  - Manual Installation: manual_installation.md
-  - Configuration: configuration.md
+  - Getting Started:
+      - Installation: installation.md
+      - Quick Start: getting_started.md
+      - Use in your IDE: guides/ide_setup.md
+  - Configuration:
+      - Configuration File: configuration.md
+      - Database Connection: guides/configure_database.md
+      - Files and VCS: guides/vcs_integration.md
+      - Suppressions: guides/suppressions.md
   - Features:
       - Syntax Diagnostics: features/syntax_diagnostics.md
       - Linting: features/linting.md
@@ -46,34 +55,34 @@ nav:
       - PL/pgSQL Support: features/plpgsql.md
       - Editor Features: features/editor_features.md
   - Guides:
-      - Use in your IDE: guides/ide_setup.md
       - Checking Migrations: guides/checking_migrations.md
-      - Formatting Declarative Schemas: guides/formatting_declarative_schemas.md
-      - Configure database connection: guides/configure_database.md
-      - Suppressions: guides/suppressions.md
-      - Integrate with VCS: guides/vcs_integration.md
       - Continuous Integration: guides/continuous_integration.md
+      - Formatting Declarative Schemas: guides/formatting_declarative_schemas.md
+      - SQL Templates in Go and Rust: guides/sql_templates.md
       - Use in the browser: guides/browser.md
-      - Upgrading to 0.27: guides/upgrading_to_0_27.md
   - Reference:
       - CLI Commands: reference/cli.md
       - Linter Rules: reference/rules.md
-      - Linter Rule Sources: reference/rule_sources.md
       - Database Linter Rules: reference/database_rules.md
-      - Database Linter Rule Sources: reference/database_rule_sources.md
-      - Related Work: reference/related_work.md
       - Environment Variables: reference/env_variables.md
+      - Editor Integration API: reference/editor_integration.md
+      - Upgrading to 0.27: guides/upgrading_to_0_27.md
 
 plugins:
   - search
   - mike
-  # The docs generator lives in docs/codegen.
+  # The docs generator lives in docs/codegen, the README demos' sources in docs/demos.
   - exclude:
       glob:
         - codegen/**
+        - demos/**
   - redirects:
       # Database rule pages moved out of the linter rules folder in 0.27.
       redirect_maps:
+        reference/rule_sources.md: reference/rules.md
+        reference/database_rule_sources.md: reference/database_rules.md
+        reference/related_work.md: reference/rules.md
+        manual_installation.md: installation.md
         reference/rules/auth-rls-initplan.md: reference/database-rules/auth-rls-initplan.md
         reference/rules/auth-users-exposed.md: reference/database-rules/auth-users-exposed.md
         reference/rules/duplicate-index.md: reference/database-rules/duplicate-index.md

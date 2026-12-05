@@ -4,9 +4,10 @@
 //!
 //! A session is a list of the editor's actions: it opens, edits, replaces, saves and closes
 //! documents, sends requests and cancels some of them, waits, and changes the configuration. With
-//! a database, it also breaks the database and repairs it. The session also seeds random delays
-//! of the server at its await points ([`Schedule`]), so that it reaches interleavings of the
-//! server's concurrent work that the real clock rarely produces. [`Session::generate`] reads a
+//! a database, it also breaks the database and repairs it. The session also seeds random pauses
+//! of the client before it reads the server's messages ([`ReadPauses`]). The orders of the
+//! session's own events are explored by the scheduler's tests; this one checks the shell around
+//! them: the transport, the blocking pool and a slow client. [`Session::generate`] reads a
 //! session from bytes, so that proptest ([`Simulation::run_random`]) and libFuzzer can both
 //! generate and shrink one. The actions are interpreted leniently, so that any list is a session:
 //! an action picks its document by index modulo the open ones, and is skipped if there is none.
@@ -15,8 +16,8 @@
 //! the real clock. The client talks to it through tower-lsp's transport over in-memory pipes, as
 //! an editor does over stdio: it sends its messages without waiting for their handlers, and the
 //! transport handles up to four at once, so a later message can overtake an earlier one that
-//! waits. The client pauses before it reads the server's messages as the schedule says, like a
-//! slow editor, so the pipe fills and the server's writes wait. The server's messages are read
+//! waits. The client pauses before it reads the server's messages, like a slow editor, so the
+//! pipe fills and the server's writes wait. The server's messages are read
 //! after every action, in the order the server sent them, and checked:
 //! - every request answers within [`REQUEST_TIMEOUT`], with a result for the text the client had
 //!   when it sent the request or, if it was cancelled or out of range, an error, or
@@ -27,9 +28,9 @@
 //! - the diagnostics of a document never go back to an older version, and nothing is published
 //!   for a document after the server published its close.
 //!
-//! At the end, and at the session's [`Action::Settle`]s, the database is repaired and the
-//! backoffs expire, every request answers, and the session waits until the server is idle
-//! ([`Activity::wait_until_idle`]). Then the last diagnostics of every closed document cleared
+//! At the end, and at the session's [`Action::Settle`]s, the database is repaired, the failures
+//! so far return and their backoffs expire, every request answers, and the session waits until
+//! the server is idle ([`Activity::wait_until_idle`]). Then the last diagnostics of every closed document cleared
 //! them, and the last diagnostics of every open document are for its current version and equal
 //! those of a fresh server that opens the current texts.
 //!
@@ -80,8 +81,7 @@ use tower_lsp_server::ls_types::{
 };
 
 use super::Server;
-use crate::activity::AwaitPoint;
-use crate::{Activity, DebounceDurations, Schedule, ServerFactory};
+use crate::{Activity, DebounceDurations, ServerFactory};
 
 /// The longest session.
 const ACTIONS_MAX: usize = 60;
@@ -91,7 +91,7 @@ const ACTIONS_MAX: usize = 60;
 const SESSION_BYTES_MAX: usize = 1024;
 
 /// The number of documents a session uses.
-const DOCUMENTS: usize = 3;
+pub(super) const DOCUMENTS: usize = 3;
 
 /// How long a request may take on the real clock. A request that waits for something that never
 /// happens takes all of it.
@@ -166,8 +166,8 @@ pub const SNIPPETS: &[&str] = &[
 static PANICS: AtomicUsize = AtomicUsize::new(0);
 
 /// A text as the client sees it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct ClientText(String);
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) struct ClientText(pub(super) String);
 
 impl ClientText {
     /// The byte offset of the character at `chars`, or of the end. An offset between `\r` and
@@ -244,9 +244,12 @@ impl ClientText {
         );
     }
 
-    /// Replaces the characters `start..end` with `insert`, and returns the range it replaced and
-    /// the new text.
-    fn edit(&self, start: usize, end: usize, insert: &str) -> (Range, ClientText) {
+    /// Replaces `length` characters at the character `start`, modulo the length of the text plus
+    /// one, with `insert`, and returns the range it replaced and the new text.
+    pub(super) fn edit(&self, start: usize, length: usize, insert: &str) -> (Range, ClientText) {
+        let chars = self.char_count();
+        let start = start % (chars + 1);
+        let end = (start + length).min(chars);
         let (start, end) = (self.byte_offset(start), self.byte_offset(end));
         let range = Range::new(self.position(start), self.position(end));
         let mut text = self.0.clone();
@@ -257,7 +260,7 @@ impl ClientText {
 
 /// A request of the client.
 #[derive(Clone, Copy, Debug)]
-enum RequestKind {
+pub(super) enum RequestKind {
     Hover,
     Completion,
     CodeAction,
@@ -443,7 +446,7 @@ impl RequestKind {
 
 /// What the session does to the database.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum DatabaseFault {
+pub(super) enum DatabaseFault {
     /// The test database, as the configuration file says.
     #[default]
     None,
@@ -457,7 +460,7 @@ enum DatabaseFault {
 /// What the editor does. `document` picks one of the open documents, modulo their number, and
 /// `start`, `end` and `at` pick characters modulo the length of its text.
 #[derive(Clone, Debug)]
-enum Action {
+pub(super) enum Action {
     /// Opens the document `slot` modulo [`DOCUMENTS`], unless it is open.
     Open {
         slot: usize,
@@ -619,20 +622,20 @@ impl Action {
     }
 }
 
-/// The actions of a session, and the delays of the server at its await points.
+/// The actions of a session, and the pauses of the client before it reads.
 #[derive(Clone, Debug)]
 pub struct Session {
-    /// The seed of the server's [`Schedule`].
+    /// The seed of the client's [`ReadPauses`].
     seed: u64,
-    /// The longest delay of the server's [`Schedule`]; zero without delays.
+    /// The longest of the client's [`ReadPauses`]; zero without pauses.
     delay_max: Duration,
-    actions: Vec<Action>,
+    pub(super) actions: Vec<Action>,
 }
 
 impl Session {
-    /// The longest delays of the server's schedule that a session picks from. They are around
-    /// the debounces and the waits of the session, so that a delay can move work past an action
-    /// or another debounce.
+    /// The longest pauses of the client's reads that a session picks from. They are around the
+    /// debounces and the waits of the session, so that a pause can hold a write of the server
+    /// past an action or another debounce.
     const DELAYS_MAX: [Duration; 4] = [
         Duration::ZERO,
         Duration::from_millis(2),
@@ -640,7 +643,7 @@ impl Session {
         Duration::from_millis(50),
     ];
 
-    /// Reads a session from `u`, with the database faults if `database`: the server's schedule,
+    /// Reads a session from `u`, with the database faults if `database`: the client's pauses,
     /// then actions until the data ends, at most [`ACTIONS_MAX`].
     pub fn generate(u: &mut Unstructured, database: bool) -> arbitrary::Result<Session> {
         let seed = u.arbitrary()?;
@@ -672,8 +675,47 @@ impl Session {
             .collect()
     }
 
-    fn schedule(&self) -> Schedule {
-        Schedule::new(self.seed, self.delay_max)
+    fn pauses(&self) -> ReadPauses {
+        ReadPauses {
+            random: SplitMix64(self.seed),
+            max: self.delay_max,
+        }
+    }
+}
+
+/// The random numbers of the simulations.
+#[derive(Clone, Debug)]
+pub(super) struct SplitMix64(pub(super) u64);
+
+impl SplitMix64 {
+    pub(super) fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut x = self.0;
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+
+    #[cfg(test)]
+    pub(super) fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[(self.next() % items.len() as u64) as usize]
+    }
+}
+
+/// The pauses of a slow client before it reads the server's messages: up to `max`, a quarter of
+/// the times, from `random`.
+struct ReadPauses {
+    random: SplitMix64,
+    max: Duration,
+}
+
+impl ReadPauses {
+    async fn pause(&mut self) {
+        let x = self.random.next();
+        let micros = u64::try_from(self.max.as_micros()).unwrap_or(u64::MAX);
+        if x.is_multiple_of(4) && micros > 0 {
+            tokio::time::sleep(Duration::from_micros((x >> 2) % micros)).await;
+        }
     }
 }
 
@@ -774,15 +816,17 @@ impl Overrides {
 }
 
 /// An open document, as the client sees it.
-struct ClientDocument {
+#[derive(Clone, Debug, Hash)]
+pub(super) struct ClientDocument {
     /// The version the client opened the document with. The versions continue over the times a
     /// document is open, so that the client can tell which time diagnostics are for.
     opened_version: i32,
     /// The text of every version since the document was opened, by version. `None` if the
     /// client doesn't know it: after an edit out of range.
     texts: Vec<Option<ClientText>>,
-    /// The newest version the server published diagnostics for, and the diagnostics.
-    published: Option<(i32, Vec<Diagnostic>)>,
+    /// The newest version the server published diagnostics for, and the diagnostics, see
+    /// [`ClientDocument::sorted`].
+    published: Option<(i32, Vec<String>)>,
 }
 
 impl ClientDocument {
@@ -794,7 +838,7 @@ impl ClientDocument {
         }
     }
 
-    fn version(&self) -> i32 {
+    pub(super) fn version(&self) -> i32 {
         self.opened_version + i32::try_from(self.texts.len() - 1).unwrap()
     }
 
@@ -805,17 +849,17 @@ impl ClientDocument {
             .and_then(|version| self.texts.get(version))
     }
 
-    fn text(&self) -> &ClientText {
+    pub(super) fn text(&self) -> &ClientText {
         self.texts.last().unwrap().as_ref().unwrap()
     }
 
-    fn push(&mut self, text: Option<ClientText>) -> i32 {
+    pub(super) fn push(&mut self, text: Option<ClientText>) -> i32 {
         self.texts.push(text);
         self.version()
     }
 
     /// Checks diagnostics the server published for `version` of document `index`.
-    fn check_published(&mut self, index: usize, version: i32, diagnostics: Vec<Diagnostic>) {
+    fn check_published(&mut self, index: usize, version: i32, diagnostics: &[Diagnostic]) {
         if let Some((published, _)) = &self.published {
             assert!(
                 *published <= version,
@@ -823,18 +867,18 @@ impl ClientDocument {
             );
         }
         if let Some(Some(text)) = self.text_of(version) {
-            for diagnostic in &diagnostics {
+            for diagnostic in diagnostics {
                 text.check(
                     diagnostic.range,
                     &format!("diagnostic {:?}", diagnostic.message),
                 );
             }
         }
-        self.published = Some((version, diagnostics));
+        self.published = Some((version, Self::sorted(diagnostics)));
     }
 
     /// The diagnostics in an order that doesn't depend on the server.
-    fn sorted(diagnostics: &[Diagnostic]) -> Vec<String> {
+    pub(super) fn sorted(diagnostics: &[Diagnostic]) -> Vec<String> {
         let mut sorted: Vec<String> = diagnostics
             .iter()
             .map(|diagnostic| {
@@ -855,13 +899,17 @@ impl ClientDocument {
 /// time the document was open. The server publishes empty diagnostics without a version when it
 /// closes a document, which ends that time. A close that a reopen overtook publishes nothing, and
 /// the diagnostics of the reopened document end the times before.
-#[derive(Default)]
-struct DocumentSlot {
+///
+/// The scheduler's tests know which time a publish is for, and reopen with the same version.
+#[derive(Clone, Debug, Default, Hash)]
+pub(super) struct DocumentSlot {
     /// The times the document was open that the server may still publish diagnostics for, oldest
     /// first: those the client closed and whose close it hasn't read yet, then the open one.
-    opened: VecDeque<ClientDocument>,
+    pub(super) opened: VecDeque<ClientDocument>,
     /// Whether the last of `opened` is open.
-    is_open: bool,
+    pub(super) is_open: bool,
+    /// How many times the client opened the document; `opened` holds the last of them.
+    pub(super) opens: u32,
     /// The version the client opens the document with next.
     next_version: i32,
     /// Whether the last diagnostics the server published for the document were a close's.
@@ -869,44 +917,110 @@ struct DocumentSlot {
 }
 
 impl DocumentSlot {
-    fn open(&self) -> Option<&ClientDocument> {
+    pub(super) fn open(&self) -> Option<&ClientDocument> {
         self.opened.back().filter(|_| self.is_open)
     }
 
-    fn open_mut(&mut self) -> Option<&mut ClientDocument> {
+    pub(super) fn open_mut(&mut self) -> Option<&mut ClientDocument> {
         self.opened.back_mut().filter(|_| self.is_open)
     }
 
-    /// Checks diagnostics the server published for document `index`.
-    fn check_published(&mut self, index: usize, params: PublishDiagnosticsParams) {
+    /// The client opens the document with `text` at `version`.
+    pub(super) fn opened(&mut self, version: i32, text: String) {
+        self.opened.push_back(ClientDocument::new(version, text));
+        self.is_open = true;
+        self.opens += 1;
+    }
+
+    /// The client closes the document.
+    pub(super) fn closed(&mut self) {
+        self.next_version = self.open().unwrap().version() + 1;
+        self.is_open = false;
+    }
+
+    /// The document that `document` picks among the open ones of `slots`.
+    pub(super) fn pick(slots: &[DocumentSlot], document: usize) -> Option<usize> {
+        let open: Vec<usize> = (0..slots.len())
+            .filter(|&index| slots[index].is_open)
+            .collect();
+        (!open.is_empty()).then(|| open[document % open.len()])
+    }
+
+    /// Checks diagnostics the server published for document `index`, and returns the text of
+    /// their version. They are for the `open`th time the document was open if the caller knows
+    /// that; otherwise their version tells it, and a clear is for the oldest closed time.
+    pub(super) fn check_published(
+        &mut self,
+        index: usize,
+        open: Option<u32>,
+        params: PublishDiagnosticsParams,
+    ) -> Option<&ClientText> {
+        let first = self.opens - u32::try_from(self.opened.len()).unwrap() + 1;
+        let time = open.map(|open| open.checked_sub(first).map(|time| time as usize));
         match params.version {
             None => {
                 assert!(
                     params.diagnostics.is_empty(),
                     "diagnostics without a version: {params:?}"
                 );
-                assert!(
-                    self.opened.len() > usize::from(self.is_open),
-                    "the server closed document {index}, which is open or closed already"
-                );
-                self.opened.pop_front();
+                let Some(time) = time
+                    .unwrap_or(Some(0))
+                    .filter(|&time| time + usize::from(self.is_open) < self.opened.len())
+                else {
+                    panic!("the server closed document {index}, which is open or closed already")
+                };
+                self.opened.drain(..=time);
                 self.cleared = true;
+                None
             }
             Some(version) => {
-                let Some(time) = self
-                    .opened
-                    .iter()
-                    .position(|document| document.text_of(version).is_some())
-                else {
+                let had = |document: &ClientDocument| document.text_of(version).is_some();
+                let time = match time {
+                    Some(time) => time.filter(|&time| self.opened.get(time).is_some_and(had)),
+                    None => self.opened.iter().position(had),
+                };
+                let Some(time) = time else {
                     panic!(
                         "diagnostics of version {version} of document {index}, which is closed or which it never had: {params:?}"
                     );
                 };
                 self.opened.drain(..time);
-                self.opened[0].check_published(index, version, params.diagnostics);
                 self.cleared = false;
+                let document = &mut self.opened[0];
+                document.check_published(index, version, &params.diagnostics);
+                document.text_of(version)?.as_ref()
             }
         }
+    }
+
+    /// Checks, once the server is idle, that the last diagnostics of document `index` cleared
+    /// them if it is closed, and if it is open, are for its current version and equal those that
+    /// a fresh server published for its text, `expected`, see [`ClientDocument::sorted`].
+    pub(super) fn check_settled(&self, index: usize, expected: Option<Vec<String>>) {
+        let Some(document) = self.open() else {
+            assert!(
+                self.opens == 0 || self.cleared,
+                "the server didn't clear the diagnostics of the closed document {index}"
+            );
+            return;
+        };
+        let version = document.version();
+        let Some((published, diagnostics)) = &document.published else {
+            panic!("no diagnostics of document {index}");
+        };
+        assert_eq!(
+            *published, version,
+            "the last diagnostics of document {index} are for version {published}, not {version}"
+        );
+        let expected = expected.unwrap_or_else(|| {
+            panic!("the fresh server published no diagnostics of document {index}")
+        });
+        assert_eq!(
+            *diagnostics,
+            expected,
+            "the diagnostics of document {index} differ from a fresh server's for {:?}",
+            document.text().0
+        );
     }
 }
 
@@ -935,23 +1049,20 @@ struct Connection {
 
 impl Connection {
     /// Starts a server on the current runtime with short debounces and backoffs, connected to
-    /// `database` or with the database connection disabled, delayed as `schedule` says, and sets
-    /// `overrides`. The client pauses its reading as `schedule` says, too.
+    /// `database` or with the database connection disabled, and sets `overrides`. The client
+    /// pauses its reading as `pauses` says.
     async fn start(
         database: Option<&TestDatabase>,
         overrides: Overrides,
-        schedule: Option<Schedule>,
+        pauses: Option<ReadPauses>,
     ) -> Self {
-        let mut factory = ServerFactory::default()
+        let factory = ServerFactory::default()
             .with_workspace(std::sync::Arc::new(WorkspaceServer::with_backoff(BACKOFF)))
             .with_debounce(DebounceDurations {
                 diagnostics: DEBOUNCE,
                 database_checks: DEBOUNCE,
                 configuration_reload: DEBOUNCE,
             });
-        if let Some(schedule) = schedule {
-            factory = factory.with_schedule(schedule);
-        }
         let mut configuration = PartialConfiguration::init();
         configuration.merge_with(PartialConfiguration {
             db: Some(match database {
@@ -978,12 +1089,7 @@ impl Connection {
         let server = tokio::spawn(server.accept(server_input, server_output));
         let writer = Arc::new(Mutex::new(writer));
         let (sender, messages) = mpsc::channel(MESSAGES_BUFFERED_MAX);
-        let reader = tokio::spawn(Self::read(
-            reader,
-            Arc::clone(&writer),
-            activity.clone(),
-            sender,
-        ));
+        let reader = tokio::spawn(Self::read(reader, Arc::clone(&writer), pauses, sender));
         let mut connection = Self {
             writer,
             messages,
@@ -1014,11 +1120,11 @@ impl Connection {
 
     /// Reads the server's messages from `pipe`, answers the server's requests on `writer` as
     /// [`super::Client::run`] does, and sends the other messages to `messages`. Before every read,
-    /// it pauses as the schedule of `activity` says.
+    /// it pauses as `pauses` says.
     async fn read(
         mut pipe: DuplexStream,
         writer: Arc<Mutex<DuplexStream>>,
-        activity: Activity,
+        mut pauses: Option<ReadPauses>,
         messages: mpsc::Sender<Value>,
     ) {
         let mut buffer = Vec::new();
@@ -1042,7 +1148,9 @@ impl Connection {
                 };
                 Self::write(&writer, &response).await;
             }
-            activity.pause(AwaitPoint::Read).await;
+            if let Some(pauses) = &mut pauses {
+                pauses.pause().await;
+            }
             let read = pipe.read(&mut chunk).await.unwrap();
             if read == 0 {
                 return;
@@ -1273,7 +1381,7 @@ impl Simulation {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let mut simulation = Self::start(database, session.schedule()).await;
+            let mut simulation = Self::start(database, session.pauses()).await;
             for action in session.actions {
                 simulation.act(action).await;
                 simulation.check_panics();
@@ -1302,9 +1410,9 @@ impl Simulation {
         );
     }
 
-    async fn start(database: Option<TestDatabase>, schedule: Schedule) -> Self {
+    async fn start(database: Option<TestDatabase>, pauses: ReadPauses) -> Self {
         let connection =
-            Connection::start(database.as_ref(), Overrides::default(), Some(schedule)).await;
+            Connection::start(database.as_ref(), Overrides::default(), Some(pauses)).await;
         Self {
             connection,
             database,
@@ -1318,10 +1426,7 @@ impl Simulation {
 
     /// The document that `document` picks among the open ones.
     fn pick(&self, document: usize) -> Option<usize> {
-        let open: Vec<usize> = (0..DOCUMENTS)
-            .filter(|&index| self.documents[index].is_open)
-            .collect();
-        (!open.is_empty()).then(|| open[document % open.len()])
+        DocumentSlot::pick(&self.documents, document)
     }
 
     fn text(&self, index: usize) -> ClientText {
@@ -1379,9 +1484,7 @@ impl Simulation {
                         },
                     )
                     .await;
-                let slot = &mut self.documents[index];
-                slot.opened.push_back(ClientDocument::new(version, text));
-                slot.is_open = true;
+                self.documents[index].opened(version, text);
             }
             Action::Edit {
                 document,
@@ -1392,10 +1495,7 @@ impl Simulation {
                 let Some(index) = self.pick(document) else {
                     return;
                 };
-                let current = self.text(index);
-                let chars = current.char_count();
-                let start = start % (chars + 1);
-                let (range, edited) = current.edit(start, (start + length).min(chars), &text);
+                let (range, edited) = self.text(index).edit(start, length, &text);
                 let version = self.documents[index].open_mut().unwrap().push(Some(edited));
                 let change = TextDocumentContentChangeEvent {
                     range: Some(range),
@@ -1481,9 +1581,7 @@ impl Simulation {
                         },
                     )
                     .await;
-                let slot = &mut self.documents[index];
-                slot.next_version = slot.open().unwrap().version() + 1;
-                slot.is_open = false;
+                self.documents[index].closed();
             }
             Action::Request {
                 document,
@@ -1619,13 +1717,22 @@ impl Simulation {
             .iter()
             .position(|uri| *uri == params.uri)
             .unwrap_or_else(|| panic!("diagnostics of an unknown document: {:?}", params.uri));
-        self.documents[index].check_published(index, params);
+        self.documents[index].check_published(index, None, params);
     }
 
     /// Settles the server and stops it, see [`Simulation::settle`].
     async fn finish(mut self) {
         self.settle().await;
         self.connection.stop().await;
+    }
+
+    /// Reads the responses to every request in flight, and the messages of the server until it is
+    /// idle.
+    async fn receive_until_idle(&mut self) {
+        self.receive_until(HashMap::is_empty).await;
+        for message in self.connection.idle_messages().await {
+            self.receive(message);
+        }
     }
 
     /// Repairs the database, reads the responses to every request in flight, waits until the
@@ -1640,15 +1747,15 @@ impl Simulation {
             self.connection
                 .set_overrides(self.overrides, self.database.as_ref())
                 .await;
-            // The backoffs of the failures so far expire, and the reload checks every document
-            // against the database again.
+            // A fault can fail a catalog load that is still in flight, e.g. `TerminateBackends`
+            // kills its connections, and its backoff starts only when it returns. Once the server
+            // is idle, every failure so far has returned. Then their backoffs expire, and the
+            // reload checks every document against the database again.
+            self.receive_until_idle().await;
             tokio::time::sleep(BACKOFF.max * 2).await;
             self.reload_configuration().await;
         }
-        self.receive_until(HashMap::is_empty).await;
-        for message in self.connection.idle_messages().await {
-            self.receive(message);
-        }
+        self.receive_until_idle().await;
 
         // The fresh server is the reference, without delays.
         let mut fresh = Connection::start(self.database.as_ref(), self.overrides, None).await;
@@ -1681,31 +1788,50 @@ impl Simulation {
         fresh.stop().await;
 
         for (index, slot) in self.documents.iter().enumerate() {
-            let Some(document) = slot.open() else {
-                assert!(
-                    slot.next_version == 0 || slot.cleared,
-                    "the server didn't clear the diagnostics of the closed document {index}"
-                );
-                continue;
-            };
-            let version = document.version();
-            let Some((published, diagnostics)) = &document.published else {
-                panic!("no diagnostics of document {index}");
-            };
-            assert_eq!(
-                *published, version,
-                "the last diagnostics of document {index} are for version {published}, not {version}"
-            );
-            let expected = expected[index].as_deref().unwrap_or_else(|| {
-                panic!("the fresh server published no diagnostics of document {index}")
-            });
-            assert_eq!(
-                ClientDocument::sorted(diagnostics),
-                ClientDocument::sorted(expected),
-                "the diagnostics of document {index} differ from a fresh server's for {:?}",
-                document.text().0
+            slot.check_settled(
+                index,
+                expected[index].as_deref().map(ClientDocument::sorted),
             );
         }
         self.check_panics();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sessions of [`a_settle_waits_for_the_loads_that_the_faults_broke`]. Without the wait,
+    /// about a quarter of them fail: those whose broken load returns after the backoffs.
+    const BROKEN_LOAD_SESSIONS: usize = 8;
+
+    /// A catalog load whose connections `TerminateBackends` killed fails only when it returns,
+    /// which can be after the settle at the end repaired the database and waited for the
+    /// backoffs. Its backoff starts then, so the run of the reload and its probe found no
+    /// catalog, and nothing checked the document again. A request doesn't hold the settings
+    /// while it loads the catalog, so the settle's change of the settings doesn't wait for it.
+    #[pgls_test_utils::db_test]
+    async fn a_settle_waits_for_the_loads_that_the_faults_broke(test_db: PgPool) {
+        let database = TestDatabase::new(&test_db, &pgls_test_utils::db::database_url().unwrap());
+        let session = Session {
+            seed: 0,
+            delay_max: Duration::ZERO,
+            actions: vec![
+                Action::Open {
+                    slot: 0,
+                    text: "select * from t;\n".to_string(),
+                },
+                // The debounced run starts loading the catalog.
+                Action::Wait { millis: 20 },
+                Action::TerminateBackends,
+            ],
+        };
+        tokio::task::spawn_blocking(move || {
+            for _ in 0..BROKEN_LOAD_SESSIONS {
+                Simulation::run(Some(database.clone()), session.clone());
+            }
+        })
+        .await
+        .unwrap();
     }
 }

@@ -1,6 +1,6 @@
 //! The lint and typecheck analysis of a document.
 
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use pgls_analyse::{AnalysisFilter, RuleCategories, RuleCategoriesBuilder, RuleFilter};
 use pgls_analyser::{
@@ -63,13 +63,16 @@ impl DocumentAnalysis {
     }
 }
 
-/// Which rules a request runs, and when it stops.
+/// Which rules a request runs, when it stops, and when it came in.
 pub(super) struct AnalysisRequest<'a> {
     pub(super) categories: RuleCategories,
     pub(super) only: &'a [RuleSelector],
     pub(super) skip: &'a [RuleSelector],
     /// Checked while analysing, see [`Analyser::analyse_until`].
     pub(super) should_stop: &'a dyn Fn() -> bool,
+    /// When the request came in, see [`WorkspaceServer::now`]. Its database calls are backed off
+    /// and count as uses at this time.
+    pub(super) now: Duration,
 }
 
 impl<'a> AnalysisRequest<'a> {
@@ -78,12 +81,14 @@ impl<'a> AnalysisRequest<'a> {
         only: &'a [RuleSelector],
         skip: &'a [RuleSelector],
         should_stop: &'a dyn Fn() -> bool,
+        now: Duration,
     ) -> Self {
         Self {
             categories: RuleCategoriesBuilder::default().all().build(),
             only,
             skip,
             should_stop,
+            now,
         }
     }
 }
@@ -116,20 +121,20 @@ impl WorkspaceServer {
         settings: &PathSettings<'_>,
         path: &PgLSPath,
         doc: &Document,
-        request: AnalysisRequest,
+        request: &AnalysisRequest,
     ) -> Option<Arc<DocumentAnalysis>> {
-        let snapshot = self.database_snapshot(settings);
+        let snapshot = self.database_snapshot(settings, request.now);
         let is_default = request.categories == RuleCategories::all()
             && request.only.is_empty()
             && request.skip.is_empty();
         if !is_default {
             return self
-                .analyse(settings, path, doc, snapshot, &request)
+                .analyse(settings, path, doc, snapshot, request)
                 .map(Arc::new);
         }
-        let key = self.cache_key(project_key, snapshot.as_ref());
+        let key = self.cache_key(project_key, doc, snapshot.as_ref());
         doc.cache().analysis(&key, doc.generation(), || {
-            self.analyse(settings, path, doc, snapshot, &request)
+            self.analyse(settings, path, doc, snapshot, request)
         })
     }
 
@@ -146,6 +151,7 @@ impl WorkspaceServer {
             only,
             skip,
             should_stop,
+            now: _,
         } = *request;
         /*
          * Static analysis: the lint rules, and the typecheck rules when a database schema is
@@ -281,17 +287,10 @@ impl WorkspaceServer {
         settings: &PathSettings<'_>,
         path: &PgLSPath,
         doc: &Document,
-        only: &[RuleSelector],
-        skip: &[RuleSelector],
+        request: &AnalysisRequest,
     ) -> Vec<LinterDiagnostic> {
-        // `fix_file` analyses documents of its own, which nobody else changes.
-        let Some(analysis) = self.analyse_document(
-            project_key,
-            settings,
-            path,
-            doc,
-            AnalysisRequest::all(only, skip, &|| false),
-        ) else {
+        let Some(analysis) = self.analyse_document(project_key, settings, path, doc, request)
+        else {
             return Vec::new();
         };
         let suppressions = doc.suppressions();

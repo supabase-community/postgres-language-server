@@ -46,17 +46,18 @@ pub struct PullDiagnosticsResult {
     pub skipped_diagnostics: u32,
     /// The client's version of the document whose text the diagnostics are for. `None` if they
     /// don't depend on it: the path is ignored or no settings apply, or they are the database's.
-    /// A pull that stopped because the document changed has no diagnostics and the version of
-    /// the change, see [PullDiagnosticsResult::outdated].
     pub version: Option<i32>,
+    /// Whether the pull stopped before it finished, because the request was cancelled or the
+    /// document changed, e.g. by an edit or by a settings change. It has no diagnostics then,
+    /// which doesn't mean that the document has none.
+    pub stopped: bool,
 }
 
 impl PullDiagnosticsResult {
-    /// The result of a pull that stopped because the document changed, now at `version`: no
-    /// diagnostics, and a version that tells the caller that they are outdated.
-    pub fn outdated(version: Option<i32>) -> Self {
+    /// The result of a pull that stopped before it finished, see [PullDiagnosticsResult::stopped].
+    pub fn stopped() -> Self {
         Self {
-            version,
+            stopped: true,
             ..Self::default()
         }
     }
@@ -78,6 +79,7 @@ impl PullDiagnosticsResult {
             diagnostics,
             skipped_diagnostics: u32::try_from(skipped).unwrap_or(u32::MAX),
             version: None,
+            stopped: false,
         }
     }
 }
@@ -95,6 +97,10 @@ pub struct CheckDatabaseConnectionParams {
 pub struct CheckDatabaseConnectionResult {
     /// Why the configured databases cannot be used, one message per database that can't.
     pub errors: Vec<String>,
+    /// In how many milliseconds the first of the databases that can't be used is tried again,
+    /// if they are backed off. A check before then finds them unusable without connecting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

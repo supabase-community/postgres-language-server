@@ -1,4 +1,5 @@
 use crate::session::SessionHandle;
+use crate::session_state::Event;
 use pgls_configuration::PartialConfiguration;
 use serde::Deserialize;
 use tower_lsp_server::jsonrpc::{Error, Result as LspResult};
@@ -46,7 +47,7 @@ pub(crate) async fn did_change_configuration(
         Err(error) => {
             tracing::info!("Ignoring invalid workspace/didChangeConfiguration settings: {error}");
             session.reload_workspace_settings().await;
-            session.update_all_diagnostics().await;
+            session.send(Event::Refresh.into()).await;
         }
     }
 }

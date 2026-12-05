@@ -232,9 +232,10 @@ pub fn split_edited(old: &str, previous: &SplitResult, new: &str) -> SplitResult
 /// 2. Pick the region: the statements of `previous` that the change touches, plus
 ///    [`EDIT_CONTEXT_STATEMENTS`] on each side and the rest of the ranges of the first pass they
 ///    were cut out of, and split that part of `new` alone.
-/// 3. Check that the context statements come out of the region as before, with the same errors.
-///    If they don't, the change reaches beyond the region, or the region's start isn't a
-///    statement start, or their errors depend on the text before the region.
+/// 3. Check that the context statements come out of the region as before, and the ones after
+///    the change cut out of a longer range of the first pass as before. If they don't, the
+///    change reaches beyond the region, the region's start isn't a statement start, or the first
+///    pass looks past the region's end.
 /// 4. Put the result together: `previous` before the region, the region, and `previous` after
 ///    the region, shifted by the change in length. The errors are combined the same way.
 fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitResult> {
@@ -403,6 +404,18 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
         if region_ranges.get(region_ranges.len() - after_count..) != Some(expected.as_slice()) {
             return None;
         }
+        // They have to be cut out of a longer range of the first pass as before, too: the first
+        // pass looks a few tokens past the end of the region, where `with` at the end of the
+        // text starts a CTE but `with alter` doesn't, so it can cut a range at the last `with`
+        // of the region that the whole text keeps whole.
+        let recovered_in_region = region
+            .ranges
+            .get(region.ranges.len() - after_count..)?
+            .iter()
+            .map(|range| region.is_recovered(range.start()));
+        if !recovered_in_region.eq((after..last).map(recovered)) {
+            return None;
+        }
     }
 
     // Step 4: put the result together.
@@ -432,42 +445,6 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
     } else {
         ranges.len()
     };
-
-    // The context statements taken from the region have to keep their errors too. Their ranges
-    // can come out as before while their errors depend on the text before the region: `with x`
-    // is an incomplete WITH after `-select a comment`, but not after `select a comment`.
-    let same_errors = |context: &[TextRange], moved: &dyn Fn(TextRange) -> Option<TextRange>| {
-        let (Some(first), Some(last)) = (context.first(), context.last()) else {
-            return Some(true);
-        };
-        let old_span = first.cover(*last);
-        let new_span = moved(old_span)?;
-        let old_errors = previous
-            .errors
-            .iter()
-            .filter(|error| {
-                error
-                    .span()
-                    .is_some_and(|span| old_span.contains_range(span))
-            })
-            .map(|error| Some(error.clone().with_span(moved(error.span()?)?)))
-            .collect::<Option<Vec<_>>>()?;
-        let region_errors = region
-            .errors
-            .iter()
-            .filter_map(|error| Some(error.clone().with_span(error.span()? + offset)))
-            .filter(|error| {
-                error
-                    .span()
-                    .is_some_and(|span| new_span.contains_range(span))
-            });
-        Some(region_errors.eq(old_errors))
-    };
-    if !same_errors(ranges.get(kept_before.min(touched)..touched)?, &Some)?
-        || !same_errors(ranges.get(after..kept_after)?, &shift)?
-    {
-        return None;
-    }
 
     let mut result_ranges = Vec::with_capacity(ranges.len() + region_ranges.len());
     result_ranges.extend_from_slice(ranges.get(..kept_before)?);
@@ -744,6 +721,16 @@ mod tests {
         // explain is an unreserved keyword and remains usable as an identifier
         Tester::from("SELECT explain FROM contact;")
             .expect_statements(vec!["SELECT explain FROM contact;"]);
+
+        // A query in parentheses rather than the options, so the `select` after it starts a
+        // statement.
+        Tester::from("explain(SELECT)select").expect_statements(vec!["explain(SELECT)", "select"]);
+        Tester::from("explain ((select 1)) select 2")
+            .expect_statements(vec!["explain ((select 1))", "select 2"]);
+        Tester::from("explain (values (1)) select 2")
+            .expect_statements(vec!["explain (values (1))", "select 2"]);
+        Tester::from("explain (select 1) union select 2")
+            .expect_statements(vec!["explain (select 1) union select 2"]);
     }
 
     #[test]
@@ -858,6 +845,24 @@ END;";
             Tester::from(format!("{function}\nSELECT 1;").as_str())
                 .assert_no_errors()
                 .expect_statements(vec![function, "SELECT 1;"]);
+        }
+    }
+
+    /// `case` is a column label without `AS` after an expression, and opens no `CASE ... END`
+    /// block there, which took every statement up to the next `end`.
+    #[test]
+    fn case_as_a_bare_label() {
+        for (first, next) in [
+            ("select x case", "select a from t"),
+            ("select x case;", "select a from t;"),
+            ("select f(x) case", "update t set a = 1"),
+            ("select 'a' case", "select case when a then 1 end from t"),
+            (
+                "CREATE FUNCTION e() BEGIN ATOMIC SELECT x case; END;",
+                "SELECT 1;",
+            ),
+        ] {
+            Tester::from(format!("{first}\n{next}").as_str()).expect_statements(vec![first, next]);
         }
     }
 
@@ -1915,6 +1920,23 @@ VALUES
             .assert_no_errors();
     }
 
+    /// An `insert` after an operator or a `,` is a column, not an `INSERT INTO` whose query the
+    /// `select` after it would be: the `select` starts a statement. Found by the
+    /// `splitter_vs_parser` fuzz target.
+    #[test]
+    fn select_after_an_insert_that_is_an_operand() {
+        for (first, next) in [
+            ("SELECT-insert into x", "select"),
+            ("SeLECT g%insert into t", "select"),
+            ("select a,insert into f", "select"),
+            ("INSERT INTO tbl SELECT 1, 2, \nINSERT INTO tbl", "SELECT 1"),
+        ] {
+            Tester::from(format!("{first}\n{next}").as_str())
+                .expect_statements(vec![first, next])
+                .assert_no_errors();
+        }
+    }
+
     /// Next to a `.` a keyword is a name, even a reserved one: a column label after it, a
     /// qualifier before it. After `AS` too, it's a column label.
     #[test]
@@ -2027,6 +2049,29 @@ VALUES
             .assert_no_errors();
     }
 
+    /// A keyword that needs an operand elsewhere can be a column label that ends a finished
+    /// statement, like `when` in `select d when`, so a statement keyword after it starts a
+    /// statement, also where a blank line cuts the statement from its query. Where the keyword is
+    /// an operand, like the column `insert` of the `SELECT INTO` after `and`, it stays one.
+    /// Found by the fuzz target `splitter_vs_parser`.
+    #[test]
+    fn statement_keyword_after_a_label_that_ends_a_statement() {
+        for label in [
+            "when", "else", "not", "in", "is", "between", "distinct", "using", "join", "set", "by",
+            "table",
+        ] {
+            Tester::from(format!("SELECT D {label} insert into e\n\nSELECT").as_str())
+                .expect_statements(vec![
+                    &format!("SELECT D {label}"),
+                    "insert into e",
+                    "SELECT",
+                ]);
+        }
+        Tester::from("select d and insert into e;")
+            .expect_statements(vec!["select d and insert into e;"])
+            .assert_no_errors();
+    }
+
     #[test]
     fn cte_after_terminated_create_stays_attached_to_insert() {
         Tester::from(
@@ -2073,6 +2118,50 @@ VALUES
     fn create_schema_without_elements_before_blank_line() {
         Tester::from("CREATE SCHEMA s\n\nCREATE TABLE t (a int);")
             .expect_statements(vec!["CREATE SCHEMA s", "CREATE TABLE t (a int);"]);
+    }
+
+    /// Only a table, index, sequence, trigger or view is an element of a schema; any other
+    /// `CREATE` after a `CREATE SCHEMA` starts a statement.
+    #[test]
+    fn create_schema_before_create_that_is_no_element() {
+        Tester::from("CREATE SCHEMA A\nCREATE SCHEMA A")
+            .expect_statements(vec!["CREATE SCHEMA A", "CREATE SCHEMA A"]);
+        Tester::from("CREATE SCHEMA s CREATE OR REPLACE FUNCTION f() RETURNS int RETURN 1;")
+            .expect_statements(vec![
+                "CREATE SCHEMA s",
+                "CREATE OR REPLACE FUNCTION f() RETURNS int RETURN 1;",
+            ]);
+        assert_splits_like_psql(&[
+            "CREATE SCHEMA s CREATE LOCAL TEMP TABLE t (a int) CREATE UNLOGGED SEQUENCE q;",
+            "CREATE SCHEMA s CREATE OR REPLACE RECURSIVE VIEW v (a) AS SELECT 1 CREATE CONSTRAINT TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();",
+        ]);
+    }
+
+    /// `CREATE TABLE ... AS` is no element of a schema, unlike `CREATE TABLE t (...)`, `OF` and
+    /// `PARTITION OF`.
+    #[test]
+    fn create_schema_before_create_table_as() {
+        Tester::from("CREATE SCHEMA I CREATE TABLE c AS select")
+            .expect_statements(vec!["CREATE SCHEMA I", "CREATE TABLE c AS select"]);
+        for (schema, table) in [
+            (
+                "CREATE SCHEMA AUTHORIZATION r",
+                "CREATE TABLE schema_not_existing.view AS SELECT 1;",
+            ),
+            ("CREATE SCHEMA s", "CREATE UNLOGGED TABLE t AS SELECT 1;"),
+            (
+                "CREATE SCHEMA s",
+                "CREATE TEMP TABLE IF NOT EXISTS c.s.t (a, b) WITH (fillfactor = 70) AS SELECT 1, 2;",
+            ),
+        ] {
+            Tester::from(format!("{schema}\n  {table}").as_str())
+                .expect_statements(vec![schema, table]);
+        }
+        assert_splits_like_psql(&[
+            "CREATE SCHEMA s CREATE TABLE t (a int);",
+            "CREATE SCHEMA s CREATE TABLE IF NOT EXISTS s.t () CREATE TABLE u OF typ;",
+            "CREATE SCHEMA s CREATE TABLE t PARTITION OF p DEFAULT;",
+        ]);
     }
 
     #[test]
@@ -2153,6 +2242,16 @@ VALUES
                 "insert into t values (1)",
                 "with x as (select 1) select * from x",
             ),
+            ("insert into t (select 1)", "select a from t"),
+            ("insert into t ((select 1))", "insert into t values (1)"),
+            (
+                "insert into t (values (1))",
+                "with x as (select 1) select * from x",
+            ),
+            (
+                "insert into t (a) (with x as (select 1) select * from x)",
+                "select a from t",
+            ),
         ] {
             Tester::from(format!("{first}\n{next}").as_str())
                 .expect_statements(vec![first, next])
@@ -2163,6 +2262,8 @@ VALUES
             "ALTER ROLE r WITH LOGIN;",
             "INSERT INTO t WITH x AS (SELECT 1) SELECT * FROM x;",
             "INSERT INTO t (a) SELECT 1 UNION ALL\nSELECT 2;",
+            "INSERT INTO t (SELECT 1)\nUNION SELECT 2;",
+            "INSERT INTO t (values)\nSELECT 1;",
         ]);
         // At the end of the text, a name after `WITH` ends the `ALTER` rather than a CTE.
         for sql in [
@@ -2175,7 +2276,8 @@ VALUES
 
     /// `ON`, `ALL`, `DISTINCT`, `KEY`, `SHARE`, `OF` and `OR` continue a statement with a statement keyword
     /// only as the event of a rule, a foreign key or a trigger, in a set operation and in a lock.
-    /// Elsewhere they end it.
+    /// Elsewhere they end it, as does any token after which a statement keyword continues the
+    /// statement, like `ALSO` or `AFTER`, where it's a name that ends a finished statement.
     #[test]
     fn statement_keywords_after_tokens_that_end_statements() {
         for (first, next) in [
@@ -2191,6 +2293,29 @@ VALUES
             ("create index i on t (a) nulls distinct", "select a from t"),
             ("alter table t not of", "delete from t where a = 1"),
             ("select a or", "update t set a = 1"),
+            // Names that end a finished statement.
+            ("move also", "select a from t"),
+            ("move instead", "insert into t values (1)"),
+            ("lock atomic", "select a from t"),
+            ("select x do", "delete from t where a = 1"),
+            ("select x then", "update t set a = 1"),
+            ("analyze x.on", "select a from t"),
+            (
+                "select a from audit order by after",
+                "insert into t values (1)",
+            ),
+            ("select x.grant", "create table t (a int)"),
+            ("select 1 as on", "select a from t"),
+            ("set search_path = a, on", "update t set a = 1"),
+            ("alter database d x on", "select a from t"),
+            (
+                "create database d with owner r x on",
+                "insert into t values (1)",
+            ),
+            (
+                "alter text search configuration c add mapping for word with recursive",
+                "select a from t",
+            ),
         ] {
             Tester::from(format!("{first}\n{next}").as_str())
                 .expect_statements(vec![first, next])
@@ -2207,6 +2332,23 @@ VALUES
         ]);
     }
 
+    /// A statement keyword after the `ALL` or `DISTINCT` of a set operation continues the
+    /// statement without a parse, so the statement's parses are left for the keyword after a
+    /// finished one. Found by the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn statement_keyword_after_set_operations() {
+        for first in [
+            "SELECT UNION SELECT UNION SELECT UNION SELECT UNION SELECT ALL",
+            "SELECT UNION ALL SELECT UNION ALL SELECT UNION ALL SELECT UNION ALL SELECT ALL",
+            "SELECT 1 INTERSECT DISTINCT SELECT 2 EXCEPT ALL SELECT 3 UNION DISTINCT SELECT 4 \
+             UNION ALL SELECT x.union all",
+        ] {
+            Tester::from(format!("{first} SELECT").as_str())
+                .expect_statements(vec![first, "SELECT"])
+                .assert_no_errors();
+        }
+    }
+
     /// `BEGIN` before a statement keyword is a transaction that misses its `;`.
     #[test]
     fn begin_without_semicolon() {
@@ -2215,6 +2357,15 @@ VALUES
                 .expect_statements(vec!["BEGIN", next])
                 .assert_no_errors();
         }
+    }
+
+    /// Outside `BEGIN ATOMIC`, `begin` is a name, so it opens no block up to an `END`.
+    #[test]
+    fn begin_as_a_name() {
+        Tester::from("SELECT begin i SELECT").expect_statements(vec!["SELECT begin i", "SELECT"]);
+        Tester::from("SELECT begin FROM t;\nSELECT 1;")
+            .expect_statements(vec!["SELECT begin FROM t;", "SELECT 1;"])
+            .assert_no_errors();
     }
 
     #[test]
@@ -2469,6 +2620,17 @@ VALUES
             let previous = split(old);
             assert_eq!(split_edited(old, &previous, new), split(new), "{new}");
         }
+    }
+
+    /// The first pass of the region looks past its end: `with` at the end of the text starts a
+    /// CTE, so it cuts `with` off `select-select with`, which the whole text keeps in one range
+    /// before `alter table`. `with` is cut out of that range by the recovery.
+    #[test]
+    fn split_edited_keeps_the_ranges_of_the_first_pass_at_the_end_of_the_region() {
+        let old = "-select\nwith s()select-select with\nalter table";
+        let new = "-select\nwith\rs()select-select with\nalter table";
+        let previous = split(old);
+        assert_eq!(split_edited(old, &previous, new), split(new));
     }
 
     #[test]

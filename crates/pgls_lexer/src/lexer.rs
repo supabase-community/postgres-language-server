@@ -21,6 +21,19 @@ enum CopyFromStdin {
     Stdin,
 }
 
+impl SyntaxKind {
+    /// The kind of the word `text` with `after` after it: a keyword or an identifier. The `N` of
+    /// a national character string `N'…'` is the keyword `NCHAR`, as in Postgres' scanner, and
+    /// the string after it a token of its own:
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L519-L543
+    pub(crate) fn word(text: &str, after: &str) -> SyntaxKind {
+        if text.eq_ignore_ascii_case("n") && after.starts_with('\'') {
+            return SyntaxKind::NCHAR_KW;
+        }
+        SyntaxKind::from_keyword(text).unwrap_or(SyntaxKind::IDENT)
+    }
+}
+
 /// Lexer that processes input text into tokens and diagnostics
 pub struct Lexer<'a> {
     text: &'a str,
@@ -252,9 +265,12 @@ impl<'a> Lexer<'a> {
                 }
                 pgls_tokenizer::TokenKind::VerticalTab => SyntaxKind::VERTICAL_TAB,
                 pgls_tokenizer::TokenKind::FormFeed => SyntaxKind::FORM_FEED,
-                pgls_tokenizer::TokenKind::Ident => {
-                    SyntaxKind::from_keyword(token_text).unwrap_or(SyntaxKind::IDENT)
-                }
+                pgls_tokenizer::TokenKind::Ident => SyntaxKind::word(
+                    token_text,
+                    self.text
+                        .get(self.offset + token_text.len()..)
+                        .unwrap_or_default(),
+                ),
                 pgls_tokenizer::TokenKind::Literal { kind, .. } => {
                     self.extend_literal(token_text.len(), kind);
                     return;
@@ -290,10 +306,6 @@ impl<'a> Lexer<'a> {
                 pgls_tokenizer::TokenKind::Unknown => SyntaxKind::ERROR,
                 pgls_tokenizer::TokenKind::Backslash => SyntaxKind::BACKSLASH,
                 pgls_tokenizer::TokenKind::MetaCommand => SyntaxKind::META_COMMAND,
-                pgls_tokenizer::TokenKind::UnknownPrefix => {
-                    err = "unknown literal prefix";
-                    SyntaxKind::IDENT
-                }
                 pgls_tokenizer::TokenKind::Eof => SyntaxKind::EOF,
                 pgls_tokenizer::TokenKind::Backtick => SyntaxKind::BACKTICK,
                 pgls_tokenizer::TokenKind::PositionalParam => SyntaxKind::POSITIONAL_PARAM,
