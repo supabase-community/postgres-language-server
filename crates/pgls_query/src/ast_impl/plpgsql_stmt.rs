@@ -145,6 +145,22 @@ impl PLpgSqlStmt {
         }
     }
 
+    /// The SQL statement that this statement runs, if the body has its text: the statement of a
+    /// SQL statement, the `SELECT` of `PERFORM`, the query of `FOR ... IN`, `RETURN QUERY` and
+    /// `OPEN ... FOR`, and the `CALL` or `DO` of `CALL` and `DO`. Not the statements of
+    /// [`Self::dynamic_query`], which are only known when they run.
+    pub fn query(&self) -> Option<&PLpgSqlExpr> {
+        match self.node.as_ref()? {
+            Node::StmtExecsql(stmt) => stmt.sqlstmt.as_ref(),
+            Node::StmtPerform(stmt) => stmt.expr.as_ref(),
+            Node::StmtFors(stmt) => stmt.query.as_ref(),
+            Node::StmtReturnQuery(stmt) => stmt.query.as_ref(),
+            Node::StmtOpen(stmt) => stmt.query.as_ref(),
+            Node::StmtCall(stmt) => stmt.expr.as_ref(),
+            _ => None,
+        }
+    }
+
     /// The expression whose value is the SQL statement that this statement runs, if it runs
     /// dynamic SQL: `EXECUTE`, `FOR ... IN EXECUTE`, `RETURN QUERY EXECUTE` and
     /// `OPEN ... FOR EXECUTE`.

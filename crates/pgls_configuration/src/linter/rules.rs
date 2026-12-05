@@ -452,6 +452,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     },
     LinterRuleMetadata {
         group: "correctness",
+        name: "noCopyClientInFunction",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
         name: "noReraiseOutsideHandler",
         recommended: true,
         severity: Severity::Error,
@@ -459,6 +465,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     LinterRuleMetadata {
         group: "correctness",
         name: "noStackedDiagnosticsOutsideHandler",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noTransactionControlInFunction",
         recommended: true,
         severity: Severity::Error,
     },
@@ -936,6 +948,10 @@ pub struct Rules {
     #[doc = "Multiple ALTER TABLE statements on the same table should be combined into a single statement."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multiple_alter_table: Option<RuleConfiguration<pgls_analyser::options::MultipleAlterTable>>,
+    #[doc = "COPY FROM STDIN or COPY TO STDOUT in PL/pgSQL."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_copy_client_in_function:
+        Option<RuleConfiguration<pgls_analyser::options::NoCopyClientInFunction>>,
     #[doc = "RAISE without parameters outside an exception handler."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_reraise_outside_handler:
@@ -944,6 +960,10 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_stacked_diagnostics_outside_handler:
         Option<RuleConfiguration<pgls_analyser::options::NoStackedDiagnosticsOutsideHandler>>,
+    #[doc = "Transaction control that PL/pgSQL rejects when it runs."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_transaction_control_in_function:
+        Option<RuleConfiguration<pgls_analyser::options::NoTransactionControlInFunction>>,
     #[doc = "Statements that control can never reach in a PL/pgSQL function or DO block."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unreachable_code: Option<RuleConfiguration<pgls_analyser::options::NoUnreachableCode>>,
@@ -1306,12 +1326,20 @@ impl Rules {
                 .multiple_alter_table
                 .as_ref()
                 .map(RuleConfiguration::level),
+            "noCopyClientInFunction" => self
+                .no_copy_client_in_function
+                .as_ref()
+                .map(RuleConfiguration::level),
             "noReraiseOutsideHandler" => self
                 .no_reraise_outside_handler
                 .as_ref()
                 .map(RuleConfiguration::level),
             "noStackedDiagnosticsOutsideHandler" => self
                 .no_stacked_diagnostics_outside_handler
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noTransactionControlInFunction" => self
+                .no_transaction_control_in_function
                 .as_ref()
                 .map(RuleConfiguration::level),
             "noUnreachableCode" => self
@@ -1707,12 +1735,20 @@ impl Rules {
                 .multiple_alter_table
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
+            "noCopyClientInFunction" => self
+                .no_copy_client_in_function
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
             "noReraiseOutsideHandler" => self
                 .no_reraise_outside_handler
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "noStackedDiagnosticsOutsideHandler" => self
                 .no_stacked_diagnostics_outside_handler
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noTransactionControlInFunction" => self
+                .no_transaction_control_in_function
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "noUnreachableCode" => self

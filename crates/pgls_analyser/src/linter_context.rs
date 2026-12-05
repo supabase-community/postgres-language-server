@@ -213,6 +213,7 @@ impl<'a> StatementContext<'a> {
             body: OnceCell::new(),
             locations: OnceCell::new(),
             flow: OnceCell::new(),
+            queries: OnceCell::new(),
             expressions: OnceCell::new(),
         });
         self
@@ -272,6 +273,7 @@ pub struct PlpgsqlFunctionContext<'a> {
     body: OnceCell<Option<PlpgsqlBody<'a>>>,
     locations: OnceCell<Option<PlpgsqlLocations<'a>>>,
     flow: OnceCell<PlpgsqlFlow>,
+    queries: OnceCell<Vec<Option<pgls_query::NodeEnum>>>,
     expressions: OnceCell<Vec<(&'a PLpgSqlExpr, FunctionContext)>>,
 }
 
@@ -319,6 +321,23 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     /// Cost: O(statements), once.
     pub fn flow(&self) -> &PlpgsqlFlow {
         self.flow.get_or_init(|| PlpgsqlFlow::of(self.function))
+    }
+
+    /// The SQL statement that each statement of the function runs, parsed: see
+    /// [`PLpgSqlStmt::query`](pgls_query::protobuf::PLpgSqlStmt::query). `None` for the statements that run none and where it doesn't
+    /// parse. In the order of [`PLpgSqlFunction::statements`].
+    ///
+    /// Cost: a parse of each such statement, once.
+    pub fn queries(&self) -> &[Option<pgls_query::NodeEnum>] {
+        self.queries.get_or_init(|| {
+            self.function
+                .statements()
+                .map(|stmt| {
+                    let query = stmt.query()?;
+                    pgls_query::parse(&query.query).ok()?.into_root()
+                })
+                .collect()
+        })
     }
 
     /// The names in scope at each expression of the function, in the order of
