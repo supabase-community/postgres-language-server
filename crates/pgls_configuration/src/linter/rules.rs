@@ -452,6 +452,18 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     },
     LinterRuleMetadata {
         group: "correctness",
+        name: "noReraiseOutsideHandler",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noStackedDiagnosticsOutsideHandler",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
         name: "noUnreachableCode",
         recommended: true,
         severity: Severity::Warning,
@@ -924,6 +936,14 @@ pub struct Rules {
     #[doc = "Multiple ALTER TABLE statements on the same table should be combined into a single statement."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multiple_alter_table: Option<RuleConfiguration<pgls_analyser::options::MultipleAlterTable>>,
+    #[doc = "RAISE without parameters outside an exception handler."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_reraise_outside_handler:
+        Option<RuleConfiguration<pgls_analyser::options::NoReraiseOutsideHandler>>,
+    #[doc = "GET STACKED DIAGNOSTICS outside an exception handler."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_stacked_diagnostics_outside_handler:
+        Option<RuleConfiguration<pgls_analyser::options::NoStackedDiagnosticsOutsideHandler>>,
     #[doc = "Statements that control can never reach in a PL/pgSQL function or DO block."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unreachable_code: Option<RuleConfiguration<pgls_analyser::options::NoUnreachableCode>>,
@@ -1284,6 +1304,14 @@ impl Rules {
                 .map(RuleConfiguration::level),
             "multipleAlterTable" => self
                 .multiple_alter_table
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noReraiseOutsideHandler" => self
+                .no_reraise_outside_handler
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noStackedDiagnosticsOutsideHandler" => self
+                .no_stacked_diagnostics_outside_handler
                 .as_ref()
                 .map(RuleConfiguration::level),
             "noUnreachableCode" => self
@@ -1677,6 +1705,14 @@ impl Rules {
                 .and_then(RuleConfiguration::get_options),
             "multipleAlterTable" => self
                 .multiple_alter_table
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noReraiseOutsideHandler" => self
+                .no_reraise_outside_handler
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noStackedDiagnosticsOutsideHandler" => self
+                .no_stacked_diagnostics_outside_handler
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "noUnreachableCode" => self
