@@ -206,8 +206,9 @@ impl PlPgSqlCheckIssue {
 /// - an issue without a line, like an unused parameter, covers the body (see
 ///   [`PlpgsqlBody::content_range`]); the rule may report it anywhere in the statement, like at
 ///   the parameter in the header.
-/// - an issue on a statement's line is on that line, or at the statement's `<<label>>`, which is
-///   often on the line before it, like a shadowed label.
+/// - an issue on a statement's line is on that line, anywhere in the statement, which may go on
+///   over more lines, like an unused argument of a `format()` call, or at the statement's
+///   `<<label>>`, which is often on the line before it, like a shadowed label.
 /// - an issue on a block's `BEGIN` line may be in the `DECLARE` section of the block, like a
 ///   problem of a default, see [`PLpgSqlFunction::declare_section_lines`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,7 +221,8 @@ impl RuleSites {
     /// The sites of a plpgsql_check diagnostic at `span` of a statement of length `statement`,
     /// whose PL/pgSQL body is `body`, and `function` its parse tree, if libpg_query parsed it.
     ///
-    /// Cost: O(statements) and a backward scan of the body's tokens per labelled statement.
+    /// Cost: O(body) to locate the statements, and a backward scan of the body's tokens per
+    /// labelled statement.
     pub fn of(
         span: TextRange,
         body: &PlpgsqlBody<'_>,
@@ -245,19 +247,25 @@ impl RuleSites {
         let declare_section = function
             .declare_section_lines(lineno)
             .and_then(|lines| Some(line.cover(body.line_range(*lines.start())?)));
+        let locations = body.locate(function);
+        let statements: Vec<_> = locations
+            .statements
+            .iter()
+            .filter(|location| location.stmt.lineno() == lineno)
+            .collect();
         let labels = function
             .action
             .iter()
             .filter(|block| block.lineno == lineno && !block.label.is_empty())
             .map(|block| block.label.as_str())
             .chain(
-                function
-                    .statements()
-                    .filter(|stmt| stmt.lineno() == lineno)
-                    .filter_map(|stmt| stmt.label()),
+                statements
+                    .iter()
+                    .filter_map(|location| location.stmt.label()),
             )
             .filter_map(|label| body.label_before(line.end(), label));
-        ranges.extend(declare_section.into_iter().chain(labels));
+        let statements = statements.iter().filter_map(|location| location.range);
+        ranges.extend(declare_section.into_iter().chain(statements).chain(labels));
         Self { ranges }
     }
 
