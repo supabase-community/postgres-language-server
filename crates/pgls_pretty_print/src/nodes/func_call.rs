@@ -390,13 +390,12 @@ fn emit_sql_syntax_call(e: &mut EventEmitter, n: &FuncCall) -> bool {
             emit_parenthesized_unless_simple(e, string);
             e.space();
             e.token(TokenKind::IS_KW);
-            if let Some((location, form)) = form {
+            if let Some((location, form)) = form.clone() {
                 // The call is at IS, so the comments written between IS and the form trail it.
                 e.take_trailing_comments_at(n.location);
                 e.space();
                 // The form is written as a keyword rather than through emit_node, so this is the
-                // only place that can emit the comments written next to it. A comment after
-                // NORMALIZED also trails the form, and stays there.
+                // only place that can emit the comments written next to it.
                 e.take_leading_comments_at(location);
                 e.token(form);
                 e.take_trailing_comments_before_keyword_at(location, "normalized");
@@ -404,6 +403,10 @@ fn emit_sql_syntax_call(e: &mut EventEmitter, n: &FuncCall) -> bool {
             e.space();
             e.token(TokenKind::NORMALIZED_KW);
             e.token(TokenKind::R_PAREN);
+            // The other comments trailing the form were written after NORMALIZED.
+            if let Some((location, _)) = form {
+                e.take_trailing_comments_at(location);
+            }
         }
         // Stored as timezone(zone, timestamp), written `timestamp AT TIME ZONE zone`.
         ("timezone", [zone, timestamp]) => {

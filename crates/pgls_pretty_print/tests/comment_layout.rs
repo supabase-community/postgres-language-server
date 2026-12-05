@@ -551,6 +551,10 @@ fn a_comment_next_to_a_word_its_statement_prints_itself_stays_there() {
             &["nfkc", "-- x", "normalized"],
         ),
         (
+            "select 'foo' is nfkc normalized -- x\nas n",
+            &["normalized", ")", "-- x", "as"],
+        ),
+        (
             "begin isolation /* x */level serializable",
             &["isolation", "/* x */", "level"],
         ),
