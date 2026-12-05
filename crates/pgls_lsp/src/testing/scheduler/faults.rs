@@ -981,6 +981,9 @@ impl Driver {
                 eprintln!("{}", workspaces.faults().describe());
             }
             if let Some(world) = driver.world.try_lock() {
+                for line in &world.log {
+                    eprintln!("{line}");
+                }
                 let trace: Vec<_> = world
                     .trace
                     .iter()

@@ -422,6 +422,9 @@ struct World {
     requests: Vec<Option<Request>>,
     /// The choices so far, for the report of a failure.
     trace: Vec<Choice>,
+    /// The last steps of the core, for the report of a failure of [`faults`], at most
+    /// [`World::LOG_MAX`].
+    log: VecDeque<String>,
 }
 
 impl World {
@@ -447,6 +450,7 @@ impl World {
             probed: false,
             requests: Vec::new(),
             trace: Vec::new(),
+            log: VecDeque::new(),
         }
     }
 
@@ -513,6 +517,38 @@ impl World {
         (self.without_database, self.probed).hash(&mut state);
         (&self.client, &self.handled_opens).hash(&mut state);
         state.finish()
+    }
+
+    /// The steps that [`World::log`] keeps.
+    const LOG_MAX: usize = 400;
+
+    /// `event` in a line of [`World::log`].
+    fn describe(event: &Event, workspaces: &Workspaces) -> String {
+        let doc = |uri: &Uri| workspaces.doc(uri);
+        match event {
+            Event::DidOpen { uri, version, .. } => format!("open {} at {version}", doc(uri)),
+            Event::DidChange { uri, version, .. } => format!("change {} to {version}", doc(uri)),
+            Event::DidSave { uri } => format!("save {}", doc(uri)),
+            Event::DidClose { uri } => format!("close {}", doc(uri)),
+            Event::Timer => "timer".to_string(),
+            Event::Refresh => "refresh".to_string(),
+            Event::Analysed {
+                slot,
+                run,
+                diagnostics,
+            } => format!(
+                "run {run} in slot {slot} found {:?}",
+                diagnostics.as_ref().map(Vec::len)
+            ),
+            Event::Sent => "sent".to_string(),
+            Event::Probed {
+                reachable,
+                retry_after,
+            } => format!("probed reachable {reachable} retry {retry_after:?}"),
+            Event::AnsweredWithoutDatabase { uri } => {
+                format!("answered without the database {}", doc(uri))
+            }
+        }
     }
 
     /// The choices of the server, in a fixed order.
@@ -787,6 +823,10 @@ impl World {
     /// Steps the core with `event`, with the writes of the simulated workspace and the live one,
     /// and does its effects as the session's task would start them.
     fn step(&mut self, event: Event, workspaces: &mut Workspaces) {
+        let logged = workspaces
+            .faults
+            .is_some()
+            .then(|| Self::describe(&event, workspaces));
         let mut effects = Vec::new();
         let (workspace, written) = (&mut self.workspace, &mut self.written);
         let write = |write: Write| {
@@ -804,6 +844,26 @@ impl World {
             generation
         };
         self.core.step(self.now, event, write, &mut effects);
+        if let Some(logged) = logged {
+            let effects: Vec<String> = effects
+                .iter()
+                .map(|effect| match effect {
+                    Effect::Analyse(analyse) => {
+                        format!("run {} of {}", analyse.run, workspaces.doc(&analyse.uri))
+                    }
+                    Effect::Send { uri, version, .. } => {
+                        format!("send {version:?} of {}", workspaces.doc(uri))
+                    }
+                    Effect::Probe { uri } => format!("probe {}", workspaces.doc(uri)),
+                    Effect::RefreshEditorFeatures => "refresh features".to_string(),
+                })
+                .collect();
+            if self.log.len() == Self::LOG_MAX {
+                self.log.pop_front();
+            }
+            self.log
+                .push_back(format!("{:?}: {logged} -> {effects:?}", self.now));
+        }
         for effect in effects {
             match effect {
                 Effect::Analyse(analyse) => self.runs.push((analyse, None)),
