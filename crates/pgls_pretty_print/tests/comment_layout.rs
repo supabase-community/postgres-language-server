@@ -547,6 +547,108 @@ fn assert_comment_tokens(sql: &str, expected: &[&str]) {
     }
 }
 
+/// An option is a `DefElem` that its statement prints itself, without `emit_node`, and so is a role
+/// in GRANTED BY or ALTER ROLE. The comments attached to it were never emitted, and the statement
+/// was refused.
+#[test]
+fn a_comment_next_to_an_option_stays_next_to_it() {
+    for (sql, expected) in [
+        (
+            "vacuum (verbose -- why\n) t",
+            &["verbose", "-- why", ")"][..],
+        ),
+        ("vacuum (\n-- why\nverbose) t", &["(", "-- why", "verbose"]),
+        (
+            "explain (analyze -- why\n) select 1",
+            &["analyze", "-- why", ")"],
+        ),
+        (
+            "reindex (verbose -- why\n) table t",
+            &["verbose", "-- why", ")"],
+        ),
+        ("cluster (verbose -- why\n) t", &["verbose", "-- why", ")"]),
+        (
+            "copy t to stdout (header /* why */)",
+            &["header", "/* why */", ")"],
+        ),
+        (
+            "create function f() returns int as $$ select 1 $$ -- why\nlanguage sql",
+            &["$$ select 1 $$", "-- why", ";"],
+        ),
+        (
+            "create function f() returns int language -- why\nsql as $$ select 1 $$",
+            &["sql", "-- why", "as"],
+        ),
+        (
+            "create or replace function f()\nreturns table (\n a int\n)\nstable\n-- why\n\
+             set search_path = ''\nas $$ select 1 $$ language sql",
+            &["stable", "-- why", "set"],
+        ),
+        (
+            "alter function f() -- why\nstable",
+            &[")", "-- why", "stable"],
+        ),
+        (
+            "create operator === (\n-- why\nleftarg = int, rightarg = int, function = f)",
+            &["(", "-- why", "leftarg"],
+        ),
+        (
+            "alter operator === (int, int) set (\n-- why\nrestrict = none)",
+            &["(", "-- why", "restrict"],
+        ),
+        (
+            "grant r to u with admin -- why\ntrue",
+            &["option", "-- why", ";"],
+        ),
+        ("create role r -- why\nlogin", &["r", "-- why", "login"]),
+        ("alter role r -- why\nlogin", &["r", "-- why", "login"]),
+        ("grant r to u granted by g -- why\n", &["g", "-- why", ";"]),
+        (
+            "revoke r from u granted by /* why */ g",
+            &["by", "/* why */", "g"],
+        ),
+        (
+            "create table t (a int generated always as identity (-- why\nincrement by 2))",
+            &["(", "-- why", "increment"],
+        ),
+        (
+            "create server s foreign data wrapper w options (host 'h' -- why\n)",
+            &["'h'", "-- why", ")"],
+        ),
+        (
+            "create foreign data wrapper w -- why\nhandler h",
+            &["w", "-- why", "handler"],
+        ),
+        (
+            "start transaction -- why\nread only",
+            &["transaction", "-- why", "read"],
+        ),
+        (
+            "do language plpgsql -- why\n$$ begin end $$",
+            &["plpgsql", "-- why", "$$ begin end $$"],
+        ),
+        (
+            "alter extension e update -- why\nto '2'",
+            &["update", "-- why", "to"],
+        ),
+        (
+            "alter default privileges -- why\nin schema s grant select on tables to u",
+            &["privileges", "-- why", "in"],
+        ),
+        (
+            "create event trigger e on ddl_command_start when -- why\ntag in ('x') \
+             execute function f()",
+            &["when", "-- why", "tag"],
+        ),
+        (
+            "drop database d with (-- why\nforce)",
+            &["(", "-- why", "force"],
+        ),
+    ] {
+        assert_comment_tokens(sql, expected);
+    }
+}
+
 #[test]
 fn consecutive_comments_stay_in_order_before_case_keywords() {
     for (comments, first, second) in [
