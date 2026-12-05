@@ -329,7 +329,7 @@ jobs:
           - { target: lexer_vs_scan, seconds: 120 }
           - { target: lsp_messages, seconds: 180, cmin: -use_counters=0 -max_len=4096 -timeout=30 }
           - { target: lsp_sessions, seconds: 240, cmin: -use_counters=0 -len_control=0 -max_len=4096 -timeout=30 }
-          - { target: lsp_steps, seconds: 420, cmin: -max_len=4096 -timeout=30 }
+          - { target: lsp_steps, seconds: 420, cmin: -max_len=1024 -timeout=30 }
     steps:
       - uses: actions/checkout@v4
         with:

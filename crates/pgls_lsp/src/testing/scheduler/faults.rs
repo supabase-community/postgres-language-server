@@ -966,12 +966,13 @@ impl Walk {
         self.settle();
     }
 
-    /// The documents, the choices and the choices between settles of the walk of a fuzz input,
-    /// see [`Walk::run_input`]. Each choice reads one or two bytes, so the longest inputs of the
-    /// fuzz target end before the steps.
-    const INPUT_DOCUMENTS: usize = 6;
-    const INPUT_STEPS_MAX: usize = 4_096;
-    const INPUT_SETTLE_EVERY: usize = 512;
+    /// The documents and the choices of the walk of a fuzz input, see [`Walk::run_input`], with
+    /// one settle at the end. The fuzzer's coverage comes from the orders of short walks, and the
+    /// seeds' sweeps walk long ones: with 256 choices on 4 documents, one in each folder, the
+    /// target runs about 40 inputs a second, and grew its coverage fastest in the same time of
+    /// the sizes measured (64, 128, 256 and 4,096 choices).
+    const INPUT_DOCUMENTS: usize = 4;
+    const INPUT_STEPS_MAX: usize = 256;
 
     /// Runs the walk whose choices `bytes` make, for the `lsp_steps` fuzz target. A failure
     /// panics, which the input alone reproduces.
@@ -980,8 +981,7 @@ impl Walk {
             bytes: bytes.to_vec(),
             at: 0,
         };
-        Self::new(Self::INPUT_DOCUMENTS, picker)
-            .run(Self::INPUT_STEPS_MAX, Self::INPUT_SETTLE_EVERY);
+        Self::new(Self::INPUT_DOCUMENTS, picker).run(Self::INPUT_STEPS_MAX, usize::MAX);
     }
 
     /// Runs the walk of `seed`, and reports the seed and the last choices if it fails.

@@ -107,12 +107,12 @@ corpus:
 # lsp_sessions reads an editor session from its input, not SQL, and runs a few sessions a second, so it starts from its own corpus and new random sessions (fuzz/seeds/lsp_sessions), with inputs of any length.
 # Its coverage is the edges only: how often the server's threads run a piece of code depends on the timing, so the hit counts would keep adding inputs to its corpus.
 # lsp_messages runs a few hundred inputs a second, so it starts from a sample of the SQL seeds (fuzz/seeds/lsp_messages): all of them took its whole nightly time to replay.
-# lsp_steps reads the choices of the seeded simulation's walk from its input, one or two bytes each, so it also starts from long random inputs (fuzz/seeds/lsp_steps). A choice takes about a millisecond, so libFuzzer's length control keeps most inputs short.
+# lsp_steps reads the choices of the seeded simulation's walk from its input, one or two bytes each, so it also starts from random inputs (fuzz/seeds/lsp_steps). Its walk ends after 256 choices, about 700 bytes, so its inputs are at most 1024 bytes.
 fuzz target seconds="300" *args:
 	cp Cargo.lock fuzz/Cargo.lock
 	env -u CC -u RUSTFLAGS cargo run --manifest-path fuzz/Cargo.toml --example seeds -- target/tmp/corpus
 	mkdir -p fuzz/corpus/{{target}}
-	cargo fuzz run --fuzz-dir fuzz -s none -a --target "$(rustc -vV | sed -n 's/^host: //p')" {{target}} fuzz/corpus/{{target}} {{ if target == "lsp_sessions" { "fuzz/seeds/lsp_sessions -- -len_control=0 -use_counters=0" } else if target == "lsp_steps" { "fuzz/seeds/lsp_steps --" } else if target == "lsp_messages" { "fuzz/seeds/lsp_messages --" } else { "fuzz/seeds/inputs crates/pgls_statement_splitter/tests/data --" } }} $(test -f fuzz/seeds/{{target}}.dict && echo -dict=fuzz/seeds/{{target}}.dict) -max_len=4096 -timeout=30 -max_total_time={{seconds}} {{args}}
+	cargo fuzz run --fuzz-dir fuzz -s none -a --target "$(rustc -vV | sed -n 's/^host: //p')" {{target}} fuzz/corpus/{{target}} {{ if target == "lsp_sessions" { "fuzz/seeds/lsp_sessions -- -len_control=0 -use_counters=0" } else if target == "lsp_steps" { "fuzz/seeds/lsp_steps --" } else if target == "lsp_messages" { "fuzz/seeds/lsp_messages --" } else { "fuzz/seeds/inputs crates/pgls_statement_splitter/tests/data --" } }} $(test -f fuzz/seeds/{{target}}.dict && echo -dict=fuzz/seeds/{{target}}.dict) -max_len={{ if target == "lsp_steps" { "1024" } else { "4096" } }} -timeout=30 -max_total_time={{seconds}} {{args}}
 
 # Alias for `cargo clippy`, it runs clippy on the whole codebase
 lint:
