@@ -146,6 +146,8 @@ pub type RequireOperatorSchema =
     <lint::style::require_operator_schema::RequireOperatorSchema as crate::LinterRule>::Options;
 pub type RequireRelationSchema =
     <lint::style::require_relation_schema::RequireRelationSchema as crate::LinterRule>::Options;
+pub type RequireReturn =
+    <lint::correctness::require_return::RequireReturn as crate::LinterRule>::Options;
 pub type RequireSeparateConstraintValidation = < lint :: safety :: require_separate_constraint_validation :: RequireSeparateConstraintValidation as crate :: LinterRule > :: Options ;
 pub type RequireStatementTimeout = < lint :: safety :: require_statement_timeout :: RequireStatementTimeout as crate :: LinterRule > :: Options ;
 pub type RequireTableSchema =

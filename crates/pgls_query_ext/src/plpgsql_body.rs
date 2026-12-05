@@ -279,6 +279,22 @@ impl<'a> PlpgsqlBody<'a> {
             .then(|| self.to_statement(token.range))
     }
 
+    /// The range in the statement of the `END` of the body's block, where control reaches the end
+    /// of the function: the last `END` of the body, which only a label, a `;` and comments can
+    /// follow ([`pl_function`]). `None` if the body has none.
+    ///
+    /// Takes O(tokens after the `END`).
+    ///
+    /// [`pl_function`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L374
+    pub fn end(&self) -> Option<TextRange> {
+        let token = self
+            .tokens
+            .iter()
+            .rev()
+            .find(|token| token.kind == Token::EndP)?;
+        Some(self.to_statement(token.range))
+    }
+
     /// The expression whose query is `query`, on line `lineno` or after it, see [`Self::find`].
     /// `None` if there is none, or the line is not in the body. Its kind is
     /// [`EmbeddedKind::PlpgsqlExpression`]: a query alone doesn't tell whether it is a statement.
@@ -1225,6 +1241,30 @@ end'";
         let sql =
             "create function f() returns int language plpgsql as $body$ begin return 1; end $body$";
         assert_eq!(expressions(sql), [("SELECT 1".into(), "1".into())]);
+    }
+
+    #[test]
+    fn finds_the_end_of_the_block() {
+        // The `END` and what follows it.
+        for (sql, end) in [
+            (
+                "create function f() returns int language plpgsql as $$ begin if true then null; end if; end $$",
+                "end $$",
+            ),
+            (
+                "create function f() returns int language plpgsql as $$ <<b>> begin null; END b; -- end\n $$",
+                "END b; -- end\n $$",
+            ),
+            (
+                "do 'begin raise notice ''end''; end; /* end */'",
+                "end; /* end */'",
+            ),
+        ] {
+            let (body, _) = parse(sql);
+            let range = body.end().unwrap();
+            assert_eq!(&sql[range], &end[..3], "{sql}");
+            assert_eq!(&sql[usize::from(range.start())..], end, "{sql}");
+        }
     }
 
     #[test]

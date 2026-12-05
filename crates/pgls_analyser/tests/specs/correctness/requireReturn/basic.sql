@@ -1,0 +1,2 @@
+-- expect_only_lint/requireReturn
+-- select 1;
