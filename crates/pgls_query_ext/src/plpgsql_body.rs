@@ -26,8 +26,8 @@
 use pgls_query::Identifier;
 use pgls_query::NodeEnum;
 use pgls_query::protobuf::{
-    DefElem, PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, Token, p_lpg_sql_datum,
-    p_lpg_sql_stmt::Node,
+    CreateFunctionStmt, DefElem, PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, Token,
+    p_lpg_sql_datum, p_lpg_sql_stmt::Node,
 };
 use pgls_text_size::{TextRange, TextSize};
 
@@ -349,6 +349,39 @@ impl<'a> PlpgsqlBody<'a> {
             self.tokens.get(start)?.range.start(),
             self.tokens.get(end)?.range.end(),
         )))
+    }
+
+    /// Where each parameter of `create_fn`, the statement of this body, is declared by its name
+    /// in the statement, in the order of [`CreateFunctionStmt::parameters`], which is the order
+    /// of the first datums of the function ([`plpgsql_compile_callback`]). `None` for a
+    /// parameter without a name. A parameter's location is that of its first token, its mode or
+    /// its name, so the name is one of its first two tokens.
+    ///
+    /// Takes O(statement): it scans the statement again.
+    ///
+    /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L262
+    pub fn parameter_names(&self, create_fn: &CreateFunctionStmt) -> Vec<Option<TextRange>> {
+        let tokens = tokens(self.sql).unwrap_or_default();
+        create_fn
+            .parameters
+            .iter()
+            .map(|param| {
+                let Some(NodeEnum::FunctionParameter(param)) = &param.node else {
+                    return None;
+                };
+                let location = TextSize::try_from(usize::try_from(param.location).ok()?).ok()?;
+                let first = tokens.partition_point(|token| {
+                    token.range().is_some_and(|range| range.start() < location)
+                });
+                let candidates = tokens.get(first..)?.iter().take(2);
+                candidates
+                    .filter_map(|token| Some((token.range()?, token.text(self.sql)?)))
+                    .find(|(_, text)| {
+                        !param.name.is_empty() && Identifier::new(text).name() == param.name
+                    })
+                    .map(|(range, _)| range)
+            })
+            .collect()
     }
 
     /// Where the statements, expressions and variables of `function`, the parse tree of this
@@ -1320,6 +1353,26 @@ end $$";
                 ("for j in 1..ä loop", &["1", "ä"]),
                 ("-", &[]),
             ])
+        );
+    }
+
+    #[test]
+    fn locates_parameter_names() {
+        let sql = "create function f(a int, out \"B\" text, int, inout /* c */ c int default 1, d variadic int[])
+returns record language plpgsql as $$ begin end $$";
+        let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let body = PlpgsqlBody::of(&ast, sql).expect("a PL/pgSQL body");
+        let pgls_query::NodeEnum::CreateFunctionStmt(create_fn) = &ast else {
+            panic!("{ast:?}");
+        };
+        let names: Vec<_> = body
+            .parameter_names(create_fn)
+            .into_iter()
+            .map(|range| range.map(|range| &sql[range]))
+            .collect();
+        assert_eq!(
+            names,
+            [Some("a"), Some("\"B\""), None, Some("c"), Some("d")]
         );
     }
 

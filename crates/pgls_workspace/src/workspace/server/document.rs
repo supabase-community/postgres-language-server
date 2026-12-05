@@ -7,6 +7,7 @@ use pgls_pretty_print::Terminator;
 use pgls_query_ext::{
     diagnostics::SyntaxDiagnostic,
     function_body::{EmbeddedKind, OffsetMap},
+    plpgsql_body::PlpgsqlBody,
 };
 use pgls_statement_splitter::{SplitResult, TextChange};
 use pgls_suppressions::Suppressions;
@@ -698,6 +699,44 @@ impl Document {
     /// The tree-sitter tree of `stmt`.
     pub(crate) fn tree(&self, stmt: &DocumentStatement) -> Arc<tree_sitter::Tree> {
         self.cache.tree(&stmt.id, self.generation)
+    }
+
+    /// Where the variables of the PL/pgSQL function that the top-level statement `stmt` creates
+    /// are declared in the document, by the index of their datum: the parameters by their name
+    /// in the signature, the variables that the body declares by their name in the body. `None`
+    /// for a variable that isn't found, like `found`, and if `stmt` doesn't create a PL/pgSQL
+    /// function or its body doesn't compile.
+    ///
+    /// Cost: O(statement), to scan it and locate the statements of the body, see
+    /// [`PlpgsqlBody::locate`].
+    pub(crate) fn plpgsql_declarations(
+        &self,
+        stmt: &DocumentStatement,
+    ) -> Option<Vec<Option<TextRange>>> {
+        let Some(Ok(Some(function))) = self.cache.plpgsql_parse(&stmt.id, self.generation) else {
+            return None;
+        };
+        let parsed = self.parse(stmt);
+        let ast = parsed.as_ref().as_ref().ok()?;
+        let pgls_query::NodeEnum::CreateFunctionStmt(create_fn) = ast.as_ref() else {
+            return None;
+        };
+        let body = PlpgsqlBody::of(ast, self.sql(stmt))?;
+        // The parameters are the first datums.
+        let parameters = body.parameter_names(create_fn);
+        let variables = body.locate(&function).variables;
+        let declarations = variables
+            .iter()
+            .enumerate()
+            .map(|(dno, variable)| {
+                let name = match parameters.get(dno) {
+                    Some(parameter) => *parameter,
+                    None => variable.name,
+                };
+                name.map(|name| stmt.document_range(name))
+            })
+            .collect();
+        Some(declarations)
     }
 
     /// The SQL function whose body `id` is a statement of. Its parameters are in scope there.
