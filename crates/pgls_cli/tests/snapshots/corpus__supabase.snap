@@ -32,17 +32,17 @@ check:
   lint/preferIdentity: 8
   lint/preferRobustStmts: 70
   lint/renamingObject: 1
-  lint/requireColumnQualifier: 58
+  lint/requireColumnQualifier: 104
   lint/requireConcurrentIndexCreation: 6
   lint/requireConcurrentIndexDeletion: 3
-  lint/requireFunctionSchema: 212
+  lint/requireFunctionSchema: 293
   lint/requireIdleInTransactionTimeout: 46
-  lint/requireOperatorSchema: 222
-  lint/requireRelationSchema: 16
+  lint/requireOperatorSchema: 385
+  lint/requireRelationSchema: 33
   lint/requireSeparateConstraintValidation: 1
   lint/requireStatementTimeout: 46
   lint/requireTableSchema: 80
-  lint/requireTypeSchema: 484
+  lint/requireTypeSchema: 531
   lint/runningStatementWhileHoldingAccessExclusive: 56
   lint/transactionNesting: 12
 format:
