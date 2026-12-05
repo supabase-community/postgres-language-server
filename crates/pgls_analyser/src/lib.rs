@@ -21,12 +21,12 @@ mod registry;
 mod transaction_block;
 
 // Re-export linter-specific types
-pub use linter_context::{FileKind, LinterRuleContext, StatementContext};
+pub use linter_context::{FileKind, LinterRuleContext, PlpgsqlFunctionContext, StatementContext};
 pub use linter_options::{LinterOptions, LinterRules, RuleOptions};
 pub use linter_registry::{
     LinterRegistryRuleParams, LinterRuleRegistry, LinterRuleRegistryBuilder,
 };
-pub use linter_rule::{LinterDiagnostic, LinterRule, RuleFix};
+pub use linter_rule::{LinterDiagnostic, LinterRule, RuleFix, RuleScope};
 pub use pgls_walk::{
     AnalysableStatement, AnalysedFileContext, Direction, ResolveOptions, STOP_CHECK_INTERVAL, Unit,
     UnparsableStatement, Walk, WalkParams, WalkState, is_plain_query, walk_statements,
@@ -202,6 +202,9 @@ impl<'a> Analyser<'a> {
             })
             .collect();
         let collect_lookups = rules.iter().any(|rule| rule.reads_lookups);
+        let function_rules = rules
+            .iter()
+            .any(|rule| rule.scope == RuleScope::PlpgsqlFunction);
         if self.rule_timings {
             result.rule_timings = rules
                 .iter()
@@ -258,7 +261,20 @@ impl<'a> Analyser<'a> {
                 && !stmt.has_unknown_values
                 && validated;
 
-            let statement = StatementContext::new(stmt, collect_lookups);
+            // The rules over whole PL/pgSQL functions run once per function, on the statement
+            // that creates it.
+            let plpgsql = (function_rules && stmt.function.is_none())
+                .then(|| stmt.plpgsql_function())
+                .flatten();
+            let statement =
+                StatementContext::new(stmt, collect_lookups).with_plpgsql(plpgsql.as_deref());
+            // The pragmas of plpgsql_check in a PL/pgSQL body are calls of its function, like
+            // `PERFORM plpgsql_check_pragma('disable:check')`, which no rule reports.
+            let is_pragma = stmt
+                .function
+                .as_ref()
+                .is_some_and(|function| function.plpgsql.is_some())
+                && matches!(root, pgls_query::NodeEnum::SelectStmt(select) if select.is_plpgsql_check_pragma(true));
             let mut reported_database_error = false;
 
             let rule_params = LinterRegistryRuleParams {
@@ -269,6 +285,11 @@ impl<'a> Analyser<'a> {
             };
             for (index, rule) in rules.iter().enumerate() {
                 if rule.group == TYPECHECK_GROUP && !typecheck_statement {
+                    continue;
+                }
+                if is_pragma
+                    || (rule.scope == RuleScope::PlpgsqlFunction && statement.plpgsql().is_none())
+                {
                     continue;
                 }
                 let started = self.rule_timings.then(Instant::now);
@@ -579,6 +600,49 @@ mod tests {
         ));
         assert!(marked("update users set name = 'a', name = 'b'"));
         assert!(!marked("update users set name = 'a', id = 1"));
+    }
+
+    /// The pragmas of plpgsql_check in a PL/pgSQL body are calls of its function, which no rule
+    /// reports, even where the extension isn't installed or the call isn't schema-qualified.
+    #[test]
+    fn plpgsql_check_pragmas_are_not_reported() {
+        let rule_filter = RuleFilter::Rule("style", "requireFunctionSchema");
+        let options = LinterOptions::default();
+        let analyser = Analyser::new(crate::AnalyserConfig {
+            options: &options,
+            filter: AnalysisFilter {
+                enabled_rules: Some(slice::from_ref(&rule_filter)),
+                ..Default::default()
+            },
+        });
+        let create = "create function f() returns void language plpgsql as $$
+            begin perform plpgsql_check_pragma('disable:check'); end $$";
+        let function = pgls_query::parse_plpgsql(create)
+            .unwrap()
+            .into_functions()
+            .remove(0);
+        let create = pgls_query::parse(create).unwrap().into_root().unwrap();
+        let (_, scope) = pgls_resolve::FunctionContext::plpgsql(&create, &function)
+            .unwrap()
+            .remove(0);
+        let reported = |function: Option<pgls_resolve::FunctionContext>| {
+            // The query that PL/pgSQL makes of the `PERFORM`.
+            let sql = "SELECT plpgsql_check_pragma('disable:check')";
+            let root = pgls_query::parse(sql).unwrap().into_root().unwrap();
+            let range = TextRange::new(0.into(), u32::try_from(sql.len()).unwrap().into());
+            let stmt = AnalysableStatement::new(root, range)
+                .with_sql(sql)
+                .with_function(function);
+            analyser
+                .analyse(crate::AnalyserParams {
+                    stmts: vec![stmt],
+                    ..Default::default()
+                })
+                .diagnostics
+                .len()
+        };
+        assert_eq!(reported(None), 1);
+        assert_eq!(reported(Some(scope)), 0);
     }
 
     #[ignore]

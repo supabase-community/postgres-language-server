@@ -710,6 +710,19 @@ impl Document {
         pgls_resolve::FunctionContext::from_create_function(create_fn)
     }
 
+    /// The parse tree of the PL/pgSQL function that the statement `id` creates, from the cache.
+    /// `None` for other statements, and where libpg_query can't parse the body, also only for
+    /// lack of a catalog.
+    pub(crate) fn plpgsql_function(
+        &self,
+        id: &StatementId,
+    ) -> Option<Arc<pgls_query::protobuf::PLpgSqlFunction>> {
+        self.cache
+            .plpgsql_parse(id, self.generation)?
+            .ok()
+            .flatten()
+    }
+
     /// What the walk takes of `stmt`: the statement if it parses, its syntax error, and the
     /// statement again if it is a top-level statement that doesn't parse. Nothing of a statement
     /// of a PL/pgSQL body, see [`DocumentStatement::is_plpgsql`].
@@ -726,9 +739,13 @@ impl Document {
         } = stmt;
         let maybe_node = self.cache.parse(&id, self.generation);
 
+        let mut plpgsql = None;
         let (ast_option, syntax_error) = match &*maybe_node {
             Ok(node) => {
                 let plpgsql_result = self.cache.plpgsql_parse(&id, self.generation);
+                if let Some(Ok(function)) = &plpgsql_result {
+                    plpgsql.clone_from(function);
+                }
                 if let Some(Err(diag)) = plpgsql_result {
                     // offset the pgpsql diagnostic from the parent statement start
                     let span = diag.location().span.map(|sp| sp + range.start());
@@ -774,6 +791,7 @@ impl Document {
                     ..AnalysableStatement::new(root, range).with_sql(id.content())
                 }
                 .with_function(function)
+                .with_plpgsql(plpgsql)
                 .with_identifier_parameters(conversion.has_identifier_parameters)
                 // psql fills in the string of a `:'name'` when it runs the statement.
                 // Two arguments of a template that got the same placeholder are one parameter.

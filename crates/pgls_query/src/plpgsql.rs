@@ -271,6 +271,29 @@ impl PLpgSqlStmt {
         }
     }
 
+    /// Whether the statement is a `PERFORM` of a pragma of the plpgsql_check extension, like
+    /// `PERFORM plpgsql_check_pragma('disable:check')` or `PERFORM 'PRAGMA:disable:check'`, see
+    /// [`SelectStmt::is_plpgsql_check_pragma`](crate::protobuf::SelectStmt::is_plpgsql_check_pragma).
+    ///
+    /// Cost: parsing the query of a `PERFORM`.
+    pub fn is_plpgsql_check_pragma(&self) -> bool {
+        let Some(Node::StmtPerform(perform)) = &self.node else {
+            return false;
+        };
+        let Some(query) = perform.expr.as_ref().map(|expr| expr.query.as_str()) else {
+            return false;
+        };
+        // A pragma is a short call or string, so most queries are told apart without a parse.
+        let lower = query.to_ascii_lowercase();
+        if !lower.contains("pragma") {
+            return false;
+        }
+        matches!(
+            crate::parse(query).ok().and_then(|parsed| parsed.into_root()),
+            Some(crate::NodeEnum::SelectStmt(select)) if select.is_plpgsql_check_pragma(true)
+        )
+    }
+
     /// The expression whose value is the SQL statement that this statement runs, if it runs
     /// dynamic SQL: `EXECUTE`, `FOR ... IN EXECUTE`, `RETURN QUERY EXECUTE` and
     /// `OPEN ... FOR EXECUTE`.
@@ -774,5 +797,27 @@ mod tests {
             let err = parse_plpgsql(input).expect_err(input);
             assert!(err.is_false_positive_without_catalog(), "{input}: {err}");
         }
+    }
+
+    #[test]
+    fn performs_of_plpgsql_check_pragmas() {
+        let function = parse_plpgsql(
+            "create function f() returns void language plpgsql as $$
+            begin
+                perform plpgsql_check_pragma('disable:check');
+                perform 'PRAGMA:enable:check';
+                perform 'pragmatic';
+                perform pg_sleep(1);
+                raise notice 'pragma:x';
+            end $$",
+        )
+        .unwrap()
+        .into_functions()
+        .remove(0);
+        let pragmas: Vec<bool> = function
+            .statements()
+            .map(PLpgSqlStmt::is_plpgsql_check_pragma)
+            .collect();
+        assert_eq!(pragmas, [true, true, false, false, false, false]);
     }
 }

@@ -201,16 +201,11 @@ impl<'a> PlpgsqlBody<'a> {
                 string_body(create_fn, &tokens(sql)?, sql)?
             }
             NodeEnum::DoStmt(do_stmt) => {
-                let option = |name: &str| {
-                    DefElem::find(&do_stmt.args, name)
-                        .and_then(|option| option.arg.as_deref()?.string_value())
-                };
-                // `DO` defaults to PL/pgSQL. Like `CREATE FUNCTION`, Postgres looks the name up
-                // as the grammar left it.
-                if option("language").is_some_and(|language| language != "plpgsql") {
+                if Language::of_do(do_stmt) != Language::PlPgSql {
                     return None;
                 }
-                let value = option("as")?;
+                let value = DefElem::find(&do_stmt.args, "as")
+                    .and_then(|option| option.arg.as_deref()?.string_value())?;
                 // The language can be a string constant too, which can't be the body.
                 let tokens = tokens(sql)?;
                 (0..tokens.len()).find_map(|i| StringBody::at(value, &tokens, i, sql))?
@@ -249,6 +244,11 @@ impl<'a> PlpgsqlBody<'a> {
             tokens,
             line_starts,
         })
+    }
+
+    /// Where the string constant of the body is in the statement.
+    pub fn range(&self) -> TextRange {
+        self.range
     }
 
     /// The value of the body, which PL/pgSQL compiles and whose offsets [`Self::to_statement`]
