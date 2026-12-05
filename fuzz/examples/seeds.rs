@@ -23,7 +23,7 @@ use std::{
 
 use pgls_lsp::testing::simulation::Session;
 use pgls_postgres_regress::Variant;
-use pgls_query::{NodeEnum, protobuf::DefElem};
+use pgls_query_ext::function_body::Language;
 use pgls_text_size::TextRange;
 use pgls_tokenizer::Keyword;
 
@@ -246,24 +246,11 @@ impl PlpgsqlSeeds {
     /// The body of `sql` if it is a `CREATE FUNCTION` or a `DO` statement in PL/pgSQL, the
     /// language of a `DO` block without `LANGUAGE`.
     fn body(sql: &str) -> Option<String> {
-        let (language, body) = match pgls_query::parse(sql).ok()?.into_root()? {
-            NodeEnum::CreateFunctionStmt(create_fn) => (
-                create_fn.option_value("language").map(str::to_owned),
-                create_fn.option_value("as")?.to_owned(),
-            ),
-            NodeEnum::DoStmt(stmt) => {
-                let value = |name| {
-                    let arg = DefElem::find(&stmt.args, name)?.arg.as_deref()?;
-                    arg.string_value().map(str::to_owned)
-                };
-                (
-                    Some(value("language").unwrap_or_else(|| "plpgsql".to_owned())),
-                    value("as")?,
-                )
-            }
-            _ => return None,
-        };
-        (language.as_deref() == Some("plpgsql")).then_some(body)
+        let statement = pgls_query::parse(sql).ok()?.into_root()?;
+        if Language::of_statement(&statement) != Some(Language::PlPgSql) {
+            return None;
+        }
+        statement.string_body().map(str::to_owned)
     }
 }
 

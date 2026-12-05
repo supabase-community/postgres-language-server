@@ -3,10 +3,10 @@
 //! parser nor the walks over its tree panic (AddressSanitizer covers the C code), and on a body
 //! that parses:
 //!
-//! - `statements()` and `expressions()` visit at most `NODES_MAX` nodes, and the
-//!   `dynamic_query()` of a statement is one of its `expressions()`;
-//! - every statement and variable is on a line of the body, counted from the line of the opening
-//!   tag, or on line 0 if PL/pgSQL added it;
+//! - `statements()` and `expressions()` visit at most `NODES_MAX` nodes;
+//! - the tree fits the body (`PLpgSqlFunction::tree_problem`): every statement and variable is on
+//!   a line of the body, no expression is empty, and the `dynamic_query()` of a statement is one
+//!   of its `expressions()`;
 //! - the body still parses, with its statements on the same lines, after a space is added at the
 //!   end of a line picked from its bytes.
 //!
@@ -16,7 +16,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use pgls_fuzz::{Skip, Skips};
-use pgls_query::protobuf::PLpgSqlFunction;
+use pgls_query::protobuf::{PLpgSqlFunction, PLpgSqlStmt};
 
 /// Longer inputs mostly cost time; PL/pgSQL's grammar is local.
 const INPUT_LEN_MAX: usize = 3000;
@@ -122,34 +122,12 @@ impl Body<'_> {
             nodes <= NODES_MAX,
             "plpgsql_parse: the {wrapper:?} has more than {NODES_MAX} statements and expressions\ninput: {text:?}"
         );
-        // The opening tag is on line 1.
-        let lines = text.matches('\n').count() + 1;
-        let on_a_line = |lineno: i32| usize::try_from(lineno).is_ok_and(|lineno| lineno <= lines);
-        for datum in &function.datums {
-            let lineno = datum.lineno();
-            assert!(
-                lineno.is_none_or(on_a_line),
-                "plpgsql_parse: a variable of the {wrapper:?} is on line {lineno:?} of {lines}\n{datum:?}\ninput: {text:?}"
+        if let Some(problem) = function.tree_problem(text) {
+            panic!(
+                "plpgsql_parse: the tree of the {wrapper:?} doesn't fit its body: {problem}\ninput: {text:?}"
             );
         }
-        let mut statement_lines = Vec::new();
-        for stmt in function.statements() {
-            if let Some(dynamic) = stmt.dynamic_query() {
-                assert!(
-                    stmt.expressions()
-                        .iter()
-                        .any(|expr| std::ptr::eq(*expr, dynamic)),
-                    "plpgsql_parse: the dynamic query of a statement of the {wrapper:?} isn't one of its expressions\n{stmt:?}\ninput: {text:?}"
-                );
-            }
-            let lineno = stmt.lineno();
-            assert!(
-                on_a_line(lineno),
-                "plpgsql_parse: a statement of the {wrapper:?} is on line {lineno} of {lines}\n{stmt:?}\ninput: {text:?}"
-            );
-            statement_lines.push(lineno);
-        }
-        statement_lines
+        function.statements().map(PLpgSqlStmt::lineno).collect()
     }
 }
 
