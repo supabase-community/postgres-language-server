@@ -342,10 +342,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let candidates = layout.proto.into_iter().collect::<Vec<_>>();
     maybe_generate_prost(&candidates, &src_dir, &out_dir)?;
 
+    write_builtin_types(&manifest_dir, &out_dir)?;
     if env::var_os("CARGO_FEATURE_TESTING").is_some() {
         write_grammar_tables(&manifest_dir, &out_dir)?;
     }
 
+    Ok(())
+}
+
+/// Writes the names of the types that libpg_query knows without a catalog, those of
+/// `pg_catalog`, sorted, from the table of `pg_query_pg_type.c` in the libpg_query submodule. A
+/// row is `{ BOOLOID, "bool", 1, true, ... },`.
+fn write_builtin_types(
+    manifest_dir: &Path,
+    out_dir: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let path = manifest_dir
+        .join("vendor/libpg_query/src/include/pg_query_pg_type.c")
+        .canonicalize()
+        .map_err(|error| {
+            format!(
+                "pg_query_pg_type.c not found ({error}). Run: git submodule update --init --recursive"
+            )
+        })?;
+    println!("cargo:rerun-if-changed={}", path.display());
+    let mut names = std::fs::read_to_string(&path)?
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("{ "))
+        .map(|row| {
+            row.split('"')
+                .nth(1)
+                .map(str::to_owned)
+                .ok_or_else(|| format!("unexpected pg_query_pg_type.c row: {row}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if names.is_empty() {
+        return Err("no types in pg_query_pg_type.c".into());
+    }
+    names.sort();
+    std::fs::write(out_dir.join("builtin_types.rs"), format!("&{names:?}\n"))?;
     Ok(())
 }
 
