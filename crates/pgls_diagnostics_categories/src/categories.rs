@@ -89,6 +89,7 @@ define_categories! {
     "lint/noImplicitAssignmentCast": "https://pg-language-server.com/latest/reference/rules/no-implicit-assignment-cast/",
     "lint/noUnreachableCode": "https://pg-language-server.com/latest/reference/rules/no-unreachable-code/",
     "lint/operatorTypeMismatch": "https://pg-language-server.com/latest/reference/rules/operator-type-mismatch/",
+    "lint/plpgsqlReturnTypeMismatch": "https://pg-language-server.com/latest/reference/rules/plpgsql-return-type-mismatch/",
     "lint/preferBigInt": "https://pg-language-server.com/latest/reference/rules/prefer-big-int/",
     "lint/preferIdentity": "https://pg-language-server.com/latest/reference/rules/prefer-identity/",
     "lint/preferJsonb": "https://pg-language-server.com/latest/reference/rules/prefer-jsonb/",

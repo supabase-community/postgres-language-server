@@ -1,4 +1,4 @@
-use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, RuleScope};
+use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, PlpgsqlTarget, RuleScope};
 use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_catalog::typing::{Decision, PlpgsqlConversion, Type, format_type, plpgsql_conversion};
 use pgls_console::markup;
@@ -17,8 +17,9 @@ declare_lint_rule! {
     /// rejects, which fail with `22P02 invalid_text_representation` when they run, for every
     /// value but `NULL`, like a `boolean`, a date or a `uuid` assigned to an `int`, a row or an
     /// array to a number or a `boolean`, and a number or a date to a row or an array. It checks
-    /// assignments (`x := value`), the defaults of variables, and the variables of `INTO` and of
-    /// a `FOR` loop over a query.
+    /// assignments (`x := value`), the defaults of variables, the variables of `INTO` and of a
+    /// `FOR` loop over a query, and the values that `RETURN` and `RETURN NEXT` return as a scalar
+    /// result.
     ///
     /// [`transformPLAssignStmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L2783
     /// [`get_cast_hashentry`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L7942
@@ -95,42 +96,50 @@ impl LinterRule for AssignmentTypeMismatch {
             return diagnostics;
         };
         let file_context = ctx.file_context();
-        let types = plpgsql.datum_types(file_context);
         for assignment in plpgsql.assignments(file_context) {
-            let Some(Type::Named(target)) = types.get(assignment.target).and_then(Option::as_ref)
-            else {
-                continue;
-            };
+            let target = &assignment.target_type;
             let Decision::Known(PlpgsqlConversion::Text { fails: true }) =
                 plpgsql_conversion(catalog, &assignment.source, target)
             else {
                 continue;
             };
-            let name = plpgsql
-                .function()
-                .datums
-                .get(assignment.target)
-                .and_then(|datum| datum.name());
-            let (Some(name), Some(target), Some(source)) = (
-                name,
+            let (Some(target), Some(source)) = (
                 format_type(catalog, &Type::Named(target.clone())),
                 format_type(catalog, &assignment.source),
             ) else {
                 continue;
             };
+            let title = match assignment.target {
+                PlpgsqlTarget::Variable(dno) => {
+                    let Some(name) = plpgsql
+                        .function()
+                        .datums
+                        .get(dno)
+                        .and_then(|datum| datum.name())
+                    else {
+                        continue;
+                    };
+                    markup! {
+                        "Variable "<Emphasis>{name}</Emphasis>" is of type "{target}" but the value is of type "{source}"."
+                    }
+                    .to_owned()
+                }
+                PlpgsqlTarget::Result => markup! {
+                    "The function returns "{target}" but the value is of type "{source}"."
+                }
+                .to_owned(),
+            };
             diagnostics.push(
                 LinterDiagnostic::new(
                     rule_category!(),
                     assignment.range,
-                    markup! {
-                        "Variable "<Emphasis>{name}</Emphasis>" is of type "{target}" but the value is of type "{source}"."
-                    },
+                    title,
                 )
                 .detail(
                     None,
                     format!("There is no assignment cast from {source} to {target}, so PL/pgSQL converts the value through its text, which {target} doesn't accept. It fails when it runs."),
                 )
-                .note("Convert the value explicitly, or change the type of the variable."),
+                .note("Convert the value explicitly, or change the type of the variable or of the result."),
             );
         }
         diagnostics

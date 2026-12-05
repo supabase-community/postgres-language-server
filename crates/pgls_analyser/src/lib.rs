@@ -22,8 +22,8 @@ mod transaction_block;
 
 // Re-export linter-specific types
 pub use linter_context::{
-    FileKind, LinterRuleContext, PlpgsqlAssignment, PlpgsqlFunctionContext, PlpgsqlRowTarget,
-    ResolvedExpression, StatementContext,
+    FileKind, LinterRuleContext, PlpgsqlAssignment, PlpgsqlFunctionContext, PlpgsqlReturn,
+    PlpgsqlReturnValue, PlpgsqlRowTarget, PlpgsqlTarget, ResolvedExpression, StatementContext,
 };
 pub use linter_options::{LinterOptions, LinterRules, RuleOptions};
 pub use linter_registry::{

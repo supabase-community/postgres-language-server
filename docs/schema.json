@@ -1766,6 +1766,17 @@
             }
           ]
         },
+        "plpgsqlReturnTypeMismatch": {
+          "description": "A PL/pgSQL function returns a row that doesn't match its declared result.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "preferBigInt": {
           "description": "Prefer BIGINT over smaller integer types.",
           "anyOf": [

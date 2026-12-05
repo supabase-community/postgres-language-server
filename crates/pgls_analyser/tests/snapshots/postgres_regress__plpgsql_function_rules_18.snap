@@ -8,4 +8,5 @@ join_hash.sql:49 noImplicitAssignmentCast: original := hash_node->>'Original Has
 join_hash.sql:50 noImplicitAssignmentCast: final := hash_node->>'Hash Batches';
 plpgsql.sql:2650 intoTargetMismatch: select 1 into x, y;
 plpgsql.sql:2652 intoTargetMismatch: select 1,2,3 into x, y;
+transactions.sql:364 noImplicitAssignmentCast: return 0;
 triggers.sql:356 noImplicitAssignmentCast: relid := TG_relid::regclass;
