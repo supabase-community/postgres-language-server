@@ -4,9 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pgls_analyse::{AnalysisFilter, AppliesTo, MetadataRegistry, RuleKey};
+use pgls_analyse::{AnalysisFilter, AppliesTo, MetadataRegistry};
 use pgls_catalog::CatalogBase;
-use pgls_diagnostics::{Category, DiagnosticTags};
+use pgls_diagnostics::DiagnosticTags;
 use pgls_text_size::{TextRange, TextSize};
 pub use registry::visit_registry;
 
@@ -124,9 +124,6 @@ pub struct AnalysisResult {
     /// How often each rule that ran was called and how long it took, in the order the rules
     /// ran. Empty unless the analyser was built [`Analyser::with_rule_timings`].
     pub rule_timings: Vec<RuleTiming>,
-    /// The rules that the configuration and the request enable for the file: those that the
-    /// analyser's filter let in, see [`Self::enables`].
-    pub enabled_rules: Vec<RuleKey>,
 }
 
 /// How often a rule was called in one analysis, and how long the calls took in all.
@@ -139,16 +136,6 @@ pub struct RuleTiming {
 }
 
 impl AnalysisResult {
-    /// Whether the lint rule whose diagnostics have `category`, like `lint/noUnreachableCode`,
-    /// is enabled for the file, see [`Self::enabled_rules`]. `false` for categories of no rule.
-    pub fn enables(&self, category: &Category) -> bool {
-        category.name().strip_prefix("lint/").is_some_and(|name| {
-            self.enabled_rules
-                .iter()
-                .any(|rule| rule.rule_name() == name)
-        })
-    }
-
     /// What the analyser learned about the statement at `range`, if it analysed it. The
     /// statements are in the order of the file, each top-level statement followed by the
     /// statements of its SQL function body, so their starts increase and a binary search finds
@@ -202,15 +189,7 @@ impl<'a> Analyser<'a> {
         params: AnalyserParams,
         should_stop: &dyn Fn() -> bool,
     ) -> AnalysisResult {
-        let mut result = AnalysisResult {
-            enabled_rules: self
-                .registry
-                .rules
-                .iter()
-                .map(|rule| RuleKey::new(rule.group, rule.name))
-                .collect(),
-            ..AnalysisResult::default()
-        };
+        let mut result = AnalysisResult::default();
 
         let mut typecheck = params.typecheck && params.catalog_base.is_some();
 
@@ -664,24 +643,6 @@ mod tests {
         };
         assert_eq!(reported(None), 1);
         assert_eq!(reported(Some(scope)), 0);
-    }
-
-    /// The analysis tells which rules the filter enabled, by the category of their diagnostics.
-    #[test]
-    fn tells_the_enabled_rules_by_category() {
-        let rule_filter = RuleFilter::Rule("correctness", "noUnreachableCode");
-        let options = LinterOptions::default();
-        let analyser = Analyser::new(crate::AnalyserConfig {
-            options: &options,
-            filter: AnalysisFilter {
-                enabled_rules: Some(slice::from_ref(&rule_filter)),
-                ..Default::default()
-            },
-        });
-        let result = analyser.analyse(crate::AnalyserParams::default());
-        assert!(result.enables(category!("lint/noUnreachableCode")));
-        assert!(!result.enables(category!("lint/banDropColumn")));
-        assert!(!result.enables(category!("plpgsql_check")));
     }
 
     #[ignore]
