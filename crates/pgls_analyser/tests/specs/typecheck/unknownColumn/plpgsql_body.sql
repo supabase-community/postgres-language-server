@@ -49,3 +49,17 @@ begin
   select owner_name into result from accounts where id = account_id;
   return result;
 end $$;
+
+-- A field of a parameter of a composite type, also in a nested block.
+create function account_owner(acc accounts) returns text language plpgsql as $$
+begin
+  if acc.balance > 0 then
+    begin
+      -- expect_lint/unknownColumn
+      return acc.owner_name;
+    exception when others then
+      return acc.owner;
+    end;
+  end if;
+  return null;
+end $$;

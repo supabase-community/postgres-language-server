@@ -24,6 +24,24 @@ impl PLpgSqlDatum {
         }
     }
 
+    /// The variables that assigning or reading the datum assigns or reads with it, as indices into
+    /// [`PLpgSqlFunction::datums`](crate::protobuf::PLpgSqlFunction::datums): the fields of a row,
+    /// like the row of `INTO a, b` or of the `OUT` parameters, and the record of a field of a
+    /// record, like `r` of `r.f := 1`.
+    pub fn members(&self) -> Vec<usize> {
+        let dnos = match &self.node {
+            Some(p_lpg_sql_datum::Node::Row(row)) => {
+                row.fields.iter().map(|field| field.varno).collect()
+            }
+            Some(p_lpg_sql_datum::Node::Recfield(field)) => vec![field.recparentno],
+            _ => Vec::new(),
+        };
+        // A dropped column of a row has no variable, -1.
+        dnos.into_iter()
+            .filter_map(|dno| usize::try_from(dno).ok())
+            .collect()
+    }
+
     /// The default value of a variable, and the query of a cursor variable.
     pub fn expressions(&self) -> Vec<&PLpgSqlExpr> {
         match &self.node {

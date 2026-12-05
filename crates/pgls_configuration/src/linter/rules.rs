@@ -416,6 +416,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     },
     LinterRuleMetadata {
         group: "typecheck",
+        name: "invalidCallArgument",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "typecheck",
         name: "invalidCast",
         recommended: true,
         severity: Severity::Error,
@@ -464,6 +470,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     },
     LinterRuleMetadata {
         group: "correctness",
+        name: "noUnassignedRecord",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
         name: "noUnreachableCode",
         recommended: true,
         severity: Severity::Warning,
@@ -477,6 +489,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     LinterRuleMetadata {
         group: "typecheck",
         name: "plpgsqlReturnTypeMismatch",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "typecheck",
+        name: "plpgsqlTypeMismatch",
         recommended: true,
         severity: Severity::Error,
     },
@@ -923,6 +941,10 @@ pub struct Rules {
     #[doc = "A query of a PL/pgSQL function or DO block returns more or fewer columns than the variables it is assigned to."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub into_target_mismatch: Option<RuleConfiguration<pgls_analyser::options::IntoTargetMismatch>>,
+    #[doc = "A CALL in a PL/pgSQL function or DO block passes something other than a variable to an output parameter of the procedure."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invalid_call_argument:
+        Option<RuleConfiguration<pgls_analyser::options::InvalidCallArgument>>,
     #[doc = "An explicit cast is not permitted between the source and target types."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invalid_cast: Option<RuleConfiguration<pgls_analyser::options::InvalidCast>>,
@@ -950,6 +972,9 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_implicit_assignment_cast:
         Option<RuleConfiguration<pgls_analyser::options::NoImplicitAssignmentCast>>,
+    #[doc = "A record variable of a PL/pgSQL function or DO block whose fields are used, but that is never assigned."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unassigned_record: Option<RuleConfiguration<pgls_analyser::options::NoUnassignedRecord>>,
     #[doc = "Statements that control can never reach in a PL/pgSQL function or DO block."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unreachable_code: Option<RuleConfiguration<pgls_analyser::options::NoUnreachableCode>>,
@@ -961,6 +986,10 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plpgsql_return_type_mismatch:
         Option<RuleConfiguration<pgls_analyser::options::PlpgsqlReturnTypeMismatch>>,
+    #[doc = "A FOREACH loop of a PL/pgSQL function or DO block over a value that isn't an array, or with a loop variable that doesn't match its SLICE."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plpgsql_type_mismatch:
+        Option<RuleConfiguration<pgls_analyser::options::PlpgsqlTypeMismatch>>,
     #[doc = "Prefer BIGINT over smaller integer types."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefer_big_int: Option<RuleConfiguration<pgls_analyser::options::PreferBigInt>>,
@@ -1298,6 +1327,10 @@ impl Rules {
                 .into_target_mismatch
                 .as_ref()
                 .map(RuleConfiguration::level),
+            "invalidCallArgument" => self
+                .invalid_call_argument
+                .as_ref()
+                .map(RuleConfiguration::level),
             "invalidCast" => self.invalid_cast.as_ref().map(RuleConfiguration::level),
             "invalidDropTypeSignature" => self
                 .invalid_drop_type_signature
@@ -1324,6 +1357,10 @@ impl Rules {
                 .no_implicit_assignment_cast
                 .as_ref()
                 .map(RuleConfiguration::level),
+            "noUnassignedRecord" => self
+                .no_unassigned_record
+                .as_ref()
+                .map(RuleConfiguration::level),
             "noUnreachableCode" => self
                 .no_unreachable_code
                 .as_ref()
@@ -1334,6 +1371,10 @@ impl Rules {
                 .map(RuleConfiguration::level),
             "plpgsqlReturnTypeMismatch" => self
                 .plpgsql_return_type_mismatch
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "plpgsqlTypeMismatch" => self
+                .plpgsql_type_mismatch
                 .as_ref()
                 .map(RuleConfiguration::level),
             "preferBigInt" => self.prefer_big_int.as_ref().map(RuleConfiguration::level),
@@ -1697,6 +1738,10 @@ impl Rules {
                 .into_target_mismatch
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
+            "invalidCallArgument" => self
+                .invalid_call_argument
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
             "invalidCast" => self
                 .invalid_cast
                 .as_ref()
@@ -1729,6 +1774,10 @@ impl Rules {
                 .no_implicit_assignment_cast
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
+            "noUnassignedRecord" => self
+                .no_unassigned_record
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
             "noUnreachableCode" => self
                 .no_unreachable_code
                 .as_ref()
@@ -1739,6 +1788,10 @@ impl Rules {
                 .and_then(RuleConfiguration::get_options),
             "plpgsqlReturnTypeMismatch" => self
                 .plpgsql_return_type_mismatch
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "plpgsqlTypeMismatch" => self
+                .plpgsql_type_mismatch
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "preferBigInt" => self
