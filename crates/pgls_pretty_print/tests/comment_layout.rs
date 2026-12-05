@@ -686,3 +686,67 @@ fn a_carriage_return_ends_a_line_comment() {
         "select\n  -\n  --\n  p --}\n;"
     );
 }
+
+#[test]
+fn a_comment_in_an_sql_json_clause_stays_where_it_was_written() {
+    for (sql, expected) in [
+        (
+            "select json_array('1' /* c */ format json)",
+            &["'1'", "/* c */", "format", "json"][..],
+        ),
+        (
+            "select json_array('1' format -- c\njson)",
+            &["format", "-- c", "json"],
+        ),
+        (
+            "select json_query(a format json -- c\n, '$')",
+            &["json", "-- c", ","],
+        ),
+        (
+            "select json_query('1', '$' /* c */ true on error)",
+            &["'$'", "/* c */", "true", "on"],
+        ),
+        (
+            "select json_query('1', '$' true -- c\non error)",
+            &["true", "-- c", "on", "error"],
+        ),
+        (
+            "select json_query('1', '$' true on /* c */ error)",
+            &["on", "/* c */", "error"],
+        ),
+        (
+            "select json_value('1', '$' default -- c\n1 on error)",
+            &["default", "-- c", "1", "on"],
+        ),
+        (
+            "select from json_table('1', '$' /* c */ columns (a int))",
+            &["'$'", "/* c */", "columns", "("],
+        ),
+        (
+            "select from json_table('1', '$' columns (-- c\na int))",
+            &["(", "-- c", "a", "int"],
+        ),
+        (
+            "select from json_table('1', '$' columns (a -- c\nint))",
+            &["a", "-- c", "int"],
+        ),
+        (
+            "select from json_table('1', '$' columns (a int -- c\n, b int))",
+            &["int", "-- c"],
+        ),
+        (
+            "select from json_table('1', '$' columns (a for ordinality -- c\n, b int))",
+            &["ordinality", "-- c", ","],
+        ),
+        (
+            "select 1 +\n-- c\njson_arrayagg(a) from t",
+            &["+", "-- c", "json_arrayagg", "("],
+        ),
+        (
+            "select 1 +\n-- c\njson_objectagg(a: a) from t",
+            &["+", "-- c", "json_objectagg", "("],
+        ),
+    ] {
+        assert_comment_tokens(sql, expected);
+    }
+}
