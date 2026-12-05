@@ -149,6 +149,18 @@ impl PlPgSqlCheckIssue {
             "GET STACKED DIAGNOSTICS cannot be used outside an exception handler" => {
                 Some(category!("lint/noStackedDiagnosticsOutsideHandler"))
             }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1384
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L216
+            "invalid transaction termination"
+            | "cannot commit while a subtransaction is active"
+            | "cannot roll back while a subtransaction is active"
+            | "cannot begin/end transactions in PL/pgSQL" => {
+                Some(category!("lint/noTransactionControlInFunction"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L210
+            "cannot COPY to/from client in PL/pgSQL" => {
+                Some(category!("lint/noCopyClientInFunction"))
+            }
             _ => None,
         }
     }
