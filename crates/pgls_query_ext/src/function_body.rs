@@ -13,7 +13,7 @@
 use std::borrow::Cow;
 
 use pgls_query::Identifier;
-use pgls_query::protobuf::{CreateFunctionStmt, DefElem, DoStmt, ScanToken, Token};
+use pgls_query::protobuf::{CreateFunctionStmt, ScanToken, Token};
 use pgls_text_size::{TextRange, TextSize};
 
 /// A statement embedded in another one, like a statement of a SQL function body.
@@ -425,21 +425,6 @@ impl Language {
             "plpgsql" => Self::PlPgSql,
             "internal" => Self::Internal,
             _ => Self::Other,
-        }
-    }
-
-    /// The language of the `DO` block `do_stmt`, PL/pgSQL without `LANGUAGE`. Like
-    /// `CREATE FUNCTION`, Postgres looks the name up as the grammar left it ([`ExecuteDoStmt`]).
-    ///
-    /// [`ExecuteDoStmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/functioncmds.c#L2084
-    pub fn of_do(do_stmt: &DoStmt) -> Self {
-        let language = DefElem::find(&do_stmt.args, "language")
-            .and_then(|option| option.arg.as_deref()?.string_value());
-        match language {
-            None | Some("plpgsql") => Self::PlPgSql,
-            Some("sql") => Self::Sql,
-            Some("internal") => Self::Internal,
-            Some(_) => Self::Other,
         }
     }
 }

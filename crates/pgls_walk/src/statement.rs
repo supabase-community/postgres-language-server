@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use pgls_query::NodeEnum;
 use pgls_query::protobuf::PLpgSqlFunction;
 use pgls_query_ext::function_body::{EmbeddedStatement, Language, OffsetMap};
 use pgls_resolve::FunctionContext;
@@ -120,14 +119,7 @@ impl AnalysableStatement {
     ///
     /// Cost: a parse of the statement, unless the caller passed the tree.
     pub fn plpgsql_function(&self) -> Option<Arc<PLpgSqlFunction>> {
-        let is_plpgsql = match &*self.root {
-            NodeEnum::CreateFunctionStmt(create_fn) => {
-                Language::of(create_fn) == Some(Language::PlPgSql)
-            }
-            NodeEnum::DoStmt(do_stmt) => Language::of_do(do_stmt) == Language::PlPgSql,
-            _ => false,
-        };
-        if !is_plpgsql {
+        if Language::of_statement(&self.root) != Some(Language::PlPgSql) {
             return None;
         }
         if let Some(function) = &self.plpgsql {
@@ -138,7 +130,7 @@ impl AnalysableStatement {
     }
 }
 
-#[cfg(feature = "testing")]
+#[cfg(any(test, feature = "testing"))]
 impl AnalysableStatement {
     /// The statements of the body of the function that `root` creates, whose text `sql` is at
     /// `range` in the file, like the workspace analyses them: those of a SQL body with the
