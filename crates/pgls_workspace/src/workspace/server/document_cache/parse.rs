@@ -8,6 +8,7 @@ use pgls_query_ext::{
     function_body::{EmbeddedStatement, Language, function_body_location, sql_function_body},
     plpgsql_body::PlpgsqlBody,
 };
+use pgls_resolve::FunctionContext;
 use rustc_hash::FxHashMap;
 
 use crate::workspace::StatementId;
@@ -21,6 +22,12 @@ pub(crate) type ParseResult = Result<Arc<pgls_query::NodeEnum>, SyntaxDiagnostic
 /// no tree.
 pub(crate) type PlpgsqlParseResult = Result<Option<Arc<PLpgSqlFunction>>, SyntaxDiagnostic>;
 
+/// A statement embedded in a top-level statement, with the context of the function whose body
+/// it is in: its parameters, and in a PL/pgSQL body the names in scope at it. `None` where the
+/// function can't be read, see [`FunctionContext::from_create_function`] and
+/// [`FunctionContext::plpgsql_statements`].
+pub(crate) type Embedded = (EmbeddedStatement, Option<Arc<FunctionContext>>);
+
 /// The parse results of the statements of a document. They are kept until the statement is
 /// no longer in the document, see [`PgQueryStore::remove`].
 pub(super) struct PgQueryStore {
@@ -29,7 +36,7 @@ pub(super) struct PgQueryStore {
     /// The PL/pgSQL parse trees, so that the features that need one don't parse the body again.
     plpgsql_db: Mutex<FxHashMap<StatementId, PlpgsqlParseResult>>,
     /// The statements embedded in each top-level statement, like those of a SQL function body.
-    embedded_db: Mutex<FxHashMap<StatementId, Arc<[EmbeddedStatement]>>>,
+    embedded_db: Mutex<FxHashMap<StatementId, Arc<[Embedded]>>>,
 }
 
 /// The results that [`PgQueryStore::take`] took out of a store, for the caller to drop.
@@ -37,7 +44,7 @@ pub(super) struct PgQueryStore {
 pub(super) struct ParseEntries {
     ast_db: FxHashMap<StatementId, Arc<ParseResult>>,
     plpgsql_db: FxHashMap<StatementId, PlpgsqlParseResult>,
-    embedded_db: FxHashMap<StatementId, Arc<[EmbeddedStatement]>>,
+    embedded_db: FxHashMap<StatementId, Arc<[Embedded]>>,
 }
 
 impl ParseEntries {
@@ -88,7 +95,7 @@ impl PgQueryStore {
             .remove(statement)
             .iter()
             .flat_map(|embedded| embedded.iter())
-            .map(|embedded| statement.create_child(&embedded.sql))
+            .map(|(embedded, _)| statement.create_child(&embedded.sql))
             .collect();
         let mut asts = self.ast_db.lock();
         let mut plpgsql = self.plpgsql_db.lock();
@@ -114,35 +121,49 @@ impl PgQueryStore {
             + self.embedded_db.lock().capacity()
     }
 
-    /// The statements embedded in the top-level statement `statement`, in order: the statements
-    /// of the body of a SQL function, or the statements and expressions of a PL/pgSQL body, see
-    /// [`PlpgsqlBody::locate`]. Empty if it doesn't parse. They are only cached if `may_insert`
-    /// returns `true`, see [`get_or_cache_ast`](Self::get_or_cache_ast).
+    /// The statements embedded in the top-level statement `statement`, in order, with the
+    /// context of their function: the statements of the body of a SQL function, or the
+    /// statements and expressions of a PL/pgSQL body, see
+    /// [`FunctionContext::plpgsql_statements`]. Empty if it doesn't parse. They are only cached
+    /// if `may_insert` returns `true`, see [`get_or_cache_ast`](Self::get_or_cache_ast).
     ///
-    /// Cost: O(body) for a PL/pgSQL function, on top of parsing it, once per text of the
-    /// function.
+    /// Cost: O(body) for a PL/pgSQL function, on top of parsing it, and the scopes of its
+    /// expressions, once per text of the function.
     pub(super) fn get_or_cache_embedded(
         &self,
         statement: &StatementId,
         may_insert: impl Fn() -> bool,
-    ) -> Arc<[EmbeddedStatement]> {
+    ) -> Arc<[Embedded]> {
         debug_assert!(statement.is_root());
         if let Some(existing) = self.embedded_db.lock().get(statement) {
             return Arc::clone(existing);
         }
         let sql = statement.content();
-        let embedded: Arc<[EmbeddedStatement]> =
-            match self.get_or_cache_ast(statement, &may_insert).as_ref() {
-                Ok(ast) => match self.get_or_cache_plpgsql_parse(statement, &may_insert) {
-                    Some(Ok(Some(function))) => PlpgsqlBody::of(ast, sql)
-                        .map(|body| body.locate(&function).into_embedded())
-                        .unwrap_or_default()
-                        .into(),
-                    Some(_) => Arc::default(),
-                    None => sql_function_body(ast, sql).into(),
-                },
-                Err(_) => Arc::default(),
-            };
+        let embedded: Arc<[Embedded]> = match self.get_or_cache_ast(statement, &may_insert).as_ref()
+        {
+            Ok(ast) => match self.get_or_cache_plpgsql_parse(statement, &may_insert) {
+                Some(Ok(Some(function))) => {
+                    FunctionContext::plpgsql_statements(ast, sql, &function)
+                        .into_iter()
+                        .map(|(embedded, context)| (embedded, context.map(Arc::new)))
+                        .collect()
+                }
+                Some(_) => Arc::default(),
+                None => {
+                    let context = match ast.as_ref() {
+                        pgls_query::NodeEnum::CreateFunctionStmt(create_fn) => {
+                            FunctionContext::from_create_function(create_fn).map(Arc::new)
+                        }
+                        _ => None,
+                    };
+                    sql_function_body(ast, sql)
+                        .into_iter()
+                        .map(|embedded| (embedded, context.clone()))
+                        .collect()
+                }
+            },
+            Err(_) => Arc::default(),
+        };
         let mut cache = self.embedded_db.lock();
         if may_insert() {
             cache.insert(statement.clone(), Arc::clone(&embedded));

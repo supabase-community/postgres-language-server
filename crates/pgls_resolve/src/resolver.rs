@@ -12,13 +12,15 @@ use pgls_query::{
 };
 
 use super::{
-    Finding, FindingKind, FunctionContext, FunctionParam, Reference, Resolution,
-    ResolvedCallArgument,
+    Finding, FindingKind, FunctionContext, FunctionParam, PlpgsqlScope, Reference, Resolution,
+    ResolvedCallArgument, VariableConflict,
     column_name::target_name_with,
     lookups::{LookupKind, SearchPathLookup},
     output::QueryOutput,
+    plpgsql::PlpgsqlName,
     scope::{Cte, Level, OutputNames},
     span::Tokens,
+    utils::function_param_type,
 };
 use pgls_catalog::TypeKind;
 use pgls_catalog::typing::{ResolvedFunction, Type, TypeId};
@@ -57,6 +59,20 @@ pub(super) struct Resolver<'a> {
     /// subquery's node, so that typing a sublink doesn't resolve its subquery again. Resolving
     /// it again at every level of nested subqueries took time exponential in their depth.
     subquery_outputs: FxHashMap<usize, Option<QueryOutput>>,
+    /// Whether a name that is both a PL/pgSQL variable and a column is reported. See
+    /// [`Resolver::reporting_variable_conflicts`].
+    variable_conflicts: bool,
+}
+
+/// What a name in a function body that may not be a column means: a parameter, a variable of a
+/// PL/pgSQL function, or a name that an `ALIAS FOR` declaration may give to either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FunctionName {
+    /// The parameter at this index of [`FunctionContext::params`].
+    Param(usize),
+    /// The variable at this index of [`crate::PlpgsqlNames::variables`].
+    Variable(usize),
+    Alias,
 }
 
 /// What the clause being resolved allows, including in its subqueries.
@@ -94,7 +110,17 @@ impl<'a> Resolver<'a> {
             context: Context::default(),
             query_depth: 0,
             subquery_outputs: FxHashMap::default(),
+            variable_conflicts: false,
         }
+    }
+
+    /// Reports names that are both a PL/pgSQL variable and a column under
+    /// `#variable_conflict error`. Postgres only resolves variables in the statements it parses
+    /// with PL/pgSQL's hooks, not in utility statements such as `CREATE VIEW`, which it parses
+    /// when it runs them.
+    pub(crate) fn reporting_variable_conflicts(mut self, report: bool) -> Self {
+        self.variable_conflicts = report;
+        self
     }
 
     /// Collects the references and the search path lookups of the statement too.
@@ -258,12 +284,119 @@ impl<'a> Resolver<'a> {
             .position(|param| param.name.as_deref() == Some(name))
     }
 
+    /// The names in scope in the expression of a PL/pgSQL function being resolved.
+    pub(crate) fn plpgsql(&self) -> Option<&'a PlpgsqlScope> {
+        self.function?.plpgsql.as_ref()
+    }
+
+    /// What `name` means in the function body if it isn't a column: the innermost variable of a
+    /// PL/pgSQL function, which shadows parameters, or else a parameter, or else a name that
+    /// an `ALIAS FOR` declaration may give to a variable.
+    pub(crate) fn function_name(&self, name: &str) -> Option<FunctionName> {
+        let variable = self.plpgsql().and_then(|scope| scope.lookup(name));
+        match variable {
+            Some(PlpgsqlName::Variable(index)) => Some(FunctionName::Variable(index)),
+            // An alias may shadow a parameter of the same name.
+            Some(PlpgsqlName::Alias) => Some(FunctionName::Alias),
+            None => self.function_param_index(name).map(FunctionName::Param),
+        }
+    }
+
+    /// What a name that is both a variable and a column resolves to. In a SQL function, a column
+    /// takes precedence over a parameter ([`sql_fn_post_column_ref`]).
+    ///
+    /// [`sql_fn_post_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/functions.c#L353
+    pub(crate) fn variable_conflict(&self) -> VariableConflict {
+        self.plpgsql().map_or(VariableConflict::UseColumn, |scope| {
+            scope.names.variable_conflict
+        })
+    }
+
+    /// Whether names that are both a variable and a column are reported, see
+    /// [`Self::reporting_variable_conflicts`].
+    pub(crate) fn reports_variable_conflicts(&self) -> bool {
+        self.variable_conflicts && self.variable_conflict() == VariableConflict::Error
+    }
+
+    /// Whether PL/pgSQL may read `qualifier.name` as something other than a column: a variable
+    /// in the block labelled `qualifier`, a field of the record variable `qualifier`, or a
+    /// parameter of the function `qualifier` ([`resolve_column_ref`]).
+    ///
+    /// [`resolve_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1253
+    pub(crate) fn is_plpgsql_qualifier(&self, qualifier: &str) -> bool {
+        self.plpgsql().is_some_and(|scope| {
+            scope.has_label(qualifier)
+                || scope.lookup(qualifier).is_some()
+                || self.function_param_index(qualifier).is_some()
+                || self
+                    .function
+                    .is_some_and(|function| function.function_name == qualifier)
+        })
+    }
+
+    /// Whether a relation that the catalog doesn't have may be a transition table of a trigger
+    /// that calls the PL/pgSQL trigger function being resolved, like `new_table` in
+    /// `REFERENCING NEW TABLE AS new_table`, which queries reference by unqualified name
+    /// ([`scanNameSpaceForENR`]).
+    ///
+    /// [`scanNameSpaceForENR`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_relation.c#L210
+    pub(crate) fn may_be_transition_table(&self, schema: Option<&str>) -> bool {
+        schema.is_none() && self.plpgsql().is_some_and(|scope| scope.names.dml_trigger)
+    }
+
+    /// The type of what `name` means, if it is certain.
+    pub(crate) fn function_name_type(&self, name: FunctionName) -> Option<Type> {
+        match name {
+            FunctionName::Param(index) => {
+                function_param_type(self, self.function?.params.get(index)?)
+            }
+            FunctionName::Variable(index) => {
+                let type_name = self.plpgsql()?.variable(index)?.type_name.as_deref()?;
+                let info = self
+                    .catalog
+                    .type_(Some("pg_catalog"), type_name, self.search_path)
+                    .found()?;
+                if info.kind == Some(TypeKind::Pseudo) {
+                    return None;
+                }
+                info.id.map(Type::Named)
+            }
+            FunctionName::Alias => None,
+        }
+    }
+
+    /// Records the parameter or variable that a name references.
+    pub(crate) fn record_function_name(&mut self, name: FunctionName, location: i32) {
+        match name {
+            FunctionName::Param(index) => self.record_parameter(index, location),
+            FunctionName::Variable(index) => self.record_variable(index, location),
+            FunctionName::Alias => {}
+        }
+    }
+
+    /// Records a reference to the PL/pgSQL variable at `index`.
+    pub(crate) fn record_variable(&mut self, index: usize, location: i32) {
+        if !self.collects_references() {
+            return;
+        }
+        self.record(Reference::Variable {
+            location,
+            span: self.name_span(location),
+            index,
+        });
+    }
+
     /// SQL function bodies are only checked against the database if their parameters have
     /// scalar types from the database: composite parameters can't be replaced by literals.
+    /// The statements of PL/pgSQL functions are not, their variables can't be replaced.
     pub(crate) fn check_function_params(&mut self) {
         let Some(function) = self.function else {
             return;
         };
+        if function.plpgsql.is_some() {
+            self.database_only = false;
+            return;
+        }
         for param in &function.params {
             let lookup = self.catalog.type_(
                 param.type_schema.as_deref(),

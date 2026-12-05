@@ -190,6 +190,13 @@ pub fn semantic_tokens_of_references(references: &[Reference], sql: &str) -> Vec
                 }
                 push(parts.last(), SemanticTokenKind::Parameter, None);
             }
+            Reference::Variable { .. } => {
+                // `label.variable`
+                if parts.len() == 2 {
+                    push(parts.first(), SemanticTokenKind::Namespace, None);
+                }
+                push(parts.last(), SemanticTokenKind::Variable, None);
+            }
             Reference::Cte { .. } => push(parts.last(), SemanticTokenKind::Class, None),
             Reference::Alias { .. } => push(parts.last(), SemanticTokenKind::Variable, None),
             Reference::Schema { name, .. } => {

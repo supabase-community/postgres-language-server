@@ -22,6 +22,11 @@ tracing         = { workspace = true }
 [dev-dependencies]
 pgls_statement_splitter = { workspace = true }
 
+[features]
+# `AnalysableStatement::function_body`, the statements of function bodies as the workspace
+# analyses them, for the tests of the crates that walk.
+testing = []
+
 [lib]
 doctest = false
 

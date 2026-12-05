@@ -40,6 +40,8 @@ declare_lint_rule! {
 impl LinterRule for AmbiguousColumn {
     type Options = ();
 
+    const IN_PLPGSQL_BODIES: bool = true;
+
     fn run(ctx: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic> {
         ctx.findings().filter_map(|finding| match &finding.kind {
                 FindingKind::AmbiguousColumn { column, candidates } => {
@@ -51,6 +53,17 @@ impl LinterRule for AmbiguousColumn {
                             markup! { "Column reference "<Emphasis>{column}</Emphasis>" is ambiguous." },
                         )
                         .note(markup! { "It matches columns of "{candidates}"." }),
+                    )
+                }
+                FindingKind::VariableConflict { name, relations } => {
+                    let relations = relations.join(", ");
+                    Some(
+                        LinterDiagnostic::new(
+                            rule_category!(),
+                            finding.span,
+                            markup! { "Column reference "<Emphasis>{name}</Emphasis>" is ambiguous." },
+                        )
+                        .note(markup! { "It could refer to either a PL/pgSQL variable or a column of "{relations}"." }),
                     )
                 }
                 _ => None,
