@@ -364,7 +364,8 @@ mod tests {
 
     /// Functions with a parameter that a rule can report in the header, a default in a `DECLARE`
     /// section, which plpgsql_check reports on the line of its `BEGIN`, and a label on its own
-    /// line, which plpgsql_check reports on the line of its statement.
+    /// line, which plpgsql_check reports on the line of its statement, and a statement over
+    /// several lines, which plpgsql_check reports on its first line.
     const SQL: &str = "create function f(unused int) returns int language plpgsql as $$
 begin
   return 1;
@@ -383,6 +384,13 @@ begin
     exit outer;
   end loop;
   return 1;
+end $$;
+create function k(a text) returns text language plpgsql as $$
+begin
+  a := format('%s',
+    a,
+    'unused');
+  return a;
 end $$;";
 
     /// The range of the first `text` in [`SQL`] from `after` on.
@@ -461,5 +469,16 @@ end $$;";
         assert!(!reported(statement, &[at("<<outer>>", "")], true));
         assert!(reported(statement, &[], true));
         assert!(reported(statement, &[at("return 1;", "function h")], true));
+    }
+
+    /// plpgsql_check reports a problem of a statement on its first line; the rule may report it
+    /// on a later line of the statement.
+    #[test]
+    fn findings_on_a_statement_line_match_the_whole_statement() {
+        let statement = at("a := format", "function k");
+        assert!(!reported(statement, &[at("'unused'", "function k")], true));
+        assert!(reported(statement, &[], true));
+        // The next statement is another one.
+        assert!(reported(statement, &[at("return a;", "function k")], true));
     }
 }
