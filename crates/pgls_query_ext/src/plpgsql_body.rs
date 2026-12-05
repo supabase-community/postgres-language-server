@@ -244,6 +244,52 @@ impl<'a> PlpgsqlBody<'a> {
         self.range
     }
 
+    /// The range in the statement of the body without the whitespace around it, where
+    /// plpgsql_check's issues without a statement are reported.
+    pub fn content_range(&self) -> Option<TextRange> {
+        let value = self.value.as_str();
+        let start = value.len() - value.trim_ascii_start().len();
+        let end = value.trim_ascii_end().len().max(start);
+        Some(self.to_statement(TextRange::new(
+            TextSize::try_from(start).ok()?,
+            TextSize::try_from(end).ok()?,
+        )))
+    }
+
+    /// The range in the statement of line `lineno` of the body, counted like
+    /// [`PLpgSqlStmt::lineno`]. `None` if the body has no such line.
+    pub fn line_range(&self, lineno: i32) -> Option<TextRange> {
+        self.line(lineno).map(|line| self.to_statement(line))
+    }
+
+    /// The range in the statement of the last `<<label>>` that ends at `offset` of the statement
+    /// or before it. `label` is the name as PL/pgSQL reads it ([`opt_block_label`]), so
+    /// `<<Outer>>` is `outer` and `<<"Outer">>` is `Outer`.
+    ///
+    /// Cost: O(body).
+    ///
+    /// [`opt_block_label`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2448
+    pub fn label_before(&self, offset: TextSize, label: &str) -> Option<TextRange> {
+        let offset = self
+            .offsets
+            .to_statement(offset.checked_sub(self.range.start())?);
+        let end = self
+            .tokens
+            .partition_point(|token| token.range.end() <= offset);
+        (0..end.saturating_sub(2)).rev().find_map(|i| {
+            (self.text(i) == "<<"
+                && self.is_word(i + 1)
+                && Identifier::new(self.text(i + 1)).name() == label
+                && self.text(i + 2) == ">>")
+                .then(|| {
+                    let start = self.tokens.get(i)?.range.start();
+                    let end = self.tokens.get(i + 2)?.range.end();
+                    Some(self.to_statement(TextRange::new(start, end)))
+                })
+                .flatten()
+        })
+    }
+
     /// The line of the body that `offset` of the statement is on, counted like
     /// [`PLpgSqlStmt::lineno`]. `None` outside the body.
     pub fn line_of(&self, offset: TextSize) -> Option<i32> {
@@ -1249,6 +1295,23 @@ end'";
         let sql =
             "create function f() returns int language plpgsql as $body$ begin return 1; end $body$";
         assert_eq!(expressions(sql), [("SELECT 1".into(), "1".into())]);
+    }
+
+    #[test]
+    fn finds_labels_by_their_name() {
+        let sql = r#"do $$ <<"Outer">>
+declare x int;
+begin
+  <<Inner>>loop exit inner; end loop;
+  << "User" >> for i in 1..2 loop null; end loop;
+end $$"#;
+        let (body, _) = parse(sql);
+        let end = TextSize::of(sql);
+        let label = |name| body.label_before(end, name).map(|range| &sql[range]);
+        assert_eq!(label("Outer"), Some(r#"<<"Outer">>"#));
+        assert_eq!(label("outer"), None);
+        assert_eq!(label("inner"), Some("<<Inner>>"));
+        assert_eq!(label("User"), Some(r#"<< "User" >>"#));
     }
 
     #[test]
