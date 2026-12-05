@@ -240,8 +240,11 @@ impl PLpgSqlFunction {
     }
 }
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 mod tests {
+    use crate::parse_plpgsql;
+
+    #[cfg(feature = "testing")]
     #[test]
     fn tree_fits_its_body() {
         let sql = "create function f(a int, out b int) language plpgsql as $$
@@ -251,7 +254,7 @@ mod tests {
               execute 'select 1';
             exception when others then b := null;
             end $$";
-        let result = crate::parse_plpgsql(sql).unwrap();
+        let result = parse_plpgsql(sql).unwrap();
         let function = result.function().unwrap();
         let body = sql.split("$$").nth(1).unwrap();
         assert_eq!(function.tree_problem(body), None);
@@ -260,11 +263,6 @@ mod tests {
             Some("line 3 of a body of 1 lines".to_owned())
         );
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::parse_plpgsql;
 
     #[test]
     fn declare_sections_end_at_their_begin() {
