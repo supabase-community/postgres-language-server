@@ -265,12 +265,31 @@ impl Language {
         let Some(language) = create_fn.option_value("language") else {
             return create_fn.sql_body.is_some().then_some(Self::Sql);
         };
-        Some(match language {
+        Some(Self::named(language))
+    }
+
+    /// The language of the body of a `CREATE FUNCTION` or `DO` statement, see [`Self::of`]. A
+    /// `DO` block without `LANGUAGE` is PL/pgSQL, like in [`ExecuteDoStmt`].
+    ///
+    /// [`ExecuteDoStmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/functioncmds.c#L2084
+    pub fn of_statement(statement: &pgls_query::NodeEnum) -> Option<Self> {
+        match statement {
+            pgls_query::NodeEnum::CreateFunctionStmt(create_fn) => Self::of(create_fn),
+            pgls_query::NodeEnum::DoStmt(stmt) => Some(Self::named(
+                stmt.option_value("language").unwrap_or("plpgsql"),
+            )),
+            _ => None,
+        }
+    }
+
+    /// The language named `name`, as the grammar left it.
+    fn named(name: &str) -> Self {
+        match name {
             "sql" => Self::Sql,
             "plpgsql" => Self::PlPgSql,
             "internal" => Self::Internal,
             _ => Self::Other,
-        })
+        }
     }
 }
 
@@ -1183,6 +1202,27 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(language(input), expected, "{input}");
         }
+    }
+
+    #[test]
+    fn a_do_block_is_plpgsql_unless_it_names_a_language() {
+        let language = |input: &str| {
+            Language::of_statement(&pgls_query::parse(input).unwrap().into_root().unwrap())
+        };
+        assert_eq!(language("do $$ begin end $$"), Some(Language::PlPgSql));
+        assert_eq!(
+            language("do language plpgsql $$ begin end $$"),
+            Some(Language::PlPgSql)
+        );
+        assert_eq!(
+            language("do language plpython3u $$ pass $$"),
+            Some(Language::Other)
+        );
+        assert_eq!(
+            language("create function f() returns int language sql as 'select 1'"),
+            Some(Language::Sql)
+        );
+        assert_eq!(language("select 1"), None);
     }
 
     #[test]
