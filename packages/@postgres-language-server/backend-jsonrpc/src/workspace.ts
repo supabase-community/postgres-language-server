@@ -169,6 +169,7 @@ export type Category =
   | "lint/requireIdleInTransactionTimeout"
   | "lint/requireOperatorSchema"
   | "lint/requireRelationSchema"
+  | "lint/requireReturn"
   | "lint/requireSeparateConstraintValidation"
   | "lint/requireStatementTimeout"
   | "lint/requireTableSchema"
@@ -1488,6 +1489,10 @@ export interface LinterRules {
    */
   requireRelationSchema?: RuleConfiguration_for_Null;
   /**
+   * PL/pgSQL functions whose control reaches the end of the body without a RETURN.
+   */
+  requireReturn?: RuleConfiguration_for_RequireReturnOptions;
+  /**
    * Validating a constraint in the same transaction it was added as NOT VALID defeats the purpose.
    */
   requireSeparateConstraintValidation?: RuleConfiguration_for_Null;
@@ -1579,6 +1584,9 @@ export type RuleConfiguration_for_Null = RulePlainConfiguration | RuleWithOption
 export type RuleConfiguration_for_PreferBigIntOptions =
   | RulePlainConfiguration
   | RuleWithOptions_for_PreferBigIntOptions;
+export type RuleConfiguration_for_RequireReturnOptions =
+  | RulePlainConfiguration
+  | RuleWithOptions_for_RequireReturnOptions;
 /**
  * The former `linter.rules.safety` group, which contained all rules at the time.
  */
@@ -1895,12 +1903,28 @@ export interface RuleWithOptions_for_PreferBigIntOptions {
    */
   options: PreferBigIntOptions;
 }
+export interface RuleWithOptions_for_RequireReturnOptions {
+  /**
+   * The severity of the emitted diagnostics by the rule
+   */
+  level: RulePlainConfiguration;
+  /**
+   * Rule's options
+   */
+  options: RequireReturnOptions;
+}
 export type RuleConfiguration_for_SplinterRuleOptions =
   | RulePlainConfiguration
   | RuleWithOptions_for_SplinterRuleOptions;
 export interface PreferBigIntOptions {
   checkInt?: boolean;
   checkSmallint?: boolean;
+}
+export interface RequireReturnOptions {
+  /**
+   * Which functions to report: `"certain"`, those in which no `RETURN` of the body can be reached (the default), or `"possible"`, also those in which some path reaches the end.
+   */
+  report?: RequireReturnReport;
 }
 export interface RuleWithOptions_for_SplinterRuleOptions {
   /**
@@ -1912,6 +1936,10 @@ export interface RuleWithOptions_for_SplinterRuleOptions {
    */
   options: SplinterRuleOptions;
 }
+/**
+ * Which functions `requireReturn` reports.
+ */
+export type RequireReturnReport = "certain" | "possible";
 /**
  * Shared options for all splinter rules.
 

@@ -122,7 +122,11 @@ fn rule_test(fixture: Fixture<std::io::Result<String>>) {
         .unwrap_or_else(|_| panic!("Failed to read file: {full_path} "))
         .clone();
 
-    let options = LinterOptions::default();
+    let options = Spec {
+        rule: &rule,
+        query: &query,
+    }
+    .options();
     let analyser = Analyser::new(AnalyserConfig {
         options: &options,
         filter,
@@ -146,6 +150,38 @@ fn rule_test(fixture: Fixture<std::io::Result<String>>) {
     expectation.assert(results.as_slice());
 
     assert_fixes_converge(&analyser, &query, is_typecheck, catalog);
+}
+
+/// A spec of a lint rule: the rule and the SQL of its file.
+struct Spec<'a> {
+    rule: &'a str,
+    query: &'a str,
+}
+
+impl Spec<'_> {
+    /// The linter options of the spec. A `-- options: <json>` line sets the options of its rule,
+    /// e.g. `-- options: {"report": "possible"}`: they are read as `linter.rules.<rule>.options`
+    /// of the configuration and passed to the analyser like the workspace does.
+    fn options(&self) -> LinterOptions {
+        let mut options = LinterOptions::default();
+        let Some(json) = self
+            .query
+            .lines()
+            .find_map(|line| line.strip_prefix("-- options:"))
+        else {
+            return options;
+        };
+        let rule_options: serde_json::Value =
+            serde_json::from_str(json).expect("the options are JSON");
+        let rule = serde_json::json!({ "level": "warn", "options": rule_options });
+        let rules: pgls_configuration::Rules = serde_json::from_value(serde_json::Value::Object(
+            [(self.rule.to_owned(), rule)].into_iter().collect(),
+        ))
+        .expect("the options of the rule");
+        pgls_configuration::LinterRuleSettings::new(&rules, &Default::default())
+            .push_to_analyser_rules(&pgls_analyser::METADATA, &mut options.rules);
+        options
+    }
 }
 
 /// A spec of a lint rule can set the server version with a `-- server_version: <major>` line.

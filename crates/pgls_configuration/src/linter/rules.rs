@@ -583,6 +583,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
+        group: "correctness",
+        name: "requireReturn",
+        recommended: true,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
         group: "safety",
         name: "requireSeparateConstraintValidation",
         recommended: true,
@@ -1002,6 +1008,9 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub require_relation_schema:
         Option<RuleConfiguration<pgls_analyser::options::RequireRelationSchema>>,
+    #[doc = "PL/pgSQL functions whose control reaches the end of the body without a RETURN."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_return: Option<RuleConfiguration<pgls_analyser::options::RequireReturn>>,
     #[doc = "Validating a constraint in the same transaction it was added as NOT VALID defeats the purpose."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub require_separate_constraint_validation:
@@ -1356,6 +1365,7 @@ impl Rules {
                 .require_relation_schema
                 .as_ref()
                 .map(RuleConfiguration::level),
+            "requireReturn" => self.require_return.as_ref().map(RuleConfiguration::level),
             "requireSeparateConstraintValidation" => self
                 .require_separate_constraint_validation
                 .as_ref()
@@ -1765,6 +1775,10 @@ impl Rules {
                 .and_then(RuleConfiguration::get_options),
             "requireRelationSchema" => self
                 .require_relation_schema
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "requireReturn" => self
+                .require_return
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "requireSeparateConstraintValidation" => self
