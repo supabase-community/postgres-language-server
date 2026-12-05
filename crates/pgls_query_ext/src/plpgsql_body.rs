@@ -1994,6 +1994,14 @@ end $$";
             uncompiled(declarations, "  total := |"),
             at("SELECT ", "", &scope)
         );
+        // An `IF` or a `RETURN` with nothing typed after it yet.
+        for body in ["  if | then", "  if |; then", "  return |;"] {
+            assert_eq!(
+                uncompiled(declarations, body),
+                at("SELECT ", "", &scope),
+                "{body}"
+            );
+        }
         // The condition of an `IF` without its `THEN`, and a statement in one without `END IF`.
         assert_eq!(
             uncompiled(declarations, "  if total > |"),

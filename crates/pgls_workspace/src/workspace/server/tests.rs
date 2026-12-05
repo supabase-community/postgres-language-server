@@ -3334,7 +3334,13 @@ async fn completions_offer_the_variables_in_scope_in_a_plpgsql_body(test_db: PgP
     assert_eq!(names("  if user_n| then"), ["user_name: text"]);
     // With nothing typed yet after an operator or an assignment. libpg_query compiles an
     // assignment without a value, so the next statement keeps this body from compiling.
-    for body in ["  if total > | then", "  total := |\n  perform 1;"] {
+    for body in [
+        "  if total > | then",
+        "  total := |\n  perform 1;",
+        "  if | then",
+        "  if |; then",
+        "  return |;",
+    ] {
         let offered = names(body);
         for name in ["total: int", "user_id: int4", "user_name: text"] {
             assert!(
