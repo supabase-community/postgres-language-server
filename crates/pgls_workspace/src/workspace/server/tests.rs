@@ -1109,6 +1109,16 @@ async fn format_restores_psql_string_variables_and_defined_tests() {
     );
 }
 
+/// The owner of a database is a word or a string constant, and the identifier that stands in for
+/// psql's `:pguser` is printed as the word. Found in Supabase's `_supabase.sql` by the corpus.
+#[test]
+fn format_restores_a_psql_variable_as_the_owner_of_a_database() {
+    assert_eq!(
+        format_content("CREATE DATABASE _supabase WITH OWNER :pguser;\n"),
+        "create database _supabase with owner = :pguser;\n"
+    );
+}
+
 /// A parameter that runs into the next one, like `$x:i`, is one name to psql. The conversion pads
 /// `$x` with a space, `J.x $1`, which reads as a cast, and the formatter wrote
 /// `cast(:i as j.$x)`. The statement stays as written. Found by the `formatter_roundtrip` fuzz
