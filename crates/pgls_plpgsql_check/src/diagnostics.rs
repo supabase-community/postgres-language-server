@@ -162,6 +162,14 @@ impl PlPgSqlCheckIssue {
             {
                 Some(category!("lint/noUnassignedOutParameters"))
             }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/report.c#L363
+            _ if self.message_is("composite OUT variable \"%s\" is not single argument") => {
+                Some(category!("lint/noCompositeOutParameter"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/assign.c#L52
+            _ if self.message_is("auto variable \"%s\" should not be modified by user") => {
+                Some(category!("lint/noAutomaticVariableAssignment"))
+            }
             _ => None,
         }
     }

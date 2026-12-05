@@ -873,6 +873,17 @@
             }
           ]
         },
+        "performance": {
+          "description": "Valid code that is slower than it needs to be. Not enabled by the recommended preset.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RulePlainConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "safety": {
           "description": "Valid code that may be dangerous against a live database: locks, rewrites, or blocking.",
           "anyOf": [
@@ -1702,6 +1713,28 @@
         },
         "multipleAlterTable": {
           "description": "Multiple ALTER TABLE statements on the same table should be combined into a single statement.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noAutomaticVariableAssignment": {
+          "description": "Assignments to the variables that PL/pgSQL sets itself: the variable of an integer FOR loop, FOUND and the TG_ variables.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noCompositeOutParameter": {
+          "description": "Composite OUT parameters of a PL/pgSQL function or procedure with other OUT parameters.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"

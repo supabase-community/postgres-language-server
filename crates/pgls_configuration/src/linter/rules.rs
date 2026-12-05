@@ -452,6 +452,18 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     },
     LinterRuleMetadata {
         group: "correctness",
+        name: "noAutomaticVariableAssignment",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "performance",
+        name: "noCompositeOutParameter",
+        recommended: false,
+        severity: Severity::Information,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
         name: "noUnassignedOutParameters",
         recommended: false,
         severity: Severity::Warning,
@@ -684,6 +696,7 @@ pub const LINTER_GROUPS: &[&str] = &[
     "correctness",
     "safety",
     "destructive",
+    "performance",
     "style",
     "typecheck",
     "nursery",
@@ -954,6 +967,14 @@ pub struct Rules {
     #[doc = "Multiple ALTER TABLE statements on the same table should be combined into a single statement."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multiple_alter_table: Option<RuleConfiguration<pgls_analyser::options::MultipleAlterTable>>,
+    #[doc = "Assignments to the variables that PL/pgSQL sets itself: the variable of an integer FOR loop, FOUND and the TG_ variables."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_automatic_variable_assignment:
+        Option<RuleConfiguration<pgls_analyser::options::NoAutomaticVariableAssignment>>,
+    #[doc = "Composite OUT parameters of a PL/pgSQL function or procedure with other OUT parameters."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_composite_out_parameter:
+        Option<RuleConfiguration<pgls_analyser::options::NoCompositeOutParameter>>,
     #[doc = "OUT parameters of a PL/pgSQL function or procedure that its body never assigns."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unassigned_out_parameters:
@@ -1330,6 +1351,14 @@ impl Rules {
                 .map(RuleConfiguration::level),
             "multipleAlterTable" => self
                 .multiple_alter_table
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noAutomaticVariableAssignment" => self
+                .no_automatic_variable_assignment
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noCompositeOutParameter" => self
+                .no_composite_out_parameter
                 .as_ref()
                 .map(RuleConfiguration::level),
             "noUnassignedOutParameters" => self
@@ -1743,6 +1772,14 @@ impl Rules {
                 .and_then(RuleConfiguration::get_options),
             "multipleAlterTable" => self
                 .multiple_alter_table
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noAutomaticVariableAssignment" => self
+                .no_automatic_variable_assignment
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noCompositeOutParameter" => self
+                .no_composite_out_parameter
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "noUnassignedOutParameters" => self
@@ -2599,6 +2636,9 @@ pub struct Groups {
     #[doc = "Code that loses data or breaks existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destructive: Option<RulePlainConfiguration>,
+    #[doc = "Valid code that is slower than it needs to be. Not enabled by the recommended preset."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub performance: Option<RulePlainConfiguration>,
     #[doc = "Schema design preferences. Not enabled by the recommended preset."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub style: Option<RulePlainConfiguration>,
@@ -2616,6 +2656,7 @@ impl Groups {
             "correctness" => self.correctness,
             "safety" => self.safety,
             "destructive" => self.destructive,
+            "performance" => self.performance,
             "style" => self.style,
             "typecheck" => self.typecheck,
             "nursery" => self.nursery,

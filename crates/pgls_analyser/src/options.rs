@@ -111,6 +111,8 @@ pub type LockTimeoutWarning =
 pub type MissingFromClauseEntry = < lint :: typecheck :: missing_from_clause_entry :: MissingFromClauseEntry as crate :: LinterRule > :: Options ;
 pub type MultipleAlterTable =
     <lint::safety::multiple_alter_table::MultipleAlterTable as crate::LinterRule>::Options;
+pub type NoAutomaticVariableAssignment = < lint :: correctness :: no_automatic_variable_assignment :: NoAutomaticVariableAssignment as crate :: LinterRule > :: Options ;
+pub type NoCompositeOutParameter = < lint :: performance :: no_composite_out_parameter :: NoCompositeOutParameter as crate :: LinterRule > :: Options ;
 pub type NoUnassignedOutParameters = < lint :: correctness :: no_unassigned_out_parameters :: NoUnassignedOutParameters as crate :: LinterRule > :: Options ;
 pub type NoUnreachableCode =
     <lint::correctness::no_unreachable_code::NoUnreachableCode as crate::LinterRule>::Options;

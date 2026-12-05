@@ -24,6 +24,7 @@ Code that fails at runtime for reasons other than names or types.
 | [banUncommittedTransaction](./rules/ban-uncommitted-transaction.md) ✅ 🛠 🔧 | A transaction is started but never committed or rolled back. | [squawk/ban-uncommitted-transaction](https://squawkhq.com/docs/ban-uncommitted-transaction) |
 | [identifierTooLong](./rules/identifier-too-long.md) ✅ 🔧 | Identifiers longer than 63 bytes are silently truncated. | [squawk/identifier-too-long](https://squawkhq.com/docs/identifier-too-long) |
 | [invalidDropTypeSignature](./rules/invalid-drop-type-signature.md) ✅ | `DROP TYPE` and `DROP DOMAIN` don't take a parameter list. |  |
+| [noAutomaticVariableAssignment](./rules/no-automatic-variable-assignment.md) | Assignments to the variables that PL/pgSQL sets itself: the variable of an integer `FOR` loop, `FOUND` and the `TG_` variables. | [plpgsql_check/modified-auto-variable](https://github.com/okbob/plpgsql_check) |
 | [noUnassignedOutParameters](./rules/no-unassigned-out-parameters.md) | `OUT` parameters of a PL/pgSQL function or procedure that its body never assigns. | [plpgsql_check/unmodified-out](https://github.com/okbob/plpgsql_check) |
 | [noUnreachableCode](./rules/no-unreachable-code.md) ✅ | Statements that control can never reach in a PL/pgSQL function or `DO` block. | [plpgsql_check/unreachable-code](https://github.com/okbob/plpgsql_check) |
 | [noUnreadParameters](./rules/no-unread-parameters.md) | Parameters of a PL/pgSQL function or procedure that its body assigns but never reads. | [plpgsql_check/never-read-parameter](https://github.com/okbob/plpgsql_check) |
@@ -76,6 +77,12 @@ Code that loses data or breaks existing clients.
 | [renamingColumn](./rules/renaming-column.md) 🛠 | Renaming columns may break existing queries and application code. | [squawk/renaming-column](https://squawkhq.com/docs/renaming-column) |
 | [renamingObject](./rules/renaming-object.md) 🛠 | Renaming an object or an enum value may break existing clients. | [squawk/renaming-object](https://squawkhq.com/docs/renaming-object) |
 | [renamingTable](./rules/renaming-table.md) 🛠 | Renaming tables may break existing queries and application code. | [squawk/renaming-table](https://squawkhq.com/docs/renaming-table) |
+
+## Performance
+
+| Rule | Description | Source |
+| --- | --- | --- |
+| [noCompositeOutParameter](./rules/no-composite-out-parameter.md) | Composite `OUT` parameters of a PL/pgSQL function or procedure with other `OUT` parameters. | [plpgsql_check/composite-out-not-single](https://github.com/okbob/plpgsql_check) |
 
 ## Safety
 
