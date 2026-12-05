@@ -20,6 +20,9 @@ check:
   lint/lockTimeoutWarning: 2
   lint/multipleAlterTable: 3
   lint/noUnreachableCode: 13
+  lint/noUnreadVariables: 16
+  lint/noUnsafeDynamicSql: 1
+  lint/noUnusedVariables: 15
   lint/preferBigInt: 25
   lint/preferIdentity: 1
   lint/preferRobustStmts: 30

@@ -1,5 +1,6 @@
 //! Methods on the generated AST types.
 
+mod a_expr;
 mod alter_domain_stmt;
 mod alter_table_stmt;
 mod constraint;
@@ -12,6 +13,7 @@ mod plpgsql_datum;
 mod plpgsql_expr;
 mod plpgsql_function;
 mod plpgsql_stmt;
+mod plpgsql_type;
 mod reindex_stmt;
 mod select_stmt;
 mod star;

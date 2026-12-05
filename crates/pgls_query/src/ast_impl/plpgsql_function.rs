@@ -59,6 +59,73 @@ impl PLpgSqlFunction {
             .min()?;
         Some(first..=lineno)
     }
+
+    /// The variables and records that the body declares, as indices into [`Self::datums`]: those
+    /// of its `DECLARE` sections, and the record of a `FOR` loop over a cursor. Not those that
+    /// PL/pgSQL declares itself, which are on line 0 or have no name: the parameters, `FOUND`,
+    /// the variables of triggers, the rows of `INTO a, b` and of `OUT` parameters, the variable
+    /// of a `CASE` and the `SQLSTATE` and `SQLERRM` of an exception handler. Nor the variable of
+    /// an integer `FOR` loop and the arguments of a cursor, which the loop and `OPEN` assign.
+    ///
+    /// Cost: O(statements + datums).
+    pub fn declared_variables(&self) -> Vec<usize> {
+        use crate::protobuf::p_lpg_sql_datum::Node as Datum;
+
+        let mut implicit = vec![false; self.datums.len()];
+        let mut mark = |dno: i32| {
+            if let Some(implicit) = usize::try_from(dno)
+                .ok()
+                .and_then(|dno| implicit.get_mut(dno))
+            {
+                *implicit = true;
+            }
+        };
+        for stmt in self.statements() {
+            match &stmt.node {
+                Some(Node::StmtFori(stmt)) => mark(stmt.var_dno),
+                Some(Node::StmtCase(stmt)) => mark(stmt.t_varno),
+                Some(Node::StmtBlock(block)) => {
+                    if let Some(exceptions) = &block.exceptions {
+                        mark(exceptions.sqlstate_varno);
+                        mark(exceptions.sqlerrm_varno);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(exceptions) = self
+            .action
+            .as_ref()
+            .and_then(|action| action.exceptions.as_ref())
+        {
+            mark(exceptions.sqlstate_varno);
+            mark(exceptions.sqlerrm_varno);
+        }
+        for datum in &self.datums {
+            if let Some(Datum::Var(var)) = &datum.node
+                && let Some(Some(Datum::Row(arguments))) =
+                    usize::try_from(var.cursor_explicit_argrow)
+                        .ok()
+                        .and_then(|dno| self.datums.get(dno))
+                        .map(|datum| &datum.node)
+            {
+                for argument in &arguments.fields {
+                    mark(argument.varno);
+                }
+            }
+        }
+        self.datums
+            .iter()
+            .enumerate()
+            .filter(|&(dno, datum)| {
+                // Rows are PL/pgSQL's own: a declared composite variable is a record.
+                matches!(datum.node, Some(Datum::Var(_) | Datum::Rec(_)))
+                    && datum.lineno().is_some_and(|lineno| lineno > 0)
+                    && !implicit.get(dno).copied().unwrap_or(true)
+            })
+            .map(|(dno, _)| dno)
+            .collect()
+    }
 }
 
 #[cfg(feature = "testing")]

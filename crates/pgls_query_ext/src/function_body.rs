@@ -62,6 +62,11 @@ impl EmbeddedStatement {
             ..self
         }
     }
+
+    /// The range in the containing statement of `range` in [`Self::sql`].
+    pub fn source_range(&self, range: TextRange) -> TextRange {
+        self.offsets.range_to_source(range) + self.range.start()
+    }
 }
 
 impl EmbeddedKind {
