@@ -758,6 +758,10 @@ export interface LinterRules {
    */
   multipleAlterTable?: RuleConfiguration_for_Null;
   /**
+   * Statements that control can never reach in a PL/pgSQL function or DO block.
+   */
+  noUnreachableCode?: RuleConfiguration_for_Null;
+  /**
    * An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates.
    */
   operatorTypeMismatch?: RuleConfiguration_for_Null;

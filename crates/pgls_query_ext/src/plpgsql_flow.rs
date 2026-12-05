@@ -1,0 +1,468 @@
+//! Where control can go in a PL/pgSQL function: which statements it can reach, which statements
+//! it can continue after, and whether it can reach the end of the body.
+//!
+//! The analysis only claims that control can't get somewhere when no path leads there, whatever
+//! the values of the conditions: an `IF` continues if any of its branches does, a `WHILE` or `FOR`
+//! loop always may (it may run zero times), and a `LOOP` only through an `EXIT` that targets it.
+//! An exception handler may run after any statement of its block, since nearly every statement
+//! can raise, so a block continues if its body or any of its handlers does. Unlike plpgsql_check,
+//! it doesn't match the conditions of the handlers with the errors that the block raises: other
+//! statements of the block can raise those too.
+//!
+//! Like PL/pgSQL ([`exec_stmts`]), a statement leaves its list when it is a `RETURN`, a `RAISE` of
+//! level `EXCEPTION`, an `EXIT` or a `CONTINUE` without `WHEN`, or a statement all of whose paths
+//! end in one of these.
+//!
+//! [`exec_stmts`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L1996
+
+use pgls_query::protobuf::{PLpgSqlFunction, PLpgSqlStmt, PLpgSqlStmtBlock, p_lpg_sql_stmt::Node};
+
+/// How many steps [`PlpgsqlFlow::of`] takes at most: one per statement, branch and compound
+/// statement, plus the compound statements an `EXIT` leaves. A body with this many statements
+/// takes Postgres minutes to compile, so a walk that gets this far is broken.
+const FLOW_STEPS_MAX: usize = 10_000_000;
+
+/// The level of a `RAISE EXCEPTION`, `ERROR` ([`elog.h`]). A `RAISE` at this level or above
+/// raises an error, the others only report a message.
+///
+/// [`elog.h`]: https://github.com/postgres/postgres/blob/REL_18_6/src/include/utils/elog.h#L52
+const ERROR_LEVEL: i32 = 21;
+
+/// Where control can go in a PL/pgSQL function, see the module documentation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlpgsqlFlow {
+    /// One per statement of [`PLpgSqlFunction::statements`], in its order, like
+    /// [`PlpgsqlLocations::statements`](crate::plpgsql_body::PlpgsqlLocations::statements).
+    pub statements: Vec<StatementFlow>,
+    /// Whether control can reach the end of the body without a `RETURN` of the body. PL/pgSQL
+    /// adds a `RETURN` at the end of functions without a result, of procedures and of `DO`
+    /// blocks ([`add_dummy_return`]); it doesn't count as one.
+    ///
+    /// [`add_dummy_return`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L940
+    pub falls_off_end: bool,
+}
+
+/// Where control can go at one statement of a PL/pgSQL function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatementFlow {
+    /// Whether control can reach the statement from the start of the function.
+    pub reachable: bool,
+    /// Whether control, once at the statement, can continue with the statement after it. Not for
+    /// a `RETURN`, a `RAISE EXCEPTION`, or an `EXIT` or `CONTINUE` without `WHEN`.
+    pub continues: bool,
+    /// The statement before it in the same list of statements, like the body of a loop, as an
+    /// index into [`PlpgsqlFlow::statements`]. `None` for the first statement of a list.
+    pub previous: Option<usize>,
+}
+
+/// A compound statement whose lists of statements the walk of [`PlpgsqlFlow::of`] is in.
+struct Frame<'f> {
+    /// The statement's index, `None` for the block of the function.
+    index: Option<usize>,
+    /// The label that an `EXIT` can name, empty if there is none.
+    label: &'f str,
+    /// Whether an `EXIT` without a label leaves it.
+    is_loop: bool,
+    /// Whether control continues after it once it reached the end of one of its lists, `false`
+    /// only for `LOOP`, whose body starts over.
+    end_continues: bool,
+    /// Its lists of statements, in the order of [`PLpgSqlStmt::children`].
+    lists: Vec<&'f [PLpgSqlStmt]>,
+    list: usize,
+    position: usize,
+    /// The statement before `position` in the current list.
+    previous: Option<usize>,
+    /// Whether control can reach the statement at `position`, once at the compound statement.
+    live: bool,
+    /// Whether control can reach the compound statement from the start of the function.
+    reachable: bool,
+    /// Whether control continues after the statement: from the end of a list or by an `EXIT`.
+    continues: bool,
+}
+
+impl<'f> Frame<'f> {
+    fn block(index: Option<usize>, block: &'f PLpgSqlStmtBlock, reachable: bool) -> Self {
+        let handlers = block
+            .exceptions
+            .iter()
+            .flat_map(|exceptions| &exceptions.exc_list);
+        let lists = std::iter::once(block.body.as_slice())
+            .chain(handlers.map(|handler| handler.action.as_slice()))
+            .collect();
+        Self::new(index, &block.label, false, true, lists, reachable)
+    }
+
+    fn new(
+        index: Option<usize>,
+        label: &'f str,
+        is_loop: bool,
+        end_continues: bool,
+        lists: Vec<&'f [PLpgSqlStmt]>,
+        reachable: bool,
+    ) -> Self {
+        Self {
+            index,
+            label,
+            is_loop,
+            end_continues,
+            lists,
+            list: 0,
+            position: 0,
+            previous: None,
+            live: true,
+            reachable,
+            continues: false,
+        }
+    }
+
+    /// The frame of the compound statement `stmt`, `None` if it has no statements nested in it.
+    fn of(index: usize, stmt: &'f PLpgSqlStmt, reachable: bool) -> Option<Self> {
+        let frame = |label, is_loop, end_continues, lists| {
+            Self::new(Some(index), label, is_loop, end_continues, lists, reachable)
+        };
+        // These loops may run zero times.
+        let loop_frame = |label, body: &'f [PLpgSqlStmt]| Self {
+            continues: true,
+            ..frame(label, true, true, vec![body])
+        };
+        Some(match stmt.node.as_ref()? {
+            Node::StmtBlock(block) => Self::block(Some(index), block, reachable),
+            // Without `ELSE`, control continues when no condition holds: an empty `ELSE`.
+            Node::StmtIf(stmt) => frame(
+                "",
+                false,
+                true,
+                std::iter::once(stmt.then_body.as_slice())
+                    .chain(stmt.elsif_list.iter().map(|elsif| elsif.stmts.as_slice()))
+                    .chain([stmt.else_body.as_slice()])
+                    .collect(),
+            ),
+            // Without `ELSE`, a `CASE` that matches no `WHEN` raises `case_not_found`
+            // ([`exec_stmt_case`]).
+            //
+            // [`exec_stmt_case`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2556
+            Node::StmtCase(stmt) => frame(
+                "",
+                false,
+                true,
+                stmt.case_when_list
+                    .iter()
+                    .map(|when| when.stmts.as_slice())
+                    .chain(stmt.have_else.then_some(stmt.else_stmts.as_slice()))
+                    .collect(),
+            ),
+            Node::StmtLoop(stmt) => frame(&stmt.label, true, false, vec![stmt.body.as_slice()]),
+            Node::StmtWhile(stmt) => loop_frame(&stmt.label, &stmt.body),
+            Node::StmtFori(stmt) => loop_frame(&stmt.label, &stmt.body),
+            Node::StmtFors(stmt) => loop_frame(&stmt.label, &stmt.body),
+            Node::StmtForc(stmt) => loop_frame(&stmt.label, &stmt.body),
+            Node::StmtForeachA(stmt) => loop_frame(&stmt.label, &stmt.body),
+            Node::StmtDynfors(stmt) => loop_frame(&stmt.label, &stmt.body),
+            _ => return None,
+        })
+    }
+}
+
+impl PlpgsqlFlow {
+    /// Where control can go in `function`.
+    ///
+    /// Takes O(statements + depth of the statements each `EXIT` leaves), with an explicit stack.
+    pub fn of(function: &PLpgSqlFunction) -> Self {
+        let Some(action) = &function.action else {
+            return Self::default();
+        };
+        let mut statements: Vec<StatementFlow> = Vec::new();
+        let mut stack = vec![Frame::block(None, action, true)];
+        let mut steps = 0usize;
+        while let Some(frame) = stack.last_mut() {
+            steps += 1;
+            if steps > FLOW_STEPS_MAX {
+                tracing::warn!(
+                    "stopped following the control flow of a PL/pgSQL function after {FLOW_STEPS_MAX} steps"
+                );
+                return Self::unknown(function);
+            }
+            let list = frame.lists.get(frame.list).copied().unwrap_or_default();
+            let Some(stmt) = list.get(frame.position) else {
+                frame.continues |= frame.live && frame.end_continues;
+                if frame.list + 1 < frame.lists.len() {
+                    frame.list += 1;
+                    frame.position = 0;
+                    frame.previous = None;
+                    frame.live = true;
+                    continue;
+                }
+                let Some(done) = stack.pop() else { break };
+                let Some(parent) = stack.last_mut() else {
+                    return Self {
+                        statements,
+                        falls_off_end: done.continues,
+                    };
+                };
+                if let Some(index) = done.index
+                    && let Some(flow) = statements.get_mut(index)
+                {
+                    flow.continues = done.continues;
+                }
+                parent.live &= done.continues;
+                continue;
+            };
+            frame.position += 1;
+            let index = statements.len();
+            let reachable = frame.reachable && frame.live;
+            statements.push(StatementFlow {
+                reachable,
+                continues: true,
+                previous: frame.previous.replace(index),
+            });
+            if let Some(nested) = Frame::of(index, stmt, reachable) {
+                stack.push(nested);
+                continue;
+            }
+            let continues = match &stmt.node {
+                // The `RETURN` that PL/pgSQL adds is on line 0, and is no `RETURN` of the body.
+                Some(Node::StmtReturn(stmt)) => stmt.lineno == 0,
+                Some(Node::StmtRaise(stmt)) => stmt.elog_level < ERROR_LEVEL,
+                Some(Node::StmtExit(exit)) => {
+                    if exit.is_exit {
+                        steps += Self::exit(&mut stack, &exit.label);
+                    }
+                    exit.cond.is_some()
+                }
+                _ => true,
+            };
+            if let Some(frame) = stack.last_mut() {
+                frame.live &= continues;
+            }
+            if let Some(flow) = statements.get_mut(index) {
+                flow.continues = continues;
+            }
+        }
+        Self::unknown(function)
+    }
+
+    /// Marks the statement that an `EXIT` with `label` at the top of `stack` leaves as one that
+    /// control continues after, if control can reach the `EXIT` from it. Returns the number of
+    /// frames it looked at.
+    fn exit(stack: &mut [Frame], label: &str) -> usize {
+        let target = stack.iter().rposition(|frame| {
+            if label.is_empty() {
+                frame.is_loop
+            } else {
+                frame.label == label
+            }
+        });
+        let Some(target) = target else {
+            // PL/pgSQL rejects an `EXIT` outside a loop or with a label of no enclosing statement.
+            return stack.len();
+        };
+        let frames = stack.get_mut(target..).unwrap_or_default();
+        if frames.iter().all(|frame| frame.live)
+            && let Some(frame) = frames.first_mut()
+        {
+            frame.continues = true;
+        }
+        stack.len() - target
+    }
+
+    /// The flow of `function` when it can't be followed: every statement may be reached and
+    /// continued after.
+    fn unknown(function: &PLpgSqlFunction) -> Self {
+        let statements = function
+            .statements()
+            .map(|_| StatementFlow {
+                reachable: true,
+                continues: true,
+                previous: None,
+            })
+            .collect();
+        Self {
+            statements,
+            falls_off_end: true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PlpgsqlFlow;
+
+    impl PlpgsqlFlow {
+        /// The first statement of each piece of unreachable code: the statements that control
+        /// can't reach although it can reach the statement before them in their list.
+        fn unreachable(&self) -> impl Iterator<Item = usize> + '_ {
+            self.statements
+                .iter()
+                .enumerate()
+                .filter(|(_, flow)| {
+                    !flow.reachable
+                        && flow
+                            .previous
+                            .and_then(|previous| self.statements.get(previous))
+                            .is_some_and(|previous| previous.reachable)
+                })
+                .map(|(index, _)| index)
+        }
+    }
+
+    /// The flow of the one function of `sql`.
+    fn flow_of(sql: &str) -> (PlpgsqlFlow, Vec<i32>) {
+        let function = pgls_query::parse_plpgsql(sql)
+            .unwrap()
+            .into_functions()
+            .remove(0);
+        let flow = PlpgsqlFlow::of(&function);
+        let lines: Vec<i32> = function.statements().map(|stmt| stmt.lineno()).collect();
+        assert_eq!(flow.statements.len(), lines.len(), "one per statement");
+        (flow, lines)
+    }
+
+    /// The lines of the starts of unreachable code in the body of a function returning `int`,
+    /// and whether control can reach its end.
+    fn unreachable(body: &str) -> (Vec<i32>, bool) {
+        let (flow, lines) = flow_of(&format!(
+            "create function f(a int) returns int language plpgsql as $${body}\n$$"
+        ));
+        let unreachable = flow
+            .unreachable()
+            .map(|index| lines[index])
+            .filter(|lineno| *lineno > 0)
+            .collect();
+        (unreachable, flow.falls_off_end)
+    }
+
+    #[test]
+    fn statements_after_a_return_or_an_error_are_unreachable() {
+        assert_eq!(
+            unreachable("begin\n return 1;\n a := 2;\n a := 3;\nend"),
+            (vec![3], false)
+        );
+        assert_eq!(
+            unreachable("begin\n raise exception 'x';\n return 1;\nend"),
+            (vec![3], false)
+        );
+        // Other levels only report a message.
+        assert_eq!(
+            unreachable("begin\n raise notice 'x';\n return 1;\nend"),
+            (vec![], false)
+        );
+        assert_eq!(unreachable("begin\n a := 1;\nend"), (vec![], true));
+    }
+
+    #[test]
+    fn branches_continue_if_any_of_them_does() {
+        let body =
+            "begin\n if a > 0 then\n  return 1;\n else\n  return 2;\n end if;\n return 3;\nend";
+        assert_eq!(unreachable(body), (vec![7], false));
+        let body = "begin\n if a > 0 then\n  return 1;\n elsif a < 0 then\n  a := 1;\n else\n  return 2;\n end if;\n return 3;\nend";
+        assert_eq!(unreachable(body), (vec![], false));
+        // Without `ELSE`, control continues when the condition doesn't hold.
+        let body = "begin\n if a > 0 then\n  return 1;\n end if;\n return 3;\nend";
+        assert_eq!(unreachable(body), (vec![], false));
+        // A `CASE` without `ELSE` raises when no `WHEN` matches.
+        let body = "begin\n case a\n  when 1 then return 1;\n  when 2 then return 2;\n end case;\n return 3;\nend";
+        assert_eq!(unreachable(body), (vec![6], false));
+        let body = "begin\n case a\n  when 1 then return 1;\n  else\n end case;\n return 3;\nend";
+        assert_eq!(unreachable(body), (vec![], false));
+    }
+
+    #[test]
+    fn loops_continue_unless_they_are_endless() {
+        // `LOOP` only ends by an `EXIT`.
+        let body = "begin\n loop\n  a := a + 1;\n end loop;\n return 1;\nend";
+        assert_eq!(unreachable(body), (vec![5], false));
+        let body = "begin\n loop\n  exit when a > 0;\n end loop;\n return 1;\nend";
+        assert_eq!(unreachable(body), (vec![], false));
+        // `CONTINUE` starts the loop over.
+        let body = "begin\n loop\n  a := a + 1;\n  continue when a = 1;\n  return a;\n end loop;\n return 3;\nend";
+        assert_eq!(unreachable(body), (vec![7], false));
+        // The `EXIT` leaves the inner loop only.
+        let body =
+            "begin\n loop\n  loop\n   exit;\n  end loop;\n  return 1;\n end loop;\n return 2;\nend";
+        assert_eq!(unreachable(body), (vec![8], false));
+        // An `EXIT` that can't be reached doesn't leave the loop.
+        let body = "begin\n loop\n  return 1;\n  exit;\n end loop;\n return 2;\nend";
+        assert_eq!(unreachable(body), (vec![4, 6], false));
+        // An `EXIT` with a label leaves the statement with that label.
+        let body = "begin\n <<outer>> loop\n  loop\n   exit outer;\n  end loop;\n end loop;\n return 1;\nend";
+        assert_eq!(unreachable(body), (vec![], false));
+        let body = "begin\n <<b>> begin\n  exit b;\n  a := 1;\n end;\n return 1;\nend";
+        assert_eq!(unreachable(body), (vec![4], false));
+        // Other loops may run zero times.
+        let body = "begin\n for i in 1..10 loop\n  return i;\n end loop;\n while a > 0 loop\n  return a;\n end loop;\n return 1;\nend";
+        assert_eq!(unreachable(body), (vec![], false));
+    }
+
+    #[test]
+    fn exception_handlers_may_run_after_any_statement() {
+        let body = "begin\n begin\n  return 1;\n exception when others then\n  a := 2;\n end;\n return a;\nend";
+        assert_eq!(unreachable(body), (vec![], false));
+        let body = "begin\n begin\n  raise division_by_zero;\n exception when data_exception then\n  return -1;\n end;\n return 0;\nend";
+        assert_eq!(unreachable(body), (vec![7], false));
+        // plpgsql_check reports the `RETURN 0`: no handler matches `division_by_zero`. But the
+        // `INSERT` may raise `unique_violation`.
+        let body = "begin\n begin\n  insert into t values (a);\n  raise division_by_zero;\n exception when unique_violation then\n  null;\n end;\n return 0;\nend";
+        assert_eq!(unreachable(body), (vec![], false));
+    }
+
+    #[test]
+    fn unreachable_code_is_reported_once_per_piece() {
+        // Only the `IF`, not the statements of its branches.
+        let body =
+            "begin\n return 1;\n if a > 0 then\n  a := 1;\n  return 2;\n  a := 3;\n end if;\nend";
+        assert_eq!(unreachable(body), (vec![3], false));
+    }
+
+    #[test]
+    fn the_return_that_plpgsql_adds_is_not_a_return_of_the_body() {
+        let (flow, lines) = flow_of(
+            "create function f() returns void language plpgsql as $$begin\n return;\nend\n$$",
+        );
+        assert_eq!(lines, [2]);
+        assert!(!flow.falls_off_end);
+        let (flow, lines) =
+            flow_of("do $$begin\n raise notice 'x';\nexception when others then\n null;\nend\n$$");
+        // PL/pgSQL wraps a block with handlers in a block of its own, the function's, with the
+        // `RETURN` after it.
+        assert_eq!(lines, [1, 2, 0]);
+        assert!(flow.falls_off_end);
+        assert_eq!(flow.unreachable().count(), 0);
+    }
+
+    /// Following the control flow takes O(statements), with an explicit stack.
+    #[test]
+    fn nested_statements_are_followed_without_recursion() {
+        // libpg_query doesn't serialize deeper trees.
+        let depth = 40;
+        let body = format!(
+            "begin\n{}return 1;\n{}a := 1;\nend",
+            "loop\n".repeat(depth),
+            "end loop;\n".repeat(depth)
+        );
+        let (unreachable, falls_off_end) = unreachable(&body);
+        assert_eq!(unreachable.len(), 1);
+        assert!(!falls_off_end);
+    }
+
+    /// 20,000 statements take 7 ms in a debug build and 3 ms in a release build.
+    #[test]
+    fn many_statements_are_followed_in_linear_time() {
+        let body = format!(
+            "begin\n{}return 1;\nend",
+            "if a > 0 then\n a := 1;\nelse\n loop\n  exit when a > 1;\n end loop;\nend if;\n"
+                .repeat(5_000)
+        );
+        let function = pgls_query::parse_plpgsql(&format!(
+            "create function f(a int) returns int language plpgsql as $${body}$$"
+        ))
+        .unwrap()
+        .into_functions()
+        .remove(0);
+        let start = std::time::Instant::now();
+        let flow = PlpgsqlFlow::of(&function);
+        let elapsed = start.elapsed();
+        assert_eq!(flow.statements.len(), 20_001);
+        assert_eq!(flow.unreachable().count(), 0);
+        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+    }
+}

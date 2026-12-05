@@ -21,12 +21,12 @@ mod registry;
 mod transaction_block;
 
 // Re-export linter-specific types
-pub use linter_context::{FileKind, LinterRuleContext, StatementContext};
+pub use linter_context::{FileKind, LinterRuleContext, PlpgsqlFunctionContext, StatementContext};
 pub use linter_options::{LinterOptions, LinterRules, RuleOptions};
 pub use linter_registry::{
     LinterRegistryRuleParams, LinterRuleRegistry, LinterRuleRegistryBuilder,
 };
-pub use linter_rule::{LinterDiagnostic, LinterRule, RuleFix};
+pub use linter_rule::{LinterDiagnostic, LinterRule, RuleFix, RuleScope};
 pub use pgls_walk::{
     AnalysableStatement, AnalysedFileContext, Direction, ResolveOptions, STOP_CHECK_INTERVAL, Unit,
     UnparsableStatement, Walk, WalkParams, WalkState, is_plain_query, walk_statements,
@@ -202,6 +202,9 @@ impl<'a> Analyser<'a> {
             })
             .collect();
         let collect_lookups = rules.iter().any(|rule| rule.reads_lookups);
+        let function_rules = rules
+            .iter()
+            .any(|rule| rule.scope == RuleScope::PlpgsqlFunction);
         if self.rule_timings {
             result.rule_timings = rules
                 .iter()
@@ -260,7 +263,18 @@ impl<'a> Analyser<'a> {
                 && !stmt.has_unknown_values
                 && validated;
 
-            let statement = StatementContext::new(stmt, collect_lookups);
+            // The rules over whole PL/pgSQL functions run once per function, on the statement
+            // that creates it.
+            let plpgsql_function = (function_rules && stmt.function.is_none())
+                .then(|| stmt.plpgsql_function())
+                .flatten();
+            let statement = StatementContext::new(stmt, collect_lookups)
+                .with_plpgsql(plpgsql_function.as_deref());
+            let plpgsql = stmt.is_plpgsql();
+            // The pragmas of plpgsql_check in a PL/pgSQL body are calls of its function, like
+            // `PERFORM plpgsql_check_pragma('disable:check')`, which no rule reports.
+            let is_pragma = plpgsql
+                && matches!(root, pgls_query::NodeEnum::SelectStmt(select) if select.is_plpgsql_check_pragma(true));
             let mut reported_database_error = false;
 
             let rule_params = LinterRegistryRuleParams {
@@ -269,10 +283,11 @@ impl<'a> Analyser<'a> {
                 analysed_file_context: file_context,
                 statement: &statement,
             };
-            let plpgsql = stmt.is_plpgsql();
             for (index, rule) in rules.iter().enumerate() {
                 if (rule.group == TYPECHECK_GROUP && !typecheck_statement)
                     || (plpgsql && !rule.in_plpgsql_bodies)
+                    || is_pragma
+                    || (rule.scope == RuleScope::PlpgsqlFunction && statement.plpgsql().is_none())
                 {
                     continue;
                 }
@@ -586,6 +601,49 @@ mod tests {
         assert!(!marked("update users set name = 'a', id = 1"));
     }
 
+    /// The pragmas of plpgsql_check in a PL/pgSQL body are calls of its function, which no rule
+    /// reports, even where the extension isn't installed or the call isn't schema-qualified.
+    #[test]
+    fn plpgsql_check_pragmas_are_not_reported() {
+        let rule_filter = RuleFilter::Rule("style", "requireFunctionSchema");
+        let options = LinterOptions::default();
+        let analyser = Analyser::new(crate::AnalyserConfig {
+            options: &options,
+            filter: AnalysisFilter {
+                enabled_rules: Some(slice::from_ref(&rule_filter)),
+                ..Default::default()
+            },
+        });
+        let create = "create function f() returns void language plpgsql as $$
+            begin perform plpgsql_check_pragma('disable:check'); end $$";
+        let function = pgls_query::parse_plpgsql(create)
+            .unwrap()
+            .into_functions()
+            .remove(0);
+        let create = pgls_query::parse(create).unwrap().into_root().unwrap();
+        let (_, scope) = pgls_resolve::FunctionContext::plpgsql(&create, &function)
+            .unwrap()
+            .remove(0);
+        let reported = |function: Option<pgls_resolve::FunctionContext>| {
+            // The query that PL/pgSQL makes of the `PERFORM`.
+            let sql = "SELECT plpgsql_check_pragma('disable:check')";
+            let root = pgls_query::parse(sql).unwrap().into_root().unwrap();
+            let range = TextRange::new(0.into(), u32::try_from(sql.len()).unwrap().into());
+            let stmt = AnalysableStatement::new(root, range)
+                .with_sql(sql)
+                .with_function(function);
+            analyser
+                .analyse(crate::AnalyserParams {
+                    stmts: vec![stmt],
+                    ..Default::default()
+                })
+                .diagnostics
+                .len()
+        };
+        assert_eq!(reported(None), 1);
+        assert_eq!(reported(Some(scope)), 0);
+    }
+
     #[ignore]
     #[test]
     fn debug_test() {
@@ -723,6 +781,63 @@ create function g() returns void language plpgsql as 'begin perform ''x'' || mis
             })
             .collect();
         assert_eq!(texts, ["missing_a", "missing_b", "missing_c", "missing_d"]);
+    }
+
+    /// Every rule gets the catalog, and `typecheck` only switches the typecheck rules: here
+    /// `avoidAlterEnumAddValue` reads the server version from it either way.
+    #[test]
+    fn every_rule_gets_the_catalog() {
+        let sql = "alter type my_enum add value 'new_value';\nselect * from missing;";
+        let rules = [
+            RuleFilter::Rule("correctness", "avoidAlterEnumAddValue"),
+            RuleFilter::Rule("typecheck", "unknownRelation"),
+        ];
+        let options = LinterOptions::default();
+        let analyser = Analyser::new(crate::AnalyserConfig {
+            options: &options,
+            filter: AnalysisFilter::from_enabled_rules(&rules),
+        });
+        let postgres_11 = pgls_catalog::Snapshot {
+            version: pgls_catalog::Version {
+                version_num: Some(110_000),
+                major_version: Some(11),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let catalog_base = std::sync::Arc::new(pgls_catalog::CatalogBase::new(
+            std::sync::Arc::new(postgres_11),
+        ));
+        let rules_reported = |typecheck: bool| {
+            let stmts = pgls_statement_splitter::split(sql)
+                .ranges
+                .into_iter()
+                .map(|range| {
+                    let text = &sql[range];
+                    let root = pgls_query::parse(text).unwrap().into_root().unwrap();
+                    AnalysableStatement::new(root, range).with_sql(text)
+                })
+                .collect();
+            let mut rules: Vec<_> = analyser
+                .analyse(crate::AnalyserParams {
+                    stmts,
+                    catalog_base: Some(catalog_base.clone()),
+                    search_path: vec!["public".into()],
+                    typecheck,
+                    ..Default::default()
+                })
+                .diagnostics
+                .iter()
+                .map(LinterDiagnostic::get_category_name)
+                .collect();
+            rules.sort_unstable();
+            rules
+        };
+        assert_eq!(
+            rules_reported(true),
+            ["lint/avoidAlterEnumAddValue", "lint/unknownRelation"]
+        );
+        assert_eq!(rules_reported(false), ["lint/avoidAlterEnumAddValue"]);
     }
 
     /// The catalog of a fresh database of the newest Postgres of the regression fixtures.

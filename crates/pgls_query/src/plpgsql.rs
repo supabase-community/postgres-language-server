@@ -599,4 +599,26 @@ mod tests {
             assert!(err.is_false_positive_without_catalog(), "{input}: {err}");
         }
     }
+
+    #[test]
+    fn performs_of_plpgsql_check_pragmas() {
+        let function = parse_plpgsql(
+            "create function f() returns void language plpgsql as $$
+            begin
+                perform plpgsql_check_pragma('disable:check');
+                perform 'PRAGMA:enable:check';
+                perform 'pragmatic';
+                perform pg_sleep(1);
+                raise notice 'pragma:x';
+            end $$",
+        )
+        .unwrap()
+        .into_functions()
+        .remove(0);
+        let pragmas: Vec<bool> = function
+            .statements()
+            .map(PLpgSqlStmt::is_plpgsql_check_pragma)
+            .collect();
+        assert_eq!(pragmas, [true, true, false, false, false, false]);
+    }
 }

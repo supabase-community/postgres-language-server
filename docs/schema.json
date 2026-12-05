@@ -1711,6 +1711,17 @@
             }
           ]
         },
+        "noUnreachableCode": {
+          "description": "Statements that control can never reach in a PL/pgSQL function or DO block.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "operatorTypeMismatch": {
           "description": "An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates.",
           "anyOf": [

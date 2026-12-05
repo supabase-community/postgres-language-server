@@ -157,4 +157,26 @@ impl PLpgSqlStmt {
             _ => None,
         }
     }
+
+    /// Whether the statement is a `PERFORM` of a pragma of the plpgsql_check extension, like
+    /// `PERFORM plpgsql_check_pragma('disable:check')` or `PERFORM 'PRAGMA:disable:check'`, see
+    /// [`SelectStmt::is_plpgsql_check_pragma`](crate::protobuf::SelectStmt::is_plpgsql_check_pragma).
+    ///
+    /// Cost: parsing the query of a `PERFORM` that mentions `pragma`.
+    pub fn is_plpgsql_check_pragma(&self) -> bool {
+        let Some(Node::StmtPerform(perform)) = &self.node else {
+            return false;
+        };
+        let Some(query) = perform.expr.as_ref().map(|expr| expr.query.as_str()) else {
+            return false;
+        };
+        // A pragma is a short call or string, so most queries are told apart without a parse.
+        if !query.to_ascii_lowercase().contains("pragma") {
+            return false;
+        }
+        matches!(
+            crate::parse(query).ok().and_then(|parsed| parsed.into_root()),
+            Some(crate::NodeEnum::SelectStmt(select)) if select.is_plpgsql_check_pragma(true)
+        )
+    }
 }
