@@ -702,12 +702,20 @@ impl Document {
         self.cache.tree(&stmt.id, self.generation)
     }
 
-    /// The range of the top-level statement that contains `offset`, and the PL/pgSQL body of the
-    /// function or `DO` block it is, if it is one.
+    /// The range of the top-level statement that contains `offset`, the PL/pgSQL body of the
+    /// function or `DO` block it is, if it is one, and its cached parse tree, if libpg_query
+    /// parsed it.
     ///
     /// Cost: O(log statements) to find it, and a scan of the statement for the body.
     #[cfg(feature = "db")]
-    pub(crate) fn plpgsql_body_at(&self, offset: TextSize) -> Option<(TextRange, PlpgsqlBody<'_>)> {
+    pub(crate) fn plpgsql_body_at(
+        &self,
+        offset: TextSize,
+    ) -> Option<(
+        TextRange,
+        PlpgsqlBody<'_>,
+        Option<Arc<pgls_query::protobuf::PLpgSqlFunction>>,
+    )> {
         let ranges = &self.split.ranges;
         let range = *ranges
             .get(
@@ -717,9 +725,14 @@ impl Document {
             )
             .filter(|range| range.contains_inclusive(offset))?;
         let text = self.text().get(std::ops::Range::<usize>::from(range))?;
-        let ast = self.cache.parse(&StatementId::new(text), self.generation);
+        let id = StatementId::new(text);
+        let ast = self.cache.parse(&id, self.generation);
         let body = PlpgsqlBody::of(ast.as_ref().as_ref().ok()?, text)?;
-        Some((range, body))
+        let function = self
+            .cache
+            .plpgsql_parse(&id, self.generation)
+            .and_then(|parsed| parsed.ok().flatten());
+        Some((range, body, function))
     }
 
     /// What the walk takes of `stmt`: the statement if it parses, its syntax error, and the
