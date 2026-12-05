@@ -129,7 +129,14 @@ impl DatabaseResults {
             result
                 .diagnostics
                 .iter()
-                .filter(|diagnostic| diagnostic.category() == Some(category!("plpgsql_check")))
+                .filter(|diagnostic| {
+                    // plpgsql_check's own category, or the category of the lint rule that ports
+                    // the check, see `pgls_plpgsql_check::PlPgSqlCheckIssue::rule`.
+                    diagnostic.category().is_some_and(|category| {
+                        category == category!("plpgsql_check")
+                            || category.name().starts_with("lint/")
+                    })
+                })
                 .cloned()
                 .collect()
         })
