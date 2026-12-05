@@ -5,7 +5,7 @@
 //! printer writes the type, the collation and the arguments of a cursor from the tokens of the
 //! declaration, and the rest from the tree.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use pgls_query::{
     Identifier,
@@ -15,9 +15,9 @@ use pgls_query::{
 };
 
 /// A token of a declaration as written.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Word<'a> {
-    pub text: &'a str,
+#[derive(Debug, Clone)]
+pub(crate) struct Word {
+    pub text: String,
     /// Whether whitespace precedes the token in the source, which the printer keeps as a space:
     /// joining two tokens could make one of them.
     pub space_before: bool,
@@ -28,43 +28,37 @@ pub(crate) struct Word<'a> {
 /// A declaration of a variable, `name [CONSTANT] type [COLLATE c] [NOT NULL] [:= default];`, or of
 /// a cursor, `name [[NO] SCROLL] CURSOR [(arguments)] FOR query;`. The default and the query are
 /// in the tree. https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L506
-#[derive(Debug)]
-pub(crate) enum Declaration<'a> {
+#[derive(Debug, Clone)]
+pub(crate) enum Declaration {
     Variable {
         constant: bool,
-        datatype: Vec<Word<'a>>,
-        collation: Vec<Word<'a>>,
+        datatype: Vec<Word>,
+        collation: Vec<Word>,
         not_null: bool,
         has_default: bool,
     },
     Cursor {
         /// `SCROLL` or `NO SCROLL`, as written.
-        scroll: Vec<Word<'a>>,
+        scroll: Vec<Word>,
         /// The parenthesized argument list as written, if there is one.
-        arguments: Vec<Word<'a>>,
+        arguments: Vec<Word>,
     },
-}
-
-/// The declarations of a body, by the number of the variable they declare (`dno`).
-#[derive(Debug, Default)]
-pub(crate) struct Declarations<'a> {
-    by_dno: HashMap<i32, Declaration<'a>>,
 }
 
 /// Why the declarations of a body can't be read, so that it stays as written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UnreadableDeclarations;
 
-impl<'a> Declarations<'a> {
-    /// The declarations of `body`, whose tokens are `tokens`, matched with the variables of
-    /// `function`: the sections in the order they are written with the blocks that declare
+impl Declaration {
+    /// The declarations of `body`, whose tokens are `tokens`, by the number of the variable they
+    /// declare (`dno`), matched with the variables of `function`: the sections in the order they are written with the blocks that declare
     /// variables, and the declarations of a section with the variables of its block. Anything
     /// that doesn't match, like an `ALIAS`, which declares no variable, can't be read.
-    pub(crate) fn read(
-        body: &'a str,
+    pub(crate) fn read_all(
+        body: &str,
         tokens: &[ScanToken],
         function: &PLpgSqlFunction,
-    ) -> Result<Self, UnreadableDeclarations> {
+    ) -> Result<HashMap<i32, Declaration>, UnreadableDeclarations> {
         let tokens: Vec<_> = tokens
             .iter()
             .filter(|token| !token.is_comment())
@@ -80,7 +74,7 @@ impl<'a> Declarations<'a> {
                 Some(Node::StmtBlock(block)) => Some(block),
                 _ => None,
             }));
-        let cursor_arguments = Self::cursor_arguments(function);
+        let cursor_arguments = function.cursor_arguments();
         let declared = blocks
             .map(|block| {
                 block
@@ -131,40 +125,15 @@ impl<'a> Declarations<'a> {
         if sections.next().is_some() {
             return Err(UnreadableDeclarations);
         }
-        Ok(Self { by_dno })
-    }
-
-    /// The declaration of the variable `dno`.
-    pub(crate) fn get(&self, dno: i32) -> Option<&Declaration<'a>> {
-        self.by_dno.get(&dno)
-    }
-
-    /// The variables of `function` that are arguments of a cursor, which its declaration
-    /// declares.
-    pub(crate) fn cursor_arguments(function: &PLpgSqlFunction) -> HashSet<i32> {
-        function
-            .datums
-            .iter()
-            .filter_map(|datum| match &datum.node {
-                Some(p_lpg_sql_datum::Node::Var(var)) if var.cursor_explicit_argrow >= 0 => {
-                    usize::try_from(var.cursor_explicit_argrow).ok()
-                }
-                _ => None,
-            })
-            .filter_map(|argrow| match &function.datums.get(argrow)?.node {
-                Some(p_lpg_sql_datum::Node::Row(row)) => Some(row),
-                _ => None,
-            })
-            .flat_map(|row| row.fields.iter().map(|field| field.varno))
-            .collect()
+        Ok(by_dno)
     }
 
     /// The `DECLARE` sections of a body, each with the name and the declaration of each of its
     /// declarations, the empty ones left out. A `DECLARE` starts a section where a statement
     /// can start, and the section ends at the `BEGIN` where a declaration could start.
     fn sections(
-        tokens: &[ScannedWord<'a>],
-    ) -> Result<Vec<Vec<(String, Declaration<'a>)>>, UnreadableDeclarations> {
+        tokens: &[ScannedWord<'_>],
+    ) -> Result<Vec<Vec<(String, Declaration)>>, UnreadableDeclarations> {
         let mut sections = Vec::new();
         let mut index = 0;
         // Ends: every iteration moves past at least one token.
@@ -173,7 +142,7 @@ impl<'a> Declarations<'a> {
                 None => true,
                 Some(previous) => {
                     previous.token == Token::Ascii59
-                        || (previous.token == Token::Op && previous.word.text == ">>")
+                        || (previous.token == Token::Op && previous.text == ">>")
                         || ["begin", "then", "else", "loop"]
                             .iter()
                             .any(|keyword| previous.is(keyword))
@@ -207,7 +176,7 @@ impl<'a> Declarations<'a> {
                     index += 1;
                 }
                 let declaration = tokens.get(start..index).ok_or(UnreadableDeclarations)?;
-                declarations.push(Self::declaration(declaration)?);
+                declarations.push(Self::parse(declaration)?);
                 // The `;`.
                 index += 1;
             }
@@ -219,18 +188,16 @@ impl<'a> Declarations<'a> {
     }
 
     /// The name and the declaration of the tokens of a declaration, without its `;`.
-    fn declaration(
-        tokens: &[ScannedWord<'a>],
-    ) -> Result<(String, Declaration<'a>), UnreadableDeclarations> {
+    fn parse(tokens: &[ScannedWord<'_>]) -> Result<(String, Declaration), UnreadableDeclarations> {
         let [name, rest @ ..] = tokens else {
             return Err(UnreadableDeclarations);
         };
         if !matches!(name.token, Token::Ident) && name.keyword == KeywordKind::NoKeyword {
             return Err(UnreadableDeclarations);
         }
-        let name = Identifier::new(name.word.text).name();
+        let name = Identifier::new(name.text).name();
 
-        let words = |tokens: &[ScannedWord<'a>]| tokens.iter().map(|token| token.word).collect();
+        let words = |tokens: &[ScannedWord<'_>]| tokens.iter().map(ScannedWord::word).collect();
         let cursor = rest
             .iter()
             .take(3)
@@ -295,7 +262,7 @@ impl<'a> Declarations<'a> {
         if datatype.is_empty() {
             return Err(UnreadableDeclarations);
         }
-        let mut collation: &[ScannedWord<'a>] = &[];
+        let mut collation: &[ScannedWord<'_>] = &[];
         if rest.first().is_some_and(|token| token.is("collate")) {
             let tail = rest.get(1..).unwrap_or_default();
             let end = tail
@@ -340,7 +307,9 @@ impl<'a> Declarations<'a> {
 /// A token of a body with what the reading of the declarations needs.
 #[derive(Debug, Clone, Copy)]
 struct ScannedWord<'a> {
-    word: Word<'a>,
+    text: &'a str,
+    space_before: bool,
+    folds_case: bool,
     token: Token,
     keyword: KeywordKind,
 }
@@ -358,11 +327,9 @@ impl<'a> ScannedWord<'a> {
         let folds_case = (token.token() == Token::Ident && !text.starts_with('"'))
             || keyword != KeywordKind::NoKeyword;
         Some(Self {
-            word: Word {
-                text,
-                space_before,
-                folds_case,
-            },
+            text,
+            space_before,
+            folds_case,
             token: token.token(),
             keyword,
         })
@@ -370,6 +337,14 @@ impl<'a> ScannedWord<'a> {
 
     /// Whether the token is the word `keyword`, unquoted, in any case.
     fn is(&self, keyword: &str) -> bool {
-        self.word.folds_case && self.word.text.eq_ignore_ascii_case(keyword)
+        self.folds_case && self.text.eq_ignore_ascii_case(keyword)
+    }
+
+    fn word(&self) -> Word {
+        Word {
+            text: self.text.to_string(),
+            space_before: self.space_before,
+            folds_case: self.folds_case,
+        }
     }
 }

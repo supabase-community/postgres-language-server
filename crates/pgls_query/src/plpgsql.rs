@@ -1,14 +1,16 @@
+use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::sync::LazyLock;
 
 use prost::Message;
 use regex::Regex;
 
+use crate::NodeEnum;
 use crate::bindings::*;
 use crate::error::*;
 use crate::protobuf::{
-    self, PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, p_lpg_sql_datum,
-    p_lpg_sql_stmt::Node,
+    self, PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, ScanToken, SelectStmt, Token,
+    p_lpg_sql_datum, p_lpg_sql_stmt::Node,
 };
 
 /// Parses the PL/pgSQL functions of the `CREATE FUNCTION`, `CREATE PROCEDURE` and `DO` statements
@@ -104,6 +106,82 @@ impl PLpgSqlExpr {
     pub fn is_assignment(&self) -> bool {
         RAW_PARSE_PLPGSQL_ASSIGN.contains(&self.parse_mode)
     }
+
+    /// The SQL of the expression, parsed the way PL/pgSQL has Postgres parse it, or its text as
+    /// written if it has a comment, which the tree of the SQL doesn't keep, or doesn't parse.
+    pub fn sql(&self) -> PLpgSqlExprSql<'_> {
+        let query = self.query.as_str();
+        let Ok(scan) = crate::scan(query) else {
+            return PLpgSqlExprSql::Written(query);
+        };
+        if scan.tokens.iter().any(ScanToken::is_comment) {
+            return PLpgSqlExprSql::Written(query);
+        }
+        self.parse_sql(&scan.tokens)
+            .unwrap_or(PLpgSqlExprSql::Written(query))
+    }
+
+    fn parse_sql(&self, tokens: &[ScanToken]) -> Option<PLpgSqlExprSql<'_>> {
+        let query = self.query.as_str();
+        if self.is_statement() {
+            return crate::parse(query)
+                .ok()?
+                .into_root()
+                .map(|statement| PLpgSqlExprSql::Statement(Box::new(statement)));
+        }
+        if !self.is_assignment() {
+            return Some(PLpgSqlExprSql::Select(PLpgSqlExprSql::select(query)?));
+        }
+        // The target ends at the first `:=` or `=` outside its subscripts.
+        let mut depth = 0usize;
+        let equals = tokens.iter().find(|token| {
+            match token.token() {
+                Token::Ascii91 => depth += 1,
+                Token::Ascii93 => depth = depth.saturating_sub(1),
+                Token::ColonEquals | Token::Ascii61 if depth == 0 => return true,
+                _ => {}
+            }
+            false
+        })?;
+        let target = query.get(..usize::try_from(equals.start).ok()?)?.trim_end();
+        let value = query.get(usize::try_from(equals.end).ok()?..)?;
+        Some(PLpgSqlExprSql::Assignment {
+            target,
+            value: PLpgSqlExprSql::select(value)?,
+        })
+    }
+}
+
+/// The SQL of a [`PLpgSqlExpr`], see [`PLpgSqlExpr::sql`].
+#[derive(Debug)]
+pub enum PLpgSqlExprSql<'a> {
+    /// A statement, like the query of `RETURN QUERY` or a statement of its own.
+    Statement(Box<NodeEnum>),
+    /// An expression, which Postgres parses like the select list and the clauses of a `SELECT`
+    /// (`PLpgSQL_Expr`), so as `SELECT <expression>`.
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17560
+    Select(Box<SelectStmt>),
+    /// An assignment, `target := value`, with the target as written (`PLAssignStmt`).
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17597
+    Assignment {
+        target: &'a str,
+        value: Box<SelectStmt>,
+    },
+    /// Text that doesn't parse, or has a comment.
+    Written(&'a str),
+}
+
+impl PLpgSqlExprSql<'_> {
+    /// `SELECT <expression>`.
+    fn select(expression: &str) -> Option<Box<SelectStmt>> {
+        match crate::parse(&format!("SELECT {expression}"))
+            .ok()?
+            .into_root()?
+        {
+            NodeEnum::SelectStmt(select) => Some(select),
+            _ => None,
+        }
+    }
 }
 
 impl PLpgSqlFunction {
@@ -123,6 +201,25 @@ impl PLpgSqlFunction {
             stack.extend(children);
             Some(stmt)
         })
+    }
+
+    /// The variables that are arguments of a cursor, which the cursor's declaration declares, by
+    /// their number.
+    pub fn cursor_arguments(&self) -> HashSet<i32> {
+        self.datums
+            .iter()
+            .filter_map(|datum| match &datum.node {
+                Some(p_lpg_sql_datum::Node::Var(var)) if var.cursor_explicit_argrow >= 0 => {
+                    usize::try_from(var.cursor_explicit_argrow).ok()
+                }
+                _ => None,
+            })
+            .filter_map(|argrow| match &self.datums.get(argrow)?.node {
+                Some(p_lpg_sql_datum::Node::Row(row)) => Some(row),
+                _ => None,
+            })
+            .flat_map(|row| row.fields.iter().map(|field| field.varno))
+            .collect()
     }
 
     /// The expressions of the function: the defaults and cursor queries of its variables, and
@@ -688,6 +785,54 @@ mod tests {
             .map(|expr| expr.query.as_str())
             .collect();
         assert_eq!(defaults, ["'{}'", "select k"]);
+    }
+
+    #[test]
+    fn parses_the_sql_of_expressions() {
+        let result = parse_plpgsql(
+            "create function f(a int) returns void language plpgsql as $$
+            declare
+              c cursor (k int) for select k;
+              x int;
+            begin
+              x := a + 1;
+              x := count(*) from t;
+              if a /* odd */ > 0 then perform g(); end if;
+            end $$",
+        )
+        .unwrap();
+        let function = result.function().unwrap();
+        let sql: Vec<_> = function
+            .expressions()
+            .map(|expr| match expr.sql() {
+                PLpgSqlExprSql::Statement(_) => "statement".to_string(),
+                PLpgSqlExprSql::Select(select) => {
+                    format!(
+                        "select of {:?}",
+                        select.select_list_values().map(|v| v.len())
+                    )
+                }
+                PLpgSqlExprSql::Assignment { target, value } => {
+                    format!(
+                        "{target} := {:?}",
+                        value.select_list_values().map(|v| v.len())
+                    )
+                }
+                PLpgSqlExprSql::Written(text) => format!("written {text}"),
+            })
+            .collect();
+        assert_eq!(
+            sql,
+            [
+                "statement",
+                "x := Some(1)",
+                // A value with clauses has no plain select list.
+                "x := None",
+                "written a /* odd */ > 0",
+                "statement",
+            ]
+        );
+        assert_eq!(function.cursor_arguments().len(), 1);
     }
 
     #[test]
