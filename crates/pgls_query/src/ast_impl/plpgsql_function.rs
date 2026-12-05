@@ -90,6 +90,48 @@ impl PLpgSqlFunction {
         }
     }
 
+    /// The variables that PL/pgSQL sets itself while the function runs, as indices into
+    /// [`Self::datums`]: the variable of each integer `FOR` loop, at each iteration from a
+    /// counter of its own ([`exec_stmt_fori`]), `FOUND`, after each statement that can find rows,
+    /// and the `TG_` variables of a trigger function.
+    ///
+    /// Cost: O(statements + datums).
+    ///
+    /// [`exec_stmt_fori`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2696
+    pub fn maintained_variables(&self) -> Vec<usize> {
+        use crate::protobuf::{PLpgSqlPromiseType, p_lpg_sql_datum::Node as Datum};
+
+        let loops = self.statements().filter_map(|stmt| match &stmt.node {
+            Some(Node::StmtFori(stmt)) => Some(stmt.var_dno),
+            _ => None,
+        });
+        let triggers =
+            self.datums
+                .iter()
+                .enumerate()
+                .filter_map(|(dno, datum)| match &datum.node {
+                    Some(Datum::Var(var))
+                        if !matches!(
+                            var.promise(),
+                            PLpgSqlPromiseType::PlpgsqlPromiseNone
+                                | PLpgSqlPromiseType::PlpgsqlPromiseTypeUndefined
+                        ) =>
+                    {
+                        i32::try_from(dno).ok()
+                    }
+                    _ => None,
+                });
+        let mut dnos: Vec<usize> = loops
+            .chain(std::iter::once(self.found_varno))
+            .chain(triggers)
+            .filter_map(|dno| usize::try_from(dno).ok())
+            .filter(|&dno| dno < self.datums.len())
+            .collect();
+        dnos.sort_unstable();
+        dnos.dedup();
+        dnos
+    }
+
     /// The variables and records that the body declares, as indices into [`Self::datums`]: those
     /// of its `DECLARE` sections, and the record of a `FOR` loop over a cursor. Not those that
     /// PL/pgSQL declares itself, which are on line 0 or have no name: the parameters, `FOUND`,

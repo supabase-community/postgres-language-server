@@ -147,6 +147,8 @@ export type Category =
   | "lint/lockTimeoutWarning"
   | "lint/missingFromClauseEntry"
   | "lint/multipleAlterTable"
+  | "lint/noAutomaticVariableAssignment"
+  | "lint/noCompositeOutParameter"
   | "lint/noUnassignedOutParameters"
   | "lint/noUnreachableCode"
   | "lint/noUnreadParameters"
@@ -1095,6 +1097,10 @@ export interface LinterGroups {
    */
   nursery?: RulePlainConfiguration;
   /**
+   * Valid code that is slower than it needs to be. Not enabled by the recommended preset.
+   */
+  performance?: RulePlainConfiguration;
+  /**
    * Valid code that may be dangerous against a live database: locks, rewrites, or blocking.
    */
   safety?: RulePlainConfiguration;
@@ -1400,6 +1406,14 @@ export interface LinterRules {
    * Multiple ALTER TABLE statements on the same table should be combined into a single statement.
    */
   multipleAlterTable?: RuleConfiguration_for_Null;
+  /**
+   * Assignments to the variables that PL/pgSQL sets itself: the variable of an integer FOR loop, FOUND and the TG_ variables.
+   */
+  noAutomaticVariableAssignment?: RuleConfiguration_for_Null;
+  /**
+   * Composite OUT parameters of a PL/pgSQL function or procedure with other OUT parameters.
+   */
+  noCompositeOutParameter?: RuleConfiguration_for_Null;
   /**
    * OUT parameters of a PL/pgSQL function or procedure that its body never assigns.
    */
