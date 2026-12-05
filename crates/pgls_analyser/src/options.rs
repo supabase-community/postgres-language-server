@@ -100,6 +100,8 @@ pub type IdentifierTooLong =
     <lint::correctness::identifier_too_long::IdentifierTooLong as crate::LinterRule>::Options;
 pub type InsertColumnMismatch =
     <lint::typecheck::insert_column_mismatch::InsertColumnMismatch as crate::LinterRule>::Options;
+pub type IntoTargetMismatch =
+    <lint::typecheck::into_target_mismatch::IntoTargetMismatch as crate::LinterRule>::Options;
 pub type InvalidCast = <lint::typecheck::invalid_cast::InvalidCast as crate::LinterRule>::Options;
 pub type InvalidDropTypeSignature = < lint :: correctness :: invalid_drop_type_signature :: InvalidDropTypeSignature as crate :: LinterRule > :: Options ;
 pub type InvalidMerge =
@@ -111,6 +113,7 @@ pub type LockTimeoutWarning =
 pub type MissingFromClauseEntry = < lint :: typecheck :: missing_from_clause_entry :: MissingFromClauseEntry as crate :: LinterRule > :: Options ;
 pub type MultipleAlterTable =
     <lint::safety::multiple_alter_table::MultipleAlterTable as crate::LinterRule>::Options;
+pub type NoImplicitAssignmentCast = < lint :: performance :: no_implicit_assignment_cast :: NoImplicitAssignmentCast as crate :: LinterRule > :: Options ;
 pub type NoUnreachableCode =
     <lint::correctness::no_unreachable_code::NoUnreachableCode as crate::LinterRule>::Options;
 pub type OperatorTypeMismatch =

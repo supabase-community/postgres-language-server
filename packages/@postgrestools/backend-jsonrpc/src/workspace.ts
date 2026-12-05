@@ -140,6 +140,7 @@ export type Category =
   | "lint/generatedColumnAssignment"
   | "lint/identifierTooLong"
   | "lint/insertColumnMismatch"
+  | "lint/intoTargetMismatch"
   | "lint/invalidCast"
   | "lint/invalidDropTypeSignature"
   | "lint/invalidMerge"
@@ -147,6 +148,7 @@ export type Category =
   | "lint/lockTimeoutWarning"
   | "lint/missingFromClauseEntry"
   | "lint/multipleAlterTable"
+  | "lint/noImplicitAssignmentCast"
   | "lint/noUnreachableCode"
   | "lint/operatorTypeMismatch"
   | "lint/preferBigInt"
@@ -1090,6 +1092,10 @@ export interface LinterGroups {
    */
   nursery?: RulePlainConfiguration;
   /**
+   * Valid code that is slower than it needs to be. Not enabled by the recommended preset.
+   */
+  performance?: RulePlainConfiguration;
+  /**
    * Valid code that may be dangerous against a live database: locks, rewrites, or blocking.
    */
   safety?: RulePlainConfiguration;
@@ -1136,7 +1142,7 @@ export interface LinterRules {
    */
   ambiguousColumn?: RuleConfiguration_for_Null;
   /**
-   * An expression assigned to a column cannot be coerced to that column's type.
+   * An expression assigned to a column or a PL/pgSQL variable cannot be coerced to its type.
    */
   assignmentTypeMismatch?: RuleConfiguration_for_Null;
   /**
@@ -1368,6 +1374,10 @@ export interface LinterRules {
    */
   insertColumnMismatch?: RuleConfiguration_for_Null;
   /**
+   * A query of a PL/pgSQL function or DO block returns more or fewer columns than the variables it is assigned to.
+   */
+  intoTargetMismatch?: RuleConfiguration_for_Null;
+  /**
    * An explicit cast is not permitted between the source and target types.
    */
   invalidCast?: RuleConfiguration_for_Null;
@@ -1395,6 +1405,10 @@ export interface LinterRules {
    * Multiple ALTER TABLE statements on the same table should be combined into a single statement.
    */
   multipleAlterTable?: RuleConfiguration_for_Null;
+  /**
+   * A value of a PL/pgSQL function or DO block that is converted to the type of the variable it is assigned to each time it runs.
+   */
+  noImplicitAssignmentCast?: RuleConfiguration_for_Null;
   /**
    * Statements that control can never reach in a PL/pgSQL function or DO block.
    */

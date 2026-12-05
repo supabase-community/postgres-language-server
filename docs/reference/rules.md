@@ -72,6 +72,12 @@ Code that loses data or breaks existing clients.
 | [renamingObject](./rules/renaming-object.md) 🛠 | Renaming an object or an enum value may break existing clients. | [squawk/renaming-object](https://squawkhq.com/docs/renaming-object) |
 | [renamingTable](./rules/renaming-table.md) 🛠 | Renaming tables may break existing queries and application code. | [squawk/renaming-table](https://squawkhq.com/docs/renaming-table) |
 
+## Performance
+
+| Rule | Description | Source |
+| --- | --- | --- |
+| [noImplicitAssignmentCast](./rules/no-implicit-assignment-cast.md) | A value of a PL/pgSQL function or `DO` block that is converted to the type of the variable it is assigned to each time it runs. | [plpgsql_check/assign-cast-perf](https://github.com/okbob/plpgsql_check) |
+
 ## Safety
 
 Valid code that may be dangerous against a live database: locks, rewrites, or blocking.
@@ -135,11 +141,12 @@ Code that fails at runtime because of names or types.
 | Rule | Description | Source |
 | --- | --- | --- |
 | [ambiguousColumn](./rules/ambiguous-column.md) ✅ 🔌 | An unqualified column name matches columns of more than one relation in scope. |  |
-| [assignmentTypeMismatch](./rules/assignment-type-mismatch.md) ✅ 🔌 | An expression assigned to a column cannot be coerced to that column's type. |  |
+| [assignmentTypeMismatch](./rules/assignment-type-mismatch.md) ✅ 🔌 | An expression assigned to a column or a PL/pgSQL variable cannot be coerced to its type. | [plpgsql_check/assign-cast-no-assign](https://github.com/okbob/plpgsql_check), [plpgsql_check/assign-cast-none](https://github.com/okbob/plpgsql_check), [plpgsql_check/composite-to-scalar](https://github.com/okbob/plpgsql_check), [plpgsql_check/scalar-to-composite](https://github.com/okbob/plpgsql_check) |
 | [functionArgumentMismatch](./rules/function-argument-mismatch.md) ✅ 🔌 | A function name and argument count exist, but its argument types do not select exactly one overload, or `CALL` selects a function that isn't a procedure. |  |
 | [functionReturnTypeMismatch](./rules/function-return-type-mismatch.md) ✅ 🔌 | The final statement of a SQL function doesn't return what the function is declared to return. |  |
 | [generatedColumnAssignment](./rules/generated-column-assignment.md) ✅ 🔌 | An `INSERT` or `UPDATE` assigns a value to a generated column or a `GENERATED ALWAYS` identity column. |  |
 | [insertColumnMismatch](./rules/insert-column-mismatch.md) ✅ 🔌 | An `INSERT` has a different number of target columns than values. |  |
+| [intoTargetMismatch](./rules/into-target-mismatch.md) 🔌 | A query of a PL/pgSQL function or `DO` block returns more or fewer columns than the variables it is assigned to. | [plpgsql_check/into-target-count](https://github.com/okbob/plpgsql_check) |
 | [invalidCast](./rules/invalid-cast.md) ✅ 🔌 | An explicit cast is not permitted between the source and target types. |  |
 | [invalidMerge](./rules/invalid-merge.md) ✅ 🔌 | A `MERGE`, or `merge_action()`, that Postgres rejects. |  |
 | [invalidSelectInto](./rules/invalid-select-into.md) ✅ 🔌 | A `SELECT ... INTO` that Postgres rejects. |  |

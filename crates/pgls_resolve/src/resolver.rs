@@ -20,7 +20,6 @@ use super::{
     plpgsql::PlpgsqlName,
     scope::{Cte, Level, OutputNames},
     span::Tokens,
-    utils::function_param_type,
 };
 use pgls_catalog::TypeKind;
 use pgls_catalog::typing::{ResolvedFunction, Type, TypeId};
@@ -347,20 +346,15 @@ impl<'a> Resolver<'a> {
     /// The type of what `name` means, if it is certain.
     pub(crate) fn function_name_type(&self, name: FunctionName) -> Option<Type> {
         match name {
-            FunctionName::Param(index) => {
-                function_param_type(self, self.function?.params.get(index)?)
-            }
-            FunctionName::Variable(index) => {
-                let type_name = self.plpgsql()?.variable(index)?.type_name.as_deref()?;
-                let info = self
-                    .catalog
-                    .type_(Some("pg_catalog"), type_name, self.search_path)
-                    .found()?;
-                if info.kind == Some(TypeKind::Pseudo) {
-                    return None;
-                }
-                info.id.map(Type::Named)
-            }
+            FunctionName::Param(index) => self
+                .function?
+                .params
+                .get(index)?
+                .type_in(self.catalog, self.search_path),
+            FunctionName::Variable(index) => self
+                .plpgsql()?
+                .variable(index)?
+                .type_in(self.catalog, self.search_path),
             FunctionName::Alias => None,
         }
     }

@@ -44,8 +44,8 @@ mod utils;
 mod volatility;
 pub use volatility::contains_volatile_functions;
 
-use pgls_catalog::Catalog;
-use pgls_catalog::typing::{TypedColumn, resolve_unknown_outputs};
+use pgls_catalog::typing::{Type, TypedColumn, resolve_unknown_outputs};
+use pgls_catalog::{Catalog, Lookup, TypeKind};
 use pgls_query::{NodeEnum, protobuf};
 use pgls_text_size::TextRange;
 use resolver::Resolver;
@@ -71,6 +71,33 @@ impl FunctionParam {
             label.push_str("[]");
         }
         label
+    }
+
+    /// The type of the parameter in the body of its function. Postgres parses the body when the
+    /// function is called, with polymorphic parameters (`anyelement`, `anyarray`, ...) resolved
+    /// to the types of the call's arguments ([`prepare_sql_fn_parse_info`]), so their type in
+    /// the body is unknown. Other pseudo-types are not allowed for parameters of SQL functions
+    /// ([`fmgr_sql_validator`]).
+    ///
+    /// [`prepare_sql_fn_parse_info`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/functions.c#L286
+    /// [`fmgr_sql_validator`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_proc.c#L873
+    pub fn type_in(&self, catalog: &Catalog, search_path: &[String]) -> Option<Type> {
+        let Lookup::Found(mut info) =
+            catalog.type_(self.type_schema.as_deref(), &self.type_name, search_path)
+        else {
+            return None;
+        };
+        if info.kind == Some(TypeKind::Pseudo) {
+            return None;
+        }
+        if self.is_array {
+            let element = info.id.as_ref()?;
+            let Lookup::Found(array) = catalog.type_by_id(element) else {
+                return None;
+            };
+            return array.array.map(Type::Named);
+        }
+        info.id.take().map(Type::Named)
     }
 }
 

@@ -1,0 +1,143 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- Values of PL/pgSQL assignments, defaults, INTO and FOR loops whose conversion through text certainly fails.
+create function typecheck_plpgsql_assign(done boolean, n int) returns int language plpgsql as $$
+declare
+  -- expect_lint/assignmentTypeMismatch
+  since int := current_date;
+  arr int[];
+  m int;
+begin
+  -- expect_lint/assignmentTypeMismatch
+  m := done;
+  -- expect_lint/assignmentTypeMismatch
+  m := row(1, 2);
+  -- expect_lint/assignmentTypeMismatch
+  arr := n;
+  begin
+    -- expect_lint/assignmentTypeMismatch
+    select true, 1 into m, n;
+  exception when others then
+    -- expect_lint/assignmentTypeMismatch
+    m := gen_random_uuid();
+  end;
+  -- expect_lint/assignmentTypeMismatch
+  for m in select array[1, 2] loop
+    null;
+  end loop;
+  return m;
+end
+$$;
+
+-- expect_lint/assignmentTypeMismatch
+create function typecheck_plpgsql_quoted(done boolean) returns int language plpgsql as '
+declare
+  m int;
+begin
+  m := done;
+  return m;
+end';
+
+do $$
+declare
+  flag boolean;
+begin
+  -- expect_lint/assignmentTypeMismatch
+  flag := row(true);
+end
+$$;
+
+```
+
+# Diagnostics
+lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable since is of type integer but the value is of type date.
+  
+  i There is no assignment cast from date to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
+  
+  i Convert the value explicitly, or change the type of the variable.
+  
+
+
+lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable m is of type integer but the value is of type boolean.
+  
+  i There is no assignment cast from boolean to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
+  
+  i Convert the value explicitly, or change the type of the variable.
+  
+
+
+lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable m is of type integer but the value is of type record.
+  
+  i There is no assignment cast from record to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
+  
+  i Convert the value explicitly, or change the type of the variable.
+  
+
+
+lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable arr is of type integer[] but the value is of type integer.
+  
+  i There is no assignment cast from integer to integer[], so PL/pgSQL converts the value through its text, which integer[] doesn't accept. It fails when it runs.
+  
+  i Convert the value explicitly, or change the type of the variable.
+  
+
+
+lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable m is of type integer but the value is of type uuid.
+  
+  i There is no assignment cast from uuid to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
+  
+  i Convert the value explicitly, or change the type of the variable.
+  
+
+
+lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable m is of type integer but the value is of type boolean.
+  
+  i There is no assignment cast from boolean to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
+  
+  i Convert the value explicitly, or change the type of the variable.
+  
+
+
+lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable m is of type integer but the value is of type integer[].
+  
+  i There is no assignment cast from integer[] to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
+  
+  i Convert the value explicitly, or change the type of the variable.
+  
+
+
+lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable m is of type integer but the value is of type boolean.
+  
+  i There is no assignment cast from boolean to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
+  
+  i Convert the value explicitly, or change the type of the variable.
+  
+
+
+lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable flag is of type boolean but the value is of type record.
+  
+  i There is no assignment cast from record to boolean, so PL/pgSQL converts the value through its text, which boolean doesn't accept. It fails when it runs.
+  
+  i Convert the value explicitly, or change the type of the variable.

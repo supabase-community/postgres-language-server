@@ -13,6 +13,17 @@ impl PLpgSqlDatum {
         }
     }
 
+    /// The name of a variable, row or record, as PL/pgSQL keeps it: folded to lower case unless
+    /// it was quoted, `$1` for an unnamed parameter. `None` for a field of a record.
+    pub fn name(&self) -> Option<&str> {
+        match self.node.as_ref()? {
+            p_lpg_sql_datum::Node::Var(var) => Some(&var.refname),
+            p_lpg_sql_datum::Node::Row(row) => Some(&row.refname),
+            p_lpg_sql_datum::Node::Rec(rec) => Some(&rec.refname),
+            p_lpg_sql_datum::Node::Recfield(_) => None,
+        }
+    }
+
     /// The default value of a variable, and the query of a cursor variable.
     pub fn expressions(&self) -> Vec<&PLpgSqlExpr> {
         match &self.node {
