@@ -1109,6 +1109,17 @@ async fn format_restores_psql_string_variables_and_defined_tests() {
     );
 }
 
+/// psql writes `:"status"` as a quoted identifier, which stands in for it, so a name of the same
+/// statement, like the column `status`, doesn't collide with it. Found in sqlfluff's
+/// `psql_variable_bare.sql` by the corpus.
+#[test]
+fn format_restores_a_psql_identifier_variable_named_like_a_column() {
+    assert_eq!(
+        format_content("SELECT count(*) FROM foo WHERE status = :\"status\";\n"),
+        "select count(*) from foo where status = :\"status\";\n"
+    );
+}
+
 /// A parameter that runs into the next one, like `$x:i`, is one name to psql. The conversion pads
 /// `$x` with a space, `J.x $1`, which reads as a cast, and the formatter wrote
 /// `cast(:i as j.$x)`. The statement stays as written. Found by the `formatter_roundtrip` fuzz
