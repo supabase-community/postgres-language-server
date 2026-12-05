@@ -1,4 +1,6 @@
--- Subqueries and SQL statements, which are queries of their own.
+-- Subqueries and SQL statements, which are queries of their own, clauses that only filter or
+-- order the one row of an expression, like plpgsql_check, and the expressions without a column
+-- or with several, which Postgres rejects and noMultiColumnExpression reports.
 -- expect_no_diagnostics
 create table t (a int);
 
@@ -17,5 +19,9 @@ begin
   if exists (select from t) then
     n := n + 1;
   end if;
+  n := 1 where n > 0;
+  n := 1 order by 1 limit 1;
+  n := a, a from t;
+  n := from t;
 end
 $$;

@@ -1,4 +1,4 @@
--- Expressions with a clause of a SELECT: in an assignment, a condition, a default, after a
+-- Expressions with a FROM, DISTINCT, GROUP BY or HAVING: in an assignment, a condition, a default, after a
 -- missing semicolon, in a nested block, an exception handler, a DO block and a quoted body.
 -- expect_lint/noQueryInExpression
 -- expect_lint/noQueryInExpression
@@ -21,7 +21,7 @@ begin
     delete from t where a = 10;
   end if;
   begin
-    v := 1 order by 1;
+    v := 1 group by 1;
   exception when others then
     v := distinct 1;
   end;

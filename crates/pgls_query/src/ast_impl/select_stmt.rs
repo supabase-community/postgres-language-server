@@ -33,13 +33,14 @@ impl SelectStmt {
         self.leftmost()?.into_clause.as_deref()
     }
 
-    /// The first clause of a select after its select list, by its keyword, like `FROM` or
-    /// `WHERE`, or `DISTINCT`, which comes before it. In the `SELECT` of a PL/pgSQL expression
-    /// ([`PLpgSqlExpr::select`]), such a clause makes the expression a query. `None` for a select
-    /// of only a select list, and for a set operation, `WITH` and `VALUES`, which a PL/pgSQL
-    /// expression can't be.
+    /// The first clause of a select that makes it read or group rows, by its keyword: `FROM`,
+    /// `DISTINCT`, `GROUP BY` or `HAVING`. In the `SELECT` of a PL/pgSQL expression
+    /// ([`PLpgSqlExpr::select`]), such a clause makes the expression a query, like plpgsql_check
+    /// tells them apart ([`is_pure_expr`]). `None` for other selects, and for a set operation,
+    /// `WITH` and `VALUES`, which a PL/pgSQL expression can't be.
     ///
     /// [`PLpgSqlExpr::select`]: crate::protobuf::PLpgSqlExpr::select
+    /// [`is_pure_expr`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L1130
     pub fn query_clause(&self) -> Option<&'static str> {
         if self.op() != SetOperation::SetopNone
             || self.with_clause.is_some()
@@ -50,14 +51,8 @@ impl SelectStmt {
         let clauses = [
             (!self.distinct_clause.is_empty(), "DISTINCT"),
             (!self.from_clause.is_empty(), "FROM"),
-            (self.where_clause.is_some(), "WHERE"),
             (!self.group_clause.is_empty(), "GROUP BY"),
             (self.having_clause.is_some(), "HAVING"),
-            (!self.window_clause.is_empty(), "WINDOW"),
-            (!self.sort_clause.is_empty(), "ORDER BY"),
-            (self.limit_count.is_some(), "LIMIT"),
-            (self.limit_offset.is_some(), "OFFSET"),
-            (!self.locking_clause.is_empty(), "FOR UPDATE"),
         ];
         clauses
             .into_iter()
@@ -65,14 +60,25 @@ impl SelectStmt {
     }
 
     /// The select-list entry of a select that is a single expression, like `SELECT a + 1`: one
-    /// entry that isn't a `*`, and no clause after it, see [`Self::query_clause`]. `None` for any
-    /// other select.
+    /// entry that isn't a `*`, and no other clause. `None` for any other select.
     pub fn single_expression(&self) -> Option<&ResTarget> {
-        if self.op() != SetOperation::SetopNone
-            || self.with_clause.is_some()
-            || self.into_clause.is_some()
-            || self.query_clause().is_some()
-        {
+        let clauses = [
+            self.op() != SetOperation::SetopNone,
+            self.with_clause.is_some(),
+            !self.values_lists.is_empty(),
+            self.into_clause.is_some(),
+            !self.distinct_clause.is_empty(),
+            !self.from_clause.is_empty(),
+            self.where_clause.is_some(),
+            !self.group_clause.is_empty(),
+            self.having_clause.is_some(),
+            !self.window_clause.is_empty(),
+            !self.sort_clause.is_empty(),
+            self.limit_count.is_some(),
+            self.limit_offset.is_some(),
+            !self.locking_clause.is_empty(),
+        ];
+        if clauses.into_iter().any(|present| present) {
             return None;
         }
         let [target] = self.target_list.as_slice() else {

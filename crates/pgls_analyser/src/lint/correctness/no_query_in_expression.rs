@@ -7,7 +7,7 @@ declare_lint_rule! {
     /// An expression of a PL/pgSQL function or `DO` block that is a query, like `x := a from t`.
     ///
     /// Postgres parses an expression like a `SELECT` without its keyword, so it accepts a `FROM`,
-    /// `WHERE` or any other clause of a `SELECT` after it. The expression then is a query: its
+    /// `GROUP BY`, `HAVING` or a `DISTINCT` in it. The expression then is a query: its
     /// value is that of the first row, `NULL` if there is none, and it fails with
     /// `query returned more than one row` if there are several ([`exec_eval_expr`]). Such a
     /// clause is often a mistake, like a missing `;` that makes the next statement part of the
@@ -66,9 +66,17 @@ impl LinterRule for NoQueryInExpression {
         let expressions = plpgsql.function().expressions().zip(plpgsql.selects());
         let mut diagnostics = Vec::new();
         for (expr, select) in expressions {
-            let Some(clause) = select.as_ref().and_then(|select| select.query_clause()) else {
+            let Some(select) = select else {
                 continue;
             };
+            let Some(clause) = select.query_clause() else {
+                continue;
+            };
+            // Postgres rejects an expression without a column or with several, which
+            // `noMultiColumnExpression` reports.
+            if select.target_list.is_empty() || select.columns_min() > 1 {
+                continue;
+            }
             diagnostics.push(
                 LinterDiagnostic::new(
                     rule_category!(),

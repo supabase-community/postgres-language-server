@@ -9,7 +9,7 @@
 An expression of a PL/pgSQL function or `DO` block that is a query, like `x := a from t`.
 
 Postgres parses an expression like a `SELECT` without its keyword, so it accepts a `FROM`,
-`WHERE` or any other clause of a `SELECT` after it. The expression then is a query: its
+`GROUP BY`, `HAVING` or a `DISTINCT` in it. The expression then is a query: its
 value is that of the first row, `NULL` if there is none, and it fails with
 `query returned more than one row` if there are several ([`exec_eval_expr`](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L5665)). Such a
 clause is often a mistake, like a missing `;` that makes the next statement part of the
