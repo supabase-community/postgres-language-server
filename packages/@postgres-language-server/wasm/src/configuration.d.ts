@@ -762,6 +762,14 @@ export interface LinterRules {
    */
   noUnreachableCode?: RuleConfiguration_for_Null;
   /**
+   * Variables of a PL/pgSQL function or DO block that are assigned but never read.
+   */
+  noUnreadVariables?: RuleConfiguration_for_Null;
+  /**
+   * Variables that a PL/pgSQL function or DO block declares but never uses.
+   */
+  noUnusedVariables?: RuleConfiguration_for_Null;
+  /**
    * An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates.
    */
   operatorTypeMismatch?: RuleConfiguration_for_Null;
