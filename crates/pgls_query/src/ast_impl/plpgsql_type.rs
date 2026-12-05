@@ -21,6 +21,8 @@ impl PLpgSqlFunction {
 impl PLpgSqlVar {
     /// Whether the variable is a `refcursor`, like a cursor variable.
     pub fn is_refcursor(&self) -> bool {
-        self.datatype.as_ref().is_some_and(PLpgSqlType::is_refcursor)
+        self.datatype
+            .as_ref()
+            .is_some_and(PLpgSqlType::is_refcursor)
     }
 }

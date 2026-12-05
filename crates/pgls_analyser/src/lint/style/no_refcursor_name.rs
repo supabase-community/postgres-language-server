@@ -68,24 +68,31 @@ impl LinterRule for NoRefcursorName {
         };
         // The expressions whose value names a cursor: the defaults of and assignments to
         // `refcursor` variables, and what a function returning `refcursor` returns.
-        let defaults = function.datums.iter().filter_map(|datum| match &datum.node {
-            Some(p_lpg_sql_datum::Node::Var(var)) if var.is_refcursor() => var.default_val.as_ref(),
-            _ => None,
-        });
-        let statements = function.statements().filter_map(|stmt| match stmt.node.as_ref()? {
-            p_lpg_sql_stmt::Node::StmtAssign(assign) => {
-                let target = function.datums.get(usize::try_from(assign.varno).ok()?)?;
-                if is_refcursor(target) {
-                    assign.expr.as_ref()
-                } else {
-                    None
+        let defaults = function
+            .datums
+            .iter()
+            .filter_map(|datum| match &datum.node {
+                Some(p_lpg_sql_datum::Node::Var(var)) if var.is_refcursor() => {
+                    var.default_val.as_ref()
                 }
-            }
-            p_lpg_sql_stmt::Node::StmtReturn(ret) if function.returns_refcursor() => {
-                ret.expr.as_ref()
-            }
-            _ => None,
-        });
+                _ => None,
+            });
+        let statements = function
+            .statements()
+            .filter_map(|stmt| match stmt.node.as_ref()? {
+                p_lpg_sql_stmt::Node::StmtAssign(assign) => {
+                    let target = function.datums.get(usize::try_from(assign.varno).ok()?)?;
+                    if is_refcursor(target) {
+                        assign.expr.as_ref()
+                    } else {
+                        None
+                    }
+                }
+                p_lpg_sql_stmt::Node::StmtReturn(ret) if function.returns_refcursor() => {
+                    ret.expr.as_ref()
+                }
+                _ => None,
+            });
         let names: Vec<&PLpgSqlExpr> = defaults.chain(statements).collect();
 
         let expressions = function.expressions().zip(plpgsql.selects());

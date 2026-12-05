@@ -116,16 +116,20 @@ impl<'f> PlpgsqlLocations<'f> {
     ///
     /// Cost: O(expressions log expressions).
     fn new(statements: Vec<StatementLocation<'f>>, variables: Vec<VariableLocation<'f>>) -> Self {
-        let address = |location: &ExpressionLocation<'_>| std::ptr::from_ref(location.expr) as usize;
+        let address =
+            |location: &ExpressionLocation<'_>| std::ptr::from_ref(location.expr) as usize;
         let of_statements = statements.iter().enumerate().flat_map(|(i, stmt)| {
-            stmt.expressions.iter().enumerate().map(move |(j, location)| {
-                (address(location), ExpressionIndex::Statement(i, j))
-            })
+            stmt.expressions
+                .iter()
+                .enumerate()
+                .map(move |(j, location)| (address(location), ExpressionIndex::Statement(i, j)))
         });
         let of_variables = variables.iter().enumerate().flat_map(|(i, variable)| {
-            variable.expressions.iter().enumerate().map(move |(j, location)| {
-                (address(location), ExpressionIndex::Variable(i, j))
-            })
+            variable
+                .expressions
+                .iter()
+                .enumerate()
+                .map(move |(j, location)| (address(location), ExpressionIndex::Variable(i, j)))
         });
         let mut by_address: Vec<_> = of_statements.chain(of_variables).collect();
         by_address.sort_unstable_by_key(|(address, _)| *address);
@@ -150,7 +154,10 @@ impl<'f> PlpgsqlLocations<'f> {
             ExpressionIndex::Statement(i, j) => self.statements.get(i)?.expressions.get(j)?,
             ExpressionIndex::Variable(i, j) => self.variables.get(i)?.expressions.get(j)?,
         };
-        debug_assert!(std::ptr::eq(location.expr, expr), "the index is that of the expression");
+        debug_assert!(
+            std::ptr::eq(location.expr, expr),
+            "the index is that of the expression"
+        );
         location.statement.as_ref()
     }
 }

@@ -192,14 +192,14 @@ mod tests {
             .expressions()
             .map(|expr| {
                 let select = expr.select();
-                let select = select.as_ref();
                 (
                     expr.query.as_str(),
-                    select.and_then(|select| select.query_clause()),
-                    select.map(|select| select.columns_min()),
+                    select.as_ref().and_then(|select| select.query_clause()),
+                    select.as_ref().map(|select| select.columns_min()),
                     select
+                        .as_ref()
                         .and_then(|select| select.single_expression())
-                        .map(|target| target.name.as_str()),
+                        .map(|target| target.name.clone()),
                 )
             })
             .collect();
@@ -208,18 +208,23 @@ mod tests {
             [
                 ("1, 2", None, Some(2), None),
                 ("select k, l", None, Some(2), None),
-                ("x := 10 y", None, Some(1), Some("y")),
+                ("x := 10 y", None, Some(1), Some("y".into())),
                 ("x := count(*) from pg_class", Some("FROM"), Some(1), None),
-                ("x = 10 and", None, Some(1), Some("and")),
-                ("x := x", None, Some(1), Some("")),
-                ("x", None, Some(1), Some("")),
-                // PL/pgSQL tests the value of a simple `CASE` with `IN`.
-                ("\"__Case__Variable_2__\" IN (1, 2)", None, Some(1), Some("")),
+                ("x = 10 and", None, Some(1), Some("and".into())),
+                ("x := x", None, Some(1), Some("".into())),
+                ("x", None, Some(1), Some("".into())),
+                // PL/pgSQL tests the value of a simple `CASE`, in a variable it adds, with `IN`.
+                (
+                    "\"__Case__Variable_7__\" IN (1, 2)",
+                    None,
+                    Some(1),
+                    Some("".into())
+                ),
                 // The arguments of a cursor are a select list.
                 ("1 AS k, 2 AS l", None, Some(2), None),
                 // The `INTO` of a statement isn't in its query.
-                ("select 1", None, Some(1), Some("")),
-                ("'c'", None, Some(1), Some("")),
+                ("select 1", None, Some(1), Some("".into())),
+                ("'c'", None, Some(1), Some("".into())),
             ]
         );
     }

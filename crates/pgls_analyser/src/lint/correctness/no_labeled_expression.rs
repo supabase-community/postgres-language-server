@@ -129,9 +129,7 @@ mod tests {
     #[test]
     fn points_into_an_escaped_body() {
         assert_eq!(
-            spans(
-                "do 'declare v text; begin v := ''a'' || ''b'' c; end'"
-            ),
+            spans("do 'declare v text; begin v := ''a'' || ''b'' c; end'"),
             ["c"]
         );
     }

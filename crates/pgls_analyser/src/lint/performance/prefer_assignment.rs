@@ -74,7 +74,8 @@ impl LinterRule for PreferAssignment {
             let target = usize::try_from(execsql.target_dno)
                 .ok()
                 .and_then(|dno| function.datums.get(dno));
-            let Some(p_lpg_sql_datum::Node::Row(row)) = target.and_then(|datum| datum.node.as_ref())
+            let Some(p_lpg_sql_datum::Node::Row(row)) =
+                target.and_then(|datum| datum.node.as_ref())
             else {
                 continue;
             };
