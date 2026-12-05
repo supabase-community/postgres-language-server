@@ -1517,7 +1517,12 @@ impl Workspace for WorkspaceServer {
             // A statement that the checks haven't checked since an edit may still need its
             // suppressions of them.
             let pending = database.pending();
-            diagnostics.extend(database.diagnostics);
+            diagnostics.extend(
+                database
+                    .diagnostics
+                    .into_iter()
+                    .filter(|diagnostic| analysis.reports_database_diagnostic(diagnostic)),
+            );
             (database.plpgsql_checked, pending)
         };
         #[cfg(not(feature = "db"))]

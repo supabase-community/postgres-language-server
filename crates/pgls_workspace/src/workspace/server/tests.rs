@@ -1765,6 +1765,102 @@ async fn test_database_checks_report_up_when_down_repeats_the_statement(test_db:
     }
 }
 
+/// plpgsql_check's "unreachable code" is `noUnreachableCode`'s check. Where libpg_query can't parse
+/// the function without the catalog, the rule can't run, and the finding has the rule's category,
+/// also when the last run's results are reused. Where the configuration disables the rule, it is
+/// not reported.
+#[cfg(all(test, target_os = "linux"))]
+#[pgls_test_utils::db_test]
+async fn test_plpgsql_check_findings_of_lint_rules_follow_the_rule(test_db: PgPool) {
+    test_db
+        .execute(
+            "CREATE EXTENSION IF NOT EXISTS plpgsql_check;
+             CREATE SCHEMA IF NOT EXISTS unreachable;
+             CREATE TABLE IF NOT EXISTS unreachable.rows (id int);",
+        )
+        .await
+        .expect("setup sql failed");
+    let database = test_db
+        .connect_options()
+        .get_database()
+        .unwrap()
+        .to_string();
+    // libpg_query reads no type outside `pg_catalog`, so it can't parse the function.
+    let content = "create function public.unreachable_rec() returns int language plpgsql as $$
+declare
+  r unreachable.rows;
+begin
+  r.id := 1;
+  return r.id;
+  return 2;
+end;
+$$;";
+    let diagnostics = |rules: Option<pgls_configuration::Rules>| {
+        let mut conf = PartialConfiguration::init();
+        conf.merge_with(PartialConfiguration {
+            db: Some(PartialDatabaseConfiguration {
+                database: Some(database.clone()),
+                ..Default::default()
+            }),
+            linter: Some(pgls_configuration::PartialLinterConfiguration {
+                rules,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let (workspace, project_key) =
+            get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+        let path = PgLSPath::new("test.sql");
+        workspace
+            .open_file(OpenFileParams {
+                project_key,
+                path: path.clone(),
+                content: content.into(),
+                version: 1,
+            })
+            .expect("Unable to open test file");
+        [DatabaseChecks::Run, DatabaseChecks::Reuse].map(|database_checks| {
+            workspace
+                .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+                    project_key,
+                    path: path.clone(),
+                    categories: RuleCategories::all(),
+                    max_diagnostics: 100,
+                    only: vec![],
+                    skip: vec![],
+                    database_checks,
+                })
+                .expect("Unable to pull diagnostics")
+                .diagnostics
+                .iter()
+                .filter(|d| {
+                    d.category().is_some_and(|c| {
+                        c.name() == "lint/noUnreachableCode"
+                            || (c.name() == "plpgsql_check"
+                                && pgls_diagnostics::PrintDescription(*d).to_string()
+                                    == "unreachable code")
+                    })
+                })
+                .map(|d| {
+                    let span = d.location().span.expect("a span");
+                    (d.category().unwrap().name(), content[span].to_string())
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+
+    let relabelled = vec![("lint/noUnreachableCode", "return 2;".to_string())];
+    assert_eq!(diagnostics(None), [relabelled.clone(), relabelled]);
+
+    let disabled = pgls_configuration::Rules {
+        no_unreachable_code: Some(pgls_configuration::RuleConfiguration::Plain(
+            pgls_configuration::RulePlainConfiguration::Off,
+        )),
+        ..Default::default()
+    };
+    assert_eq!(diagnostics(Some(disabled)), [vec![], vec![]]);
+}
+
 /// A statement that an edit moved into a Down section without `lintDown` isn't reported from the
 /// last run, and its syntax error is reported again, as in a run.
 #[cfg(all(test, target_os = "linux"))]
