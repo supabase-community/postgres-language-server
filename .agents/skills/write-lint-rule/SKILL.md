@@ -22,5 +22,5 @@ description: Write or change a lint rule of pgls_analyser, from scaffolding to s
 - The parser truncates identifiers to 63 bytes. For the text as written, read the tokens (`ctx.tokens()`, `pgls_query::scan`).
 - `ctx.stmt().iter()` walks every nested node (CTEs, subqueries, `ON CONFLICT`, ...).
 - Rules about locks, scans and rewrites skip tables created earlier in the same transaction: `ctx.is_new_relation(relation)`. Rules that only matter in migrations set `applies_to: pgls_analyse::AppliesTo::Migration`.
-- `typecheck` rules and `banDuplicateColumnAssignments` run over Postgres' regression suite (`tests/postgres_regress.rs`); a finding on a statement Postgres accepted fails it. Only report what Postgres certainly rejects.
+- `typecheck` rules, `banDuplicateColumnAssignments` and `invalidFormatString` run over Postgres' regression suite (`tests/postgres_regress.rs`); a finding on a statement Postgres accepted fails it. Only report what Postgres certainly rejects.
 - To see a statement's AST, print `pgls_query::parse(sql)?.into_root()` with `{:#?}`, or edit and run the ignored `debug_test` in `src/lib.rs`.
