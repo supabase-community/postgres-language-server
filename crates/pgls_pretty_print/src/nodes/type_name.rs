@@ -21,7 +21,12 @@ pub(super) fn emit_type_name(e: &mut EventEmitter, n: &TypeName) {
 /// `type 'literal'`, a constant of a type. An interval's fields follow the literal: `interval '1'
 /// hour`, but `interval(3) '1'`.
 /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17417
-pub(super) fn emit_typed_literal(e: &mut EventEmitter, n: &TypeName, literal: &str) {
+pub(super) fn emit_typed_literal(
+    e: &mut EventEmitter,
+    n: &TypeName,
+    literal: &str,
+    literal_location: i32,
+) {
     let name_parts = collect_name_parts(n);
     let fields_follow = is_interval_type(&name_parts)
         && n.typmods
@@ -39,7 +44,9 @@ pub(super) fn emit_typed_literal(e: &mut EventEmitter, n: &TypeName, literal: &s
     } else {
         emit_type_name(e, n);
         e.space();
-        emit_single_quoted_str(e, literal);
+        // The literal is printed without emit_node, so this is the only place that can emit the
+        // comments written next to it.
+        emit_with_comments_at(e, literal_location, |e| emit_single_quoted_str(e, literal));
     }
 }
 

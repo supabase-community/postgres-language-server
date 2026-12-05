@@ -115,13 +115,7 @@ fn emit_transaction_option(e: &mut EventEmitter, def: &DefElem) {
     match def.defname.as_str() {
         "transaction_isolation" => {
             e.token(TokenKind::ISOLATION_KW);
-            e.space();
-            e.token(TokenKind::LEVEL_KW);
-
-            if let Some(level) = def_elem_string(def) {
-                e.space();
-                emit_keyword_sequence(e, level);
-            }
+            emit_isolation_level(e, def);
         }
         "transaction_read_only" => {
             if let Some(flag) = def_elem_bool(def) {
@@ -151,17 +145,6 @@ fn emit_transaction_option(e: &mut EventEmitter, def: &DefElem) {
     }
 }
 
-fn def_elem_string(def: &DefElem) -> Option<&str> {
-    let arg = def.arg.as_ref()?;
-    match arg.node.as_ref()? {
-        NodeEnum::AConst(a_const) => match a_const.val.as_ref()? {
-            a_const::Val::Sval(s) => Some(s.sval.as_str()),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 fn def_elem_bool(def: &DefElem) -> Option<bool> {
     let arg = def.arg.as_ref()?;
     match arg.node.as_ref()? {
@@ -174,11 +157,38 @@ fn def_elem_bool(def: &DefElem) -> Option<bool> {
     }
 }
 
-fn emit_keyword_sequence(e: &mut EventEmitter, value: &str) {
-    for (idx, part) in value.split_whitespace().enumerate() {
-        if idx > 0 {
-            e.space();
-        }
-        emit_keyword(e, &part.to_uppercase());
+/// Emits `LEVEL` and the isolation level of `ISOLATION LEVEL`, in BEGIN, START TRANSACTION and SET
+/// TRANSACTION. Call it right after `ISOLATION`.
+pub(super) fn emit_isolation_level(e: &mut EventEmitter, def: &DefElem) {
+    let level = def.arg.as_ref();
+    // LEVEL has no node, so the comments written before it trail the option, which is at
+    // ISOLATION, or lead the level. The other comments trailing the option follow LEVEL.
+    e.take_trailing_comments_before_keyword_at(def.location, "level");
+    if let Some(level) = level {
+        emit_comments_before_keyword(e, "level", level);
+    }
+    e.space();
+    e.token(TokenKind::LEVEL_KW);
+    e.take_trailing_comments_at(def.location);
+
+    if let Some(NodeEnum::AConst(constant)) = level.and_then(|level| level.node.as_ref())
+        && let Some(a_const::Val::Sval(words)) = &constant.val
+    {
+        e.space();
+        // The level is written as keywords rather than through emit_node, so this is the only
+        // place that can emit the comments written next to it. A comment after its first keyword
+        // stays before the keyword it was written before, as in `read /* x */ committed`.
+        emit_with_comments_at(e, constant.location, |e| {
+            for (index, word) in words.sval.split_whitespace().enumerate() {
+                if index > 0 {
+                    e.take_trailing_comments_before_keyword_at(
+                        constant.location,
+                        &word.to_ascii_lowercase(),
+                    );
+                    e.space();
+                }
+                emit_keyword(e, &word.to_uppercase());
+            }
+        });
     }
 }
