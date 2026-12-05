@@ -445,8 +445,11 @@ fn truncate(sql: &str, max: usize) -> String {
 
 /// The rules over whole PL/pgSQL functions, which report advice on functions Postgres accepts,
 /// like unreachable code.
-const PLPGSQL_FUNCTION_RULES: &[RuleFilter<'static>] =
-    &[RuleFilter::Rule("correctness", "noUnreachableCode")];
+const PLPGSQL_FUNCTION_RULES: &[RuleFilter<'static>] = &[
+    RuleFilter::Rule("correctness", "noUnreachableCode"),
+    RuleFilter::Rule("correctness", "noUnusedVariables"),
+    RuleFilter::Rule("correctness", "noUnreadVariables"),
+];
 
 /// Runs the rules over whole PL/pgSQL functions on the functions and `DO` blocks Postgres
 /// accepted, on the newest version, and snapshots what they report, for review: each finding must

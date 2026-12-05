@@ -3,3 +3,40 @@ source: crates/pgls_analyser/tests/postgres_regress.rs
 expression: "format!(\"{functions} PL/pgSQL functions and DO blocks\\n\\n{}\",\nfindings.join(\"\\n\"))"
 ---
 500 PL/pgSQL functions and DO blocks
+
+domain.sql:626 noUnusedVariables: v
+domain.sql:634 noUnreadVariables: v
+encoding.sql:105 noUnusedVariables: len
+plpgsql.sql:252 noUnreadVariables: sysrec
+plpgsql.sql:280 noUnreadVariables: dummy
+plpgsql.sql:279 noUnusedVariables: hname
+plpgsql.sql:340 noUnusedVariables: xname
+plpgsql.sql:652 noUnreadVariables: dummy
+plpgsql.sql:804 noUnreadVariables: dummy
+plpgsql.sql:1920 noUnreadVariables: nonsense
+plpgsql.sql:1966 noUnreadVariables: nonsense
+plpgsql.sql:1986 noUnreadVariables: nonsense
+plpgsql.sql:2043 noUnreadVariables: c1
+plpgsql.sql:2546 noUnusedVariables: in1
+plpgsql.sql:2547 noUnusedVariables: out1
+plpgsql.sql:2558 noUnusedVariables: in1
+plpgsql.sql:2559 noUnusedVariables: out1
+plpgsql.sql:2570 noUnusedVariables: f1
+plpgsql.sql:2573 noUnusedVariables: f1
+plpgsql.sql:2583 noUnusedVariables: in1
+plpgsql.sql:2586 noUnusedVariables: in1
+plpgsql.sql:2596 noUnusedVariables: f1
+plpgsql.sql:2597 noUnusedVariables: c1
+plpgsql.sql:2617 noUnusedVariables: f1
+plpgsql.sql:2625 noUnreadVariables: x
+plpgsql.sql:2647 noUnreadVariables: x
+plpgsql.sql:2648 noUnreadVariables: y
+plpgsql.sql:3014 noUnreadVariables: r1
+plpgsql.sql:3017 noUnreadVariables: r2
+plpgsql.sql:3611 noUnreadVariables: v_var
+plpgsql.sql:3757 noUnreadVariables: x
+plpgsql.sql:3758 noUnreadVariables: x
+plpgsql.sql:4373 noUnreadVariables: v_test
+plpgsql.sql:4511 noUnusedVariables: n
+plpgsql.sql:4532 noUnreadVariables: x
+triggers.sql:465 noUnusedVariables: rec
