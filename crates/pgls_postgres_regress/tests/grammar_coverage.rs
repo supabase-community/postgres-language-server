@@ -5,28 +5,32 @@
 //! (#1582); the sentences of `LrParser::rule_sentences` and `LrParser::rule_pair_sentences` fill
 //! the gaps, which the snapshot also counts.
 
+use std::collections::BTreeSet;
+
 use pgls_query::{LrParser, RuleCoverage};
 
 #[test]
 fn rules_the_regression_statements_use() {
-    let mut coverage = RuleCoverage::new();
-    let mut statements = 0;
+    // The distinct statements of every version: most are in all four.
+    let mut texts = BTreeSet::new();
     for version in pgls_postgres_regress::versions() {
         for file in version.files() {
             for statement in &file.statements {
-                let sql = file.sql(statement);
-                if pgls_query::parse(sql).is_ok() && coverage.add(sql) {
-                    statements += 1;
-                }
+                texts.insert(file.sql(statement).to_owned());
             }
         }
     }
+    let mut coverage = RuleCoverage::new();
+    let mut statements = 0;
+    for sql in &texts {
+        if pgls_query::parse(sql).is_ok() && coverage.add(sql) {
+            statements += 1;
+        }
+    }
+    let ((rules, rules_total), (pairs, pairs_total)) = (coverage.rules(), coverage.pairs());
     let mut report = format!(
-        "{statements} regression statements use {} of {} rules and {} of {} pairs\n",
-        coverage.rules().0,
-        coverage.rules().1,
-        coverage.pairs().0,
-        coverage.pairs().1,
+        "{statements} distinct regression statements use {rules} of {rules_total} rules and \
+         {pairs} of {pairs_total} pairs\n",
     );
     let unused = coverage.unused_rules();
     for sentence in LrParser::rule_sentences()
@@ -37,13 +41,11 @@ fn rules_the_regression_statements_use() {
             coverage.add(&sentence.sql);
         }
     }
+    let ((rules, rules_total), (pairs, pairs_total)) = (coverage.rules(), coverage.pairs());
     report.push_str(&format!(
-        "with the sentences of the rules and pairs that parse: {} of {} rules and {} of {} pairs\n\n\
+        "with the sentences of the rules and pairs that parse: {rules} of {rules_total} rules and \
+         {pairs} of {pairs_total} pairs\n\n\
          The rules the regression statements don't use:\n",
-        coverage.rules().0,
-        coverage.rules().1,
-        coverage.pairs().0,
-        coverage.pairs().1,
     ));
     for (lhs, rules) in unused {
         report.push_str(&format!("{lhs}: {}\n", rules.join(" | ")));

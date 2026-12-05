@@ -2,7 +2,7 @@
 source: crates/pgls_postgres_regress/tests/grammar_coverage.rs
 expression: report
 ---
-180229 regression statements use 2308 of 3435 rules and 6162 of 26163 pairs
+39200 distinct regression statements use 2308 of 3435 rules and 6162 of 26163 pairs
 with the sentences of the rules and pairs that parse: 3411 of 3435 rules and 21423 of 26163 pairs
 
 The rules the regression statements don't use:
