@@ -25,10 +25,13 @@ Code that fails at runtime for reasons other than names or types.
 | [identifierTooLong](./rules/identifier-too-long.md) ✅ 🔧 | Identifiers longer than 63 bytes are silently truncated. | [squawk/identifier-too-long](https://squawkhq.com/docs/identifier-too-long) |
 | [invalidDropTypeSignature](./rules/invalid-drop-type-signature.md) ✅ | `DROP TYPE` and `DROP DOMAIN` don't take a parameter list. |  |
 | [noCopyClientInFunction](./rules/no-copy-client-in-function.md) ✅ | `COPY FROM STDIN` or `COPY TO STDOUT` in PL/pgSQL. | [plpgsql_check/copy-client](https://github.com/okbob/plpgsql_check) |
+| [noIntoWithoutReturning](./rules/no-into-without-returning.md) ✅ | `INTO` on an `INSERT`, `UPDATE`, `DELETE` or `MERGE` without `RETURNING`. | [plpgsql_check/into-without-data](https://github.com/okbob/plpgsql_check) |
 | [noReraiseOutsideHandler](./rules/no-reraise-outside-handler.md) ✅ | `RAISE` without parameters outside an exception handler. | [plpgsql_check/raise-outside-handler](https://github.com/okbob/plpgsql_check) |
 | [noStackedDiagnosticsOutsideHandler](./rules/no-stacked-diagnostics-outside-handler.md) ✅ | `GET STACKED DIAGNOSTICS` outside an exception handler. | [plpgsql_check/getdiag-outside-handler](https://github.com/okbob/plpgsql_check) |
 | [noTransactionControlInFunction](./rules/no-transaction-control-in-function.md) ✅ | Transaction control that PL/pgSQL rejects when it runs. | [plpgsql_check/commit-in-function](https://github.com/okbob/plpgsql_check), [plpgsql_check/commit-in-subtransaction](https://github.com/okbob/plpgsql_check), [plpgsql_check/sql-transaction-stmt](https://github.com/okbob/plpgsql_check) |
 | [noUnreachableCode](./rules/no-unreachable-code.md) ✅ | Statements that control can never reach in a PL/pgSQL function or `DO` block. | [plpgsql_check/unreachable-code](https://github.com/okbob/plpgsql_check) |
+| [noWriteInStableFunction](./rules/no-write-in-stable-function.md) ✅ | A statement that writes in a `STABLE` or `IMMUTABLE` PL/pgSQL function. | [plpgsql_check/write-in-readonly](https://github.com/okbob/plpgsql_check) |
+| [requireSelectInto](./rules/require-select-into.md) ✅ | A query in PL/pgSQL whose rows go nowhere. | [plpgsql_check/no-destination](https://github.com/okbob/plpgsql_check) |
 | [transactionNesting](./rules/transaction-nesting.md) | Detects problematic transaction nesting that could lead to unexpected behavior. | [squawk/transaction-nesting](https://squawkhq.com/docs/transaction-nesting) |
 
 ## Destructive
@@ -148,6 +151,7 @@ Code that fails at runtime because of names or types.
 | [invalidMerge](./rules/invalid-merge.md) ✅ 🔌 | A `MERGE`, or `merge_action()`, that Postgres rejects. |  |
 | [invalidSelectInto](./rules/invalid-select-into.md) ✅ 🔌 | A `SELECT ... INTO` that Postgres rejects. |  |
 | [missingFromClauseEntry](./rules/missing-from-clause-entry.md) ✅ 🔌 | A column is qualified with a name that is not in the `FROM` clause. |  |
+| [noConstantAssignment](./rules/no-constant-assignment.md) ✅ 🔌 | A `CONSTANT` variable passed to an output parameter of a procedure. | [plpgsql_check/assign-constant](https://github.com/okbob/plpgsql_check) |
 | [operatorTypeMismatch](./rules/operator-type-mismatch.md) ✅ 🔌 | An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates. |  |
 | [unknownColumn](./rules/unknown-column.md) ✅ 🔌 | A column does not exist on the relation or record it is taken from. |  |
 | [unknownFunction](./rules/unknown-function.md) ✅ 🔌 | No function with this name accepts this number of arguments. |  |
