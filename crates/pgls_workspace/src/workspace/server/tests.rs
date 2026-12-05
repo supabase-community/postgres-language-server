@@ -3320,6 +3320,43 @@ async fn completions_offer_the_variables_in_scope_in_a_plpgsql_body(test_db: PgP
         names("  total := 1;\n  |\n  total := 2;"),
         Vec::<String>::new()
     );
+
+    // In a body that doesn't compile yet, the statement at the cursor is read from its text, and
+    // the declared variables have their type as written.
+    assert_eq!(
+        names("  select count(*) into total from plpgsql_users where id = user_i|"),
+        ["user_id: int4"]
+    );
+    assert_eq!(
+        names("  total := us|"),
+        ["user_id: int4", "user_name: text"]
+    );
+    assert_eq!(names("  if user_n| then"), ["user_name: text"]);
+    // With nothing typed yet after an operator or an assignment. libpg_query compiles an
+    // assignment without a value, so the next statement keeps this body from compiling.
+    for body in [
+        "  if total > | then",
+        "  total := |\n  perform 1;",
+        "  if | then",
+        "  if |; then",
+        "  return |;",
+    ] {
+        let offered = names(body);
+        for name in ["total: int", "user_id: int4", "user_name: text"] {
+            assert!(
+                offered.iter().any(|item| item == name),
+                "{body}: {offered:?}"
+            );
+        }
+    }
+    assert_eq!(
+        names("  declare user_id text; begin\n    user_name := user_i|\n  end;"),
+        ["user_id: text"]
+    );
+    assert_eq!(
+        names("  select ';' /* ; end */ from plpgsql_users where name = user_n|"),
+        ["user_name: text"]
+    );
 }
 
 /// A completion in a PL/pgSQL body costs O(statement at the cursor + variables in scope) on top of
@@ -3328,6 +3365,9 @@ async fn completions_offer_the_variables_in_scope_in_a_plpgsql_body(test_db: PgP
 /// about 20,000 statements and expressions; in a release build, the first completion in its last
 /// function takes 1.5 s, most of it parsing and walking the file before the statement, and the
 /// next ones 63 ms.
+///
+/// In a body that doesn't compile, a completion also scans the body and parses the statement at
+/// the cursor with tree-sitter, O(body), each time: nothing is cached.
 #[pgls_test_utils::db_test]
 async fn completions_in_a_plpgsql_body_of_a_large_file(test_db: PgPool) {
     test_db
@@ -3371,23 +3411,23 @@ end $$;\n"
             )
         })
         .collect::<String>();
-    let position = TextSize::new(u32::try_from(content.rfind("b > 0").unwrap() + 1).unwrap());
+    let condition = content.rfind("b > 0").unwrap();
     workspace
         .open_file(OpenFileParams {
             project_key,
             path: path.clone(),
-            content,
+            content: content.clone(),
             version: 1,
         })
         .expect("Unable to open test file");
 
-    let complete = || {
+    let complete = |position: usize| {
         let start = Instant::now();
         let completions = workspace
             .get_completions(crate::features::completions::GetCompletionsParams {
                 project_key,
                 path: path.clone(),
-                position,
+                position: TextSize::new(u32::try_from(position).unwrap()),
             })
             .expect("Unable to request completions");
         let elapsed = start.elapsed();
@@ -3399,9 +3439,27 @@ end $$;\n"
         );
         elapsed
     };
-    let first = complete();
-    let next = complete();
+    let first = complete(condition + 1);
+    let next = complete(condition + 1);
     eprintln!("first completion: {first:?}, next: {next:?}");
+    assert!(first < Duration::from_secs(60), "{first:?}");
+    assert!(next < Duration::from_secs(5), "{next:?}");
+
+    // The last function's condition is being typed, so its body doesn't compile.
+    let typed = "b > ".len();
+    let mut content = content;
+    content.replace_range(condition + typed..condition + typed + 1, "");
+    workspace
+        .change_file(crate::workspace::ChangeFileParams {
+            project_key,
+            path: path.clone(),
+            version: 2,
+            content,
+        })
+        .expect("Unable to change test file");
+    let first = complete(condition + typed);
+    let next = complete(condition + typed);
+    eprintln!("in a body that doesn't compile, first: {first:?}, next: {next:?}");
     assert!(first < Duration::from_secs(60), "{first:?}");
     assert!(next < Duration::from_secs(5), "{next:?}");
 }
