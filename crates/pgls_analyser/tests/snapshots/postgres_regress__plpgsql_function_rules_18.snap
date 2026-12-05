@@ -3,3 +3,14 @@ source: crates/pgls_analyser/tests/postgres_regress.rs
 expression: "format!(\"{functions} PL/pgSQL functions and DO blocks\\n\\n{}\",\nfindings.join(\"\\n\"))"
 ---
 500 PL/pgSQL functions and DO blocks
+
+object_address.sql:36 requireReturn: BEGIN
+  an empty trigger function that the test attaches to list the trigger's address, and never fires
+plpgsql.sql:2177 requireReturn: begin
+  tests the error `control reached end of function without RETURN`
+triggers.sql:1214 requireReturn: begin
+  an empty trigger function for a trigger on a view that Postgres rejects
+triggers.sql:1226 requireReturn: begin
+  an empty trigger function that the test attaches to partitioned tables to check how triggers are created and dropped, and never fires
+triggers.sql:2558 requireReturn: begin
+  an empty trigger function that the test leaves attached to an empty table for other tests, and never fires

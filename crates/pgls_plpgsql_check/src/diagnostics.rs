@@ -141,6 +141,10 @@ impl PlPgSqlCheckIssue {
         match self.message.as_str() {
             // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1567
             "unreachable code" => Some(category!("lint/noUnreachableCode")),
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_function.c#L698
+            "control reached end of function without RETURN" => {
+                Some(category!("lint/requireReturn"))
+            }
             _ => None,
         }
     }
@@ -601,7 +605,11 @@ mod tests {
             sql_state: Some("00000".to_string()),
         };
         let result = PlPgSqlCheckResult {
-            issues: vec![issue("unreachable code"), issue("unused variable \"x\"")],
+            issues: vec![
+                issue("unreachable code"),
+                issue("control reached end of function without RETURN"),
+                issue("unused variable \"x\""),
+            ],
         };
         let sql = "create function f() returns int language plpgsql as $$begin\n return 1;\n return 2;\nend$$";
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
@@ -611,7 +619,14 @@ mod tests {
             .iter()
             .map(|diagnostic| diagnostic.category.name())
             .collect();
-        assert_eq!(categories, ["lint/noUnreachableCode", "plpgsql_check"]);
+        assert_eq!(
+            categories,
+            [
+                "lint/noUnreachableCode",
+                "lint/requireReturn",
+                "plpgsql_check"
+            ]
+        );
     }
 
     /// plpgsql_check reports a problem of a default on the line of its block's `BEGIN`, with the
