@@ -372,37 +372,236 @@ impl<'a> PlpgsqlBody<'a> {
             .collect()
     }
 
-    /// The variable that a `RETURN` or `RETURN NEXT` returns by name, like `RETURN x` or
-    /// `RETURN outer.x`, by the index of its datum, and where the statement names it, label
-    /// included. PL/pgSQL keeps the number of the variable instead of an expression
-    /// ([`make_return_stmt`], [`make_return_next_stmt`]). `location` is where [`Self::locate`]
-    /// found the statement. `None` for other statements and a statement that wasn't found.
+    /// The variables that the statement at `location` names without an expression for them, by
+    /// the index of their datum, and where it names them, label included, in source order.
+    /// PL/pgSQL keeps the numbers of these variables instead of an expression:
+    ///
+    /// - the variable of a `RETURN x` or `RETURN NEXT x` ([`make_return_stmt`],
+    ///   [`make_return_next_stmt`]),
+    /// - the target of an assignment, `x := ...`, also with subscripts ([`stmt_assign`]),
+    /// - the targets of the `INTO` of a SQL statement, an `EXECUTE` and a `FETCH`
+    ///   ([`read_into_target`]),
+    /// - the targets of `GET DIAGNOSTICS` ([`stmt_getdiag`]),
+    /// - and the variables of a loop over a query or an array ([`for_control`],
+    ///   [`stmt_foreach_a`]). An integer loop and a loop over a cursor declare theirs.
+    ///
+    /// A field of a record, like `r.f := ...`, names its record `r`. `location` is where
+    /// [`Self::locate`] found the statement and `function` the parse tree of this body. Names
+    /// that aren't found where PL/pgSQL reads them are left out, and so are all targets of a
+    /// list that doesn't have as many names as the tree has variables.
+    ///
+    /// Takes O(statement).
     ///
     /// [`make_return_stmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3355
     /// [`make_return_next_stmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3437
-    pub fn returned_variable(
+    /// [`stmt_assign`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L972
+    /// [`read_into_target`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3590
+    /// [`stmt_getdiag`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L1013
+    /// [`for_control`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L1366
+    /// [`stmt_foreach_a`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L1673
+    pub fn named_variables(
         &self,
         location: &StatementLocation<'_>,
-    ) -> Option<(usize, TextRange)> {
-        let (retvarno, keywords) = match &location.stmt.node {
-            Some(Node::StmtReturn(stmt)) if stmt.expr.is_none() => (stmt.retvarno, 1),
-            Some(Node::StmtReturnNext(stmt)) if stmt.expr.is_none() => (stmt.retvarno, 2),
-            _ => return None,
+        function: &PLpgSqlFunction,
+    ) -> Vec<(usize, TextRange)> {
+        let Some(range) = location.range else {
+            return Vec::new();
         };
-        let dno = usize::try_from(retvarno).ok()?;
-        let range = location.range?;
+        let value = |offset: TextSize| {
+            offset
+                .checked_sub(self.range.start())
+                .map(|offset| self.offsets.to_statement(offset))
+        };
+        let (Some(start), Some(end)) = (value(range.start()), value(range.end())) else {
+            return Vec::new();
+        };
+        // The tokens of the statement, its `;` included.
+        let (first, end) = (self.token_index(start), self.token_index(end));
+        let usize_of = |dno: i32| usize::try_from(dno).ok();
+        let one =
+            |name: Option<Vec<usize>>, dno: i32| name.zip(usize_of(dno)).map(|named| vec![named]);
+        let zip = |names: Option<Vec<Vec<usize>>>, datums: Vec<usize>| {
+            names
+                .filter(|names| names.len() == datums.len())
+                .map(|names| names.into_iter().zip(datums).collect())
+        };
+        let list = |names, dno| zip(names, function.target_datums(dno));
+        let named = match &location.stmt.node {
+            Some(Node::StmtReturn(stmt)) if stmt.expr.is_none() => {
+                one(self.returned_name(first, end, 1), stmt.retvarno)
+            }
+            Some(Node::StmtReturnNext(stmt)) if stmt.expr.is_none() => {
+                one(self.returned_name(first, end, 2), stmt.retvarno)
+            }
+            Some(Node::StmtAssign(stmt)) => {
+                let name = self.name_at(first, end).filter(|(_, after)| {
+                    self.skip_comments(*after, end).is_some_and(|i| {
+                        matches!(
+                            self.tokens.get(i).map(|token| token.kind),
+                            Some(Token::ColonEquals | Token::Ascii61 | Token::Ascii91)
+                        )
+                    })
+                });
+                one(name.map(|(words, _)| words), stmt.varno)
+            }
+            Some(Node::StmtExecsql(stmt)) if stmt.into => {
+                let into = location
+                    .expressions
+                    .first()
+                    .and_then(|expression| self.blanked_into(expression, first, end));
+                list(self.into_names(into, end), stmt.target_dno)
+            }
+            Some(Node::StmtDynexecute(stmt)) if stmt.into => list(
+                self.into_names(self.top_level_into(first, end), end),
+                stmt.target_dno,
+            ),
+            Some(Node::StmtFetch(stmt)) if !stmt.is_move => list(
+                self.into_names(self.top_level_into(first, end), end),
+                stmt.target_dno,
+            ),
+            Some(Node::StmtGetdiag(stmt)) => {
+                let targets = stmt.diag_items.iter().map(|item| usize_of(item.target));
+                zip(
+                    self.diagnostics_names(first, end),
+                    targets.flatten().collect(),
+                )
+            }
+            Some(Node::StmtFors(stmt)) => {
+                list(self.loop_names(first, end, "for", &["in"]), stmt.var_dno)
+            }
+            Some(Node::StmtDynfors(stmt)) => {
+                list(self.loop_names(first, end, "for", &["in"]), stmt.var_dno)
+            }
+            Some(Node::StmtForeachA(stmt)) => list(
+                self.loop_names(first, end, "foreach", &["slice", "in"]),
+                stmt.varno,
+            ),
+            _ => None,
+        };
+        named
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(words, dno)| {
+                // A field of a record is a datum of its own, named by its record and its name.
+                let (dno, words) = match &function.datums.get(dno)?.node {
+                    Some(p_lpg_sql_datum::Node::Recfield(field)) => {
+                        (usize_of(field.recparentno)?, words.split_last()?.1)
+                    }
+                    _ => (dno, words.as_slice()),
+                };
+                let start = self.tokens.get(*words.first()?)?.range.start();
+                let end = self.tokens.get(*words.last()?)?.range.end();
+                Some((dno, self.to_statement(TextRange::new(start, end))))
+            })
+            .collect()
+    }
+
+    /// The words of the variable that the `RETURN` statement at `first` returns, after its
+    /// `keywords` first tokens and before its `;`.
+    fn returned_name(&self, first: usize, end: usize, keywords: usize) -> Option<Vec<usize>> {
+        let start = (first..end)
+            .filter(|&i| !self.is_comment(i))
+            .nth(keywords)?;
+        let (words, after) = self.name_at(start, end)?;
+        let semicolon = self.skip_comments(after, end)?;
+        (self.tokens.get(semicolon)?.kind == Token::Ascii59).then_some(words)
+    }
+
+    /// The `INTO` of the SQL statement that `expression` is the query of, among the tokens
+    /// `first..end` of its statement: the one whose text the query blanks
+    /// ([`make_execsql_stmt`]). The query ends before an `INTO` at its end, since PL/pgSQL trims
+    /// it. `None` if the query wasn't found.
+    ///
+    /// [`make_execsql_stmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3028
+    fn blanked_into(
+        &self,
+        expression: &ExpressionLocation<'_>,
+        first: usize,
+        end: usize,
+    ) -> Option<usize> {
+        let found = expression.statement.as_ref()?.range;
         let start = self
             .offsets
-            .to_statement(range.start().checked_sub(self.range.start())?);
-        // The name is between the keywords and the `;`.
-        let first = self.token_index(start);
-        let name: Vec<usize> = (first..self.window_end(first))
-            .filter(|&i| !self.is_comment(i))
-            .skip(keywords)
-            .collect();
-        let start = self.tokens.get(*name.first()?)?.range.start();
-        let end = self.tokens.get(*name.last()?)?.range.end();
-        Some((dno, self.to_statement(TextRange::new(start, end))))
+            .to_statement(found.start().checked_sub(self.range.start())?);
+        let query = expression.expr.query.as_bytes();
+        (first..end).find(|&i| {
+            self.tokens.get(i).is_some_and(|token| {
+                token.kind == Token::Into
+                    && token.range.start().checked_sub(start).is_some_and(|at| {
+                        query
+                            .get(usize::from(at)..)
+                            .is_none_or(|rest| rest.is_empty() || rest.starts_with(b"    "))
+                    })
+            })
+        })
+    }
+
+    /// The first `INTO` among the tokens `first..end` outside of parentheses and brackets: where
+    /// the query of an `EXECUTE` and its parameters end ([`read_sql_construct`]), and the one
+    /// `INTO` of a `FETCH`.
+    ///
+    /// [`read_sql_construct`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2756
+    fn top_level_into(&self, first: usize, end: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        (first..end).find(|&i| {
+            match self.tokens.get(i).map(|token| token.kind) {
+                Some(Token::Ascii40 | Token::Ascii91) => depth += 1,
+                Some(Token::Ascii41 | Token::Ascii93) => depth = depth.saturating_sub(1),
+                Some(Token::Into) => return depth == 0,
+                _ => {}
+            }
+            false
+        })
+    }
+
+    /// The words of each name of the `INTO [STRICT] target` at `into`, before `end`.
+    fn into_names(&self, into: Option<usize>, end: usize) -> Option<Vec<Vec<usize>>> {
+        self.into_target(into?, end).map(|(names, _)| names)
+    }
+
+    /// The words of each variable of the loop whose keyword is at `first`, a list of names
+    /// before one of the keywords `before`.
+    fn loop_names(
+        &self,
+        first: usize,
+        end: usize,
+        keyword: &str,
+        before: &[&str],
+    ) -> Option<Vec<Vec<usize>>> {
+        if !self.is_keyword(first, keyword) {
+            return None;
+        }
+        let (names, after) = self.names_at(first + 1, end)?;
+        let next = self.skip_comments(after, end)?;
+        before
+            .iter()
+            .any(|keyword| self.is_keyword(next, keyword))
+            .then_some(names)
+    }
+
+    /// The words of the target of each item of the `GET [CURRENT | STACKED] DIAGNOSTICS target
+    /// = item, ...` among the tokens `first..end`.
+    fn diagnostics_names(&self, first: usize, end: usize) -> Option<Vec<Vec<usize>>> {
+        let mut i = (first..end).find(|&i| self.is_keyword(i, "diagnostics"))? + 1;
+        let mut names = Vec::new();
+        loop {
+            let (words, after) = self.name_at(i, end)?;
+            names.push(words);
+            let assign = self.skip_comments(after, end)?;
+            if !matches!(
+                self.tokens.get(assign)?.kind,
+                Token::ColonEquals | Token::Ascii61
+            ) {
+                return None;
+            }
+            let item = self.skip_comments(assign + 1, end)?;
+            let next = self.skip_comments(item + 1, end)?;
+            match self.tokens.get(next)?.kind {
+                Token::Ascii44 => i = next + 1,
+                Token::Ascii59 => return Some(names),
+                _ => return None,
+            }
+        }
     }
 
     /// Where the statements, expressions and variables of `function`, the parse tree of this
@@ -936,27 +1135,60 @@ impl<'a> PlpgsqlBody<'a> {
     ///
     /// [`read_into_target`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3606
     fn skip_into_target(&self, index: usize, end: usize) -> Option<usize> {
-        let next = |mut i: usize| {
-            while self.is_comment(i) {
-                i += 1;
-            }
-            (i < end).then_some(i)
-        };
-        let mut i = next(index + 1)?;
+        let (_, after) = self.into_target(index, end)?;
+        self.skip_comments(after, end)
+    }
+
+    /// The words of each name of the `INTO [STRICT] target` at `index`, before `end`, see
+    /// [`Self::names_at`], and the index of the token after the last one.
+    fn into_target(&self, index: usize, end: usize) -> Option<(Vec<Vec<usize>>, usize)> {
+        let mut i = self.skip_comments(index + 1, end)?;
         if self.is_keyword(i, "strict") {
-            i = next(i + 1)?;
+            i += 1;
         }
+        self.names_at(i, end)
+    }
+
+    /// The words of each name of the list of names at `index`, separated by commas, before
+    /// `end`, and the index of the token after the last one.
+    fn names_at(&self, mut index: usize, end: usize) -> Option<(Vec<Vec<usize>>, usize)> {
+        let mut names = Vec::new();
         loop {
-            // A variable, and its fields.
-            i = next(i + 1)?;
-            while self.text(i) == "." {
-                i = next(next(i + 1)? + 1)?;
+            let (words, after) = self.name_at(index, end)?;
+            names.push(words);
+            match self.skip_comments(after, end) {
+                Some(comma) if self.text(comma) == "," => index = comma + 1,
+                _ => return Some((names, after)),
             }
-            if self.text(i) != "," {
-                return Some(i);
-            }
-            i = next(i + 1)?;
         }
+    }
+
+    /// The indices of the words of the name at the first token from `index` on that isn't a
+    /// comment, like `x`, `outer.x` or `r.f`, before `end`, and the index of the token after it.
+    fn name_at(&self, index: usize, end: usize) -> Option<(Vec<usize>, usize)> {
+        let mut i = self
+            .skip_comments(index, end)
+            .filter(|&i| self.is_word(i))?;
+        let mut words = vec![i];
+        loop {
+            match self.skip_comments(i + 1, end) {
+                Some(dot) if self.text(dot) == "." => {
+                    i = self
+                        .skip_comments(dot + 1, end)
+                        .filter(|&i| self.is_word(i))?;
+                    words.push(i);
+                }
+                _ => return Some((words, i + 1)),
+            }
+        }
+    }
+
+    /// The index of the first token from `index` on that isn't a comment, if it is before `end`.
+    fn skip_comments(&self, mut index: usize, end: usize) -> Option<usize> {
+        while self.is_comment(index) {
+            index += 1;
+        }
+        (index < end).then_some(index)
     }
 
     /// The expression `expr`, `found` in the statement: a statement as it is, and any other
@@ -1057,6 +1289,8 @@ impl PlpgsqlBody<'_> {
 #[cfg(test)]
 mod tests {
     use pgls_text_size::TextSize;
+
+    use pgls_query::protobuf::p_lpg_sql_datum::Node as Datum;
 
     use super::{PlpgsqlBody, PlpgsqlLocations};
 
@@ -1430,8 +1664,33 @@ returns record language plpgsql as $$ begin end $$";
         );
     }
 
+    /// The variables that the statements of `sql` name without an expression, by the name of
+    /// the datum and the text that names it.
+    fn named_variables(sql: &str) -> Vec<(String, &str)> {
+        let (body, function) = parse(sql);
+        let locations = body.locate(&function);
+        let refname = |dno: usize| match &function.datums[dno].node {
+            Some(Datum::Var(var)) => var.refname.clone(),
+            Some(Datum::Rec(rec)) => rec.refname.clone(),
+            other => format!("{other:?}"),
+        };
+        locations
+            .statements
+            .iter()
+            .flat_map(|location| body.named_variables(location, &function))
+            .map(|(dno, range)| (refname(dno), &sql[range]))
+            .collect()
+    }
+
+    fn named(pairs: &[(&str, &'static str)]) -> Vec<(String, &'static str)> {
+        pairs
+            .iter()
+            .map(|(name, text)| (name.to_string(), *text))
+            .collect()
+    }
+
     #[test]
-    fn locates_returned_variables() {
+    fn names_returned_variables() {
         let sql = "create function f() returns setof int language plpgsql as $$
 <<outer>>
 declare
@@ -1441,16 +1700,139 @@ begin
   return next /* c */ outer.x;
   return;
 end $$";
-        let (body, function) = parse(sql);
-        let locations = body.locate(&function);
-        let returned: Vec<_> = locations
-            .statements
-            .iter()
-            .filter_map(|location| body.returned_variable(location))
-            .map(|(dno, range)| (dno, &sql[range]))
-            .collect();
-        // `x` is the second datum, after `found`.
-        assert_eq!(returned, [(1, "x"), (1, "outer.x")]);
+        assert_eq!(named_variables(sql), named(&[("x", "x"), ("x", "outer.x")]));
+    }
+
+    #[test]
+    fn names_assignment_targets() {
+        let sql = "create function f() returns void language plpgsql as $$
+<<blk>>
+declare
+  x int;
+  a int[];
+  r record;
+begin
+  x := 1;
+  blk.x = x + 1;
+  a[1] := x;
+  a[x:x + 1] := array[1, 2];
+  r := row(1);
+  r.f := 2;
+  blk.r.f := 3;
+  /* c */ x /* d */ := 4;
+end $$";
+        assert_eq!(
+            named_variables(sql),
+            named(&[
+                ("x", "x"),
+                ("x", "blk.x"),
+                ("a", "a"),
+                ("a", "a"),
+                ("r", "r"),
+                ("r", "r"),
+                ("r", "blk.r"),
+                ("x", "x"),
+            ])
+        );
+    }
+
+    #[test]
+    fn names_into_targets() {
+        let sql = "create function f() returns void language plpgsql as $$
+<<blk>>
+declare
+  x int;
+  y text;
+  r record;
+begin
+  select 1 into x;
+  select 1, 'a' into strict x, blk.y from t;
+  select * into r from t;
+  select 1 into r.f;
+  insert into t values (1) returning id into x;
+  insert into t values (1) returning id, name into strict blk.x, y;
+  execute 'select 1' into x;
+  execute 'select $1, $2' into strict x, y using 1, (2);
+  execute 'select $1' using x into y;
+  update t set a = 1 where b = (select 1) returning a into x;
+end $$";
+        assert_eq!(
+            named_variables(sql),
+            named(&[
+                ("x", "x"),
+                ("x", "x"),
+                ("y", "blk.y"),
+                ("r", "r"),
+                ("r", "r"),
+                ("x", "x"),
+                ("x", "blk.x"),
+                ("y", "y"),
+                ("x", "x"),
+                ("x", "x"),
+                ("y", "y"),
+                ("y", "y"),
+                ("x", "x"),
+            ])
+        );
+    }
+
+    #[test]
+    fn names_fetch_and_diagnostics_targets() {
+        let sql = "create function f() returns void language plpgsql as $$
+declare
+  c cursor for select 1, 2;
+  x int;
+  y int;
+begin
+  open c;
+  fetch c into x, y;
+  fetch next from c into x;
+  move c;
+  get diagnostics x = row_count;
+  get current diagnostics y := pg_routine_oid, x = row_count;
+end $$";
+        assert_eq!(
+            named_variables(sql),
+            named(&[
+                ("x", "x"),
+                ("y", "y"),
+                ("x", "x"),
+                ("x", "x"),
+                ("y", "y"),
+                ("x", "x"),
+            ])
+        );
+    }
+
+    #[test]
+    fn names_loop_variables() {
+        let sql = "create function f() returns void language plpgsql as $$
+<<blk>>
+declare
+  x int;
+  y int;
+  r record;
+  a int[];
+begin
+  for r in select 1 loop end loop;
+  <<inner>> for x, blk.y in select 1, 2 loop end loop;
+  for x in execute 'select 1' loop end loop;
+  foreach x in array a loop end loop;
+  foreach a slice 1 in array a loop end loop;
+  -- Declare their variables.
+  for i in 1..2 loop end loop;
+end $$";
+        assert_eq!(
+            named_variables(sql),
+            named(&[
+                ("r", "r"),
+                ("x", "x"),
+                ("y", "blk.y"),
+                ("x", "x"),
+                ("x", "x"),
+                ("a", "a"),
+            ])
+        );
     }
 
     #[test]
