@@ -46,7 +46,7 @@ check:
   lint/runningStatementWhileHoldingAccessExclusive: 56
   lint/transactionNesting: 12
 format:
-  format: 620
+  format: 621
 reformatted files: 89
   docker/volumes/db/_supabase.sql
   docker/volumes/db/jwt.sql
