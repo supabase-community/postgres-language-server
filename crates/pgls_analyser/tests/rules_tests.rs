@@ -26,10 +26,10 @@ use pgls_migrations::{Direction, Unit};
 use pgls_text_edit::RangeEdit;
 use pgls_text_size::{TextRange, TextSize};
 
-static TYPECHECK_CATALOG: OnceLock<Arc<pgls_catalog::CatalogBase>> = OnceLock::new();
+static BUILTIN_CATALOG: OnceLock<Arc<pgls_catalog::CatalogBase>> = OnceLock::new();
 
-fn typecheck_catalog() -> Arc<pgls_catalog::CatalogBase> {
-    TYPECHECK_CATALOG
+fn builtin_catalog() -> Arc<pgls_catalog::CatalogBase> {
+    BUILTIN_CATALOG
         .get_or_init(|| {
             let database_url = pgls_test_utils::db::database_url().unwrap_or_else(|error| panic!("{error}"));
             let runtime = tokio::runtime::Runtime::new().expect("failed to create test database runtime");
@@ -39,12 +39,12 @@ fn typecheck_catalog() -> Arc<pgls_catalog::CatalogBase> {
                     .await
                     .unwrap_or_else(|error| {
                         panic!(
-                            "typecheck specs need the test database at {database_url}; run `just db` ({error})"
+                            "specs need the test database at {database_url}; run `just db` ({error})"
                         )
                     });
                 pgls_catalog::Snapshot::load(&pool).await.unwrap_or_else(|error| {
                     panic!(
-                        "typecheck specs need the test database at {database_url}; run `just db` ({error})"
+                        "specs need the test database at {database_url}; run `just db` ({error})"
                     )
                 })
             });
@@ -128,7 +128,7 @@ fn rule_test(fixture: Fixture<std::io::Result<String>>) {
         filter,
     });
     let is_typecheck = group == pgls_analyser::TYPECHECK_GROUP;
-    let catalog = spec_catalog(&query, is_typecheck);
+    let catalog = spec_catalog(&query);
 
     let results = analyse(&analyser, &query, is_typecheck, catalog.clone());
 
@@ -148,39 +148,20 @@ fn rule_test(fixture: Fixture<std::io::Result<String>>) {
     assert_fixes_converge(&analyser, &query, is_typecheck, catalog);
 }
 
-/// A spec of a lint rule can set the server version with a `-- server_version: <major>` line.
-/// Its rules then see an otherwise empty database snapshot of that version.
-fn server_version_catalog(query: &str) -> Option<Arc<pgls_catalog::CatalogBase>> {
-    let major = query.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix("-- server_version:")
-            .map(|major| major.trim().parse().expect("a major version"))
-    })?;
-    let snapshot = pgls_catalog::Snapshot {
-        version: pgls_catalog::Version {
-            version_num: Some(major * 10000),
-            major_version: Some(major),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    Some(Arc::new(pgls_catalog::CatalogBase::new(Arc::new(snapshot))))
-}
-
-/// The catalog of a spec: the built-in catalog of the test database for typecheck specs and for
-/// specs with a `-- catalog: builtin` line. A `-- server_version_num: 110000` line makes it the
-/// catalog of that server version, since the test database can be of any version. Other specs
-/// get the catalog of [`server_version_catalog`], if any.
-fn spec_catalog(query: &str, is_typecheck: bool) -> Option<Arc<pgls_catalog::CatalogBase>> {
+/// The catalog of a spec: the built-in catalog of the test database, which every rule gets, like
+/// it gets the database snapshot in the workspace. A `-- server_version_num: 110000` line makes it
+/// the catalog of that server version, since the test database can be of any version. A
+/// `-- catalog: none` line runs the spec without a database, like the CLI without a connection.
+fn spec_catalog(query: &str) -> Option<Arc<pgls_catalog::CatalogBase>> {
     let directive = |name: &str| {
         query
             .lines()
             .find_map(|line| line.trim().strip_prefix(name).map(str::trim))
     };
-    if !is_typecheck && directive("-- catalog:") != Some("builtin") {
-        return server_version_catalog(query);
+    if directive("-- catalog:") == Some("none") {
+        return None;
     }
-    let catalog = typecheck_catalog();
+    let catalog = builtin_catalog();
     let Some(version) = directive("-- server_version_num:") else {
         return Some(catalog);
     };

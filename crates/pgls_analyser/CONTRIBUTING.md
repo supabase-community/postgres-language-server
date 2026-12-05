@@ -280,9 +280,7 @@ in the same registry, configuration and walk as the other rules. `ctx.stmt()` is
 
 A rule whose check of statements also covers PL/pgSQL functions, like `assignmentTypeMismatch`,
 sets `RuleScope::StatementAndPlpgsqlFunction`: it runs on every statement, and `ctx.plpgsql()` is
-set on those that create a function. A rule that types values needs the catalog of a database, so
-it goes into `typecheck`, unless its group says otherwise, like `performance`; then its specs need
-a `-- catalog: builtin` line and its docs example `ignore`.
+set on those that create a function.
 
 The analyses are computed on first use and shared by the rules, nothing when no such rule is
 enabled. A shared analysis is a type in `pgls_query_ext` next to `plpgsql_flow.rs`, indexed by
@@ -310,6 +308,10 @@ unused parameter, anywhere in the `CREATE`, header included. A new kind of site 
 `RuleSites::of`, not into a rule. Where the rule stays silent, like on a case it doesn't
 model or a body libpg_query can't parse, plpgsql_check's finding is kept, so a rule needn't cover
 every case of the check: report where those rules match, and skip the cases you can't decide.
+
+Put the rule in the group that matches its meaning, like `performance` for an implicit cast:
+every rule reads the catalog (`ctx.catalog()`) when a database snapshot exists, so needing the
+catalog is no reason to put a rule in `typecheck`, which is for errors Postgres raises.
 
 Write the messages, docs and specs yourself; if you copy text or tests from plpgsql_check, vendor
 its MIT notice like `crates/pgls_pglinter/vendor`. Add the rule to `PLPGSQL_FUNCTION_RULES` in
@@ -387,7 +389,7 @@ Each test file should:
 2. Include one `-- expect_lint/<ruleName>` line per expected diagnostic, or `-- expect_no_diagnostics`. Only the number of diagnostics per rule is checked.
 3. Contain valid SQL that should either trigger or not trigger your rule
 
-Rules outside the `typecheck` group run without a catalog. A `-- catalog: builtin` line gives them the built-in catalog of the test database (from `just db`), with the tables, functions and types that the file creates on top. A `-- server_version_num: 110000` line makes it the catalog of that server version.
+Every rule gets the built-in catalog of the test database (from `just db`), with the tables, functions and types that the file creates on top, like it gets the database snapshot in the workspace; `typecheck` only decides whether the `typecheck` rules run. A `-- server_version_num: 110000` line makes it the catalog of that server version. A `-- catalog: none` line runs the spec without a database, like the CLI without a connection: use it to test what a rule does when it doesn't know the server version or the objects. In the rule docs, the code block tag `no_catalog` does the same for an example, e.g. ```` ```sql,expect_diagnostic,no_catalog ````.
 
 **Example test structure for `addSerialColumn` rule:**
 

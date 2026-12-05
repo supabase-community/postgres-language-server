@@ -1,3 +1,4 @@
+-- catalog: none
 -- Unqualified tables are in the first schema of the search path: app.users is new, app.orders
 -- is not.
 -- expect_lint/lockTimeoutWarning
