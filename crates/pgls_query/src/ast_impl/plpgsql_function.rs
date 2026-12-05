@@ -164,6 +164,8 @@ impl PLpgSqlFunction {
 
 #[cfg(test)]
 mod tests {
+    use crate::parse_plpgsql;
+
     #[cfg(feature = "testing")]
     #[test]
     fn tree_fits_its_body() {
@@ -174,7 +176,7 @@ mod tests {
               execute 'select 1';
             exception when others then b := null;
             end $$";
-        let result = crate::parse_plpgsql(sql).unwrap();
+        let result = parse_plpgsql(sql).unwrap();
         let function = result.function().unwrap();
         let body = sql.split("$$").nth(1).unwrap();
         assert_eq!(function.tree_problem(body), None);
@@ -205,18 +207,17 @@ mod tests {
             ("create procedure p(inout a int)", true),
             ("create function f() returns event_trigger", true),
         ] {
-            let function =
-                crate::parse_plpgsql(&format!("{sql} language plpgsql as $$begin null; end$$"))
-                    .unwrap()
-                    .into_functions()
-                    .remove(0);
+            let function = parse_plpgsql(&format!("{sql} language plpgsql as $$begin null; end$$"))
+                .unwrap()
+                .into_functions()
+                .remove(0);
             assert_eq!(function.returns_at_end(), returns_at_end, "{sql}");
             let added_return = function
                 .statements()
                 .any(|stmt| stmt.lineno() == 0 && matches!(stmt.node, Some(Node::StmtReturn(_))));
             assert_eq!(added_return, returns_at_end, "{sql}");
         }
-        let function = crate::parse_plpgsql("do $$begin null; end$$")
+        let function = parse_plpgsql("do $$begin null; end$$")
             .unwrap()
             .into_functions()
             .remove(0);
@@ -225,7 +226,7 @@ mod tests {
 
     #[test]
     fn declare_sections_end_at_their_begin() {
-        let function = crate::parse_plpgsql(
+        let function = parse_plpgsql(
             "create function f() returns int language plpgsql as $$
 declare
   a int := 1;
