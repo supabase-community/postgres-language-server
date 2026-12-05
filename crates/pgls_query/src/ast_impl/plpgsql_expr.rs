@@ -67,6 +67,39 @@ impl PLpgSqlExpr {
         let value = query.get(usize::try_from(equals.end).ok()?..)?;
         Some((target, value))
     }
+
+    /// The pragmas of plpgsql_check that the expression gives, if it is one, see
+    /// [`SelectStmt::plpgsql_check_pragmas`](crate::protobuf::SelectStmt::plpgsql_check_pragmas):
+    /// the query of a `PERFORM` (`perform`), or a value like the default of
+    /// `aux int := plpgsql_check_pragma('disable:extra_warnings')`.
+    ///
+    /// Cost: parsing the query of an expression that mentions `pragma`.
+    pub fn plpgsql_check_pragmas(&self, perform: bool) -> Option<Vec<String>> {
+        // A pragma is a short call or string, so most queries are told apart without a parse.
+        if !self
+            .query
+            .as_bytes()
+            .windows("pragma".len())
+            .any(|word| word.eq_ignore_ascii_case(b"pragma"))
+        {
+            return None;
+        }
+        let query = if self.is_statement() {
+            crate::parse(&self.query)
+        } else {
+            crate::parse(&format!("SELECT {}", self.value()?))
+        };
+        match query.ok()?.into_root()? {
+            crate::NodeEnum::SelectStmt(select) => Some(
+                select
+                    .plpgsql_check_pragmas(perform)?
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -135,6 +168,39 @@ mod tests {
                 ("r.f := 'a:=b'", Some(("r.f", " 'a:=b'"))),
                 ("x > 0", None),
                 ("x + 1", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn pragmas_in_performs_and_defaults() {
+        let result = parse_plpgsql(
+            "create function f() returns void language plpgsql as $$
+            declare
+              aux int := plpgsql_check_pragma('disable:extra_warnings', 'disable:check');
+              s text := 'pragma:disable:check';
+            begin
+              perform plpgsql_check_pragma('enable:check');
+              perform 'PRAGMA:disable:other_warnings';
+              perform pragmatic();
+            end $$",
+        )
+        .unwrap();
+        let function = result.function().unwrap();
+        let pragmas: Vec<_> = function
+            .expressions()
+            .map(|expr| expr.plpgsql_check_pragmas(expr.is_statement()))
+            .collect();
+        let owned = |pragmas: &[&str]| Some(pragmas.iter().map(|p| p.to_string()).collect());
+        assert_eq!(
+            pragmas,
+            [
+                owned(&["disable:extra_warnings", "disable:check"]),
+                // A string is a pragma only in a `PERFORM`.
+                None,
+                owned(&["enable:check"]),
+                owned(&["disable:other_warnings"]),
+                None,
             ]
         );
     }
