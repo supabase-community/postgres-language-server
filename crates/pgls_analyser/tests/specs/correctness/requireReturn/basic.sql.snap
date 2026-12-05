@@ -5,13 +5,9 @@ expression: snapshot
 # Input
 ```
 -- expect_lint/requireReturn
-create function sign_of(a int) returns int language plpgsql as $$
+create function touch(item int) returns timestamptz language plpgsql as $$
 begin
-  if a > 0 then
-    return 1;
-  elsif a < 0 then
-    return -1;
-  end if;
+  update items set updated_at = now() where id = item;
 end
 $$;
 
@@ -20,6 +16,8 @@ $$;
 # Diagnostics
 lint/requireReturn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-  × Control can reach the end of this function without a RETURN.
+  × Control reaches the end of this function without a RETURN.
+  
+  i The end of the function's body.
   
   i Postgres raises an error when a function ends without a RETURN. Return a value, or raise an exception, on every path.

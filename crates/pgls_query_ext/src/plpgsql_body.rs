@@ -290,6 +290,22 @@ impl<'a> PlpgsqlBody<'a> {
             .then(|| self.to_statement(token.range))
     }
 
+    /// The range in the statement of the head of the body: its first token that isn't a comment,
+    /// like `DECLARE` or `BEGIN`, and the comments before it. Where a finding about the whole
+    /// function goes: it starts on the line of the body's first token, like plpgsql_check's
+    /// findings without a statement. `None` if the body has no tokens.
+    ///
+    /// Takes O(comments before the head).
+    pub fn head(&self) -> Option<TextRange> {
+        let first = self.tokens.first()?;
+        let head = self
+            .tokens
+            .iter()
+            .find(|token| !matches!(token.kind, Token::SqlComment | Token::CComment))
+            .unwrap_or(first);
+        Some(self.to_statement(TextRange::new(first.range.start(), head.range.end())))
+    }
+
     /// The range in the statement of the `END` of the body's block, where control reaches the end
     /// of the function: the last `END` of the body, which only a label, a `;` and comments can
     /// follow ([`pl_function`]). `None` if the body has none.
@@ -1288,6 +1304,24 @@ end'";
             let range = body.end().unwrap();
             assert_eq!(&sql[range], &end[..3], "{sql}");
             assert_eq!(&sql[usize::from(range.start())..], end, "{sql}");
+        }
+    }
+
+    #[test]
+    fn finds_the_head_of_the_body() {
+        for (sql, head) in [
+            (
+                "create function f() returns int language plpgsql as $$\n  begin return 1; end $$",
+                "begin",
+            ),
+            (
+                "create function f() returns int language plpgsql as $$ -- f\n declare a int; begin return a; end $$",
+                "-- f\n declare",
+            ),
+            ("do '/* x */ <<b>> begin null; end'", "/* x */ <<"),
+        ] {
+            let (body, _) = parse(sql);
+            assert_eq!(&sql[body.head().unwrap()], head, "{sql}");
         }
     }
 

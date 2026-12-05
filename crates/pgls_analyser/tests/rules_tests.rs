@@ -15,10 +15,10 @@ use std::{
 };
 
 use dir_test::{Fixture, dir_test};
-use pgls_analyse::{AnalysisFilter, Applicability, RuleFilter};
+use pgls_analyse::{AnalysisFilter, Applicability, MetadataRegistry, RuleFilter};
 use pgls_analyser::{
     AnalysableStatement, Analyser, AnalyserConfig, AnalyserParams, LinterDiagnostic, LinterOptions,
-    RuleFix, UnparsableStatement,
+    RuleFix, RuleOptions, UnparsableStatement,
 };
 use pgls_console::StdDisplay;
 use pgls_diagnostics::PrintDiagnostic;
@@ -122,7 +122,7 @@ fn rule_test(fixture: Fixture<std::io::Result<String>>) {
         .unwrap_or_else(|_| panic!("Failed to read file: {full_path} "))
         .clone();
 
-    let options = LinterOptions::default();
+    let options = spec_options(&group, &rule, &query);
     let analyser = Analyser::new(AnalyserConfig {
         options: &options,
         filter,
@@ -146,6 +146,31 @@ fn rule_test(fixture: Fixture<std::io::Result<String>>) {
     expectation.assert(results.as_slice());
 
     assert_fixes_converge(&analyser, &query, is_typecheck, catalog);
+}
+
+/// A spec sets the options of its rule with a `-- options: <json>` line, e.g.
+/// `-- options: {"report": "possible"}`, deserialized like the configuration does.
+fn spec_options(group: &str, rule: &str, query: &str) -> LinterOptions {
+    let mut options = LinterOptions::default();
+    let Some(json) = query
+        .lines()
+        .find_map(|line| line.strip_prefix("-- options:"))
+    else {
+        return options;
+    };
+    fn parse<O: serde::de::DeserializeOwned + 'static>(json: &str) -> RuleOptions {
+        RuleOptions::new(serde_json::from_str::<O>(json).expect("the options of the rule"))
+    }
+    let rule_options = match rule {
+        "preferBigInt" => parse::<pgls_analyser::options::PreferBigInt>(json),
+        "requireReturn" => parse::<pgls_analyser::options::RequireReturn>(json),
+        _ => panic!("add the options of {rule} to `spec_options`"),
+    };
+    let mut registry = MetadataRegistry::default();
+    pgls_analyser::visit_registry(&mut registry);
+    let key = registry.find_rule(group, rule).expect("the spec's rule");
+    options.rules.push_rule(key, rule_options);
+    options
 }
 
 /// A spec of a lint rule can set the server version with a `-- server_version: <major>` line.

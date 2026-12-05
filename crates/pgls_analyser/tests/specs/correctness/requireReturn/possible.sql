@@ -1,3 +1,4 @@
+-- options: {"report": "possible"}
 -- expect_lint/requireReturn
 -- expect_lint/requireReturn
 -- expect_lint/requireReturn
@@ -5,14 +6,14 @@
 -- expect_lint/requireReturn
 -- expect_lint/requireReturn
 -- expect_lint/requireReturn
--- No path returns.
+-- Every path ends without a RETURN, as by default.
 create function f() returns int language plpgsql as $$
 begin
   raise notice 'no result';
 end
 $$;
 
--- Loops other than LOOP may run zero times.
+-- Some path ends without a RETURN. Loops other than LOOP may run zero times.
 create function f(n int) returns int language plpgsql as $$
 begin
   while n > 0 loop

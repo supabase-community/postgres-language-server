@@ -1008,7 +1008,7 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub require_relation_schema:
         Option<RuleConfiguration<pgls_analyser::options::RequireRelationSchema>>,
-    #[doc = "PL/pgSQL functions whose control can reach the end of the body without a RETURN."]
+    #[doc = "PL/pgSQL functions whose control reaches the end of the body without a RETURN."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub require_return: Option<RuleConfiguration<pgls_analyser::options::RequireReturn>>,
     #[doc = "Validating a constraint in the same transaction it was added as NOT VALID defeats the purpose."]

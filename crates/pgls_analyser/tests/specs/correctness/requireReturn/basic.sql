@@ -1,10 +1,6 @@
 -- expect_lint/requireReturn
-create function sign_of(a int) returns int language plpgsql as $$
+create function touch(item int) returns timestamptz language plpgsql as $$
 begin
-  if a > 0 then
-    return 1;
-  elsif a < 0 then
-    return -1;
-  end if;
+  update items set updated_at = now() where id = item;
 end
 $$;

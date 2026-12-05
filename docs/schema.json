@@ -1961,10 +1961,10 @@
           ]
         },
         "requireReturn": {
-          "description": "PL/pgSQL functions whose control can reach the end of the body without a RETURN.",
+          "description": "PL/pgSQL functions whose control reaches the end of the body without a RETURN.",
           "anyOf": [
             {
-              "$ref": "#/definitions/RuleConfiguration"
+              "$ref": "#/definitions/RequireReturnConfiguration"
             },
             {
               "type": "null"
@@ -2527,6 +2527,49 @@
         }
       }
     },
+    "RequireReturnConfiguration": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RulePlainConfiguration"
+        },
+        {
+          "$ref": "#/definitions/RuleWithRequireReturnOptions"
+        }
+      ]
+    },
+    "RequireReturnOptions": {
+      "type": "object",
+      "properties": {
+        "report": {
+          "description": "Which functions to report: `\"certain\"`, those in which no `RETURN` of the body can be reached (the default), or `\"possible\"`, also those in which some path reaches the end.",
+          "default": "certain",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RequireReturnReport"
+            }
+          ]
+        }
+      }
+    },
+    "RequireReturnReport": {
+      "description": "Which functions `requireReturn` reports.",
+      "oneOf": [
+        {
+          "description": "Functions in which no `RETURN` of the body can be reached, like plpgsql_check's error.",
+          "type": "string",
+          "enum": [
+            "certain"
+          ]
+        },
+        {
+          "description": "Also functions in which some path reaches the end of the body, like plpgsql_check's warning.",
+          "type": "string",
+          "enum": [
+            "possible"
+          ]
+        }
+      ]
+    },
     "RuleConfiguration": {
       "anyOf": [
         {
@@ -2583,6 +2626,32 @@
           "allOf": [
             {
               "$ref": "#/definitions/PreferBigIntOptions"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "RuleWithRequireReturnOptions": {
+      "type": "object",
+      "required": [
+        "level",
+        "options"
+      ],
+      "properties": {
+        "level": {
+          "description": "The severity of the emitted diagnostics by the rule",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RulePlainConfiguration"
+            }
+          ]
+        },
+        "options": {
+          "description": "Rule's options",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RequireReturnOptions"
             }
           ]
         }
