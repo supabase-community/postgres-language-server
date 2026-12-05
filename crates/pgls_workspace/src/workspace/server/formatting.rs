@@ -69,7 +69,8 @@ pub(super) fn format_document(
     let mut formatted_output = String::new();
 
     let mut format_candidates = Vec::new();
-    for stmt in doc.statements() {
+    // The statements of PL/pgSQL bodies are left as written.
+    for stmt in doc.statements().filter(|stmt| !stmt.is_plpgsql()) {
         if stops() {
             return None;
         }
