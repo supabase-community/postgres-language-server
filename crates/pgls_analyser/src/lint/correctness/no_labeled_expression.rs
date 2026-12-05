@@ -114,7 +114,7 @@ mod tests {
         assert_eq!(
             spans(
                 "create function f() returns void language plpgsql as $$
-                declare v int;
+                declare v int := 10 y;
                 begin
                   v := 10 x;
                   if v = 10 and then
@@ -122,7 +122,7 @@ mod tests {
                   end if;
                 end $$"
             ),
-            ["v := 10 x", "v = 10 and", "v as \"Label\""]
+            ["10 y", "v := 10 x", "v = 10 and", "v as \"Label\""]
         );
     }
 

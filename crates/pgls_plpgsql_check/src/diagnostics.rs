@@ -664,4 +664,44 @@ mod tests {
         let function = Function::new("\nDECLARE\n  v int := 10 x;\nBEGIN\n  RETURN;\nEND");
         assert_eq!(function.diagnostics(&result)[0].1, Some("10"));
     }
+
+    /// plpgsql_check's label in a default is the finding of `noLabeledExpression`, which
+    /// reports the default's expression.
+    #[test]
+    fn a_label_in_a_default_is_the_rules_finding() {
+        let result = PlPgSqlCheckResult {
+            issues: vec![PlPgSqlCheckIssue {
+                level: "warning extra".to_string(),
+                message: "the expression has a label".to_string(),
+                detail: None,
+                hint: None,
+                statement: Some(Statement {
+                    line_number: "4".to_string(),
+                    text: "statement block".to_string(),
+                }),
+                query: Some(Query {
+                    position: "1".to_string(),
+                    text: "10 x".to_string(),
+                }),
+                sql_state: Some("42601".to_string()),
+            }],
+        };
+        let function = Function::new("\nDECLARE\n  v int := 10 x;\nBEGIN\n  RETURN;\nEND");
+        let (diagnostic, _) = function.diagnostics(&result).remove(0);
+        assert_eq!(diagnostic.category.name(), "lint/noLabeledExpression");
+        let ast = pgls_query::parse(&function.sql).unwrap().into_root().unwrap();
+        let body = PlpgsqlBody::of(&ast, &function.sql).unwrap();
+        let tree = pgls_query::parse_plpgsql(&function.sql)
+            .unwrap()
+            .into_functions()
+            .remove(0);
+        let sites = RuleSites::of(
+            diagnostic.span.unwrap(),
+            &body,
+            Some(&tree),
+            TextSize::of(function.sql.as_str()),
+        );
+        let start = TextSize::try_from(function.sql.find("10 x").unwrap()).unwrap();
+        assert!(sites.contains(TextRange::at(start, TextSize::of("10 x"))));
+    }
 }
