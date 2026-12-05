@@ -19,6 +19,13 @@ const IDENTIFIERS: &[&str] = &["a", "\"MixedCase\"", "\"a\"\"b\""];
 /// [`IDENTIFIERS`].
 const STRINGS: &[&str] = &["'a'", "'it''s'"];
 
+/// The rules that a shortest string doesn't use, though they are among the shortest: `DEFAULT` as
+/// an expression, which parse analysis rejects outside an INSERT's values and an UPDATE's SET, so
+/// a sentence with it as an operand isn't a statement Postgres runs. Their own sentences use them.
+///
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_expr.c#L309
+const AVOIDED_IN_SHORTEST: &[&str] = &["a_expr: DEFAULT"];
+
 /// A sentence of Postgres' grammar whose derivation uses a given rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleSentence {
@@ -30,13 +37,21 @@ pub struct RuleSentence {
 
 /// The rules of the grammar, indexed by Bison's rule number, and their symbols, the terminals
 /// first, indexed by Bison's symbol number.
-struct Rules {
+pub(super) struct Rules {
     /// The left side of each rule.
-    lhs: Vec<usize>,
+    pub(super) lhs: Vec<usize>,
     /// The right side of each rule.
-    rhs: Vec<Vec<usize>>,
+    pub(super) rhs: Vec<Vec<usize>>,
     /// The rules of each nonterminal.
     of: Vec<Vec<usize>>,
+}
+
+/// The rules with the shortest string each symbol derives and the shortest context of each
+/// nonterminal, from which [`Derivations::sentence`] builds the sentences.
+pub(super) struct Derivations {
+    pub(super) rules: Rules,
+    shortest: Vec<Option<Vec<usize>>>,
+    contexts: Vec<Option<(Vec<usize>, Vec<usize>)>>,
 }
 
 impl LrParser {
@@ -53,23 +68,104 @@ impl LrParser {
     ///
     /// Cost: about rules × nonterminals steps for the shortest strings, under a second in debug.
     pub fn rule_sentences() -> Vec<RuleSentence> {
-        let rules = Rules::read();
-        let shortest = rules.shortest_strings();
-        let contexts = rules.shortest_contexts(&shortest);
-        (2..rules.lhs.len())
+        let derivations = Derivations::new();
+        (2..derivations.rules.lhs.len())
             .filter_map(|rule| {
-                let (prefix, suffix) = contexts.get(*rules.lhs.get(rule)?)?.as_ref()?;
-                let mut symbols = prefix.clone();
-                for &symbol in rules.rhs.get(rule)? {
-                    symbols.extend(shortest.get(symbol)?.as_ref()?);
-                }
-                symbols.extend(suffix);
                 Some(RuleSentence {
-                    rule: rules.describe(rule),
-                    sql: Rules::render(&symbols),
+                    rule: derivations.rules.describe(rule),
+                    sql: Rules::render(&derivations.sentence(rule, None)?),
                 })
             })
             .collect()
+    }
+
+    /// One sentence per pair of a rule and a rule of a nonterminal on its right side, like
+    /// [`LrParser::rule_sentences`] but with that nonterminal derived by the second rule: a
+    /// qualified name in `COMMENT ON CONSTRAINT a ON any_name`, or a list of two items where the
+    /// shortest has one. About 8 times as many as [`LrParser::rule_sentences`].
+    pub fn rule_pair_sentences() -> Vec<RuleSentence> {
+        let derivations = Derivations::new();
+        derivations
+            .pairs()
+            .filter_map(|(rule, at, inner)| {
+                Some(RuleSentence {
+                    rule: derivations.describe_pair(rule, at, inner),
+                    sql: Rules::render(&derivations.sentence(rule, Some((at, inner)))?),
+                })
+            })
+            .collect()
+    }
+}
+
+impl Derivations {
+    pub(super) fn new() -> Self {
+        let rules = Rules::read();
+        let shortest = rules.shortest_strings();
+        let contexts = rules.shortest_contexts(&shortest);
+        Self {
+            rules,
+            shortest,
+            contexts,
+        }
+    }
+
+    /// The terminals of a sentence whose derivation uses `rule`: its left side in its shortest
+    /// context, with each symbol of its right side derived to its shortest string, or, with
+    /// `inner` as `(at, inner)`, the symbol at `at` derived by the rule `inner` instead. `None` if
+    /// there's no such sentence.
+    pub(super) fn sentence(
+        &self,
+        rule: usize,
+        inner: Option<(usize, usize)>,
+    ) -> Option<Vec<usize>> {
+        let (prefix, suffix) = self.contexts.get(*self.rules.lhs.get(rule)?)?.as_ref()?;
+        let mut symbols = prefix.clone();
+        for (at, &symbol) in self.rules.rhs.get(rule)?.iter().enumerate() {
+            match inner {
+                Some((inner_at, inner)) if inner_at == at => {
+                    if self.rules.lhs.get(inner) != Some(&symbol) {
+                        return None;
+                    }
+                    for &symbol in self.rules.rhs.get(inner)? {
+                        symbols.extend(self.shortest.get(symbol)?.as_ref()?);
+                    }
+                }
+                _ => symbols.extend(self.shortest.get(symbol)?.as_ref()?),
+            }
+        }
+        symbols.extend(suffix);
+        Some(symbols)
+    }
+
+    /// Each rule with the position of a nonterminal on its right side and a rule of that
+    /// nonterminal, the pairs of [`LrParser::rule_pair_sentences`].
+    pub(super) fn pairs(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        (2..self.rules.lhs.len()).flat_map(move |rule| {
+            self.rules
+                .rhs
+                .get(rule)
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .flat_map(move |(at, &symbol)| {
+                    self.rules
+                        .of
+                        .get(symbol)
+                        .into_iter()
+                        .flatten()
+                        .map(move |&inner| (rule, at, inner))
+                })
+        })
+    }
+
+    /// A pair of [`Derivations::pairs`], like `any_name: ColId attrs in CommentStmt: COMMENT ON
+    /// CONSTRAINT name ON any_name IS comment_text`.
+    pub(super) fn describe_pair(&self, rule: usize, at: usize, inner: usize) -> String {
+        format!(
+            "{} at {at} of {}",
+            self.rules.describe(inner),
+            self.rules.describe(rule)
+        )
     }
 }
 
@@ -149,6 +245,9 @@ impl Rules {
         let mut shortest: Vec<Option<Vec<usize>>> = (0..YYTNAME.len())
             .map(|symbol| Self::terminal_text(symbol).map(|_| vec![symbol]))
             .collect();
+        let avoided = (2..self.lhs.len())
+            .filter(|&rule| AVOIDED_IN_SHORTEST.contains(&self.describe(rule).as_str()))
+            .collect::<Vec<_>>();
         let rounds_max = YYTNAME.len();
         for _ in 0..rounds_max {
             let mut best: Option<(usize, usize)> = None;
@@ -156,6 +255,9 @@ impl Rules {
                 let (Some(&lhs), Some(rhs)) = (self.lhs.get(rule), self.rhs.get(rule)) else {
                     continue;
                 };
+                if avoided.contains(&rule) {
+                    continue;
+                }
                 if !matches!(shortest.get(lhs), Some(None)) {
                     continue;
                 }
@@ -269,7 +371,13 @@ impl Rules {
     }
 
     /// `rule` as `gram.y` writes it, like `set_statistics_value: DEFAULT`.
-    fn describe(&self, rule: usize) -> String {
+    pub(super) fn describe(&self, rule: usize) -> String {
+        let (lhs, rhs) = self.sides(rule);
+        format!("{lhs}: {rhs}")
+    }
+
+    /// The left side of `rule` and its right side as `gram.y` writes it, like `/* empty */`.
+    pub(super) fn sides(&self, rule: usize) -> (&'static str, String) {
         let name = |symbol: usize| YYTNAME.get(symbol).copied().unwrap_or("?");
         let lhs = self.lhs.get(rule).map_or("?", |&lhs| name(lhs));
         let rhs = self
@@ -280,9 +388,9 @@ impl Rules {
             .map(|&symbol| name(symbol))
             .collect::<Vec<_>>();
         if rhs.is_empty() {
-            format!("{lhs}: /* empty */")
+            (lhs, "/* empty */".to_owned())
         } else {
-            format!("{lhs}: {}", rhs.join(" "))
+            (lhs, rhs.join(" "))
         }
     }
 
