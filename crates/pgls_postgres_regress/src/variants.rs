@@ -59,10 +59,10 @@ impl Variant {
 
     /// The variants of the statement `sql` that Postgres' parser reads: with each name, or
     /// unreserved keyword that may be one, replaced by each statement and block keyword of the
-    /// splitter and each of [`NAMES`], with each qualified name, or name that may be one, given
-    /// each of [`QUALIFIERS`] and stripped of its own, and with each of [`PLACEHOLDERS`] at the
-    /// start and the end of each token. A variant with a placeholder is kept if it parses once rendered with its
-    /// template's sample values, or, for a parameter, with its named parameters converted.
+    /// splitter and each of [`NAMES`], with each name, qualified or not, given each of
+    /// [`QUALIFIERS`] and stripped of its own, and with each of [`PLACEHOLDERS`] at the start and
+    /// the end of each token. A variant with a placeholder is kept if it parses once rendered with
+    /// its template's sample values, or, for a parameter, with its named parameters converted.
     ///
     /// At most [`Variant::CANDIDATES_MAX`]. Cost: a parse of `sql` per candidate, about 20 per
     /// token.
@@ -73,7 +73,7 @@ impl Variant {
         let lexed = pgls_lexer::lex(sql);
         let mut names = Vec::new();
         let mut boundaries = Vec::new();
-        // The qualified names: the range of each and the start of its last part.
+        // The names with their qualifiers, `s.t`: the range of each and the start of its last part.
         let mut qualified: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
         let mut previous = None;
         for (index, kind) in lexed.tokens().enumerate() {
@@ -143,9 +143,7 @@ impl Variant {
         });
         let requalified = qualified.iter().step_by(step).filter_map(|(range, last)| {
             let name = sql.get(range.clone())?;
-            let unqualified = (*last > range.start)
-                .then(|| sql.get(*last..range.end))
-                .flatten();
+            let unqualified = sql.get(*last..range.end).filter(|_| *last > range.start);
             let forms = QUALIFIERS
                 .iter()
                 .map(move |qualifier| format!("{qualifier}{name}"))
