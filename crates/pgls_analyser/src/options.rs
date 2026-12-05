@@ -111,10 +111,19 @@ pub type LockTimeoutWarning =
 pub type MissingFromClauseEntry = < lint :: typecheck :: missing_from_clause_entry :: MissingFromClauseEntry as crate :: LinterRule > :: Options ;
 pub type MultipleAlterTable =
     <lint::safety::multiple_alter_table::MultipleAlterTable as crate::LinterRule>::Options;
+pub type NoLabeledExpression =
+    <lint::correctness::no_labeled_expression::NoLabeledExpression as crate::LinterRule>::Options;
+pub type NoMultiColumnExpression = < lint :: correctness :: no_multi_column_expression :: NoMultiColumnExpression as crate :: LinterRule > :: Options ;
+pub type NoQueryInExpression =
+    <lint::correctness::no_query_in_expression::NoQueryInExpression as crate::LinterRule>::Options;
+pub type NoRefcursorName =
+    <lint::style::no_refcursor_name::NoRefcursorName as crate::LinterRule>::Options;
 pub type NoUnreachableCode =
     <lint::correctness::no_unreachable_code::NoUnreachableCode as crate::LinterRule>::Options;
 pub type OperatorTypeMismatch =
     <lint::typecheck::operator_type_mismatch::OperatorTypeMismatch as crate::LinterRule>::Options;
+pub type PreferAssignment =
+    <lint::performance::prefer_assignment::PreferAssignment as crate::LinterRule>::Options;
 pub type PreferBigInt = <lint::style::prefer_big_int::PreferBigInt as crate::LinterRule>::Options;
 pub type PreferIdentity =
     <lint::style::prefer_identity::PreferIdentity as crate::LinterRule>::Options;
