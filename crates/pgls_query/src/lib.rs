@@ -18,7 +18,7 @@ mod plpgsql;
 mod scan;
 mod split;
 
-pub use ast_impl::{AlterDomainKind, ConstraintSite};
+pub use ast_impl::{AlterDomainKind, ConstraintSite, PLpgSqlExprSql};
 pub use deparse::*;
 pub use error::*;
 pub use fingerprint::*;

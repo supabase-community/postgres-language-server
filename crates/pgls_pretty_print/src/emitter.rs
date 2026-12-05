@@ -1,6 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+use pgls_query::protobuf::{PLpgSqlDatum, PLpgSqlFunction};
 
 pub(crate) use crate::codegen::token_kind::TokenKind;
+use crate::plpgsql_declarations::Declaration;
 use crate::{Comment, FormatConfig};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -67,6 +70,14 @@ pub(crate) struct EventEmitter {
     /// The `INTO` clause of a PL/pgSQL `SELECT`, which the next `SELECT` writes after its select
     /// list, see [`Self::set_select_into`].
     select_into: Option<Vec<LayoutEvent>>,
+    /// The variables of the PL/pgSQL function whose body is emitted, by number (`dno`).
+    plpgsql_datums: Vec<PLpgSqlDatum>,
+    /// The declarations of that body as written, by the number of the variable they declare.
+    plpgsql_declarations: HashMap<i32, Declaration>,
+    /// The variables that are arguments of a cursor, which the cursor's declaration declares.
+    plpgsql_cursor_arguments: HashSet<i32>,
+    /// The variable of the function's output parameters, which `RETURN` returns without a value.
+    plpgsql_out_param_varno: i32,
 }
 
 impl EventEmitter {
@@ -109,7 +120,44 @@ impl EventEmitter {
             leading_line_comments_require_break: false,
             comments_after_separator: Vec::new(),
             select_into: None,
+            plpgsql_datums: Vec::new(),
+            plpgsql_declarations: HashMap::new(),
+            plpgsql_cursor_arguments: HashSet::new(),
+            plpgsql_out_param_varno: -1,
         }
+    }
+
+    /// The PL/pgSQL function whose body is emitted, and the declarations of the body as written,
+    /// which its statements and declarations refer to.
+    pub(crate) fn set_plpgsql_function(
+        &mut self,
+        function: &PLpgSqlFunction,
+        declarations: HashMap<i32, Declaration>,
+    ) {
+        self.plpgsql_datums = function.datums.clone();
+        self.plpgsql_cursor_arguments = function.cursor_arguments();
+        self.plpgsql_out_param_varno = function.out_param_varno;
+        self.plpgsql_declarations = declarations;
+    }
+
+    /// The variable `dno` of the PL/pgSQL function, see [`Self::set_plpgsql_function`].
+    pub(crate) fn plpgsql_datum(&self, dno: i32) -> Option<&PLpgSqlDatum> {
+        self.plpgsql_datums.get(usize::try_from(dno).ok()?)
+    }
+
+    /// The declaration of the variable `dno` as written.
+    pub(crate) fn plpgsql_declaration(&self, dno: i32) -> Option<&Declaration> {
+        self.plpgsql_declarations.get(&dno)
+    }
+
+    /// Whether the variable `dno` is an argument of a cursor, which isn't declared on its own.
+    pub(crate) fn is_plpgsql_cursor_argument(&self, dno: i32) -> bool {
+        self.plpgsql_cursor_arguments.contains(&dno)
+    }
+
+    /// The variable of the function's output parameters, `-1` without them.
+    pub(crate) fn plpgsql_out_param_varno(&self) -> i32 {
+        self.plpgsql_out_param_varno
     }
 
     /// Hands the events of a PL/pgSQL `INTO target` to the `SELECT` emitted next, which writes

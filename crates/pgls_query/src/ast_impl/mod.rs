@@ -9,6 +9,10 @@ mod do_stmt;
 mod fetch_stmt;
 mod node;
 mod object_type;
+mod plpgsql_datum;
+mod plpgsql_expr;
+mod plpgsql_function;
+mod plpgsql_stmt;
 mod reindex_stmt;
 mod select_stmt;
 mod star;
@@ -17,3 +21,4 @@ mod vacuum_stmt;
 
 pub use alter_domain_stmt::AlterDomainKind;
 pub use alter_table_stmt::ConstraintSite;
+pub use plpgsql_expr::PLpgSqlExprSql;
