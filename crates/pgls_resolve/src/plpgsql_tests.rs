@@ -462,8 +462,9 @@ exception when others then
 end $$";
     let parsed = pgls_query::parse_plpgsql(sql).unwrap();
     let stmt = pgls_query::parse(sql).unwrap().into_root().unwrap();
-    let (names, _) = PlpgsqlNames::of(&stmt, parsed.function().unwrap()).unwrap();
-    let declarations: Vec<_> = names
+    let scopes = PlpgsqlNames::of(&stmt, parsed.function().unwrap()).unwrap();
+    let declarations: Vec<_> = scopes
+        .names
         .declarations()
         .into_iter()
         .map(|(declared, shadowed)| {

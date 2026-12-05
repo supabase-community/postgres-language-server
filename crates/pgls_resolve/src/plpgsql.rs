@@ -93,14 +93,20 @@ pub struct PlpgsqlNames {
     pub dml_trigger: bool,
 }
 
+/// The names of a PL/pgSQL function and the scope of each of its expressions, see
+/// [`PlpgsqlNames::of`].
+#[derive(Debug)]
+pub struct PlpgsqlScopes<'f> {
+    pub names: Arc<PlpgsqlNames>,
+    /// One context per expression of [`PLpgSqlFunction::expressions`], in that order.
+    pub expressions: Vec<(&'f PLpgSqlExpr, FunctionContext)>,
+}
+
 impl PlpgsqlNames {
     /// The names of the PL/pgSQL function `function`, compiled from `stmt`, with the scope of
     /// each of its expressions, see [`FunctionContext::plpgsql`]. `None` if `stmt` is no
     /// `CREATE FUNCTION`, `CREATE PROCEDURE` or `DO`, or a parameter can't be read.
-    pub fn of<'f>(
-        stmt: &NodeEnum,
-        function: &'f PLpgSqlFunction,
-    ) -> Option<(Arc<Self>, Vec<(&'f PLpgSqlExpr, FunctionContext)>)> {
+    pub fn of<'f>(stmt: &NodeEnum, function: &'f PLpgSqlFunction) -> Option<PlpgsqlScopes<'f>> {
         let (function_name, params) = match stmt {
             NodeEnum::CreateFunctionStmt(n) => {
                 let params = n
@@ -119,7 +125,7 @@ impl PlpgsqlNames {
         let (names, scopes) =
             PlpgsqlNamesBuilder::build(function, &function_name, params.len(), stmt.string_body());
         let names = Arc::new(names);
-        let contexts = scopes
+        let expressions = scopes
             .into_iter()
             .map(|(expr, block, declared_before)| {
                 let context = FunctionContext {
@@ -134,7 +140,7 @@ impl PlpgsqlNames {
                 (expr, context)
             })
             .collect();
-        Some((names, contexts))
+        Some(PlpgsqlScopes { names, expressions })
     }
 
     /// The variables that the body declares, in its blocks, as the variable of an integer or
@@ -304,7 +310,7 @@ impl FunctionContext {
         stmt: &NodeEnum,
         function: &'f PLpgSqlFunction,
     ) -> Option<Vec<(&'f PLpgSqlExpr, FunctionContext)>> {
-        PlpgsqlNames::of(stmt, function).map(|(_, contexts)| contexts)
+        PlpgsqlNames::of(stmt, function).map(|scopes| scopes.expressions)
     }
 
     /// The statements and expressions of the PL/pgSQL body of `stmt`, whose text is `sql` and

@@ -1,9 +1,10 @@
-use std::{cell::OnceCell, sync::Arc};
+use std::cell::OnceCell;
 
 use pgls_analyse::{GroupCategory, RuleCategory, RuleGroup, RuleMetadata};
 use pgls_catalog::{Catalog, Session};
 use pgls_resolve::{
-    Finding, FunctionContext, PlpgsqlNames, QueryOutput, Resolution, SearchPathLookup,
+    Finding, FunctionContext, PlpgsqlNames, PlpgsqlScopes, QueryOutput, Resolution,
+    SearchPathLookup,
 };
 
 use pgls_query::protobuf::{PLpgSqlExpr, PLpgSqlFunction, RangeVar, ScanToken, Token};
@@ -215,7 +216,7 @@ impl<'a> StatementContext<'a> {
             body: OnceCell::new(),
             locations: OnceCell::new(),
             flow: OnceCell::new(),
-            names: OnceCell::new(),
+            scopes: OnceCell::new(),
         });
         self
     }
@@ -274,11 +275,8 @@ pub struct PlpgsqlFunctionContext<'a> {
     body: OnceCell<Option<PlpgsqlBody<'a>>>,
     locations: OnceCell<Option<PlpgsqlLocations<'a>>>,
     flow: OnceCell<PlpgsqlFlow>,
-    names: OnceCell<Option<PlpgsqlNamesAndScopes<'a>>>,
+    scopes: OnceCell<Option<PlpgsqlScopes<'a>>>,
 }
-
-/// The names of a function and the scope of each of its expressions, see [`PlpgsqlNames::of`].
-type PlpgsqlNamesAndScopes<'a> = (Arc<PlpgsqlNames>, Vec<(&'a PLpgSqlExpr, FunctionContext)>);
 
 impl<'a> PlpgsqlFunctionContext<'a> {
     /// libpg_query's parse tree of the function, see [`pgls_query::parse_plpgsql`].
@@ -324,8 +322,8 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     ///
     /// Cost: one walk over the statements and a scan of the body, once.
     pub fn expressions(&self) -> &[(&'a PLpgSqlExpr, FunctionContext)] {
-        self.names_and_scopes()
-            .map(|(_, expressions)| expressions.as_slice())
+        self.scopes()
+            .map(|scopes| scopes.expressions.as_slice())
             .unwrap_or_default()
     }
 
@@ -334,11 +332,11 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     ///
     /// Cost: shared with [`Self::expressions`].
     pub fn names(&self) -> Option<&PlpgsqlNames> {
-        self.names_and_scopes().map(|(names, _)| names.as_ref())
+        self.scopes().map(|scopes| scopes.names.as_ref())
     }
 
-    fn names_and_scopes(&self) -> Option<&PlpgsqlNamesAndScopes<'a>> {
-        self.names
+    fn scopes(&self) -> Option<&PlpgsqlScopes<'a>> {
+        self.scopes
             .get_or_init(|| PlpgsqlNames::of(&self.stmt.root, self.function))
             .as_ref()
     }
