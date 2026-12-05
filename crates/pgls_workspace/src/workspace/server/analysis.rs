@@ -41,18 +41,51 @@ impl DocumentAnalysis {
         &self.result.diagnostics
     }
 
-    /// Whether a diagnostic of the database checks is reported. A plpgsql_check finding that
-    /// has the category of the lint rule that ports its check, see
-    /// `pgls_plpgsql_check::PlPgSqlCheckIssue::rule`, is that rule's: only reported where the rule
-    /// is enabled for the file. It is filtered here and not when the checks run, since their
-    /// results are reused while the rule configuration changes.
+    /// Whether a diagnostic of the database checks of `doc` is reported. A plpgsql_check finding
+    /// that has the category of the lint rule that ports its check, see
+    /// `pgls_plpgsql_check::PlPgSqlCheckIssue::rule`, is that rule's check: it is reported only
+    /// where the rule is enabled for the file, and not where the rule reported a finding in the
+    /// same function on the line of the body that it is on, which is the same finding. Where the
+    /// rule is silent, like on a case it doesn't model, plpgsql_check's finding stays. It is
+    /// filtered here and not when the checks run, since their results are reused while the
+    /// rule configuration changes.
+    ///
+    /// Cost: for a finding with a rule's category, a scan of its function's text and of the
+    /// lint findings.
     #[cfg(feature = "db")]
     pub(crate) fn reports_database_diagnostic(
         &self,
+        doc: &super::document::Document,
         diagnostic: &impl pgls_diagnostics::Diagnostic,
     ) -> bool {
-        diagnostic.category().is_none_or(|category| {
-            !category.name().starts_with("lint/") || self.result.enables(category)
+        let Some(category) = diagnostic
+            .category()
+            .filter(|category| category.name().starts_with("lint/"))
+        else {
+            return true;
+        };
+        if !self.result.enables(category) {
+            return false;
+        }
+        // The function the finding is in, and the line of its body.
+        let Some(start) = diagnostic.location().span.map(TextRange::start) else {
+            return true;
+        };
+        let Some((range, body)) = doc.plpgsql_body_at(start) else {
+            return true;
+        };
+        let line_of = |offset: TextSize| body.line_of(offset.checked_sub(range.start())?);
+        let Some(line) = line_of(start) else {
+            return true;
+        };
+        !self.result.diagnostics.iter().any(|finding| {
+            use pgls_diagnostics::Diagnostic;
+            finding.category() == Some(category)
+                && finding.location().span.is_some_and(|span| {
+                    range.contains_range(span)
+                        && line_of(span.start()).is_some_and(|first| first <= line)
+                        && line_of(span.end()).is_some_and(|last| line <= last)
+                })
         })
     }
 

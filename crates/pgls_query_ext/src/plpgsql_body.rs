@@ -244,6 +244,17 @@ impl<'a> PlpgsqlBody<'a> {
         self.range
     }
 
+    /// The line of the body that `offset` of the statement is on, counted like
+    /// [`PLpgSqlStmt::lineno`]. `None` outside the body.
+    pub fn line_of(&self, offset: TextSize) -> Option<i32> {
+        if !self.range.contains_inclusive(offset) {
+            return None;
+        }
+        let offset = self.offsets.to_statement(offset - self.range.start());
+        let lines = self.line_starts.partition_point(|start| *start <= offset);
+        i32::try_from(lines).ok()
+    }
+
     /// The value of the body, which PL/pgSQL compiles and whose offsets [`Self::to_statement`]
     /// maps.
     pub fn value(&self) -> &str {
@@ -1008,6 +1019,19 @@ mod tests {
             .into_functions()
             .remove(0);
         (body, function)
+    }
+
+    #[test]
+    fn lines_of_offsets_of_the_statement() {
+        let sql =
+            "create function f() returns int language plpgsql as 'begin\n  return ''a'';\nend'";
+        let (body, _) = parse(sql);
+        let at = |text: &str| TextSize::try_from(sql.find(text).unwrap()).unwrap();
+        assert_eq!(body.line_of(at("begin")), Some(1));
+        // After an escaped quote.
+        assert_eq!(body.line_of(at("a''")), Some(2));
+        assert_eq!(body.line_of(at("end")), Some(3));
+        assert_eq!(body.line_of(at("create")), None);
     }
 
     /// The text of each statement, and of each of its expressions, `-` where there is none.

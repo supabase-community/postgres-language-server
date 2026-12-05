@@ -94,22 +94,15 @@ fn message_with_detail_and_hint(issue: &PlPgSqlCheckIssue) -> MessageAndDescript
 impl PlPgSqlCheckResult {
     /// The diagnostics of the issues in the function with the body `body`, with spans in the
     /// statement. `relation` is the table that a trigger function was checked for. The issues
-    /// that a lint rule reports are dropped when the rules analysed the function
-    /// (`linted_statically`), and otherwise have the rule's category, see
-    /// [`PlPgSqlCheckIssue::rule`].
+    /// that a lint rule ports have the rule's category, see [`PlPgSqlCheckIssue::rule`].
     pub(crate) fn diagnostics(
         &self,
         body: &PlpgsqlBody<'_>,
         relation: Option<String>,
-        linted_statically: bool,
     ) -> Vec<PlPgSqlCheckDiagnostic> {
         self.issues
             .iter()
-            .filter_map(|issue| {
-                let rule = issue.rule();
-                if rule.is_some() && linted_statically {
-                    return None;
-                }
+            .map(|issue| {
                 let severity = match issue.level.as_str() {
                     "error" => Severity::Error,
                     "warning" => Severity::Warning,
@@ -117,8 +110,8 @@ impl PlPgSqlCheckResult {
                     _ => Severity::Information,
                 };
 
-                Some(PlPgSqlCheckDiagnostic {
-                    category: rule.unwrap_or(category!("plpgsql_check")),
+                PlPgSqlCheckDiagnostic {
+                    category: issue.rule().unwrap_or(category!("plpgsql_check")),
                     message: message_with_detail_and_hint(issue),
                     severity,
                     span: issue.span(body),
@@ -128,7 +121,7 @@ impl PlPgSqlCheckResult {
                         hint: issue.hint.clone(),
                         relation: relation.clone(),
                     },
-                })
+                }
             })
             .collect()
     }
@@ -137,11 +130,10 @@ impl PlPgSqlCheckResult {
 impl PlPgSqlCheckIssue {
     /// The lint rule that reports this issue without a database, by plpgsql_check's message
     /// ([`plpgsql_check_put_error`]): the rules ported from plpgsql_check, see
-    /// `RuleSource::PlpgsqlCheck`. Where the rules analysed the function, the issue is theirs,
-    /// and whether it is reported is up to their configuration. Elsewhere, like where libpg_query
-    /// can't parse a body without the catalog, the issue has the rule's category, so that the
-    /// rule's suppressions apply to it, and the workspace only reports it where the rule is
-    /// enabled for the file. Each port of a plpgsql_check check adds its messages here.
+    /// `RuleSource::PlpgsqlCheck`. The issue gets the rule's category, so that the rule's
+    /// suppressions apply to it. The workspace reports it only where the rule is enabled for the
+    /// file, and not where the rule reported a finding on the same line of the body, which is
+    /// the same finding. Each port of a plpgsql_check check adds its messages here.
     ///
     /// [`plpgsql_check_put_error`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/format.c#L577
     fn rule(&self) -> Option<&'static Category> {
@@ -258,7 +250,7 @@ mod tests {
             let ast = pgls_query::parse(&self.sql).unwrap().into_root().unwrap();
             let body = PlpgsqlBody::of(&ast, &self.sql).expect("a PL/pgSQL body");
             result
-                .diagnostics(&body, None, false)
+                .diagnostics(&body, None)
                 .into_iter()
                 .map(|diagnostic| {
                     let text = diagnostic.span.map(|span| &self.sql[span]);
@@ -542,10 +534,9 @@ mod tests {
         );
     }
 
-    /// The issues that a lint rule reports are dropped where the rules analysed the function,
-    /// and otherwise have the rule's category.
+    /// The issues that a lint rule ports have the rule's category.
     #[test]
-    fn issues_of_lint_rules_are_dropped_or_relabelled() {
+    fn issues_of_lint_rules_are_relabelled() {
         let issue = |message: &str| PlPgSqlCheckIssue {
             level: "warning extra".to_string(),
             message: message.to_string(),
@@ -568,16 +559,13 @@ mod tests {
         let sql = "create function f() returns int language plpgsql as $$begin\n return 1;\n return 2;\nend$$";
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let body = PlpgsqlBody::of(&ast, sql).unwrap();
-        let categories = |linted_statically| {
-            result
-                .diagnostics(&body, None, linted_statically)
-                .iter()
-                .map(|diagnostic| diagnostic.category.name())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(categories(true), ["plpgsql_check"]);
+        let categories: Vec<_> = result
+            .diagnostics(&body, None)
+            .iter()
+            .map(|diagnostic| diagnostic.category.name())
+            .collect();
         assert_eq!(
-            categories(false),
+            categories,
             [
                 "lint/noUnreachableCode",
                 "lint/noUnusedVariables",
