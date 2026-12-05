@@ -6,9 +6,9 @@
 //! statements Postgres rejected are snapshotted per version, so a change in what we detect shows
 //! up in review.
 //!
-//! The body of a `LANGUAGE sql` function is analysed like the workspace does it: right after the
-//! `CREATE FUNCTION`, with the function's parameters in scope. A finding in the body of a function
-//! Postgres accepted is a false positive too.
+//! The bodies of SQL and PL/pgSQL functions are analysed like the workspace does it: right after
+//! the `CREATE FUNCTION`, with the function's parameters and variables in scope. A finding in the
+//! body of a function Postgres accepted is a false positive too.
 //!
 //! The output columns that the resolver infers for the statements that return rows are compared
 //! with the types Postgres described for them, see [`output_types_agree_with_postgres`], and the
@@ -39,7 +39,6 @@ use pgls_console::StdDisplay;
 use pgls_diagnostics::{Diagnostic, PrintDiagnostic};
 use pgls_postgres_regress::{DatabaseObject, File, Verdict, Version};
 use pgls_query::{Node, NodeEnum, protobuf};
-use pgls_resolve::FunctionContext;
 use pgls_text_size::{TextRange, TextSize};
 use rayon::prelude::*;
 
@@ -65,7 +64,7 @@ const KNOWN_ARTEFACTS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Known false positives in the bodies of SQL functions Postgres accepted: the file, a snippet of
+/// Known false positives in the bodies of functions Postgres accepted: the file, a snippet of
 /// the function, the rule, and the root cause. Remove an entry once it is fixed; an entry that
 /// matches nothing fails the test.
 const KNOWN_FALSE_POSITIVES: &[(&str, &str, &str, &str)] = &[];
@@ -148,7 +147,7 @@ fn typecheck_reports_nothing_postgres_accepts() {
 
 struct Analysed {
     statements: usize,
-    /// The statements in SQL function bodies.
+    /// The statements in function bodies.
     body_statements: usize,
 }
 
@@ -162,7 +161,7 @@ struct Finding {
     /// Where the statement starts.
     line: usize,
     col: usize,
-    /// Whether the finding is in the body of a SQL function.
+    /// Whether the finding is in the body of a function.
     in_body: bool,
     rule: String,
     message: String,
@@ -246,11 +245,11 @@ fn check(catalog: &Arc<CatalogBase>, file: &File) -> Checked {
 
 /// The statements of a file as the workspace analyses them: statements our parser doesn't
 /// understand (newer syntax) are passed on as unparsable, and the statements of the body of a SQL
-/// function follow its `CREATE FUNCTION`.
+/// or PL/pgSQL function follow its `CREATE FUNCTION`.
 struct Statements {
     stmts: Vec<AnalysableStatement>,
     unparsable: Vec<UnparsableStatement>,
-    /// The ranges of the statements in SQL function bodies.
+    /// The ranges of the statements in function bodies.
     bodies: Vec<TextRange>,
 }
 
@@ -267,7 +266,7 @@ impl Statements {
             let sql = file.sql(statement);
             match parse(sql) {
                 Ok(Some((root, has_identifier_parameters))) => {
-                    let body = sql_function_body(&root, sql, statement.range);
+                    let body = AnalysableStatement::function_body(&root, sql, statement.range);
                     stmts.push(
                         AnalysableStatement::new(root, statement.range)
                             .with_sql(sql)
@@ -354,25 +353,6 @@ fn parse(sql: &str) -> Result<Option<(NodeEnum, bool)>, ()> {
         .map(|root| (root, conversion.has_identifier_parameters)))
 }
 
-/// The statements in the body of a SQL function, as the workspace extracts and analyses them.
-fn sql_function_body(root: &NodeEnum, sql: &str, range: TextRange) -> Vec<AnalysableStatement> {
-    let NodeEnum::CreateFunctionStmt(create_fn) = root else {
-        return Vec::new();
-    };
-    let function = FunctionContext::from_create_function(create_fn);
-    pgls_query_ext::function_body::sql_function_body(root, sql)
-        .iter()
-        .filter_map(|statement| {
-            let (root, has_identifier_parameters) = parse(&statement.sql).ok()??;
-            Some(
-                AnalysableStatement::embedded(root, range.start(), statement)
-                    .with_function(function.clone())
-                    .with_identifier_parameters(has_identifier_parameters),
-            )
-        })
-        .collect()
-}
-
 fn known_false_positive(finding: &Finding) -> Option<usize> {
     KNOWN_FALSE_POSITIVES
         .iter()
@@ -405,7 +385,7 @@ fn report(
         *counts.entry((&finding.rule, state)).or_default() += 1;
     }
     let mut report = format!(
-        "{}: {} statements and {} in SQL function bodies, {} findings on statements Postgres rejected\n\n",
+        "{}: {} statements and {} in function bodies, {} findings on statements Postgres rejected\n\n",
         version.tag,
         analysed.statements,
         analysed.body_statements,

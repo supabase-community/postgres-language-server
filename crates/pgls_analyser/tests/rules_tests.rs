@@ -202,8 +202,8 @@ fn analyse(
     let split = pgls_statement_splitter::split(query);
 
     // Statements that don't parse are passed on as such, like the workspace does. Like there,
-    // placeholders such as psql variables are parsed as parameters. The statements of a SQL
-    // function body follow the function, with its parameters in scope.
+    // placeholders such as psql variables are parsed as parameters. The statements of a SQL or
+    // PL/pgSQL function body follow the function, with its parameters and variables in scope.
     let mut stmts = Vec::new();
     let mut unparsable = Vec::new();
     for r in &split.ranges {
@@ -213,7 +213,7 @@ fn analyse(
         match pgls_query::parse(&conversion.sql) {
             Ok(ast) => {
                 let root = ast.into_root().expect("Failed to convert AST to root node");
-                let body = sql_function_body(&root, text, *r);
+                let body = AnalysableStatement::function_body(&root, text, *r);
                 stmts.push(
                     AnalysableStatement::new(root, *r)
                         .with_sql(text)
@@ -285,28 +285,6 @@ fn assert_fixes_converge(
             .expect("the fixes don't fit the text");
     }
     panic!("the fixes still change the input after 10 passes:\n{code}");
-}
-
-/// The statements in the body of a SQL function, as the workspace extracts them.
-fn sql_function_body(
-    root: &pgls_query::NodeEnum,
-    sql: &str,
-    range: TextRange,
-) -> Vec<AnalysableStatement> {
-    let pgls_query::NodeEnum::CreateFunctionStmt(create_fn) = root else {
-        return Vec::new();
-    };
-    let function = pgls_resolve::FunctionContext::from_create_function(create_fn);
-    pgls_query_ext::function_body::sql_function_body(root, sql)
-        .iter()
-        .filter_map(|statement| {
-            let root = pgls_query::parse(&statement.sql).ok()?.into_root()?;
-            Some(
-                AnalysableStatement::embedded(root, range.start(), statement)
-                    .with_function(function.clone()),
-            )
-        })
-        .collect()
 }
 
 /// The migration sections of the file, each starting at a `-- section: up` or

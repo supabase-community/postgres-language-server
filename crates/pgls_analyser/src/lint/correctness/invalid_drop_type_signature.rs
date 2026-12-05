@@ -34,6 +34,8 @@ declare_lint_rule! {
 impl LinterRule for InvalidDropTypeSignature {
     type Options = ();
 
+    const IN_PLPGSQL_BODIES: bool = true;
+
     fn run(ctx: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic> {
         let pgls_query::NodeEnum::DropStmt(stmt) = ctx.stmt() else {
             return Vec::new();
