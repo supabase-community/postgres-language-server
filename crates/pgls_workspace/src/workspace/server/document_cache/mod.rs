@@ -16,7 +16,6 @@ use std::sync::{
 
 use parking_lot::{Mutex, MutexGuard};
 use pgls_catalog::CatalogBase;
-use pgls_query_ext::function_body::EmbeddedStatement;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -34,7 +33,7 @@ pub(crate) use budget::CacheBudget;
 #[cfg(feature = "db")]
 pub(crate) use database::{DatabaseDiagnostics, DatabaseResults, StatementDatabaseResult};
 use parse::{ParseEntries, PgQueryStore};
-pub(crate) use parse::{ParseResult, PlpgsqlParseResult};
+pub(crate) use parse::{Embedded, ParseResult, PlpgsqlParseResult};
 use tree::TreeSitterStore;
 pub(crate) use walk::{ContentChange, MigrationContext, ResolvedStatement, WalkCache};
 
@@ -358,7 +357,7 @@ impl DocumentCache {
 
     /// The statements embedded in the top-level statement `id`, see
     /// [`PgQueryStore::get_or_cache_embedded`].
-    pub(crate) fn embedded(&self, id: &StatementId, generation: u64) -> Arc<[EmbeddedStatement]> {
+    pub(crate) fn embedded(&self, id: &StatementId, generation: u64) -> Arc<[Embedded]> {
         self.parses
             .get_or_cache_embedded(id, || self.is_current(generation))
     }
