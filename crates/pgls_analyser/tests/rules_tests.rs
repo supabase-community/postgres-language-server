@@ -53,8 +53,16 @@ fn builtin_catalog() -> Arc<pgls_catalog::CatalogBase> {
         .clone()
 }
 
+/// The built-in objects of the test database's `snapshot`, at the newest server version of the
+/// regression fixtures, like in the rule docs: the test database can be of any version, and a
+/// rule that reads the version would report differently on each.
 fn builtin_snapshot(mut snapshot: pgls_catalog::Snapshot) -> pgls_catalog::Snapshot {
     let is_builtin = pgls_catalog::Schema::is_builtin;
+    let newest = pgls_postgres_regress::versions()
+        .pop()
+        .expect("the regression fixtures of a version");
+    snapshot.version.version_num = Some(i64::from(newest.major) * 10_000);
+    snapshot.version.major_version = Some(i64::from(newest.major));
 
     snapshot.schemas.retain(|schema| is_builtin(&schema.name));
     snapshot.schemas.push(pgls_catalog::Schema {
@@ -149,8 +157,8 @@ fn rule_test(fixture: Fixture<std::io::Result<String>>) {
 }
 
 /// The catalog of a spec: the built-in catalog of the test database, which every rule gets, like
-/// it gets the database snapshot in the workspace. A `-- server_version_num: 110000` line makes it
-/// the catalog of that server version, since the test database can be of any version. A
+/// it gets the database snapshot in the workspace, at the newest server version, see
+/// [`builtin_snapshot`]. A `-- server_version_num: 110000` line sets another version. A
 /// `-- catalog: none` line runs the spec without a database, like the CLI without a connection.
 fn spec_catalog(query: &str) -> Option<Arc<pgls_catalog::CatalogBase>> {
     let directive = |name: &str| {
