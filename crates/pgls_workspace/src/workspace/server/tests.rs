@@ -1765,10 +1765,11 @@ async fn test_database_checks_report_up_when_down_repeats_the_statement(test_db:
     }
 }
 
-/// plpgsql_check's "unreachable code" is `noUnreachableCode`'s check. Where libpg_query can't parse
-/// the function without the catalog, the rule can't run, and the finding has the rule's category,
-/// also when the last run's results are reused. Where the configuration disables the rule, it is
-/// not reported.
+/// plpgsql_check's "unreachable code" is `noUnreachableCode`'s check: one finding per case, under
+/// the rule's category, also when the last run's results are reused, and none where the
+/// configuration disables the rule. Where the rule reports the same line, plpgsql_check's finding
+/// is dropped. Where the rule is silent, because libpg_query can't parse the function without the
+/// catalog or because it doesn't model the case, plpgsql_check's finding stays.
 #[cfg(all(test, target_os = "linux"))]
 #[pgls_test_utils::db_test]
 async fn test_plpgsql_check_findings_of_lint_rules_follow_the_rule(test_db: PgPool) {
@@ -1785,14 +1786,33 @@ async fn test_plpgsql_check_findings_of_lint_rules_follow_the_rule(test_db: PgPo
         .get_database()
         .unwrap()
         .to_string();
-    // libpg_query reads no type outside `pg_catalog`, so it can't parse the function.
-    let content = "create function public.unreachable_rec() returns int language plpgsql as $$
+    let content = "create function public.unreachable_plain() returns int language plpgsql as $$
+begin
+  return 1;
+  return 2;
+end;
+$$;
+-- libpg_query reads no type outside `pg_catalog`, so it can't parse the function.
+create function public.unreachable_rec() returns int language plpgsql as $$
 declare
   r unreachable.rows;
 begin
   r.id := 1;
   return r.id;
-  return 2;
+  return 3;
+end;
+$$;
+-- plpgsql_check matches the handler with the error the block raises, the rule assumes that the
+-- INSERT may raise `unique_violation`.
+create function public.unreachable_handler(a int) returns int language plpgsql as $$
+begin
+  begin
+    insert into unreachable.rows values (a);
+    raise division_by_zero;
+  exception when unique_violation then
+    null;
+  end;
+  return 0;
 end;
 $$;";
     let diagnostics = |rules: Option<pgls_configuration::Rules>| {
@@ -1820,7 +1840,7 @@ $$;";
             })
             .expect("Unable to open test file");
         [DatabaseChecks::Run, DatabaseChecks::Reuse].map(|database_checks| {
-            workspace
+            let mut found = workspace
                 .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
                     project_key,
                     path: path.clone(),
@@ -1843,14 +1863,26 @@ $$;";
                 })
                 .map(|d| {
                     let span = d.location().span.expect("a span");
-                    (d.category().unwrap().name(), content[span].to_string())
+                    (span.start(), d.category().unwrap().name(), &content[span])
                 })
+                .collect::<Vec<_>>();
+            // A duplicate stays: the same span twice.
+            found.sort();
+            found
+                .into_iter()
+                .map(|(_, category, text)| (category, text))
                 .collect::<Vec<_>>()
         })
     };
 
-    let relabelled = vec![("lint/noUnreachableCode", "return 2;".to_string())];
-    assert_eq!(diagnostics(None), [relabelled.clone(), relabelled]);
+    // `return 2;` once: the rule's finding, plpgsql_check's is dropped. `return 3;` and
+    // `return 0;` only from plpgsql_check.
+    let enabled = vec![
+        ("lint/noUnreachableCode", "return 2;"),
+        ("lint/noUnreachableCode", "return 3;"),
+        ("lint/noUnreachableCode", "return 0;"),
+    ];
+    assert_eq!(diagnostics(None), [enabled.clone(), enabled]);
 
     let disabled = pgls_configuration::Rules {
         no_unreachable_code: Some(pgls_configuration::RuleConfiguration::Plain(
