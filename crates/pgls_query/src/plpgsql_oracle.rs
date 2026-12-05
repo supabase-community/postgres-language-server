@@ -3,14 +3,14 @@
 
 use std::fmt;
 
-use crate::protobuf::{DefElem, PLpgSqlFunction, p_lpg_sql_datum, p_lpg_sql_stmt::Node};
 use crate::{Error, NodeEnum, parse, parse_plpgsql};
 
 /// How [`parse_plpgsql`] reads a PL/pgSQL function or `DO` block.
 #[derive(Debug)]
 pub enum PlpgsqlOutcome {
-    /// It parses, and the tree fits the body: every line is one of the body, and the walks of
-    /// [`PLpgSqlFunction`] and [`PLpgSqlStmt`] agree.
+    /// It parses, and the tree fits the body, see [`PLpgSqlFunction::tree_problem`].
+    ///
+    /// [`PLpgSqlFunction::tree_problem`]: crate::protobuf::PLpgSqlFunction::tree_problem
     Parsed,
     /// It fails with an error that the workspace doesn't report, because the function may be
     /// valid, see [`Error::is_false_positive_without_catalog`].
@@ -42,23 +42,17 @@ impl PlpgsqlOutcome {
     /// downcased it.
     pub fn of(statement: &str) -> Option<Self> {
         let parsed = parse(statement).ok()?;
-        let body = match parsed.root()? {
-            NodeEnum::CreateFunctionStmt(create_fn) => {
-                if create_fn.option_value("language") != Some("plpgsql") {
-                    return None;
-                }
-                create_fn.option_value("as")?
-            }
-            NodeEnum::DoStmt(do_stmt) => {
-                let option = |name| DefElem::find(&do_stmt.args, name)?.arg.as_deref();
-                let language = option("language").map(|arg| arg.string_value());
-                if language.is_some_and(|language| language != Some("plpgsql")) {
-                    return None;
-                }
-                option("as")?.string_value()?
-            }
+        let root = parsed.root()?;
+        // `DO` defaults to PL/pgSQL.
+        let language = match root {
+            NodeEnum::CreateFunctionStmt(create_fn) => create_fn.option_value("language"),
+            NodeEnum::DoStmt(stmt) => Some(stmt.option_value("language").unwrap_or("plpgsql")),
             _ => return None,
         };
+        if language != Some("plpgsql") {
+            return None;
+        }
+        let body = root.string_body()?;
         let result = match parse_plpgsql(statement) {
             Ok(result) => result,
             Err(error) if error.is_false_positive_without_catalog() => {
@@ -76,88 +70,6 @@ impl PlpgsqlOutcome {
             Some(problem) => PlpgsqlOutcome::BadTree(problem),
             None => PlpgsqlOutcome::Parsed,
         })
-    }
-}
-
-impl PLpgSqlFunction {
-    /// Why the tree doesn't fit `body`, the body it was compiled from, if it doesn't.
-    fn tree_problem(&self, body: &str) -> Option<String> {
-        let Some(action) = &self.action else {
-            return Some("no body".to_owned());
-        };
-        // Lines are counted from the line of the opening `$$`. PL/pgSQL's own statements and
-        // variables, like the `RETURN` it adds at the end and `found`, are on line 0, and the row
-        // of the `OUT` parameters on line -1 ([`build_row_from_vars`]).
-        //
-        // [`build_row_from_vars`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1846
-        let lines = body.split('\n').count();
-        if let Some(lineno) = self
-            .linenos(action.lineno)
-            .find(|&lineno| lineno < -1 || usize::try_from(lineno).is_ok_and(|x| x > lines))
-        {
-            return Some(format!("line {lineno} of a body of {lines} lines"));
-        }
-        if let Some(expr) = self.expressions().find(|expr| expr.query.trim().is_empty()) {
-            return Some(format!("an empty expression: {expr:?}"));
-        }
-        for statement in self.statements() {
-            let Some(dynamic) = statement.dynamic_query() else {
-                continue;
-            };
-            if !statement
-                .expressions()
-                .into_iter()
-                .any(|expr| std::ptr::eq(expr, dynamic))
-            {
-                return Some(format!(
-                    "the dynamic query `{}` on line {} isn't an expression of its statement",
-                    dynamic.query,
-                    statement.lineno()
-                ));
-            }
-        }
-        None
-    }
-
-    /// The lines of the function's block, given as `block`, its statements, their branches and
-    /// exception handlers, and its variables.
-    fn linenos(&self, block: i32) -> impl Iterator<Item = i32> {
-        let statements = self.statements().flat_map(|statement| {
-            let mut linenos = vec![statement.lineno()];
-            match &statement.node {
-                Some(Node::StmtBlock(block)) => linenos.extend(
-                    block
-                        .exceptions
-                        .iter()
-                        .flat_map(|exceptions| &exceptions.exc_list)
-                        .map(|handler| handler.lineno),
-                ),
-                Some(Node::StmtIf(stmt)) => {
-                    linenos.extend(stmt.elsif_list.iter().map(|elsif| elsif.lineno))
-                }
-                Some(Node::StmtCase(stmt)) => {
-                    linenos.extend(stmt.case_when_list.iter().map(|when| when.lineno))
-                }
-                _ => {}
-            }
-            linenos
-        });
-        let handlers = self
-            .action
-            .iter()
-            .flat_map(|action| &action.exceptions)
-            .flat_map(|exceptions| &exceptions.exc_list)
-            .map(|handler| handler.lineno);
-        let datums = self.datums.iter().filter_map(|datum| match &datum.node {
-            Some(p_lpg_sql_datum::Node::Var(var)) => Some(var.lineno),
-            Some(p_lpg_sql_datum::Node::Row(row)) => Some(row.lineno),
-            Some(p_lpg_sql_datum::Node::Rec(rec)) => Some(rec.lineno),
-            Some(p_lpg_sql_datum::Node::Recfield(_)) | None => None,
-        });
-        std::iter::once(block)
-            .chain(handlers)
-            .chain(statements)
-            .chain(datums)
     }
 }
 
