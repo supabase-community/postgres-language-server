@@ -451,6 +451,24 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
+        group: "style",
+        name: "noReservedKeywordNames",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "style",
+        name: "noShadowedParameters",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "style",
+        name: "noShadowedVariables",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
         group: "correctness",
         name: "noUnreachableCode",
         recommended: true,
@@ -924,6 +942,18 @@ pub struct Rules {
     #[doc = "Multiple ALTER TABLE statements on the same table should be combined into a single statement."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multiple_alter_table: Option<RuleConfiguration<pgls_analyser::options::MultipleAlterTable>>,
+    #[doc = "A parameter, variable or label of a PL/pgSQL function or DO block whose name is a reserved keyword of SQL."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_reserved_keyword_names:
+        Option<RuleConfiguration<pgls_analyser::options::NoReservedKeywordNames>>,
+    #[doc = "A variable of a PL/pgSQL function that has the name of a parameter of the function."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_shadowed_parameters:
+        Option<RuleConfiguration<pgls_analyser::options::NoShadowedParameters>>,
+    #[doc = "A variable of a PL/pgSQL function or DO block that has the name of a variable of an enclosing block."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_shadowed_variables:
+        Option<RuleConfiguration<pgls_analyser::options::NoShadowedVariables>>,
     #[doc = "Statements that control can never reach in a PL/pgSQL function or DO block."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unreachable_code: Option<RuleConfiguration<pgls_analyser::options::NoUnreachableCode>>,
@@ -1284,6 +1314,18 @@ impl Rules {
                 .map(RuleConfiguration::level),
             "multipleAlterTable" => self
                 .multiple_alter_table
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noReservedKeywordNames" => self
+                .no_reserved_keyword_names
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noShadowedParameters" => self
+                .no_shadowed_parameters
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noShadowedVariables" => self
+                .no_shadowed_variables
                 .as_ref()
                 .map(RuleConfiguration::level),
             "noUnreachableCode" => self
@@ -1677,6 +1719,18 @@ impl Rules {
                 .and_then(RuleConfiguration::get_options),
             "multipleAlterTable" => self
                 .multiple_alter_table
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noReservedKeywordNames" => self
+                .no_reserved_keyword_names
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noShadowedParameters" => self
+                .no_shadowed_parameters
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noShadowedVariables" => self
+                .no_shadowed_variables
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "noUnreachableCode" => self

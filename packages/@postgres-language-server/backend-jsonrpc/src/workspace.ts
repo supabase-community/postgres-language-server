@@ -147,6 +147,9 @@ export type Category =
   | "lint/lockTimeoutWarning"
   | "lint/missingFromClauseEntry"
   | "lint/multipleAlterTable"
+  | "lint/noReservedKeywordNames"
+  | "lint/noShadowedParameters"
+  | "lint/noShadowedVariables"
   | "lint/noUnreachableCode"
   | "lint/operatorTypeMismatch"
   | "lint/preferBigInt"
@@ -1395,6 +1398,18 @@ export interface LinterRules {
    * Multiple ALTER TABLE statements on the same table should be combined into a single statement.
    */
   multipleAlterTable?: RuleConfiguration_for_Null;
+  /**
+   * A parameter, variable or label of a PL/pgSQL function or DO block whose name is a reserved keyword of SQL.
+   */
+  noReservedKeywordNames?: RuleConfiguration_for_Null;
+  /**
+   * A variable of a PL/pgSQL function that has the name of a parameter of the function.
+   */
+  noShadowedParameters?: RuleConfiguration_for_Null;
+  /**
+   * A variable of a PL/pgSQL function or DO block that has the name of a variable of an enclosing block.
+   */
+  noShadowedVariables?: RuleConfiguration_for_Null;
   /**
    * Statements that control can never reach in a PL/pgSQL function or DO block.
    */

@@ -138,9 +138,24 @@ impl PlPgSqlCheckIssue {
     ///
     /// [`plpgsql_check_put_error`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/format.c#L577
     fn rule(&self) -> Option<&'static Category> {
-        match self.message.as_str() {
+        let message = self.message.as_str();
+        match message {
             // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1567
             "unreachable code" => Some(category!("lint/noUnreachableCode")),
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L182
+            _ if message.starts_with("parameter \"") && message.ends_with("\" is shadowed") => {
+                Some(category!("lint/noShadowedParameters"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L209
+            _ if message.ends_with("\" shadows a previously defined variable") => {
+                Some(category!("lint/noShadowedVariables"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_function.c#L801
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L160
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1679
+            _ if message.starts_with("name of ") && message.ends_with("\" is reserved keyword") => {
+                Some(category!("lint/noReservedKeywordNames"))
+            }
             _ => None,
         }
     }
@@ -601,7 +616,13 @@ mod tests {
             sql_state: Some("00000".to_string()),
         };
         let result = PlPgSqlCheckResult {
-            issues: vec![issue("unreachable code"), issue("unused variable \"x\"")],
+            issues: vec![
+                issue("unreachable code"),
+                issue("unused variable \"x\""),
+                issue("parameter \"a\" is shadowed"),
+                issue("auto variable \"i\" shadows a previously defined variable"),
+                issue("name of label \"outer\" is reserved keyword"),
+            ],
         };
         let sql = "create function f() returns int language plpgsql as $$begin\n return 1;\n return 2;\nend$$";
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
@@ -611,7 +632,16 @@ mod tests {
             .iter()
             .map(|diagnostic| diagnostic.category.name())
             .collect();
-        assert_eq!(categories, ["lint/noUnreachableCode", "plpgsql_check"]);
+        assert_eq!(
+            categories,
+            [
+                "lint/noUnreachableCode",
+                "plpgsql_check",
+                "lint/noShadowedParameters",
+                "lint/noShadowedVariables",
+                "lint/noReservedKeywordNames",
+            ]
+        );
     }
 
     /// plpgsql_check reports a problem of a default on the line of its block's `BEGIN`, with the

@@ -28,6 +28,7 @@ check:
   lint/identifierTooLong: 1
   lint/lockTimeoutWarning: 40
   lint/multipleAlterTable: 32
+  lint/noShadowedParameters: 4
   lint/preferBigInt: 7
   lint/preferIdentity: 8
   lint/preferRobustStmts: 70
