@@ -3,3 +3,9 @@ source: crates/pgls_analyser/tests/postgres_regress.rs
 expression: "format!(\"{functions} PL/pgSQL functions and DO blocks\\n\\n{}\",\nfindings.join(\"\\n\"))"
 ---
 500 PL/pgSQL functions and DO blocks
+
+join_hash.sql:49 noImplicitAssignmentCast: original := hash_node->>'Original Hash Batches';
+join_hash.sql:50 noImplicitAssignmentCast: final := hash_node->>'Hash Batches';
+plpgsql.sql:2650 intoTargetMismatch: select 1 into x, y;
+plpgsql.sql:2652 intoTargetMismatch: select 1,2,3 into x, y;
+triggers.sql:356 noImplicitAssignmentCast: relid := TG_relid::regclass;

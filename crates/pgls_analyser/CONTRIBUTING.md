@@ -268,6 +268,18 @@ in the same registry, configuration and walk as the other rules. `ctx.stmt()` is
   it, and the statement before it in its list, plus whether control falls off the end.
 - `expressions()`: the names in scope at each expression (`FunctionContext::plpgsql`), to resolve
   it.
+- `resolved(expr, file_context)`: an expression parsed as its statement (`PLpgSqlExpr::statement`)
+  and resolved against the catalog with those names, with what its query returns.
+  `datum_types(file_context)`: the types of the parameters and variables by `dno`, where certain.
+- `assignments()` and `row_targets()`: the values assigned to typed variables (`x := value`,
+  defaults, `INTO`, `FOR` over a query), and the statements that assign a query's columns to a
+  list of variables.
+
+A rule whose check of statements also covers PL/pgSQL functions, like `assignmentTypeMismatch`,
+sets `RuleScope::StatementAndPlpgsqlFunction`: it runs on every statement, and `ctx.plpgsql()` is
+set on those that create a function. A rule that types values needs the catalog of a database, so
+it goes into `typecheck`, unless its group says otherwise, like `performance`; then its specs need
+a `-- catalog: builtin` line and its docs example `ignore`.
 
 The analyses are computed on first use and shared by the rules, nothing when no such rule is
 enabled. A shared analysis is a type in `pgls_query_ext` next to `plpgsql_flow.rs`, indexed by

@@ -410,6 +410,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     },
     LinterRuleMetadata {
         group: "typecheck",
+        name: "intoTargetMismatch",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "typecheck",
         name: "invalidCast",
         recommended: true,
         severity: Severity::Error,
@@ -448,6 +454,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
         group: "safety",
         name: "multipleAlterTable",
         recommended: true,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "performance",
+        name: "noImplicitAssignmentCast",
+        recommended: false,
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
@@ -654,6 +666,7 @@ pub const LINTER_GROUPS: &[&str] = &[
     "correctness",
     "safety",
     "destructive",
+    "performance",
     "style",
     "typecheck",
     "nursery",
@@ -695,7 +708,7 @@ pub struct Rules {
     #[doc = "An unqualified column name matches columns of more than one relation in scope."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ambiguous_column: Option<RuleConfiguration<pgls_analyser::options::AmbiguousColumn>>,
-    #[doc = "An expression assigned to a column cannot be coerced to that column's type."]
+    #[doc = "An expression assigned to a column or a PL/pgSQL variable cannot be coerced to its type."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assignment_type_mismatch:
         Option<RuleConfiguration<pgls_analyser::options::AssignmentTypeMismatch>>,
@@ -901,6 +914,9 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub insert_column_mismatch:
         Option<RuleConfiguration<pgls_analyser::options::InsertColumnMismatch>>,
+    #[doc = "A query of a PL/pgSQL function or DO block returns more or fewer columns than the variables it is assigned to."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub into_target_mismatch: Option<RuleConfiguration<pgls_analyser::options::IntoTargetMismatch>>,
     #[doc = "An explicit cast is not permitted between the source and target types."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invalid_cast: Option<RuleConfiguration<pgls_analyser::options::InvalidCast>>,
@@ -924,6 +940,10 @@ pub struct Rules {
     #[doc = "Multiple ALTER TABLE statements on the same table should be combined into a single statement."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multiple_alter_table: Option<RuleConfiguration<pgls_analyser::options::MultipleAlterTable>>,
+    #[doc = "A value of a PL/pgSQL function or DO block that is converted to the type of the variable it is assigned to each time it runs."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_implicit_assignment_cast:
+        Option<RuleConfiguration<pgls_analyser::options::NoImplicitAssignmentCast>>,
     #[doc = "Statements that control can never reach in a PL/pgSQL function or DO block."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unreachable_code: Option<RuleConfiguration<pgls_analyser::options::NoUnreachableCode>>,
@@ -1264,6 +1284,10 @@ impl Rules {
                 .insert_column_mismatch
                 .as_ref()
                 .map(RuleConfiguration::level),
+            "intoTargetMismatch" => self
+                .into_target_mismatch
+                .as_ref()
+                .map(RuleConfiguration::level),
             "invalidCast" => self.invalid_cast.as_ref().map(RuleConfiguration::level),
             "invalidDropTypeSignature" => self
                 .invalid_drop_type_signature
@@ -1284,6 +1308,10 @@ impl Rules {
                 .map(RuleConfiguration::level),
             "multipleAlterTable" => self
                 .multiple_alter_table
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noImplicitAssignmentCast" => self
+                .no_implicit_assignment_cast
                 .as_ref()
                 .map(RuleConfiguration::level),
             "noUnreachableCode" => self
@@ -1651,6 +1679,10 @@ impl Rules {
                 .insert_column_mismatch
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
+            "intoTargetMismatch" => self
+                .into_target_mismatch
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
             "invalidCast" => self
                 .invalid_cast
                 .as_ref()
@@ -1677,6 +1709,10 @@ impl Rules {
                 .and_then(RuleConfiguration::get_options),
             "multipleAlterTable" => self
                 .multiple_alter_table
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noImplicitAssignmentCast" => self
+                .no_implicit_assignment_cast
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "noUnreachableCode" => self
@@ -2513,6 +2549,9 @@ pub struct Groups {
     #[doc = "Code that loses data or breaks existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destructive: Option<RulePlainConfiguration>,
+    #[doc = "Valid code that is slower than it needs to be. Not enabled by the recommended preset."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub performance: Option<RulePlainConfiguration>,
     #[doc = "Schema design preferences. Not enabled by the recommended preset."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub style: Option<RulePlainConfiguration>,
@@ -2530,6 +2569,7 @@ impl Groups {
             "correctness" => self.correctness,
             "safety" => self.safety,
             "destructive" => self.destructive,
+            "performance" => self.performance,
             "style" => self.style,
             "typecheck" => self.typecheck,
             "nursery" => self.nursery,
