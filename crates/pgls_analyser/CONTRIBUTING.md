@@ -268,13 +268,17 @@ in the same registry, configuration and walk as the other rules. `ctx.stmt()` is
   it, and the statement before it in its list, plus whether control falls off the end.
 - `expressions()`: the names in scope at each expression (`FunctionContext::plpgsql`), to resolve
   it.
+- `usage()`: `PlpgsqlUsage`, per variable (`dno`) whether the body may read it and whether it
+  assigns it. Reads are a superset of Postgres': any name in an expression that may be the
+  variable, so "not read" is certain. `variable_range(dno)` and `parameter_range(index, tokens)`
+  are where to report a variable or parameter.
 
 The analyses are computed on first use and shared by the rules, nothing when no such rule is
 enabled. A shared analysis is a type in `pgls_query_ext` next to `plpgsql_flow.rs`, indexed by
 statement or `dno` in flat arrays and walked with an explicit stack and a `*_max` limit; add one
 there, and a lazily computed accessor to `PlpgsqlFunctionContext`, when two rules need it.
 
-Report at a located range: `locations().statements[i].range`, `variables[dno].name`. Without one,
+Report at a located range: `locations().statements[i].range`, `variable_range(dno)`. Without one,
 report at `body_range()`, never at a guessed range. Skip the statements on line 0, which PL/pgSQL
 adds, and plpgsql_check's pragmas (`PLpgSqlStmt::is_plpgsql_check_pragma`).
 

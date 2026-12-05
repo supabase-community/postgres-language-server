@@ -113,6 +113,10 @@ pub type MultipleAlterTable =
     <lint::safety::multiple_alter_table::MultipleAlterTable as crate::LinterRule>::Options;
 pub type NoUnreachableCode =
     <lint::correctness::no_unreachable_code::NoUnreachableCode as crate::LinterRule>::Options;
+pub type NoUnreadVariables =
+    <lint::correctness::no_unread_variables::NoUnreadVariables as crate::LinterRule>::Options;
+pub type NoUnusedVariables =
+    <lint::correctness::no_unused_variables::NoUnusedVariables as crate::LinterRule>::Options;
 pub type OperatorTypeMismatch =
     <lint::typecheck::operator_type_mismatch::OperatorTypeMismatch as crate::LinterRule>::Options;
 pub type PreferBigInt = <lint::style::prefer_big_int::PreferBigInt as crate::LinterRule>::Options;

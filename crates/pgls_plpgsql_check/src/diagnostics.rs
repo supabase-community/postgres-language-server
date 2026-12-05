@@ -149,8 +149,28 @@ impl PlPgSqlCheckIssue {
             | "The \"pg_temp\" is not included in the SEARCH_PATH." => {
                 Some(category!("lint/requireFunctionSearchPath"))
             }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/report.c#L231
+            _ if self.message_is("unused variable \"%s\"") => {
+                Some(category!("lint/noUnusedVariables"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/report.c#L259
+            _ if self.message_is("never read variable \"%s\"") => {
+                Some(category!("lint/noUnreadVariables"))
+            }
             _ => None,
         }
+    }
+
+    /// Whether the message is plpgsql_check's message `template` with a name in place of its
+    /// `%s`, like `unused variable "x"` of `unused variable "%s"`.
+    fn message_is(&self, template: &str) -> bool {
+        let Some((prefix, suffix)) = template.split_once("%s") else {
+            return self.message == template;
+        };
+        self.message
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+            .is_some_and(|name| !name.is_empty())
     }
 
     /// The range of the issue in the statement that holds `body`.
@@ -609,7 +629,11 @@ mod tests {
             sql_state: Some("00000".to_string()),
         };
         let result = PlPgSqlCheckResult {
-            issues: vec![issue("unreachable code"), issue("unused variable \"x\"")],
+            issues: vec![
+                issue("unreachable code"),
+                issue("unused variable \"x\""),
+                issue("variable \"x\" is unused"),
+            ],
         };
         let sql = "create function f() returns int language plpgsql as $$begin\n return 1;\n return 2;\nend$$";
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
@@ -619,7 +643,14 @@ mod tests {
             .iter()
             .map(|diagnostic| diagnostic.category.name())
             .collect();
-        assert_eq!(categories, ["lint/noUnreachableCode", "plpgsql_check"]);
+        assert_eq!(
+            categories,
+            [
+                "lint/noUnreachableCode",
+                "lint/noUnusedVariables",
+                "plpgsql_check"
+            ]
+        );
     }
 
     /// plpgsql_check reports a problem of a default on the line of its block's `BEGIN`, with the
