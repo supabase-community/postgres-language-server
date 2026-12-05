@@ -426,9 +426,14 @@ end $$;";
         let position = sql.find("id = ").unwrap() + "id = ".len();
         let (stmt, tree) = get_statement_for_completions(&doc, TextSize::new(position as u32))
             .expect("the statement at the cursor");
+        // It ends at its last token, and the cursor is where the next one is written.
         assert_eq!(
             &sql[stmt.range()],
-            "select count(*) into total from users where id = "
+            "select count(*) into total from users where id ="
+        );
+        assert_eq!(
+            stmt.statement_offset(TextSize::new(position as u32)),
+            TextSize::of(doc.sql(&stmt)) + TextSize::from(1)
         );
         assert_eq!(doc.sql(&stmt), &sql[stmt.range()]);
         assert_eq!(tree.root_node().end_byte(), doc.sql(&stmt).len());
@@ -456,6 +461,44 @@ end $$;";
         assert_eq!(at("total int"), None);
         assert_eq!(at("end $$"), None);
         assert_eq!(at("returns").as_deref(), sql.get(10..));
+    }
+
+    /// Finding the statement at the cursor in a body that doesn't compile scans the body and
+    /// parses the statement with tree-sitter on every request, on top of what any completion
+    /// costs: splitting the file and parsing the top-level statement at the cursor, which are
+    /// cached. A file of 2,200 PL/pgSQL functions has about 20,000 statements and expressions.
+    #[test]
+    fn completes_in_a_plpgsql_body_that_does_not_compile_in_a_large_file() {
+        let function = |i: usize, condition: &str| {
+            format!(
+                "create function f{i}(a int) returns int language plpgsql as $$
+declare
+  b int := a + {i};
+begin
+  insert into plpgsql_timing values (a);
+  if {condition} then
+    b := b + 1;
+  end if;
+  for i in 1..b loop b := b - i; end loop;
+  return b;
+end $$;\n"
+            )
+        };
+        let mut sql: String = (0..2_199).map(|i| function(i, "b > 0")).collect();
+        sql.push_str(&function(2_199, "b > "));
+        let position = TextSize::new(u32::try_from(sql.rfind("b > ").unwrap() + 4).unwrap());
+        let doc = Document::new(sql, 1, &mut Generations::default());
+
+        let find = || {
+            let start = std::time::Instant::now();
+            let (stmt, _) = get_statement_for_completions(&doc, position).expect("the statement");
+            assert_eq!(doc.sql(&stmt), "SELECT b >");
+            start.elapsed()
+        };
+        let first = find();
+        let next = find();
+        eprintln!("first: {first:?}, next: {next:?}");
+        assert!(next < std::time::Duration::from_secs(1), "{next:?}");
     }
 
     #[test]

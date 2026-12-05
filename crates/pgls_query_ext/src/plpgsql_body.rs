@@ -131,7 +131,8 @@ pub struct VariableLocation<'f> {
 #[derive(Debug, Clone)]
 pub struct UncompiledStatement {
     /// The statement, or a `SELECT` of the expression, like the expressions of a body that
-    /// compiles, see [`EmbeddedStatement::into_select`]. It reaches up to the cursor.
+    /// compiles, see [`EmbeddedStatement::into_select`]. It ends at its last token, or after its
+    /// head, like the `:=` of an assignment, if it has none yet: the cursor can be after it.
     pub statement: EmbeddedStatement,
     /// The variables that the `DECLARE` sections of the blocks around the statement declare
     /// before it, of the outermost block first, each in the order of the declarations.
@@ -1121,10 +1122,11 @@ impl PlpgsqlBody<'_> {
                 if !after {
                     return None;
                 }
+                // Without SQL yet, it is empty after the head.
                 (from..end)
                     .find(|&i| !self.is_comment(i))
                     .and_then(|i| self.tokens.get(i))
-                    .map_or(at, |token| token.range.start().min(at))
+                    .map_or(token.range.end(), |sql| sql.range.start().min(at))
             }
             None => {
                 let start = self.tokens.get(from)?.range.start();
@@ -1134,11 +1136,13 @@ impl PlpgsqlBody<'_> {
                 start
             }
         };
+        // It ends at its last token, like any statement, so that a cursor after it is where a
+        // completion writes the next token.
         let last = (from..end)
             .rev()
             .find(|&i| !self.is_comment(i))
             .and_then(|i| self.tokens.get(i))
-            .map_or(at, |token| token.range.end().max(at));
+            .map_or(start, |token| token.range.end().max(start));
         let range = TextRange::new(start, last);
         let query = self.value.get(std::ops::Range::<usize>::from(range))?;
         let found = Found {
@@ -1923,12 +1927,7 @@ end $$";
         let ast = pgls_query::parse(&sql).unwrap().into_root().unwrap();
         let body = PlpgsqlBody::of(&ast, &sql).expect("a PL/pgSQL body");
         let found = body.uncompiled_at(TextSize::try_from(at).unwrap())?;
-        assert!(
-            found
-                .statement
-                .range
-                .contains_inclusive(TextSize::try_from(at).unwrap())
-        );
+        assert!(found.statement.range.start() <= TextSize::try_from(at).unwrap());
         let blocks = found
             .blocks
             .iter()
@@ -1969,8 +1968,8 @@ end $$";
         assert_eq!(
             uncompiled(declarations, "  select * from users where id = |;"),
             at(
-                "select * from users where id = ",
-                "select * from users where id = ",
+                "select * from users where id =",
+                "select * from users where id =",
                 &scope
             )
         );
@@ -1981,8 +1980,8 @@ end $$";
                 "  select * from users where id = |\n  return total;"
             ),
             at(
-                "select * from users where id = ",
-                "select * from users where id = ",
+                "select * from users where id =",
+                "select * from users where id =",
                 &scope
             )
         );
@@ -1998,19 +1997,19 @@ end $$";
         // The condition of an `IF` without its `THEN`, and a statement in one without `END IF`.
         assert_eq!(
             uncompiled(declarations, "  if total > |"),
-            at("SELECT total > ", "total > ", &scope)
+            at("SELECT total >", "total >", &scope)
         );
         assert_eq!(
             uncompiled(
                 declarations,
                 "  if total > 0 then\n    perform 1 from users where |"
             ),
-            at("SELECT 1 from users where ", "1 from users where ", &scope)
+            at("SELECT 1 from users where", "1 from users where", &scope)
         );
         // The condition of `EXIT WHEN`, and the query of a `FOR` loop and of `RETURN QUERY`.
         assert_eq!(
             uncompiled(declarations, "  loop exit when total > |"),
-            at("SELECT total > ", "total > ", &scope)
+            at("SELECT total >", "total >", &scope)
         );
         assert_eq!(
             uncompiled(
@@ -2021,7 +2020,7 @@ end $$";
         );
         assert_eq!(
             uncompiled(declarations, "  return query select |"),
-            at("select ", "select ", &scope)
+            at("select", "select", &scope)
         );
         // A SQL `CASE` doesn't end the statement at its `THEN`, `ELSE` or `END`.
         assert_eq!(
@@ -2030,8 +2029,8 @@ end $$";
                 "  total := case when a > 0 then 1 else 0 end + |\n  perform 1;"
             ),
             at(
-                "SELECT case when a > 0 then 1 else 0 end + ",
-                "case when a > 0 then 1 else 0 end + ",
+                "SELECT case when a > 0 then 1 else 0 end +",
+                "case when a > 0 then 1 else 0 end +",
                 &scope
             )
         );
@@ -2042,8 +2041,8 @@ end $$";
                 "  select 'a; then' /* ; begin */ -- end;\n    from users where |"
             ),
             at(
-                "select 'a; then' /* ; begin */ -- end;\n    from users where ",
-                "select 'a; then' /* ; begin */ -- end;\n    from users where ",
+                "select 'a; then' /* ; begin */ -- end;\n    from users where",
+                "select 'a; then' /* ; begin */ -- end;\n    from users where",
                 &scope
             )
         );
