@@ -864,6 +864,14 @@ impl DocumentStatement {
         self.function.as_deref()
     }
 
+    /// Whether the statement is an expression of a PL/pgSQL body with nothing typed after its
+    /// head yet, like `x := ;` or `perform ;`, which PL/pgSQL compiles. It ends right after its
+    /// head, and its text is only the `SELECT` that stands for it, see
+    /// [`EmbeddedStatement::into_select`](pgls_query_ext::function_body::EmbeddedStatement::into_select).
+    fn is_plpgsql_head(&self) -> bool {
+        self.is_plpgsql() && self.id.content().trim_end().eq_ignore_ascii_case("select")
+    }
+
     /// The id of the statement, which clients pass back to execute it.
     pub(crate) fn id(&self) -> &StatementId {
         &self.id
@@ -921,10 +929,12 @@ impl DocumentStatement {
     /// ```
     ///
     /// A statement or expression of a PL/pgSQL body ends before the `;` or keyword that follows
-    /// it, so it only completes up to its end.
+    /// it, so it only completes up to its end, unless nothing is typed after its head yet, see
+    /// [`Self::is_plpgsql_head`]: like an unterminated statement, it then completes the token
+    /// written after it.
     fn completes_at(&self, position: TextSize) -> bool {
         let range = self.range;
-        if self.is_plpgsql() {
+        if self.is_plpgsql() && !self.is_plpgsql_head() {
             return range.contains_inclusive(position);
         }
         let measuring_range = if self.id.content().ends_with(';') {

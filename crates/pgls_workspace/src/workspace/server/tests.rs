@@ -3305,6 +3305,16 @@ async fn completions_offer_the_variables_in_scope_in_a_plpgsql_body(test_db: PgP
         names("  declare inner_count int; begin null; end;\n  total := inner_c|;"),
         Vec::<String>::new()
     );
+    // With nothing typed after the `:=` or `PERFORM` yet, which PL/pgSQL compiles.
+    for body in ["  total := |;", "  perform |;"] {
+        let offered = names(body);
+        for name in ["total: int4", "user_id: int4", "user_name: text"] {
+            assert!(
+                offered.iter().any(|item| item == name),
+                "{body}: {offered:?}"
+            );
+        }
+    }
     // Between statements, nothing.
     assert_eq!(
         names("  total := 1;\n  |\n  total := 2;"),
