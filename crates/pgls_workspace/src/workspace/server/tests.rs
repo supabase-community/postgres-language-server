@@ -1765,6 +1765,147 @@ async fn test_database_checks_report_up_when_down_repeats_the_statement(test_db:
     }
 }
 
+/// plpgsql_check's "unreachable code" is `noUnreachableCode`'s check: one finding per case, under
+/// the rule's category, also when the last run's results are reused, none where the
+/// configuration turns the rule off, and plpgsql_check's where the rule is only off by default. Where the rule reports the same line, plpgsql_check's finding
+/// is dropped. Where the rule is silent, because libpg_query can't parse the function without the
+/// catalog or because it doesn't model the case, plpgsql_check's finding stays.
+#[cfg(all(test, target_os = "linux"))]
+#[pgls_test_utils::db_test]
+async fn test_plpgsql_check_findings_of_lint_rules_follow_the_rule(test_db: PgPool) {
+    test_db
+        .execute(
+            "CREATE EXTENSION IF NOT EXISTS plpgsql_check;
+             CREATE SCHEMA IF NOT EXISTS unreachable;
+             CREATE TABLE IF NOT EXISTS unreachable.rows (id int);",
+        )
+        .await
+        .expect("setup sql failed");
+    let database = test_db
+        .connect_options()
+        .get_database()
+        .unwrap()
+        .to_string();
+    let content = "create function public.unreachable_plain() returns int language plpgsql as $$
+begin
+  return 1;
+  return 2;
+end;
+$$;
+-- libpg_query reads no type outside `pg_catalog`, so it can't parse the function.
+create function public.unreachable_rec() returns int language plpgsql as $$
+declare
+  r unreachable.rows;
+begin
+  r.id := 1;
+  return r.id;
+  return 3;
+end;
+$$;
+-- plpgsql_check matches the handler with the error the block raises, the rule assumes that the
+-- INSERT may raise `unique_violation`.
+create function public.unreachable_handler(a int) returns int language plpgsql as $$
+begin
+  begin
+    insert into unreachable.rows values (a);
+    raise division_by_zero;
+  exception when unique_violation then
+    null;
+  end;
+  return 0;
+end;
+$$;";
+    let diagnostics = |rules: Option<pgls_configuration::Rules>| {
+        let mut conf = PartialConfiguration::init();
+        conf.merge_with(PartialConfiguration {
+            db: Some(PartialDatabaseConfiguration {
+                database: Some(database.clone()),
+                ..Default::default()
+            }),
+            linter: Some(pgls_configuration::PartialLinterConfiguration {
+                rules,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let (workspace, project_key) =
+            get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+        let path = PgLSPath::new("test.sql");
+        workspace
+            .open_file(OpenFileParams {
+                project_key,
+                path: path.clone(),
+                content: content.into(),
+                version: 1,
+            })
+            .expect("Unable to open test file");
+        [DatabaseChecks::Run, DatabaseChecks::Reuse].map(|database_checks| {
+            let mut found = workspace
+                .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+                    project_key,
+                    path: path.clone(),
+                    categories: RuleCategories::all(),
+                    max_diagnostics: 100,
+                    only: vec![],
+                    skip: vec![],
+                    database_checks,
+                })
+                .expect("Unable to pull diagnostics")
+                .diagnostics
+                .iter()
+                .filter(|d| {
+                    d.category().is_some_and(|c| {
+                        c.name() == "lint/noUnreachableCode"
+                            || (c.name() == "plpgsql_check"
+                                && pgls_diagnostics::PrintDescription(*d).to_string()
+                                    == "unreachable code")
+                    })
+                })
+                .map(|d| {
+                    let span = d.location().span.expect("a span");
+                    (span.start(), d.category().unwrap().name(), &content[span])
+                })
+                .collect::<Vec<_>>();
+            // A duplicate stays: the same span twice.
+            found.sort();
+            found
+                .into_iter()
+                .map(|(_, category, text)| (category, text))
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // `return 2;` once: the rule's finding, plpgsql_check's is dropped. `return 3;` and
+    // `return 0;` only from plpgsql_check.
+    let enabled = vec![
+        ("lint/noUnreachableCode", "return 2;"),
+        ("lint/noUnreachableCode", "return 3;"),
+        ("lint/noUnreachableCode", "return 0;"),
+    ];
+    assert_eq!(diagnostics(None), [enabled.clone(), enabled]);
+
+    let disabled = pgls_configuration::Rules {
+        no_unreachable_code: Some(pgls_configuration::RuleConfiguration::Plain(
+            pgls_configuration::RulePlainConfiguration::Off,
+        )),
+        ..Default::default()
+    };
+    assert_eq!(diagnostics(Some(disabled)), [vec![], vec![]]);
+
+    // Off by default, without the recommended rules, the rule doesn't run and doesn't silence
+    // plpgsql_check: its findings stay, with the rule's category.
+    let not_recommended = pgls_configuration::Rules {
+        recommended: Some(false),
+        ..Default::default()
+    };
+    let kept = vec![
+        ("lint/noUnreachableCode", "return 2;"),
+        ("lint/noUnreachableCode", "return 3;"),
+        ("lint/noUnreachableCode", "return 0;"),
+    ];
+    assert_eq!(diagnostics(Some(not_recommended)), [kept.clone(), kept]);
+}
+
 /// A statement that an edit moved into a Down section without `lintDown` isn't reported from the
 /// last run, and its syntax error is reported again, as in a run.
 #[cfg(all(test, target_os = "linux"))]

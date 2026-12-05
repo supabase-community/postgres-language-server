@@ -1,0 +1,5 @@
+---
+source: crates/pgls_analyser/tests/postgres_regress.rs
+expression: "format!(\"{functions} PL/pgSQL functions and DO blocks\\n\\n{}\",\nfindings.join(\"\\n\"))"
+---
+500 PL/pgSQL functions and DO blocks

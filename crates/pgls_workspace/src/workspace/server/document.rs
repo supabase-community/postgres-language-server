@@ -7,6 +7,7 @@ use pgls_pretty_print::Terminator;
 use pgls_query_ext::{
     diagnostics::SyntaxDiagnostic,
     function_body::{EmbeddedKind, OffsetMap},
+    plpgsql_body::PlpgsqlBody,
 };
 use pgls_statement_splitter::{SplitResult, TextChange};
 use pgls_suppressions::Suppressions;
@@ -701,6 +702,39 @@ impl Document {
         self.cache.tree(&stmt.id, self.generation)
     }
 
+    /// The range of the top-level statement that contains `offset`, the PL/pgSQL body of the
+    /// function or `DO` block it is, if it is one, and its cached parse tree, if libpg_query
+    /// parsed it.
+    ///
+    /// Cost: O(log statements) to find it, and a scan of the statement for the body.
+    #[cfg(feature = "db")]
+    pub(crate) fn plpgsql_body_at(
+        &self,
+        offset: TextSize,
+    ) -> Option<(
+        TextRange,
+        PlpgsqlBody<'_>,
+        Option<Arc<pgls_query::protobuf::PLpgSqlFunction>>,
+    )> {
+        let ranges = &self.split.ranges;
+        let range = *ranges
+            .get(
+                ranges
+                    .partition_point(|range| range.start() <= offset)
+                    .checked_sub(1)?,
+            )
+            .filter(|range| range.contains_inclusive(offset))?;
+        let text = self.text().get(std::ops::Range::<usize>::from(range))?;
+        let id = StatementId::new(text);
+        let ast = self.cache.parse(&id, self.generation);
+        let body = PlpgsqlBody::of(ast.as_ref().as_ref().ok()?, text)?;
+        let function = self
+            .cache
+            .plpgsql_parse(&id, self.generation)
+            .and_then(|parsed| parsed.ok().flatten());
+        Some((range, body, function))
+    }
+
     /// What the walk takes of `stmt`: the statement if it parses, its syntax error, and the
     /// statement again if it is a top-level statement that doesn't parse. A statement of a
     /// PL/pgSQL body has no syntax error of its own, since the body compiled: one that doesn't
@@ -723,9 +757,13 @@ impl Document {
         }
         let maybe_node = self.cache.parse(&id, self.generation);
 
+        let mut plpgsql_function = None;
         let (ast_option, syntax_error) = match &*maybe_node {
             Ok(node) => {
                 let plpgsql_result = self.cache.plpgsql_parse(&id, self.generation);
+                if let Some(Ok(function)) = &plpgsql_result {
+                    plpgsql_function.clone_from(function);
+                }
                 if let Some(Err(diag)) = plpgsql_result {
                     // offset the pgpsql diagnostic from the parent statement start
                     let span = diag.location().span.map(|sp| sp + range.start());
@@ -770,6 +808,7 @@ impl Document {
                     ..AnalysableStatement::new(root, range).with_sql(id.content())
                 }
                 .with_function(function.as_deref().cloned())
+                .with_plpgsql(plpgsql_function)
                 .with_identifier_parameters(conversion.has_identifier_parameters)
                 // psql fills in the string of a `:'name'` when it runs the statement.
                 // Two arguments of a template that got the same placeholder are one parameter.

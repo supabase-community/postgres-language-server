@@ -1,0 +1,28 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noUnreachableCode
+create function sign_of(a int) returns int language plpgsql as $$
+begin
+  if a >= 0 then
+    return 1;
+  else
+    return -1;
+  end if;
+  return 0;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noUnreachableCode ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This code is unreachable.
+  
+  i Control doesn't continue after this statement.
+  
+  i Remove the code, or fix the statement before it.
