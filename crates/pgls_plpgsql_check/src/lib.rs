@@ -9,11 +9,13 @@ use pgls_query_ext::function_body::Language;
 use pgls_query_ext::plpgsql_body::PlpgsqlBody;
 use pgls_tokenizer::NamePosition;
 use serde::Deserialize;
-use sqlx::{Acquire, PgPool, Postgres, Transaction};
+use sqlx::{Acquire, Postgres, Transaction};
 
 #[derive(Debug)]
-pub struct PlPgSqlCheckParams<'a> {
-    pub conn: &'a PgPool,
+pub struct PlPgSqlCheckParams<'a, C> {
+    /// Where the function is checked: a pool, or a connection, whose open transaction then
+    /// holds the check's, see [`check`].
+    pub conn: C,
     pub sql: &'a str,
     pub ast: &'a pgls_query::NodeEnum,
     pub snapshot: &'a pgls_catalog::Snapshot,
@@ -219,7 +221,7 @@ impl<'a> PlPgSqlFunction<'a> {
     }
 }
 
-impl PlPgSqlCheckParams<'_> {
+impl<C> PlPgSqlCheckParams<'_, C> {
     /// The named arguments of `plpgsql_check_function` for the options that differ from its
     /// defaults, so that older versions of the extension, which lack some of them, still work.
     fn extra_arguments(&self) -> String {
@@ -254,12 +256,12 @@ impl PlPgSqlCheckParams<'_> {
 }
 
 /// Checks a PL/pgSQL function with plpgsql_check: creates it in a transaction that is rolled
-/// back, and checks it, a trigger function once for the table of each trigger that uses it.
+/// back, a savepoint if the connection is in a transaction already, and checks it, a trigger function once for the table of each trigger that uses it.
 /// `None` if the statement isn't checked: it doesn't create a PL/pgSQL function, the extension
 /// isn't installed, an argument's type is a `%TYPE` reference, which a signature can't name, or
 /// no trigger of the snapshot uses the trigger function.
-pub async fn check(
-    params: PlPgSqlCheckParams<'_>,
+pub async fn check<'c, C: Acquire<'c, Database = Postgres>>(
+    params: PlPgSqlCheckParams<'_, C>,
 ) -> Result<Option<Vec<PlPgSqlCheckDiagnostic>>, CheckError> {
     let Some(function) = PlPgSqlFunction::of(params.ast, params.sql, params.snapshot) else {
         return Ok(None);
@@ -296,12 +298,11 @@ pub async fn check(
         Vec::new()
     };
 
-    // A connection of the pool. The function only exists in the transaction, which is rolled
-    // back, and the queries that name it aren't prepared (`persistent(false)`), so the connection
-    // keeps nothing of it for the next function.
-    let mut conn = params.conn.acquire().await?;
-
-    let mut tx: Transaction<'_, Postgres> = conn.begin().await?;
+    // The function only exists in the transaction, which is rolled back, and the queries that
+    // name it aren't prepared (`persistent(false)`), so the connection keeps nothing of it for
+    // the next function.
+    let extra = params.extra_arguments();
+    let mut tx: Transaction<'_, Postgres> = params.conn.begin().await?;
 
     // disable function body checking to rely on plpgsql_check
     sqlx::query("SET LOCAL check_function_bodies = off")
@@ -317,7 +318,6 @@ pub async fn check(
     // The names are bound as text and read by `regprocedure` and `regclass`, so that quoted
     // names work and no name ends up in the query.
     let check_function = function.check_function();
-    let extra = params.extra_arguments();
     let mut results: Vec<(String, Option<String>)> = Vec::new();
     if relations.is_empty() {
         let result: Option<String> = sqlx::query_scalar(&format!(

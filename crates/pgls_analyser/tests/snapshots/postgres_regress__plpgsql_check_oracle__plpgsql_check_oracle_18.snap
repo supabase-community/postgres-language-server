@@ -1,0 +1,686 @@
+---
+source: crates/pgls_analyser/tests/postgres_regress.rs
+expression: "format!(\"{}, plpgsql_check {extension}: {regress}\\nlibpg_query's PL/pgSQL regression files: \\\n                 {libpg_query}; skipped {skipped}\\n\\n{}\",\nversion.tag, oracle.report())"
+---
+REL_18_6, plpgsql_check 2.11: 463 PL/pgSQL functions, 455 checked
+libpg_query's PL/pgSQL regression files: 118 PL/pgSQL functions, 118 checked; skipped plpgsql_copy (copies from and to data files of Postgres' source tree, named by psql variables)
+
+Rule (plpgsql_check checks): both, extension only, static only
+noUnreachableCode (unreachable-code): 0, 0, 1
+
+plpgsql_check findings that no rule ports, by SQLSTATE and message
+    4 00000 OUT variable "%s" is maybe unmodified
+    4 00000 auto variable "%s" shadows a previously defined variable
+    2 00000 cannot determinate a result of dynamic SQL
+    2 00000 detected "%s"
+   24 00000 immutable expression without parameters found
+    1 00000 name of label "%s" is reserved keyword
+   20 00000 never read variable "%s"
+    6 00000 obsolete setting of refcursor or cursor variable
+   11 00000 parameter "%s" is shadowed
+    3 00000 routine is marked as IMMUTABLE, but expression is STABLE
+    8 00000 routine is marked as STABLE, should be IMMUTABLE
+  224 00000 routine is marked as VOLATILE, should be IMMUTABLE
+   28 00000 routine is marked as VOLATILE, should be STABLE
+   19 00000 text type variable is not sanitized
+    1 00000 too many attributes for composite variable
+    2 00000 unmodified OUT variable "%s"
+   23 00000 unused parameter "%s"
+   26 00000 unused variable "%s"
+    4 00000 variable "%s" shadows a previously defined variable
+    1 0Z002 GET STACKED DIAGNOSTICS cannot be used outside an exception handler
+    1 0Z002 RAISE without parameters cannot be used outside an exception handler
+    1 20000 case not found
+    2 22005 variable "%s" is declared CONSTANT
+    7 22012 division by zero
+    2 2D000 invalid transaction termination
+   13 2F005 control reached end of function without RETURN
+    1 39P03 pg_event_trigger_table_rewrite_oid() can only be called in a table_rewrite event trigger function
+    8 42601 expression is not pure expression
+    1 42702 column reference "%s" is ambiguous
+    4 42703 column "%s" does not exist
+    1 42703 could not identify column "%s" in record data type
+    1 42703 record "%s" has no field "%s"
+    1 42704 type "%s" does not exist
+    2 42804 cannot assign scalar variable to composite target
+    1 42804 cannot return composite value from function returning number
+    2 42804 cannot return non-composite value from function returning composite type
+    7 42804 returned record type does not match expected record type
+    1 42804 structure of query does not match function result type
+   53 42804 target type is different type than source type
+    1 42883 function fipshash(text) does not exist
+    1 42883 function leaker_%d(boolean) does not exist
+    1 42883 function make_tuple_indirect(indtoasttest) does not exist
+    1 42883 function sql_recurse(double precision) does not exist
+    1 42883 function test_bytea_to_text(bytea) does not exist
+    2 42883 function test_enc_conversion(bytea, text, text, boolean) does not exist
+    1 42883 function test_valid_server_encoding(text) does not exist
+    1 42883 function test_wchars_to_text(text, integer[]) does not exist
+    2 42883 function tg_backlink_set(character, character) does not exist
+    2 42883 function tg_backlink_unset(character, character) does not exist
+    3 42883 function tg_hub_adjustslots(character, integer, integer) does not exist
+    4 42883 function tg_slotlink_set(character, character) does not exist
+    2 42883 function tg_slotlink_unset(character, character) does not exist
+    1 42883 function wslot_slotlink_view(character) does not exist
+   45 42P01 relation "%s" does not exist
+   10 55000 record "%s" is not assigned yet
+    2 XX000 expression does not return data
+    1 XX000 returned row from not a CallStmt
+
+Extension only
+aggregates.sql:1112 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+aggregates.sql:1117 plpgsql_check 42804: target type is different type than source type
+aggregates.sql:1134 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+aggregates.sql:1138 plpgsql_check 42804: target type is different type than source type
+aggregates.sql:1145 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+aggregates.sql:1149 plpgsql_check 42804: target type is different type than source type
+aggregates.sql:1242 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+aggregates.sql:1262 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+aggregates.sql:1299 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+aggregates.sql:1299 plpgsql_check 00000: unused parameter "$2"
+aggregates.sql:1435 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+aggregates.sql:1435 plpgsql_check 00000: unused parameter "$2"
+aggregates.sql:1466 plpgsql_check 00000: unused parameter "x"
+aggregates.sql:1491 plpgsql_check 42804: target type is different type than source type
+alter_table.sql:1680 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+alter_table.sql:1683 plpgsql_check 42601: expression is not pure expression
+alter_table.sql:1685 plpgsql_check 00000: text type variable is not sanitized
+alter_table.sql:3010 plpgsql_check 00000: immutable expression without parameters found
+alter_table.sql:3011 plpgsql_check 00000: immutable expression without parameters found
+alter_table.sql:3058 plpgsql_check 00000: never read variable "r"
+alter_table.sql:3060 plpgsql_check 42P01: relation "old" does not exist
+alter_table.sql:3061 plpgsql_check 55000: record "r" is not assigned yet
+alter_table.sql:3061 plpgsql_check 55000: record "r" is not assigned yet
+case.sql:191 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+case.sql:207 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+case.sql:227 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+case.sql:234 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+collate.icu.utf8.sql:281 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+collate.icu.utf8.sql:298 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+collate.icu.utf8.sql:310 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+collate.linux.utf8.sql:287 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+collate.linux.utf8.sql:304 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+collate.linux.utf8.sql:316 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+conversion.sql:70 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+conversion.sql:77 plpgsql_check 42883: function test_enc_conversion(bytea, text, text, boolean) does not exist
+conversion.sql:82 plpgsql_check 42883: function test_enc_conversion(bytea, text, text, boolean) does not exist
+copy2.sql:437 plpgsql_check 00000: routine is marked as IMMUTABLE, but expression is STABLE
+create_index.sql:520 plpgsql_check 00000: immutable expression without parameters found
+create_index.sql:520 plpgsql_check 00000: routine is marked as IMMUTABLE, but expression is STABLE
+create_index.sql:1237 plpgsql_check 00000: OUT variable "relkind" is maybe unmodified
+create_index.sql:1237 plpgsql_check 00000: OUT variable "relname" is maybe unmodified
+create_index.sql:1237 plpgsql_check 00000: OUT variable "state" is maybe unmodified
+create_index.sql:1237 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+create_table.sql:700 plpgsql_check 00000: immutable expression without parameters found
+create_view.sql:578 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+domain.sql:626 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+domain.sql:626 plpgsql_check 00000: unused variable "v"
+domain.sql:634 plpgsql_check 00000: never read variable "v"
+domain.sql:634 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+domain.sql:635 plpgsql_check 42804: target type is different type than source type
+domain.sql:642 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+domain.sql:643 plpgsql_check 42804: target type is different type than source type
+domain.sql:645 plpgsql_check 42804: target type is different type than source type
+domain.sql:715 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+domain.sql:728 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+domain.sql:741 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+domain.sql:771 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+domain.sql:773 plpgsql_check 42804: target type is different type than source type
+drop_if_exists.sql:287 plpgsql_check 00000: unused parameter "$1"
+drop_if_exists.sql:288 plpgsql_check 00000: unused parameter "$1"
+encoding.sql:103 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+encoding.sql:105 plpgsql_check 00000: unused variable "len"
+encoding.sql:115 plpgsql_check 42883: function test_valid_server_encoding(text) does not exist
+encoding.sql:116 plpgsql_check 42883: function test_bytea_to_text(bytea) does not exist
+encoding.sql:117 plpgsql_check 42883: function test_wchars_to_text(text, integer[]) does not exist
+enum.sql:239 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+event_trigger.sql:190 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+explain.sql:16 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+explain.sql:19 plpgsql_check 00000: text type variable is not sanitized
+explain.sql:40 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+explain.sql:44 plpgsql_check 00000: text type variable is not sanitized
+explain.sql:163 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+expressions.sql:107 plpgsql_check 00000: routine is marked as STABLE, should be IMMUTABLE
+expressions.sql:113 plpgsql_check 00000: routine is marked as STABLE, should be IMMUTABLE
+fast_default.sql:24 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+fast_default.sql:43 plpgsql_check 39P03: pg_event_trigger_table_rewrite_oid() can only be called in a table_rewrite event…
+fast_default.sql:182 plpgsql_check 00000: routine is marked as STABLE, should be IMMUTABLE
+gin.sql:84 plpgsql_check 00000: OUT variable "explain_line" is maybe unmodified
+gin.sql:87 plpgsql_check 00000: text type variable is not sanitized
+gin.sql:99 plpgsql_check 00000: text type variable is not sanitized
+gin.sql:111 plpgsql_check 00000: text type variable is not sanitized
+groupingsets.sql:47 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+incremental_sort.sql:20 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+incremental_sort.sql:24 plpgsql_check 00000: text type variable is not sanitized
+incremental_sort.sql:36 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+incremental_sort.sql:41 plpgsql_check 00000: text type variable is not sanitized
+indirect_toast.sql:51 plpgsql_check 42883: function make_tuple_indirect(indtoasttest) does not exist
+insert_conflict.sql:568 plpgsql_check 00000: never read variable "r"
+insert_conflict.sql:570 plpgsql_check 42P01: relation "inserted" does not exist
+insert_conflict.sql:571 plpgsql_check 55000: record "r" is not assigned yet
+insert_conflict.sql:571 plpgsql_check 55000: record "r" is not assigned yet
+insert_conflict.sql:571 plpgsql_check 55000: record "r" is not assigned yet
+interval.sql:668 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+interval.sql:671 plpgsql_check 00000: text type variable is not sanitized
+join_hash.sql:46 plpgsql_check 00000: text type variable is not sanitized
+join_hash.sql:49 plpgsql_check 42804: target type is different type than source type
+join_hash.sql:50 plpgsql_check 42804: target type is different type than source type
+libpg_query/plpgsql_cache.sql:16 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_cache.sql:33 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_cache.sql:34 plpgsql_check 00000: never read variable "r"
+libpg_query/plpgsql_cache.sql:37 plpgsql_check 00000: cannot determinate a result of dynamic SQL
+libpg_query/plpgsql_cache.sql:37 plpgsql_check 00000: text type variable is not sanitized
+libpg_query/plpgsql_cache.sql:38 plpgsql_check 55000: record "r" is not assigned yet
+libpg_query/plpgsql_cache.sql:39 plpgsql_check 55000: record "r" is not assigned yet
+libpg_query/plpgsql_call.sql:168 plpgsql_check 42804: target type is different type than source type
+libpg_query/plpgsql_call.sql:183 plpgsql_check 42804: target type is different type than source type
+libpg_query/plpgsql_call.sql:417 plpgsql_check 00000: never read variable "z"
+libpg_query/plpgsql_control.sql:101 plpgsql_check 00000: auto variable "_i" shadows a previously defined variable
+libpg_query/plpgsql_control.sql:116 plpgsql_check 00000: immutable expression without parameters found
+libpg_query/plpgsql_control.sql:123 plpgsql_check 00000: auto variable "_i" shadows a previously defined variable
+libpg_query/plpgsql_control.sql:143 plpgsql_check 00000: immutable expression without parameters found
+libpg_query/plpgsql_control.sql:150 plpgsql_check 00000: auto variable "_i" shadows a previously defined variable
+libpg_query/plpgsql_control.sql:216 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_control.sql:231 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_control.sql:385 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_control.sql:400 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_control.sql:415 plpgsql_check 42804: target type is different type than source type
+libpg_query/plpgsql_control.sql:415 plpgsql_check 42804: target type is different type than source type
+libpg_query/plpgsql_control.sql:419 plpgsql_check 00000: immutable expression without parameters found
+libpg_query/plpgsql_control.sql:419 plpgsql_check 42804: target type is different type than source type
+libpg_query/plpgsql_control.sql:419 plpgsql_check 42804: target type is different type than source type
+libpg_query/plpgsql_control.sql:460 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_control.sql:461 plpgsql_check 20000: case not found
+libpg_query/plpgsql_domain.sql:8 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:8 plpgsql_check 00000: unused parameter "x"
+libpg_query/plpgsql_domain.sql:9 plpgsql_check 42804: target type is different type than source type
+libpg_query/plpgsql_domain.sql:18 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:19 plpgsql_check 42804: target type is different type than source type
+libpg_query/plpgsql_domain.sql:33 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:33 plpgsql_check 00000: unused parameter "x"
+libpg_query/plpgsql_domain.sql:34 plpgsql_check 42804: target type is different type than source type
+libpg_query/plpgsql_domain.sql:43 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:44 plpgsql_check 42804: target type is different type than source type
+libpg_query/plpgsql_domain.sql:59 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:59 plpgsql_check 00000: unused parameter "x"
+libpg_query/plpgsql_domain.sql:60 plpgsql_check 42804: target type is different type than source type
+libpg_query/plpgsql_domain.sql:69 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:70 plpgsql_check 42804: target type is different type than source type
+libpg_query/plpgsql_domain.sql:89 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:99 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:100 plpgsql_check 42804: target type is different type than source type
+libpg_query/plpgsql_domain.sql:107 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:108 plpgsql_check 42804: target type is different type than source type
+libpg_query/plpgsql_domain.sql:124 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:132 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:133 plpgsql_check 42804: target type is different type than source type
+libpg_query/plpgsql_domain.sql:142 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:152 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:162 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:178 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:188 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:189 plpgsql_check 42804: target type is different type than source type
+libpg_query/plpgsql_domain.sql:205 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:205 plpgsql_check 00000: unused parameter "x"
+libpg_query/plpgsql_domain.sql:205 plpgsql_check 00000: unused parameter "y"
+libpg_query/plpgsql_domain.sql:228 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:237 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:247 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:259 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:260 plpgsql_check 42804: target type is different type than source type
+libpg_query/plpgsql_domain.sql:269 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:269 plpgsql_check 00000: unused parameter "z"
+libpg_query/plpgsql_domain.sql:270 plpgsql_check 42804: target type is different type than source type
+libpg_query/plpgsql_domain.sql:283 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:12 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:17 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:22 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:22 plpgsql_check 42804: returned record type does not match expected record type
+libpg_query/plpgsql_record.sql:27 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:27 plpgsql_check 42804: returned record type does not match expected record type
+libpg_query/plpgsql_record.sql:32 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:36 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:36 plpgsql_check 42804: returned record type does not match expected record type
+libpg_query/plpgsql_record.sql:40 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:40 plpgsql_check 42804: returned record type does not match expected record type
+libpg_query/plpgsql_record.sql:46 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:46 plpgsql_check 00000: too many attributes for composite variable
+libpg_query/plpgsql_record.sql:107 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:259 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:268 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:280 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:289 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:298 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:298 plpgsql_check 00000: unused parameter "x"
+libpg_query/plpgsql_record.sql:298 plpgsql_check 55000: record "x" is not assigned yet
+libpg_query/plpgsql_record.sql:313 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:313 plpgsql_check 42703: could not identify column "f2" in record data type
+libpg_query/plpgsql_record.sql:331 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:347 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:349 plpgsql_check 55000: record "r" is not assigned yet
+libpg_query/plpgsql_record.sql:355 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:356 plpgsql_check 42804: returned record type does not match expected record type
+libpg_query/plpgsql_record.sql:362 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:363 plpgsql_check 42804: structure of query does not match function result type
+libpg_query/plpgsql_record.sql:371 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:385 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:385 plpgsql_check 00000: unused parameter "x"
+libpg_query/plpgsql_record.sql:385 plpgsql_check 42703: record "x" has no field "f3"
+libpg_query/plpgsql_record.sql:400 plpgsql_check 42704: type "mutable2" does not exist
+libpg_query/plpgsql_record.sql:460 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:467 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:474 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:481 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:488 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:495 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:495 plpgsql_check 42804: target type is different type than source type
+libpg_query/plpgsql_record.sql:573 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_simple.sql:31 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_simple.sql:34 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_simple.sql:73 plpgsql_check 00000: detected "SELECT expr INTO variable"
+libpg_query/plpgsql_simple.sql:73 plpgsql_check 22012: division by zero
+libpg_query/plpgsql_transaction.sql:64 plpgsql_check 2D000: invalid transaction termination
+libpg_query/plpgsql_transaction.sql:66 plpgsql_check 2D000: invalid transaction termination
+libpg_query/plpgsql_transaction.sql:98 plpgsql_check 00000: immutable expression without parameters found
+libpg_query/plpgsql_transaction.sql:153 plpgsql_check XX000: returned row from not a CallStmt
+libpg_query/plpgsql_transaction.sql:165 plpgsql_check 00000: immutable expression without parameters found
+libpg_query/plpgsql_trap.sql:6 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_trap.sql:7 plpgsql_check 00000: never read variable "sx"
+libpg_query/plpgsql_trap.sql:13 plpgsql_check 42804: target type is different type than source type
+libpg_query/plpgsql_trap.sql:38 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+libpg_query/plpgsql_trap.sql:39 plpgsql_check 00000: never read variable "sx"
+libpg_query/plpgsql_trap.sql:40 plpgsql_check 00000: never read variable "y"
+libpg_query/plpgsql_trap.sql:44 plpgsql_check 42804: target type is different type than source type
+matview.sql:240 plpgsql_check 00000: immutable expression without parameters found
+memoize.sql:10 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+memoize.sql:15 plpgsql_check 00000: text type variable is not sanitized
+misc_functions.sql:28 plpgsql_check 00000: text type variable is not sanitized
+multirangetypes.sql:890 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+namespace.sql:80 plpgsql_check 00000: routine is marked as IMMUTABLE, but expression is STABLE
+object_address.sql:36 plpgsql_check 2F005: control reached end of function without RETURN
+partition_prune.sql:11 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+partition_prune.sql:16 plpgsql_check 00000: text type variable is not sanitized
+partition_prune.sql:573 plpgsql_check 00000: routine is marked as STABLE, should be IMMUTABLE
+partition_prune.sql:601 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+partition_prune.sql:606 plpgsql_check 00000: text type variable is not sanitized
+partition_prune.sql:1404 plpgsql_check 00000: routine is marked as STABLE, should be IMMUTABLE
+plancache.sql:60 plpgsql_check 00000: unused parameter "$1"
+plancache.sql:63 plpgsql_check 42P01: relation "t1" does not exist
+plancache.sql:64 plpgsql_check 42P01: relation "t1" does not exist
+plancache.sql:65 plpgsql_check 42P01: relation "t1" does not exist
+plancache.sql:66 plpgsql_check 42P01: relation "t1" does not exist
+plancache.sql:67 plpgsql_check 42P01: relation "t1" does not exist
+plancache.sql:83 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+plancache.sql:84 plpgsql_check 42601: expression is not pure expression
+plancache.sql:152 plpgsql_check 42P01: relation "vv" does not exist
+plpgsql.sql:164 plpgsql_check 42601: expression is not pure expression
+plpgsql.sql:213 plpgsql_check 00000: never read variable "pfrec"
+plpgsql.sql:252 plpgsql_check 00000: never read variable "sysrec"
+plpgsql.sql:278 plpgsql_check 2F005: control reached end of function without RETURN
+plpgsql.sql:279 plpgsql_check 00000: unused variable "hname"
+plpgsql.sql:280 plpgsql_check 00000: never read variable "dummy"
+plpgsql.sql:283 plpgsql_check 42883: function tg_hub_adjustslots(character, integer, integer) does not exist
+plpgsql.sql:290 plpgsql_check 42883: function tg_hub_adjustslots(character, integer, integer) does not exist
+plpgsql.sql:294 plpgsql_check 42883: function tg_hub_adjustslots(character, integer, integer) does not exist
+plpgsql.sql:340 plpgsql_check 00000: unused variable "xname"
+plpgsql.sql:351 plpgsql_check 42601: expression is not pure expression
+plpgsql.sql:651 plpgsql_check 2F005: control reached end of function without RETURN
+plpgsql.sql:652 plpgsql_check 00000: never read variable "dummy"
+plpgsql.sql:656 plpgsql_check 42883: function tg_backlink_set(character, character) does not exist
+plpgsql.sql:663 plpgsql_check 42883: function tg_backlink_unset(character, character) does not exist
+plpgsql.sql:666 plpgsql_check 42883: function tg_backlink_set(character, character) does not exist
+plpgsql.sql:670 plpgsql_check 42883: function tg_slotlink_set(character, character) does not exist
+plpgsql.sql:677 plpgsql_check 42883: function tg_backlink_unset(character, character) does not exist
+plpgsql.sql:757 plpgsql_check 2F005: control reached end of function without RETURN
+plpgsql.sql:803 plpgsql_check 2F005: control reached end of function without RETURN
+plpgsql.sql:804 plpgsql_check 00000: never read variable "dummy"
+plpgsql.sql:808 plpgsql_check 42883: function tg_slotlink_set(character, character) does not exist
+plpgsql.sql:815 plpgsql_check 42883: function tg_slotlink_unset(character, character) does not exist
+plpgsql.sql:818 plpgsql_check 42883: function tg_slotlink_set(character, character) does not exist
+plpgsql.sql:822 plpgsql_check 42883: function tg_slotlink_set(character, character) does not exist
+plpgsql.sql:829 plpgsql_check 42883: function tg_slotlink_unset(character, character) does not exist
+plpgsql.sql:945 plpgsql_check 2F005: control reached end of function without RETURN
+plpgsql.sql:1011 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+plpgsql.sql:1016 plpgsql_check 00000: name of label "outer" is reserved keyword
+plpgsql.sql:1028 plpgsql_check 00000: variable "rec" shadows a previously defined variable
+plpgsql.sql:1044 plpgsql_check 42883: function wslot_slotlink_view(character) does not exist
+plpgsql.sql:1046 plpgsql_check 42804: target type is different type than source type
+plpgsql.sql:1074 plpgsql_check 42601: expression is not pure expression
+plpgsql.sql:1078 plpgsql_check 42601: expression is not pure expression
+plpgsql.sql:1082 plpgsql_check 42804: target type is different type than source type
+plpgsql.sql:1092 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+plpgsql.sql:1132 plpgsql_check 42804: target type is different type than source type
+plpgsql.sql:1491 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+plpgsql.sql:1503 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+plpgsql.sql:1515 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:1516 plpgsql_check 00000: unused variable "i"
+plpgsql.sql:1518 plpgsql_check 00000: auto variable "i" shadows a previously defined variable
+plpgsql.sql:1527 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:1546 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:1566 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:1576 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:1585 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:1596 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:1613 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:1622 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:1631 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:1648 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:1648 plpgsql_check 00000: unused parameter "y"
+plpgsql.sql:1660 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:1689 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:1698 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:1708 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:1721 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:1733 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:1747 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:1759 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:1869 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+plpgsql.sql:1878 plpgsql_check 00000: unused parameter "rc"
+plpgsql.sql:1880 plpgsql_check 00000: never read variable "x"
+plpgsql.sql:1881 plpgsql_check 00000: parameter "rc" is shadowed
+plpgsql.sql:1882 plpgsql_check 00000: obsolete setting of refcursor or cursor variable
+plpgsql.sql:1884 plpgsql_check 55000: record "x" is not assigned yet
+plpgsql.sql:1891 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+plpgsql.sql:1918 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+plpgsql.sql:1920 plpgsql_check 00000: never read variable "nonsense"
+plpgsql.sql:1938 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+plpgsql.sql:1941 plpgsql_check 22005: variable "rc" is declared CONSTANT
+plpgsql.sql:1950 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+plpgsql.sql:1952 plpgsql_check 00000: obsolete setting of refcursor or cursor variable
+plpgsql.sql:1952 plpgsql_check 42804: target type is different type than source type
+plpgsql.sql:1953 plpgsql_check 22005: variable "rc" is declared CONSTANT
+plpgsql.sql:1964 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+plpgsql.sql:1966 plpgsql_check 00000: never read variable "nonsense"
+plpgsql.sql:1984 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+plpgsql.sql:1986 plpgsql_check 00000: never read variable "nonsense"
+plpgsql.sql:2041 plpgsql_check 42P01: relation "tenk1" does not exist
+plpgsql.sql:2042 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2043 plpgsql_check 00000: never read variable "c1"
+plpgsql.sql:2043 plpgsql_check 00000: unused variable "p1"
+plpgsql.sql:2043 plpgsql_check 00000: unused variable "p2"
+plpgsql.sql:2046 plpgsql_check 22012: division by zero
+plpgsql.sql:2053 plpgsql_check 42P01: relation "tenk1" does not exist
+plpgsql.sql:2054 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2055 plpgsql_check 00000: unused variable "p1"
+plpgsql.sql:2055 plpgsql_check 00000: unused variable "p2"
+plpgsql.sql:2067 plpgsql_check 42P01: relation "tenk1" does not exist
+plpgsql.sql:2068 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2069 plpgsql_check 00000: unused variable "debug"
+plpgsql.sql:2069 plpgsql_check 00000: unused variable "p1"
+plpgsql.sql:2069 plpgsql_check 00000: unused variable "p2"
+plpgsql.sql:2074 plpgsql_check 00000: parameter "p1" is shadowed
+plpgsql.sql:2100 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2112 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2169 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2177 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2177 plpgsql_check 2F005: control reached end of function without RETURN
+plpgsql.sql:2194 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2202 plpgsql_check 00000: text type variable is not sanitized
+plpgsql.sql:2203 plpgsql_check 00000: immutable expression without parameters found
+plpgsql.sql:2205 plpgsql_check 00000: cannot determinate a result of dynamic SQL
+plpgsql.sql:2205 plpgsql_check 00000: text type variable is not sanitized
+plpgsql.sql:2207 plpgsql_check 00000: text type variable is not sanitized
+plpgsql.sql:2209 plpgsql_check 00000: immutable expression without parameters found
+plpgsql.sql:2223 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2224 plpgsql_check 42703: column "sqlerrm" does not exist
+plpgsql.sql:2224 plpgsql_check 42703: column "sqlstate" does not exist
+plpgsql.sql:2231 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2234 plpgsql_check 42703: column "sqlerrm" does not exist
+plpgsql.sql:2234 plpgsql_check 42703: column "sqlstate" does not exist
+plpgsql.sql:2242 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2249 plpgsql_check 22012: division by zero
+plpgsql.sql:2263 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2263 plpgsql_check 2F005: control reached end of function without RETURN
+plpgsql.sql:2264 plpgsql_check 22012: division by zero
+plpgsql.sql:2276 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2280 plpgsql_check 42804: target type is different type than source type
+plpgsql.sql:2280 plpgsql_check 42804: target type is different type than source type
+plpgsql.sql:2293 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2293 plpgsql_check 00000: unused parameter "p1"
+plpgsql.sql:2297 plpgsql_check 42P01: relation "tenk1" does not exist
+plpgsql.sql:2337 plpgsql_check 00000: immutable expression without parameters found
+plpgsql.sql:2347 plpgsql_check 00000: immutable expression without parameters found
+plpgsql.sql:2389 plpgsql_check 00000: immutable expression without parameters found
+plpgsql.sql:2399 plpgsql_check 00000: immutable expression without parameters found
+plpgsql.sql:2409 plpgsql_check 00000: immutable expression without parameters found
+plpgsql.sql:2494 plpgsql_check 00000: immutable expression without parameters found
+plpgsql.sql:2545 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2545 plpgsql_check 00000: unmodified OUT variable "out1"
+plpgsql.sql:2545 plpgsql_check 00000: unused parameter "in1"
+plpgsql.sql:2546 plpgsql_check 00000: unused variable "in1"
+plpgsql.sql:2547 plpgsql_check 00000: unused variable "out1"
+plpgsql.sql:2548 plpgsql_check 00000: parameter "in1" is shadowed
+plpgsql.sql:2548 plpgsql_check 00000: parameter "out1" is shadowed
+plpgsql.sql:2557 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2557 plpgsql_check 00000: unmodified OUT variable "out1"
+plpgsql.sql:2557 plpgsql_check 00000: unused parameter "in1"
+plpgsql.sql:2558 plpgsql_check 00000: unused variable "in1"
+plpgsql.sql:2559 plpgsql_check 00000: unused variable "out1"
+plpgsql.sql:2560 plpgsql_check 00000: parameter "in1" is shadowed
+plpgsql.sql:2560 plpgsql_check 00000: parameter "out1" is shadowed
+plpgsql.sql:2569 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2570 plpgsql_check 00000: unused variable "f1"
+plpgsql.sql:2573 plpgsql_check 00000: unused variable "f1"
+plpgsql.sql:2574 plpgsql_check 00000: variable "f1" shadows a previously defined variable
+plpgsql.sql:2582 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2582 plpgsql_check 00000: unused parameter "in1"
+plpgsql.sql:2583 plpgsql_check 00000: unused variable "in1"
+plpgsql.sql:2584 plpgsql_check 00000: parameter "in1" is shadowed
+plpgsql.sql:2586 plpgsql_check 00000: unused variable "in1"
+plpgsql.sql:2587 plpgsql_check 00000: parameter "in1" is shadowed
+plpgsql.sql:2587 plpgsql_check 00000: variable "in1" shadows a previously defined variable
+plpgsql.sql:2595 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2596 plpgsql_check 00000: unused variable "f1"
+plpgsql.sql:2597 plpgsql_check 00000: unused variable "c1"
+plpgsql.sql:2597 plpgsql_check 00000: unused variable "f1"
+plpgsql.sql:2617 plpgsql_check 00000: parameter "f1" is shadowed
+plpgsql.sql:2617 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2617 plpgsql_check 00000: unused parameter "f1"
+plpgsql.sql:2617 plpgsql_check 00000: unused variable "f1"
+plpgsql.sql:2617 plpgsql_check 42804: target type is different type than source type
+plpgsql.sql:2712 plpgsql_check 42P01: relation "int4_tbl" does not exist
+plpgsql.sql:2713 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2729 plpgsql_check 42P01: relation "int4_tbl" does not exist
+plpgsql.sql:2730 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2747 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2751 plpgsql_check 42P01: relation "int4_tbl" does not exist
+plpgsql.sql:2763 plpgsql_check 42P01: relation "int4_tbl" does not exist
+plpgsql.sql:2764 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2780 plpgsql_check 42P01: relation "int4_tbl" does not exist
+plpgsql.sql:2781 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2799 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2821 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2842 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2845 plpgsql_check 00000: parameter "param1" is shadowed
+plpgsql.sql:2849 plpgsql_check 00000: parameter "param1" is shadowed
+plpgsql.sql:2849 plpgsql_check 00000: variable "param1" shadows a previously defined variable
+plpgsql.sql:2864 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2878 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2879 plpgsql_check 42883: function fipshash(text) does not exist
+plpgsql.sql:2888 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2903 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2925 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2932 plpgsql_check 00000: obsolete setting of refcursor or cursor variable
+plpgsql.sql:2933 plpgsql_check 00000: obsolete setting of refcursor or cursor variable
+plpgsql.sql:2948 plpgsql_check 00000: obsolete setting of refcursor or cursor variable
+plpgsql.sql:2991 plpgsql_check 00000: obsolete setting of refcursor or cursor variable
+plpgsql.sql:2991 plpgsql_check 42804: target type is different type than source type
+plpgsql.sql:3041 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3042 plpgsql_check 00000: immutable expression without parameters found
+plpgsql.sql:3058 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+plpgsql.sql:3060 plpgsql_check 00000: immutable expression without parameters found
+plpgsql.sql:3089 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3092 plpgsql_check 42804: target type is different type than source type
+plpgsql.sql:3101 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3113 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3122 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3123 plpgsql_check 42804: returned record type does not match expected record type
+plpgsql.sql:3131 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3142 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3154 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3165 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3181 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3182 plpgsql_check 42804: cannot return non-composite value from function returning composite type
+plpgsql.sql:3190 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3192 plpgsql_check 42804: cannot return non-composite value from function returning composite type
+plpgsql.sql:3202 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3205 plpgsql_check 42804: target type is different type than source type
+plpgsql.sql:3206 plpgsql_check 42804: returned record type does not match expected record type
+plpgsql.sql:3214 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3215 plpgsql_check 42804: cannot return composite value from function returning number
+plpgsql.sql:3229 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3243 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3256 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3270 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3283 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3295 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3303 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3311 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3319 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3328 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3337 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3346 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3347 plpgsql_check 0Z002: RAISE without parameters cannot be used outside an exception handler
+plpgsql.sql:3355 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3362 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3406 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3410 plpgsql_check 0Z002: GET STACKED DIAGNOSTICS cannot be used outside an exception handler
+plpgsql.sql:3446 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3447 plpgsql_check 22012: division by zero
+plpgsql.sql:3463 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3495 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3563 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3571 plpgsql_check 00000: immutable expression without parameters found
+plpgsql.sql:3574 plpgsql_check 00000: immutable expression without parameters found
+plpgsql.sql:3587 plpgsql_check XX000: expression does not return data
+plpgsql.sql:3596 plpgsql_check 00000: immutable expression without parameters found
+plpgsql.sql:3596 plpgsql_check XX000: expression does not return data
+plpgsql.sql:3610 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3611 plpgsql_check 00000: never read variable "v_var"
+plpgsql.sql:3614 plpgsql_check 42883: function leaker_2(boolean) does not exist
+plpgsql.sql:3624 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3644 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3663 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3688 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3690 plpgsql_check 42883: function sql_recurse(double precision) does not exist
+plpgsql.sql:3731 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3732 plpgsql_check 42804: target type is different type than source type
+plpgsql.sql:3764 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3765 plpgsql_check 22012: division by zero
+plpgsql.sql:3779 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3788 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3799 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3808 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3946 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3957 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3989 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:4003 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:4005 plpgsql_check 42804: target type is different type than source type
+plpgsql.sql:4018 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:4033 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:4053 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:4055 plpgsql_check 42804: cannot assign scalar variable to composite target
+plpgsql.sql:4067 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:4069 plpgsql_check 42804: cannot assign scalar variable to composite target
+plpgsql.sql:4082 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:4084 plpgsql_check 42804: target type is different type than source type
+plpgsql.sql:4104 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:4123 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:4145 plpgsql_check 00000: routine is marked as STABLE, should be IMMUTABLE
+plpgsql.sql:4151 plpgsql_check 00000: routine is marked as STABLE, should be IMMUTABLE
+plpgsql.sql:4294 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:4294 plpgsql_check 00000: unused parameter "$1"
+plpgsql.sql:4415 plpgsql_check 42P01: relation "newtable" does not exist
+plpgsql.sql:4452 plpgsql_check 42P01: relation "oldtable" does not exist
+plpgsql.sql:4511 plpgsql_check 00000: unused variable "n"
+plpgsql.sql:4513 plpgsql_check 42P01: relation "p" does not exist
+plpgsql.sql:4532 plpgsql_check 00000: never read variable "x"
+plpgsql.sql:4535 plpgsql_check 42P01: relation "i" does not exist
+plpgsql.sql:4561 plpgsql_check 42P01: relation "i" does not exist
+plpgsql.sql:4611 plpgsql_check 42P01: relation "dx" does not exist
+plpgsql.sql:4668 plpgsql_check 42P01: relation "d" does not exist
+plpgsql.sql:4669 plpgsql_check 42P01: relation "i" does not exist
+plpgsql.sql:4716 plpgsql_check 42P01: relation "new_test" does not exist
+plpgsql.sql:4719 plpgsql_check 42P01: relation "new_test" does not exist
+plpgsql.sql:4758 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+polymorphism.sql:556 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+psql.sql:1387 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+psql.sql:1469 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+random.sql:36 plpgsql_check 42804: target type is different type than source type
+random.sql:82 plpgsql_check 42804: target type is different type than source type
+random.sql:190 plpgsql_check 42804: target type is different type than source type
+random.sql:215 plpgsql_check 42804: target type is different type than source type
+random.sql:240 plpgsql_check 42804: target type is different type than source type
+rangefuncs.sql:174 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+rangefuncs.sql:185 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+returning.sql:307 plpgsql_check 42702: column reference "new.f1" is ambiguous
+rowsecurity.sql:41 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+rowsecurity.sql:2206 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+select_distinct.sql:132 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+select_distinct.sql:143 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+select_parallel.sql:13 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+select_parallel.sql:242 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+select_parallel.sql:247 plpgsql_check 42P01: relation "tenk1" does not exist
+select_parallel.sql:302 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+select_parallel.sql:377 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+select_parallel.sql:412 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+select_parallel.sql:500 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+select_views.sql:19 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+sqljson.sql:523 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+sqljson.sql:524 plpgsql_check 00000: routine is marked as STABLE, should be IMMUTABLE
+sqljson_queryfuncs.sql:417 plpgsql_check 00000: immutable expression without parameters found
+stats.sql:138 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+stats.sql:140 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+stats.sql:855 plpgsql_check 00000: detected "SELECT expr INTO variable"
+stats_ext.sql:13 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+stats_ext.sql:19 plpgsql_check 00000: text type variable is not sanitized
+subselect.sql:850 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+transactions.sql:323 plpgsql_check 42601: expression is not pure expression
+transactions.sql:331 plpgsql_check 00000: routine is marked as VOLATILE, should be STABLE
+transactions.sql:331 plpgsql_check 42601: expression is not pure expression
+transactions.sql:364 plpgsql_check 42804: target type is different type than source type
+transactions.sql:414 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+transactions.sql:422 plpgsql_check 42P01: relation "new_table" does not exist
+triggers.sql:356 plpgsql_check 42804: target type is different type than source type
+triggers.sql:465 plpgsql_check 00000: unused variable "rec"
+triggers.sql:1226 plpgsql_check 2F005: control reached end of function without RETURN
+triggers.sql:1226 plpgsql_check 2F005: control reached end of function without RETURN
+triggers.sql:1445 plpgsql_check 42804: target type is different type than source type
+triggers.sql:1445 plpgsql_check 42804: target type is different type than source type
+triggers.sql:1803 plpgsql_check 42P01: relation "new_table" does not exist
+triggers.sql:1813 plpgsql_check 42P01: relation "old_table" does not exist
+triggers.sql:1814 plpgsql_check 42P01: relation "new_table" does not exist
+triggers.sql:1824 plpgsql_check 42P01: relation "old_table" does not exist
+triggers.sql:2015 plpgsql_check 42P01: relation "new_table" does not exist
+triggers.sql:2023 plpgsql_check 42P01: relation "old_table" does not exist
+triggers.sql:2316 plpgsql_check 42P01: relation "new_table" does not exist
+triggers.sql:2558 plpgsql_check 2F005: control reached end of function without RETURN
+triggers.sql:2590 plpgsql_check 42P01: relation "old_table" does not exist
+triggers.sql:2601 plpgsql_check 42P01: relation "new_table" does not exist
+triggers.sql:2618 plpgsql_check 42P01: relation "old_table" does not exist
+triggers.sql:2619 plpgsql_check 42P01: relation "new_table" does not exist
+triggers.sql:2760 plpgsql_check 22012: division by zero
+truncate.sql:251 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+truncate.sql:252 plpgsql_check 42P01: relation "truncprim" does not exist
+truncate.sql:253 plpgsql_check 42P01: relation "truncpart" does not exist
+truncate.sql:258 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+truncate.sql:261 plpgsql_check 42P01: relation "truncprim" does not exist
+updatable_views.sql:421 plpgsql_check 2F005: control reached end of function without RETURN
+updatable_views.sql:1424 plpgsql_check 2F005: control reached end of function without RETURN
+updatable_views.sql:1507 plpgsql_check 00000: routine is marked as VOLATILE, should be IMMUTABLE
+updatable_views.sql:1517 plpgsql_check 00000: unused parameter "$1"
+update.sql:274 plpgsql_check 42P01: relation "old_table" does not exist
+update.sql:275 plpgsql_check 42P01: relation "new_table" does not exist
+
+Static only
+libpg_query/plpgsql_control.sql:221 noUnreachableCode: raise exception 'should not get here';
+
+Not checked
+enum.sql:229 failed: error returned from database: anyenumtype option should be specified (anyenum ty…
+guc.sql:247 failed: error returned from database: permission denied for schema public
+guc.sql:264 failed: error returned from database: permission denied for schema public
+guc.sql:277 failed: error returned from database: permission denied for schema public
+plpgsql.sql:4743 not checked: a trigger function no trigger uses, or a `%TYPE` argument
+temp.sql:332 failed: error returned from database: function "test_temp_pin(pg_catalog.int4, pg_catalo…
+triggers.sql:525 not checked: a trigger function no trigger uses, or a `%TYPE` argument
+triggers.sql:1214 not checked: a trigger function no trigger uses, or a `%TYPE` argument
