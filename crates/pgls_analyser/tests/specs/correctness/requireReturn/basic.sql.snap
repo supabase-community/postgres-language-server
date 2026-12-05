@@ -1,0 +1,25 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/requireReturn
+create function sign_of(a int) returns int language plpgsql as $$
+begin
+  if a > 0 then
+    return 1;
+  elsif a < 0 then
+    return -1;
+  end if;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/requireReturn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Control can reach the end of this function without a RETURN.
+  
+  i Postgres raises an error when a function ends without a RETURN. Return a value, or raise an exception, on every path.

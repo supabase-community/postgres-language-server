@@ -3,3 +3,17 @@ source: crates/pgls_analyser/tests/postgres_regress.rs
 expression: "format!(\"{functions} PL/pgSQL functions and DO blocks\\n\\n{}\",\nfindings.join(\"\\n\"))"
 ---
 500 PL/pgSQL functions and DO blocks
+
+object_address.sql:36 requireReturn: END
+plpgsql.sql:297 requireReturn: end
+plpgsql.sql:681 requireReturn: end
+plpgsql.sql:794 requireReturn: end
+plpgsql.sql:833 requireReturn: end
+plpgsql.sql:1002 requireReturn: end
+plpgsql.sql:2179 requireReturn: end
+plpgsql.sql:2266 requireReturn: end
+triggers.sql:1214 requireReturn: end
+triggers.sql:1226 requireReturn: end
+triggers.sql:2558 requireReturn: end
+updatable_views.sql:434 requireReturn: END
+updatable_views.sql:1435 requireReturn: END

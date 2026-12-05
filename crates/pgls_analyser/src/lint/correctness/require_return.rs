@@ -8,11 +8,11 @@ use pgls_query_ext::plpgsql_body::PlpgsqlBody;
 declare_lint_rule! {
     /// PL/pgSQL functions whose control can reach the end of the body without a `RETURN`.
     ///
-    /// When a function gets to the end of its body without returning, Postgres raises `control
-    /// reached end of function without RETURN`, and for a trigger function `control reached end
-    /// of trigger procedure without RETURN`. Only functions that return `void` or a set, or have
-    /// `OUT` parameters, procedures, event triggers and `DO` blocks may end without one: PL/pgSQL
-    /// returns there for them ([`plpgsql_compile_callback`]).
+    /// When a function gets to the end of its body without returning, Postgres raises
+    /// `control reached end of function without RETURN`, and for a trigger function
+    /// `control reached end of trigger procedure without RETURN`. Only functions that return
+    /// `void` or a set, or have `OUT` parameters, procedures, event triggers and `DO` blocks may
+    /// end without one: PL/pgSQL returns there for them ([`plpgsql_compile_callback`]).
     ///
     /// The rule reports at the `END` of the body when some path gets there, whatever the values
     /// of the conditions: an `IF` without `ELSE`, a `WHILE` or `FOR` loop, which may run zero
