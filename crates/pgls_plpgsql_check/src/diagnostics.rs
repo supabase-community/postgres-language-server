@@ -178,7 +178,19 @@ impl PlPgSqlCheckIssue {
         match &self.query {
             Some(query) => {
                 // The position is in the query, which is searched for from the statement's line.
-                let expression = body.find_expression(&query.text, lineno)?;
+                // plpgsql_check reports a problem of a default or a cursor query in a block's
+                // `DECLARE` section on the line of the block, its `BEGIN`, which is after the
+                // expression: the nearest line before it that has the expression.
+                let expression = body.find_expression(&query.text, lineno).or_else(|| {
+                    stmt.text
+                        .eq_ignore_ascii_case("statement block")
+                        .then(|| {
+                            (1..lineno)
+                                .rev()
+                                .find_map(|line| body.find_expression(&query.text, line))
+                        })
+                        .flatten()
+                })?;
                 let offset = offset_of_char_position(&query.text, query.position()?)?;
                 body.token_at(expression.range.start() + expression.offsets.to_source(offset))
             }
@@ -600,5 +612,30 @@ mod tests {
             .map(|diagnostic| diagnostic.category.name())
             .collect();
         assert_eq!(categories, ["lint/noUnreachableCode", "plpgsql_check"]);
+    }
+
+    /// plpgsql_check reports a problem of a default on the line of its block's `BEGIN`, with the
+    /// default's query.
+    #[test]
+    fn maps_the_query_of_a_default_above_its_block() {
+        let result = PlPgSqlCheckResult {
+            issues: vec![PlPgSqlCheckIssue {
+                level: "warning extra".to_string(),
+                message: "the expression has a label".to_string(),
+                detail: None,
+                hint: None,
+                statement: Some(Statement {
+                    line_number: "4".to_string(),
+                    text: "statement block".to_string(),
+                }),
+                query: Some(Query {
+                    position: "1".to_string(),
+                    text: "10 x".to_string(),
+                }),
+                sql_state: Some("42601".to_string()),
+            }],
+        };
+        let function = Function::new("\nDECLARE\n  v int := 10 x;\nBEGIN\n  RETURN;\nEND");
+        assert_eq!(function.diagnostics(&result)[0].1, Some("10"));
     }
 }
