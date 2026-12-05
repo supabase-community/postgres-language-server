@@ -373,12 +373,12 @@ fn emit_sql_syntax_call(e: &mut EventEmitter, n: &FuncCall) -> bool {
             e.token(TokenKind::NORMALIZE_KW);
             open_call_arguments(e);
             emit_node(e, string);
-            if let Some((node, form)) = form {
+            if let Some((location, form)) = form {
                 e.token(TokenKind::COMMA);
                 e.line(LineType::SoftOrSpace);
                 // The form is written as a keyword rather than through emit_node, so this is the
                 // only place that can emit the comments written next to it.
-                emit_node_with(e, node, |e, _| e.token(form));
+                emit_with_comments_at(e, location, |e| e.token(form));
             }
             close_call_arguments(e);
         }
@@ -390,11 +390,16 @@ fn emit_sql_syntax_call(e: &mut EventEmitter, n: &FuncCall) -> bool {
             emit_parenthesized_unless_simple(e, string);
             e.space();
             e.token(TokenKind::IS_KW);
-            if let Some((node, form)) = form {
+            if let Some((location, form)) = form {
                 // The call is at IS, so the comments written between IS and the form trail it.
                 e.take_trailing_comments_at(n.location);
                 e.space();
-                emit_node_with(e, node, |e, _| e.token(form));
+                // The form is written as a keyword rather than through emit_node, so this is the
+                // only place that can emit the comments written next to it. A comment after
+                // NORMALIZED also trails the form, and stays there.
+                e.take_leading_comments_at(location);
+                e.token(form);
+                e.take_trailing_comments_before_keyword_at(location, "normalized");
             }
             e.space();
             e.token(TokenKind::NORMALIZED_KW);
@@ -464,31 +469,34 @@ fn emit_sql_syntax_call(e: &mut EventEmitter, n: &FuncCall) -> bool {
     true
 }
 
-/// The optional normalization form argument of `NORMALIZE` and `IS NORMALIZED`, with its keyword:
-/// `Some(None)` when there is none, `None` when the arguments are not a form the syntax can spell.
-fn optional_normalization_form(args: &[Node]) -> Option<Option<(&Node, TokenKind)>> {
+/// The optional normalization form argument of `NORMALIZE` and `IS NORMALIZED`, as its location
+/// and keyword: `Some(None)` when there is none, `None` when the arguments are not a form the
+/// syntax can spell.
+fn optional_normalization_form(args: &[Node]) -> Option<Option<(i32, TokenKind)>> {
     match args {
         [] => Some(None),
-        [form] => normalization_form(form).map(|keyword| Some((form, keyword))),
+        [form] => normalization_form(form).map(Some),
         _ => None,
     }
 }
 
-/// The keyword of a Unicode normalization form, stored as the string `NFC`, `NFD`, `NFKC` or `NFKD`.
-fn normalization_form(node: &Node) -> Option<TokenKind> {
+/// The location and keyword of a Unicode normalization form, stored as the string `NFC`, `NFD`,
+/// `NFKC` or `NFKD`.
+fn normalization_form(node: &Node) -> Option<(i32, TokenKind)> {
     let Some(NodeEnum::AConst(a_const)) = &node.node else {
         return None;
     };
     let Some(Val::Sval(form)) = &a_const.val else {
         return None;
     };
-    match form.sval.as_str() {
-        "NFC" => Some(TokenKind::NFC_KW),
-        "NFD" => Some(TokenKind::NFD_KW),
-        "NFKC" => Some(TokenKind::NFKC_KW),
-        "NFKD" => Some(TokenKind::NFKD_KW),
-        _ => None,
-    }
+    let keyword = match form.sval.as_str() {
+        "NFC" => TokenKind::NFC_KW,
+        "NFD" => TokenKind::NFD_KW,
+        "NFKC" => TokenKind::NFKC_KW,
+        "NFKD" => TokenKind::NFKD_KW,
+        _ => return None,
+    };
+    Some((a_const.location, keyword))
 }
 
 /// Emits the field of `EXTRACT`, stored as a string, as the word it was written as when it is one.
