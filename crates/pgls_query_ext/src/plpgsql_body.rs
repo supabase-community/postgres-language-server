@@ -263,9 +263,12 @@ impl<'a> PlpgsqlBody<'a> {
     }
 
     /// The range in the statement of the last `<<label>>` that ends at `offset` of the statement
-    /// or before it.
+    /// or before it. `label` is the name as PL/pgSQL reads it ([`opt_block_label`]), so
+    /// `<<Outer>>` is `outer` and `<<"Outer">>` is `Outer`.
     ///
     /// Cost: O(body).
+    ///
+    /// [`opt_block_label`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2448
     pub fn label_before(&self, offset: TextSize, label: &str) -> Option<TextRange> {
         let offset = self
             .offsets
@@ -275,7 +278,8 @@ impl<'a> PlpgsqlBody<'a> {
             .partition_point(|token| token.range.end() <= offset);
         (0..end.saturating_sub(2)).rev().find_map(|i| {
             (self.text(i) == "<<"
-                && self.text(i + 1).eq_ignore_ascii_case(label)
+                && self.is_word(i + 1)
+                && Identifier::new(self.text(i + 1)).name() == label
                 && self.text(i + 2) == ">>")
                 .then(|| {
                     let start = self.tokens.get(i)?.range.start();
@@ -1291,6 +1295,23 @@ end'";
         let sql =
             "create function f() returns int language plpgsql as $body$ begin return 1; end $body$";
         assert_eq!(expressions(sql), [("SELECT 1".into(), "1".into())]);
+    }
+
+    #[test]
+    fn finds_labels_by_their_name() {
+        let sql = r#"do $$ <<"Outer">>
+declare x int;
+begin
+  <<Inner>>loop exit inner; end loop;
+  << "User" >> for i in 1..2 loop null; end loop;
+end $$"#;
+        let (body, _) = parse(sql);
+        let end = TextSize::of(sql);
+        let label = |name| body.label_before(end, name).map(|range| &sql[range]);
+        assert_eq!(label("Outer"), Some(r#"<<"Outer">>"#));
+        assert_eq!(label("outer"), None);
+        assert_eq!(label("inner"), Some("<<Inner>>"));
+        assert_eq!(label("User"), Some(r#"<< "User" >>"#));
     }
 
     #[test]
