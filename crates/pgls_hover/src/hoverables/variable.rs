@@ -1,0 +1,130 @@
+use std::fmt::Write;
+
+use pgls_catalog::Snapshot;
+use pgls_resolve::{FunctionContext, PlpgsqlVariableKind};
+use pgls_treesitter::TreesitterContext;
+
+use crate::{contextual_priority::ContextualPriority, to_markdown::ToHoverMarkdown};
+
+/// A parameter of the function whose body the statement is in, or a variable of a PL/pgSQL
+/// function, which aren't in the snapshot.
+#[derive(Debug)]
+pub(crate) struct Variable {
+    pub name: String,
+    /// The type as declared, if it is known.
+    pub type_name: Option<String>,
+    pub kind: VariableKind,
+    /// The name of the function.
+    pub function: String,
+}
+
+#[derive(Debug)]
+pub(crate) enum VariableKind {
+    /// The parameter `$number`.
+    Parameter { number: usize },
+    Plpgsql {
+        kind: PlpgsqlVariableKind,
+        /// The line of the declaration, counted like Postgres does in the context of its errors,
+        /// from the line of the opening `$$` of the body. `None` for the variables that
+        /// PL/pgSQL declares itself.
+        lineno: Option<i32>,
+    },
+}
+
+impl Variable {
+    /// The parameter at `index` of `function`.
+    pub(crate) fn parameter(function: &FunctionContext, index: usize) -> Option<Self> {
+        let param = function.params.get(index)?;
+        let number = index + 1;
+        Some(Self {
+            name: param.name.clone().unwrap_or_else(|| format!("${number}")),
+            type_name: Some(param.type_label()),
+            kind: VariableKind::Parameter { number },
+            function: function.function_name.clone(),
+        })
+    }
+
+    /// The PL/pgSQL variable at `index` of the names of `function`.
+    pub(crate) fn plpgsql(function: &FunctionContext, index: usize) -> Option<Self> {
+        let variable = function.plpgsql.as_ref()?.names.variables.get(index)?;
+        // Without a declaration, a record is certainly one, like `NEW` or the record of a loop.
+        let type_name = variable
+            .declared_type
+            .clone()
+            .or_else(|| variable.type_name.clone())
+            .or_else(|| variable.record.then(|| "record".to_owned()));
+        Some(Self {
+            name: variable.name.clone(),
+            type_name,
+            kind: VariableKind::Plpgsql {
+                kind: variable.kind,
+                lineno: (variable.lineno > 0 && variable.kind != PlpgsqlVariableKind::Special)
+                    .then_some(variable.lineno),
+            },
+            function: function.function_name.clone(),
+        })
+    }
+}
+
+impl ToHoverMarkdown for Variable {
+    fn hover_headline<W: Write>(
+        &self,
+        writer: &mut W,
+        _snapshot: &Snapshot,
+    ) -> Result<(), std::fmt::Error> {
+        write!(writer, "`{}`", self.name)
+    }
+
+    fn hover_body<W: Write>(
+        &self,
+        writer: &mut W,
+        _snapshot: &Snapshot,
+    ) -> Result<bool, std::fmt::Error> {
+        let kind = match &self.kind {
+            VariableKind::Parameter { .. } => "parameter",
+            VariableKind::Plpgsql { kind, .. } => match kind {
+                PlpgsqlVariableKind::Variable => "variable",
+                PlpgsqlVariableKind::Constant => "constant",
+                PlpgsqlVariableKind::Cursor => "cursor",
+                PlpgsqlVariableKind::LoopVariable => "loop variable",
+                PlpgsqlVariableKind::Special => "special variable",
+            },
+        };
+        writeln!(
+            writer,
+            "{} - {kind}",
+            self.type_name.as_deref().unwrap_or("unknown type")
+        )?;
+        Ok(true)
+    }
+
+    fn hover_footer<W: Write>(
+        &self,
+        writer: &mut W,
+        _snapshot: &Snapshot,
+    ) -> Result<bool, std::fmt::Error> {
+        match &self.kind {
+            VariableKind::Parameter { number } => {
+                writeln!(writer, "${number} of function {}", self.function)?;
+            }
+            VariableKind::Plpgsql {
+                lineno: Some(lineno),
+                ..
+            } => writeln!(
+                writer,
+                "Declared on line {lineno} of function {}",
+                self.function
+            )?,
+            VariableKind::Plpgsql { lineno: None, .. } => {
+                writeln!(writer, "Declared by PL/pgSQL in function {}", self.function)?;
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl ContextualPriority for Variable {
+    fn relevance_score(&self, _ctx: &TreesitterContext) -> f32 {
+        0.0
+    }
+}
