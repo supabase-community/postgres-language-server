@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use pgls_query::protobuf::{
     CreateFunctionStmt, KeywordKind, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlPromiseType,
-    PLpgSqlResolveOption, PLpgSqlStmt, PLpgSqlTrigtype, PLpgSqlTypeType, PLpgSqlVar, Token,
-    p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
+    PLpgSqlResolveOption, PLpgSqlStmt, PLpgSqlTrigtype, PLpgSqlTypeType, PLpgSqlVar, ScanToken,
+    Token, p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
 };
 use pgls_query::{Identifier, NodeEnum, QualifiedName};
 
@@ -37,6 +37,21 @@ pub enum VariableConflict {
     Error,
     UseVariable,
     UseColumn,
+}
+
+impl VariableConflict {
+    /// The value of the `plpgsql.variable_conflict` setting, like `use_column`. `Error`, its
+    /// default, without a value, or for one that isn't valid, which Postgres replaces with the
+    /// default when PL/pgSQL defines the setting ([`variable_conflict_options`]).
+    ///
+    /// [`variable_conflict_options`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_handler.c#L40
+    pub fn of_setting(value: Option<&str>) -> Self {
+        match value {
+            Some(value) if value.eq_ignore_ascii_case("use_variable") => Self::UseVariable,
+            Some(value) if value.eq_ignore_ascii_case("use_column") => Self::UseColumn,
+            _ => Self::Error,
+        }
+    }
 }
 
 /// A variable of a PL/pgSQL function, other than a parameter: `FOUND`, `NEW`, `OLD` and the
@@ -86,7 +101,9 @@ pub struct PlpgsqlNames {
     /// The names that `ALIAS FOR` declarations give to variables, which libpg_query's tree
     /// doesn't keep. `None` if the body couldn't be scanned, so that any name may be one.
     aliases: Option<Vec<String>>,
-    pub variable_conflict: VariableConflict,
+    /// What the body's `#variable_conflict` option sets, if it has one. Otherwise the
+    /// `plpgsql.variable_conflict` setting applies.
+    pub variable_conflict: Option<VariableConflict>,
     /// Whether the function is a trigger function for `INSERT`, `UPDATE` and `DELETE`.
     pub dml_trigger: bool,
 }
@@ -192,8 +209,9 @@ impl FunctionContext {
     /// loop, `SQLSTATE` and `SQLERRM` in exception handlers, and the arguments of a cursor in its
     /// query.
     ///
-    /// Cost: one walk over the statements, and a scan of the body for `ALIAS FOR`; the contexts
-    /// share the names, so each costs a copy of the parameters.
+    /// Cost: one walk over the statements, and a scan of the body for `ALIAS FOR` and
+    /// `#variable_conflict`; the contexts share the names, so each costs a copy of the
+    /// parameters.
     ///
     /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L262
     pub fn plpgsql<'f>(
@@ -296,16 +314,26 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
             block_of_dno: vec![None; function.datums.len()],
         };
         let scopes = builder.walk(label);
+        // The tokens of the body, for what libpg_query's tree doesn't keep. `None` if it doesn't
+        // scan.
+        let scanned = body.and_then(|body| Some((body, pgls_query::scan(body).ok()?.tokens)));
         let names = PlpgsqlNames {
             variables: builder.variables,
             blocks: builder.blocks,
-            aliases: body.and_then(Self::aliases),
+            aliases: scanned
+                .as_ref()
+                .map(|(body, tokens)| Self::aliases(body, tokens)),
             dml_trigger: function.fn_is_trigger() == PLpgSqlTrigtype::PlpgsqlDmlTrigger,
             variable_conflict: match function.resolve_option() {
-                PLpgSqlResolveOption::PlpgsqlResolveVariable => VariableConflict::UseVariable,
-                PLpgSqlResolveOption::PlpgsqlResolveColumn => VariableConflict::UseColumn,
+                PLpgSqlResolveOption::PlpgsqlResolveVariable => Some(VariableConflict::UseVariable),
+                PLpgSqlResolveOption::PlpgsqlResolveColumn => Some(VariableConflict::UseColumn),
+                // libpg_query compiles with the setting's default, `error`, so only the body
+                // tells whether the option sets it.
                 PLpgSqlResolveOption::PlpgsqlResolveError
-                | PLpgSqlResolveOption::PlpgsqlResolveOptionUndefined => VariableConflict::Error,
+                | PLpgSqlResolveOption::PlpgsqlResolveOptionUndefined => scanned
+                    .as_ref()
+                    .is_some_and(|(body, tokens)| Self::sets_variable_conflict(body, tokens))
+                    .then_some(VariableConflict::Error),
             },
         };
         (names, scopes)
@@ -553,30 +581,48 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
 
     /// The names that `name ALIAS FOR ...` declarations in `body` declare. PL/pgSQL reads its
     /// body with Postgres' scanner, so the declarations are these three tokens in a row
-    /// ([`decl_aliasitem`]). `None` if `body` doesn't scan.
+    /// ([`decl_aliasitem`]).
     ///
     /// [`decl_aliasitem`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L618
-    fn aliases(body: &str) -> Option<Vec<String>> {
-        let tokens = pgls_query::scan(body).ok()?.tokens;
-        Some(
-            tokens
-                .windows(3)
-                .filter_map(|window| match window {
-                    // `ALIAS` is a keyword of PL/pgSQL, not of SQL.
-                    [name, alias, for_]
-                        if alias.token() == Token::Ident
-                            && alias
-                                .text(body)
-                                .is_some_and(|text| text.eq_ignore_ascii_case("alias"))
-                            && for_.token() == Token::For
-                            && (name.token() == Token::Ident
-                                || name.keyword_kind() != KeywordKind::NoKeyword) =>
-                    {
-                        Some(Identifier::new(name.text(body)?).name())
-                    }
-                    _ => None,
-                })
-                .collect(),
-        )
+    fn aliases(body: &str, tokens: &[ScanToken]) -> Vec<String> {
+        tokens
+            .windows(3)
+            .filter_map(|window| match window {
+                // `ALIAS` is a keyword of PL/pgSQL, not of SQL.
+                [name, alias, for_]
+                    if alias.token() == Token::Ident
+                        && alias
+                            .text(body)
+                            .is_some_and(|text| text.eq_ignore_ascii_case("alias"))
+                        && for_.token() == Token::For
+                        && (name.token() == Token::Ident
+                            || name.keyword_kind() != KeywordKind::NoKeyword) =>
+                {
+                    Some(Identifier::new(name.text(body)?).name())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether `body` has a `#variable_conflict` option. The options come before the body's
+    /// block, each `#`, its name and one value ([`comp_options`]).
+    ///
+    /// [`comp_options`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L374
+    fn sets_variable_conflict(body: &str, tokens: &[ScanToken]) -> bool {
+        let mut tokens = tokens
+            .iter()
+            .filter(|token| !matches!(token.token(), Token::SqlComment | Token::CComment));
+        while let Some(hash) = tokens.next() {
+            if hash.token() != Token::Op || hash.text(body) != Some("#") {
+                return false;
+            }
+            let name = tokens.next().and_then(|name| name.text(body));
+            if name.is_some_and(|name| name.eq_ignore_ascii_case("variable_conflict")) {
+                return true;
+            }
+            tokens.next();
+        }
+        false
     }
 }
