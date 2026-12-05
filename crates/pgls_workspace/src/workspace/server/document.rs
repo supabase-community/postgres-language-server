@@ -7,6 +7,7 @@ use pgls_pretty_print::Terminator;
 use pgls_query_ext::{
     diagnostics::SyntaxDiagnostic,
     function_body::{EmbeddedKind, OffsetMap},
+    plpgsql_body::PlpgsqlBody,
 };
 use pgls_statement_splitter::{SplitResult, TextChange};
 use pgls_suppressions::Suppressions;
@@ -701,6 +702,50 @@ impl Document {
         self.cache.tree(&stmt.id, self.generation)
     }
 
+    /// Where the variables of the PL/pgSQL function that the top-level statement `stmt` creates
+    /// are declared in the document, and where its `RETURN` statements name them, see
+    /// [`PlpgsqlVariables`]. `None` if `stmt` doesn't create a PL/pgSQL function or its body
+    /// doesn't compile.
+    ///
+    /// Cost: O(statement), to scan it and locate the statements of the body, see
+    /// [`PlpgsqlBody::locate`].
+    pub(crate) fn plpgsql_variables(&self, stmt: &DocumentStatement) -> Option<PlpgsqlVariables> {
+        let Some(Ok(Some(function))) = self.cache.plpgsql_parse(&stmt.id, self.generation) else {
+            return None;
+        };
+        let parsed = self.parse(stmt);
+        let ast = parsed.as_ref().as_ref().ok()?;
+        let pgls_query::NodeEnum::CreateFunctionStmt(create_fn) = ast.as_ref() else {
+            return None;
+        };
+        let body = PlpgsqlBody::of(ast, self.sql(stmt))?;
+        // The parameters are the first datums.
+        let parameters = body.parameter_names(create_fn);
+        let locations = body.locate(&function);
+        let declarations = locations
+            .variables
+            .iter()
+            .enumerate()
+            .map(|(dno, variable)| {
+                let name = match parameters.get(dno) {
+                    Some(parameter) => *parameter,
+                    None => variable.name,
+                };
+                name.map(|name| stmt.document_range(name))
+            })
+            .collect();
+        let returned = locations
+            .statements
+            .iter()
+            .filter_map(|location| body.returned_variable(location))
+            .map(|(dno, range)| (stmt.document_range(range), dno))
+            .collect();
+        Some(PlpgsqlVariables {
+            declarations,
+            returned,
+        })
+    }
+
     /// What the walk takes of `stmt`: the statement if it parses, its syntax error, and the
     /// statement again if it is a top-level statement that doesn't parse. A statement of a
     /// PL/pgSQL body has no syntax error of its own, since the body compiled: one that doesn't
@@ -786,6 +831,19 @@ impl Document {
             unparsable,
         }
     }
+}
+
+/// Where the variables of a PL/pgSQL function are declared and where the statements that have
+/// no expression for them name them, see [`Document::plpgsql_variables`].
+pub(crate) struct PlpgsqlVariables {
+    /// Where each datum is declared in the document, by its index: the parameters by their name
+    /// in the signature, the variables that the body declares by their name in the body. `None`
+    /// for one that isn't found, like `found`.
+    pub(crate) declarations: Vec<Option<TextRange>>,
+    /// The variables that `RETURN` statements return by name, like `RETURN x`, where they name
+    /// them in the document and the index of the datum, in source order, see
+    /// [`PlpgsqlBody::returned_variable`].
+    pub(crate) returned: Vec<(TextRange, usize)>,
 }
 
 /// What the walk takes of a statement, see [`Document::walk_input`].

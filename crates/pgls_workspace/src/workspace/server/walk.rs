@@ -17,7 +17,7 @@ use pgls_walk::{
 
 use super::{
     WorkspaceServer,
-    document::{Document, DocumentStatement, StatementWalkInput},
+    document::{Document, DocumentStatement, PlpgsqlVariables, StatementWalkInput},
     document_cache::{CacheKey, MigrationContext, ResolvedStatement, WalkCache},
 };
 use crate::settings::Settings;
@@ -34,6 +34,16 @@ pub(super) struct EditorRequest<'a> {
     /// The migration sections of the document.
     sections: Vec<Unit>,
     context: MigrationContext,
+}
+
+/// A variable or parameter of a PL/pgSQL function and its uses, see
+/// [`WorkspaceServer::plpgsql_variable_at`].
+pub(super) struct PlpgsqlVariableUses {
+    /// Where it is declared in the document, if it was found.
+    pub(super) declaration: Option<TextRange>,
+    /// Where the statements and expressions of the function reference it in the document, in
+    /// order.
+    pub(super) references: Vec<TextRange>,
 }
 
 impl EditorRequest<'_> {
@@ -384,6 +394,74 @@ impl WorkspaceServer {
             .cloned()
             .collect();
         (start, references)
+    }
+
+    /// The variable or parameter of the PL/pgSQL function at `position` that the name at
+    /// `position` declares or references, with its uses in the function. `None` if `position`
+    /// isn't on such a name: a name that is a column, or that the resolver can't tell from one,
+    /// has no reference to a variable.
+    ///
+    /// Cost: O(function at `position`) to locate its declarations, see
+    /// [`Document::plpgsql_variables`], and the resolved statements of the function, see
+    /// [`Self::resolved_statements`].
+    pub(super) fn plpgsql_variable_at(
+        &self,
+        request: &EditorRequest,
+        doc: &Document,
+        position: TextSize,
+    ) -> Option<PlpgsqlVariableUses> {
+        let function = doc.statements_at(position).next()?;
+        let PlpgsqlVariables {
+            declarations,
+            returned,
+        } = doc.plpgsql_variables(&function)?;
+        // The uses of every variable of the function, by the index of its datum.
+        let mut uses = returned;
+        for statements in self.resolved_statements(request, doc, function.range()) {
+            for resolved in statements.iter() {
+                let stmt = &resolved.stmt;
+                let scope = stmt
+                    .function
+                    .as_ref()
+                    .and_then(|function| function.plpgsql.as_ref());
+                let Some(scope) = scope.filter(|_| function.range().contains_range(stmt.range))
+                else {
+                    continue;
+                };
+                for reference in &resolved.references {
+                    // The parameters are the first datums of the function.
+                    let dno = match reference {
+                        Reference::Variable { index, .. } => scope
+                            .names
+                            .variables
+                            .get(*index)
+                            .map(|variable| variable.dno),
+                        Reference::Parameter { index, .. } => Some(*index),
+                        _ => None,
+                    };
+                    if let Some((dno, span)) = dno.zip(reference.span()) {
+                        uses.push((stmt.document_range(span), dno));
+                    }
+                }
+            }
+        }
+        uses.sort_by_key(|(range, _)| range.start());
+        let on = |range: &TextRange| range.contains_inclusive(position);
+        let dno = declarations
+            .iter()
+            .position(|declaration| declaration.as_ref().is_some_and(on))
+            .or_else(|| {
+                uses.iter()
+                    .find(|(range, _)| on(range))
+                    .map(|(_, dno)| *dno)
+            })?;
+        Some(PlpgsqlVariableUses {
+            declaration: declarations.get(dno).copied().flatten(),
+            references: uses
+                .into_iter()
+                .filter_map(|(range, of)| (of == dno).then_some(range))
+                .collect(),
+        })
     }
 }
 

@@ -26,8 +26,8 @@
 use pgls_query::Identifier;
 use pgls_query::NodeEnum;
 use pgls_query::protobuf::{
-    PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, Token, p_lpg_sql_datum,
-    p_lpg_sql_stmt::Node,
+    CreateFunctionStmt, PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, Token,
+    p_lpg_sql_datum, p_lpg_sql_stmt::Node,
 };
 use pgls_text_size::{TextRange, TextSize};
 
@@ -337,6 +337,72 @@ impl<'a> PlpgsqlBody<'a> {
             self.tokens.get(start)?.range.start(),
             self.tokens.get(end)?.range.end(),
         )))
+    }
+
+    /// Where each parameter of `create_fn`, the statement of this body, is declared by its name
+    /// in the statement, in the order of [`CreateFunctionStmt::parameters`], which is the order
+    /// of the first datums of the function ([`plpgsql_compile_callback`]). `None` for a
+    /// parameter without a name. A parameter's location is that of its first token, its mode or
+    /// its name, so the name is one of its first two tokens.
+    ///
+    /// Takes O(statement): it scans the statement again.
+    ///
+    /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L262
+    pub fn parameter_names(&self, create_fn: &CreateFunctionStmt) -> Vec<Option<TextRange>> {
+        let tokens = tokens(self.sql).unwrap_or_default();
+        create_fn
+            .parameters
+            .iter()
+            .map(|param| {
+                let Some(NodeEnum::FunctionParameter(param)) = &param.node else {
+                    return None;
+                };
+                let location = TextSize::try_from(usize::try_from(param.location).ok()?).ok()?;
+                let first = tokens.partition_point(|token| {
+                    token.range().is_some_and(|range| range.start() < location)
+                });
+                let candidates = tokens.get(first..)?.iter().take(2);
+                candidates
+                    .filter_map(|token| Some((token.range()?, token.text(self.sql)?)))
+                    .find(|(_, text)| {
+                        !param.name.is_empty() && Identifier::new(text).name() == param.name
+                    })
+                    .map(|(range, _)| range)
+            })
+            .collect()
+    }
+
+    /// The variable that a `RETURN` or `RETURN NEXT` returns by name, like `RETURN x` or
+    /// `RETURN outer.x`, by the index of its datum, and where the statement names it, label
+    /// included. PL/pgSQL keeps the number of the variable instead of an expression
+    /// ([`make_return_stmt`], [`make_return_next_stmt`]). `location` is where [`Self::locate`]
+    /// found the statement. `None` for other statements and a statement that wasn't found.
+    ///
+    /// [`make_return_stmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3355
+    /// [`make_return_next_stmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3437
+    pub fn returned_variable(
+        &self,
+        location: &StatementLocation<'_>,
+    ) -> Option<(usize, TextRange)> {
+        let (retvarno, keywords) = match &location.stmt.node {
+            Some(Node::StmtReturn(stmt)) if stmt.expr.is_none() => (stmt.retvarno, 1),
+            Some(Node::StmtReturnNext(stmt)) if stmt.expr.is_none() => (stmt.retvarno, 2),
+            _ => return None,
+        };
+        let dno = usize::try_from(retvarno).ok()?;
+        let range = location.range?;
+        let start = self
+            .offsets
+            .to_statement(range.start().checked_sub(self.range.start())?);
+        // The name is between the keywords and the `;`.
+        let first = self.token_index(start);
+        let name: Vec<usize> = (first..self.window_end(first))
+            .filter(|&i| !self.is_comment(i))
+            .skip(keywords)
+            .collect();
+        let start = self.tokens.get(*name.first()?)?.range.start();
+        let end = self.tokens.get(*name.last()?)?.range.end();
+        Some((dno, self.to_statement(TextRange::new(start, end))))
     }
 
     /// Where the statements, expressions and variables of `function`, the parse tree of this
@@ -1342,6 +1408,49 @@ end $$";
                 ("-", &[]),
             ])
         );
+    }
+
+    #[test]
+    fn locates_parameter_names() {
+        let sql = "create function f(a int, out \"B\" text, int, inout /* c */ c int default 1, d variadic int[])
+returns record language plpgsql as $$ begin end $$";
+        let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let body = PlpgsqlBody::of(&ast, sql).expect("a PL/pgSQL body");
+        let pgls_query::NodeEnum::CreateFunctionStmt(create_fn) = &ast else {
+            panic!("{ast:?}");
+        };
+        let names: Vec<_> = body
+            .parameter_names(create_fn)
+            .into_iter()
+            .map(|range| range.map(|range| &sql[range]))
+            .collect();
+        assert_eq!(
+            names,
+            [Some("a"), Some("\"B\""), None, Some("c"), Some("d")]
+        );
+    }
+
+    #[test]
+    fn locates_returned_variables() {
+        let sql = "create function f() returns setof int language plpgsql as $$
+<<outer>>
+declare
+  x int := 1;
+begin
+  if x > 0 then return next x; end if;
+  return next /* c */ outer.x;
+  return;
+end $$";
+        let (body, function) = parse(sql);
+        let locations = body.locate(&function);
+        let returned: Vec<_> = locations
+            .statements
+            .iter()
+            .filter_map(|location| body.returned_variable(location))
+            .map(|(dno, range)| (dno, &sql[range]))
+            .collect();
+        // `x` is the second datum, after `found`.
+        assert_eq!(returned, [(1, "x"), (1, "outer.x")]);
     }
 
     #[test]
