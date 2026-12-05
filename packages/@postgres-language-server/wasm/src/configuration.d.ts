@@ -738,6 +738,10 @@ export interface LinterRules {
    */
   invalidDropTypeSignature?: RuleConfiguration_for_Null;
   /**
+   * A format() call whose format string Postgres rejects.
+   */
+  invalidFormatString?: RuleConfiguration_for_Null;
+  /**
    * A MERGE, or merge_action(), that Postgres rejects.
    */
   invalidMerge?: RuleConfiguration_for_Null;
@@ -761,6 +765,10 @@ export interface LinterRules {
    * Statements that control can never reach in a PL/pgSQL function or DO block.
    */
   noUnreachableCode?: RuleConfiguration_for_Null;
+  /**
+   * A format() call passes an argument that its format string never reads.
+   */
+  noUnusedFormatArguments?: RuleConfiguration_for_Null;
   /**
    * An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates.
    */
