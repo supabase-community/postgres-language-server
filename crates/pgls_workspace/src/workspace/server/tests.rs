@@ -622,6 +622,104 @@ ALTER TABLE users DROP COLUMN deprecated_field;"#;
     );
 }
 
+/// Code written for plpgsql_check turns its checks off with pragmas and in-comment options,
+/// which suppress the rules that port them: `noUnreachableCode` ports one of its extra warnings.
+/// A pragma holds to the end of its list of statements, and a `pgls-ignore` in its scope still
+/// counts as used.
+#[test]
+fn plpgsql_check_pragmas_suppress_the_rules_that_port_its_checks() {
+    let (workspace, project_key) =
+        get_test_workspace(None).expect("Unable to create test workspace");
+
+    let path = PgLSPath::new("test.sql");
+    let content = r#"create function off_to_the_end() returns int language plpgsql as $$
+begin
+  perform plpgsql_check_pragma('disable:extra_warnings');
+  return 1;
+  raise notice 'suppressed 1';
+end $$;
+
+create function ends_with_its_block() returns int language plpgsql as $$
+begin
+  begin
+    perform 'PRAGMA:disable:check';
+    return 1;
+    raise notice 'suppressed 2';
+  end;
+  raise notice 'reported 1';
+end $$;
+
+create function other_classes_and_unknown_pragmas() returns int language plpgsql as $$
+begin
+  perform plpgsql_check_pragma('disable:performance_warnings', 'disable:unknown');
+  return 1;
+  raise notice 'reported 2';
+end $$;
+
+create function enabled_again() returns int language plpgsql as $$
+begin
+  perform plpgsql_check_pragma('disable:check');
+  perform plpgsql_check_pragma('enable:check');
+  return 1;
+  raise notice 'reported 3';
+end $$;
+
+create function in_comment_options() returns int language plpgsql as $$
+begin
+  -- @plpgsql_check_options: extra_warnings = false
+  return 1;
+  raise notice 'suppressed 3';
+end $$;
+
+create function with_an_ignore() returns int language plpgsql as $$
+begin
+  perform plpgsql_check_pragma('disable:extra_warnings');
+  return 1;
+  -- pgls-ignore noUnreachableCode
+  raise notice 'suppressed 4';
+end $$;
+"#;
+
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+
+    let diagnostics = workspace
+        .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+            project_key,
+            path: path.clone(),
+            categories: RuleCategories::all(),
+            max_diagnostics: 100,
+            only: vec!["noUnreachableCode".parse().unwrap()],
+            skip: vec![],
+            database_checks: DatabaseChecks::Run,
+        })
+        .expect("Unable to pull diagnostics")
+        .diagnostics;
+
+    let reported: Vec<&str> = diagnostics
+        .iter()
+        .map(|diagnostic| {
+            let span = diagnostic.location().span.expect("a span");
+            content[span].trim()
+        })
+        .collect();
+    assert_eq!(
+        reported,
+        [
+            "raise notice 'reported 1';",
+            "raise notice 'reported 2';",
+            "raise notice 'reported 3';",
+        ],
+        "{diagnostics:#?}"
+    );
+}
+
 #[test]
 fn test_unreachable_database_diagnostics_keep_static_results_and_back_off() {
     let mut conf = PartialConfiguration::init();

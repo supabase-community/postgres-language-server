@@ -1143,7 +1143,7 @@ impl Workspace for WorkspaceServer {
                 &AnalysisRequest::all(&params.only, &params.skip, &should_stop, now),
             ) {
                 // Only the diagnostics at the cursor, before the suppressions look at them.
-                let suppressions = doc.suppressions();
+                let suppressions = analysis.suppressions(doc);
                 actions.extend(code_actions::lint::lint_actions(
                     analysis
                         .lint_diagnostics()
@@ -1555,7 +1555,7 @@ impl Workspace for WorkspaceServer {
 
         diagnostics.extend(lint_diagnostics);
 
-        let suppressions = doc.suppressions();
+        let suppressions = analysis.suppressions(doc);
 
         let disabled_suppression_errors =
             suppressions.get_disabled_diagnostic_suppressions_as_errors(analysis.disabled_rules());

@@ -53,6 +53,26 @@ impl PLpgSqlStmt {
         }
     }
 
+    /// Whether the statement has a body of statements that ends with an `END`, like an `IF`, a
+    /// `CASE`, a loop or a block, even if its lists of statements are empty.
+    pub fn has_body(&self) -> bool {
+        matches!(
+            self.node,
+            Some(
+                Node::StmtBlock(_)
+                    | Node::StmtIf(_)
+                    | Node::StmtCase(_)
+                    | Node::StmtLoop(_)
+                    | Node::StmtWhile(_)
+                    | Node::StmtFori(_)
+                    | Node::StmtFors(_)
+                    | Node::StmtForc(_)
+                    | Node::StmtForeachA(_)
+                    | Node::StmtDynfors(_)
+            )
+        )
+    }
+
     /// The expressions of this statement, not those of the statements nested in it.
     pub fn expressions(&self) -> Vec<&PLpgSqlExpr> {
         let Some(node) = &self.node else {
@@ -164,19 +184,17 @@ impl PLpgSqlStmt {
     ///
     /// Cost: parsing the query of a `PERFORM` that mentions `pragma`.
     pub fn is_plpgsql_check_pragma(&self) -> bool {
+        self.plpgsql_check_pragmas().is_some()
+    }
+
+    /// The pragmas of plpgsql_check that the statement gives, if it is a `PERFORM` of a pragma,
+    /// see [`PLpgSqlExpr::plpgsql_check_pragmas`].
+    ///
+    /// Cost: parsing the query of a `PERFORM` that mentions `pragma`.
+    pub fn plpgsql_check_pragmas(&self) -> Option<Vec<String>> {
         let Some(Node::StmtPerform(perform)) = &self.node else {
-            return false;
+            return None;
         };
-        let Some(query) = perform.expr.as_ref().map(|expr| expr.query.as_str()) else {
-            return false;
-        };
-        // A pragma is a short call or string, so most queries are told apart without a parse.
-        if !query.to_ascii_lowercase().contains("pragma") {
-            return false;
-        }
-        matches!(
-            crate::parse(query).ok().and_then(|parsed| parsed.into_root()),
-            Some(crate::NodeEnum::SelectStmt(select)) if select.is_plpgsql_check_pragma(true)
-        )
+        perform.expr.as_ref()?.plpgsql_check_pragmas(true)
     }
 }

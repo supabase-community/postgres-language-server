@@ -256,6 +256,13 @@ impl<'a> PlpgsqlBody<'a> {
         )))
     }
 
+    /// The texts of the comments of the body, in source order.
+    pub fn comments(&self) -> impl Iterator<Item = &str> {
+        (0..self.tokens.len())
+            .filter(|&i| self.is_comment(i))
+            .map(|i| self.text(i))
+    }
+
     /// The range in the statement of line `lineno` of the body, counted like
     /// [`PLpgSqlStmt::lineno`]. `None` if the body has no such line.
     pub fn line_range(&self, lineno: i32) -> Option<TextRange> {
@@ -756,6 +763,102 @@ impl<'a> PlpgsqlBody<'a> {
         }
     }
 
+    /// Where each statement of `function` ends in the statement that holds the body, in the
+    /// order of [`PLpgSqlFunction::statements`], with `locations` its
+    /// [`Self::locate`]: the end of the [`StatementLocation::range`] of a statement without a
+    /// body, and the `;` after the `END` of one with a body, like `END IF;`. `None` where it isn't
+    /// known: for a statement without a range, and one with a body that has such a statement.
+    ///
+    /// A statement with a body ends at the first `END` after the end of its head, its expressions
+    /// and its nested statements: what may come between, like the `ELSE` of an empty branch or
+    /// the condition of an exception handler, has no `END`, and the `END` of a SQL `CASE` is in
+    /// an expression.
+    ///
+    /// Cost: O(statements), plus a scan of the tokens from the end of the nested statements to
+    /// the `END` of each statement with a body; these don't overlap, so O(body) in all.
+    pub fn statement_ends(
+        &self,
+        function: &PLpgSqlFunction,
+        locations: &PlpgsqlLocations<'_>,
+    ) -> Vec<Option<TextSize>> {
+        let statements: Vec<&PLpgSqlStmt> = function.statements().collect();
+        debug_assert_eq!(
+            statements.len(),
+            locations.statements.len(),
+            "the locations are those of the function"
+        );
+        // The number of statements in the subtree of each statement, itself included: in the
+        // order of `statements`, depth first, its children follow it one subtree after the other.
+        let mut sizes = vec![1usize; statements.len()];
+        let mut ends: Vec<Option<TextSize>> = vec![None; statements.len()];
+        for index in (0..statements.len()).rev() {
+            let (Some(stmt), Some(location)) =
+                (statements.get(index), locations.statements.get(index))
+            else {
+                continue;
+            };
+            let mut known = true;
+            let mut inner_end = location.range.map(TextRange::end);
+            for expression in &location.expressions {
+                let end = expression.statement.as_ref().map(|found| found.range.end());
+                inner_end = inner_end.max(end);
+            }
+            let mut size = 1;
+            let mut child = index + 1;
+            for _ in 0..stmt.children().len() {
+                let (Some(child_size), Some(child_end), Some(child_stmt)) =
+                    (sizes.get(child), ends.get(child), statements.get(child))
+                else {
+                    break;
+                };
+                known &= child_end.is_some() || !child_stmt.has_body();
+                inner_end = inner_end.max(*child_end);
+                size += child_size;
+                child += child_size;
+            }
+            if let Some(size_slot) = sizes.get_mut(index) {
+                *size_slot = size;
+            }
+            let end = match (location.range, stmt.has_body()) {
+                (None, _) => None,
+                (Some(range), false) => Some(range.end()),
+                (Some(_), true) if known => inner_end.and_then(|end| self.end_after(end)),
+                (Some(_), true) => None,
+            };
+            if let Some(end_slot) = ends.get_mut(index) {
+                *end_slot = end;
+            }
+        }
+        ends
+    }
+
+    /// The end in the statement of the `;` after the first `END` at `offset` of the statement or
+    /// after it, the end of a statement with a body. The block of the function, which PL/pgSQL
+    /// nests in a block of its own when it has a label or exception handlers ([`add_dummy_return`]),
+    /// needs no `;`: without one, it ends at the last token of the body.
+    ///
+    /// [`add_dummy_return`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L940
+    fn end_after(&self, offset: TextSize) -> Option<TextSize> {
+        let offset = self
+            .offsets
+            .to_statement(offset.checked_sub(self.range.start())?);
+        let first = self.token_index(offset);
+        let end = (first..self.tokens.len()).find(|&i| {
+            self.tokens
+                .get(i)
+                .is_some_and(|token| token.kind == Token::EndP)
+        })?;
+        let semicolon = self.window_end(end);
+        let last = if semicolon < self.tokens.len() {
+            semicolon
+        } else {
+            (end..self.tokens.len())
+                .rev()
+                .find(|&i| !self.is_comment(i))?
+        };
+        Some(self.to_statement(self.tokens.get(last)?.range).end())
+    }
+
     /// The range in the body's value of line `lineno`, without its `\n`. `None` if the body has
     /// no such line, like for line 0 of the parameters and of the statements that PL/pgSQL adds,
     /// and line -1 of the row of the `OUT` parameters.
@@ -1127,6 +1230,90 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// The text of each statement up to where [`PlpgsqlBody::statement_ends`] ends it, `-` where
+    /// it isn't known.
+    fn statement_texts(sql: &str) -> Vec<String> {
+        let (body, function) = parse(sql);
+        let locations = body.locate(&function);
+        let ends = body.statement_ends(&function, &locations);
+        locations
+            .statements
+            .iter()
+            .zip(ends)
+            .map(|(location, end)| match (location.range, end) {
+                (Some(range), Some(end)) => sql[range.start().into()..end.into()].to_string(),
+                _ => "-".to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn statements_with_a_body_end_after_their_end() {
+        let sql = "create function f(a int) returns int language plpgsql as $$
+begin
+  if a > 0 then
+    <<outer_loop>> loop
+      exit when a > (case when a > 1 then 1 else 2 end);
+    end loop outer_loop;
+  elsif a < 0 then
+  else
+    begin
+      a := 1;
+    exception when others then
+    end;
+  end if;
+  return a;
+end $$";
+        assert_eq!(
+            statement_texts(sql),
+            [
+                "if a > 0 then
+    <<outer_loop>> loop
+      exit when a > (case when a > 1 then 1 else 2 end);
+    end loop outer_loop;
+  elsif a < 0 then
+  else
+    begin
+      a := 1;
+    exception when others then
+    end;
+  end if;",
+                "loop
+      exit when a > (case when a > 1 then 1 else 2 end);
+    end loop outer_loop;",
+                "exit when a > (case when a > 1 then 1 else 2 end);",
+                "begin
+      a := 1;
+    exception when others then
+    end;",
+                "a := 1;",
+                "return a;",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_block_of_the_function_ends_without_a_semicolon() {
+        // PL/pgSQL nests a block with exception handlers in one of its own, with a `RETURN` that
+        // has no range.
+        let sql = "create function f() returns void language plpgsql as $$
+begin
+  perform 1;
+exception when others then
+end $$";
+        assert_eq!(
+            statement_texts(sql),
+            [
+                "begin
+  perform 1;
+exception when others then
+end",
+                "perform 1;",
+                "-",
+            ]
+        );
     }
 
     #[test]
