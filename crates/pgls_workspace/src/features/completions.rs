@@ -412,6 +412,45 @@ end $$;";
         assert_eq!(at("returns", 2).as_deref(), Some(sql));
     }
 
+    /// PL/pgSQL compiles an assignment and a `PERFORM` with nothing typed after their head yet.
+    /// The expression ends right after its head, and the cursor after it is where the next token
+    /// is written, like after an unterminated statement.
+    #[test]
+    fn completes_after_the_head_of_an_empty_plpgsql_expression() {
+        for (body, head) in [("total := |;", "total :="), ("perform |;", "perform")] {
+            let sql = format!(
+                "create function one(n int) returns int language plpgsql as $$\ndeclare total int;\nbegin\n  {body}\n  return total;\nend $$;"
+            );
+            let position = sql.find('|').unwrap();
+            let sql = sql.replace('|', "");
+            let doc = Document::new(sql.clone(), 1, &mut Generations::default());
+            let position = TextSize::new(position as u32);
+            let (stmt, _) =
+                get_statement_for_completions(&doc, position).expect("the statement at the cursor");
+            assert!(stmt.is_plpgsql(), "{body}");
+            assert_eq!(&sql[stmt.range()], head, "{body}");
+            assert_eq!(
+                stmt.statement_offset(position),
+                TextSize::of(doc.sql(&stmt)) + TextSize::from(1),
+                "{body}"
+            );
+        }
+
+        // PL/pgSQL rejects an `IF` or a `RETURN` of a value with nothing typed yet, so they are
+        // never in a body that compiles.
+        for body in [
+            "if | then null; end if;",
+            "if |; then null; end if;",
+            "return |;",
+        ] {
+            let sql = format!(
+                "create function one(n int) returns int language plpgsql as $$\nbegin\n  {body}\n  return n;\nend $$;"
+            )
+            .replace('|', "");
+            assert!(pgls_query::parse_plpgsql(&sql).is_err(), "{body}");
+        }
+    }
+
     #[test]
     fn completes_in_plpgsql_bodies_that_do_not_compile_from_their_text() {
         let sql = "select 1;
