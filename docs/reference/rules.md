@@ -107,6 +107,14 @@ Valid code that may be dangerous against a live database: locks, rewrites, or bl
 | [requireStatementTimeout](./rules/require-statement-timeout.md) 🛠 | Dangerous lock statements should be preceded by `SET statement_timeout`. | [pgfence/missing-statement-timeout](https://github.com/flvmnt/pgfence) |
 | [runningStatementWhileHoldingAccessExclusive](./rules/running-statement-while-holding-access-exclusive.md) ✅ 🛠 | Running additional statements while holding an ACCESS EXCLUSIVE lock blocks all table access. | [eugene/E4](https://kaveland.no/eugene/hints/E4/index.html) |
 
+## Security
+
+Security issues in new DDL.
+
+| Rule | Description | Source |
+| --- | --- | --- |
+| [requireFunctionSearchPath](./rules/require-function-search-path.md) | A SQL or PL/pgSQL function or procedure without a safe `search_path` of its own. | [plpgsql_check/no-search-path](https://github.com/okbob/plpgsql_check), [plpgsql_check/search-path-catalog-first](https://github.com/okbob/plpgsql_check), [plpgsql_check/search-path-pg-temp](https://github.com/okbob/plpgsql_check) |
+
 ## Style
 
 Schema design preferences. Not enabled by the recommended preset.

@@ -1,6 +1,6 @@
 use crate::{
     NodeEnum,
-    protobuf::{CreateFunctionStmt, DefElem},
+    protobuf::{CreateFunctionStmt, DefElem, VariableSetKind, VariableSetStmt},
 };
 
 impl CreateFunctionStmt {
@@ -38,6 +38,40 @@ impl CreateFunctionStmt {
             },
             _ => None,
         }
+    }
+
+    /// The `SET search_path` clause that the function runs with, and its option, which has the
+    /// location of `SET`. The `SET` and `RESET` clauses apply in order, like in
+    /// [`update_proconfig_value`]: `RESET search_path`, `SET search_path TO DEFAULT` and
+    /// `RESET ALL` remove the setting. `None` if the function runs with the search path of the
+    /// session that calls it.
+    ///
+    /// [`update_proconfig_value`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/functioncmds.c#L660
+    pub fn search_path_setting(&self) -> Option<(&DefElem, &VariableSetStmt)> {
+        let mut setting = None;
+        for option in &self.options {
+            let Some(NodeEnum::DefElem(def)) = option.node.as_ref() else {
+                continue;
+            };
+            let Some(NodeEnum::VariableSetStmt(stmt)) = def
+                .arg
+                .as_deref()
+                .and_then(|arg| arg.node.as_ref())
+                .filter(|_| def.defname == "set")
+            else {
+                continue;
+            };
+            match stmt.kind() {
+                VariableSetKind::VarResetAll => setting = None,
+                _ if !stmt.name.eq_ignore_ascii_case("search_path") => {}
+                VariableSetKind::VarSetValue if !stmt.args.is_empty() => {
+                    setting = Some((def.as_ref(), stmt));
+                }
+                VariableSetKind::VarSetCurrent => setting = Some((def.as_ref(), stmt)),
+                _ => setting = None,
+            }
+        }
+        setting
     }
 }
 
@@ -94,5 +128,59 @@ mod tests {
         *create_fn.option_value_mut("as").unwrap() = "select 2".to_owned();
         assert_eq!(create_fn.option_value("as"), Some("select 2"));
         assert_eq!(create_fn.option_value_mut("volatility"), None);
+    }
+
+    fn search_path(sql: &str) -> Option<Option<Vec<String>>> {
+        let create_fn = create_function(sql);
+        let (_, stmt) = create_fn.search_path_setting()?;
+        Some(stmt.string_values().map(|values| {
+            values
+                .into_iter()
+                .map(|(value, _)| value.to_owned())
+                .collect()
+        }))
+    }
+
+    #[test]
+    fn search_path_settings() {
+        let f = "create function f() returns int language sql as 'select 1'";
+        assert_eq!(search_path(f), None);
+        assert_eq!(
+            search_path(&format!("{f} set search_path = app, \"My App\", 'pg_temp'")),
+            Some(Some(vec!["app".into(), "My App".into(), "pg_temp".into()]))
+        );
+        assert_eq!(
+            search_path(&format!("{f} set search_path = ''")),
+            Some(Some(vec![String::new()]))
+        );
+        assert_eq!(
+            search_path(&format!("{f} set search_path from current")),
+            Some(None)
+        );
+        // The last clause wins, and the other settings don't count.
+        assert_eq!(
+            search_path(&format!(
+                "{f} set search_path = a set work_mem = '1MB' set search_path = b"
+            )),
+            Some(Some(vec!["b".into()]))
+        );
+        assert_eq!(
+            search_path(&format!("{f} set search_path = a reset search_path")),
+            None
+        );
+        assert_eq!(
+            search_path(&format!(
+                "{f} set search_path = a set search_path to default"
+            )),
+            None
+        );
+        assert_eq!(
+            search_path(&format!("{f} set search_path = a reset all")),
+            None
+        );
+        assert_eq!(
+            search_path(&format!("{f} reset all set search_path = a")),
+            Some(Some(vec!["a".into()]))
+        );
     }
 }

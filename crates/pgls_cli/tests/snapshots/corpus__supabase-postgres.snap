@@ -42,6 +42,7 @@ check:
   lint/requireConcurrentRefreshMatview: 1
   lint/requireEnumValueOrdering: 3
   lint/requireFunctionSchema: 604
+  lint/requireFunctionSearchPath: 95
   lint/requireIdleInTransactionTimeout: 130
   lint/requireOperatorSchema: 874
   lint/requireRelationSchema: 682
