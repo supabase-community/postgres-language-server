@@ -156,6 +156,20 @@ impl PlPgSqlCheckIssue {
             _ if self.message_is("never read variable \"%s\"") => {
                 Some(category!("lint/noUnreadVariables"))
             }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/report.c#L288
+            _ if self.message_is("unused parameter \"%s\"") => {
+                Some(category!("lint/noUnusedParameters"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/report.c#L318
+            _ if self.message_is("parameter \"%s\" is never read") => {
+                Some(category!("lint/noUnreadParameters"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/report.c#L379
+            _ if self.message_is("unmodified OUT variable \"%s\"")
+                || self.message_is("OUT variable \"%s\" is maybe unmodified") =>
+            {
+                Some(category!("lint/noUnassignedOutParameters"))
+            }
             _ => None,
         }
     }
