@@ -24,7 +24,9 @@ Code that fails at runtime for reasons other than names or types.
 | [banUncommittedTransaction](./rules/ban-uncommitted-transaction.md) ✅ 🛠 🔧 | A transaction is started but never committed or rolled back. | [squawk/ban-uncommitted-transaction](https://squawkhq.com/docs/ban-uncommitted-transaction) |
 | [identifierTooLong](./rules/identifier-too-long.md) ✅ 🔧 | Identifiers longer than 63 bytes are silently truncated. | [squawk/identifier-too-long](https://squawkhq.com/docs/identifier-too-long) |
 | [invalidDropTypeSignature](./rules/invalid-drop-type-signature.md) ✅ | `DROP TYPE` and `DROP DOMAIN` don't take a parameter list. |  |
+| [noUndefinedExecuteParameters](./rules/no-undefined-execute-parameters.md) ✅ | A `$n` in the SQL of a PL/pgSQL `EXECUTE` that its `USING` clause passes no value for. | [plpgsql_check/execute-missing-param](https://github.com/okbob/plpgsql_check) |
 | [noUnreachableCode](./rules/no-unreachable-code.md) ✅ | Statements that control can never reach in a PL/pgSQL function or `DO` block. | [plpgsql_check/unreachable-code](https://github.com/okbob/plpgsql_check) |
+| [noUnusedExecuteParameters](./rules/no-unused-execute-parameters.md) | A value of the `USING` clause of a PL/pgSQL `EXECUTE` that its SQL never reads. | [plpgsql_check/execute-unused-using](https://github.com/okbob/plpgsql_check) |
 | [transactionNesting](./rules/transaction-nesting.md) | Detects problematic transaction nesting that could lead to unexpected behavior. | [squawk/transaction-nesting](https://squawkhq.com/docs/transaction-nesting) |
 
 ## Destructive
@@ -71,6 +73,12 @@ Code that loses data or breaks existing clients.
 | [renamingColumn](./rules/renaming-column.md) 🛠 | Renaming columns may break existing queries and application code. | [squawk/renaming-column](https://squawkhq.com/docs/renaming-column) |
 | [renamingObject](./rules/renaming-object.md) 🛠 | Renaming an object or an enum value may break existing clients. | [squawk/renaming-object](https://squawkhq.com/docs/renaming-object) |
 | [renamingTable](./rules/renaming-table.md) 🛠 | Renaming tables may break existing queries and application code. | [squawk/renaming-table](https://squawkhq.com/docs/renaming-table) |
+
+## Performance
+
+| Rule | Description | Source |
+| --- | --- | --- |
+| [noConstantExecute](./rules/no-constant-execute.md) | A PL/pgSQL `EXECUTE` of a string constant without parameters, which can be a plain SQL statement. | [plpgsql_check/execute-constant](https://github.com/okbob/plpgsql_check) |
 
 ## Safety
 

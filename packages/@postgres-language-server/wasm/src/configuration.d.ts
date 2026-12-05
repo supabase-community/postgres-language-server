@@ -452,6 +452,10 @@ export interface LinterGroups {
    */
   nursery?: RulePlainConfiguration;
   /**
+   * Valid code that is slower than it needs to be. Not enabled by the recommended preset.
+   */
+  performance?: RulePlainConfiguration;
+  /**
    * Valid code that may be dangerous against a live database: locks, rewrites, or blocking.
    */
   safety?: RulePlainConfiguration;
@@ -758,9 +762,21 @@ export interface LinterRules {
    */
   multipleAlterTable?: RuleConfiguration_for_Null;
   /**
+   * A PL/pgSQL EXECUTE of a string constant without parameters, which can be a plain SQL statement.
+   */
+  noConstantExecute?: RuleConfiguration_for_Null;
+  /**
+   * A $n in the SQL of a PL/pgSQL EXECUTE that its USING clause passes no value for.
+   */
+  noUndefinedExecuteParameters?: RuleConfiguration_for_Null;
+  /**
    * Statements that control can never reach in a PL/pgSQL function or DO block.
    */
   noUnreachableCode?: RuleConfiguration_for_Null;
+  /**
+   * A value of the USING clause of a PL/pgSQL EXECUTE that its SQL never reads.
+   */
+  noUnusedExecuteParameters?: RuleConfiguration_for_Null;
   /**
    * An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates.
    */

@@ -3,3 +3,43 @@ source: crates/pgls_analyser/tests/postgres_regress.rs
 expression: "format!(\"{functions} PL/pgSQL functions and DO blocks\\n\\n{}\",\nfindings.join(\"\\n\"))"
 ---
 500 PL/pgSQL functions and DO blocks
+
+alter_table.sql:3010 noConstantExecute: 'create table tab_part_attach_1 (a int)'
+alter_table.sql:3011 noConstantExecute: 'alter table tab_part_attach attach partition tab_part_attach_1 for values in (1)'
+create_index.sql:520 noConstantExecute: 'SELECT txid_current()'
+create_operator.sql:59 noConstantExecute: $e$ select 2 !=-- comment
+      1 $e$
+create_table.sql:700 noConstantExecute: 'create table tab_part_create_1 partition of tab_part_create for values in (1)'
+matview.sql:240 noConstantExecute: 'DROP INDEX IF EXISTS mvtest_mvschema.mvtest_drop_idx'
+plpgsql.sql:2203 noConstantExecute: 'select (row).* from (select row(10,1)::eifoo) s'
+plpgsql.sql:2209 noConstantExecute: 'select 1,2'
+plpgsql.sql:2337 noConstantExecute: 'insert into foo values(5,6) returning *'
+plpgsql.sql:2347 noConstantExecute: 'insert into foo values(7,8),(9,10) returning *'
+plpgsql.sql:2389 noConstantExecute: 'select * from foo where f1 = 3'
+plpgsql.sql:2399 noConstantExecute: 'select * from foo where f1 = 0'
+plpgsql.sql:2409 noConstantExecute: 'select * from foo where f1 > 3'
+plpgsql.sql:2494 noConstantExecute: 'select * from foo where f1 > 3'
+plpgsql.sql:2768 noConstantExecute: 'select f1 from int4_tbl'
+plpgsql.sql:2785 noConstantExecute: 'select f1 from int4_tbl'
+plpgsql.sql:3042 noConstantExecute: 'select * from (values(10),(20)) f'
+plpgsql.sql:3060 noConstantExecute: 'select * from tabwithcols'
+plpgsql.sql:3571 noConstantExecute: 'values(10),(20)'
+plpgsql.sql:3574 noConstantExecute: 'select * from (values(10),(20)) f(a) where false'
+plpgsql.sql:3596 noConstantExecute: 'select 10 into no_such_table'
+plpgsql.sql:3846 noConstantExecute: $ex$
+      do $$
+      declare x int = 0;
+      begin
+        x := 1 / x;
+      end;
+      $$;
+    $ex$
+plpgsql.sql:4425 noConstantExecute: $q$
+             EXPLAIN (TIMING off, COSTS off, VERBOSE on)
+             SELECT * FROM newtable
+           $q$
+plpgsql.sql:4462 noConstantExecute: $q$
+             EXPLAIN (TIMING off, COSTS off, VERBOSE on)
+             SELECT * FROM oldtable ot FULL JOIN newtable nt USING (id)
+           $q$
+sqljson_queryfuncs.sql:417 noConstantExecute: 'select 1 union all select 1'

@@ -873,6 +873,17 @@
             }
           ]
         },
+        "performance": {
+          "description": "Valid code that is slower than it needs to be. Not enabled by the recommended preset.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RulePlainConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "safety": {
           "description": "Valid code that may be dangerous against a live database: locks, rewrites, or blocking.",
           "anyOf": [
@@ -1711,8 +1722,41 @@
             }
           ]
         },
+        "noConstantExecute": {
+          "description": "A PL/pgSQL EXECUTE of a string constant without parameters, which can be a plain SQL statement.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noUndefinedExecuteParameters": {
+          "description": "A $n in the SQL of a PL/pgSQL EXECUTE that its USING clause passes no value for.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "noUnreachableCode": {
           "description": "Statements that control can never reach in a PL/pgSQL function or DO block.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noUnusedExecuteParameters": {
+          "description": "A value of the USING clause of a PL/pgSQL EXECUTE that its SQL never reads.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"

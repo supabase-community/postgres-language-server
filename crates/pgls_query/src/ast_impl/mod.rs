@@ -8,6 +8,7 @@ mod def_elem;
 mod do_stmt;
 mod node;
 mod object_type;
+mod param_ref;
 mod plpgsql_datum;
 mod plpgsql_expr;
 mod plpgsql_function;

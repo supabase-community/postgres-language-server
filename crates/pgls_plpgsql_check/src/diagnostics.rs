@@ -141,6 +141,26 @@ impl PlPgSqlCheckIssue {
         match self.message.as_str() {
             // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1567
             "unreachable code" => Some(category!("lint/noUnreachableCode")),
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L2476
+            "immutable expression without parameters found" => {
+                Some(category!("lint/noConstantExecute"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L2487
+            "values passed to EXECUTE statement by USING clause was not used" => {
+                Some(category!("lint/noUnusedExecuteParameters"))
+            }
+            // Postgres' `there is no parameter $%d` of the SQL of an `EXECUTE` or a `FOR ... IN
+            // EXECUTE`, which plpgsql_check passes on. In `RETURN QUERY` and `OPEN` it can also be
+            // a parameter of the function that a static query reads.
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L2074
+            message
+                if message.starts_with("there is no parameter $")
+                    && self.statement.as_ref().is_some_and(|stmt| {
+                        matches!(stmt.text.as_str(), "EXECUTE" | "FOR over EXECUTE statement")
+                    }) =>
+            {
+                Some(category!("lint/noUndefinedExecuteParameters"))
+            }
             _ => None,
         }
     }
@@ -612,6 +632,36 @@ mod tests {
             .map(|diagnostic| diagnostic.category.name())
             .collect();
         assert_eq!(categories, ["lint/noUnreachableCode", "plpgsql_check"]);
+    }
+
+    /// A missing parameter is the finding of `noUndefinedExecuteParameters` only in the SQL of
+    /// an `EXECUTE`: in a static query it is a parameter of the function.
+    #[test]
+    fn missing_parameters_of_execute_are_relabelled() {
+        let issue = |statement: &str| PlPgSqlCheckIssue {
+            level: "error".to_string(),
+            message: "there is no parameter $1".to_string(),
+            detail: None,
+            hint: None,
+            statement: Some(Statement {
+                line_number: "2".to_string(),
+                text: statement.to_string(),
+            }),
+            query: None,
+            sql_state: Some("42P02".to_string()),
+        };
+        let categories: Vec<_> = ["EXECUTE", "FOR over EXECUTE statement", "RETURN QUERY"]
+            .into_iter()
+            .map(|statement| issue(statement).rule().map(|category| category.name()))
+            .collect();
+        assert_eq!(
+            categories,
+            [
+                Some("lint/noUndefinedExecuteParameters"),
+                Some("lint/noUndefinedExecuteParameters"),
+                None
+            ]
+        );
     }
 
     /// plpgsql_check reports a problem of a default on the line of its block's `BEGIN`, with the
