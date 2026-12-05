@@ -344,6 +344,32 @@ impl<'a> PlpgsqlBody<'a> {
         )))
     }
 
+    /// The labels of the blocks and loops of the body, `<<name>>` ([`opt_block_label`]), in
+    /// source order: each name as PL/pgSQL reads it, and where it is in the statement. A word
+    /// between `<<` and `>>` in an expression, shifted both ways, reads as a label too.
+    ///
+    /// Takes O(body).
+    ///
+    /// [`opt_block_label`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2448
+    pub fn labels(&self) -> Vec<(String, TextRange)> {
+        let is_operator = |index: usize, operator: &str| {
+            self.tokens
+                .get(index)
+                .is_some_and(|token| token.kind == Token::Op)
+                && self.text(index) == operator
+        };
+        (1..self.tokens.len())
+            .filter(|&i| is_operator(i - 1, "<<") && self.is_word(i) && is_operator(i + 1, ">>"))
+            .filter_map(|i| {
+                let token = self.tokens.get(i)?;
+                Some((
+                    Identifier::new(self.text(i)).name(),
+                    self.to_statement(token.range),
+                ))
+            })
+            .collect()
+    }
+
     /// Where the statements, expressions and variables of `function`, the parse tree of this
     /// body, are in the statement. Each expression is searched for after the one before it, from
     /// the line of its statement, so that the same text twice on a line is told apart.
@@ -1225,6 +1251,30 @@ end'";
         let sql =
             "create function f() returns int language plpgsql as $body$ begin return 1; end $body$";
         assert_eq!(expressions(sql), [("SELECT 1".into(), "1".into())]);
+    }
+
+    #[test]
+    fn finds_labels() {
+        let sql = r#"do $$ <<"Outer">>
+declare x int;
+begin
+  <<inner>>loop exit inner; end loop;
+  << "User" >> for i in 1..2 loop null; end loop;
+end $$"#;
+        let (body, _) = parse(sql);
+        let labels: Vec<_> = body
+            .labels()
+            .into_iter()
+            .map(|(name, range)| (name, &sql[range]))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                ("Outer".to_string(), r#""Outer""#),
+                ("inner".to_string(), "inner"),
+                ("User".to_string(), r#""User""#),
+            ]
+        );
     }
 
     #[test]

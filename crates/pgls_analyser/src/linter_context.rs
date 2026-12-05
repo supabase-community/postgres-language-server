@@ -1,8 +1,10 @@
-use std::cell::OnceCell;
+use std::{cell::OnceCell, sync::Arc};
 
 use pgls_analyse::{GroupCategory, RuleCategory, RuleGroup, RuleMetadata};
 use pgls_catalog::{Catalog, Session};
-use pgls_resolve::{Finding, FunctionContext, QueryOutput, Resolution, SearchPathLookup};
+use pgls_resolve::{
+    Finding, FunctionContext, PlpgsqlNames, QueryOutput, Resolution, SearchPathLookup,
+};
 
 use pgls_query::protobuf::{PLpgSqlExpr, PLpgSqlFunction, RangeVar, ScanToken, Token};
 use pgls_query_ext::plpgsql_body::{PlpgsqlBody, PlpgsqlLocations};
@@ -213,7 +215,7 @@ impl<'a> StatementContext<'a> {
             body: OnceCell::new(),
             locations: OnceCell::new(),
             flow: OnceCell::new(),
-            expressions: OnceCell::new(),
+            names: OnceCell::new(),
         });
         self
     }
@@ -272,8 +274,11 @@ pub struct PlpgsqlFunctionContext<'a> {
     body: OnceCell<Option<PlpgsqlBody<'a>>>,
     locations: OnceCell<Option<PlpgsqlLocations<'a>>>,
     flow: OnceCell<PlpgsqlFlow>,
-    expressions: OnceCell<Vec<(&'a PLpgSqlExpr, FunctionContext)>>,
+    names: OnceCell<Option<PlpgsqlNamesAndScopes<'a>>>,
 }
+
+/// The names of a function and the scope of each of its expressions, see [`PlpgsqlNames::of`].
+type PlpgsqlNamesAndScopes<'a> = (Arc<PlpgsqlNames>, Vec<(&'a PLpgSqlExpr, FunctionContext)>);
 
 impl<'a> PlpgsqlFunctionContext<'a> {
     /// libpg_query's parse tree of the function, see [`pgls_query::parse_plpgsql`].
@@ -319,8 +324,22 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     ///
     /// Cost: one walk over the statements and a scan of the body, once.
     pub fn expressions(&self) -> &[(&'a PLpgSqlExpr, FunctionContext)] {
-        self.expressions.get_or_init(|| {
-            FunctionContext::plpgsql(&self.stmt.root, self.function).unwrap_or_default()
-        })
+        self.names_and_scopes()
+            .map(|(_, expressions)| expressions.as_slice())
+            .unwrap_or_default()
+    }
+
+    /// The names that the function declares: its variables in their blocks, see
+    /// [`PlpgsqlNames::declarations`]. `None` if a parameter of the function can't be read.
+    ///
+    /// Cost: shared with [`Self::expressions`].
+    pub fn names(&self) -> Option<&PlpgsqlNames> {
+        self.names_and_scopes().map(|(names, _)| names.as_ref())
+    }
+
+    fn names_and_scopes(&self) -> Option<&PlpgsqlNamesAndScopes<'a>> {
+        self.names
+            .get_or_init(|| PlpgsqlNames::of(&self.stmt.root, self.function))
+            .as_ref()
     }
 }

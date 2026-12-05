@@ -111,6 +111,12 @@ pub type LockTimeoutWarning =
 pub type MissingFromClauseEntry = < lint :: typecheck :: missing_from_clause_entry :: MissingFromClauseEntry as crate :: LinterRule > :: Options ;
 pub type MultipleAlterTable =
     <lint::safety::multiple_alter_table::MultipleAlterTable as crate::LinterRule>::Options;
+pub type NoReservedKeywordNames =
+    <lint::style::no_reserved_keyword_names::NoReservedKeywordNames as crate::LinterRule>::Options;
+pub type NoShadowedParameters =
+    <lint::style::no_shadowed_parameters::NoShadowedParameters as crate::LinterRule>::Options;
+pub type NoShadowedVariables =
+    <lint::style::no_shadowed_variables::NoShadowedVariables as crate::LinterRule>::Options;
 pub type NoUnreachableCode =
     <lint::correctness::no_unreachable_code::NoUnreachableCode as crate::LinterRule>::Options;
 pub type OperatorTypeMismatch =
