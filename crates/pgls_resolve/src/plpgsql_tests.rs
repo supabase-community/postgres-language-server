@@ -373,6 +373,42 @@ fn labels_qualify_variables() {
 }
 
 #[test]
+fn loop_labels_qualify_loop_variables() {
+    // The label of an integer `FOR` names the block of its variable, like that of a block
+    // ([`opt_loop_label`]).
+    //
+    // [`opt_loop_label`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2460
+    let body = Body::new(
+        "create function f() returns int8 language plpgsql as $$
+        <<top>>
+        declare total int8 := 0;
+        begin
+          <<lbl>>
+          for i in 1..3 loop
+            total := top.total + lbl.i;
+          end loop;
+          -- `RETURN` of a variable alone has no expression.
+          return total;
+        end $$",
+    );
+    body.assert_valid();
+    let references: Vec<_> = body
+        .references()
+        .into_iter()
+        .map(|(_, names)| names)
+        .collect();
+    assert_eq!(
+        references,
+        [
+            vec![],
+            vec![],
+            vec![],
+            vec!["total".to_owned(), "i".to_owned()]
+        ]
+    );
+}
+
+#[test]
 fn aliases_are_unknown() {
     Body::new(
         "create function f(int8) returns int8 language plpgsql as $$
