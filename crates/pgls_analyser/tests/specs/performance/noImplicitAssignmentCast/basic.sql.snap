@@ -1,0 +1,101 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- Values that PL/pgSQL converts to the type of their variable each time they are assigned.
+-- catalog: builtin
+create function performance_casts(n int, flag boolean) returns int language plpgsql as $$
+declare
+  -- expect_lint/noImplicitAssignmentCast
+  total numeric := n;
+  c int;
+  b boolean;
+begin
+  -- expect_lint/noImplicitAssignmentCast
+  total := n * 2;
+  begin
+    -- expect_lint/noImplicitAssignmentCast
+    select count(*) into c from pg_class;
+  exception when others then
+    -- expect_lint/noImplicitAssignmentCast
+    b := n;
+  end;
+  -- expect_lint/noImplicitAssignmentCast
+  for c in select count(*) from pg_class loop
+    null;
+  end loop;
+  return c;
+end
+$$;
+
+do $$
+declare
+  t timestamp;
+begin
+  -- expect_lint/noImplicitAssignmentCast
+  t := now();
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noImplicitAssignmentCast ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable total is of type numeric but the value is of type integer.
+  
+  i PL/pgSQL casts the value from integer to numeric each time.
+  
+  i Give the variable the type of the value, or compute the value in the type of the variable.
+  
+
+
+lint/noImplicitAssignmentCast ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable total is of type numeric but the value is of type integer.
+  
+  i PL/pgSQL casts the value from integer to numeric each time.
+  
+  i Give the variable the type of the value, or compute the value in the type of the variable.
+  
+
+
+lint/noImplicitAssignmentCast ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable b is of type boolean but the value is of type integer.
+  
+  i There is no assignment cast from integer to boolean, so PL/pgSQL converts the value through its text each time.
+  
+  i Give the variable the type of the value, or compute the value in the type of the variable.
+  
+
+
+lint/noImplicitAssignmentCast ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable c is of type integer but the value is of type bigint.
+  
+  i PL/pgSQL casts the value from bigint to integer each time.
+  
+  i Give the variable the type of the value, or compute the value in the type of the variable.
+  
+
+
+lint/noImplicitAssignmentCast ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable c is of type integer but the value is of type bigint.
+  
+  i PL/pgSQL casts the value from bigint to integer each time.
+  
+  i Give the variable the type of the value, or compute the value in the type of the variable.
+  
+
+
+lint/noImplicitAssignmentCast ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable t is of type timestamp without time zone but the value is of type timestamp with time zone.
+  
+  i PL/pgSQL casts the value from timestamp with time zone to timestamp without time zone each time.
+  
+  i Give the variable the type of the value, or compute the value in the type of the variable.

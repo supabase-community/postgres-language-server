@@ -12,6 +12,8 @@
 
 use std::sync::Arc;
 
+use pgls_catalog::typing::Type;
+use pgls_catalog::{Catalog, TypeKind};
 use pgls_query::protobuf::{
     CreateFunctionStmt, KeywordKind, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlPromiseType,
     PLpgSqlResolveOption, PLpgSqlStmt, PLpgSqlTrigtype, PLpgSqlTypeType, PLpgSqlVar, Token,
@@ -74,6 +76,17 @@ impl PlpgsqlVariable {
             dno,
             type_name,
         }
+    }
+
+    /// The variable's type, if it is certain, see [`Self::type_name`].
+    pub fn type_in(&self, catalog: &Catalog, search_path: &[String]) -> Option<Type> {
+        let info = catalog
+            .type_(Some("pg_catalog"), self.type_name.as_deref()?, search_path)
+            .found()?;
+        if info.kind == Some(TypeKind::Pseudo) {
+            return None;
+        }
+        info.id.map(Type::Named)
     }
 }
 
@@ -202,21 +215,7 @@ impl FunctionContext {
         stmt: &NodeEnum,
         function: &'f PLpgSqlFunction,
     ) -> Option<Vec<(&'f PLpgSqlExpr, FunctionContext)>> {
-        let (function_name, params) = match stmt {
-            NodeEnum::CreateFunctionStmt(n) => {
-                let params = n
-                    .parameters
-                    .iter()
-                    .map(|param| match &param.node {
-                        Some(NodeEnum::FunctionParameter(param)) => FunctionParam::of(param),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                (Self::name_of(n)?, params)
-            }
-            NodeEnum::DoStmt(_) => (DO_BLOCK_LABEL.to_owned(), Vec::new()),
-            _ => return None,
-        };
+        let (function_name, params) = Self::plpgsql_signature(stmt)?;
         let (names, scopes) =
             PlpgsqlNamesBuilder::build(function, &function_name, params.len(), stmt.string_body());
         let names = Arc::new(names);
@@ -265,6 +264,56 @@ impl FunctionContext {
             .into_iter()
             .map(|(expr, embedded)| (embedded, contexts.remove(&std::ptr::from_ref(expr))))
             .collect()
+    }
+
+    /// The type of each datum of the PL/pgSQL function `function`, compiled from `stmt` (its
+    /// `CREATE FUNCTION`, `CREATE PROCEDURE` or `DO`), by `dno`: of its parameters, and of the
+    /// variables whose type is certain, see [`PlpgsqlVariable::type_name`]. `None` for the
+    /// others, like records and rows. Empty if `stmt` is none of these or a parameter can't be
+    /// read.
+    ///
+    /// Cost: a type lookup per parameter and variable.
+    pub fn plpgsql_datum_types(
+        stmt: &NodeEnum,
+        function: &PLpgSqlFunction,
+        catalog: &Catalog,
+        search_path: &[String],
+    ) -> Vec<Option<Type>> {
+        let Some((_, params)) = Self::plpgsql_signature(stmt) else {
+            return Vec::new();
+        };
+        function
+            .datums
+            .iter()
+            .enumerate()
+            .map(|(dno, datum)| match (params.get(dno), &datum.node) {
+                // The parameters are the first datums.
+                (Some(param), _) => param.type_in(catalog, search_path),
+                (None, Some(Datum::Var(var))) => {
+                    PlpgsqlVariable::of_var(dno, var).type_in(catalog, search_path)
+                }
+                (None, _) => None,
+            })
+            .collect()
+    }
+
+    /// The name and the parameters of the function that `stmt` creates, or of a `DO` block.
+    fn plpgsql_signature(stmt: &NodeEnum) -> Option<(String, Vec<FunctionParam>)> {
+        match stmt {
+            NodeEnum::CreateFunctionStmt(n) => {
+                let params = n
+                    .parameters
+                    .iter()
+                    .map(|param| match &param.node {
+                        Some(NodeEnum::FunctionParameter(param)) => FunctionParam::of(param),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some((Self::name_of(n)?, params))
+            }
+            NodeEnum::DoStmt(_) => Some((DO_BLOCK_LABEL.to_owned(), Vec::new())),
+            _ => None,
+        }
     }
 
     fn name_of(n: &CreateFunctionStmt) -> Option<String> {

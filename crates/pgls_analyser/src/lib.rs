@@ -21,7 +21,10 @@ mod registry;
 mod transaction_block;
 
 // Re-export linter-specific types
-pub use linter_context::{FileKind, LinterRuleContext, PlpgsqlFunctionContext, StatementContext};
+pub use linter_context::{
+    FileKind, LinterRuleContext, PlpgsqlAssignment, PlpgsqlFunctionContext, PlpgsqlRowTarget,
+    ResolvedExpression, StatementContext,
+};
 pub use linter_options::{LinterOptions, LinterRules, RuleOptions};
 pub use linter_registry::{
     LinterRegistryRuleParams, LinterRuleRegistry, LinterRuleRegistryBuilder,
@@ -223,9 +226,7 @@ impl<'a> Analyser<'a> {
             })
             .collect();
         let collect_lookups = rules.iter().any(|rule| rule.reads_lookups);
-        let function_rules = rules
-            .iter()
-            .any(|rule| rule.scope == RuleScope::PlpgsqlFunction);
+        let function_rules = rules.iter().any(|rule| rule.scope != RuleScope::Statement);
         if self.rule_timings {
             result.rule_timings = rules
                 .iter()
