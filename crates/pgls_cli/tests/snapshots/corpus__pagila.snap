@@ -17,8 +17,11 @@ check:
   lint/preferTimestamptz: 2
   lint/requireColumnQualifier: 13
   lint/requireFunctionSchema: 177
+  lint/requireFunctionSearchPath: 9
   lint/requireOperatorSchema: 102
+  lint/requireOperatorSchema: 101
   lint/requireRelationSchema: 18
+  lint/requireRelationSchema: 17
   lint/requireTableSchema: 5
   lint/requireTypeSchema: 176
   lint/runningStatementWhileHoldingAccessExclusive: 353
@@ -34,3 +37,5 @@ crashes: 0
 format round-trip: 0
 splitter vs parser: 0
 lexer vs scanner: 0
+plpgsql: 5 parsed, 0 failed without a catalog
+plpgsql failed: 0

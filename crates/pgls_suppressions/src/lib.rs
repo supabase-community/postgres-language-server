@@ -4,6 +4,7 @@ pub mod suppression;
 use std::ops::Range;
 
 use pgls_analyse::RuleFilter;
+use pgls_analyser::PlpgsqlCheckScope;
 use pgls_diagnostics::{Category, Diagnostic, Location, MessageAndDescription};
 use pgls_text_size::{TextRange, TextSize};
 
@@ -45,6 +46,9 @@ pub struct Suppressions {
     pub diagnostics: Vec<SuppressionDiagnostic>,
     /// The ranges of the top-level statements, in file order.
     statements: Vec<TextRange>,
+    /// Where the pragmas and in-comment options of plpgsql_check turn the rules that port its
+    /// checks off, sorted by start and, for the same start, the outer one first.
+    plpgsql_check_scopes: Vec<PlpgsqlCheckScope>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,10 +80,41 @@ impl Suppressions {
         self
     }
 
+    /// Adds the scopes where the pragmas and in-comment options of plpgsql_check turn checks off,
+    /// which the analyser found in the file's PL/pgSQL functions, see [`PlpgsqlCheckScope`]. A
+    /// lint diagnostic in such a scope is suppressed if the switches of the innermost scope that
+    /// contains it turn off its rule. They are not suppression comments: they are never unused,
+    /// and naming a disabled rule is no error.
+    pub fn with_plpgsql_check_scopes(mut self, scopes: &[PlpgsqlCheckScope]) -> Self {
+        self.plpgsql_check_scopes = scopes.to_vec();
+        self.plpgsql_check_scopes.sort_unstable_by_key(|scope| {
+            (scope.range.start(), std::cmp::Reverse(scope.range.end()))
+        });
+        self
+    }
+
     fn is_empty(&self) -> bool {
         self.file_suppressions.is_empty()
             && self.line_suppressions.is_empty()
             && self.range_suppressions.is_empty()
+            && self.plpgsql_check_scopes.is_empty()
+    }
+
+    /// The innermost scope of plpgsql_check's switches that contains `span`. The scopes of a
+    /// function nest, so it is the one with the greatest start among those that contain it.
+    ///
+    /// Cost: O(log S) to find the scopes that start before `span`, and a backward scan of them,
+    /// for S scopes in the file.
+    fn plpgsql_check_scope(&self, span: TextRange) -> Option<&PlpgsqlCheckScope> {
+        let before = self
+            .plpgsql_check_scopes
+            .partition_point(|scope| scope.range.start() <= span.start());
+        self.plpgsql_check_scopes
+            .get(..before)
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .find(|scope| scope.range.contains_range(span))
     }
 
     /// Some diagnostics can be turned off via the configuration.
@@ -164,14 +199,21 @@ impl Suppressions {
         }
     }
 
-    /// O(log L) for L line suppressions, plus the suppressions near the diagnostic and the range
-    /// suppressions. Without any suppression, it returns at once.
+    /// O(log L) for L line suppressions, plus the suppressions near the diagnostic, the range
+    /// suppressions and the scopes of plpgsql_check's switches. Without any suppression, it
+    /// returns at once.
     pub fn is_suppressed<D: Diagnostic>(&self, diagnostic: &D) -> bool {
         if self.is_empty() {
             return false;
         }
 
         let span = diagnostic.location().span;
+        if let Some(scope) = span.and_then(|span| self.plpgsql_check_scope(span))
+            && RuleSpecifier::of(diagnostic)
+                .is_some_and(|specifier| specifier.is_turned_off_by(&scope.switches))
+        {
+            return true;
+        }
         let mut candidates = self
             .file_suppressions
             .iter()
@@ -499,5 +541,45 @@ mod tests {
                 message: MessageAndDescription::from("This suppression has no effect.".to_string())
             }
         );
+    }
+
+    #[derive(Clone, Debug, Diagnostic)]
+    #[diagnostic(category = "lint/noUnreachableCode", severity = Warning)]
+    struct UnreachableDiagnostic {
+        #[location(span)]
+        span: TextRange,
+    }
+
+    #[test]
+    fn the_innermost_plpgsql_check_scope_decides() {
+        use pgls_analyse::PlpgsqlCheckSwitches;
+        use pgls_analyser::PlpgsqlCheckScope;
+
+        let mut extra_off = PlpgsqlCheckSwitches::default();
+        extra_off.apply_pragma("disable:extra_warnings");
+        let mut check_off = PlpgsqlCheckSwitches::default();
+        check_off.apply_pragma("disable:check");
+        let scope = |start: u32, end: u32, switches| PlpgsqlCheckScope {
+            range: TextRange::new(start.into(), end.into()),
+            switches,
+        };
+        // An inner scope turns the checks on again, the scope of another function turns all off.
+        let suppressions = super::Suppressions::default().with_plpgsql_check_scopes(&[
+            scope(200, 300, check_off),
+            scope(20, 50, PlpgsqlCheckSwitches::default()),
+            scope(0, 100, extra_off),
+        ]);
+        let suppressed = |start: u32, end: u32| {
+            suppressions.is_suppressed(&UnreachableDiagnostic {
+                span: TextRange::new(start.into(), end.into()),
+            })
+        };
+        assert!(suppressed(10, 15));
+        assert!(!suppressed(30, 35));
+        assert!(suppressed(60, 65));
+        // Across the start of the inner scope, only the outer one contains it.
+        assert!(suppressed(15, 30));
+        assert!(!suppressed(150, 160));
+        assert!(suppressed(250, 260));
     }
 }
