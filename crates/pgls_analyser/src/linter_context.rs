@@ -1020,9 +1020,11 @@ impl<'a> PlpgsqlFunctionContext<'a> {
         if !every_row {
             return None;
         }
-        let mut relations = tables
-            .iter()
-            .map(|(schema, name)| catalog.relation(schema.as_deref(), name, search_path).found());
+        let mut relations = tables.iter().map(|(schema, name)| {
+            catalog
+                .relation(schema.as_deref(), name, search_path)
+                .found()
+        });
         let first = relations.next()??;
         let one_table = relations.all(|relation| {
             relation.is_some_and(|relation| {
