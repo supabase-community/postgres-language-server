@@ -22,6 +22,7 @@ pgls_pretty_print = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion.workspace     = true
+insta.workspace         = true
 ntest                   = "0.9.3"
 pgls_statement_splitter = { workspace = true, features = ["testing"] }
 

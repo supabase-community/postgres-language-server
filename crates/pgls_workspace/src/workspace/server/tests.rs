@@ -41,8 +41,10 @@ use crate::{
     },
     features::diagnostics::{DatabaseChecks, PullDatabaseDiagnosticsParams},
     features::format::PullFileFormattingParams,
+    features::goto_definition::GoToDefinitionParams,
     features::inlay_hints::{InlayHint, InlayHintKind, PullInlayHintsParams},
     features::on_hover::OnHoverParams,
+    features::references::FindReferencesParams,
     features::semantic_tokens::{PullSemanticTokensParams, SemanticTokenKind},
     settings::FilesSettings,
     workspace::{
@@ -2741,6 +2743,63 @@ async fn test_format_keeps_sql_function_body_intact() {
     );
 }
 
+#[tokio::test]
+async fn plpgsql_bodies_are_formatted() {
+    let content = "create function f(a int) returns int language plpgsql as $$\nbegin\nif a>0 then return a*2; end if;\nreturn 0;\nend $$;\ndo $$ begin perform f(1); end $$;\n";
+
+    assert_eq!(
+        format_content(content),
+        "create function f(a int)\nreturns int\nlanguage plpgsql\nas $$\nbegin\n  if a > 0 then\n    return a * 2;\n  end if;\n  return 0;\nend;\n$$;\ndo $$\nbegin\n  perform f(1);\nend;\n$$;\n"
+    );
+}
+
+#[tokio::test]
+async fn a_plpgsql_body_with_a_comment_is_left_as_written() {
+    let content = "create function f() returns int language plpgsql as $$\nbegin\n  -- the answer\n  return 42;\nend $$;\n";
+
+    assert!(
+        format_content(content).contains("$$\nbegin\n  -- the answer\n  return 42;\nend $$"),
+        "{}",
+        format_content(content)
+    );
+}
+
+#[tokio::test]
+async fn skip_fn_bodies_leaves_plpgsql_bodies_as_written() {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        format: Some(PartialFormatConfiguration {
+            enabled: Some(true),
+            skip_fn_bodies: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("test.sql");
+    let content = "do $$ begin perform f(1); end $$;\n";
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+
+    let formatted = workspace
+        .pull_file_formatting(PullFileFormattingParams {
+            project_key,
+            path,
+            range: None,
+        })
+        .expect("Unable to pull formatting")
+        .formatted;
+
+    assert_eq!(formatted, "do $$ begin perform f(1); end $$;\n");
+}
+
 fn format_content(content: &str) -> String {
     let mut conf = PartialConfiguration::init();
     conf.merge_with(PartialConfiguration {
@@ -2982,13 +3041,14 @@ async fn test_format_keeps_statements_on_one_line_apart() {
 }
 
 #[tokio::test]
-async fn test_format_keeps_plpgsql_body() {
+async fn test_format_formats_plpgsql_body() {
     let content = "CREATE FUNCTION f() RETURNS boolean LANGUAGE plpgsql AS $$\nBEGIN\n  RETURN true;\nEND\n$$;";
     let formatted = format_content(content);
     assert_eq!(
         formatted,
-        "create function f()\nreturns boolean\nlanguage plpgsql\nas $$\nBEGIN\n  RETURN true;\nEND\n$$;"
+        "create function f()\nreturns boolean\nlanguage plpgsql\nas $$\nbegin\n  return true;\nend;\n$$;"
     );
+    assert_eq!(format_content(&formatted), formatted);
 }
 
 #[tokio::test]
@@ -3437,6 +3497,279 @@ async fn completions_offer_the_parameters_of_a_sql_function_in_its_body(test_db:
             })
             .expect("Unable to close test file");
     }
+}
+
+#[pgls_test_utils::db_test]
+async fn completions_offer_the_variables_in_scope_in_a_plpgsql_body(test_db: PgPool) {
+    test_db
+        .execute("create table plpgsql_users (id int primary key, name text);")
+        .await
+        .expect("setup sql failed");
+
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("test.sql");
+
+    // The parameters and variables offered at the `|` in the body, as `label: detail`, each
+    // checked to replace what is typed before the cursor.
+    let names = |body: &str| {
+        let content = format!(
+            "select 1;\ncreate function f(user_id int) returns int language plpgsql as $$\ndeclare\n  total int := 0;\n  user_name text;\nbegin\n{body}\n  return total;\nend $$;"
+        );
+        let at = content.find('|').expect("a cursor");
+        let content = content.replace('|', "");
+        workspace
+            .open_file(OpenFileParams {
+                project_key,
+                path: path.clone(),
+                content: content.clone(),
+                version: 1,
+            })
+            .expect("Unable to open test file");
+        let position = TextSize::new(u32::try_from(at).unwrap());
+        let completions = workspace
+            .get_completions(crate::features::completions::GetCompletionsParams {
+                project_key,
+                path: path.clone(),
+                position,
+            })
+            .expect("Unable to request completions");
+        workspace
+            .close_file(crate::workspace::CloseFileParams {
+                project_key,
+                path: path.clone(),
+            })
+            .expect("Unable to close test file");
+        let typed = content[..at]
+            .rfind(|c: char| !c.is_alphanumeric() && c != '_')
+            .map_or(0, |start| start + 1);
+        completions
+            .items
+            .into_iter()
+            .filter(|item| {
+                matches!(
+                    item.kind,
+                    pgls_completions::CompletionItemKind::Parameter
+                        | pgls_completions::CompletionItemKind::Variable
+                )
+            })
+            .map(|item| {
+                let edit = item.completion_text.expect("a text edit");
+                assert_eq!(
+                    edit.range,
+                    TextRange::new(TextSize::new(u32::try_from(typed).unwrap()), position),
+                    "{body}"
+                );
+                format!("{}: {}", item.label, item.detail.unwrap_or_default())
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // The condition of an `IF`.
+    assert_eq!(
+        names("  if tot| > 0 then\n    total := 1;\n  end if;"),
+        ["total: int4"]
+    );
+    // The body of a loop, and its variable.
+    assert_eq!(
+        names("  for counter in 1..10 loop\n    total := total + coun|;\n  end loop;"),
+        ["counter: int4"]
+    );
+    // An assignment.
+    assert_eq!(
+        names("  total := us|;"),
+        ["user_id: int4", "user_name: text"]
+    );
+    // A SQL statement, whose `INTO` target PL/pgSQL blanks.
+    assert_eq!(
+        names("  select count(*) into total from plpgsql_users where id = user_i|;"),
+        ["user_id: int4"]
+    );
+    // An exception handler sees `SQLSTATE` and `SQLERRM`.
+    assert_eq!(
+        names("  total := 1;\nexception when others then\n  raise notice '%', sqlerr|;"),
+        ["sqlerrm: text"]
+    );
+    // A nested block's variable hides the parameter, and is out of scope after the block.
+    assert_eq!(
+        names("  declare user_id text; begin\n    user_name := user_i|;\n  end;"),
+        ["user_id: text"]
+    );
+    assert_eq!(
+        names("  declare inner_count int; begin null; end;\n  total := inner_c|;"),
+        Vec::<String>::new()
+    );
+    // With nothing typed after the `:=` or `PERFORM` yet, which PL/pgSQL compiles.
+    for body in ["  total := |;", "  perform |;"] {
+        let offered = names(body);
+        for name in ["total: int4", "user_id: int4", "user_name: text"] {
+            assert!(
+                offered.iter().any(|item| item == name),
+                "{body}: {offered:?}"
+            );
+        }
+    }
+    // Between statements, nothing.
+    assert_eq!(
+        names("  total := 1;\n  |\n  total := 2;"),
+        Vec::<String>::new()
+    );
+
+    // In a body that doesn't compile yet, the statement at the cursor is read from its text, and
+    // the declared variables have their type as written.
+    assert_eq!(
+        names("  select count(*) into total from plpgsql_users where id = user_i|"),
+        ["user_id: int4"]
+    );
+    assert_eq!(
+        names("  total := us|"),
+        ["user_id: int4", "user_name: text"]
+    );
+    assert_eq!(names("  if user_n| then"), ["user_name: text"]);
+    // With nothing typed yet after an operator or an assignment. libpg_query compiles an
+    // assignment without a value, so the next statement keeps this body from compiling.
+    for body in [
+        "  if total > | then",
+        "  total := |\n  perform 1;",
+        "  if | then",
+        "  if |; then",
+        "  return |;",
+    ] {
+        let offered = names(body);
+        for name in ["total: int", "user_id: int4", "user_name: text"] {
+            assert!(
+                offered.iter().any(|item| item == name),
+                "{body}: {offered:?}"
+            );
+        }
+    }
+    assert_eq!(
+        names("  declare user_id text; begin\n    user_name := user_i|\n  end;"),
+        ["user_id: text"]
+    );
+    assert_eq!(
+        names("  select ';' /* ; end */ from plpgsql_users where name = user_n|"),
+        ["user_name: text"]
+    );
+}
+
+/// A completion in a PL/pgSQL body costs O(statement at the cursor + variables in scope) on top of
+/// a completion in any statement: the names in scope are kept with the embedded statement, and
+/// finding the body around the cursor scans its function. A file of 2,200 PL/pgSQL functions has
+/// about 20,000 statements and expressions; in a release build, the first completion in its last
+/// function takes 1.5 s, most of it parsing and walking the file before the statement, and the
+/// next ones 63 ms.
+///
+/// In a body that doesn't compile, a completion also scans the body and parses the statement at
+/// the cursor with tree-sitter, O(body), each time: nothing is cached.
+#[pgls_test_utils::db_test]
+async fn completions_in_a_plpgsql_body_of_a_large_file(test_db: PgPool) {
+    test_db
+        .execute("create table plpgsql_timing (id int);")
+        .await
+        .expect("setup sql failed");
+
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("test.sql");
+
+    let functions = 2_200;
+    let content = (0..functions)
+        .map(|i| {
+            format!(
+                "create function f{i}(a int) returns int language plpgsql as $$
+declare
+  b int := a + {i};
+begin
+  insert into plpgsql_timing values (a);
+  if b > 0 then
+    b := b + 1;
+  end if;
+  for i in 1..b loop b := b - i; end loop;
+  return b;
+end $$;\n"
+            )
+        })
+        .collect::<String>();
+    let condition = content.rfind("b > 0").unwrap();
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.clone(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+
+    let complete = |position: usize| {
+        let start = Instant::now();
+        let completions = workspace
+            .get_completions(crate::features::completions::GetCompletionsParams {
+                project_key,
+                path: path.clone(),
+                position: TextSize::new(u32::try_from(position).unwrap()),
+            })
+            .expect("Unable to request completions");
+        let elapsed = start.elapsed();
+        assert!(
+            completions.items.iter().any(|item| item.label == "b"
+                && item.kind == pgls_completions::CompletionItemKind::Variable),
+            "{:?}",
+            completions.items
+        );
+        elapsed
+    };
+    let first = complete(condition + 1);
+    let next = complete(condition + 1);
+    eprintln!("first completion: {first:?}, next: {next:?}");
+    assert!(first < Duration::from_secs(60), "{first:?}");
+    assert!(next < Duration::from_secs(5), "{next:?}");
+
+    // The last function's condition is being typed, so its body doesn't compile.
+    let typed = "b > ".len();
+    let mut content = content;
+    content.replace_range(condition + typed..condition + typed + 1, "");
+    workspace
+        .change_file(crate::workspace::ChangeFileParams {
+            project_key,
+            path: path.clone(),
+            version: 2,
+            content,
+        })
+        .expect("Unable to change test file");
+    let first = complete(condition + typed);
+    let next = complete(condition + typed);
+    eprintln!("in a body that doesn't compile, first: {first:?}, next: {next:?}");
+    assert!(first < Duration::from_secs(60), "{first:?}");
+    assert!(next < Duration::from_secs(5), "{next:?}");
 }
 
 #[pgls_test_utils::db_test]
@@ -5489,6 +5822,99 @@ async fn hover_follows_the_ddl_before_the_statement(test_db: PgPool) {
     let content = format!("create table hover_file_items (id int, name text);\n{statements}");
     let block = hover(&content, 2, "hover_file_items;");
     assert!(block.contains("- name: text"), "{block}");
+}
+
+/// Hover and semantic tokens know the parameters and variables of a PL/pgSQL function: where its
+/// statements use them, and where it declares them.
+#[pgls_test_utils::db_test]
+async fn hover_and_semantic_tokens_of_plpgsql_variables(test_db: PgPool) {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+
+    let path = PgLSPath::new("test.sql");
+    let content = "create function hover_totals(customer int) returns int language plpgsql as $$
+declare
+  total int := 0;
+begin
+  for i in 1..customer loop
+    total := total + i;
+  end loop;
+  return total;
+end $$;
+";
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    let hover = |needle: &str| {
+        let offset = content.find(needle).expect("needle in content");
+        let blocks = workspace
+            .on_hover(OnHoverParams {
+                project_key,
+                path: path.clone(),
+                position: u32::try_from(offset).unwrap().into(),
+            })
+            .expect("Unable to hover")
+            .markdown_blocks;
+        assert_eq!(blocks.len(), 1, "{needle}: {blocks:?}");
+        blocks.into_iter().next().unwrap()
+    };
+
+    // A variable in a statement of the body, and where it is declared, with its type as written.
+    for needle in ["total + i", "total int"] {
+        let block = hover(needle);
+        assert!(block.contains("`total`"), "{block}");
+        assert!(block.contains("int - variable"), "{block}");
+        assert!(block.contains("line 3 of function hover_totals"), "{block}");
+    }
+    let block = hover("i;\n");
+    assert!(block.contains("int4 - loop variable"), "{block}");
+    let block = hover("customer loop");
+    assert!(block.contains("int4 - parameter"), "{block}");
+    assert!(block.contains("$1 of function hover_totals"), "{block}");
+
+    let tokens = workspace
+        .pull_semantic_tokens(PullSemanticTokensParams {
+            project_key,
+            path: path.clone(),
+            range: None,
+        })
+        .expect("Unable to pull semantic tokens")
+        .tokens
+        .into_iter()
+        .filter(|token| usize::from(token.range.start()) > content.find("$$").unwrap())
+        .map(|token| (&content[token.range], token.kind))
+        .collect::<Vec<_>>();
+    // Not the target of the assignment, nor the variable of `RETURN total`, which PL/pgSQL
+    // doesn't keep as an expression.
+    assert_eq!(
+        tokens,
+        vec![
+            ("total", SemanticTokenKind::Variable),
+            ("i", SemanticTokenKind::Variable),
+            ("customer", SemanticTokenKind::Parameter),
+            ("total", SemanticTokenKind::Variable),
+            ("i", SemanticTokenKind::Variable),
+        ]
+    );
 }
 
 /// Hover and code actions on a file with thousands of statements, on a thread with the 2 MiB
@@ -9274,4 +9700,279 @@ async fn test_pull_db_diagnostics_pglinter_not_installed(test_db: PgPool) {
         workspace.db_diagnostic_categories(project_key),
         ["pglinter/extensionNotInstalled"]
     );
+}
+
+/// A file open in a workspace connected to the test database, for go to definition and find
+/// references.
+struct NavigationFile {
+    workspace: WorkspaceServer,
+    project_key: ProjectKey,
+    path: PgLSPath,
+    content: String,
+}
+
+impl NavigationFile {
+    fn open(test_db: &PgPool, content: &str) -> Self {
+        let mut conf = PartialConfiguration::init();
+        conf.merge_with(PartialConfiguration {
+            db: Some(PartialDatabaseConfiguration {
+                database: Some(
+                    test_db
+                        .connect_options()
+                        .get_database()
+                        .unwrap()
+                        .to_string(),
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let (workspace, project_key) =
+            get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+        let file = Self {
+            workspace,
+            project_key,
+            path: PgLSPath::new("test.sql"),
+            content: content.to_owned(),
+        };
+        file.workspace
+            .open_file(OpenFileParams {
+                project_key,
+                path: file.path.clone(),
+                content: content.into(),
+                version: 1,
+            })
+            .expect("Unable to open test file");
+        file
+    }
+
+    /// The offset of the `n`th occurrence of `needle`, counted from 0.
+    fn at(&self, needle: &str, n: usize) -> TextSize {
+        let (offset, _) = self
+            .content
+            .match_indices(needle)
+            .nth(n)
+            .unwrap_or_else(|| panic!("no occurrence {n} of {needle:?}"));
+        TextSize::try_from(offset).unwrap()
+    }
+
+    /// Each range with the line it starts on, counted from 0, and its text.
+    fn texts(&self, ranges: impl IntoIterator<Item = TextRange>) -> Vec<(usize, &str)> {
+        ranges
+            .into_iter()
+            .map(|range| {
+                let line = self.content[..usize::from(range.start())]
+                    .matches('\n')
+                    .count();
+                (line, &self.content[range])
+            })
+            .collect()
+    }
+
+    fn definition(&self, position: TextSize) -> Vec<(usize, &str)> {
+        let result = self
+            .workspace
+            .go_to_definition(GoToDefinitionParams {
+                project_key: self.project_key,
+                path: self.path.clone(),
+                position,
+            })
+            .expect("Unable to go to the definition");
+        self.texts(result)
+    }
+
+    fn references(&self, position: TextSize, include_declaration: bool) -> Vec<(usize, &str)> {
+        let result = self
+            .workspace
+            .find_references(FindReferencesParams {
+                project_key: self.project_key,
+                path: self.path.clone(),
+                position,
+                include_declaration,
+            })
+            .expect("Unable to find references");
+        self.texts(result)
+    }
+}
+
+#[pgls_test_utils::db_test]
+async fn definition_and_references_of_plpgsql_parameters(test_db: PgPool) {
+    let file = NavigationFile::open(
+        &test_db,
+        "create function add(a int, \"B\" int) returns int language plpgsql as $$
+begin
+  return a + \"B\" + add.a + $1;
+end $$;
+",
+    );
+    // From a use, by name, qualified by the function's name and by number.
+    for position in [file.at("a +", 0), file.at("add.a", 0), file.at("$1", 0)] {
+        assert_eq!(file.definition(position), [(0, "a")]);
+    }
+    assert_eq!(file.definition(file.at("\"B\" +", 0)), [(0, "\"B\"")]);
+    // From the declaration.
+    assert_eq!(
+        file.references(file.at("a int", 0), true),
+        [(0, "a"), (2, "a"), (2, "add.a"), (2, "$1")]
+    );
+    assert_eq!(
+        file.references(file.at("a int", 0), false),
+        [(2, "a"), (2, "add.a"), (2, "$1")]
+    );
+}
+
+#[pgls_test_utils::db_test]
+async fn definition_and_references_of_plpgsql_variables(test_db: PgPool) {
+    let file = NavigationFile::open(
+        &test_db,
+        "create function f(n int) returns int language plpgsql as $$
+<<outer>>
+declare
+  total int := n;
+  step int default 2;
+begin
+  if total > step then
+    return total * step;
+  end if;
+  return outer.total;
+end $$;
+",
+    );
+    assert_eq!(file.definition(file.at("total >", 0)), [(3, "total")]);
+    assert_eq!(file.definition(file.at("step;", 0)), [(4, "step")]);
+    assert_eq!(file.definition(file.at("outer.total", 0)), [(3, "total")]);
+    assert_eq!(
+        file.references(file.at("total", 0), true),
+        [(3, "total"), (6, "total"), (7, "total"), (9, "outer.total")]
+    );
+    // The parameter in a variable's default.
+    assert_eq!(
+        file.definition(file.at(":= n", 0) + TextSize::from(3)),
+        [(0, "n")]
+    );
+}
+
+#[pgls_test_utils::db_test]
+async fn definition_and_references_of_shadowed_plpgsql_variables(test_db: PgPool) {
+    let file = NavigationFile::open(
+        &test_db,
+        "create function f() returns int language plpgsql as $$
+declare
+  x int := 1;
+begin
+  declare
+    x int := 2;
+  begin
+    return x;
+  end;
+  return x;
+end $$;
+",
+    );
+    assert_eq!(file.definition(file.at("x;", 0)), [(5, "x")]);
+    assert_eq!(file.definition(file.at("x;", 1)), [(2, "x")]);
+    assert_eq!(
+        file.references(file.at("x int", 1), true),
+        [(5, "x"), (7, "x")]
+    );
+    assert_eq!(
+        file.references(file.at("x int", 0), true),
+        [(2, "x"), (9, "x")]
+    );
+}
+
+#[pgls_test_utils::db_test]
+async fn definition_of_plpgsql_loop_variables(test_db: PgPool) {
+    let file = NavigationFile::open(
+        &test_db,
+        "create function f(n int) returns int language plpgsql as $$
+declare
+  total int := 0;
+begin
+  for i in 1..n loop
+    total := total + i;
+  end loop;
+  return total;
+end $$;
+",
+    );
+    assert_eq!(file.definition(file.at("i;", 0)), [(4, "i")]);
+    assert_eq!(
+        file.references(file.at("i in", 0), true),
+        [(4, "i"), (5, "i")]
+    );
+}
+
+/// The targets of assignments, `INTO`, query loops and `GET DIAGNOSTICS` are references too.
+#[pgls_test_utils::db_test]
+async fn references_of_plpgsql_variables_include_writes(test_db: PgPool) {
+    let file = NavigationFile::open(
+        &test_db,
+        "create table items (id int, price int);
+create function f(n int) returns int language plpgsql as $$
+<<blk>>
+declare
+  total int := 0;
+  r record;
+  c int;
+begin
+  total := n;
+  blk.total = total + 1;
+  select sum(price) into total from items;
+  execute 'select 1' into strict total;
+  for r in select * from items loop
+    r.price := 1;
+  end loop;
+  get diagnostics c = row_count;
+  return total;
+end $$;
+",
+    );
+    assert_eq!(
+        file.references(file.at("total int", 0), true),
+        [
+            (4, "total"),
+            (8, "total"),
+            (9, "blk.total"),
+            (9, "total"),
+            (10, "total"),
+            (11, "total"),
+            (16, "total"),
+        ]
+    );
+    // From a write.
+    assert_eq!(file.definition(file.at("total :=", 0)), [(4, "total")]);
+    assert_eq!(file.definition(file.at("blk.total", 0)), [(4, "total")]);
+    assert_eq!(file.definition(file.at("total from", 0)), [(4, "total")]);
+    // A record as a loop variable, and its field as a target.
+    assert_eq!(
+        file.references(file.at("r in", 0), true),
+        [(5, "r"), (12, "r"), (13, "r")]
+    );
+    assert_eq!(file.definition(file.at("c =", 0)), [(6, "c")]);
+}
+
+/// A name that is a column, not a variable, has no definition or references.
+#[pgls_test_utils::db_test]
+async fn columns_in_plpgsql_functions_have_no_definition(test_db: PgPool) {
+    let file = NavigationFile::open(
+        &test_db,
+        "create table items (id int, price int);
+create function f(n int) returns int language plpgsql as $$
+declare
+  total int;
+begin
+  select sum(price) into total from items where id = n;
+  return total;
+end $$;
+",
+    );
+    assert!(file.definition(file.at("price)", 0)).is_empty());
+    assert!(file.definition(file.at("id =", 0)).is_empty());
+    assert!(file.references(file.at("id =", 0), true).is_empty());
+    // The function's name and keywords aren't variables either.
+    assert!(file.definition(file.at("f(", 0)).is_empty());
+    assert!(file.definition(file.at("return", 0)).is_empty());
+    // The parameter in the same statement is.
+    assert_eq!(file.definition(file.at("n;", 0)), [(1, "n")]);
 }

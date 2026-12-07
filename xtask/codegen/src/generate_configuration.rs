@@ -351,8 +351,16 @@ const LINTER_GROUPS: &[(&str, &str)] = &[
         "Valid code that may be dangerous against a live database: locks, rewrites, or blocking.",
     ),
     (
+        "security",
+        "Code that can be exploited or that depends on an attacker-controlled search path. Not enabled by the recommended preset.",
+    ),
+    (
         "destructive",
         "Code that loses data or breaks existing clients.",
+    ),
+    (
+        "performance",
+        "Valid code that is slower than it needs to be. Not enabled by the recommended preset.",
     ),
     (
         "style",

@@ -1,13 +1,18 @@
 //! The splitter compared with Postgres' parser and grammar, for the corpus check, the fuzz target
-//! `splitter_vs_parser` and the sweeps over the regression statements.
+//! `splitter_vs_parser` and the sweeps over the regression statements, and the PL/pgSQL splitter
+//! with PL/pgSQL's parse tree.
 
 use pgls_lexer::KeywordCategory;
 use pgls_pretty_print::normalize_ast;
-use pgls_query::protobuf::Token;
+use pgls_query::Identifier;
+use pgls_query::protobuf::{PLpgSqlFunction, Token, p_lpg_sql_datum, p_lpg_sql_stmt::Node};
 use pgls_query::{LrParser, NodeEnum};
 use pgls_text_size::TextSize;
 
 use crate::SplitResult;
+use crate::plpgsql::{
+    PlpgsqlDeclarationKind, PlpgsqlPieceKind, PlpgsqlSplit, PlpgsqlStatementKind,
+};
 
 /// The keywords at which the splitter starts a statement without a `;`, see `STATEMENT_STARTS`.
 const STATEMENT_START_TOKENS: [Token; 7] = [
@@ -223,6 +228,118 @@ impl SplitResult {
             .into_iter()
             .filter_map(start)
             .collect()
+    }
+}
+
+impl PlpgsqlSplit {
+    /// Where the statements and declarations differ from `function`, the tree libpg_query
+    /// compiled from `body`, one line each: the statements of [`PLpgSqlFunction::statements`]
+    /// with a line, by kind and line, and the variables that the `DECLARE` section of each block
+    /// declares (`initvarnos`), by name and line, see [`Self::tree_statements`]. The oracle of
+    /// the regression tests.
+    pub fn tree_differences(&self, body: &str, function: &PLpgSqlFunction) -> Vec<String> {
+        let wrapped = function
+            .action
+            .as_ref()
+            .is_some_and(|action| action.lineno == 0);
+        let line = |offset: TextSize| {
+            1 + body
+                .get(..usize::from(offset))
+                .map_or(0, |before| before.matches('\n').count())
+        };
+        let mut differences = Vec::new();
+
+        let tree: Vec<(PlpgsqlStatementKind, usize)> = function
+            .statements()
+            .filter(|stmt| stmt.lineno() > 0)
+            .filter_map(|stmt| {
+                Some((
+                    PlpgsqlStatementKind::of(stmt)?,
+                    usize::try_from(stmt.lineno()).ok()?,
+                ))
+            })
+            .collect();
+        let statements: Vec<(PlpgsqlStatementKind, usize)> = self
+            .tree_statements(function)
+            .filter_map(|(index, at)| match self.pieces.get(index)?.kind {
+                PlpgsqlPieceKind::Statement(kind) => Some((kind, line(at))),
+                _ => None,
+            })
+            .collect();
+        if tree != statements {
+            let at = tree
+                .iter()
+                .zip(&statements)
+                .position(|(tree, split)| tree != split)
+                .unwrap_or(tree.len().min(statements.len()));
+            differences.push(format!(
+                "statement {at}: {:?} in the tree, {:?} split ({} and {} statements)",
+                tree.get(at),
+                statements.get(at),
+                tree.len(),
+                statements.len()
+            ));
+        }
+
+        let blocks = function.action.iter().skip(usize::from(wrapped)).chain(
+            function.statements().filter_map(|stmt| match &stmt.node {
+                Some(Node::StmtBlock(block)) => Some(block),
+                _ => None,
+            }),
+        );
+        let tree: Vec<Vec<(String, usize)>> = blocks
+            .map(|block| {
+                block
+                    .initvarnos
+                    .iter()
+                    .filter_map(|&dno| {
+                        let datum = function.datums.get(usize::try_from(dno).ok()?)?;
+                        let (name, lineno) = match datum.node.as_ref()? {
+                            p_lpg_sql_datum::Node::Var(var) => (&var.refname, var.lineno),
+                            p_lpg_sql_datum::Node::Rec(rec) => (&rec.refname, rec.lineno),
+                            _ => return None,
+                        };
+                        Some((name.clone(), usize::try_from(lineno).ok()?))
+                    })
+                    .collect()
+            })
+            .collect();
+        let declarations: Vec<Vec<(String, usize)>> = self
+            .pieces
+            .iter()
+            .enumerate()
+            .filter(|(_, piece)| {
+                piece.kind == PlpgsqlPieceKind::Statement(PlpgsqlStatementKind::Block)
+            })
+            .map(|(block, _)| {
+                self.declarations
+                    .iter()
+                    .filter(|declaration| {
+                        matches!(
+                            declaration.kind,
+                            PlpgsqlDeclarationKind::Variable
+                                | PlpgsqlDeclarationKind::Cursor
+                                | PlpgsqlDeclarationKind::CursorArgument
+                        ) && self
+                            .pieces
+                            .get(declaration.piece)
+                            .is_some_and(|piece| piece.parent == Some(block))
+                    })
+                    .map(|declaration| {
+                        let name = body
+                            .get(std::ops::Range::<usize>::from(declaration.name))
+                            .unwrap_or_default();
+                        (Identifier::new(name).name(), line(declaration.name.start()))
+                    })
+                    .collect()
+            })
+            .collect();
+        if tree != declarations {
+            differences.push(format!(
+                "declarations: {tree:?} in the tree, {declarations:?} split"
+            ));
+        }
+        differences
     }
 }
 
