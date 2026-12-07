@@ -1,0 +1,22 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- A format function of another schema on the search path may be called instead of Postgres' one.
+create function format(text, integer) returns text language sql as $$ select $1 $$;
+select format('%d', 1);
+-- expect_lint/invalidFormatString
+select pg_catalog.format('%d', 1);
+
+```
+
+# Diagnostics
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Unrecognized format() specifier %d.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i The specifiers are %s, %I and %L. For a single %, write %%.

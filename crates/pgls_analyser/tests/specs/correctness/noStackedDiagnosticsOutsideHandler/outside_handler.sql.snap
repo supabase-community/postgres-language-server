@@ -1,0 +1,77 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noStackedDiagnosticsOutsideHandler
+-- expect_lint/noStackedDiagnosticsOutsideHandler
+-- expect_lint/noStackedDiagnosticsOutsideHandler
+-- expect_lint/noStackedDiagnosticsOutsideHandler
+create function f() returns text language plpgsql as $$
+declare
+  msg text;
+begin
+  get stacked diagnostics msg = message_text;
+  begin
+    perform 1 / 0;
+    get stacked diagnostics msg = pg_exception_context;
+  exception when others then
+    null;
+  end;
+  return msg;
+end
+$$;
+
+do $$
+declare
+  msg text;
+begin
+  if true then
+    get stacked diagnostics msg = message_text;
+  end if;
+end
+$$;
+
+create function g() returns text language plpgsql as 'declare m text; begin get stacked diagnostics m = message_text; return m; end';
+
+```
+
+# Diagnostics
+lint/noStackedDiagnosticsOutsideHandler ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × GET STACKED DIAGNOSTICS is outside an exception handler.
+  
+  i It reads the error being handled, so it fails when it runs here.
+  
+  i Move it into an exception handler, or use GET DIAGNOSTICS for the status of the last command.
+  
+
+
+lint/noStackedDiagnosticsOutsideHandler ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × GET STACKED DIAGNOSTICS is outside an exception handler.
+  
+  i It reads the error being handled, so it fails when it runs here.
+  
+  i Move it into an exception handler, or use GET DIAGNOSTICS for the status of the last command.
+  
+
+
+lint/noStackedDiagnosticsOutsideHandler ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × GET STACKED DIAGNOSTICS is outside an exception handler.
+  
+  i It reads the error being handled, so it fails when it runs here.
+  
+  i Move it into an exception handler, or use GET DIAGNOSTICS for the status of the last command.
+  
+
+
+lint/noStackedDiagnosticsOutsideHandler ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × GET STACKED DIAGNOSTICS is outside an exception handler.
+  
+  i It reads the error being handled, so it fails when it runs here.
+  
+  i Move it into an exception handler, or use GET DIAGNOSTICS for the status of the last command.

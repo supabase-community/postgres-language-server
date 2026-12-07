@@ -14,7 +14,7 @@ pub use crate::params::{
 };
 #[cfg(feature = "testing")]
 pub use crate::testing::Uncompared;
-pub use pgls_tokenizer::KeywordCategory;
+pub use pgls_tokenizer::{KeywordCategory, PlpgsqlKeyword};
 
 /// Lex the input string into tokens and diagnostics
 pub fn lex(input: &str) -> Lexed<'_> {

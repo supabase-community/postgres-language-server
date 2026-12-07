@@ -355,6 +355,10 @@ const LINTER_GROUPS: &[(&str, &str)] = &[
         "Code that loses data or breaks existing clients.",
     ),
     (
+        "performance",
+        "Valid code that is slower than it needs to be. Not enabled by the recommended preset.",
+    ),
+    (
         "style",
         "Schema design preferences. Not enabled by the recommended preset.",
     ),
