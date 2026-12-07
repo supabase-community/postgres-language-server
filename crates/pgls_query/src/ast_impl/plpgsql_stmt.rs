@@ -161,6 +161,19 @@ impl PLpgSqlStmt {
         }
     }
 
+    /// The arguments of the cursor that an `OPEN` or `FOR` over a bound cursor passes, like
+    /// `1, 'a'` of `OPEN c(1, 'a')`. PL/pgSQL writes them as the select list of an expression,
+    /// with a label for each named argument ([`read_cursor_args`]), and runs it as a query.
+    ///
+    /// [`read_cursor_args`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3908
+    pub fn cursor_arguments(&self) -> Option<&PLpgSqlExpr> {
+        match self.node.as_ref()? {
+            Node::StmtOpen(stmt) => stmt.argquery.as_ref(),
+            Node::StmtForc(stmt) => stmt.argquery.as_ref(),
+            _ => None,
+        }
+    }
+
     /// The expression whose value is the SQL statement that this statement runs, if it runs
     /// dynamic SQL: `EXECUTE`, `FOR ... IN EXECUTE`, `RETURN QUERY EXECUTE` and
     /// `OPEN ... FOR EXECUTE`.

@@ -115,6 +115,13 @@ pub type NoConstantAssignment =
     <lint::typecheck::no_constant_assignment::NoConstantAssignment as crate::LinterRule>::Options;
 pub type NoCopyClientInFunction = < lint :: correctness :: no_copy_client_in_function :: NoCopyClientInFunction as crate :: LinterRule > :: Options ;
 pub type NoIntoWithoutReturning = < lint :: correctness :: no_into_without_returning :: NoIntoWithoutReturning as crate :: LinterRule > :: Options ;
+pub type NoLabeledExpression =
+    <lint::correctness::no_labeled_expression::NoLabeledExpression as crate::LinterRule>::Options;
+pub type NoMultiColumnExpression = < lint :: correctness :: no_multi_column_expression :: NoMultiColumnExpression as crate :: LinterRule > :: Options ;
+pub type NoQueryInExpression =
+    <lint::correctness::no_query_in_expression::NoQueryInExpression as crate::LinterRule>::Options;
+pub type NoRefcursorName =
+    <lint::style::no_refcursor_name::NoRefcursorName as crate::LinterRule>::Options;
 pub type NoReraiseOutsideHandler = < lint :: correctness :: no_reraise_outside_handler :: NoReraiseOutsideHandler as crate :: LinterRule > :: Options ;
 pub type NoStackedDiagnosticsOutsideHandler = < lint :: correctness :: no_stacked_diagnostics_outside_handler :: NoStackedDiagnosticsOutsideHandler as crate :: LinterRule > :: Options ;
 pub type NoTransactionControlInFunction = < lint :: correctness :: no_transaction_control_in_function :: NoTransactionControlInFunction as crate :: LinterRule > :: Options ;
@@ -123,6 +130,8 @@ pub type NoUnreachableCode =
 pub type NoWriteInStableFunction = < lint :: correctness :: no_write_in_stable_function :: NoWriteInStableFunction as crate :: LinterRule > :: Options ;
 pub type OperatorTypeMismatch =
     <lint::typecheck::operator_type_mismatch::OperatorTypeMismatch as crate::LinterRule>::Options;
+pub type PreferAssignment =
+    <lint::performance::prefer_assignment::PreferAssignment as crate::LinterRule>::Options;
 pub type PreferBigInt = <lint::style::prefer_big_int::PreferBigInt as crate::LinterRule>::Options;
 pub type PreferIdentity =
     <lint::style::prefer_identity::PreferIdentity as crate::LinterRule>::Options;

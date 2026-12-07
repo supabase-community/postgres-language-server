@@ -150,12 +150,17 @@ export type Category =
   | "lint/noConstantAssignment"
   | "lint/noCopyClientInFunction"
   | "lint/noIntoWithoutReturning"
+  | "lint/noLabeledExpression"
+  | "lint/noMultiColumnExpression"
+  | "lint/noQueryInExpression"
+  | "lint/noRefcursorName"
   | "lint/noReraiseOutsideHandler"
   | "lint/noStackedDiagnosticsOutsideHandler"
   | "lint/noTransactionControlInFunction"
   | "lint/noUnreachableCode"
   | "lint/noWriteInStableFunction"
   | "lint/operatorTypeMismatch"
+  | "lint/preferAssignment"
   | "lint/preferBigInt"
   | "lint/preferIdentity"
   | "lint/preferJsonb"
@@ -542,7 +547,8 @@ export type CompletionItemKind =
   | "schema"
   | "policy"
   | "role"
-  | "keyword";
+  | "keyword"
+  | "variable";
 export interface OnHoverParams {
   path: PgLSPath;
   position: TextSize;
@@ -553,6 +559,32 @@ export interface OnHoverResult {
    * Can contain multiple blocks of markdown if the hovered-on item is ambiguous.
    */
   markdown_blocks: string[];
+}
+export interface GoToDefinitionParams {
+  path: PgLSPath;
+  position: TextSize;
+  project_key: ProjectKey;
+}
+export interface GoToDefinitionResult {
+  /**
+   * Where the name at the position is declared, in the same file. Empty if it isn't a variable or parameter of a PL/pgSQL function, or its declaration wasn't found.
+   */
+  ranges: TextRange[];
+}
+export interface FindReferencesParams {
+  /**
+   * Whether the declaration is one of the references.
+   */
+  include_declaration: boolean;
+  path: PgLSPath;
+  position: TextSize;
+  project_key: ProjectKey;
+}
+export interface FindReferencesResult {
+  /**
+   * The uses of the name at the position in the same file, in order. Empty if it isn't a variable or parameter of a PL/pgSQL function.
+   */
+  ranges: TextRange[];
 }
 export interface PullInlayHintsParams {
   path: PgLSPath;
@@ -834,7 +866,7 @@ export interface PartialFormatConfiguration {
    */
   logicalOperatorPlacement?: LogicalOperatorPlacement;
   /**
-   * If `true`, skip formatting of SQL function bodies (keep them verbatim). Default: `false`.
+   * If `true`, skip formatting of SQL and PL/pgSQL function and `DO` bodies (keep them verbatim). Default: `false`.
    */
   skipFnBodies?: boolean;
   /**
@@ -1097,6 +1129,10 @@ export interface LinterGroups {
    * New rules that are still being tested. Never enabled by presets.
    */
   nursery?: RulePlainConfiguration;
+  /**
+   * Valid code that is slower than it needs to be. Not enabled by the recommended preset.
+   */
+  performance?: RulePlainConfiguration;
   /**
    * Valid code that may be dangerous against a live database: locks, rewrites, or blocking.
    */
@@ -1416,6 +1452,22 @@ export interface LinterRules {
    */
   noIntoWithoutReturning?: RuleConfiguration_for_Null;
   /**
+   * An expression of a PL/pgSQL function or DO block that ends in a word Postgres reads as a label.
+   */
+  noLabeledExpression?: RuleConfiguration_for_Null;
+  /**
+   * An expression of a PL/pgSQL function or DO block that returns several columns, like x := 1, 2.
+   */
+  noMultiColumnExpression?: RuleConfiguration_for_Null;
+  /**
+   * An expression of a PL/pgSQL function or DO block that is a query, like x := a from t.
+   */
+  noQueryInExpression?: RuleConfiguration_for_Null;
+  /**
+   * A cursor name given as a string in a PL/pgSQL function or DO block, like curs := 'mycursor'.
+   */
+  noRefcursorName?: RuleConfiguration_for_Null;
+  /**
    * RAISE without parameters outside an exception handler.
    */
   noReraiseOutsideHandler?: RuleConfiguration_for_Null;
@@ -1439,6 +1491,10 @@ export interface LinterRules {
    * An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates.
    */
   operatorTypeMismatch?: RuleConfiguration_for_Null;
+  /**
+   * SELECT expr INTO variable without a FROM in a PL/pgSQL function or DO block, where an assignment variable := expr does the same.
+   */
+  preferAssignment?: RuleConfiguration_for_Null;
   /**
    * Prefer BIGINT over smaller integer types.
    */
@@ -2106,6 +2162,8 @@ export interface Workspace {
   fixFile(params: FixFileParams): Promise<FixFileResult>;
   getCompletions(params: GetCompletionsParams): Promise<CompletionsResult>;
   onHover(params: OnHoverParams): Promise<OnHoverResult>;
+  goToDefinition(params: GoToDefinitionParams): Promise<GoToDefinitionResult>;
+  findReferences(params: FindReferencesParams): Promise<FindReferencesResult>;
   pullInlayHints(params: PullInlayHintsParams): Promise<PullInlayHintsResult>;
   pullSemanticTokens(params: PullSemanticTokensParams): Promise<PullSemanticTokensResult>;
   registerProjectFolder(params: RegisterProjectFolderParams): Promise<ProjectKey>;
@@ -2148,6 +2206,12 @@ export function createWorkspace(transport: Transport): Workspace {
     },
     onHover(params) {
       return transport.request("pgls/on_hover", params);
+    },
+    goToDefinition(params) {
+      return transport.request("pgls/go_to_definition", params);
+    },
+    findReferences(params) {
+      return transport.request("pgls/find_references", params);
     },
     pullInlayHints(params) {
       return transport.request("pgls/pull_inlay_hints", params);

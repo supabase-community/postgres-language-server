@@ -677,7 +677,7 @@
           ]
         },
         "skipFnBodies": {
-          "description": "If `true`, skip formatting of SQL function bodies (keep them verbatim). Default: `false`.",
+          "description": "If `true`, skip formatting of SQL and PL/pgSQL function and `DO` bodies (keep them verbatim). Default: `false`.",
           "type": [
             "boolean",
             "null"
@@ -864,6 +864,17 @@
         },
         "nursery": {
           "description": "New rules that are still being tested. Never enabled by presets.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RulePlainConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "performance": {
+          "description": "Valid code that is slower than it needs to be. Not enabled by the recommended preset.",
           "anyOf": [
             {
               "$ref": "#/definitions/RulePlainConfiguration"
@@ -1744,6 +1755,50 @@
             }
           ]
         },
+        "noLabeledExpression": {
+          "description": "An expression of a PL/pgSQL function or DO block that ends in a word Postgres reads as a label.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noMultiColumnExpression": {
+          "description": "An expression of a PL/pgSQL function or DO block that returns several columns, like x := 1, 2.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noQueryInExpression": {
+          "description": "An expression of a PL/pgSQL function or DO block that is a query, like x := a from t.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noRefcursorName": {
+          "description": "A cursor name given as a string in a PL/pgSQL function or DO block, like curs := 'mycursor'.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "noReraiseOutsideHandler": {
           "description": "RAISE without parameters outside an exception handler.",
           "anyOf": [
@@ -1801,6 +1856,17 @@
         },
         "operatorTypeMismatch": {
           "description": "An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "preferAssignment": {
+          "description": "SELECT expr INTO variable without a FROM in a PL/pgSQL function or DO block, where an assignment variable := expr does the same.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"

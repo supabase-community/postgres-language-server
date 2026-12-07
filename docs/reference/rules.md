@@ -26,6 +26,9 @@ Code that fails at runtime for reasons other than names or types.
 | [invalidDropTypeSignature](./rules/invalid-drop-type-signature.md) ✅ | `DROP TYPE` and `DROP DOMAIN` don't take a parameter list. |  |
 | [noCopyClientInFunction](./rules/no-copy-client-in-function.md) ✅ | `COPY FROM STDIN` or `COPY TO STDOUT` in PL/pgSQL. | [plpgsql_check/copy-client](https://github.com/okbob/plpgsql_check) |
 | [noIntoWithoutReturning](./rules/no-into-without-returning.md) ✅ | `INTO` on an `INSERT`, `UPDATE`, `DELETE` or `MERGE` without `RETURNING`. | [plpgsql_check/into-without-data](https://github.com/okbob/plpgsql_check) |
+| [noLabeledExpression](./rules/no-labeled-expression.md) ✅ | An expression of a PL/pgSQL function or `DO` block that ends in a word Postgres reads as a label. | [plpgsql_check/expression-label](https://github.com/okbob/plpgsql_check) |
+| [noMultiColumnExpression](./rules/no-multi-column-expression.md) ✅ | An expression of a PL/pgSQL function or `DO` block that returns several columns, like `x := 1, 2`. | [plpgsql_check/expr-column-count](https://github.com/okbob/plpgsql_check) |
+| [noQueryInExpression](./rules/no-query-in-expression.md) | An expression of a PL/pgSQL function or `DO` block that is a query, like `x := a from t`. | [plpgsql_check/impure-expression](https://github.com/okbob/plpgsql_check) |
 | [noReraiseOutsideHandler](./rules/no-reraise-outside-handler.md) ✅ | `RAISE` without parameters outside an exception handler. | [plpgsql_check/raise-outside-handler](https://github.com/okbob/plpgsql_check) |
 | [noStackedDiagnosticsOutsideHandler](./rules/no-stacked-diagnostics-outside-handler.md) ✅ | `GET STACKED DIAGNOSTICS` outside an exception handler. | [plpgsql_check/getdiag-outside-handler](https://github.com/okbob/plpgsql_check) |
 | [noTransactionControlInFunction](./rules/no-transaction-control-in-function.md) ✅ | Transaction control that PL/pgSQL rejects when it runs. | [plpgsql_check/commit-in-function](https://github.com/okbob/plpgsql_check), [plpgsql_check/commit-in-subtransaction](https://github.com/okbob/plpgsql_check), [plpgsql_check/sql-transaction-stmt](https://github.com/okbob/plpgsql_check) |
@@ -79,6 +82,12 @@ Code that loses data or breaks existing clients.
 | [renamingObject](./rules/renaming-object.md) 🛠 | Renaming an object or an enum value may break existing clients. | [squawk/renaming-object](https://squawkhq.com/docs/renaming-object) |
 | [renamingTable](./rules/renaming-table.md) 🛠 | Renaming tables may break existing queries and application code. | [squawk/renaming-table](https://squawkhq.com/docs/renaming-table) |
 
+## Performance
+
+| Rule | Description | Source |
+| --- | --- | --- |
+| [preferAssignment](./rules/prefer-assignment.md) | `SELECT expr INTO variable` without a `FROM` in a PL/pgSQL function or `DO` block, where an assignment `variable := expr` does the same. | [plpgsql_check/select-into-assign](https://github.com/okbob/plpgsql_check) |
+
 ## Safety
 
 Valid code that may be dangerous against a live database: locks, rewrites, or blocking.
@@ -122,6 +131,7 @@ Schema design preferences. Not enabled by the recommended preset.
 | --- | --- | --- |
 | [banCharField](./rules/ban-char-field.md) 🔧 | Using CHAR(n) or CHARACTER(n) types is discouraged. | [squawk/ban-char-field](https://squawkhq.com/docs/ban-char-field) |
 | [creatingEnum](./rules/creating-enum.md) | Creating enum types is not recommended for new applications. | [eugene/W13](https://kaveland.no/eugene/hints/W13/index.html) |
+| [noRefcursorName](./rules/no-refcursor-name.md) | A cursor name given as a string in a PL/pgSQL function or `DO` block, like `curs := 'mycursor'`. | [plpgsql_check/refcursor-name](https://github.com/okbob/plpgsql_check) |
 | [preferBigInt](./rules/prefer-big-int.md) | Prefer BIGINT over smaller integer types. | [squawk/prefer-big-int](https://squawkhq.com/docs/prefer-big-int) |
 | [preferIdentity](./rules/prefer-identity.md) | Prefer using IDENTITY columns over serial columns. | [squawk/prefer-identity](https://squawkhq.com/docs/prefer-identity) |
 | [preferJsonb](./rules/prefer-jsonb.md) 🔧 | Prefer JSONB over JSON types. | [eugene/E3](https://kaveland.no/eugene/hints/E3/index.html) |

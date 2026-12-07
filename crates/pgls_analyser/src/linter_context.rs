@@ -4,7 +4,9 @@ use pgls_analyse::{GroupCategory, RuleCategory, RuleGroup, RuleMetadata};
 use pgls_catalog::{Catalog, Session};
 use pgls_resolve::{Finding, FunctionContext, QueryOutput, Resolution, SearchPathLookup};
 
-use pgls_query::protobuf::{PLpgSqlExpr, PLpgSqlFunction, RangeVar, ScanToken, Token};
+use pgls_query::protobuf::{
+    PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, RangeVar, ScanToken, SelectStmt, Token,
+};
 use pgls_query_ext::plpgsql_body::{PlpgsqlBody, PlpgsqlLocations};
 use pgls_query_ext::plpgsql_flow::PlpgsqlFlow;
 use pgls_text_size::TextRange;
@@ -215,6 +217,7 @@ impl<'a> StatementContext<'a> {
             flow: OnceCell::new(),
             queries: OnceCell::new(),
             expressions: OnceCell::new(),
+            selects: OnceCell::new(),
         });
         self
     }
@@ -275,6 +278,7 @@ pub struct PlpgsqlFunctionContext<'a> {
     flow: OnceCell<PlpgsqlFlow>,
     queries: OnceCell<Vec<Option<pgls_query::NodeEnum>>>,
     expressions: OnceCell<Vec<(&'a PLpgSqlExpr, FunctionContext)>>,
+    selects: OnceCell<Vec<Option<SelectStmt>>>,
 }
 
 impl<'a> PlpgsqlFunctionContext<'a> {
@@ -340,6 +344,41 @@ impl<'a> PlpgsqlFunctionContext<'a> {
         })
     }
 
+    /// The `SELECT` that Postgres parses each expression of the function as, see
+    /// [`PLpgSqlExpr::select`], in the order of [`PLpgSqlFunction::expressions`]. `None` for the
+    /// SQL statements, the arguments of cursors, which PL/pgSQL writes as a select list (see
+    /// [`PLpgSqlStmt::cursor_arguments`]), and what doesn't parse.
+    ///
+    /// Cost: a parse of each expression, once.
+    pub fn selects(&self) -> &[Option<SelectStmt>] {
+        self.selects.get_or_init(|| {
+            let arguments: Vec<&PLpgSqlExpr> = self
+                .function
+                .statements()
+                .filter_map(PLpgSqlStmt::cursor_arguments)
+                .collect();
+            self.function
+                .expressions()
+                .map(|expr| {
+                    let is_arguments = arguments.iter().any(|args| std::ptr::eq(*args, expr));
+                    if expr.is_statement() || is_arguments {
+                        return None;
+                    }
+                    expr.select()
+                })
+                .collect()
+        })
+    }
+
+    /// Where `expr`, an expression of the function, is in the statement, see
+    /// [`PlpgsqlLocations::expression`], or the body where it wasn't found.
+    pub fn expression_range(&self, expr: &PLpgSqlExpr) -> Option<TextRange> {
+        self.locations()
+            .and_then(|locations| locations.expression(expr))
+            .map(|statement| statement.range)
+            .or_else(|| self.body_range())
+    }
+
     /// The names in scope at each expression of the function, in the order of
     /// [`PLpgSqlFunction::expressions`], see [`FunctionContext::plpgsql`]. Empty if a parameter
     /// of the function can't be read.
@@ -347,7 +386,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     /// Cost: one walk over the statements and a scan of the body, once.
     pub fn expressions(&self) -> &[(&'a PLpgSqlExpr, FunctionContext)] {
         self.expressions.get_or_init(|| {
-            FunctionContext::plpgsql(&self.stmt.root, self.function).unwrap_or_default()
+            FunctionContext::plpgsql(&self.stmt.root, self.function, &[]).unwrap_or_default()
         })
     }
 }
