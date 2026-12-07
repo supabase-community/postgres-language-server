@@ -21,14 +21,6 @@ use rayon::prelude::*;
 /// another change. A new failure fails the test; a listed one that passes is printed, to be removed.
 const KNOWN_FAILURES: &[(&str, &str)] = &[
     (
-        "any_name: ColId attrs at 5 of CommentStmt: COMMENT ON CONSTRAINT name ON any_name IS comment_text",
-        "#1582, fixed by #1591",
-    ),
-    (
-        "any_name: ColId attrs at 5 of CommentStmt: COMMENT ON object_type_name_on_any_name name ON any_name IS comment_text",
-        "#1582, fixed by #1591",
-    ),
-    (
         "any_operator: ColId '.' any_operator at 2 of ExclusionConstraintElem: index_elem WITH any_operator",
         "a qualified operator in EXCLUDE, the name-form audit's",
     ),
@@ -39,54 +31,6 @@ const KNOWN_FAILURES: &[(&str, &str)] = &[
     (
         "any_name: ColId attrs at 1 of common_func_opt_item: SUPPORT any_name",
         "a qualified support function, the name-form audit's",
-    ),
-    (
-        "a_expr: a_expr NOT_LA IN_P select_with_parens at 0 of a_expr: a_expr IS DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "a_expr: a_expr IS NOT DOCUMENT_P at 0 of a_expr: a_expr IS DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "a_expr: a_expr IS NOT NORMALIZED at 0 of a_expr: a_expr IS DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "a_expr: a_expr IS NOT unicode_normal_form NORMALIZED at 0 of a_expr: a_expr IS DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "a_expr: a_expr IS NOT json_predicate_type_constraint json_key_uniqueness_constraint_opt at 0 of a_expr: a_expr IS DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "a_expr: a_expr NOT_LA IN_P select_with_parens at 0 of a_expr: a_expr IS NOT DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "a_expr: a_expr IS NOT DOCUMENT_P at 0 of a_expr: a_expr IS NOT DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "a_expr: a_expr IS NOT NORMALIZED at 0 of a_expr: a_expr IS NOT DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "a_expr: a_expr IS NOT unicode_normal_form NORMALIZED at 0 of a_expr: a_expr IS NOT DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "a_expr: a_expr IS NOT json_predicate_type_constraint json_key_uniqueness_constraint_opt at 0 of a_expr: a_expr IS NOT DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "b_expr: b_expr IS NOT DOCUMENT_P at 0 of b_expr: b_expr IS DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "b_expr: b_expr IS NOT DOCUMENT_P at 0 of b_expr: b_expr IS NOT DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
     ),
 ];
 
