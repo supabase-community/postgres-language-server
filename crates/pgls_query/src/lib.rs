@@ -37,6 +37,7 @@ pub use parse::*;
 pub use plpgsql::*;
 pub use scan::*;
 pub use split::*;
+pub use unknown_types::UnknownTypes;
 
 pub use protobuf::Node;
 

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use pgls_query::protobuf::PLpgSqlFunction;
 use pgls_query_ext::function_body::{EmbeddedStatement, Language, OffsetMap};
+use pgls_query_ext::plpgsql_source::PlpgsqlSource;
 use pgls_resolve::FunctionContext;
 use pgls_text_size::{TextRange, TextSize};
 
@@ -125,7 +126,7 @@ impl AnalysableStatement {
         if let Some(function) = &self.plpgsql {
             return Some(Arc::clone(function));
         }
-        let parsed = pgls_query::parse_plpgsql(self.sql.as_deref()?).ok()?;
+        let parsed = PlpgsqlSource::new(self.sql.as_deref()?).parse().ok()?;
         parsed.into_functions().pop().map(Arc::new)
     }
 }
@@ -147,7 +148,8 @@ impl AnalysableStatement {
         };
         let embedded = match pgls_query_ext::function_body::Language::of(create_fn) {
             Some(pgls_query_ext::function_body::Language::PlPgSql) => {
-                let Some(function) = pgls_query::parse_plpgsql(sql)
+                let Some(function) = PlpgsqlSource::new(sql)
+                    .parse()
                     .ok()
                     .and_then(|parsed| parsed.into_functions().pop())
                 else {

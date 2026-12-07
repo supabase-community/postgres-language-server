@@ -4,6 +4,7 @@ use pgls_query::{
     Identifier, NodeEnum,
     protobuf::{PLpgSqlExpr, Token, a_const},
 };
+use pgls_query_ext::plpgsql_source::PlpgsqlSource;
 
 use crate::is_plain_query;
 
@@ -37,7 +38,7 @@ pub(crate) fn may_change_catalog(
     is_catalog_function: impl Fn(&str) -> bool,
     any_catalog_function: bool,
 ) -> pgls_query::Result<bool> {
-    let parsed = pgls_query::parse_plpgsql(create_function)?;
+    let parsed = PlpgsqlSource::new(create_function).parse()?;
     let Some(function) = parsed.function() else {
         return Ok(true);
     };

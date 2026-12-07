@@ -12,10 +12,11 @@ version              = "0.0.0"
 
 
 [dependencies]
-pgls_diagnostics.workspace = true
-pgls_query.workspace       = true
-pgls_text_size.workspace   = true
-tracing.workspace          = true
+pgls_diagnostics.workspace        = true
+pgls_query.workspace              = true
+pgls_statement_splitter.workspace = true
+pgls_text_size.workspace          = true
+tracing.workspace                 = true
 
 [features]
 # `PlpgsqlBody::misplaced`, the oracle of the locations of PL/pgSQL expressions.

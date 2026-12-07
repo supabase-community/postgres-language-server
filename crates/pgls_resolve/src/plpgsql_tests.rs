@@ -9,6 +9,7 @@ use pgls_query::{
     NodeEnum,
     protobuf::{PLpgSqlExpr, PLpgSqlFunction},
 };
+use pgls_query_ext::plpgsql_source::PlpgsqlSource;
 
 use super::tests::database;
 use super::*;
@@ -744,7 +745,7 @@ fn reports_nothing_postgres_accepts() {
                 };
                 // The body runs after the function exists, and may call it.
                 crate::apply_resolved(&mut catalog, &root, &search_path);
-                let parsed = pgls_query::parse_plpgsql(sql).ok();
+                let parsed = PlpgsqlSource::new(sql).parse().ok();
                 let function = parsed
                     .as_ref()
                     .and_then(|parsed| parsed.function())

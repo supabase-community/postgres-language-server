@@ -7,6 +7,7 @@ use pgls_query_ext::{
     diagnostics::*,
     function_body::{EmbeddedStatement, Language, function_body_location, sql_function_body},
     plpgsql_body::PlpgsqlBody,
+    plpgsql_source::PlpgsqlSource,
 };
 use pgls_resolve::FunctionContext;
 use rustc_hash::FxHashMap;
@@ -18,7 +19,7 @@ pub(crate) type ParseResult = Result<Arc<pgls_query::NodeEnum>, SyntaxDiagnostic
 
 /// The PL/pgSQL parse tree of a function body, or why it doesn't compile. `None` where
 /// libpg_query rejects it only because it parses without a catalog, see
-/// [`pgls_query::Error::is_false_positive_without_catalog`]: the body may be valid, but there is
+/// [`PlpgsqlSource::is_false_positive_without_catalog`]: the body may be valid, but there is
 /// no tree.
 pub(crate) type PlpgsqlParseResult = Result<Option<Arc<PLpgSqlFunction>>, SyntaxDiagnostic>;
 
@@ -232,9 +233,10 @@ impl PgQueryStore {
         }
 
         let sql = statement.content();
-        let r = match pgls_query::parse_plpgsql(sql) {
+        let source = PlpgsqlSource::new(sql);
+        let r = match source.parse() {
             Ok(parsed) => Ok(parsed.into_functions().pop().map(Arc::new)),
-            Err(e) if e.is_false_positive_without_catalog(sql) => Ok(None),
+            Err(e) if source.is_false_positive_without_catalog(&e) => Ok(None),
             Err(e) => {
                 let range = PlpgsqlBody::of(stmt, sql)
                     .and_then(|body| body.error_range(&e))
