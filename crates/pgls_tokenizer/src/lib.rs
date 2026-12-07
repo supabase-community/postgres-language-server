@@ -4,6 +4,7 @@ mod identifier;
 mod keyword;
 mod number;
 mod operator;
+mod plpgsql_keyword;
 mod psql;
 mod quoted;
 mod token;
@@ -13,6 +14,7 @@ pub use class::CharClass;
 use cursor::Cursor;
 pub use identifier::NamePosition;
 pub use keyword::{Keyword, KeywordCategory};
+pub use plpgsql_keyword::PlpgsqlKeyword;
 use quoted::Quote;
 pub use token::{Base, LiteralKind, NamedParamKind, Token, TokenKind};
 

@@ -11,6 +11,8 @@ pub enum CompletionItemKind {
     Function,
     Column,
     Parameter,
+    /// A variable of a PL/pgSQL function.
+    Variable,
     Schema,
     Policy,
     Role,
@@ -24,6 +26,7 @@ impl Display for CompletionItemKind {
             CompletionItemKind::Function => "Function",
             CompletionItemKind::Column => "Column",
             CompletionItemKind::Parameter => "Parameter",
+            CompletionItemKind::Variable => "Variable",
             CompletionItemKind::Schema => "Schema",
             CompletionItemKind::Policy => "Policy",
             CompletionItemKind::Role => "Role",

@@ -103,7 +103,7 @@ impl LinterRule for NoReservedKeywordNames {
         // Variables, where their declaration is found: the variables PL/pgSQL declares have no
         // name in the body.
         if let Some(names) = plpgsql.names() {
-            for (declared, _) in names.declarations() {
+            for (declared, _) in names.declared_variables() {
                 if !is_reserved(&declared.name) {
                     continue;
                 }

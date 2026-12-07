@@ -85,7 +85,7 @@ impl LinterRule for NoShadowedParameters {
         };
 
         let mut diagnostics = Vec::new();
-        for (declared, _) in names.declarations() {
+        for (declared, _) in names.declared_variables() {
             if !parameters
                 .iter()
                 .any(|parameter| parameter.name == declared.name)

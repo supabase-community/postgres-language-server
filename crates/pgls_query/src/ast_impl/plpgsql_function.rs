@@ -1,10 +1,31 @@
+use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
 use crate::protobuf::{
-    PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, PLpgSqlStmtBlock, p_lpg_sql_stmt::Node,
+    PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, PLpgSqlStmtBlock, p_lpg_sql_datum,
+    p_lpg_sql_stmt::Node,
 };
 
+/// The OID of the type `void` ([`pg_type.dat`]).
+///
+/// [`pg_type.dat`]: https://github.com/postgres/postgres/blob/REL_18_6/src/include/catalog/pg_type.dat#L577
+const VOID_OID: u32 = 2278;
+
 impl PLpgSqlFunction {
+    /// Whether the function returns when control reaches the end of its body: PL/pgSQL adds a
+    /// `RETURN` there to functions with `OUT` parameters or returning `void` or a set
+    /// ([`plpgsql_compile_callback`]), so to procedures and event triggers, and to `DO` blocks
+    /// ([`plpgsql_compile_inline`]). Other functions, triggers among them, raise an error there
+    /// ([`plpgsql_exec_function`], [`plpgsql_exec_trigger`]).
+    ///
+    /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L691
+    /// [`plpgsql_compile_inline`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L848
+    /// [`plpgsql_exec_function`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L636
+    /// [`plpgsql_exec_trigger`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L1054
+    pub fn returns_at_end(&self) -> bool {
+        self.out_param_varno >= 0 || self.fn_rettype == VOID_OID || self.fn_retset
+    }
+
     /// The statements of the function's body, depth first in source order, nested ones
     /// included: those of blocks, branches, loops and exception handlers.
     pub fn statements(&self) -> impl Iterator<Item = &PLpgSqlStmt> {
@@ -21,6 +42,25 @@ impl PLpgSqlFunction {
             stack.extend(children);
             Some(stmt)
         })
+    }
+
+    /// The variables that are arguments of a cursor, which the cursor's declaration declares, by
+    /// their number.
+    pub fn cursor_arguments(&self) -> HashSet<i32> {
+        self.datums
+            .iter()
+            .filter_map(|datum| match &datum.node {
+                Some(p_lpg_sql_datum::Node::Var(var)) if var.cursor_explicit_argrow >= 0 => {
+                    usize::try_from(var.cursor_explicit_argrow).ok()
+                }
+                _ => None,
+            })
+            .filter_map(|argrow| match &self.datums.get(argrow)?.node {
+                Some(p_lpg_sql_datum::Node::Row(row)) => Some(row),
+                _ => None,
+            })
+            .flat_map(|row| row.fields.iter().map(|field| field.varno))
+            .collect()
     }
 
     /// The expressions of the function: the defaults and cursor queries of its variables, and
@@ -58,6 +98,30 @@ impl PLpgSqlFunction {
             .filter(|line| *line > 0)
             .min()?;
         Some(first..=lineno)
+    }
+
+    /// The datums that the target `dno` of an `INTO`, a `FETCH` or a query loop assigns to, in
+    /// source order: the fields of a row, which PL/pgSQL makes of a list of variables
+    /// ([`read_into_scalar_list`], [`make_scalar_list1`]), and the datum itself otherwise. Empty
+    /// for a `dno` that isn't one.
+    ///
+    /// [`read_into_scalar_list`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3650
+    /// [`make_scalar_list1`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3731
+    pub fn target_datums(&self, dno: i32) -> Vec<usize> {
+        let Some(datum) = usize::try_from(dno)
+            .ok()
+            .and_then(|dno| self.datums.get(dno).map(|datum| (dno, datum)))
+        else {
+            return Vec::new();
+        };
+        match &datum.1.node {
+            Some(p_lpg_sql_datum::Node::Row(row)) => row
+                .fields
+                .iter()
+                .filter_map(|field| usize::try_from(field.varno).ok())
+                .collect(),
+            _ => vec![datum.0],
+        }
     }
 }
 
@@ -165,6 +229,44 @@ mod tests {
             function.tree_problem("begin end"),
             Some("line 3 of a body of 1 lines".to_owned())
         );
+    }
+
+    /// The functions that return at the end of their body are those to which PL/pgSQL added a
+    /// `RETURN` on line 0.
+    #[test]
+    fn returns_at_end_where_plpgsql_adds_a_return() {
+        use crate::protobuf::p_lpg_sql_stmt::Node;
+
+        for (sql, returns_at_end) in [
+            ("create function f() returns int", false),
+            ("create function f() returns mytype", false),
+            ("create function f() returns trigger", false),
+            ("create function f() returns void", true),
+            ("create function f() returns pg_catalog.void", true),
+            ("create function f() returns setof int", true),
+            ("create function f() returns table(a int)", true),
+            ("create function f(out a int)", true),
+            ("create function f(out a int, out b int)", true),
+            ("create function f(inout a int) returns int", true),
+            ("create procedure p()", true),
+            ("create procedure p(inout a int)", true),
+            ("create function f() returns event_trigger", true),
+        ] {
+            let function = parse_plpgsql(&format!("{sql} language plpgsql as $$begin null; end$$"))
+                .unwrap()
+                .into_functions()
+                .remove(0);
+            assert_eq!(function.returns_at_end(), returns_at_end, "{sql}");
+            let added_return = function
+                .statements()
+                .any(|stmt| stmt.lineno() == 0 && matches!(stmt.node, Some(Node::StmtReturn(_))));
+            assert_eq!(added_return, returns_at_end, "{sql}");
+        }
+        let function = parse_plpgsql("do $$begin null; end$$")
+            .unwrap()
+            .into_functions()
+            .remove(0);
+        assert!(function.returns_at_end());
     }
 
     #[test]

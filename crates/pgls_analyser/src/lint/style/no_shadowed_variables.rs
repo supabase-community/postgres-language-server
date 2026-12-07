@@ -84,7 +84,7 @@ impl LinterRule for NoShadowedVariables {
         };
 
         let mut diagnostics = Vec::new();
-        for (declared, shadowed) in names.declarations() {
+        for (declared, shadowed) in names.declared_variables() {
             let Some(shadowed) = shadowed else {
                 continue;
             };
