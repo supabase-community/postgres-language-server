@@ -1,10 +1,12 @@
 //! Locates the statements, expressions and variables of every PL/pgSQL function and `DO` block of
 //! Postgres' regression suite (`pgls_postgres_regress`) that Postgres accepted and libpg_query
-//! parses, with `PlpgsqlBody::locate`.
+//! parses, with `PlpgsqlBody::locate`, and splits them with `PlpgsqlSplit`.
 //!
 //! An expression found where its text isn't its query fails the test (`PlpgsqlBody::misplaced`).
-//! The statements and expressions that aren't found are snapshotted per version, so that a change
-//! shows up in review, and so are the bodies that libpg_query can't parse without a catalog.
+//! The statements and expressions that aren't found, and the statements and declarations that the
+//! splitter doesn't split like the tree has them (`PlpgsqlSplit::tree_differences`), are
+//! snapshotted per version, so that a change shows up in review, and so are the bodies that
+//! libpg_query can't parse without a catalog.
 
 #![allow(
     clippy::unwrap_used,
@@ -17,6 +19,7 @@ use std::fmt::Write;
 
 use pgls_postgres_regress::{File, Statement, Verdict};
 use pgls_query_ext::plpgsql_body::PlpgsqlBody;
+use pgls_statement_splitter::plpgsql::PlpgsqlSplit;
 
 /// How many characters of a query the report shows.
 const REPORTED_CHARS_MAX: usize = 60;
@@ -137,5 +140,75 @@ fn plpgsql_bodies_are_located() {
             writeln!(snapshot, "{line}").unwrap();
         }
         insta::assert_snapshot!(format!("plpgsql_locations_{}", version.major), snapshot);
+    }
+}
+
+/// What splitting the bodies of one version found.
+#[derive(Default)]
+struct SplitReport {
+    bodies: usize,
+    pieces: usize,
+    declarations: usize,
+    /// The bodies whose statements or declarations the splitter splits differently from the
+    /// tree, one line per difference.
+    differences: Vec<String>,
+}
+
+impl SplitReport {
+    /// Splits the body of `statement` of `file`, if it is a PL/pgSQL body that compiles.
+    fn add(&mut self, file: &File, statement: &Statement) {
+        let sql = file.sql(statement);
+        let Some(root) = pgls_query::parse(sql)
+            .ok()
+            .and_then(|parsed| parsed.into_root())
+        else {
+            return;
+        };
+        let Some(body) = PlpgsqlBody::of(&root, sql) else {
+            return;
+        };
+        let Ok(parsed) = pgls_query::parse_plpgsql(sql) else {
+            return;
+        };
+        let Some(function) = parsed.function() else {
+            return;
+        };
+        let split = PlpgsqlSplit::new(body.value());
+        self.bodies += 1;
+        self.pieces += split.pieces.len();
+        self.declarations += split.declarations.len();
+        let (line, _) = file.line_col(statement);
+        for difference in split.tree_differences(body.value(), function) {
+            self.differences
+                .push(format!("{}:{line}: {difference}", file.name));
+        }
+    }
+}
+
+#[test]
+fn plpgsql_bodies_are_split() {
+    for version in pgls_postgres_regress::versions() {
+        let mut report = SplitReport::default();
+        for file in version.files() {
+            for statement in &file.statements {
+                if statement.verdict == Verdict::Accepted {
+                    report.add(&file, statement);
+                }
+            }
+        }
+        let mut snapshot = String::new();
+        writeln!(
+            snapshot,
+            "{} bodies, {} pieces, {} declarations, {} differences",
+            report.bodies,
+            report.pieces,
+            report.declarations,
+            report.differences.len()
+        )
+        .unwrap();
+        for line in &report.differences {
+            writeln!(snapshot, "{line}").unwrap();
+        }
+        insta::assert_snapshot!(format!("plpgsql_split_{}", version.major), snapshot);
     }
 }

@@ -188,6 +188,29 @@ impl<'a> Body<'a> {
             .collect()
     }
 
+    /// The variables visible at each expression, with their types.
+    fn visible_variables(&self) -> Vec<(String, Vec<String>)> {
+        let stmt = pgls_query::parse(self.sql)
+            .expect("valid sql")
+            .into_root()
+            .expect("one statement");
+        Expression::all(&stmt, self.sql)
+            .into_iter()
+            .map(|expr| {
+                let scope = expr.function.plpgsql.as_ref().expect("a PL/pgSQL scope");
+                let variables = scope
+                    .visible_variables()
+                    .into_iter()
+                    .map(|variable| match &variable.type_name {
+                        Some(type_name) => format!("{} {type_name}", variable.name),
+                        None => variable.name.clone(),
+                    })
+                    .collect();
+                (expr.sql, variables)
+            })
+            .collect()
+    }
+
     /// The types of the output columns of each expression that returns rows.
     fn output_types(&self) -> Vec<Vec<Option<Type>>> {
         self.resolve()
@@ -445,6 +468,77 @@ fn inner_variables_shadow_outer_ones() {
         end $$",
     );
     assert_eq!(body.output_types(), [vec![int4()], vec![int8()]]);
+}
+
+#[test]
+fn visible_variables_are_those_in_scope() {
+    let body = Body::new(
+        "create function f(a int8) returns void language plpgsql as $$
+        declare
+          x int8 := a;
+          y text;
+        begin
+          declare x int4; z bool; begin perform x; end;
+          for i in 1..x loop perform i; end loop;
+          case y when 'a' then perform y; end case;
+          perform z;
+        exception when others then
+          raise notice '%', sqlerrm;
+        end $$",
+    );
+    let found = || "found bool".to_owned();
+    assert_eq!(
+        body.visible_variables(),
+        [
+            // A default sees the variables declared before it.
+            ("SELECT a".to_owned(), vec![found()]),
+            // The inner `x` hides the outer one, innermost block first.
+            (
+                "SELECT x".to_owned(),
+                vec!["x int4".into(), "z bool".into(), "y text".into(), found()]
+            ),
+            (
+                "SELECT 1".to_owned(),
+                vec!["x int8".into(), "y text".into(), found()]
+            ),
+            (
+                "SELECT x".to_owned(),
+                vec!["x int8".into(), "y text".into(), found()]
+            ),
+            (
+                "SELECT i".to_owned(),
+                vec!["i int4".into(), "x int8".into(), "y text".into(), found()]
+            ),
+            // Not the variable that the `CASE` compares its values with.
+            (
+                "SELECT y".to_owned(),
+                vec!["x int8".into(), "y text".into(), found()]
+            ),
+            (
+                "SELECT \"__Case__Variable_7__\" IN ('a')".to_owned(),
+                vec!["x int8".into(), "y text".into(), found()]
+            ),
+            (
+                "SELECT y".to_owned(),
+                vec!["x int8".into(), "y text".into(), found()]
+            ),
+            // `z` is out of scope.
+            (
+                "SELECT z".to_owned(),
+                vec!["x int8".into(), "y text".into(), found()]
+            ),
+            (
+                "SELECT sqlerrm".to_owned(),
+                vec![
+                    "sqlstate text".into(),
+                    "sqlerrm text".into(),
+                    "x int8".into(),
+                    "y text".into(),
+                    found()
+                ]
+            ),
+        ]
+    );
 }
 
 #[test]

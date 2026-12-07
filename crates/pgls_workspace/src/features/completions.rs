@@ -124,6 +124,10 @@ pub(crate) fn get_statement_for_completions(
 
         prev_stmt
     }?;
+    // Between the statements of a PL/pgSQL body, like in its declarations, nothing is completed.
+    if doc.in_plpgsql_body(&stmt, position) {
+        return None;
+    }
     let tree = doc.tree(&stmt);
     Some((stmt, tree))
 }
@@ -371,6 +375,85 @@ mod tests {
 
         assert!(stmt.is_plpgsql());
         assert_eq!(doc.sql(&stmt), "select  from cool");
+    }
+
+    #[test]
+    fn completes_in_plpgsql_bodies_only_in_their_statements() {
+        let sql = "create function one(n int) returns int language plpgsql as $$
+declare
+  total int := n;
+begin
+  if total > 0 then
+    total := total + 1;
+  end if;
+  return total;
+end $$;";
+        let doc = Document::new(sql.to_owned(), 1, &mut Generations::default());
+        let at = |needle: &str, offset: usize| {
+            let position = sql.find(needle).expect(needle) + offset;
+            get_statement_for_completions(&doc, TextSize::new(position as u32))
+                .map(|(stmt, _)| sql[stmt.range()].to_owned())
+        };
+
+        // In and at the end of a statement or expression.
+        assert_eq!(at("total > 0", 2).as_deref(), Some("total > 0"));
+        assert_eq!(at("total > 0", 9).as_deref(), Some("total > 0"));
+        assert_eq!(
+            at("total := total + 1", 18).as_deref(),
+            Some("total := total + 1")
+        );
+        // Not after it, in its `;` or keyword, between statements or in the declarations.
+        for (needle, offset) in [
+            ("total > 0", 10),
+            ("total := total + 1;", 19),
+            ("end if", 0),
+            ("total int", 2),
+            ("begin", 3),
+            ("end $$", 2),
+        ] {
+            assert_eq!(at(needle, offset), None, "{needle} + {offset}");
+        }
+        // The rest of the function is the `CREATE FUNCTION`.
+        assert_eq!(at("returns", 2).as_deref(), Some(sql));
+    }
+
+    /// PL/pgSQL compiles an assignment and a `PERFORM` with nothing typed after their head yet.
+    /// The expression ends right after its head, and the cursor after it is where the next token
+    /// is written, like after an unterminated statement.
+    #[test]
+    fn completes_after_the_head_of_an_empty_plpgsql_expression() {
+        for (body, head) in [("total := |;", "total :="), ("perform |;", "perform")] {
+            let sql = format!(
+                "create function one(n int) returns int language plpgsql as $$\ndeclare total int;\nbegin\n  {body}\n  return total;\nend $$;"
+            );
+            let position = sql.find('|').unwrap();
+            let sql = sql.replace('|', "");
+            let doc = Document::new(sql.clone(), 1, &mut Generations::default());
+            let position = TextSize::new(position as u32);
+            let (stmt, _) =
+                get_statement_for_completions(&doc, position).expect("the statement at the cursor");
+            assert!(stmt.is_plpgsql(), "{body}");
+            assert_eq!(&sql[stmt.range()], head, "{body}");
+            assert_eq!(
+                stmt.statement_offset(position),
+                TextSize::of(doc.sql(&stmt)) + TextSize::from(1),
+                "{body}"
+            );
+        }
+
+        // PL/pgSQL rejects an `IF` or a `RETURN` of a value with nothing typed yet, so they are
+        // never in a body that compiles.
+        for body in [
+            "if | then null; end if;",
+            "if |; then null; end if;",
+            "return |;",
+        ] {
+            let sql = format!(
+                "create function one(n int) returns int language plpgsql as $$\nbegin\n  {body}\n  return n;\nend $$;"
+            )
+            .replace('|', "");
+            assert!(pgls_query::parse_plpgsql(&sql).is_err(), "{body}");
+        }
     }
 
     #[test]

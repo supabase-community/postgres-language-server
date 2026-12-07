@@ -23,12 +23,12 @@
 //! [`make_case`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L4122
 //! [`read_cursor_args`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3833
 
-use pgls_query::Identifier;
 use pgls_query::NodeEnum;
 use pgls_query::protobuf::{
     PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, Token, p_lpg_sql_datum,
     p_lpg_sql_stmt::Node,
 };
+use pgls_query::{CASE_VARIABLE_PREFIX, Identifier};
 use pgls_text_size::{TextRange, TextSize};
 
 use crate::function_body::{
@@ -39,12 +39,6 @@ use crate::function_body::{
 /// expression. Postgres stores the number of a statement in 32 bits, and a body of millions of
 /// statements takes it minutes to compile, so a walk that gets this far is broken.
 const WALK_STEPS_MAX: usize = 10_000_000;
-
-/// The start of the name of the variable that PL/pgSQL compares the `WHEN` values of a `CASE`
-/// with a test expression to, see [`make_case`].
-///
-/// [`make_case`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L4122
-const CASE_VARIABLE_PREFIX: &str = "\"__Case__Variable_";
 
 /// The body of a PL/pgSQL function or `DO` block in the text of the statement that holds it.
 #[derive(Debug, Clone)]
@@ -822,7 +816,8 @@ impl<'a> PlpgsqlBody<'a> {
     fn find(&self, query: &str, from: TextSize, line_end: TextSize) -> Option<Found> {
         // The `WHEN` values of a `CASE` with a test expression are compared to a variable.
         let (prefix, inner, suffix) = match query
-            .strip_prefix(CASE_VARIABLE_PREFIX)
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_prefix(CASE_VARIABLE_PREFIX))
             .and_then(|rest| rest.split_once("\" IN ("))
             .and_then(|(_, values)| values.strip_suffix(')'))
         {
@@ -1020,7 +1015,8 @@ impl PlpgsqlBody<'_> {
     /// Whether `query` is the query that PL/pgSQL makes of `text`.
     fn is_copy(query: &str, text: &str) -> bool {
         let query = query
-            .strip_prefix(CASE_VARIABLE_PREFIX)
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_prefix(CASE_VARIABLE_PREFIX))
             .and_then(|rest| rest.split_once("\" IN ("))
             .and_then(|(_, values)| values.strip_suffix(')'))
             .unwrap_or(query);
