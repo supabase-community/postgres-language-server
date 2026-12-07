@@ -27,10 +27,8 @@ check:
   lint/noTransactionControlInFunction: 7
   lint/noUnreachableCode: 13
   lint/noUnreadVariables: 16
-  lint/noUnreadVariables: 16
   lint/noUnsafeDynamicSql: 1
   lint/noUnusedParameters: 5
-  lint/noUnusedVariables: 15
   lint/noUnusedVariables: 15
   lint/preferAssignment: 2
   lint/preferBigInt: 25
@@ -40,7 +38,6 @@ check:
   lint/requireColumnQualifier: 61
   lint/requireConcurrentIndexCreation: 1
   lint/requireFunctionSchema: 278
-  lint/requireFunctionSchema: 276
   lint/requireFunctionSearchPath: 136
   lint/requireIdleInTransactionTimeout: 31
   lint/requireOperatorSchema: 141
