@@ -988,8 +988,20 @@ impl PlpgsqlBody<'_> {
         let query = self
             .value
             .get(std::ops::Range::<usize>::from(piece.range))?;
+        // An empty piece starts after the space after the token before it. Its statement starts
+        // at the end of that token, like a statement of the document ends before the space after
+        // it, so a cursor after the space is ready to write the next token for the completions.
+        let range = if piece.range.is_empty() {
+            let before = self
+                .value
+                .get(..usize::from(piece.range.start()))?
+                .trim_end();
+            TextRange::empty(TextSize::of(before))
+        } else {
+            piece.range
+        };
         let found = Found {
-            range: piece.range,
+            range,
             replaced: Vec::new(),
         };
         let statement = if is_expression {
