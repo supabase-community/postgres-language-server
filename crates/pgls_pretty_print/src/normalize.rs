@@ -642,7 +642,7 @@ mod tests {
 /// A PL/pgSQL function as the round trip of a formatted body compares it: without the lines of its
 /// statements and variables, and with its expressions, in the order of
 /// [`PLpgSqlFunction::expressions`], as their normalized SQL.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct NormalizedPlpgsqlFunction {
     function: PLpgSqlFunction,
     expressions: Vec<NormalizedPlpgsqlExpr>,
@@ -650,7 +650,7 @@ pub(crate) struct NormalizedPlpgsqlFunction {
 
 /// The SQL of a PL/pgSQL expression as the round trip compares it, see [`PLpgSqlExpr::sql`]: its
 /// tree normalized like [`normalize_ast`], or its text as written.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum NormalizedPlpgsqlExpr {
     Statement(NodeEnum),
     Select(NodeEnum),
