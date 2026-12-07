@@ -19,12 +19,10 @@ use rayon::prelude::*;
 
 /// The rules and pairs whose sentences fail the round trip for a known reason, with the fix in
 /// another change. A new failure fails the test; a listed one that passes is printed, to be removed.
-const KNOWN_FAILURES: &[(&str, &str)] = &[
-    (
-        "any_name: ColId attrs at 1 of common_func_opt_item: SUPPORT any_name",
-        "a qualified support function, the name-form audit's",
-    ),
-];
+const KNOWN_FAILURES: &[(&str, &str)] = &[(
+    "any_name: ColId attrs at 1 of common_func_opt_item: SUPPORT any_name",
+    "a qualified support function, the name-form audit's",
+)];
 
 /// The least share of the sentences, in percent, that Postgres parses as one statement. About
 /// 97% of the rules' and 90% of the pairs' do, the others being rejected by an action of `gram.y`;
