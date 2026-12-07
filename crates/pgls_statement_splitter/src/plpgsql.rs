@@ -3,6 +3,7 @@
 //! grammar reads them, also while the body is typed and doesn't compile, see [`PlpgsqlSplit`].
 
 use pgls_lexer::Lexer;
+pub use pgls_lexer::PlpgsqlKeyword;
 use pgls_text_size::{TextRange, TextSize};
 
 use crate::splitter::PlpgsqlSplitter;
@@ -51,7 +52,8 @@ pub enum PlpgsqlPieceKind {
     Declaration(usize),
     /// A statement, see [`PlpgsqlStatementKind`].
     Statement(PlpgsqlStatementKind),
-    /// A keyword of a block, branch or loop. `END` goes up to its `;`, with the `IF`, `LOOP` or
+    /// A keyword of a block, branch or loop: `DECLARE`, `BEGIN`, `EXCEPTION`, `WHEN`, `THEN`,
+    /// `ELSIF`, `ELSE`, `LOOP` or `END`. `END` goes up to its `;`, with the `IF`, `LOOP` or
     /// `CASE` and the label after it.
     Keyword(PlpgsqlKeyword),
     /// An expression, which PL/pgSQL reads as `SELECT <expression>`: a condition, the value of
@@ -105,19 +107,6 @@ pub enum PlpgsqlStatementKind {
     Null,
     Commit,
     Rollback,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlpgsqlKeyword {
-    Declare,
-    Begin,
-    Exception,
-    When,
-    Then,
-    Elsif,
-    Else,
-    Loop,
-    End,
 }
 
 /// A name that a `DECLARE` section, a cursor or an integer `FOR` loop declares, see
@@ -371,6 +360,37 @@ begin
   end;
 end";
         insta::assert_snapshot!(PlpgsqlSplit::new(body).outline(body));
+    }
+
+    #[test]
+    fn reads_keywords_like_plpgsqls_scanner() {
+        // Keywords in any case, `ELSEIF` like `ELSIF`, and an unreserved keyword before a `.`
+        // as a name: `close.t` continues the statement before it.
+        let body = "
+BEGIN
+  IF x THEN NULL; ELSEIF y THEN NULL; END IF;
+  analyze
+    close.t;
+  Return 1;
+End";
+        insta::assert_snapshot!(PlpgsqlSplit::new(body).outline(body), @r#"
+        Statement(Block) "BEGIN\n  IF x THEN NULL; ELSEIF y THEN NULL; END IF;\n  analyze\n    close.t;\n  Return 1;\nEnd"
+          Keyword(Begin) "BEGIN"
+          Statement(If) "IF x THEN NULL; ELSEIF y THEN NULL; END IF;"
+            Expression "x"
+            Keyword(Then) "THEN"
+            Statement(Null) "NULL;"
+            Keyword(Elsif) "ELSEIF"
+            Expression "y"
+            Keyword(Then) "THEN"
+            Statement(Null) "NULL;"
+            Keyword(End) "END IF;"
+          Statement(ExecSql) "analyze\n    close.t;"
+            Query "analyze\n    close.t"
+          Statement(Return) "Return 1;"
+            Expression "1"
+          Keyword(End) "End"
+        "#);
     }
 
     #[test]
