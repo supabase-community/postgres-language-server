@@ -2773,6 +2773,7 @@ dependencies = [
  "pgls_postgres_regress",
  "pgls_query",
  "pgls_query_ext",
+ "pgls_statement_splitter",
  "pgls_test_utils",
  "pgls_text_size",
  "rustc-hash",

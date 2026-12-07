@@ -200,6 +200,11 @@ impl<'a> PlpgsqlBody<'a> {
         &self.value
     }
 
+    /// The pieces and tokens of the body's value.
+    pub fn split(&self) -> &PlpgsqlSplit {
+        &self.split
+    }
+
     /// The range in the statement of `range` in the body's value.
     pub fn to_statement(&self, range: TextRange) -> TextRange {
         let range = self.offsets.range_to_source(range) + self.range.start();
