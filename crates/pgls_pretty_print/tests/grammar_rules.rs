@@ -7,6 +7,10 @@
 //! is a value in a place, like a qualified table in `COMMENT ON CONSTRAINT c ON s.t`, which no
 //! regression statement has (#1582).
 //!
+//! A refusal of the printer fails the test too: it leaves a statement as written for a comment it
+//! can't place or an empty string `''` the AST doesn't keep (`FormatError`), and a sentence has
+//! neither, so a refused sentence is one the printer doesn't format.
+//!
 //! A sentence of the grammar that Postgres doesn't parse as one statement in any of the spellings
 //! `LrParser::rule_sentences` tries is skipped: the precedences and the actions of `gram.y` reject
 //! some. Takes about a second in debug for the rules and two for the pairs.
@@ -17,8 +21,9 @@ use pgls_pretty_print::FormatConfig;
 use pgls_query::{LrParser, RuleSentence};
 use rayon::prelude::*;
 
-/// The rules and pairs whose sentences fail the round trip for a known reason, with the fix in
-/// another change. A new failure fails the test; a listed one that passes is printed, to be removed.
+/// The rules and pairs whose sentences fail the round trip or are refused for a known reason, with
+/// the fix in another change. A new failure fails the test; a listed one that passes is printed, to
+/// be removed.
 const KNOWN_FAILURES: &[(&str, &str)] = &[(
     "any_name: ColId attrs at 1 of common_func_opt_item: SUPPORT any_name",
     "a qualified support function, the name-form audit's",
@@ -72,9 +77,11 @@ impl Sentences {
                 let failure = catch_unwind(AssertUnwindSafe(|| config.round_trip_failure(sql)))
                     .unwrap_or_else(|_| Ok(Some(format!("the printer panics\n{sql}"))));
                 let failure = match failure {
-                    // Another refusal leaves the statement as written, so nothing is checked.
-                    Ok(None) | Err(_) => None,
+                    Ok(None) => None,
                     Ok(Some(failure)) => Some(format!("{rule}\n{failure}")),
+                    Err(refusal) => {
+                        Some(format!("{rule}\nthe printer refuses it: {refusal}\n{sql}"))
+                    }
                 };
                 let known = KNOWN_FAILURES.iter().find(|(known, _)| rule == known);
                 (known, failure)
@@ -91,7 +98,7 @@ impl Sentences {
             .collect::<Vec<_>>();
         assert!(
             failures.is_empty(),
-            "{} sentences fail the round trip:\n\n{}",
+            "{} sentences fail the round trip or are refused:\n\n{}",
             failures.len(),
             failures.join("\n\n")
         );
