@@ -545,6 +545,32 @@ export interface OnHoverResult {
    */
   markdown_blocks: string[];
 }
+export interface GoToDefinitionParams {
+  path: PgLSPath;
+  position: TextSize;
+  project_key: ProjectKey;
+}
+export interface GoToDefinitionResult {
+  /**
+   * Where the name at the position is declared, in the same file. Empty if it isn't a variable or parameter of a PL/pgSQL function, or its declaration wasn't found.
+   */
+  ranges: TextRange[];
+}
+export interface FindReferencesParams {
+  /**
+   * Whether the declaration is one of the references.
+   */
+  include_declaration: boolean;
+  path: PgLSPath;
+  position: TextSize;
+  project_key: ProjectKey;
+}
+export interface FindReferencesResult {
+  /**
+   * The uses of the name at the position in the same file, in order. Empty if it isn't a variable or parameter of a PL/pgSQL function.
+   */
+  ranges: TextRange[];
+}
 export interface PullInlayHintsParams {
   path: PgLSPath;
   project_key: ProjectKey;
@@ -825,7 +851,7 @@ export interface PartialFormatConfiguration {
    */
   logicalOperatorPlacement?: LogicalOperatorPlacement;
   /**
-   * If `true`, skip formatting of SQL function bodies (keep them verbatim). Default: `false`.
+   * If `true`, skip formatting of SQL and PL/pgSQL function and `DO` bodies (keep them verbatim). Default: `false`.
    */
   skipFnBodies?: boolean;
   /**
@@ -2061,6 +2087,8 @@ export interface Workspace {
   fixFile(params: FixFileParams): Promise<FixFileResult>;
   getCompletions(params: GetCompletionsParams): Promise<CompletionsResult>;
   onHover(params: OnHoverParams): Promise<OnHoverResult>;
+  goToDefinition(params: GoToDefinitionParams): Promise<GoToDefinitionResult>;
+  findReferences(params: FindReferencesParams): Promise<FindReferencesResult>;
   pullInlayHints(params: PullInlayHintsParams): Promise<PullInlayHintsResult>;
   pullSemanticTokens(params: PullSemanticTokensParams): Promise<PullSemanticTokensResult>;
   registerProjectFolder(params: RegisterProjectFolderParams): Promise<ProjectKey>;
@@ -2103,6 +2131,12 @@ export function createWorkspace(transport: Transport): Workspace {
     },
     onHover(params) {
       return transport.request("pgls/on_hover", params);
+    },
+    goToDefinition(params) {
+      return transport.request("pgls/go_to_definition", params);
+    },
+    findReferences(params) {
+      return transport.request("pgls/find_references", params);
     },
     pullInlayHints(params) {
       return transport.request("pgls/pull_inlay_hints", params);

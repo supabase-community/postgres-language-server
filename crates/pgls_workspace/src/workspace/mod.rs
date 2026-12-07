@@ -219,6 +219,16 @@ macro_rules! for_each_workspace_method {
             fn on_hover($crate::features::on_hover::OnHoverParams)
                 -> $crate::features::on_hover::OnHoverResult;
 
+            /// Where the name at a position is declared: a variable or parameter of a PL/pgSQL
+            /// function.
+            fn go_to_definition($crate::features::goto_definition::GoToDefinitionParams)
+                -> $crate::features::goto_definition::GoToDefinitionResult;
+
+            /// The uses of the name at a position in its PL/pgSQL function: a variable or
+            /// parameter of the function.
+            fn find_references($crate::features::references::FindReferencesParams)
+                -> $crate::features::references::FindReferencesResult;
+
             /// The inlay hints of the statements that overlap a range, like the names of the
             /// parameters that function arguments are passed to.
             fn pull_inlay_hints($crate::features::inlay_hints::PullInlayHintsParams)

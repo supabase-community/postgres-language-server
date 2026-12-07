@@ -121,21 +121,44 @@ impl Expression {
 struct Body<'a> {
     setup: &'a str,
     sql: &'a str,
+    /// The test database, `None` for a catalog without a database.
+    database: Option<Arc<CatalogBase>>,
 }
 
 impl<'a> Body<'a> {
     fn new(sql: &'a str) -> Self {
-        Self { setup: "", sql }
+        Self::after("", sql)
     }
 
     fn after(setup: &'a str, sql: &'a str) -> Self {
-        Self { setup, sql }
+        Self {
+            setup,
+            sql,
+            database: Some(database()),
+        }
+    }
+
+    /// The function in a database whose `plpgsql.variable_conflict` setting the snapshot read
+    /// as `setting`.
+    fn with_variable_conflict_setting(mut self, setting: Option<&str>) -> Self {
+        let mut snapshot = database().snapshot().as_ref().clone();
+        snapshot.version.plpgsql_variable_conflict = setting.map(str::to_owned);
+        self.database = Some(Arc::new(CatalogBase::new(Arc::new(snapshot))));
+        self
+    }
+
+    fn without_database(mut self) -> Self {
+        self.database = None;
+        self
     }
 
     /// Each expression's SQL and resolution.
     fn resolve(&self) -> Vec<(Expression, Resolution)> {
         let search_path = vec!["public".to_owned()];
-        let mut catalog = Catalog::from_base(database());
+        let mut catalog = self
+            .database
+            .clone()
+            .map_or_else(Catalog::without_database, Catalog::from_base);
         for stmt in pgls_query::parse(self.setup).expect("valid setup").stmts() {
             crate::apply_resolved(&mut catalog, stmt, &search_path);
         }
@@ -512,6 +535,54 @@ fn variables_that_are_also_columns_conflict() {
     assert_eq!(
         Body::new(&function("#variable_conflict use_variable")).findings(),
         []
+    );
+    let conflicts = [conflict("id", "users"), conflict("id", "posts")];
+    // Without the option, the database's `plpgsql.variable_conflict` setting decides, `error`
+    // when the snapshot didn't read it.
+    for (setting, reported) in [
+        (None, true),
+        (Some("error"), true),
+        (Some("use_column"), false),
+        (Some("use_variable"), false),
+        (Some("USE_COLUMN"), false),
+        (Some("invalid"), true),
+    ] {
+        let expected = if reported { &conflicts[..] } else { &[] };
+        assert_eq!(
+            Body::new(&function(""))
+                .with_variable_conflict_setting(setting)
+                .findings(),
+            expected,
+            "{setting:?}"
+        );
+        // The option wins over the setting, after other options and comments too.
+        assert_eq!(
+            Body::new(&function(
+                "-- options\n#print_strict_params on\n/* x */ #Variable_Conflict error"
+            ))
+            .with_variable_conflict_setting(setting)
+            .findings(),
+            conflicts,
+            "{setting:?}"
+        );
+        assert_eq!(
+            Body::new(&function("#variable_conflict use_column"))
+                .with_variable_conflict_setting(setting)
+                .findings(),
+            [],
+            "{setting:?}"
+        );
+    }
+    // Without a database, the setting has its default.
+    assert_eq!(
+        Body::after(
+            "create table users (id int8, name text);
+            create table posts (id int8, title text, user_id int8);",
+            &function(""),
+        )
+        .without_database()
+        .findings(),
+        conflicts
     );
     // `RETURNS TABLE` columns are variables too.
     assert_eq!(
