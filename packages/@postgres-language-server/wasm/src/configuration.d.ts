@@ -188,7 +188,7 @@ export interface PartialFormatConfiguration {
    */
   logicalOperatorPlacement?: LogicalOperatorPlacement;
   /**
-   * If `true`, skip formatting of SQL function bodies (keep them verbatim). Default: `false`.
+   * If `true`, skip formatting of SQL and PL/pgSQL function and `DO` bodies (keep them verbatim). Default: `false`.
    */
   skipFnBodies?: boolean;
   /**
@@ -451,6 +451,10 @@ export interface LinterGroups {
    * New rules that are still being tested. Never enabled by presets.
    */
   nursery?: RulePlainConfiguration;
+  /**
+   * Valid code that is slower than it needs to be. Not enabled by the recommended preset.
+   */
+  performance?: RulePlainConfiguration;
   /**
    * Valid code that may be dangerous against a live database: locks, rewrites, or blocking.
    */
@@ -758,6 +762,22 @@ export interface LinterRules {
    */
   multipleAlterTable?: RuleConfiguration_for_Null;
   /**
+   * An expression of a PL/pgSQL function or DO block that ends in a word Postgres reads as a label.
+   */
+  noLabeledExpression?: RuleConfiguration_for_Null;
+  /**
+   * An expression of a PL/pgSQL function or DO block that returns several columns, like x := 1, 2.
+   */
+  noMultiColumnExpression?: RuleConfiguration_for_Null;
+  /**
+   * An expression of a PL/pgSQL function or DO block that is a query, like x := a from t.
+   */
+  noQueryInExpression?: RuleConfiguration_for_Null;
+  /**
+   * A cursor name given as a string in a PL/pgSQL function or DO block, like curs := 'mycursor'.
+   */
+  noRefcursorName?: RuleConfiguration_for_Null;
+  /**
    * RAISE without parameters outside an exception handler.
    */
   noReraiseOutsideHandler?: RuleConfiguration_for_Null;
@@ -773,6 +793,10 @@ export interface LinterRules {
    * An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates.
    */
   operatorTypeMismatch?: RuleConfiguration_for_Null;
+  /**
+   * SELECT expr INTO variable without a FROM in a PL/pgSQL function or DO block, where an assignment variable := expr does the same.
+   */
+  preferAssignment?: RuleConfiguration_for_Null;
   /**
    * Prefer BIGINT over smaller integer types.
    */

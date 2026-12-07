@@ -452,6 +452,30 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     },
     LinterRuleMetadata {
         group: "correctness",
+        name: "noLabeledExpression",
+        recommended: true,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noMultiColumnExpression",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noQueryInExpression",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "style",
+        name: "noRefcursorName",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
         name: "noReraiseOutsideHandler",
         recommended: true,
         severity: Severity::Error,
@@ -473,6 +497,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
         name: "operatorTypeMismatch",
         recommended: true,
         severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "performance",
+        name: "preferAssignment",
+        recommended: false,
+        severity: Severity::Warning,
     },
     LinterRuleMetadata {
         group: "style",
@@ -666,6 +696,7 @@ pub const LINTER_GROUPS: &[&str] = &[
     "correctness",
     "safety",
     "destructive",
+    "performance",
     "style",
     "typecheck",
     "nursery",
@@ -936,6 +967,21 @@ pub struct Rules {
     #[doc = "Multiple ALTER TABLE statements on the same table should be combined into a single statement."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multiple_alter_table: Option<RuleConfiguration<pgls_analyser::options::MultipleAlterTable>>,
+    #[doc = "An expression of a PL/pgSQL function or DO block that ends in a word Postgres reads as a label."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_labeled_expression:
+        Option<RuleConfiguration<pgls_analyser::options::NoLabeledExpression>>,
+    #[doc = "An expression of a PL/pgSQL function or DO block that returns several columns, like x := 1, 2."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_multi_column_expression:
+        Option<RuleConfiguration<pgls_analyser::options::NoMultiColumnExpression>>,
+    #[doc = "An expression of a PL/pgSQL function or DO block that is a query, like x := a from t."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_query_in_expression:
+        Option<RuleConfiguration<pgls_analyser::options::NoQueryInExpression>>,
+    #[doc = "A cursor name given as a string in a PL/pgSQL function or DO block, like curs := 'mycursor'."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_refcursor_name: Option<RuleConfiguration<pgls_analyser::options::NoRefcursorName>>,
     #[doc = "RAISE without parameters outside an exception handler."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_reraise_outside_handler:
@@ -951,6 +997,9 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operator_type_mismatch:
         Option<RuleConfiguration<pgls_analyser::options::OperatorTypeMismatch>>,
+    #[doc = "SELECT expr INTO variable without a FROM in a PL/pgSQL function or DO block, where an assignment variable := expr does the same."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefer_assignment: Option<RuleConfiguration<pgls_analyser::options::PreferAssignment>>,
     #[doc = "Prefer BIGINT over smaller integer types."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefer_big_int: Option<RuleConfiguration<pgls_analyser::options::PreferBigInt>>,
@@ -1306,6 +1355,22 @@ impl Rules {
                 .multiple_alter_table
                 .as_ref()
                 .map(RuleConfiguration::level),
+            "noLabeledExpression" => self
+                .no_labeled_expression
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noMultiColumnExpression" => self
+                .no_multi_column_expression
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noQueryInExpression" => self
+                .no_query_in_expression
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noRefcursorName" => self
+                .no_refcursor_name
+                .as_ref()
+                .map(RuleConfiguration::level),
             "noReraiseOutsideHandler" => self
                 .no_reraise_outside_handler
                 .as_ref()
@@ -1320,6 +1385,10 @@ impl Rules {
                 .map(RuleConfiguration::level),
             "operatorTypeMismatch" => self
                 .operator_type_mismatch
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "preferAssignment" => self
+                .prefer_assignment
                 .as_ref()
                 .map(RuleConfiguration::level),
             "preferBigInt" => self.prefer_big_int.as_ref().map(RuleConfiguration::level),
@@ -1707,6 +1776,22 @@ impl Rules {
                 .multiple_alter_table
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
+            "noLabeledExpression" => self
+                .no_labeled_expression
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noMultiColumnExpression" => self
+                .no_multi_column_expression
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noQueryInExpression" => self
+                .no_query_in_expression
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noRefcursorName" => self
+                .no_refcursor_name
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
             "noReraiseOutsideHandler" => self
                 .no_reraise_outside_handler
                 .as_ref()
@@ -1721,6 +1806,10 @@ impl Rules {
                 .and_then(RuleConfiguration::get_options),
             "operatorTypeMismatch" => self
                 .operator_type_mismatch
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "preferAssignment" => self
+                .prefer_assignment
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "preferBigInt" => self
@@ -2549,6 +2638,9 @@ pub struct Groups {
     #[doc = "Code that loses data or breaks existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destructive: Option<RulePlainConfiguration>,
+    #[doc = "Valid code that is slower than it needs to be. Not enabled by the recommended preset."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub performance: Option<RulePlainConfiguration>,
     #[doc = "Schema design preferences. Not enabled by the recommended preset."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub style: Option<RulePlainConfiguration>,
@@ -2566,6 +2658,7 @@ impl Groups {
             "correctness" => self.correctness,
             "safety" => self.safety,
             "destructive" => self.destructive,
+            "performance" => self.performance,
             "style" => self.style,
             "typecheck" => self.typecheck,
             "nursery" => self.nursery,

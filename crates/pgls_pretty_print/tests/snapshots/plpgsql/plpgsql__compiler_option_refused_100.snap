@@ -1,0 +1,10 @@
+---
+source: crates/pgls_pretty_print/tests/plpgsql.rs
+input_file: crates/pgls_pretty_print/tests/data/plpgsql/compiler_option_refused.sql
+---
+-- left as written: the body sets a compiler option
+create function f(a int) returns int language plpgsql as $$
+#variable_conflict use_column
+begin
+  return a;
+end $$;
