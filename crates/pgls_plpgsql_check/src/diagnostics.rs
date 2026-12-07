@@ -142,6 +142,152 @@ impl PlPgSqlCheckIssue {
         match message {
             // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1567
             "unreachable code" => Some(category!("lint/noUnreachableCode")),
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1189
+            "RAISE without parameters cannot be used outside an exception handler" => {
+                Some(category!("lint/noReraiseOutsideHandler"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1303
+            "GET STACKED DIAGNOSTICS cannot be used outside an exception handler" => {
+                Some(category!("lint/noStackedDiagnosticsOutsideHandler"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L762
+            "the expression has a label" => Some(category!("lint/noLabeledExpression")),
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L1168
+            "expression is not pure expression" => Some(category!("lint/noQueryInExpression")),
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L919
+            "detected \"SELECT expr INTO variable\"" => Some(category!("lint/preferAssignment")),
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L2524
+            "obsolete setting of refcursor or cursor variable" => {
+                Some(category!("lint/noRefcursorName"))
+            }
+            // `query "%s" returned %d columns`, and Postgres' error on an assignment, `assignment
+            // source returned %d columns`, which plpgsql_check passes on.
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/typdesc.c#L434
+            _ if (message.starts_with("query \"")
+                || message.starts_with("assignment source returned "))
+                && message.ends_with(" columns")
+                && !message.ends_with(" 0 columns") =>
+            {
+                Some(category!("lint/noMultiColumnExpression"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1384
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L216
+            "invalid transaction termination"
+            | "cannot commit while a subtransaction is active"
+            | "cannot roll back while a subtransaction is active"
+            | "cannot begin/end transactions in PL/pgSQL" => {
+                Some(category!("lint/noTransactionControlInFunction"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L210
+            "cannot COPY to/from client in PL/pgSQL" => {
+                Some(category!("lint/noCopyClientInFunction"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L2818
+            "query has no destination for result data" => Some(category!("lint/requireSelectInto")),
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L2836
+            "query does not return data" => Some(category!("lint/noIntoWithoutReturning")),
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L1441
+            message if message.ends_with(" is not allowed in a non volatile function") => {
+                Some(category!("lint/noWriteInStableFunction"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/assign.c#L108
+            message
+                if message.starts_with("variable \"")
+                    && message.ends_with("\" is declared CONSTANT") =>
+            {
+                Some(category!("lint/noConstantAssignment"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/expr_walk.c#L483-L1000
+            "too few arguments for format()"
+            | "unterminated format() type specifier"
+            | "format specifies argument 0, but arguments are numbered from 1"
+            | "width argument position must be ended by \"$\""
+            | "number is out of range" => Some(category!("lint/invalidFormatString")),
+            message if message.starts_with("unrecognized format() type specifier ") => {
+                Some(category!("lint/invalidFormatString"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/expr_walk.c#L449
+            "unused parameters of function \"format\"" => {
+                Some(category!("lint/noUnusedFormatArguments"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_function.c#L698
+            "control reached end of function without RETURN" => {
+                Some(category!("lint/requireReturn"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L182
+            _ if message.starts_with("parameter \"") && message.ends_with("\" is shadowed") => {
+                Some(category!("lint/noShadowedParameters"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L209
+            _ if message.ends_with("\" shadows a previously defined variable") => {
+                Some(category!("lint/noShadowedVariables"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_function.c#L801
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L160
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1679
+            _ if message.starts_with("name of ") && message.ends_with("\" is reserved keyword") => {
+                Some(category!("lint/noReservedKeywordNames"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/report.c#L231
+            _ if self.message_is("unused variable \"%s\"") => {
+                Some(category!("lint/noUnusedVariables"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/report.c#L259
+            _ if self.message_is("never read variable \"%s\"") => {
+                Some(category!("lint/noUnreadVariables"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/report.c#L288
+            _ if self.message_is("unused parameter \"%s\"") => {
+                Some(category!("lint/noUnusedParameters"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/report.c#L318
+            _ if self.message_is("parameter \"%s\" is never read") => {
+                Some(category!("lint/noUnreadParameters"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/report.c#L379
+            _ if self.message_is("unmodified OUT variable \"%s\"")
+                || self.message_is("OUT variable \"%s\" is maybe unmodified") =>
+            {
+                Some(category!("lint/noUnassignedOutParameters"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/report.c#L363
+            _ if self.message_is("composite OUT variable \"%s\" is not single argument") => {
+                Some(category!("lint/noCompositeOutParameter"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/assign.c#L52
+            _ if self.message_is("auto variable \"%s\" should not be modified by user") => {
+                Some(category!("lint/noAutomaticVariableAssignment"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_function.c#L217
+            "The function has not assigned SEARCH_PATH configuration variable"
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_function.c#L306
+            | "The \"pg_catalog\" is not at first position in the SEARCH_PATH."
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_function.c#L315
+            | "The \"pg_temp\" is not included in the SEARCH_PATH." => {
+                Some(category!("lint/requireFunctionSearchPath"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L2538
+            "text type variable is not sanitized" => Some(category!("lint/noUnsafeDynamicSql")),
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L2476
+            "immutable expression without parameters found" => {
+                Some(category!("lint/noConstantExecute"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L2487
+            "values passed to EXECUTE statement by USING clause was not used" => {
+                Some(category!("lint/noUnusedExecuteParameters"))
+            }
+            // Postgres' `there is no parameter $%d` of the SQL of an `EXECUTE` or a `FOR ... IN
+            // EXECUTE`, which plpgsql_check passes on. In `RETURN QUERY` and `OPEN` it can also be
+            // a parameter of the function that a static query reads.
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L2074
+            message
+                if message.starts_with("there is no parameter $")
+                    && self.statement.as_ref().is_some_and(|stmt| {
+                        matches!(stmt.text.as_str(), "EXECUTE" | "FOR over EXECUTE statement")
+                    }) =>
+            {
+                Some(category!("lint/noUndefinedExecuteParameters"))
+            }
             // The hint tells a conversion that costs from one that may fail.
             // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/assign.c#L298
             "target type is different type than source type" => match self.hint.as_deref() {
@@ -207,6 +353,18 @@ impl PlPgSqlCheckIssue {
             }
             _ => None,
         }
+    }
+
+    /// Whether the message is plpgsql_check's message `template` with a name in place of its
+    /// `%s`, like `unused variable "x"` of `unused variable "%s"`.
+    fn message_is(&self, template: &str) -> bool {
+        let Some((prefix, suffix)) = template.split_once("%s") else {
+            return self.message == template;
+        };
+        self.message
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+            .is_some_and(|name| !name.is_empty())
     }
 
     /// The range of the issue in the statement that holds `body`.
@@ -665,7 +823,17 @@ mod tests {
             sql_state: Some("00000".to_string()),
         };
         let result = PlPgSqlCheckResult {
-            issues: vec![issue("unreachable code"), issue("unused variable \"x\"")],
+            issues: vec![
+                issue("unreachable code"),
+                issue("control reached end of function without RETURN"),
+                issue("unused variable \"x\""),
+                issue("query \"a, b\" returned 2 columns"),
+                issue("assignment source returned 0 columns"),
+                issue("parameter \"a\" is shadowed"),
+                issue("auto variable \"i\" shadows a previously defined variable"),
+                issue("name of label \"outer\" is reserved keyword"),
+                issue("variable \"x\" is unused"),
+            ],
         };
         let sql = "create function f() returns int language plpgsql as $$begin\n return 1;\n return 2;\nend$$";
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
@@ -675,7 +843,50 @@ mod tests {
             .iter()
             .map(|diagnostic| diagnostic.category.name())
             .collect();
-        assert_eq!(categories, ["lint/noUnreachableCode", "plpgsql_check"]);
+        assert_eq!(
+            categories,
+            [
+                "lint/noUnreachableCode",
+                "lint/requireReturn",
+                "lint/noUnusedVariables",
+                "lint/noMultiColumnExpression",
+                "plpgsql_check",
+                "lint/noShadowedParameters",
+                "lint/noShadowedVariables",
+                "lint/noReservedKeywordNames",
+                "plpgsql_check",
+            ]
+        );
+    }
+
+    /// A missing parameter is the finding of `noUndefinedExecuteParameters` only in the SQL of
+    /// an `EXECUTE`: in a static query it is a parameter of the function.
+    #[test]
+    fn missing_parameters_of_execute_are_relabelled() {
+        let issue = |statement: &str| PlPgSqlCheckIssue {
+            level: "error".to_string(),
+            message: "there is no parameter $1".to_string(),
+            detail: None,
+            hint: None,
+            statement: Some(Statement {
+                line_number: "2".to_string(),
+                text: statement.to_string(),
+            }),
+            query: None,
+            sql_state: Some("42P02".to_string()),
+        };
+        let categories: Vec<_> = ["EXECUTE", "FOR over EXECUTE statement", "RETURN QUERY"]
+            .into_iter()
+            .map(|statement| issue(statement).rule().map(|category| category.name()))
+            .collect();
+        assert_eq!(
+            categories,
+            [
+                Some("lint/noUndefinedExecuteParameters"),
+                Some("lint/noUndefinedExecuteParameters"),
+                None
+            ]
+        );
     }
 
     /// plpgsql_check's warnings on assignments are the findings of two rules, by their hint, and
@@ -775,5 +986,94 @@ mod tests {
         };
         let function = Function::new("\nDECLARE\n  v int := 10 x;\nBEGIN\n  RETURN;\nEND");
         assert_eq!(function.diagnostics(&result)[0].1, Some("10"));
+    }
+
+    /// plpgsql_check's label in a default is the finding of `noLabeledExpression`, which
+    /// reports the default's expression.
+    #[test]
+    fn a_label_in_a_default_is_the_rules_finding() {
+        let result = PlPgSqlCheckResult {
+            issues: vec![PlPgSqlCheckIssue {
+                level: "warning extra".to_string(),
+                message: "the expression has a label".to_string(),
+                detail: None,
+                hint: None,
+                statement: Some(Statement {
+                    line_number: "4".to_string(),
+                    text: "statement block".to_string(),
+                }),
+                query: Some(Query {
+                    position: "1".to_string(),
+                    text: "10 x".to_string(),
+                }),
+                sql_state: Some("42601".to_string()),
+            }],
+        };
+        let function = Function::new("\nDECLARE\n  v int := 10 x;\nBEGIN\n  RETURN;\nEND");
+        let (diagnostic, _) = function.diagnostics(&result).remove(0);
+        assert_eq!(diagnostic.category.name(), "lint/noLabeledExpression");
+        let ast = pgls_query::parse(&function.sql)
+            .unwrap()
+            .into_root()
+            .unwrap();
+        let body = PlpgsqlBody::of(&ast, &function.sql).unwrap();
+        let tree = pgls_query::parse_plpgsql(&function.sql)
+            .unwrap()
+            .into_functions()
+            .remove(0);
+        let sites = RuleSites::of(
+            diagnostic.span.unwrap(),
+            &body,
+            Some(&tree),
+            TextSize::of(function.sql.as_str()),
+        );
+        let start = TextSize::try_from(function.sql.find("10 x").unwrap()).unwrap();
+        assert!(sites.contains(TextRange::at(start, TextSize::of("10 x"))));
+    }
+
+    /// The search path issues, which have no line, are the rule's. The schema that PUBLIC can
+    /// create in isn't: the rule doesn't report it, and a finding of the rule on the same
+    /// function would drop it. Nor is an injection in an expression that isn't simple, which
+    /// `noUnsafeDynamicSql` doesn't look into.
+    #[test]
+    fn security_issues_are_relabelled() {
+        let issue = |message: &str| PlPgSqlCheckIssue {
+            level: "security extra".to_string(),
+            message: message.to_string(),
+            detail: None,
+            hint: None,
+            statement: None,
+            query: None,
+            sql_state: Some("00000".to_string()),
+        };
+        let result = PlPgSqlCheckResult {
+            issues: vec![
+                issue("The function has not assigned SEARCH_PATH configuration variable"),
+                issue("The \"pg_catalog\" is not at first position in the SEARCH_PATH."),
+                issue("The \"pg_temp\" is not included in the SEARCH_PATH."),
+                issue("There is a schema \"public\" in SEARCH_PATH, where PUBLIC can create."),
+                issue("text type variable is not sanitized"),
+                issue("the expression is not SQL injection safe"),
+            ],
+        };
+        let sql = "create function f() returns int language plpgsql as $$begin\n return 1;\nend$$";
+        let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let body = PlpgsqlBody::of(&ast, sql).unwrap();
+        let categories: Vec<_> = result
+            .diagnostics(&body, None)
+            .iter()
+            .map(|diagnostic| diagnostic.category.name())
+            .collect();
+        assert_eq!(
+            categories,
+            [
+                "lint/requireFunctionSearchPath",
+                "lint/requireFunctionSearchPath",
+                "lint/requireFunctionSearchPath",
+                "plpgsql_check",
+                "lint/noUnsafeDynamicSql",
+                "plpgsql_check"
+            ]
+        );
     }
 }

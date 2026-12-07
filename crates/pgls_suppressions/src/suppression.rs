@@ -1,4 +1,4 @@
-use pgls_analyse::{RegistryVisitor, RuleFilter, RuleGroup, RuleMeta};
+use pgls_analyse::{PlpgsqlCheckSwitches, RegistryVisitor, RuleFilter, RuleGroup, RuleMeta};
 use pgls_diagnostics::{Category, Diagnostic, MessageAndDescription};
 use pgls_text_size::{TextRange, TextSize};
 
@@ -91,6 +91,16 @@ impl RuleSpecifier {
             RuleSpecifier::Rule(_, _, ru) => Some(ru),
             _ => None,
         }
+    }
+
+    /// Whether the switches of plpgsql_check turn off the lint rule of this specifier: any rule
+    /// once `check` is off, otherwise a rule that ports a check of a class that is off.
+    pub(crate) fn is_turned_off_by(&self, switches: &PlpgsqlCheckSwitches) -> bool {
+        self.category() == "lint"
+            && switches.turn_off(
+                self.rule()
+                    .and_then(|rule| pgls_analyser::METADATA.plpgsql_check_switch(rule)),
+            )
     }
 
     pub(crate) fn is_disabled(&self, disabled_rules: &[RuleFilter<'_>]) -> bool {

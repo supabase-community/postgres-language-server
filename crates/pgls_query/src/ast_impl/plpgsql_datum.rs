@@ -42,6 +42,25 @@ impl PLpgSqlDatum {
             .collect()
     }
 
+    /// The default value of a variable, which PL/pgSQL assigns to it at the start of its block.
+    pub fn default_value(&self) -> Option<&PLpgSqlExpr> {
+        match self.node.as_ref()? {
+            p_lpg_sql_datum::Node::Var(var) => var.default_val.as_ref(),
+            p_lpg_sql_datum::Node::Row(row) => row.default_val.as_ref(),
+            p_lpg_sql_datum::Node::Rec(rec) => rec.default_val.as_ref(),
+            p_lpg_sql_datum::Node::Recfield(_) => None,
+        }
+    }
+
+    /// Whether the variable is declared `CONSTANT`. A row and a field of a record can't be.
+    pub fn is_constant(&self) -> bool {
+        match &self.node {
+            Some(p_lpg_sql_datum::Node::Var(var)) => var.isconst,
+            Some(p_lpg_sql_datum::Node::Rec(rec)) => rec.isconst,
+            _ => false,
+        }
+    }
+
     /// The default value of a variable, and the query of a cursor variable.
     pub fn expressions(&self) -> Vec<&PLpgSqlExpr> {
         match &self.node {

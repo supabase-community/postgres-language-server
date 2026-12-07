@@ -85,6 +85,7 @@ async fn test_hover_at_cursor_on(
         stmt_sql: &sql,
         ts_tree: &tree,
         references: &references,
+        function: None,
     })
     .unwrap_or_default();
 

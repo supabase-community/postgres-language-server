@@ -302,12 +302,16 @@ impl<'a> Resolver<'a> {
     }
 
     /// What a name that is both a variable and a column resolves to. In a SQL function, a column
-    /// takes precedence over a parameter ([`sql_fn_post_column_ref`]).
+    /// takes precedence over a parameter ([`sql_fn_post_column_ref`]). In PL/pgSQL, the body's
+    /// `#variable_conflict` option decides, or else the database's `plpgsql.variable_conflict`
+    /// setting, `error` without a database.
     ///
     /// [`sql_fn_post_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/functions.c#L353
     pub(crate) fn variable_conflict(&self) -> VariableConflict {
         self.plpgsql().map_or(VariableConflict::UseColumn, |scope| {
-            scope.names.variable_conflict
+            scope.names.variable_conflict.unwrap_or_else(|| {
+                VariableConflict::of_setting(self.catalog.plpgsql_variable_conflict())
+            })
         })
     }
 

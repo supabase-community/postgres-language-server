@@ -212,6 +212,8 @@ impl LspHandler {
             "shutdown" => self.shutdown(id),
             "textDocument/completion" => self.completion(params, id),
             "textDocument/hover" => self.hover(params, id),
+            "textDocument/definition" => self.definition(params, id),
+            "textDocument/references" => self.references(params, id),
             "textDocument/codeAction" => self.code_action(params, id),
             _ => JsonRpcResponse::error(id, -32601, &format!("Method not found: {method}")),
         }
@@ -267,6 +269,8 @@ impl LspHandler {
                     ..Default::default()
                 }),
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
+                definition_provider: Some(OneOf::Left(true)),
+                references_provider: Some(OneOf::Left(true)),
                 code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
                 ..Default::default()
             },
@@ -360,6 +364,85 @@ impl LspHandler {
         });
 
         JsonRpcResponse::success(id, hover)
+    }
+
+    fn definition(&mut self, params: Option<Value>, id: Value) -> JsonRpcResponse {
+        let params: GotoDefinitionParams = match params.and_then(|p| serde_json::from_value(p).ok())
+        {
+            Some(p) => p,
+            None => {
+                return JsonRpcResponse::error(id, -32602, "Invalid params for definition");
+            }
+        };
+
+        let uri = params.text_document_position_params.text_document.uri;
+        let position = params.text_document_position_params.position;
+
+        let Some(doc) = self.documents.get(uri.as_str()) else {
+            return JsonRpcResponse::error(id, -32002, &format!("Document not found: {uri:?}"));
+        };
+
+        let offset = position_to_offset(&doc.line_index, position);
+        let ranges = self
+            .workspace
+            .definition(uri.as_str(), offset as u32)
+            .unwrap_or_default();
+        let locations = Self::locations(&doc.line_index, &uri, ranges);
+
+        JsonRpcResponse::success(
+            id,
+            (!locations.is_empty()).then_some(GotoDefinitionResponse::Array(locations)),
+        )
+    }
+
+    fn references(&mut self, params: Option<Value>, id: Value) -> JsonRpcResponse {
+        let params: ReferenceParams = match params.and_then(|p| serde_json::from_value(p).ok()) {
+            Some(p) => p,
+            None => {
+                return JsonRpcResponse::error(id, -32602, "Invalid params for references");
+            }
+        };
+
+        let uri = params.text_document_position.text_document.uri;
+        let position = params.text_document_position.position;
+
+        let Some(doc) = self.documents.get(uri.as_str()) else {
+            return JsonRpcResponse::error(id, -32002, &format!("Document not found: {uri:?}"));
+        };
+
+        let offset = position_to_offset(&doc.line_index, position);
+        let ranges = self
+            .workspace
+            .references(
+                uri.as_str(),
+                offset as u32,
+                params.context.include_declaration,
+            )
+            .unwrap_or_default();
+        let locations = Self::locations(&doc.line_index, &uri, ranges);
+
+        JsonRpcResponse::success(id, (!locations.is_empty()).then_some(locations))
+    }
+
+    /// The locations of `ranges` in the document at `uri`, leaving out a range that can't be
+    /// placed.
+    fn locations(
+        line_index: &LineIndex,
+        uri: &Uri,
+        ranges: Vec<pgls_text_size::TextRange>,
+    ) -> Vec<Location> {
+        ranges
+            .into_iter()
+            .filter_map(|range| {
+                Some(Location::new(
+                    uri.clone(),
+                    Range {
+                        start: offset_to_position(line_index, range.start().into())?,
+                        end: offset_to_position(line_index, range.end().into())?,
+                    },
+                ))
+            })
+            .collect()
     }
 
     /// The fixes and suppressions of the lint diagnostics at the start of the range, like the
