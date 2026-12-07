@@ -11,7 +11,7 @@ pub use change::TextChange;
 use diagnostics::SplitDiagnostic;
 use pgls_lexer::{Lexed, Lexer, SyntaxKind, convert_to_positional_params};
 use pgls_text_size::{TextRange, TextSize};
-use splitter::{SplitResult as PassResult, Splitter, TRIVIA_TOKENS, source};
+use splitter::{HoldBack, SplitResult as PassResult, Splitter, TRIVIA_TOKENS, source};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SplitResult {
@@ -42,7 +42,7 @@ pub struct SplitResult {
 /// two just because it is formatted across a blank line.
 pub fn split(sql: &str) -> SplitResult {
     let lexed = Lexer::new(sql).lex();
-    let coarse = split_pass(&lexed, false, true);
+    let coarse = split_pass(&lexed, false, HoldBack::All);
 
     // Resolved to text ranges up front so each one can be attributed to the
     // fragment that contains it. There is normally none at all.
@@ -106,7 +106,7 @@ pub fn split(sql: &str) -> SplitResult {
         // the whole-source lex above already reported them.
         let offset = range.start();
         let fragment = Lexer::new(&sql[range]).lex();
-        let recovered = split_pass(&fragment, true, true);
+        let recovered = split_pass(&fragment, true, HoldBack::All);
 
         if parses(&sql[range])
             && (continues_schema_elements(&fragment, &recovered.ranges)
@@ -171,6 +171,13 @@ impl SplitResult {
     /// statement after it does or not. Pushes the statements and their errors, and returns
     /// whether it did. A range that stays whole is one statement, finished or not, like `where
     /// update = ` while typing.
+    ///
+    /// The keywords after a token that needs an operand are tried as operands first: if each
+    /// statement that holds one back parses once the range is cut at the other keywords, they
+    /// are, e.g. the `insert` of `select e%insert into t` in `c select e%insert into t select`.
+    ///
+    /// Cost: up to two split passes over the range, and a parse of the range and of each
+    /// statement with a keyword after an operand.
     fn push_split_at_operand_keywords(
         &mut self,
         sql: &str,
@@ -182,12 +189,22 @@ impl SplitResult {
         }
         let offset = range.start();
         let fragment = Lexer::new(&sql[range]).lex();
-        let pass = split_pass(&fragment, blank_line_is_boundary, false);
+        let pass = split_pass(&fragment, blank_line_is_boundary, HoldBack::Operands);
+        let operands_parse = pass.ranges.len() > 1
+            && pass.ranges.iter().all(|piece| {
+                !pass.operand_keywords.any_in(*piece) || parses(&sql[*piece + offset])
+            });
+        let pass = if operands_parse {
+            pass
+        } else {
+            split_pass(&fragment, blank_line_is_boundary, HoldBack::Nothing)
+        };
         // Each statement keyword the pass didn't hold back starts a statement.
-        let starts_statement = pass.ranges.iter().any(|piece| {
-            pass.unfinished_keywords.start(*piece)
-                || (pass.operand_keywords.start(*piece) && parses(&sql[*piece + offset]))
-        });
+        let starts_statement = operands_parse
+            || pass.ranges.iter().any(|piece| {
+                pass.unfinished_keywords.start(*piece)
+                    || (pass.operand_keywords.start(*piece) && parses(&sql[*piece + offset]))
+            });
         if !starts_statement {
             return false;
         }
@@ -532,12 +549,8 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
     })
 }
 
-fn split_pass(
-    lexed: &Lexed,
-    blank_line_is_boundary: bool,
-    hold_back_statement_starts: bool,
-) -> PassResult {
-    let mut splitter = Splitter::new(lexed, blank_line_is_boundary, hold_back_statement_starts);
+fn split_pass(lexed: &Lexed, blank_line_is_boundary: bool, hold_back: HoldBack) -> PassResult {
+    let mut splitter = Splitter::new(lexed, blank_line_is_boundary, hold_back);
 
     let _ = source(&mut splitter);
 
@@ -1952,6 +1965,15 @@ VALUES
             Tester::from(format!("{first}\n{next}").as_str())
                 .expect_statements(vec![first, next])
                 .assert_no_errors();
+        }
+        // Also after a statement that doesn't parse, where the `select`s start statements.
+        for (before, first, next) in [
+            ("c", "select e%insert into t", "select"),
+            ("c\nselect", "select e%insert into t", "select"),
+            ("c\nselect", "select e+insert into t", "select 1"),
+        ] {
+            Tester::from(format!("{before}\n{first}\n{next}").as_str())
+                .expect_statements(before.lines().chain([first, next]).collect());
         }
     }
 
