@@ -19,12 +19,52 @@ const IDENTIFIERS: &[&str] = &["a", "\"MixedCase\"", "\"a\"\"b\""];
 /// [`IDENTIFIERS`].
 const STRINGS: &[&str] = &["'a'", "'it''s'"];
 
-/// The rules that a shortest string doesn't use, though they are among the shortest: `DEFAULT` as
-/// an expression, which parse analysis rejects outside an INSERT's values and an UPDATE's SET, so
-/// a sentence with it as an operand isn't a statement Postgres runs. Their own sentences use them.
+/// The rules that a shortest string or context doesn't use, though they are among the shortest.
+/// Their own sentences use them.
+/// - `DEFAULT` as an expression, which parse analysis rejects outside an INSERT's values and an
+///   UPDATE's SET, so a sentence with it as an operand isn't a statement Postgres runs
+///   ([`transformExprRecurse`]).
+/// - The rules an action of `gram.y` rejects wherever they are the shortest: an operator's
+///   argument types with one type ([`oper_argtypes`]), a row of `OVERLAPS` with fewer than two
+///   items ([`row OVERLAPS row`]), and a publication object without `TABLE` or `TABLES IN SCHEMA`,
+///   which only continues a list ([`preprocess_pubobj_list`]).
 ///
-/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_expr.c#L309
-const AVOIDED_IN_SHORTEST: &[&str] = &["a_expr: DEFAULT"];
+/// [`transformExprRecurse`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_expr.c#L309
+/// [`oper_argtypes`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L9095
+/// [`row OVERLAPS row`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L15162
+/// [`preprocess_pubobj_list`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L19576
+const AVOIDED_IN_SHORTEST: &[&str] = &[
+    "a_expr: DEFAULT",
+    "oper_argtypes: '(' Typename ')'",
+    "row: ROW '(' ')'",
+    "row: ROW '(' expr_list ')'",
+    "PublicationObjSpec: ColId opt_column_list OptWhereClause",
+    "PublicationObjSpec: ColId indirection opt_column_list OptWhereClause",
+    "PublicationObjSpec: extended_relation_expr opt_column_list OptWhereClause",
+    "PublicationObjSpec: CURRENT_SCHEMA",
+];
+
+/// The terminals swapped for another, one at a time, when Postgres rejects a sentence, in its
+/// context and in the shortest strings but not on the right side of its rules: an action of
+/// `gram.y` rejects `CURRENT_ROLE` as the name of a role ([`RoleId`]) and a JSON_TABLE path that
+/// isn't a string constant ([`json_table`]).
+///
+/// [`RoleId`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17461
+/// [`json_table`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L14303
+const SWAPS: &[(&str, &str)] = &[("CURRENT_ROLE", "IDENT"), ("PARAM", "SCONST")];
+
+/// The names of options that an action of `gram.y` looks up, put in place of [`IDENTIFIERS`] when
+/// Postgres rejects a sentence, after [`SWAPS`]: `PARTITION BY list`, `FOR VALUES WITH (modulus 1,
+/// remainder 1)`, an XMLTABLE column's `default`, `AS permissive` of a policy, a role's
+/// `superuser` and `ENCODING utf8`. They are quoted, so they stay identifiers.
+const OPTION_NAMES: &[&[&str]] = &[
+    &["\"list\""],
+    &["\"modulus\"", "\"remainder\""],
+    &["\"default\""],
+    &["\"permissive\""],
+    &["\"superuser\""],
+    &["\"utf8\""],
+];
 
 /// A sentence of Postgres' grammar whose derivation uses a given rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,37 +103,33 @@ impl LrParser {
     ///
     /// The terminals are keywords, the punctuation, `1`, `1.5`, `$1`, `b'1'`, `x'1f'`, `||` for
     /// an operator, and the identifiers and strings round robin from small sets of names that
-    /// need quotes and of strings. The rules of the modes for PL/pgSQL expressions and type names
-    /// derive no text: their first token comes from `raw_parser`, not from the text.
+    /// need quotes and of strings. A sentence that Postgres doesn't parse as one statement is
+    /// written again with each of [`SWAPS`] and then [`OPTION_NAMES`], and kept as is if none
+    /// parses.
+    /// The rules of the modes for PL/pgSQL expressions and type names derive no text: their first
+    /// token comes from `raw_parser`, not from the text.
     ///
-    /// Cost: about rules × nonterminals steps for the shortest strings, under a second in debug.
+    /// Cost: about rules × nonterminals steps for the shortest strings, and a parse per sentence
+    /// and per spelling tried; about 0.5 s in debug.
     pub fn rule_sentences() -> Vec<RuleSentence> {
         let derivations = Derivations::new();
-        (2..derivations.rules.lhs.len())
-            .filter_map(|rule| {
-                Some(RuleSentence {
-                    rule: derivations.rules.describe(rule),
-                    sql: Rules::render(&derivations.sentence(rule, None)?),
-                })
-            })
-            .collect()
+        derivations.written((2..derivations.rules.lhs.len()).map(|rule| (rule, None)))
     }
 
     /// One sentence per pair of a rule and a rule of a nonterminal on its right side, like
     /// [`LrParser::rule_sentences`] but with that nonterminal derived by the second rule: a
     /// qualified name in `COMMENT ON CONSTRAINT a ON any_name`, or a list of two items where the
-    /// shortest has one. About 8 times as many as [`LrParser::rule_sentences`].
+    /// shortest has one. About 8 times as many as [`LrParser::rule_sentences`], and spelled the
+    /// same way.
+    ///
+    /// Cost: about 1.7 s in debug and 0.2 s in release, most of it parsing each sentence.
     pub fn rule_pair_sentences() -> Vec<RuleSentence> {
         let derivations = Derivations::new();
-        derivations
-            .pairs()
-            .filter_map(|(rule, at, inner)| {
-                Some(RuleSentence {
-                    rule: derivations.describe_pair(rule, at, inner),
-                    sql: Rules::render(&derivations.sentence(rule, Some((at, inner)))?),
-                })
-            })
-            .collect()
+        derivations.written(
+            derivations
+                .pairs()
+                .map(|(rule, at, inner)| (rule, Some((at, inner)))),
+        )
     }
 }
 
@@ -109,17 +145,82 @@ impl Derivations {
         }
     }
 
+    /// The sentences of `rule`s, each with `None` or, for a pair, the position and the rule of
+    /// [`Derivations::sentence`], in the first spelling that Postgres parses as one statement.
+    fn written(
+        &self,
+        rules: impl Iterator<Item = (usize, Option<(usize, usize)>)>,
+    ) -> Vec<RuleSentence> {
+        let mut unparsed = 0;
+        let sentences = rules
+            .filter_map(|(rule, inner)| {
+                let (sql, parsed) = self.spelled(rule, inner)?;
+                unparsed += usize::from(!parsed);
+                let rule = match inner {
+                    Some((at, inner)) => self.describe_pair(rule, at, inner),
+                    None => self.rules.describe(rule),
+                };
+                Some(RuleSentence { rule, sql })
+            })
+            .collect::<Vec<_>>();
+        tracing::debug!(
+            "rule_sentences: {unparsed} of {} sentences parse in none of the spellings",
+            sentences.len()
+        );
+        sentences
+    }
+
+    /// The sentence of `rule` and `inner` and `true` in the first spelling that Postgres parses
+    /// as one statement: as is, with each of [`SWAPS`], and with each of [`OPTION_NAMES`]. Else
+    /// the sentence as is and `false`.
+    fn spelled(&self, rule: usize, inner: Option<(usize, usize)>) -> Option<(String, bool)> {
+        let spellings = std::iter::once((None, IDENTIFIERS))
+            .chain(SWAPS.iter().map(|&swap| (Some(swap), IDENTIFIERS)))
+            .chain(OPTION_NAMES.iter().map(|&names| (None, names)));
+        let mut first: Option<String> = None;
+        for (swap, identifiers) in spellings {
+            let swap = swap.and_then(|(from, to)| Some((Rules::symbol(from)?, Rules::symbol(to)?)));
+            let sql = Rules::render(&self.sentence(rule, inner, swap)?, identifiers);
+            if first.as_ref() == Some(&sql) {
+                continue;
+            }
+            if crate::parse(&sql).is_ok_and(|parsed| parsed.stmts().len() == 1) {
+                return Some((sql, true));
+            }
+            first.get_or_insert(sql);
+        }
+        first.map(|sql| (sql, false))
+    }
+
     /// The terminals of a sentence whose derivation uses `rule`: its left side in its shortest
     /// context, with each symbol of its right side derived to its shortest string, or, with
-    /// `inner` as `(at, inner)`, the symbol at `at` derived by the rule `inner` instead. `None` if
-    /// there's no such sentence.
+    /// `inner` as `(at, inner)`, the symbol at `at` derived by the rule `inner` instead. With
+    /// `swap` as `(from, to)`, the terminal `from` is `to` in the context and the shortest strings,
+    /// but not on the right side of `rule` and `inner`. `None` if there's no such sentence.
     pub(super) fn sentence(
         &self,
         rule: usize,
         inner: Option<(usize, usize)>,
+        swap: Option<(usize, usize)>,
     ) -> Option<Vec<usize>> {
+        let swapped = |symbols: &[usize]| {
+            symbols
+                .iter()
+                .map(|&symbol| match swap {
+                    Some((from, to)) if from == symbol => to,
+                    _ => symbol,
+                })
+                .collect::<Vec<_>>()
+        };
+        let derived = |symbol: usize| -> Option<Vec<usize>> {
+            let string = self.shortest.get(symbol)?.as_ref()?;
+            if symbol < YYNTOKENS as usize {
+                return Some(string.clone());
+            }
+            Some(swapped(string))
+        };
         let (prefix, suffix) = self.contexts.get(*self.rules.lhs.get(rule)?)?.as_ref()?;
-        let mut symbols = prefix.clone();
+        let mut symbols = swapped(prefix);
         for (at, &symbol) in self.rules.rhs.get(rule)?.iter().enumerate() {
             match inner {
                 Some((inner_at, inner)) if inner_at == at => {
@@ -127,13 +228,13 @@ impl Derivations {
                         return None;
                     }
                     for &symbol in self.rules.rhs.get(inner)? {
-                        symbols.extend(self.shortest.get(symbol)?.as_ref()?);
+                        symbols.extend(derived(symbol)?);
                     }
                 }
-                _ => symbols.extend(self.shortest.get(symbol)?.as_ref()?),
+                _ => symbols.extend(derived(symbol)?),
             }
         }
-        symbols.extend(suffix);
+        symbols.extend(swapped(suffix));
         Some(symbols)
     }
 
@@ -198,6 +299,11 @@ impl Rules {
         Self { lhs, rhs, of }
     }
 
+    /// The number of the symbol named `name` in `gram.y`, like `PARAM`.
+    fn symbol(name: &str) -> Option<usize> {
+        YYTNAME.iter().position(|&symbol| symbol == name)
+    }
+
     /// The text of the terminal `symbol`, if it has one: see [`LrParser::rule_sentences`] for the
     /// literals, and a keyword's name without Bison's `_P` or `_LA` suffix, which
     /// `base_yylex` gives the `_LA` token before the tokens of the rule that has it. An
@@ -245,9 +351,7 @@ impl Rules {
         let mut shortest: Vec<Option<Vec<usize>>> = (0..YYTNAME.len())
             .map(|symbol| Self::terminal_text(symbol).map(|_| vec![symbol]))
             .collect();
-        let avoided = (2..self.lhs.len())
-            .filter(|&rule| AVOIDED_IN_SHORTEST.contains(&self.describe(rule).as_str()))
-            .collect::<Vec<_>>();
+        let avoided = self.avoided();
         let rounds_max = YYTNAME.len();
         for _ in 0..rounds_max {
             let mut best: Option<(usize, usize)> = None;
@@ -298,13 +402,14 @@ impl Rules {
     /// The shortest context of each nonterminal from the start symbol, the terminals before it
     /// and after it, if it has one, by Dijkstra's algorithm: the context of a symbol on the right
     /// side of a rule is the context of the rule's left side and the shortest strings of the
-    /// rest of its right side.
+    /// rest of its right side. The rules of [`AVOIDED_IN_SHORTEST`] give no context.
     fn shortest_contexts(
         &self,
         shortest: &[Option<Vec<usize>>],
     ) -> Vec<Option<(Vec<usize>, Vec<usize>)>> {
         let mut contexts: Vec<Option<(Vec<usize>, Vec<usize>)>> = vec![None; YYTNAME.len()];
         let mut settled = vec![false; YYTNAME.len()];
+        let avoided = self.avoided();
         // `$accept: parse_toplevel $end`.
         if let Some(start) = self
             .rhs
@@ -338,6 +443,9 @@ impl Rules {
                 continue;
             };
             for &rule in self.of.get(symbol).into_iter().flatten() {
+                if avoided.contains(&rule) {
+                    continue;
+                }
                 let rhs = self.rhs.get(rule).map_or(&[][..], Vec::as_slice);
                 for (at, &inner) in rhs.iter().enumerate() {
                     if inner < YYNTOKENS as usize || settled.get(inner).copied().unwrap_or(true) {
@@ -370,6 +478,13 @@ impl Rules {
         contexts
     }
 
+    /// The rules of [`AVOIDED_IN_SHORTEST`].
+    fn avoided(&self) -> Vec<usize> {
+        (2..self.lhs.len())
+            .filter(|&rule| AVOIDED_IN_SHORTEST.contains(&self.describe(rule).as_str()))
+            .collect()
+    }
+
     /// `rule` as `gram.y` writes it, like `set_statistics_value: DEFAULT`.
     pub(super) fn describe(&self, rule: usize) -> String {
         let (lhs, rhs) = self.sides(rule);
@@ -395,9 +510,9 @@ impl Rules {
     }
 
     /// The text of the terminals `symbols`, separated by spaces, with the n-th identifier and
-    /// string taken from [`IDENTIFIERS`] and [`STRINGS`] round robin.
-    fn render(symbols: &[usize]) -> String {
-        let (mut identifiers, mut strings) = (IDENTIFIERS.iter().cycle(), STRINGS.iter().cycle());
+    /// string taken from `identifiers` and [`STRINGS`] round robin.
+    fn render(symbols: &[usize], identifiers: &[&'static str]) -> String {
+        let (mut identifiers, mut strings) = (identifiers.iter().cycle(), STRINGS.iter().cycle());
         symbols
             .iter()
             .filter_map(|&symbol| match Self::terminal_text(symbol)? {
@@ -428,7 +543,7 @@ mod tests {
                 continue;
             };
             let name = YYTNAME.get(symbol).copied().unwrap_or_default();
-            let sql = Rules::render(&[symbol]);
+            let sql = Rules::render(&[symbol], IDENTIFIERS);
             let tokens = LrParser::tokens(&sql).unwrap_or_default();
             let scanned = tokens
                 .iter()

@@ -11,9 +11,9 @@
 //! can't place or an empty string `''` the AST doesn't keep (`FormatError`), and a sentence has
 //! neither, so a refused sentence is one the printer doesn't format.
 //!
-//! A sentence of the grammar that Postgres doesn't parse as one statement is skipped: the
-//! precedences and the actions of `gram.y` reject some. Takes about a second in debug for the
-//! rules and two for the pairs.
+//! A sentence of the grammar that Postgres doesn't parse as one statement in any of the spellings
+//! `LrParser::rule_sentences` tries is skipped: the precedences and the actions of `gram.y` reject
+//! some. Takes about a second in debug for the rules and two for the pairs.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -26,14 +26,6 @@ use rayon::prelude::*;
 /// be removed.
 const KNOWN_FAILURES: &[(&str, &str)] = &[
     (
-        "any_name: ColId attrs at 5 of CommentStmt: COMMENT ON CONSTRAINT name ON any_name IS comment_text",
-        "#1582, fixed by #1591",
-    ),
-    (
-        "any_name: ColId attrs at 5 of CommentStmt: COMMENT ON object_type_name_on_any_name name ON any_name IS comment_text",
-        "#1582, fixed by #1591",
-    ),
-    (
         "any_operator: ColId '.' any_operator at 2 of ExclusionConstraintElem: index_elem WITH any_operator",
         "a qualified operator in EXCLUDE, the name-form audit's",
     ),
@@ -45,60 +37,13 @@ const KNOWN_FAILURES: &[(&str, &str)] = &[
         "any_name: ColId attrs at 1 of common_func_opt_item: SUPPORT any_name",
         "a qualified support function, the name-form audit's",
     ),
-    (
-        "a_expr: a_expr NOT_LA IN_P select_with_parens at 0 of a_expr: a_expr IS DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "a_expr: a_expr IS NOT DOCUMENT_P at 0 of a_expr: a_expr IS DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "a_expr: a_expr IS NOT NORMALIZED at 0 of a_expr: a_expr IS DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "a_expr: a_expr IS NOT unicode_normal_form NORMALIZED at 0 of a_expr: a_expr IS DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "a_expr: a_expr IS NOT json_predicate_type_constraint json_key_uniqueness_constraint_opt at 0 of a_expr: a_expr IS DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "a_expr: a_expr NOT_LA IN_P select_with_parens at 0 of a_expr: a_expr IS NOT DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "a_expr: a_expr IS NOT DOCUMENT_P at 0 of a_expr: a_expr IS NOT DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "a_expr: a_expr IS NOT NORMALIZED at 0 of a_expr: a_expr IS NOT DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "a_expr: a_expr IS NOT unicode_normal_form NORMALIZED at 0 of a_expr: a_expr IS NOT DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "a_expr: a_expr IS NOT json_predicate_type_constraint json_key_uniqueness_constraint_opt at 0 of a_expr: a_expr IS NOT DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "b_expr: b_expr IS NOT DOCUMENT_P at 0 of b_expr: b_expr IS DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
-    (
-        "b_expr: b_expr IS NOT DOCUMENT_P at 0 of b_expr: b_expr IS NOT DOCUMENT_P",
-        "IS DOCUMENT's operand, fixed by #1599",
-    ),
 ];
 
 /// The least share of the sentences, in percent, that Postgres parses as one statement. About
-/// 97% of the rules' and 90% of the pairs' do, the others being rejected by an action of `gram.y`;
-/// fewer means the sentences or their terminals went wrong, and the test checks little.
-const PARSED_PERCENT_MIN: usize = 85;
+/// 99% of the rules' and 93% of the pairs' do, the others being rejected by the precedences or an
+/// action of `gram.y`; fewer means the sentences or their terminals went wrong, and the test
+/// checks little.
+const PARSED_PERCENT_MIN: usize = 90;
 
 #[test]
 fn a_sentence_of_every_rule_round_trips() {
