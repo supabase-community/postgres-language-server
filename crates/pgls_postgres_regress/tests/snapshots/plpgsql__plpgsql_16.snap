@@ -1,0 +1,33 @@
+---
+source: crates/pgls_postgres_regress/tests/plpgsql.rs
+expression: report.to_string(&version.tag)
+---
+REL_16_15: 538 PL/pgSQL functions and DO blocks
+  accepted, failed without a catalog: 5
+  accepted, parsed: 474
+  rejected, failed: 15
+  rejected, parsed: 44
+
+event_trigger.sql:
+  17:1 rejected 42P13, failed: Invalid statement: event trigger functions cannot have declared arguments
+
+plpgsql.sql:
+  1683:1 rejected 42804, failed: Invalid statement: RETURN cannot have a parameter in function with OUT parameters
+  2002:1 rejected 42601, failed: Invalid statement: value for parameter "param2" of cursor "c1" specified more than once
+  2011:1 rejected 42601, failed: Invalid statement: value for parameter "param1" of cursor "c1" specified more than once
+  2020:1 rejected 42601, failed: Invalid statement: value for parameter "p2" of cursor "c1" specified more than once
+  2030:1 rejected 42601, failed: Invalid statement: not enough arguments for cursor "c1"
+  2084:1 rejected 42601, failed: Invalid statement: too many parameters specified for RAISE
+  2091:1 rejected 42601, failed: Invalid statement: too few parameters specified for RAISE
+  2136:1 rejected 42601, failed: Invalid statement: syntax error at or near "Johnny"
+  2145:1 rejected 42601, failed: Invalid statement: syntax error at or near "the"
+  2156:1 rejected 42601, failed: Invalid statement: missing expression at or near ";"
+  2161:1 rejected 42804, failed: Invalid statement: RETURN cannot have a parameter in function returning void
+  3025:1 rejected 42601, failed: Invalid statement: cursor FOR loop must use a bound cursor variable
+  3471:1 accepted, failed without a catalog: Invalid statement: VARIADIC parameter must be an array
+  3486:1 accepted, failed without a catalog: Invalid statement: VARIADIC parameter must be an array
+  3808:1 rejected 42804, failed: Invalid statement: RETURN cannot have a parameter in function returning void
+  4058:1 accepted, failed without a catalog: Invalid statement: variable "x" has pseudo-type _record
+  4721:1 accepted, failed without a catalog: Invalid statement: Not implemented
+  4734:1 accepted, failed without a catalog: Invalid statement: Not implemented
+  4752:1 rejected 42601, failed: Invalid statement: "x" is not a scalar variable
