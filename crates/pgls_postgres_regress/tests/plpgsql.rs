@@ -1,5 +1,5 @@
 //! Parses every PL/pgSQL function and `DO` block of Postgres' regression suite of every supported
-//! version like the workspace reads it (`PlpgsqlSource::parse` of `pgls_query_ext`), and checks the
+//! version like the workspace reads it (`PlpgsqlCompiled::of` of `pgls_query_ext`), and checks the
 //! tree, see `PlpgsqlOutcome`.
 //!
 //! One that Postgres accepted must parse, or fail only with an error that comes from the missing

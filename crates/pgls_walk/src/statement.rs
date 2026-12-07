@@ -2,9 +2,8 @@
 
 use std::sync::Arc;
 
-use pgls_query::protobuf::PLpgSqlFunction;
 use pgls_query_ext::function_body::{EmbeddedStatement, Language, OffsetMap};
-use pgls_query_ext::plpgsql_source::PlpgsqlSource;
+use pgls_query_ext::plpgsql_body::PlpgsqlBody;
 use pgls_resolve::FunctionContext;
 use pgls_text_size::{TextRange, TextSize};
 
@@ -30,9 +29,10 @@ pub struct AnalysableStatement {
     /// Where the text of the statement is in the file, when it is embedded in another statement
     /// and its text is not the source text, like a function body with escaped quotes.
     pub offsets: OffsetMap,
-    /// The PL/pgSQL function that the statement creates, or the `DO` block it is, when the
-    /// caller parsed it already, see [`Self::plpgsql_function`].
-    pub plpgsql: Option<Arc<PLpgSqlFunction>>,
+    /// The body of the PL/pgSQL function that the statement creates, or of the `DO` block it
+    /// is, compiled, when the caller read it already, like the workspace's cache: see
+    /// [`Self::plpgsql_body`].
+    pub plpgsql: Option<Arc<PlpgsqlBody>>,
 }
 
 impl AnalysableStatement {
@@ -108,26 +108,27 @@ impl AnalysableStatement {
         self
     }
 
-    pub fn with_plpgsql(mut self, plpgsql: Option<Arc<PLpgSqlFunction>>) -> Self {
+    pub fn with_plpgsql(mut self, plpgsql: Option<Arc<PlpgsqlBody>>) -> Self {
         self.plpgsql = plpgsql;
         self
     }
 
-    /// The PL/pgSQL function that the statement creates (`CREATE FUNCTION` or
-    /// `CREATE PROCEDURE`), or the PL/pgSQL `DO` block it is: [`Self::plpgsql`], or else the
-    /// statement's text parsed with libpg_query's PL/pgSQL parser. `None` for other statements,
-    /// without the text, and where the body doesn't compile.
+    /// The body of the PL/pgSQL function that the statement creates (`CREATE FUNCTION` or
+    /// `CREATE PROCEDURE`), or of the PL/pgSQL `DO` block it is, with what libpg_query compiles
+    /// of it: [`Self::plpgsql`], or else read from the statement's text, see
+    /// [`PlpgsqlBody::of`]. `None` for other statements, without the text, and where the body
+    /// isn't found.
     ///
-    /// Cost: a parse of the statement, unless the caller passed the tree.
-    pub fn plpgsql_function(&self) -> Option<Arc<PLpgSqlFunction>> {
+    /// Cost: a scan, a split of the body and a compilation of the statement, unless the caller
+    /// passed the body.
+    pub fn plpgsql_body(&self) -> Option<Arc<PlpgsqlBody>> {
         if Language::of_statement(&self.root) != Some(Language::PlPgSql) {
             return None;
         }
-        if let Some(function) = &self.plpgsql {
-            return Some(Arc::clone(function));
+        if let Some(body) = &self.plpgsql {
+            return Some(Arc::clone(body));
         }
-        let parsed = PlpgsqlSource::new(self.sql.as_deref()?).parse().ok()?;
-        parsed.into_functions().pop().map(Arc::new)
+        PlpgsqlBody::of(&self.root, self.sql.as_deref()?).map(Arc::new)
     }
 
     /// The statements of the function body in `self` among `stmts`, the statements of a file in
@@ -173,14 +174,10 @@ impl AnalysableStatement {
         };
         let embedded = match pgls_query_ext::function_body::Language::of(create_fn) {
             Some(pgls_query_ext::function_body::Language::PlPgSql) => {
-                let Some(function) = PlpgsqlSource::new(sql)
-                    .parse()
-                    .ok()
-                    .and_then(|parsed| parsed.into_functions().pop())
-                else {
+                let Some(body) = PlpgsqlBody::of(root, sql) else {
                     return Vec::new();
                 };
-                FunctionContext::plpgsql_statements(root, sql, &function)
+                FunctionContext::plpgsql_statements(root, &body)
                     .into_iter()
                     .filter(|(_, function)| function.is_some())
                     .collect()

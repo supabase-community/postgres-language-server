@@ -278,16 +278,16 @@ impl<'a> Analyser<'a> {
 
             // The rules over whole PL/pgSQL functions run once per function, on the statement
             // that creates it.
-            let plpgsql_function = (function_rules && stmt.function.is_none())
-                .then(|| stmt.plpgsql_function())
+            let plpgsql_body = (function_rules && stmt.function.is_none())
+                .then(|| stmt.plpgsql_body())
                 .flatten();
-            let body = if plpgsql_function.is_some() {
+            let body = if plpgsql_body.is_some() {
                 stmt.body_statements(&params.stmts)
             } else {
                 &[]
             };
             let statement = StatementContext::new(stmt, collect_lookups)
-                .with_plpgsql(plpgsql_function.as_deref(), body);
+                .with_plpgsql(plpgsql_body.as_deref(), body);
             // Code written for plpgsql_check turns its checks off with pragmas and in-comment
             // options, which suppress the rules that port them.
             if let Some(sql) = stmt
@@ -295,19 +295,20 @@ impl<'a> Analyser<'a> {
                 .as_deref()
                 .filter(|sql| stmt.function.is_none() && PlpgsqlCheckScope::mentioned_in(sql))
             {
-                let function = match plpgsql_function.as_ref() {
-                    Some(function) => Some(Arc::clone(function)),
-                    None => stmt.plpgsql_function(),
+                // The body was only read for the rules over whole functions if one is on.
+                let unread = match plpgsql_body {
+                    Some(_) => None,
+                    None => stmt.plpgsql_body(),
                 };
-                if let Some(function) = &function {
-                    let len = TextSize::of(sql);
-                    let scopes = match statement.plpgsql() {
-                        Some(plpgsql) => PlpgsqlCheckScope::of(plpgsql, len),
-                        None => PlpgsqlCheckScope::of(
-                            &PlpgsqlFunctionContext::new(stmt, function, body),
-                            len,
-                        ),
-                    };
+                let len = TextSize::of(sql);
+                let scopes = match statement.plpgsql() {
+                    Some(plpgsql) => Some(PlpgsqlCheckScope::of(plpgsql, len)),
+                    None => unread
+                        .as_deref()
+                        .and_then(|unread| PlpgsqlFunctionContext::new(stmt, unread, body))
+                        .map(|plpgsql| PlpgsqlCheckScope::of(&plpgsql, len)),
+                };
+                if let Some(scopes) = scopes {
                     result
                         .plpgsql_check_scopes
                         .extend(scopes.into_iter().map(|mut scope| {
@@ -680,12 +681,10 @@ mod tests {
         });
         let create = "create function f() returns void language plpgsql as $$
             begin perform plpgsql_check_pragma('disable:check'); end $$";
-        let function = pgls_query::parse_plpgsql(create)
-            .unwrap()
-            .into_functions()
-            .remove(0);
-        let create = pgls_query::parse(create).unwrap().into_root().unwrap();
-        let (_, scope) = pgls_resolve::FunctionContext::plpgsql(&create, &function, &[])
+        let sql = create;
+        let create = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let body = pgls_query_ext::plpgsql_body::PlpgsqlBody::of(&create, sql).unwrap();
+        let (_, scope) = pgls_resolve::FunctionContext::plpgsql(&create, &body, &[])
             .unwrap()
             .remove(0);
         let reported = |function: Option<pgls_resolve::FunctionContext>| {

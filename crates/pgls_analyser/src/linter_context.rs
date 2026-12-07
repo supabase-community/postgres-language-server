@@ -229,16 +229,16 @@ impl<'a> StatementContext<'a> {
         }
     }
 
-    /// Sets the parse tree of the PL/pgSQL function that the statement creates or is, see
-    /// [`AnalysableStatement::plpgsql_function`], and the statements of its body, see
-    /// [`AnalysableStatement::body_statements`].
+    /// Sets the body of the PL/pgSQL function that the statement creates or is, see
+    /// [`AnalysableStatement::plpgsql_body`], and the statements of its body, see
+    /// [`AnalysableStatement::body_statements`]. Unset where the body doesn't compile.
     pub fn with_plpgsql(
         mut self,
-        function: Option<&'a PLpgSqlFunction>,
-        body: &'a [AnalysableStatement],
+        body: Option<&'a PlpgsqlBody>,
+        body_statements: &'a [AnalysableStatement],
     ) -> Self {
         self.plpgsql =
-            function.map(|function| PlpgsqlFunctionContext::new(self.stmt, function, body));
+            body.and_then(|body| PlpgsqlFunctionContext::new(self.stmt, body, body_statements));
         self
     }
 
@@ -292,9 +292,9 @@ impl<'a> StatementContext<'a> {
 /// The ranges are relative to the statement, like the spans of diagnostics.
 pub struct PlpgsqlFunctionContext<'a> {
     stmt: &'a AnalysableStatement,
+    body: &'a PlpgsqlBody,
     function: &'a PLpgSqlFunction,
     body_statements: &'a [AnalysableStatement],
-    body: OnceCell<Option<PlpgsqlBody<'a>>>,
     locations: OnceCell<Option<PlpgsqlLocations<'a>>>,
     flow: OnceCell<PlpgsqlFlow>,
     queries: OnceCell<Vec<Option<pgls_query::NodeEnum>>>,
@@ -421,18 +421,19 @@ impl ResolvedExpression {
 }
 
 impl<'a> PlpgsqlFunctionContext<'a> {
-    /// The function `function` that `stmt` creates or is, with the statements of its body, see
-    /// [`AnalysableStatement::body_statements`], before any analysis.
+    /// The function of `body`, the body of the function that `stmt` creates or is, with the
+    /// statements of its body, see [`AnalysableStatement::body_statements`], before any
+    /// analysis. `None` if the body doesn't compile.
     pub(crate) fn new(
         stmt: &'a AnalysableStatement,
-        function: &'a PLpgSqlFunction,
-        body: &'a [AnalysableStatement],
-    ) -> Self {
-        Self {
+        body: &'a PlpgsqlBody,
+        body_statements: &'a [AnalysableStatement],
+    ) -> Option<Self> {
+        Some(Self {
             stmt,
-            function,
-            body_statements: body,
-            body: OnceCell::new(),
+            body,
+            function: body.function()?,
+            body_statements,
             locations: OnceCell::new(),
             flow: OnceCell::new(),
             queries: OnceCell::new(),
@@ -443,7 +444,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             resolved: OnceCell::new(),
             datum_types: OnceCell::new(),
             result: OnceCell::new(),
-        }
+        })
     }
 
     /// libpg_query's parse tree of the function, see [`pgls_query::parse_plpgsql`].
@@ -458,12 +459,9 @@ impl<'a> PlpgsqlFunctionContext<'a> {
         self.body_statements
     }
 
-    /// The body in the text of the statement. `None` without the text, or where it can't be
-    /// found or scanned, see [`PlpgsqlBody::of`].
-    pub fn body(&self) -> Option<&PlpgsqlBody<'a>> {
-        self.body
-            .get_or_init(|| PlpgsqlBody::of(&self.stmt.root, self.stmt.sql.as_deref()?))
-            .as_ref()
+    /// The body in the text of the statement, which the function is compiled from. Always set.
+    pub fn body(&self) -> Option<&'a PlpgsqlBody> {
+        Some(self.body)
     }
 
     /// Where the body is in the statement: where a rule reports what has no location of its own.
@@ -571,7 +569,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
 
     fn scopes(&self) -> Option<&PlpgsqlScopes<'a>> {
         self.scopes
-            .get_or_init(|| PlpgsqlNames::of(&self.stmt.root, self.function, &[]))
+            .get_or_init(|| PlpgsqlNames::of(&self.stmt.root, self.body, &[]))
             .as_ref()
     }
 

@@ -1,103 +1,107 @@
-//! The text of statements with PL/pgSQL bodies, which libpg_query compiles without a catalog,
-//! see [`PlpgsqlSource`].
+//! What libpg_query's PL/pgSQL compiler makes of a body, which it compiles without a catalog,
+//! see [`PlpgsqlCompiled`].
 
 use std::collections::{HashMap, HashSet};
 
-use pgls_query::protobuf::TypeName;
-use pgls_query::{
-    Error, Identifier, NodeEnum, PlpgsqlParseResult, RecordVariableError, UnknownTypes,
-};
+use pgls_query::protobuf::{PLpgSqlFunction, TypeName};
+use pgls_query::{Error, Identifier, NodeEnum, RecordVariableError, UnknownTypes};
 use pgls_statement_splitter::plpgsql::{PlpgsqlDeclaration, PlpgsqlDeclarationKind, PlpgsqlSplit};
 use pgls_text_size::TextRange;
 
-/// The text of `CREATE FUNCTION`, `CREATE PROCEDURE` and `DO` statements whose PL/pgSQL bodies
-/// libpg_query compiles ([`pgls_query::parse_plpgsql`]). libpg_query has no catalog, so it fails
-/// on some functions that Postgres accepts: [`Self::parse`] compiles them again with variables of
-/// unknown type, and [`Self::is_false_positive_without_catalog`] tells which of the errors that
-/// remain Postgres may not raise.
-#[derive(Debug, Clone, Copy)]
-pub struct PlpgsqlSource<'a> {
-    sql: &'a str,
+/// What libpg_query's PL/pgSQL compiler ([`pgls_query::parse_plpgsql`]) makes of the statement
+/// of a [`PlpgsqlBody`](crate::plpgsql_body::PlpgsqlBody), a `CREATE FUNCTION`,
+/// `CREATE PROCEDURE` or `DO`, see [`Self::of`]. libpg_query has no catalog, so it fails on some
+/// functions that Postgres accepts: they are compiled again with variables of unknown type, and
+/// the errors that remain and Postgres may not raise are told apart from the others.
+#[derive(Debug)]
+pub enum PlpgsqlCompiled {
+    /// The parse tree of the function, maybe with variables of unknown type.
+    Function(PLpgSqlFunction),
+    /// An error that libpg_query reports only because it compiles without a catalog: the
+    /// function may be valid, but there is no tree, see
+    /// [`Self::is_false_positive_without_catalog`].
+    RejectedWithoutCatalog(Error),
+    /// An error that Postgres reports too.
+    Rejected(Error),
 }
 
 /// What the text of a PL/pgSQL function tells about its variables without a catalog, see
-/// [`PlpgsqlSource::is_false_positive_without_catalog`].
-struct FunctionVariables {
+/// [`PlpgsqlCompiled::is_false_positive_without_catalog`].
+struct FunctionVariables<'b> {
     /// The name of each parameter, and whether its type is `record` or `pg_catalog.record`.
     parameters: Vec<(String, bool)>,
-    body: String,
-    split: PlpgsqlSplit,
+    body: &'b str,
+    split: &'b PlpgsqlSplit,
 }
 
-impl<'a> PlpgsqlSource<'a> {
-    pub fn new(sql: &'a str) -> Self {
-        Self { sql }
-    }
-
-    /// The parse trees of the PL/pgSQL functions of the statements, one per statement, see
-    /// [`pgls_query::parse_plpgsql`]. A function with a parameter, result or variable of a type
-    /// that libpg_query can't compile without a catalog ([`Error::needs_catalog`]), like
-    /// `auth.users` or an array of an enum, is compiled again with variables of unknown type
-    /// instead, which have the type as written and no OID, like those of `%TYPE`. If that fails
-    /// too, the error of the statements as written stands.
+impl PlpgsqlCompiled {
+    /// The parse tree of the PL/pgSQL function of `stmt`, whose text is `sql` and whose body is
+    /// `body`, split into `split`, see [`pgls_query::parse_plpgsql`]. A function with a
+    /// parameter, result or variable of a type that libpg_query can't compile without a catalog
+    /// ([`Error::needs_catalog`]), like `auth.users` or an array of an enum, is compiled again
+    /// with variables of unknown type instead, which have the type as written and no OID, like
+    /// those of `%TYPE`. If that fails too, the error of the statement as written stands, and
+    /// [`Self::is_false_positive_without_catalog`] tells whether Postgres may not raise it.
     ///
-    /// Cost: one compilation for statements that compile. Else, for an error that
-    /// [`Error::needs_catalog`], a parse of the statements, a split of each body
-    /// ([`PlpgsqlSplit::new`]), a parse of each type the body declares that may need a catalog
-    /// ([`TypeName::needs_catalog_as_written`]), a deparse and a second compilation.
-    pub fn parse(&self) -> pgls_query::Result<PlpgsqlParseResult> {
-        match pgls_query::parse_plpgsql(self.sql) {
-            Err(error) if error.needs_catalog() => self.parse_with_unknown_types().ok_or(error),
-            result => result,
+    /// Cost: one compilation for a statement that compiles. Else, for an error that
+    /// [`Error::needs_catalog`], a copy of `stmt`, a parse of each type the body declares that
+    /// may need a catalog ([`TypeName::needs_catalog_as_written`]), a deparse and a second
+    /// compilation; for an error about a record variable, a parse of each declared type with
+    /// `record` in it. The body is split once, by the caller.
+    pub(crate) fn of(stmt: &NodeEnum, sql: &str, body: &str, split: &PlpgsqlSplit) -> Self {
+        let error = match pgls_query::parse_plpgsql(sql) {
+            Ok(result) => match Self::single(result.into_functions()) {
+                Some(function) => return Self::Function(function),
+                None => Error::Parse("libpg_query compiled no single function".to_owned()),
+            },
+            Err(error) => error,
+        };
+        if error.needs_catalog()
+            && let Some(function) = Self::with_unknown_types(stmt, body, split)
+        {
+            return Self::Function(function);
+        }
+        if Self::is_false_positive_without_catalog(stmt, body, split, &error) {
+            Self::RejectedWithoutCatalog(error)
+        } else {
+            Self::Rejected(error)
         }
     }
 
-    /// Compiles the PL/pgSQL functions of the statements with the types that libpg_query can't
-    /// compile replaced ([`UnknownTypes::replace`]), and gives their variables the types as
-    /// written ([`UnknownTypes::restore`]). `None` if there is no such type, or libpg_query still
-    /// fails, so that the error of the statements as written stands.
-    fn parse_with_unknown_types(&self) -> Option<PlpgsqlParseResult> {
-        let mut parsed = pgls_query::parse(self.sql).ok()?;
-        // libpg_query compiles these, one function each, in order.
-        parsed.protobuf.stmts.retain(|raw| {
-            matches!(
-                raw.stmt.as_ref().and_then(|stmt| stmt.node.as_ref()),
-                Some(NodeEnum::CreateFunctionStmt(_) | NodeEnum::DoStmt(_))
-            )
-        });
-        let replaced: Vec<UnknownTypes> = parsed
-            .stmts_mut()
-            .into_iter()
-            .map(|stmt| {
-                let declared_types = stmt
-                    .string_body()
-                    .map(Self::unknown_declared_types)
-                    .unwrap_or_default();
-                UnknownTypes::replace(stmt, declared_types)
-            })
-            .collect();
-        if replaced.iter().all(UnknownTypes::is_empty) {
+    /// The one function of `functions`, which libpg_query compiled of one statement.
+    fn single(mut functions: Vec<PLpgSqlFunction>) -> Option<PLpgSqlFunction> {
+        let function = functions.pop()?;
+        functions.is_empty().then_some(function)
+    }
+
+    /// Compiles the PL/pgSQL function of `stmt` with the types that libpg_query can't compile
+    /// replaced ([`UnknownTypes::replace`]), and gives its variables the types as written
+    /// ([`UnknownTypes::restore`]). `None` if there is no such type, or libpg_query still
+    /// fails, so that the error of the statement as written stands.
+    fn with_unknown_types(
+        stmt: &NodeEnum,
+        body: &str,
+        split: &PlpgsqlSplit,
+    ) -> Option<PLpgSqlFunction> {
+        let mut stmt = stmt.clone();
+        let replaced = UnknownTypes::replace(&mut stmt, Self::unknown_declared_types(body, split));
+        if replaced.is_empty() {
             return None;
         }
-        let mut result = pgls_query::parse_plpgsql(&parsed.deparse().ok()?).ok()?;
-        let functions = &mut result.protobuf.functions;
-        (functions.len() == replaced.len()
-            && functions
-                .iter_mut()
-                .zip(&replaced)
-                .all(|(function, replaced)| replaced.restore(function)))
-        .then_some(result)
+        let result = pgls_query::parse_plpgsql(&stmt.deparse().ok()?).ok()?;
+        let mut function = Self::single(result.into_functions())?;
+        replaced.restore(&mut function).then_some(function)
     }
 
-    /// The types of the variables and cursor arguments that `body` declares and libpg_query
-    /// can't compile without a catalog, in order, each by its range in `body` and as written: an
-    /// array of `%TYPE` or `%ROWTYPE`, which has no OID to find an array type of
-    /// ([`plpgsql_build_datatype_arrayof`]), or another type, see
+    /// The types of the variables and cursor arguments that `body`, split into `split`,
+    /// declares and libpg_query can't compile without a catalog, in order, each by its range in
+    /// `body` and as written: an array of `%TYPE` or `%ROWTYPE`, which has no OID to find an
+    /// array type of ([`plpgsql_build_datatype_arrayof`]), or another type, see
     /// [`TypeName::needs_catalog_as_written`].
     ///
     /// [`plpgsql_build_datatype_arrayof`]: https://github.com/pganalyze/libpg_query/blob/18.1.0/src/postgres/src_pl_plpgsql_src_pl_comp.c#L1689
-    fn unknown_declared_types(body: &str) -> Vec<(TextRange, String)> {
-        PlpgsqlSplit::new(body)
+    fn unknown_declared_types(body: &str, split: &PlpgsqlSplit) -> Vec<(TextRange, String)> {
+        split
             .declarations
             .iter()
             .filter(|declaration| {
@@ -120,23 +124,24 @@ impl<'a> PlpgsqlSource<'a> {
             .collect()
     }
 
-    /// Whether [`Self::parse`] reports `error` on a function that may be valid, because
-    /// libpg_query compiles it without a catalog: [`Error::needs_catalog`], or an error about a
-    /// record variable ([`Error::record_variable`]) whose variable isn't certainly a record, see
+    /// Whether libpg_query reports `error` on a function that may be valid, because it compiles
+    /// it without a catalog: [`Error::needs_catalog`], or an error about a record variable
+    /// ([`Error::record_variable`]) whose variable isn't certainly a record, see
     /// [`FunctionVariables::any_record`]. Only for a `CREATE FUNCTION` statement; such an error in
     /// a `DO` block is a false positive.
-    ///
-    /// Cost: for an error about a record variable, a parse of the statement, a split of its body
-    /// ([`PlpgsqlSplit::new`]) and a parse of each declared type with `record` in it; nothing for
-    /// any other error.
-    pub fn is_false_positive_without_catalog(&self, error: &Error) -> bool {
+    fn is_false_positive_without_catalog(
+        stmt: &NodeEnum,
+        body: &str,
+        split: &PlpgsqlSplit,
+        error: &Error,
+    ) -> bool {
         if error.needs_catalog() {
             return true;
         }
         let Some(record_variable) = error.record_variable() else {
             return false;
         };
-        !self.variables().is_some_and(|variables| {
+        !FunctionVariables::of(stmt, body, split).is_some_and(|variables| {
             let names = match record_variable {
                 RecordVariableError::IntoList => variables.heads_of_into_lists().collect(),
                 RecordVariableError::NotScalar(name) => HashSet::from([name.to_owned()]),
@@ -144,16 +149,15 @@ impl<'a> PlpgsqlSource<'a> {
             variables.any_record(&names)
         })
     }
+}
 
-    /// The variables of the function that the statement creates. `None` if it isn't one
-    /// `CREATE FUNCTION` statement, or has no string body.
-    fn variables(&self) -> Option<FunctionVariables> {
-        let NodeEnum::CreateFunctionStmt(create_fn) =
-            pgls_query::parse(self.sql).ok()?.into_root()?
-        else {
+impl<'b> FunctionVariables<'b> {
+    /// The variables of the function that `stmt` creates, whose body is `body`, split into
+    /// `split`. `None` if it isn't a `CREATE FUNCTION` statement.
+    fn of(stmt: &NodeEnum, body: &'b str, split: &'b PlpgsqlSplit) -> Option<Self> {
+        let NodeEnum::CreateFunctionStmt(create_fn) = stmt else {
             return None;
         };
-        let body = create_fn.option_value("as")?.to_owned();
         let parameters = create_fn
             .parameters
             .iter()
@@ -166,21 +170,18 @@ impl<'a> PlpgsqlSource<'a> {
                 (parameter.name.clone(), is_record)
             })
             .collect();
-        Some(FunctionVariables {
+        Some(Self {
             parameters,
-            split: PlpgsqlSplit::new(&body),
             body,
+            split,
         })
     }
-}
 
-impl FunctionVariables {
     fn text(&self, range: TextRange) -> &str {
         self.body
             .get(std::ops::Range::<usize>::from(range))
             .unwrap_or_default()
     }
-
     /// The variables that start an `INTO` list of more than one variable, like `r` in
     /// `SELECT 1, 2 INTO STRICT r, x`, with their fields, like `block.r`: those whose target
     /// goes on after them.
@@ -255,15 +256,23 @@ mod tests {
         PLpgSqlFunction, PLpgSqlStmt, PLpgSqlTypeType, p_lpg_sql_datum::Node as Datum,
     };
 
-    use super::PlpgsqlSource;
+    use super::PlpgsqlCompiled;
+    use crate::plpgsql_body::PlpgsqlBody;
 
-    /// The one function of `sql`.
+    /// What libpg_query makes of the one statement of `sql`.
+    fn compile(sql: &str) -> PlpgsqlCompiled {
+        let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        PlpgsqlBody::of(&ast, sql)
+            .expect("a PL/pgSQL body")
+            .into_compiled()
+    }
+
+    /// The function of `sql`.
     fn function(sql: &str) -> PLpgSqlFunction {
-        PlpgsqlSource::new(sql)
-            .parse()
-            .unwrap_or_else(|error| panic!("{sql}: {error}"))
-            .into_functions()
-            .remove(0)
+        match compile(sql) {
+            PlpgsqlCompiled::Function(function) => function,
+            compiled => panic!("{sql}: {compiled:?}"),
+        }
     }
 
     /// The variables of `function` with the name and OID of their type.
@@ -432,19 +441,12 @@ mod tests {
                 ("n", "text", 25)
             ]
         );
-        let result = PlpgsqlSource::new(
-            "create function f(u auth.users) returns void language plpgsql as $$ begin end $$;
-            select 1;
-            create function g() returns int language sql as 'select 1';
-            do $$ declare r my_type[]; begin end $$;",
-        )
-        .parse()
-        .unwrap();
-        let functions = result.functions();
-        assert_eq!(functions.len(), 3);
-        assert_eq!(types(&functions[0])[0], ("u", "auth.users", 0));
-        assert!(functions[1].action.is_none());
-        assert_eq!(types(&functions[2])[1], ("r", "my_type[]", 0));
+        let function = self::function(
+            "create function f(u auth.users) returns void language plpgsql as $$ begin end $$",
+        );
+        assert_eq!(types(&function)[0], ("u", "auth.users", 0));
+        let function = self::function("do $$ declare r my_type[]; begin end $$");
+        assert_eq!(types(&function)[1], ("r", "my_type[]", 0));
     }
 
     #[test]
@@ -455,12 +457,11 @@ mod tests {
             // Postgres rejects an array of `record`.
             "create function f(r record[]) returns void language plpgsql as $$ begin end $$",
         ] {
-            let source = PlpgsqlSource::new(sql);
-            let error = source.parse().unwrap_err();
-            // The error of the function as written.
+            // The error of the function as written, which only libpg_query raises.
+            let compiled = compile(sql);
             assert!(
-                source.is_false_positive_without_catalog(&error),
-                "{sql}: {error}"
+                matches!(&compiled, PlpgsqlCompiled::RejectedWithoutCatalog(error) if error.needs_catalog()),
+                "{sql}: {compiled:?}"
             );
         }
     }
@@ -480,11 +481,10 @@ mod tests {
             // `m` may be the enum, which only the scopes tell.
             "create function f() returns void language plpgsql as $$ declare m mood; x int; begin select 'sad', 1 into m, x; declare m record; begin end; end $$",
         ] {
-            let source = PlpgsqlSource::new(input);
-            let err = source.parse().expect_err(input);
+            let compiled = compile(input);
             assert!(
-                source.is_false_positive_without_catalog(&err),
-                "{input}: {err}"
+                matches!(compiled, PlpgsqlCompiled::RejectedWithoutCatalog(_)),
+                "{input}: {compiled:?}"
             );
         }
     }
@@ -498,11 +498,10 @@ mod tests {
             "create function f(r record) returns void language plpgsql as $$ declare x int; begin select 1, 2 into r, x; end $$",
             "create function f() returns void language plpgsql as $$ declare r record; begin get diagnostics r = row_count; end $$",
         ] {
-            let source = PlpgsqlSource::new(input);
-            let err = source.parse().expect_err(input);
+            let compiled = compile(input);
             assert!(
-                !source.is_false_positive_without_catalog(&err),
-                "{input}: {err}"
+                matches!(compiled, PlpgsqlCompiled::Rejected(_)),
+                "{input}: {compiled:?}"
             );
         }
     }

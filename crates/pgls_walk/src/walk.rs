@@ -1,7 +1,7 @@
 use std::{collections::HashSet, ops::Range, sync::Arc};
 
 use pgls_catalog::{Catalog, CatalogBase, Session, TransactionMode};
-use pgls_query_ext::plpgsql_source::PlpgsqlSource;
+use pgls_query_ext::plpgsql_compile::PlpgsqlCompiled;
 use pgls_text_size::{TextRange, TextSize};
 
 use crate::{
@@ -508,18 +508,18 @@ impl CatalogFunctions {
             return;
         }
         let may_change_catalog = language != Language::PlPgSql
-            || stmt.sql.as_deref().is_none_or(|sql| {
-                crate::plpgsql::may_change_catalog(
-                    sql,
-                    |stmt| self.called_by(stmt),
-                    |name| self.names.contains(name),
-                    !self.names.is_empty(),
-                )
-                .unwrap_or_else(|error| {
-                    !check_function_bodies
-                        || PlpgsqlSource::new(sql).is_false_positive_without_catalog(&error)
-                })
-            });
+            || stmt
+                .plpgsql_body()
+                .is_none_or(|body| match body.compiled() {
+                    PlpgsqlCompiled::Function(function) => crate::plpgsql::may_change_catalog(
+                        function,
+                        |stmt| self.called_by(stmt),
+                        |name| self.names.contains(name),
+                        !self.names.is_empty(),
+                    ),
+                    PlpgsqlCompiled::RejectedWithoutCatalog(_) => true,
+                    PlpgsqlCompiled::Rejected(_) => !check_function_bodies,
+                });
         if may_change_catalog {
             Arc::make_mut(&mut self.names).insert(name.to_owned());
         }

@@ -16,6 +16,7 @@ use std::sync::{
 
 use parking_lot::{Mutex, MutexGuard};
 use pgls_catalog::CatalogBase;
+use pgls_query_ext::plpgsql_body::PlpgsqlBody;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -32,7 +33,7 @@ mod walk;
 pub(crate) use budget::CacheBudget;
 #[cfg(feature = "db")]
 pub(crate) use database::{DatabaseDiagnostics, DatabaseResults, StatementDatabaseResult};
-pub(crate) use parse::{Embedded, ParseResult, PlpgsqlParseResult};
+pub(crate) use parse::{Embedded, ParseResult};
 use parse::{ParseEntries, PgQueryStore};
 use tree::TreeSitterStore;
 pub(crate) use walk::{ContentChange, MigrationContext, ResolvedStatement, WalkCache};
@@ -344,15 +345,11 @@ impl DocumentCache {
             .get_or_cache_ast(id, || self.is_current(generation))
     }
 
-    /// The PL/pgSQL parse tree of the body of the function that `id` creates, or its syntax
-    /// error, if it creates a PL/pgSQL function, see [`PgQueryStore::get_or_cache_plpgsql_parse`].
-    pub(crate) fn plpgsql_parse(
-        &self,
-        id: &StatementId,
-        generation: u64,
-    ) -> Option<PlpgsqlParseResult> {
+    /// The body of the PL/pgSQL function that `id` creates, split and compiled, if it creates
+    /// one, see [`PgQueryStore::get_or_cache_plpgsql`].
+    pub(crate) fn plpgsql(&self, id: &StatementId, generation: u64) -> Option<Arc<PlpgsqlBody>> {
         self.parses
-            .get_or_cache_plpgsql_parse(id, || self.is_current(generation))
+            .get_or_cache_plpgsql(id, || self.is_current(generation))
     }
 
     /// The statements embedded in the top-level statement `id`, see

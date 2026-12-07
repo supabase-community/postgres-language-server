@@ -98,7 +98,7 @@ impl PlPgSqlCheckResult {
     /// that a lint rule ports have the rule's category, see [`PlPgSqlCheckIssue::rule`].
     pub(crate) fn diagnostics(
         &self,
-        body: &PlpgsqlBody<'_>,
+        body: &PlpgsqlBody,
         relation: Option<String>,
     ) -> Vec<PlPgSqlCheckDiagnostic> {
         self.issues
@@ -386,7 +386,7 @@ impl PlPgSqlCheckIssue {
     }
 
     /// The range of the issue in the statement that holds `body`.
-    fn span(&self, body: &PlpgsqlBody<'_>) -> Option<TextRange> {
+    fn span(&self, body: &PlpgsqlBody) -> Option<TextRange> {
         let Some(stmt) = &self.statement else {
             // Errors that prevent compiling the function, e.g. syntax errors, have no statement.
             // Their query is the function body, and the position points at the offending token.
@@ -457,7 +457,7 @@ impl RuleSites {
     /// labelled statement.
     pub fn of(
         span: TextRange,
-        body: &PlpgsqlBody<'_>,
+        body: &PlpgsqlBody,
         function: Option<&PLpgSqlFunction>,
         statement: TextSize,
     ) -> Self {

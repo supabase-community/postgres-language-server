@@ -2,9 +2,8 @@
 
 use pgls_query::{
     Identifier, NodeEnum,
-    protobuf::{PLpgSqlExpr, Token},
+    protobuf::{PLpgSqlExpr, PLpgSqlFunction, Token},
 };
-use pgls_query_ext::plpgsql_source::PlpgsqlSource;
 
 use crate::is_plain_query;
 
@@ -12,8 +11,8 @@ use crate::is_plain_query;
 /// hundred thousand only stops generated input, and looking at them takes a few milliseconds.
 const PLPGSQL_NODES_MAX: usize = 100_000;
 
-/// Whether running the PL/pgSQL function that `create_function`, the text of its
-/// `CREATE FUNCTION` statement, creates may change the catalog. It may if its body has
+/// Whether running the PL/pgSQL function `function`, the parse tree of the body of a
+/// `CREATE FUNCTION` statement, may change the catalog. It may if its body has
 ///
 /// - a SQL statement that isn't a plain query, see [`is_plain_query`]. PL/pgSQL takes the
 ///   `INTO` of a `SELECT` out of the statement, so `SELECT ... INTO var` is a plain query, and
@@ -27,21 +26,15 @@ const PLPGSQL_NODES_MAX: usize = 100_000;
 ///   `(` counts as a call to the function `is_catalog_function` tells about.
 ///
 /// It may also when the body has more than [`PLPGSQL_NODES_MAX`] statements and expressions.
-/// When libpg_query's PL/pgSQL parser can't parse the body, returns its error.
 ///
-/// Cost: parsing the body with libpg_query's PL/pgSQL parser, and each of its SQL statements
-/// with the SQL parser. Expressions are only scanned when the file created a function that may
-/// change the catalog.
+/// Cost: parsing each SQL statement of the body with the SQL parser. Expressions are only
+/// scanned when the file created a function that may change the catalog.
 pub(crate) fn may_change_catalog(
-    create_function: &str,
+    function: &PLpgSqlFunction,
     calls_catalog_function: impl Fn(&NodeEnum) -> bool,
     is_catalog_function: impl Fn(&str) -> bool,
     any_catalog_function: bool,
-) -> pgls_query::Result<bool> {
-    let parsed = PlpgsqlSource::new(create_function).parse()?;
-    let Some(function) = parsed.function() else {
-        return Ok(true);
-    };
+) -> bool {
     let mut visited = 0;
     let mut too_many = || {
         visited += 1;
@@ -55,20 +48,20 @@ pub(crate) fn may_change_catalog(
     };
     for stmt in function.statements() {
         if too_many() {
-            return Ok(true);
+            return true;
         }
         if let Some(dynamic) = stmt.dynamic_query() {
             let Some(sql) = dynamic.string_constant() else {
-                return Ok(true);
+                return true;
             };
             if statement_may_change_catalog(&sql, &calls_catalog_function) {
-                return Ok(true);
+                return true;
             }
         }
     }
     for expr in function.expressions() {
         if too_many() {
-            return Ok(true);
+            return true;
         }
         if expression_may_change_catalog(
             expr,
@@ -76,10 +69,10 @@ pub(crate) fn may_change_catalog(
             &is_catalog_function,
             any_catalog_function,
         ) {
-            return Ok(true);
+            return true;
         }
     }
-    Ok(false)
+    false
 }
 
 /// Whether running `expr`, an expression of the body, may change the catalog, see
@@ -144,7 +137,19 @@ fn calls_by_name(expr: &str, is_function: &impl Fn(&str) -> bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use pgls_query_ext::plpgsql_body::PlpgsqlBody;
+    use pgls_query_ext::plpgsql_compile::PlpgsqlCompiled;
+
     use super::may_change_catalog;
+
+    /// The body of `create_function`.
+    fn body(create_function: &str) -> PlpgsqlBody {
+        let ast = pgls_query::parse(create_function)
+            .unwrap()
+            .into_root()
+            .unwrap();
+        PlpgsqlBody::of(&ast, create_function).expect("a PL/pgSQL body")
+    }
 
     fn plpgsql(body: &str) -> String {
         format!(
@@ -160,8 +165,9 @@ mod tests {
     /// function of the file that may.
     fn changes(body: &str) -> bool {
         let is_catalog_function = |name: &str| name == "make_table";
+        let body = self::body(&plpgsql(body));
         may_change_catalog(
-            &plpgsql(body),
+            body.function().expect("a body that compiles"),
             |stmt| {
                 stmt.iter().any(|node| {
                     let pgls_query::NodeRef::FuncCall(call) = node else {
@@ -176,7 +182,6 @@ mod tests {
             is_catalog_function,
             true,
         )
-        .unwrap()
     }
 
     #[test]
@@ -245,7 +250,10 @@ mod tests {
             "create function f() returns void language plpgsql as $$begin$$;".to_string(),
         ] {
             assert!(
-                may_change_catalog(&create_function, |_| false, |_| false, false).is_err(),
+                matches!(
+                    body(&create_function).compiled(),
+                    PlpgsqlCompiled::Rejected(_)
+                ),
                 "{create_function}"
             );
         }
