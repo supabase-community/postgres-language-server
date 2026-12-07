@@ -731,9 +731,25 @@ impl<'a> PlpgsqlFunctionContext<'a> {
         let function = self.function;
         let types = self.datum_types(file_context);
         let locations = self.locations();
-        // The `dno` and the type of a variable whose type is certain.
+        let catalog = file_context.catalog();
+        // The `dno` and the type of a variable whose type is certain, or of a field of a record
+        // whose type is, like `r.total`.
         let typed = |varno: i32| {
             let dno = usize::try_from(varno).ok()?;
+            if let Some(Datum::Recfield(field)) = &function.datums.get(dno)?.node {
+                let parent = usize::try_from(field.recparentno).ok()?;
+                let Some(Type::Named(record)) = types.get(parent)? else {
+                    return None;
+                };
+                let attributes = catalog.type_by_id(record).found()?.attributes?;
+                let attribute = attributes
+                    .iter()
+                    .find(|attribute| attribute.name == field.fieldname)?;
+                return match &attribute.ty {
+                    Some(Type::Named(id)) => Some((dno, id.clone())),
+                    _ => None,
+                };
+            }
             match types.get(dno)? {
                 Some(Type::Named(id)) => Some((dno, id.clone())),
                 _ => None,

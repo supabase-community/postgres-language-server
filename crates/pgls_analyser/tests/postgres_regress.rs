@@ -673,8 +673,14 @@ mod plpgsql_check_oracle {
     ];
 
     /// plpgsql_check's message whose hint tells which rule it is: a conversion that may fail
-    /// (`assignmentTypeMismatch`) or one that only costs (`noImplicitAssignmentCast`).
+    /// (`assignmentTypeMismatch`) or one that only costs (`noImplicitAssignmentCast`). Both rules
+    /// tell a conversion through text that certainly fails from one that may succeed, which the
+    /// hint doesn't, so a finding of either rule at its sites is the same finding.
     const MESSAGE_WITH_RULE_IN_HINT: &str = "target type is different type than source type";
+
+    /// The rules that may report what plpgsql_check reports with [`MESSAGE_WITH_RULE_IN_HINT`].
+    const RULES_OF_MESSAGE_WITH_RULE_IN_HINT: &[&str] =
+        &["assignmentTypeMismatch", "noImplicitAssignmentCast"];
 
     /// Compares the static ports of plpgsql_check's checks, the rules with a
     /// `RuleSource::PlpgsqlCheck`, with the plpgsql_check extension, on every PL/pgSQL function
@@ -1201,15 +1207,22 @@ mod plpgsql_check_oracle {
                 let sites = diagnostic.span.map(|span| {
                     RuleSites::of(span, &body, function.function.as_deref(), range.len())
                 });
-                let mut matched = false;
+                let rules = if message == MESSAGE_WITH_RULE_IN_HINT {
+                    RULES_OF_MESSAGE_WITH_RULE_IN_HINT
+                } else {
+                    std::slice::from_ref(&rule)
+                };
+                let mut matched = None;
                 for (finding_rule, finding, finding_matched) in &mut findings {
-                    if *finding_rule == rule
+                    if rules.contains(finding_rule)
                         && sites.as_ref().is_some_and(|sites| sites.contains(*finding))
                     {
                         *finding_matched = true;
-                        matched = true;
+                        matched = Some(*finding_rule);
                     }
                 }
+                let rule = matched.unwrap_or(rule);
+                let matched = matched.is_some();
                 let counts = self.rules.entry(rule.to_owned()).or_default();
                 if matched {
                     counts.both += 1;

@@ -7,7 +7,7 @@ libpg_query's PL/pgSQL regression files: 118 PL/pgSQL functions, 118 checked; sk
 
 Rule (plpgsql_check checks): both, extension only, static only
 ambiguousColumn (SQLSTATE 42702): 0, 0, 0
-assignmentTypeMismatch (assign-cast-no-assign, assign-cast-none, composite-to-scalar, scalar-to-composite): 0, 17, 0
+assignmentTypeMismatch (assign-cast-no-assign, assign-cast-none, composite-to-scalar, scalar-to-composite): 0, 15, 0
 intoTargetMismatch (into-target-count): 0, 1, 0
 invalidCallArgument (call-out-not-writable): 0, 0, 0
 invalidFormatString (format-too-few-args, format-unterminated, format-bad-specifier, format-arg-zero, format-width-dollar, format-out-of-range): 0, 0, 0
@@ -17,7 +17,7 @@ noCompositeOutParameter (composite-out-not-single): 0, 0, 0
 noConstantAssignment (assign-constant): 1, 1, 0
 noConstantExecute (execute-constant): 23, 0, 4
 noCopyClientInFunction (copy-client): 0, 0, 0
-noImplicitAssignmentCast (assign-cast-perf): 6, 27, 2
+noImplicitAssignmentCast (assign-cast-perf): 9, 26, 1
 noIntoWithoutReturning (into-without-data): 0, 0, 0
 noLabeledExpression (expression-label): 0, 0, 0
 noMultiColumnExpression (expr-column-count): 0, 0, 0
@@ -64,7 +64,6 @@ plpgsql_check findings that no rule ports, by SQLSTATE and message
 
 Extension only
 aggregates.sql:835 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-aggregates.sql:840 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
 aggregates.sql:861 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
 aggregates.sql:872 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
 aggregates.sql:965 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
@@ -102,8 +101,6 @@ insert_conflict.sql:567 unknownRelation: relation "inserted" does not exist
 insert_conflict.sql:568 noUnassignedRecord: record "r" is not assigned yet
 insert_conflict.sql:568 noUnassignedRecord: record "r" is not assigned yet
 insert_conflict.sql:568 noUnassignedRecord: record "r" is not assigned yet
-join_hash.sql:49 assignmentTypeMismatch: target type is different type than source type; hint: The input expression type does not have an assignment cast to the target type.
-join_hash.sql:50 assignmentTypeMismatch: target type is different type than source type; hint: The input expression type does not have an assignment cast to the target type.
 libpg_query/plpgsql_cache.sql:33 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_cache.sql:34 noUnreadVariables: never read variable "r"
 libpg_query/plpgsql_cache.sql:37 plpgsql_check 00000: cannot determinate a result of dynamic SQL
@@ -461,8 +458,6 @@ insert_conflict.sql:563 requireFunctionSearchPath: parted_conflict_update_func
 join.sql:1129 requireFunctionSearchPath: f_immutable_int4
 join_hash.sql:15 requireFunctionSearchPath: find_hash
 join_hash.sql:37 requireFunctionSearchPath: hash_join_batches
-join_hash.sql:49 noImplicitAssignmentCast: original := hash_node->>'Original Hash Batches';
-join_hash.sql:50 noImplicitAssignmentCast: final := hash_node->>'Hash Batches';
 libpg_query/plpgsql_cache.sql:15 requireFunctionSearchPath: c_sillyaddone
 libpg_query/plpgsql_cache.sql:31 requireFunctionSearchPath: show_result_type
 libpg_query/plpgsql_cache.sql:38 preferAssignment: select pg_typeof(r.a) into t;
@@ -503,6 +498,7 @@ libpg_query/plpgsql_domain.sql:7 requireFunctionSearchPath: test_argresult_boolt
 libpg_query/plpgsql_domain.sql:17 requireFunctionSearchPath: test_assign_booltrue
 libpg_query/plpgsql_domain.sql:32 requireFunctionSearchPath: test_argresult_uint2
 libpg_query/plpgsql_domain.sql:42 requireFunctionSearchPath: test_assign_uint2
+libpg_query/plpgsql_domain.sql:45 noImplicitAssignmentCast: v := y;
 libpg_query/plpgsql_domain.sql:58 requireFunctionSearchPath: test_argresult_nnint
 libpg_query/plpgsql_domain.sql:68 requireFunctionSearchPath: test_assign_nnint
 libpg_query/plpgsql_domain.sql:87 requireFunctionSearchPath: test_argresult_array_domain
