@@ -1,6 +1,6 @@
 # noUnreadVariables
 
-**Group** [`correctness`](../rules.md#correctness) · **Since** `Unreleased`  
+**Group** [`correctness`](../rules.md#correctness) · **Recommended** · **Since** `Unreleased`  
 **Diagnostic** `lint/noUnreadVariables`
 
 **Sources**: inspired by [`plpgsql_check/never-read-variable`](https://github.com/okbob/plpgsql_check)

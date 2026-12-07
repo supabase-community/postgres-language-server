@@ -411,7 +411,7 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     LinterRuleMetadata {
         group: "typecheck",
         name: "intoTargetMismatch",
-        recommended: false,
+        recommended: true,
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
@@ -579,7 +579,7 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     LinterRuleMetadata {
         group: "correctness",
         name: "noUnassignedOutParameters",
-        recommended: false,
+        recommended: true,
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
@@ -609,7 +609,7 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     LinterRuleMetadata {
         group: "correctness",
         name: "noUnreadVariables",
-        recommended: false,
+        recommended: true,
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
@@ -633,13 +633,13 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     LinterRuleMetadata {
         group: "correctness",
         name: "noUnusedParameters",
-        recommended: false,
+        recommended: true,
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
         group: "correctness",
         name: "noUnusedVariables",
-        recommended: false,
+        recommended: true,
         severity: Severity::Warning,
     },
     LinterRuleMetadata {

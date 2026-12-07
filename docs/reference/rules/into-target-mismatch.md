@@ -1,6 +1,6 @@
 # intoTargetMismatch
 
-**Group** [`typecheck`](../rules.md#typecheck) · **Needs a database connection** · **Since** `Unreleased`  
+**Group** [`typecheck`](../rules.md#typecheck) · **Recommended** · **Needs a database connection** · **Since** `Unreleased`  
 **Diagnostic** `lint/intoTargetMismatch`
 
 **Sources**: inspired by [`plpgsql_check/into-target-count`](https://github.com/okbob/plpgsql_check)

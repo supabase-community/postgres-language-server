@@ -1,6 +1,6 @@
 # noUnusedVariables
 
-**Group** [`correctness`](../rules.md#correctness) · **Since** `Unreleased`  
+**Group** [`correctness`](../rules.md#correctness) · **Recommended** · **Since** `Unreleased`  
 **Diagnostic** `lint/noUnusedVariables`
 
 **Sources**: inspired by [`plpgsql_check/unused-variable`](https://github.com/okbob/plpgsql_check)
