@@ -1203,11 +1203,8 @@ mod plpgsql_check_oracle {
                     counts.both += 1;
                 } else {
                     counts.extension_only += 1;
-                    self.extension_only.push(ReportLine::new(
-                        file,
-                        at,
-                        format!("{rule}: {shown}"),
-                    ));
+                    self.extension_only
+                        .push(ReportLine::new(file, at, format!("{rule}: {shown}")));
                 }
             }
             for (rule, finding, matched) in findings {
