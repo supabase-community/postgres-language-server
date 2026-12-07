@@ -20,12 +20,13 @@ use pgls_query::protobuf::{
 use pgls_query::{CASE_VARIABLE_PREFIX, Identifier, NodeEnum, QualifiedName};
 use pgls_query_ext::{
     function_body::EmbeddedStatement,
-    plpgsql_body::{DeclaredVariable, PlpgsqlBody},
+    plpgsql_body::{DeclaredVariable, PlpgsqlBody, VariableLocation},
 };
-use pgls_statement_splitter::plpgsql::{PlpgsqlDeclarationKind, PlpgsqlSplit};
+use pgls_statement_splitter::plpgsql::{PlpgsqlDeclarationKind, PlpgsqlPieceKind, PlpgsqlSplit};
+use pgls_text_size::TextRange;
 use rustc_hash::FxHashMap;
 
-use crate::{FunctionContext, FunctionParam};
+use crate::{FunctionContext, FunctionParam, Reference};
 
 /// The label of the names of a `DO` block, which Postgres names after
 /// [`plpgsql_compile_inline`].
@@ -45,6 +46,21 @@ pub enum VariableConflict {
     UseColumn,
 }
 
+impl VariableConflict {
+    /// The value of the `plpgsql.variable_conflict` setting, like `use_column`. `Error`, its
+    /// default, without a value, or for one that isn't valid, which Postgres replaces with the
+    /// default when PL/pgSQL defines the setting ([`variable_conflict_options`]).
+    ///
+    /// [`variable_conflict_options`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_handler.c#L40
+    pub fn of_setting(value: Option<&str>) -> Self {
+        match value {
+            Some(value) if value.eq_ignore_ascii_case("use_variable") => Self::UseVariable,
+            Some(value) if value.eq_ignore_ascii_case("use_column") => Self::UseColumn,
+            _ => Self::Error,
+        }
+    }
+}
+
 /// A variable of a PL/pgSQL function, other than a parameter: `FOUND`, `NEW`, `OLD` and the
 /// `TG_` variables of triggers, and those that the body declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +77,36 @@ pub struct PlpgsqlVariable {
     /// `pg_catalog`, which libpg_query reads as `record` because it has no catalog. In a body that
     /// doesn't compile, the type as written.
     pub type_name: Option<String>,
+    /// The type as the declaration writes it, like `int[]` or `users%rowtype`, see
+    /// [`VariableLocation::declared_type`].
+    pub declared_type: Option<String>,
+    /// Whether PL/pgSQL compiled the variable as a record: declared `record`, with a row type,
+    /// or, which libpg_query can't tell apart without a catalog, any other type outside
+    /// `pg_catalog`. And `NEW`, `OLD`, and the record of a `FOR` loop over a cursor.
+    pub record: bool,
+    pub kind: PlpgsqlVariableKind,
+    /// Where the variable's name is declared in the statement that creates the function, see
+    /// [`VariableLocation::name`]. `None` for the variables PL/pgSQL declares itself, and if the
+    /// body wasn't located.
+    pub declaration: Option<TextRange>,
+}
+
+/// What declares a variable of a PL/pgSQL function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlpgsqlVariableKind {
+    Variable,
+    /// A variable declared `CONSTANT`.
+    Constant,
+    /// A cursor: a variable of type `refcursor`, or one declared with `CURSOR FOR`.
+    Cursor,
+    /// The variable of an integer `FOR` loop, or the record of a `FOR` loop over a cursor.
+    LoopVariable,
+    /// A variable that PL/pgSQL declares itself ([`plpgsql_compile_callback`]): `FOUND`, `NEW`,
+    /// `OLD` and the `TG_` variables of triggers, the promised variables of event triggers, and
+    /// `SQLSTATE` and `SQLERRM` in exception handlers.
+    ///
+    /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L262
+    Special,
 }
 
 impl PlpgsqlVariable {
@@ -74,11 +120,27 @@ impl PlpgsqlVariable {
                 && datatype.typtype != "p")
                 .then(|| datatype.typname.clone())
         });
+        let kind = if var.isconst {
+            PlpgsqlVariableKind::Constant
+        } else if var.cursor_explicit_expr.is_some()
+            || var
+                .datatype
+                .as_ref()
+                .is_some_and(|datatype| datatype.typname == "refcursor")
+        {
+            PlpgsqlVariableKind::Cursor
+        } else {
+            PlpgsqlVariableKind::Variable
+        };
         Self {
             name: var.refname.clone(),
             lineno: var.lineno,
             dno,
             type_name,
+            declared_type: None,
+            record: false,
+            kind,
+            declaration: None,
         }
     }
 }
@@ -94,9 +156,29 @@ pub struct PlpgsqlNames {
     /// The names that `ALIAS FOR` declarations give to variables, which libpg_query's tree
     /// doesn't keep. `None` without the body's text, so that any name may be one.
     aliases: Option<Vec<String>>,
-    pub variable_conflict: VariableConflict,
+    /// What the body's `#variable_conflict` option sets, if it has one. Otherwise the
+    /// `plpgsql.variable_conflict` setting applies.
+    pub variable_conflict: Option<VariableConflict>,
     /// Whether the function is a trigger function for `INSERT`, `UPDATE` and `DELETE`.
     pub dml_trigger: bool,
+}
+
+impl PlpgsqlNames {
+    /// The names of the variables where they are declared, as references to the variables, in
+    /// the statement that creates the function, see [`PlpgsqlVariable::declaration`].
+    pub fn declarations(&self) -> impl Iterator<Item = Reference> + '_ {
+        self.variables
+            .iter()
+            .enumerate()
+            .filter_map(|(index, variable)| {
+                let span = variable.declaration?;
+                Some(Reference::Variable {
+                    location: i32::try_from(u32::from(span.start())).ok()?,
+                    span: Some(span),
+                    index,
+                })
+            })
+    }
 }
 
 /// The names of a block, loop or exception section.
@@ -221,29 +303,34 @@ impl FunctionContext {
     /// loop, `SQLSTATE` and `SQLERRM` in exception handlers, and the arguments of a cursor in its
     /// query.
     ///
-    /// Cost: one walk over the statements, and a split of the body for `ALIAS FOR`
-    /// ([`PlpgsqlSplit`]); the contexts share the names, so each costs a copy of the parameters.
+    /// `locations` are where the datums of `function` are declared in `stmt`'s text, by `dno`,
+    /// see [`PlpgsqlBody::locate`]; empty if they weren't located.
+    ///
+    /// Cost: one walk over the statements, and a split of the body for `ALIAS FOR` and
+    /// `#variable_conflict` ([`PlpgsqlSplit`]); the contexts share the names, so each costs a copy
+    /// of the parameters.
     ///
     /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L262
     pub fn plpgsql<'f>(
         stmt: &NodeEnum,
         function: &'f PLpgSqlFunction,
+        locations: &[VariableLocation<'_>],
     ) -> Option<Vec<(&'f PLpgSqlExpr, FunctionContext)>> {
-        let aliases = stmt
-            .string_body()
-            .map(|body| PlpgsqlNamesBuilder::aliases(&PlpgsqlSplit::new(body), body));
-        Self::plpgsql_with(stmt, function, aliases)
+        let body = stmt.string_body();
+        let split = body.map(PlpgsqlSplit::new);
+        Self::plpgsql_with(stmt, function, split.as_ref().zip(body), locations)
     }
 
-    /// [`Self::plpgsql`], with the names of the body's `ALIAS FOR` declarations.
+    /// [`Self::plpgsql`], with the split of the body and the body.
     fn plpgsql_with<'f>(
         stmt: &NodeEnum,
         function: &'f PLpgSqlFunction,
-        aliases: Option<Vec<String>>,
+        body: Option<(&PlpgsqlSplit, &str)>,
+        locations: &[VariableLocation<'_>],
     ) -> Option<Vec<(&'f PLpgSqlExpr, FunctionContext)>> {
         let (function_name, params) = Self::plpgsql_signature(stmt)?;
         let (names, scopes) =
-            PlpgsqlNamesBuilder::build(function, &function_name, params.len(), aliases);
+            PlpgsqlNamesBuilder::build(function, &function_name, params.len(), body, locations);
         let names = Arc::new(names);
         Some(
             scopes
@@ -279,14 +366,18 @@ impl FunctionContext {
         let Some(body) = PlpgsqlBody::of(stmt, sql) else {
             return Vec::new();
         };
-        let aliases = PlpgsqlNamesBuilder::aliases(body.split(), body.value());
-        let mut contexts: FxHashMap<*const PLpgSqlExpr, FunctionContext> =
-            Self::plpgsql_with(stmt, function, Some(aliases))
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(expr, context)| (std::ptr::from_ref(expr), context))
-                .collect();
-        body.locate(function)
+        let locations = body.locate(function);
+        let mut contexts: FxHashMap<*const PLpgSqlExpr, FunctionContext> = Self::plpgsql_with(
+            stmt,
+            function,
+            Some((body.split(), body.value())),
+            &locations.variables,
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(expr, context)| (std::ptr::from_ref(expr), context))
+        .collect();
+        locations
             .into_embedded()
             .into_iter()
             .map(|(expr, embedded)| (embedded, contexts.remove(&std::ptr::from_ref(expr))))
@@ -313,6 +404,10 @@ impl FunctionContext {
             lineno: 0,
             dno: 0,
             type_name: Some("bool".to_owned()),
+            declared_type: None,
+            record: false,
+            kind: PlpgsqlVariableKind::Special,
+            declaration: None,
         }];
         let mut scopes = vec![Block {
             parent: None,
@@ -324,11 +419,21 @@ impl FunctionContext {
             let mut indices = Vec::with_capacity(block.len());
             for DeclaredVariable { name, type_name } in block {
                 indices.push(variables.len());
+                // Cursors have no type as written.
+                let kind = if type_name.is_some() {
+                    PlpgsqlVariableKind::Variable
+                } else {
+                    PlpgsqlVariableKind::Cursor
+                };
                 variables.push(PlpgsqlVariable {
                     name,
                     lineno: 0,
                     dno: variables.len(),
+                    declared_type: type_name.clone(),
                     type_name,
+                    record: false,
+                    kind,
+                    declaration: None,
                 });
             }
             scopes.push(Block {
@@ -342,7 +447,8 @@ impl FunctionContext {
             variables,
             blocks: scopes,
             aliases: Some(PlpgsqlNamesBuilder::aliases(body.split(), body.value())),
-            variable_conflict: VariableConflict::Error,
+            // Only completions read these names, and they don't depend on it.
+            variable_conflict: None,
             dml_trigger: false,
         };
         Some(FunctionContext {
@@ -398,12 +504,14 @@ type ExprScope<'f> = (&'f PLpgSqlExpr, usize, usize);
 
 impl<'f> PlpgsqlNamesBuilder<'f> {
     /// `label` is the label of the function's own names, its name. `params` is the number of
-    /// parameters, which are the first datums.
+    /// parameters, which are the first datums. `body` is the split of the body and its text.
+    /// `locations` are where the datums are declared, by `dno`.
     fn build(
         function: &'f PLpgSqlFunction,
         label: &str,
         params: usize,
-        aliases: Option<Vec<String>>,
+        body: Option<(&PlpgsqlSplit, &str)>,
+        locations: &[VariableLocation<'_>],
     ) -> (PlpgsqlNames, Vec<ExprScope<'f>>) {
         let mut variables = Vec::new();
         let mut variable_of_dno = Vec::with_capacity(function.datums.len());
@@ -417,12 +525,20 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
                     lineno: rec.lineno,
                     dno,
                     type_name: None,
+                    declared_type: None,
+                    record: true,
+                    kind: PlpgsqlVariableKind::Variable,
+                    declaration: None,
                 }),
                 // Rows are the targets of `INTO` lists, of `OUT` parameters and the arguments
                 // of cursors, never in scope by name. Fields are reached through their record.
                 Some(Datum::Row(_) | Datum::Recfield(_)) | None => None,
             };
-            variable_of_dno.push(variable.map(|variable| {
+            variable_of_dno.push(variable.map(|mut variable| {
+                if let Some(location) = locations.get(dno) {
+                    variable.declaration = location.name;
+                    variable.declared_type.clone_from(&location.declared_type);
+                }
                 variables.push(variable);
                 variables.len() - 1
             }));
@@ -438,13 +554,17 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
         let names = PlpgsqlNames {
             variables: builder.variables,
             blocks: builder.blocks,
-            aliases,
+            aliases: body.map(|(split, body)| Self::aliases(split, body)),
             dml_trigger: function.fn_is_trigger() == PLpgSqlTrigtype::PlpgsqlDmlTrigger,
             variable_conflict: match function.resolve_option() {
-                PLpgSqlResolveOption::PlpgsqlResolveVariable => VariableConflict::UseVariable,
-                PLpgSqlResolveOption::PlpgsqlResolveColumn => VariableConflict::UseColumn,
+                PLpgSqlResolveOption::PlpgsqlResolveVariable => Some(VariableConflict::UseVariable),
+                PLpgSqlResolveOption::PlpgsqlResolveColumn => Some(VariableConflict::UseColumn),
+                // libpg_query compiles with the setting's default, `error`, so only the body
+                // tells whether the option sets it.
                 PLpgSqlResolveOption::PlpgsqlResolveError
-                | PLpgSqlResolveOption::PlpgsqlResolveOptionUndefined => VariableConflict::Error,
+                | PLpgSqlResolveOption::PlpgsqlResolveOptionUndefined => body
+                    .is_some_and(|(split, body)| Self::sets_variable_conflict(split, body))
+                    .then_some(VariableConflict::Error),
             },
         };
         (names, scopes)
@@ -477,6 +597,16 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
 
     fn dno(varno: i32) -> Option<usize> {
         usize::try_from(varno).ok()
+    }
+
+    /// Sets the kind of the variables of the datums `varnos`.
+    fn set_kind(&mut self, varnos: &[i32], kind: PlpgsqlVariableKind) {
+        for &varno in varnos {
+            let index = Self::dno(varno).and_then(|dno| self.variable_of_dno.get(dno).copied());
+            if let Some(variable) = index.flatten().and_then(|i| self.variables.get_mut(i)) {
+                variable.kind = kind;
+            }
+        }
     }
 
     /// The datums of the arguments of each cursor variable, by the cursor's `dno`.
@@ -531,6 +661,7 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
                 _ => None,
             });
         own.extend(promises);
+        self.set_kind(&own, PlpgsqlVariableKind::Special);
         let root = self.push_block(None, label, own.into_iter().filter_map(Self::dno));
 
         // Cursor arguments are declared in the block of the cursor, but only its query sees
@@ -582,10 +713,12 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
                 }
                 // The loop variable of an integer or cursor `FOR` is declared by the loop.
                 Some(Stmt::StmtFori(n)) => {
+                    self.set_kind(&[n.var_dno], PlpgsqlVariableKind::LoopVariable);
                     let loop_ = self.push_block(Some(block), &n.label, Self::dno(n.var_dno));
                     self.push_children(&mut stack, n.body.iter(), loop_, [].iter(), loop_);
                 }
                 Some(Stmt::StmtForc(n)) => {
+                    self.set_kind(&[n.var_dno], PlpgsqlVariableKind::LoopVariable);
                     let loop_ = self.push_block(Some(block), &n.label, Self::dno(n.var_dno));
                     self.push_children(&mut stack, n.body.iter(), loop_, [].iter(), loop_);
                 }
@@ -659,13 +792,11 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
             .filter(|dno| !cursor_arguments.contains(dno));
         let body = self.push_block(Some(parent), &n.label, declared);
         let handlers = match &n.exceptions {
-            Some(exceptions) => self.push_block(
-                Some(body),
-                "",
-                [exceptions.sqlstate_varno, exceptions.sqlerrm_varno]
-                    .into_iter()
-                    .filter_map(Self::dno),
-            ),
+            Some(exceptions) => {
+                let special = [exceptions.sqlstate_varno, exceptions.sqlerrm_varno];
+                self.set_kind(&special, PlpgsqlVariableKind::Special);
+                self.push_block(Some(body), "", special.into_iter().filter_map(Self::dno))
+            }
             None => body,
         };
         (body, handlers)
@@ -704,5 +835,29 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
                 Some(Identifier::new(name).name())
             })
             .collect()
+    }
+
+    /// Whether the body `body`, split into `split`, has a `#variable_conflict` option: an option
+    /// piece whose first word is its name ([`comp_options`]). The options come before the
+    /// body's block.
+    ///
+    /// [`comp_options`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L374
+    fn sets_variable_conflict(split: &PlpgsqlSplit, body: &str) -> bool {
+        split
+            .pieces
+            .iter()
+            .take_while(|piece| piece.kind == PlpgsqlPieceKind::Option)
+            .any(|piece| {
+                let tokens = split
+                    .tokens
+                    .get(split.token_index(piece.range.start())..)
+                    .unwrap_or_default();
+                tokens
+                    .iter()
+                    .take_while(|token| token.range.end() <= piece.range.end())
+                    .find(|token| token.is_word())
+                    .and_then(|token| body.get(std::ops::Range::<usize>::from(token.range)))
+                    .is_some_and(|name| name.eq_ignore_ascii_case("variable_conflict"))
+            })
     }
 }
