@@ -11,7 +11,9 @@ use pgls_catalog::{Catalog, Schema};
 use pgls_line_index::{LineBreak, Lines};
 use pgls_query::protobuf::{KeywordKind, ScanToken, Token};
 use pgls_query::{Identifier, NodeEnum};
-use pgls_resolve::{ColumnSource, FunctionContext, Reference, ResolveParams, resolve};
+use pgls_resolve::{
+    ColumnSource, FunctionContext, PlpgsqlNames, Reference, ResolveParams, resolve,
+};
 use pgls_text_size::{TextRange, TextSize};
 
 pub struct SemanticTokensParams<'a> {
@@ -37,12 +39,12 @@ pub enum SemanticTokenKind {
     Property,
     Function,
     Type,
-    /// A parameter of the SQL function whose body the statement is.
+    /// A parameter of the function whose body the statement is in.
     Parameter,
     /// A string literal that is coerced to an enum type.
     EnumMember,
     /// The alias of a FROM item, like `u` in `from users u` and in `u.name`, `old` and `new` in
-    /// RETURNING, or a role.
+    /// RETURNING, a role, or a variable of a PL/pgSQL function.
     Variable,
 }
 
@@ -203,7 +205,8 @@ pub fn semantic_tokens_of_references(references: &[Reference], sql: &str) -> Vec
                 push(parts.last(), SemanticTokenKind::Namespace, Some(name))
             }
             Reference::Role { .. } => push(parts.last(), SemanticTokenKind::Variable, None),
-            Reference::EnumLiteral { .. } => {}
+            // An operator is not a name.
+            Reference::EnumLiteral { .. } | Reference::Operator { .. } => {}
             // A `*` is not a name, and its qualifier is a table or alias that has a reference of
             // its own where it is defined.
             Reference::Star { .. } => {}
@@ -223,6 +226,26 @@ pub fn semantic_tokens_of_references(references: &[Reference], sql: &str) -> Vec
         .into_iter()
         .flat_map(|token| split_lines(sql, token))
         .collect()
+}
+
+/// The semantic tokens of the names that the PL/pgSQL function `names` declares, in the
+/// statement that creates it, see [`PlpgsqlNames::declarations`]: the variables of its blocks
+/// and of its `FOR` loops. Ordered by their start.
+///
+/// Cost: O(variables).
+pub fn semantic_tokens_of_declarations(names: &PlpgsqlNames) -> Vec<SemanticToken> {
+    let mut tokens: Vec<SemanticToken> = names
+        .declarations()
+        .filter_map(|reference| {
+            Some(SemanticToken {
+                range: reference.span()?,
+                kind: SemanticTokenKind::Variable,
+                default_library: false,
+            })
+        })
+        .collect();
+    tokens.sort_by_key(|token| token.range.start());
+    tokens
 }
 
 /// Splits a token that spans several lines, like a string constant continued on the next line

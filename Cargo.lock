@@ -909,6 +909,7 @@ dependencies = [
  "pgls_query_ext",
  "pgls_splinter",
  "pgls_statement_splitter",
+ "pgls_walk",
  "pgls_workspace",
  "pulldown-cmark",
  "regex",
@@ -2278,11 +2279,13 @@ dependencies = [
  "insta",
  "pgls_analyse",
  "pgls_catalog",
+ "pgls_configuration",
  "pgls_console",
  "pgls_diagnostics",
  "pgls_lexer",
  "pgls_line_index",
  "pgls_migrations",
+ "pgls_plpgsql_check",
  "pgls_postgres_regress",
  "pgls_query",
  "pgls_query_ext",
@@ -2291,6 +2294,7 @@ dependencies = [
  "pgls_test_utils",
  "pgls_text_edit",
  "pgls_text_size",
+ "pgls_tokenizer",
  "pgls_walk",
  "rayon",
  "rustc-hash",
@@ -2516,6 +2520,7 @@ dependencies = [
  "insta",
  "pgls_catalog",
  "pgls_query",
+ "pgls_query_ext",
  "pgls_resolve",
  "pgls_test_utils",
  "pgls_text_size",
@@ -2699,6 +2704,7 @@ dependencies = [
  "insta",
  "pgls_lexer",
  "pgls_postgres_regress",
+ "pgls_pretty_print",
  "pgls_pretty_print_codegen",
  "pgls_query",
  "pgls_statement_splitter",
@@ -2745,9 +2751,11 @@ version = "0.0.0"
 dependencies = [
  "insta",
  "pgls_diagnostics",
+ "pgls_lexer",
  "pgls_postgres_regress",
  "pgls_query",
  "pgls_query_ext",
+ "pgls_statement_splitter",
  "pgls_text_size",
  "tracing",
 ]
@@ -2772,6 +2780,7 @@ dependencies = [
  "pgls_postgres_regress",
  "pgls_query",
  "pgls_query_ext",
+ "pgls_statement_splitter",
  "pgls_test_utils",
  "pgls_text_size",
  "rustc-hash",
@@ -2784,6 +2793,7 @@ dependencies = [
 name = "pgls_semantic_tokens"
 version = "0.0.0"
 dependencies = [
+ "insta",
  "pgls_catalog",
  "pgls_line_index",
  "pgls_query",
@@ -2813,6 +2823,7 @@ name = "pgls_statement_splitter"
 version = "0.0.0"
 dependencies = [
  "criterion",
+ "insta",
  "ntest",
  "pgls_diagnostics",
  "pgls_lexer",
@@ -3618,6 +3629,7 @@ dependencies = [
  "pgls_query",
  "pgls_query_ext",
  "pgls_statement_splitter",
+ "pgls_walk",
  "pgls_workspace",
  "pulldown-cmark",
 ]

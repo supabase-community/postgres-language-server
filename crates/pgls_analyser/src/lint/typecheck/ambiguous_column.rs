@@ -9,6 +9,11 @@ declare_lint_rule! {
     ///
     /// Qualify the column with the name or alias of the relation it belongs to.
     ///
+    /// In a PL/pgSQL function, a name that is both a variable and a column is ambiguous too, unless
+    /// the body starts with `#variable_conflict use_variable` or `#variable_conflict use_column`.
+    /// Without such a line, the database's `plpgsql.variable_conflict` setting decides, which is
+    /// `error` by default and when there is no database connection.
+    ///
     /// Postgres raises `42702 ambiguous_column` for these statements.
     ///
     /// ## Examples

@@ -7,7 +7,7 @@ mod plpgsql;
 mod statement;
 mod walk;
 
-pub use file_context::{AnalysedFileContext, ResolveOptions};
+pub use file_context::{AnalysedFileContext, CollectReferences, ResolveOptions};
 pub use pgls_migrations::{Direction, Unit};
 pub use statement::{AnalysableStatement, UnparsableStatement};
 pub use walk::{

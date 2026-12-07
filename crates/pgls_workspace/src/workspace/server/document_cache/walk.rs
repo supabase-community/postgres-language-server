@@ -10,7 +10,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use pgls_catalog::{Catalog, Snapshot};
-use pgls_resolve::Reference;
+use pgls_resolve::{FunctionContext, Reference};
 use pgls_text_size::{TextRange, TextSize};
 use pgls_walk::{AnalysableStatement, Direction, Unit, WalkState};
 
@@ -24,6 +24,19 @@ const WALK_CHECKPOINTS_MAX: usize = 4;
 pub(crate) struct ResolvedStatement {
     pub(crate) stmt: AnalysableStatement,
     pub(crate) references: Vec<Reference>,
+}
+
+impl ResolvedStatement {
+    /// The PL/pgSQL function that the top-level statement of `statements` creates, with the
+    /// names it declares, taken from the statements of its body. `statements` are a top-level
+    /// statement and those embedded in it, as the workspace's `resolved_statements` returns
+    /// them. `None` if it creates none, or no statement of its body was resolved.
+    pub(crate) fn plpgsql_function(statements: &[ResolvedStatement]) -> Option<&FunctionContext> {
+        statements
+            .iter()
+            .filter_map(|resolved| resolved.stmt.function.as_ref())
+            .find(|function| function.plpgsql.is_some())
+    }
 }
 
 /// How an edit changed the document, as far as the walk is concerned.

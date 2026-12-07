@@ -1,23 +1,30 @@
 //! Methods on the generated AST types.
 
+mod a_expr;
 mod alter_domain_stmt;
 mod alter_table_stmt;
 mod constraint;
 mod create_function_stmt;
 mod def_elem;
 mod do_stmt;
+mod fetch_stmt;
+mod func_call;
 mod node;
 mod object_type;
+mod param_ref;
 mod plpgsql_datum;
 mod plpgsql_expr;
 mod plpgsql_function;
 mod plpgsql_stmt;
+mod plpgsql_type;
 mod reindex_stmt;
 mod select_stmt;
 mod star;
 mod type_cast;
 mod type_name;
 mod vacuum_stmt;
+mod variable_set_stmt;
 
 pub use alter_domain_stmt::AlterDomainKind;
 pub use alter_table_stmt::ConstraintSite;
+pub use plpgsql_expr::PLpgSqlExprSql;

@@ -61,6 +61,9 @@ pub enum Selection<T> {
 pub enum CoercionContext {
     Implicit,
     Assignment,
+    /// A PL/pgSQL assignment: an assignment cast, or else through the types' text. No cast has
+    /// this context.
+    Plpgsql,
     Explicit,
 }
 

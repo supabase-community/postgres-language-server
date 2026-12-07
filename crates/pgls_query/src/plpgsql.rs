@@ -139,6 +139,12 @@ impl PlpgsqlParseResult {
     }
 }
 
+/// The start of the name of the variable that a `CASE` with a test expression compares its
+/// `WHEN` values with, `__Case__Variable_<n>__` ([`make_case`]).
+///
+/// [`make_case`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L4122
+pub const CASE_VARIABLE_PREFIX: &str = "__Case__Variable_";
+
 /// Messages libpg_query reports on valid PL/pgSQL functions because it compiles them without a
 /// catalog: it only knows the types of `pg_catalog`, reads an unknown type in `public` as
 /// `record`, so an array of one as `_record`, which a variable can't have, finds no element type
