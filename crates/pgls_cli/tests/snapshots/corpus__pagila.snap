@@ -19,9 +19,7 @@ check:
   lint/requireFunctionSchema: 177
   lint/requireFunctionSearchPath: 9
   lint/requireOperatorSchema: 102
-  lint/requireOperatorSchema: 101
   lint/requireRelationSchema: 18
-  lint/requireRelationSchema: 17
   lint/requireTableSchema: 5
   lint/requireTypeSchema: 176
   lint/runningStatementWhileHoldingAccessExclusive: 353
