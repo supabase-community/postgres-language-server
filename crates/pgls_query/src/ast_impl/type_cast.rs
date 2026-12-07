@@ -1,7 +1,10 @@
 use crate::{
     NodeEnum, NodeRef,
-    protobuf::{ParamRef, TypeCast},
+    protobuf::{AConst, ParamRef, TypeCast},
 };
+
+/// How many casts around a constant [`NodeEnum::constant`] looks through.
+const CASTS_MAX: usize = 100;
 
 impl TypeCast {
     /// The parameter of a typed literal like `at $1` or `timestamp $1`, which only libpg_query
@@ -25,6 +28,22 @@ impl TypeCast {
 }
 
 impl NodeEnum {
+    /// The constant that the expression is, also as the argument of casts, like `'c'`,
+    /// `'c'::refcursor` and `refcursor 'c'`. `None` for any other expression, and after
+    /// [`CASTS_MAX`] casts.
+    pub fn constant(&self) -> Option<&AConst> {
+        let mut node = self;
+        for _ in 0..CASTS_MAX {
+            match node {
+                NodeEnum::AConst(constant) => return Some(constant),
+                NodeEnum::TypeCast(cast) => node = cast.arg.as_deref()?.node.as_ref()?,
+                _ => return None,
+            }
+        }
+        tracing::warn!("stopped looking for a constant after {CASTS_MAX} casts");
+        None
+    }
+
     /// The parameters of the typed literals in the tree, see [`TypeCast::literal_parameter`].
     ///
     /// Cost: one walk over the tree.

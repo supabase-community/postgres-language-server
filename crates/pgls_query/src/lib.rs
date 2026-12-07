@@ -16,10 +16,12 @@ mod node_structs;
 mod normalize;
 mod parse;
 mod plpgsql;
+#[cfg(feature = "testing")]
+mod plpgsql_oracle;
 mod scan;
 mod split;
 
-pub use ast_impl::{AlterDomainKind, ConstraintSite};
+pub use ast_impl::{AlterDomainKind, ConstraintSite, PLpgSqlExprSql};
 pub use deparse::*;
 pub use error::*;
 pub use fingerprint::*;
@@ -36,6 +38,8 @@ pub use node_ref::*;
 pub use normalize::*;
 pub use parse::*;
 pub use plpgsql::*;
+#[cfg(feature = "testing")]
+pub use plpgsql_oracle::PlpgsqlOutcome;
 pub use scan::*;
 pub use split::*;
 

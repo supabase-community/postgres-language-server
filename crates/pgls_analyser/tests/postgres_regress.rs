@@ -446,8 +446,22 @@ fn truncate(sql: &str, max: usize) -> String {
 
 /// The rules over whole PL/pgSQL functions, which report advice on functions Postgres accepts,
 /// like unreachable code.
-const PLPGSQL_FUNCTION_RULES: &[RuleFilter<'static>] =
-    &[RuleFilter::Rule("correctness", "noUnreachableCode")];
+const PLPGSQL_FUNCTION_RULES: &[RuleFilter<'static>] = &[
+    RuleFilter::Rule("correctness", "noUnreachableCode"),
+    RuleFilter::Rule("correctness", "noReraiseOutsideHandler"),
+    RuleFilter::Rule("correctness", "noStackedDiagnosticsOutsideHandler"),
+    RuleFilter::Rule("correctness", "noLabeledExpression"),
+    RuleFilter::Rule("correctness", "noQueryInExpression"),
+    RuleFilter::Rule("correctness", "noMultiColumnExpression"),
+    RuleFilter::Rule("performance", "preferAssignment"),
+    RuleFilter::Rule("style", "noRefcursorName"),
+    RuleFilter::Rule("correctness", "noTransactionControlInFunction"),
+    RuleFilter::Rule("correctness", "noCopyClientInFunction"),
+    RuleFilter::Rule("correctness", "requireSelectInto"),
+    RuleFilter::Rule("correctness", "noIntoWithoutReturning"),
+    RuleFilter::Rule("correctness", "noWriteInStableFunction"),
+    RuleFilter::Rule("typecheck", "noConstantAssignment"),
+];
 
 /// Runs the rules over whole PL/pgSQL functions on the functions and `DO` blocks Postgres
 /// accepted, on the newest version, and snapshots what they report, for review: each finding must

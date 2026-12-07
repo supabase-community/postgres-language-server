@@ -687,7 +687,8 @@ pub struct FormatterSettings {
     /// Function names mapped to the number of adjacent arguments in one logical group.
     pub function_argument_groups: pgls_configuration::FunctionArgumentGroups,
 
-    /// If true, skip formatting of SQL function bodies (keep them verbatim). Default: false.
+    /// If true, skip formatting of SQL and PL/pgSQL function and `DO` bodies (keep them
+    /// verbatim). Default: false.
     pub skip_fn_bodies: bool,
 
     /// The files that are formatted: `format.include` and `format.ignore`.
