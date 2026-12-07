@@ -23,6 +23,7 @@ camino.workspace                  = true
 dir-test.workspace                = true
 insta.workspace                   = true
 pgls_postgres_regress.workspace   = true
+pgls_pretty_print                 = { workspace = true, features = ["testing"] }
 pgls_statement_splitter.workspace = true
 prost-reflect.workspace           = true
 protox.workspace                  = true
@@ -30,8 +31,8 @@ rayon.workspace                   = true
 regex.workspace                   = true
 
 [features]
-# `FormatResult::formats_to_itself`, for tests that check that formatting is idempotent, and
-# `NormalizedStatements`.
+# `FormatResult::formats_to_itself` and `FormatConfig::plpgsql_round_trip_failure`, for tests that
+# check that formatting is idempotent, and `NormalizedStatements`.
 testing = ["dep:pgls_lexer"]
 
 [lints]

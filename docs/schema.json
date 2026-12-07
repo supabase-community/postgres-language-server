@@ -677,7 +677,7 @@
           ]
         },
         "skipFnBodies": {
-          "description": "If `true`, skip formatting of SQL function bodies (keep them verbatim). Default: `false`.",
+          "description": "If `true`, skip formatting of SQL and PL/pgSQL function and `DO` bodies (keep them verbatim). Default: `false`.",
           "type": [
             "boolean",
             "null"

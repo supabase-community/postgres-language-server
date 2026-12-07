@@ -19,7 +19,8 @@ pgls_fs                 = { path = "../crates/pgls_fs" }
 pgls_lexer              = { path = "../crates/pgls_lexer", features = ["testing"] }
 pgls_lsp                = { path = "../crates/pgls_lsp", features = ["testing"] }
 pgls_pretty_print       = { path = "../crates/pgls_pretty_print", features = ["testing"] }
-pgls_query              = { path = "../crates/pgls_query" }
+pgls_query              = { path = "../crates/pgls_query", features = ["testing"] }
+pgls_query_ext          = { path = "../crates/pgls_query_ext" }
 pgls_statement_splitter = { path = "../crates/pgls_statement_splitter", features = ["testing"] }
 pgls_templating         = { path = "../crates/pgls_templating", features = ["testing"] }
 pgls_text_size          = { path = "../crates/pgls_text_size" }
@@ -70,4 +71,11 @@ bench = false
 doc   = false
 name  = "lsp_sessions"
 path  = "fuzz_targets/lsp_sessions.rs"
+test  = false
+
+[[bin]]
+bench = false
+doc   = false
+name  = "plpgsql_parse"
+path  = "fuzz_targets/plpgsql_parse.rs"
 test  = false
