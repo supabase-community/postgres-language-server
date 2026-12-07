@@ -1,10 +1,31 @@
+use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
 use crate::protobuf::{
-    PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, PLpgSqlStmtBlock, p_lpg_sql_stmt::Node,
+    PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, PLpgSqlStmtBlock, p_lpg_sql_datum,
+    p_lpg_sql_stmt::Node,
 };
 
+/// The OID of the type `void` ([`pg_type.dat`]).
+///
+/// [`pg_type.dat`]: https://github.com/postgres/postgres/blob/REL_18_6/src/include/catalog/pg_type.dat#L577
+const VOID_OID: u32 = 2278;
+
 impl PLpgSqlFunction {
+    /// Whether the function returns when control reaches the end of its body: PL/pgSQL adds a
+    /// `RETURN` there to functions with `OUT` parameters or returning `void` or a set
+    /// ([`plpgsql_compile_callback`]), so to procedures and event triggers, and to `DO` blocks
+    /// ([`plpgsql_compile_inline`]). Other functions, triggers among them, raise an error there
+    /// ([`plpgsql_exec_function`], [`plpgsql_exec_trigger`]).
+    ///
+    /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L691
+    /// [`plpgsql_compile_inline`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L848
+    /// [`plpgsql_exec_function`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L636
+    /// [`plpgsql_exec_trigger`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L1054
+    pub fn returns_at_end(&self) -> bool {
+        self.out_param_varno >= 0 || self.fn_rettype == VOID_OID || self.fn_retset
+    }
+
     /// The statements of the function's body, depth first in source order, nested ones
     /// included: those of blocks, branches, loops and exception handlers.
     pub fn statements(&self) -> impl Iterator<Item = &PLpgSqlStmt> {
@@ -21,6 +42,25 @@ impl PLpgSqlFunction {
             stack.extend(children);
             Some(stmt)
         })
+    }
+
+    /// The variables that are arguments of a cursor, which the cursor's declaration declares, by
+    /// their number.
+    pub fn cursor_arguments(&self) -> HashSet<i32> {
+        self.datums
+            .iter()
+            .filter_map(|datum| match &datum.node {
+                Some(p_lpg_sql_datum::Node::Var(var)) if var.cursor_explicit_argrow >= 0 => {
+                    usize::try_from(var.cursor_explicit_argrow).ok()
+                }
+                _ => None,
+            })
+            .filter_map(|argrow| match &self.datums.get(argrow)?.node {
+                Some(p_lpg_sql_datum::Node::Row(row)) => Some(row),
+                _ => None,
+            })
+            .flat_map(|row| row.fields.iter().map(|field| field.varno))
+            .collect()
     }
 
     /// The expressions of the function: the defaults and cursor queries of its variables, and
@@ -58,6 +98,168 @@ impl PLpgSqlFunction {
             .filter(|line| *line > 0)
             .min()?;
         Some(first..=lineno)
+    }
+
+    /// The variables of the parameters that the caller passes, `IN`, `INOUT` and `VARIADIC` ones,
+    /// as indices into [`Self::datums`].
+    pub fn input_parameters(&self) -> Vec<usize> {
+        self.fn_argvarnos
+            .iter()
+            .filter_map(|&dno| usize::try_from(dno).ok())
+            .collect()
+    }
+
+    /// The variables of the parameters that the function returns, `OUT`, `INOUT` and `TABLE`
+    /// ones, as indices into [`Self::datums`]. PL/pgSQL returns the row of them, or the variable
+    /// of the only one of a function ([`plpgsql_compile_callback`]).
+    ///
+    /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L370
+    pub fn output_parameters(&self) -> Vec<usize> {
+        let Some(dno) = usize::try_from(self.out_param_varno).ok() else {
+            return Vec::new();
+        };
+        match self.datums.get(dno) {
+            Some(
+                datum @ PLpgSqlDatum {
+                    node: Some(p_lpg_sql_datum::Node::Row(_)),
+                },
+            ) => datum.members(),
+            Some(_) => vec![dno],
+            None => Vec::new(),
+        }
+    }
+
+    /// The variables that PL/pgSQL sets itself while the function runs, as indices into
+    /// [`Self::datums`]: the variable of each integer `FOR` loop, at each iteration from a
+    /// counter of its own ([`exec_stmt_fori`]), `FOUND`, after each statement that can find rows,
+    /// and the `TG_` variables of a trigger function.
+    ///
+    /// Cost: O(statements + datums).
+    ///
+    /// [`exec_stmt_fori`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2696
+    pub fn maintained_variables(&self) -> Vec<usize> {
+        use crate::protobuf::{PLpgSqlPromiseType, p_lpg_sql_datum::Node as Datum};
+
+        let loops = self.statements().filter_map(|stmt| match &stmt.node {
+            Some(Node::StmtFori(stmt)) => Some(stmt.var_dno),
+            _ => None,
+        });
+        let triggers =
+            self.datums
+                .iter()
+                .enumerate()
+                .filter_map(|(dno, datum)| match &datum.node {
+                    Some(Datum::Var(var))
+                        if !matches!(
+                            var.promise(),
+                            PLpgSqlPromiseType::PlpgsqlPromiseNone
+                                | PLpgSqlPromiseType::PlpgsqlPromiseTypeUndefined
+                        ) =>
+                    {
+                        i32::try_from(dno).ok()
+                    }
+                    _ => None,
+                });
+        let mut dnos: Vec<usize> = loops
+            .chain(std::iter::once(self.found_varno))
+            .chain(triggers)
+            .filter_map(|dno| usize::try_from(dno).ok())
+            .filter(|&dno| dno < self.datums.len())
+            .collect();
+        dnos.sort_unstable();
+        dnos.dedup();
+        dnos
+    }
+
+    /// The variables and records that the body declares, as indices into [`Self::datums`]: those
+    /// of its `DECLARE` sections, and the record of a `FOR` loop over a cursor. Not those that
+    /// PL/pgSQL declares itself, which are on line 0 or have no name: the parameters, `FOUND`,
+    /// the variables of triggers, the rows of `INTO a, b` and of `OUT` parameters, the variable
+    /// of a `CASE` and the `SQLSTATE` and `SQLERRM` of an exception handler. Nor the variable of
+    /// an integer `FOR` loop and the arguments of a cursor, which the loop and `OPEN` assign.
+    ///
+    /// Cost: O(statements + datums).
+    pub fn declared_variables(&self) -> Vec<usize> {
+        use crate::protobuf::p_lpg_sql_datum::Node as Datum;
+
+        let mut implicit = vec![false; self.datums.len()];
+        let mut mark = |dno: i32| {
+            if let Some(implicit) = usize::try_from(dno)
+                .ok()
+                .and_then(|dno| implicit.get_mut(dno))
+            {
+                *implicit = true;
+            }
+        };
+        for stmt in self.statements() {
+            match &stmt.node {
+                Some(Node::StmtFori(stmt)) => mark(stmt.var_dno),
+                Some(Node::StmtCase(stmt)) => mark(stmt.t_varno),
+                Some(Node::StmtBlock(block)) => {
+                    if let Some(exceptions) = &block.exceptions {
+                        mark(exceptions.sqlstate_varno);
+                        mark(exceptions.sqlerrm_varno);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(exceptions) = self
+            .action
+            .as_ref()
+            .and_then(|action| action.exceptions.as_ref())
+        {
+            mark(exceptions.sqlstate_varno);
+            mark(exceptions.sqlerrm_varno);
+        }
+        for datum in &self.datums {
+            if let Some(Datum::Var(var)) = &datum.node
+                && let Some(Some(Datum::Row(arguments))) =
+                    usize::try_from(var.cursor_explicit_argrow)
+                        .ok()
+                        .and_then(|dno| self.datums.get(dno))
+                        .map(|datum| &datum.node)
+            {
+                for argument in &arguments.fields {
+                    mark(argument.varno);
+                }
+            }
+        }
+        self.datums
+            .iter()
+            .enumerate()
+            .filter(|&(dno, datum)| {
+                // Rows are PL/pgSQL's own: a declared composite variable is a record.
+                matches!(datum.node, Some(Datum::Var(_) | Datum::Rec(_)))
+                    && datum.lineno().is_some_and(|lineno| lineno > 0)
+                    && !implicit.get(dno).copied().unwrap_or(true)
+            })
+            .map(|(dno, _)| dno)
+            .collect()
+    }
+
+    /// The datums that the target `dno` of an `INTO`, a `FETCH` or a query loop assigns to, in
+    /// source order: the fields of a row, which PL/pgSQL makes of a list of variables
+    /// ([`read_into_scalar_list`], [`make_scalar_list1`]), and the datum itself otherwise. Empty
+    /// for a `dno` that isn't one.
+    ///
+    /// [`read_into_scalar_list`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3650
+    /// [`make_scalar_list1`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3731
+    pub fn target_datums(&self, dno: i32) -> Vec<usize> {
+        let Some(datum) = usize::try_from(dno)
+            .ok()
+            .and_then(|dno| self.datums.get(dno).map(|datum| (dno, datum)))
+        else {
+            return Vec::new();
+        };
+        match &datum.1.node {
+            Some(p_lpg_sql_datum::Node::Row(row)) => row
+                .fields
+                .iter()
+                .filter_map(|field| usize::try_from(field.varno).ok())
+                .collect(),
+            _ => vec![datum.0],
+        }
     }
 }
 
@@ -165,6 +367,44 @@ mod tests {
             function.tree_problem("begin end"),
             Some("line 3 of a body of 1 lines".to_owned())
         );
+    }
+
+    /// The functions that return at the end of their body are those to which PL/pgSQL added a
+    /// `RETURN` on line 0.
+    #[test]
+    fn returns_at_end_where_plpgsql_adds_a_return() {
+        use crate::protobuf::p_lpg_sql_stmt::Node;
+
+        for (sql, returns_at_end) in [
+            ("create function f() returns int", false),
+            ("create function f() returns mytype", false),
+            ("create function f() returns trigger", false),
+            ("create function f() returns void", true),
+            ("create function f() returns pg_catalog.void", true),
+            ("create function f() returns setof int", true),
+            ("create function f() returns table(a int)", true),
+            ("create function f(out a int)", true),
+            ("create function f(out a int, out b int)", true),
+            ("create function f(inout a int) returns int", true),
+            ("create procedure p()", true),
+            ("create procedure p(inout a int)", true),
+            ("create function f() returns event_trigger", true),
+        ] {
+            let function = parse_plpgsql(&format!("{sql} language plpgsql as $$begin null; end$$"))
+                .unwrap()
+                .into_functions()
+                .remove(0);
+            assert_eq!(function.returns_at_end(), returns_at_end, "{sql}");
+            let added_return = function
+                .statements()
+                .any(|stmt| stmt.lineno() == 0 && matches!(stmt.node, Some(Node::StmtReturn(_))));
+            assert_eq!(added_return, returns_at_end, "{sql}");
+        }
+        let function = parse_plpgsql("do $$begin null; end$$")
+            .unwrap()
+            .into_functions()
+            .remove(0);
+        assert!(function.returns_at_end());
     }
 
     #[test]

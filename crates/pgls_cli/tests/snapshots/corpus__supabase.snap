@@ -28,6 +28,9 @@ check:
   lint/identifierTooLong: 1
   lint/lockTimeoutWarning: 40
   lint/multipleAlterTable: 32
+  lint/noShadowedParameters: 4
+  lint/noUnreadVariables: 4
+  lint/preferAssignment: 4
   lint/preferBigInt: 7
   lint/preferIdentity: 8
   lint/preferRobustStmts: 70
@@ -47,7 +50,7 @@ check:
   lint/runningStatementWhileHoldingAccessExclusive: 56
   lint/transactionNesting: 12
 format:
-  format: 620
+  format: 621
 reformatted files: 89
   docker/volumes/db/_supabase.sql
   docker/volumes/db/jwt.sql
@@ -74,3 +77,5 @@ crashes: 0
 format round-trip: 0
 splitter vs parser: 0
 lexer vs scanner: 0
+plpgsql: 68 parsed, 0 failed without a catalog
+plpgsql failed: 0

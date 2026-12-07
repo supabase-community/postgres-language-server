@@ -25,6 +25,7 @@ tree-sitter.workspace             = true
 [dev-dependencies]
 insta                     = { version = "1.42.1" }
 pgls_catalog              = { workspace = true, features = ["db"] }
+pgls_query_ext.workspace  = true
 pgls_test_utils.workspace = true
 sqlx.workspace            = true
 

@@ -55,7 +55,7 @@ Tokenize the input source code. `pgls_tokenizer` is the low-level scanner; `pgls
 
 ##### `crates/pgls_statement_splitter`
 
-Cuts the input source code into individual SQL statements.
+Cuts the input source code into individual SQL statements, and a PL/pgSQL body into its declarations, statements and the SQL in them (`plpgsql::PlpgsqlSplit`), also while it doesn't compile.
 
 ##### `crates/pgls_treesitter`
 

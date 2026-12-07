@@ -204,6 +204,43 @@ mod partition_elem;
 mod partition_range_datum;
 mod partition_spec;
 mod plassign_stmt;
+mod plpgsql_case_when;
+mod plpgsql_diag_item;
+mod plpgsql_exception;
+mod plpgsql_exception_block;
+mod plpgsql_expr;
+mod plpgsql_function;
+mod plpgsql_if_elsif;
+mod plpgsql_raise_option;
+mod plpgsql_rec;
+mod plpgsql_stmt_assert;
+mod plpgsql_stmt_assign;
+mod plpgsql_stmt_block;
+mod plpgsql_stmt_call;
+mod plpgsql_stmt_case;
+mod plpgsql_stmt_close;
+mod plpgsql_stmt_commit;
+mod plpgsql_stmt_dynexecute;
+mod plpgsql_stmt_dynfors;
+mod plpgsql_stmt_execsql;
+mod plpgsql_stmt_exit;
+mod plpgsql_stmt_fetch;
+mod plpgsql_stmt_forc;
+mod plpgsql_stmt_foreach_a;
+mod plpgsql_stmt_fori;
+mod plpgsql_stmt_fors;
+mod plpgsql_stmt_getdiag;
+mod plpgsql_stmt_if;
+mod plpgsql_stmt_loop;
+mod plpgsql_stmt_open;
+mod plpgsql_stmt_perform;
+mod plpgsql_stmt_raise;
+mod plpgsql_stmt_return;
+mod plpgsql_stmt_return_next;
+mod plpgsql_stmt_return_query;
+mod plpgsql_stmt_rollback;
+mod plpgsql_stmt_while;
+mod plpgsql_var;
 mod prepare_stmt;
 mod publication_obj_spec;
 mod publication_table;
@@ -543,7 +580,47 @@ use xml_expr::emit_xml_expr;
 use xml_serialize::emit_xml_serialize;
 
 use crate::emitter::EventEmitter;
-use pgls_query::{NodeEnum, protobuf::Node};
+use pgls_query::{
+    NodeEnum,
+    protobuf::{Node, PLpgSqlDatum, PLpgSqlStmt, p_lpg_sql_datum, p_lpg_sql_stmt},
+};
+use plpgsql_case_when::emit_plpgsql_case_when;
+use plpgsql_diag_item::emit_plpgsql_diag_item;
+use plpgsql_exception::emit_plpgsql_exception;
+use plpgsql_exception_block::emit_plpgsql_exception_block;
+use plpgsql_expr::emit_plpgsql_expr;
+pub(crate) use plpgsql_function::emit_plpgsql_function;
+use plpgsql_if_elsif::emit_plpgsql_if_elsif;
+use plpgsql_raise_option::emit_plpgsql_raise_option;
+use plpgsql_rec::emit_plpgsql_rec;
+use plpgsql_stmt_assert::emit_plpgsql_stmt_assert;
+use plpgsql_stmt_assign::emit_plpgsql_stmt_assign;
+use plpgsql_stmt_block::emit_plpgsql_stmt_block;
+use plpgsql_stmt_call::emit_plpgsql_stmt_call;
+use plpgsql_stmt_case::emit_plpgsql_stmt_case;
+use plpgsql_stmt_close::emit_plpgsql_stmt_close;
+use plpgsql_stmt_commit::emit_plpgsql_stmt_commit;
+use plpgsql_stmt_dynexecute::emit_plpgsql_stmt_dynexecute;
+use plpgsql_stmt_dynfors::emit_plpgsql_stmt_dynfors;
+use plpgsql_stmt_execsql::emit_plpgsql_stmt_execsql;
+use plpgsql_stmt_exit::emit_plpgsql_stmt_exit;
+use plpgsql_stmt_fetch::emit_plpgsql_stmt_fetch;
+use plpgsql_stmt_forc::emit_plpgsql_stmt_forc;
+use plpgsql_stmt_foreach_a::emit_plpgsql_stmt_foreach_a;
+use plpgsql_stmt_fori::emit_plpgsql_stmt_fori;
+use plpgsql_stmt_fors::emit_plpgsql_stmt_fors;
+use plpgsql_stmt_getdiag::emit_plpgsql_stmt_getdiag;
+use plpgsql_stmt_if::emit_plpgsql_stmt_if;
+use plpgsql_stmt_loop::emit_plpgsql_stmt_loop;
+use plpgsql_stmt_open::emit_plpgsql_stmt_open;
+use plpgsql_stmt_perform::emit_plpgsql_stmt_perform;
+use plpgsql_stmt_raise::emit_plpgsql_stmt_raise;
+use plpgsql_stmt_return::emit_plpgsql_stmt_return;
+use plpgsql_stmt_return_next::emit_plpgsql_stmt_return_next;
+use plpgsql_stmt_return_query::emit_plpgsql_stmt_return_query;
+use plpgsql_stmt_rollback::emit_plpgsql_stmt_rollback;
+use plpgsql_stmt_while::emit_plpgsql_stmt_while;
+use plpgsql_var::emit_plpgsql_var;
 
 use utils::comments::emit_node_with;
 
@@ -562,6 +639,78 @@ pub(crate) fn emit_statement(e: &mut EventEmitter, stmt: &NodeEnum) {
     emit_node_enum(e, stmt);
     e.token(crate::TokenKind::SEMICOLON);
     e.group_end();
+}
+
+/// Emits a PL/pgSQL statement followed by its `;`. A statement without statements of its own is a
+/// group, so that it breaks only when it doesn't fit, and its `;` follows the group, where
+/// `isolate_semicolon` leaves it alone. A block, a branch or a loop breaks around its statements.
+pub(crate) fn emit_plpgsql_stmt(e: &mut EventEmitter, n: &PLpgSqlStmt) {
+    use p_lpg_sql_stmt::Node as Stmt;
+    let Some(node) = &n.node else {
+        debug_assert!(false, "PL/pgSQL statement without a kind");
+        return;
+    };
+    let compound = matches!(
+        node,
+        Stmt::StmtBlock(_)
+            | Stmt::StmtIf(_)
+            | Stmt::StmtCase(_)
+            | Stmt::StmtLoop(_)
+            | Stmt::StmtWhile(_)
+            | Stmt::StmtFori(_)
+            | Stmt::StmtFors(_)
+            | Stmt::StmtForc(_)
+            | Stmt::StmtDynfors(_)
+            | Stmt::StmtForeachA(_)
+    );
+    if !compound {
+        e.group_start();
+    }
+    match node {
+        Stmt::StmtBlock(n) => emit_plpgsql_stmt_block(e, n),
+        Stmt::StmtAssign(n) => emit_plpgsql_stmt_assign(e, n),
+        Stmt::StmtIf(n) => emit_plpgsql_stmt_if(e, n),
+        Stmt::StmtCase(n) => emit_plpgsql_stmt_case(e, n),
+        Stmt::StmtLoop(n) => emit_plpgsql_stmt_loop(e, n),
+        Stmt::StmtWhile(n) => emit_plpgsql_stmt_while(e, n),
+        Stmt::StmtFori(n) => emit_plpgsql_stmt_fori(e, n),
+        Stmt::StmtFors(n) => emit_plpgsql_stmt_fors(e, n),
+        Stmt::StmtForc(n) => emit_plpgsql_stmt_forc(e, n),
+        Stmt::StmtForeachA(n) => emit_plpgsql_stmt_foreach_a(e, n),
+        Stmt::StmtExit(n) => emit_plpgsql_stmt_exit(e, n),
+        Stmt::StmtReturn(n) => emit_plpgsql_stmt_return(e, n),
+        Stmt::StmtReturnNext(n) => emit_plpgsql_stmt_return_next(e, n),
+        Stmt::StmtReturnQuery(n) => emit_plpgsql_stmt_return_query(e, n),
+        Stmt::StmtRaise(n) => emit_plpgsql_stmt_raise(e, n),
+        Stmt::StmtAssert(n) => emit_plpgsql_stmt_assert(e, n),
+        Stmt::StmtExecsql(n) => emit_plpgsql_stmt_execsql(e, n),
+        Stmt::StmtDynexecute(n) => emit_plpgsql_stmt_dynexecute(e, n),
+        Stmt::StmtDynfors(n) => emit_plpgsql_stmt_dynfors(e, n),
+        Stmt::StmtGetdiag(n) => emit_plpgsql_stmt_getdiag(e, n),
+        Stmt::StmtOpen(n) => emit_plpgsql_stmt_open(e, n),
+        Stmt::StmtFetch(n) => emit_plpgsql_stmt_fetch(e, n),
+        Stmt::StmtClose(n) => emit_plpgsql_stmt_close(e, n),
+        Stmt::StmtPerform(n) => emit_plpgsql_stmt_perform(e, n),
+        Stmt::StmtCall(n) => emit_plpgsql_stmt_call(e, n),
+        Stmt::StmtCommit(n) => emit_plpgsql_stmt_commit(e, n),
+        Stmt::StmtRollback(n) => emit_plpgsql_stmt_rollback(e, n),
+    }
+    if !compound {
+        e.group_end();
+    }
+    e.token(crate::TokenKind::SEMICOLON);
+}
+
+/// Emits the declaration of a PL/pgSQL variable or record. A row or the field of a record is never
+/// declared.
+pub(crate) fn emit_plpgsql_datum(e: &mut EventEmitter, n: &PLpgSqlDatum) {
+    match &n.node {
+        Some(p_lpg_sql_datum::Node::Var(n)) => emit_plpgsql_var(e, n),
+        Some(p_lpg_sql_datum::Node::Rec(n)) => emit_plpgsql_rec(e, n),
+        Some(p_lpg_sql_datum::Node::Row(_) | p_lpg_sql_datum::Node::Recfield(_)) | None => {
+            debug_assert!(false, "only variables and records are declared");
+        }
+    }
 }
 
 pub(crate) fn emit_node(e: &mut EventEmitter, node: &Node) {
