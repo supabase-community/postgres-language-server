@@ -18,8 +18,6 @@ pgls_query.workspace     = true
 pgls_text_size.workspace = true
 tracing.workspace        = true
 
-pgls_pretty_print = { workspace = true, optional = true }
-
 [dev-dependencies]
 criterion.workspace     = true
 insta.workspace         = true
@@ -29,7 +27,7 @@ pgls_statement_splitter = { workspace = true, features = ["testing"] }
 [features]
 # `SplitResult::parser_difference` and `SplitResult::missed_cut`, for tests that compare the
 # splitter with Postgres' parser and grammar.
-testing = ["dep:pgls_pretty_print", "pgls_query/testing"]
+testing = ["pgls_query/testing"]
 
 [[bench]]
 harness = false

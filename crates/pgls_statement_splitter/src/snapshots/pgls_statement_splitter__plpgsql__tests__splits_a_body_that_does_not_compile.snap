@@ -39,5 +39,6 @@ Statement(Block) "declare\n  total int := 0\n  name text\n  other int\nbegin\n  
         Expression ""
   Keyword(End) "end"
 Variable "total" in 2: type Some("int"), alias for None
+  default
 Variable "name" in 4: type Some("text"), alias for None
 Variable "other" in 5: type Some("int"), alias for None
