@@ -17,6 +17,9 @@ pub struct PlpgsqlSplit {
     /// The declarations of the `DECLARE` sections, the arguments of cursors and the variables of
     /// integer `FOR` loops, in source order, the arguments of a cursor before the cursor.
     pub declarations: Vec<PlpgsqlDeclaration>,
+    /// The variables of the targets of `INTO`, `FETCH ... INTO` and `GET DIAGNOSTICS`, in source
+    /// order, see [`PlpgsqlTarget`].
+    pub targets: Vec<PlpgsqlTarget>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,10 +134,26 @@ pub struct PlpgsqlDeclaration {
     /// The type as written, like `int[]` or `users%rowtype`, of a variable or a cursor's
     /// argument.
     pub data_type: Option<TextRange>,
+    /// The `TYPE` or `ROWTYPE` after a `%` in the type, like in `users%rowtype` or
+    /// `users.id%type[]`.
+    pub percent_type: Option<TextRange>,
     /// The name after `ALIAS FOR`.
     pub alias_for: Option<TextRange>,
     pub constant: bool,
     pub not_null: bool,
+}
+
+/// A variable of a [`PlpgsqlPieceKind::Target`] of `INTO`, `FETCH ... INTO` or
+/// `GET DIAGNOSTICS`, see [`read_into_target`]. A target of more than one variable is a list,
+/// like `a, b` in `SELECT 1, 2 INTO a, b`.
+///
+/// [`read_into_target`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3590
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlpgsqlTarget {
+    /// The [`PlpgsqlPieceKind::Target`] it is in.
+    pub piece: usize,
+    /// The name with its fields, like `r` or `outer.r.f`.
+    pub name: TextRange,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -386,6 +405,61 @@ end";
                 "{body:?}"
             );
         }
+    }
+
+    #[test]
+    fn finds_targets_and_percent_types() {
+        let body = "
+declare
+  r users%rowtype;
+  ids users.id % type[];
+  c cursor (k t.id%type) for select k;
+  n int;
+begin
+  select 1, 2 into strict r, outer.n;
+  fetch c into n;
+  get diagnostics n = row_count;
+  insert into t values (1);
+end";
+        let split = PlpgsqlSplit::new(body);
+        let text = |range: TextRange| &body[std::ops::Range::<usize>::from(range)];
+        let targets: Vec<_> = split
+            .targets
+            .iter()
+            .map(|target| (target.piece, text(target.name)))
+            .collect();
+        let pieces: Vec<_> = split.targets.iter().map(|target| target.piece).collect();
+        assert_eq!(
+            targets,
+            [
+                (pieces[0], "r"),
+                (pieces[0], "outer.n"),
+                (pieces[2], "n"),
+                (pieces[3], "n")
+            ]
+        );
+        assert!(pieces[0] != pieces[2] && pieces[2] != pieces[3]);
+        let types: Vec<_> = split
+            .declarations
+            .iter()
+            .map(|declaration| {
+                (
+                    text(declaration.name),
+                    declaration.data_type.map(text),
+                    declaration.percent_type.map(text),
+                )
+            })
+            .collect();
+        assert_eq!(
+            types,
+            [
+                ("r", Some("users%rowtype"), Some("rowtype")),
+                ("ids", Some("users.id % type[]"), Some("type")),
+                ("k", Some("t.id%type"), Some("type")),
+                ("c", None, None),
+                ("n", Some("int"), None),
+            ]
+        );
     }
 
     #[test]

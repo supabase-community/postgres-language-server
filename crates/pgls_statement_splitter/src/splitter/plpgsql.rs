@@ -10,7 +10,7 @@ use pgls_text_size::{TextRange, TextSize};
 use super::{NEEDS_OPERAND, Splitter};
 use crate::plpgsql::{
     PlpgsqlDeclaration, PlpgsqlDeclarationKind, PlpgsqlKeyword, PlpgsqlPiece, PlpgsqlPieceKind,
-    PlpgsqlSplit, PlpgsqlStatementKind,
+    PlpgsqlSplit, PlpgsqlStatementKind, PlpgsqlTarget,
 };
 
 /// The most blocks, branches and loops open at once. Bison stops PL/pgSQL's parser at 10,000
@@ -71,6 +71,7 @@ pub(crate) struct PlpgsqlSplitter<'a> {
     text: &'a str,
     pieces: Vec<PlpgsqlPiece>,
     declarations: Vec<PlpgsqlDeclaration>,
+    targets: Vec<PlpgsqlTarget>,
     /// Innermost last.
     open: Vec<Open>,
 }
@@ -82,6 +83,7 @@ impl<'a> PlpgsqlSplitter<'a> {
             text,
             pieces: Vec::new(),
             declarations: Vec::new(),
+            targets: Vec::new(),
             open: Vec::new(),
         }
     }
@@ -113,6 +115,7 @@ impl<'a> PlpgsqlSplitter<'a> {
         PlpgsqlSplit {
             pieces: self.pieces,
             declarations: self.declarations,
+            targets: self.targets,
         }
     }
 
@@ -163,6 +166,7 @@ impl<'a> PlpgsqlSplitter<'a> {
             piece,
             name,
             data_type: None,
+            percent_type: None,
             alias_for: None,
             constant: self.eat_word("constant"),
             not_null: false,
@@ -185,7 +189,7 @@ impl<'a> PlpgsqlSplitter<'a> {
             }
             self.construct(PlpgsqlPieceKind::Query, piece, &[]);
         } else {
-            declaration.data_type = self.data_type(false);
+            self.data_type(false, &mut declaration);
             if self.eat_word("collate") {
                 self.skip_name();
             }
@@ -220,16 +224,18 @@ impl<'a> PlpgsqlSplitter<'a> {
         while self.is_word(self.p.current_pos) {
             let name = self.current_range();
             self.bump();
-            let data_type = self.data_type(true);
-            self.declarations.push(PlpgsqlDeclaration {
+            let mut argument = PlpgsqlDeclaration {
                 kind: PlpgsqlDeclarationKind::CursorArgument,
                 piece,
                 name,
-                data_type,
+                data_type: None,
+                percent_type: None,
                 alias_for: None,
                 constant: false,
                 not_null: false,
-            });
+            };
+            self.data_type(true, &mut argument);
+            self.declarations.push(argument);
             if !self.p.eat(SyntaxKind::COMMA).is_ok_and(|eaten| eaten) {
                 break;
             }
@@ -240,9 +246,10 @@ impl<'a> PlpgsqlSplitter<'a> {
     /// The type of a declaration, as `read_datatype` reads it: up to a `;`, `COLLATE`, `NOT`, a
     /// default, and in a cursor's arguments a `,` or `)`, outside of parentheses. It also ends
     /// before a keyword that ends a `DECLARE` section, which no type name is, and, without its
-    /// `;`, before the next declaration, see [`Self::declaration_at`].
+    /// `;`, before the next declaration, see [`Self::declaration_at`]. Sets the `data_type` and
+    /// `percent_type` of `declaration`.
     /// https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2867
-    fn data_type(&mut self, argument: bool) -> Option<TextRange> {
+    fn data_type(&mut self, argument: bool, declaration: &mut PlpgsqlDeclaration) {
         let start = self.p.current_pos;
         let mut last = None;
         let mut depth = 0usize;
@@ -267,12 +274,17 @@ impl<'a> PlpgsqlSplitter<'a> {
             match kind {
                 SyntaxKind::L_PAREN => depth += 1,
                 SyntaxKind::R_PAREN => depth = depth.saturating_sub(1),
+                SyntaxKind::PERCENT
+                    if self.nth_is_word(1, "type") || self.nth_is_word(1, "rowtype") =>
+                {
+                    declaration.percent_type = Some(self.p.lexed.range(self.next_index(1)));
+                }
                 _ => {}
             }
             last = Some(self.p.current_pos);
             self.bump();
         }
-        last.map(|last| self.range_between(start, last))
+        declaration.data_type = last.map(|last| self.range_between(start, last));
     }
 
     /// An item of `proc_sect`: a statement, or a keyword that continues or ends the block,
@@ -524,6 +536,7 @@ impl<'a> PlpgsqlSplitter<'a> {
                     piece,
                     name: variable,
                     data_type: None,
+                    percent_type: None,
                     alias_for: None,
                     constant: false,
                     not_null: false,
@@ -839,14 +852,22 @@ impl<'a> PlpgsqlSplitter<'a> {
             return None;
         }
         let target = self.push(PlpgsqlPieceKind::Target, Some(parent));
+        let mut first = self.p.current_pos;
         loop {
             self.bump();
             if self.p.current() == SyntaxKind::DOT && self.is_target(self.next_index(1)) {
                 self.bump();
                 continue;
             }
+            if let Some(last) = self.last_token() {
+                self.targets.push(PlpgsqlTarget {
+                    piece: target,
+                    name: self.range_between(first, last),
+                });
+            }
             if self.p.current() == SyntaxKind::COMMA && self.is_target(self.next_index(1)) {
                 self.bump();
+                first = self.p.current_pos;
                 continue;
             }
             break;
