@@ -1,0 +1,26 @@
+---
+source: crates/pgls_semantic_tokens/tests/plpgsql_tests.rs
+expression: function.highlighted()
+---
+create function totals(customer int) returns int language plpgsql as $$
+declare
+  [total:variable] int := 0;
+  [r:variable] record;
+  [c1:variable] cursor ([p:variable] int) for select [p:variable];
+begin
+  for [i:variable] in 1..[customer:parameter] loop
+    total := [total:variable] + [i:variable];
+  end loop;
+  <<totals_block>>
+  declare
+    [total:variable] numeric := [$1:parameter];
+  begin
+    perform [total:variable], [totals_block:namespace].[total:variable];
+  end;
+  for [item:variable] in c1(1) loop
+    perform [item:variable];
+  end loop;
+  if [found:variable] then
+    return total;
+  end if;
+end $$

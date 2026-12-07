@@ -677,7 +677,7 @@
           ]
         },
         "skipFnBodies": {
-          "description": "If `true`, skip formatting of SQL function bodies (keep them verbatim). Default: `false`.",
+          "description": "If `true`, skip formatting of SQL and PL/pgSQL function and `DO` bodies (keep them verbatim). Default: `false`.",
           "type": [
             "boolean",
             "null"
@@ -886,6 +886,17 @@
         },
         "safety": {
           "description": "Valid code that may be dangerous against a live database: locks, rewrites, or blocking.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RulePlainConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "security": {
+          "description": "Code that can be exploited or that depends on an attacker-controlled search path. Not enabled by the recommended preset.",
           "anyOf": [
             {
               "$ref": "#/definitions/RulePlainConfiguration"
@@ -1667,6 +1678,17 @@
             }
           ]
         },
+        "invalidFormatString": {
+          "description": "A format() call whose format string Postgres rejects.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "invalidMerge": {
           "description": "A MERGE, or merge_action(), that Postgres rejects.",
           "anyOf": [
@@ -1722,8 +1744,184 @@
             }
           ]
         },
+        "noAutomaticVariableAssignment": {
+          "description": "Assignments to the variables that PL/pgSQL sets itself: the variable of an integer FOR loop, FOUND and the TG_ variables.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noCompositeOutParameter": {
+          "description": "Composite OUT parameters of a PL/pgSQL function or procedure with other OUT parameters.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noConstantAssignment": {
+          "description": "A CONSTANT variable passed to an output parameter of a procedure.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "noConstantExecute": {
           "description": "A PL/pgSQL EXECUTE of a string constant without parameters, which can be a plain SQL statement.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noCopyClientInFunction": {
+          "description": "COPY FROM STDIN or COPY TO STDOUT in PL/pgSQL.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noIntoWithoutReturning": {
+          "description": "INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noLabeledExpression": {
+          "description": "An expression of a PL/pgSQL function or DO block that ends in a word Postgres reads as a label.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noMultiColumnExpression": {
+          "description": "An expression of a PL/pgSQL function or DO block that returns several columns, like x := 1, 2.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noQueryInExpression": {
+          "description": "An expression of a PL/pgSQL function or DO block that is a query, like x := a from t.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noRefcursorName": {
+          "description": "A cursor name given as a string in a PL/pgSQL function or DO block, like curs := 'mycursor'.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noReraiseOutsideHandler": {
+          "description": "RAISE without parameters outside an exception handler.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noReservedKeywordNames": {
+          "description": "A parameter, variable or label of a PL/pgSQL function or DO block whose name is a reserved keyword of SQL.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noShadowedParameters": {
+          "description": "A variable of a PL/pgSQL function that has the name of a parameter of the function.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noShadowedVariables": {
+          "description": "A variable of a PL/pgSQL function or DO block that has the name of a variable of an enclosing block.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noStackedDiagnosticsOutsideHandler": {
+          "description": "GET STACKED DIAGNOSTICS outside an exception handler.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noTransactionControlInFunction": {
+          "description": "Transaction control that PL/pgSQL rejects when it runs.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noUnassignedOutParameters": {
+          "description": "OUT parameters of a PL/pgSQL function or procedure that its body never assigns.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
@@ -1755,6 +1953,39 @@
             }
           ]
         },
+        "noUnreadParameters": {
+          "description": "Parameters of a PL/pgSQL function or procedure that its body assigns but never reads.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noUnreadVariables": {
+          "description": "Variables of a PL/pgSQL function or DO block that are assigned but never read.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noUnsafeDynamicSql": {
+          "description": "A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoting it.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "noUnusedExecuteParameters": {
           "description": "A value of the USING clause of a PL/pgSQL EXECUTE that its SQL never reads.",
           "anyOf": [
@@ -1766,8 +1997,63 @@
             }
           ]
         },
+        "noUnusedFormatArguments": {
+          "description": "A format() call passes an argument that its format string never reads.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noUnusedParameters": {
+          "description": "Parameters of a PL/pgSQL function or procedure that its body never uses.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noUnusedVariables": {
+          "description": "Variables that a PL/pgSQL function or DO block declares but never uses.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noWriteInStableFunction": {
+          "description": "A statement that writes in a STABLE or IMMUTABLE PL/pgSQL function.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "operatorTypeMismatch": {
           "description": "An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "preferAssignment": {
+          "description": "SELECT expr INTO variable without a FROM in a PL/pgSQL function or DO block, where an assignment variable := expr does the same.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
@@ -1971,6 +2257,17 @@
             }
           ]
         },
+        "requireFunctionSearchPath": {
+          "description": "A SQL or PL/pgSQL function or procedure without a safe search_path of its own.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "requireIdleInTransactionTimeout": {
           "description": "Dangerous lock statements should be preceded by SET idle_in_transaction_session_timeout.",
           "anyOf": [
@@ -1995,6 +2292,28 @@
         },
         "requireRelationSchema": {
           "description": "Relations in queries should be schema-qualified.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "requireReturn": {
+          "description": "PL/pgSQL functions whose control reaches the end of the body without a RETURN.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RequireReturnConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "requireSelectInto": {
+          "description": "A query in PL/pgSQL whose rows go nowhere.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
@@ -2560,6 +2879,49 @@
         }
       }
     },
+    "RequireReturnConfiguration": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RulePlainConfiguration"
+        },
+        {
+          "$ref": "#/definitions/RuleWithRequireReturnOptions"
+        }
+      ]
+    },
+    "RequireReturnOptions": {
+      "type": "object",
+      "properties": {
+        "report": {
+          "description": "Which functions to report: `\"certain\"`, those in which no `RETURN` of the body can be reached (the default), or `\"possible\"`, also those in which some path reaches the end.",
+          "default": "certain",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RequireReturnReport"
+            }
+          ]
+        }
+      }
+    },
+    "RequireReturnReport": {
+      "description": "Which functions `requireReturn` reports.",
+      "oneOf": [
+        {
+          "description": "Functions in which no `RETURN` of the body can be reached, like plpgsql_check's error.",
+          "type": "string",
+          "enum": [
+            "certain"
+          ]
+        },
+        {
+          "description": "Also functions in which some path reaches the end of the body, like plpgsql_check's warning.",
+          "type": "string",
+          "enum": [
+            "possible"
+          ]
+        }
+      ]
+    },
     "RuleConfiguration": {
       "anyOf": [
         {
@@ -2616,6 +2978,32 @@
           "allOf": [
             {
               "$ref": "#/definitions/PreferBigIntOptions"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "RuleWithRequireReturnOptions": {
+      "type": "object",
+      "required": [
+        "level",
+        "options"
+      ],
+      "properties": {
+        "level": {
+          "description": "The severity of the emitted diagnostics by the rule",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RulePlainConfiguration"
+            }
+          ]
+        },
+        "options": {
+          "description": "Rule's options",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RequireReturnOptions"
             }
           ]
         }
