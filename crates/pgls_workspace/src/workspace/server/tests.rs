@@ -5458,6 +5458,99 @@ async fn hover_follows_the_ddl_before_the_statement(test_db: PgPool) {
     assert!(block.contains("- name: text"), "{block}");
 }
 
+/// Hover and semantic tokens know the parameters and variables of a PL/pgSQL function: where its
+/// statements use them, and where it declares them.
+#[pgls_test_utils::db_test]
+async fn hover_and_semantic_tokens_of_plpgsql_variables(test_db: PgPool) {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+
+    let path = PgLSPath::new("test.sql");
+    let content = "create function hover_totals(customer int) returns int language plpgsql as $$
+declare
+  total int := 0;
+begin
+  for i in 1..customer loop
+    total := total + i;
+  end loop;
+  return total;
+end $$;
+";
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    let hover = |needle: &str| {
+        let offset = content.find(needle).expect("needle in content");
+        let blocks = workspace
+            .on_hover(OnHoverParams {
+                project_key,
+                path: path.clone(),
+                position: u32::try_from(offset).unwrap().into(),
+            })
+            .expect("Unable to hover")
+            .markdown_blocks;
+        assert_eq!(blocks.len(), 1, "{needle}: {blocks:?}");
+        blocks.into_iter().next().unwrap()
+    };
+
+    // A variable in a statement of the body, and where it is declared, with its type as written.
+    for needle in ["total + i", "total int"] {
+        let block = hover(needle);
+        assert!(block.contains("`total`"), "{block}");
+        assert!(block.contains("int - variable"), "{block}");
+        assert!(block.contains("line 3 of function hover_totals"), "{block}");
+    }
+    let block = hover("i;\n");
+    assert!(block.contains("int4 - loop variable"), "{block}");
+    let block = hover("customer loop");
+    assert!(block.contains("int4 - parameter"), "{block}");
+    assert!(block.contains("$1 of function hover_totals"), "{block}");
+
+    let tokens = workspace
+        .pull_semantic_tokens(PullSemanticTokensParams {
+            project_key,
+            path: path.clone(),
+            range: None,
+        })
+        .expect("Unable to pull semantic tokens")
+        .tokens
+        .into_iter()
+        .filter(|token| usize::from(token.range.start()) > content.find("$$").unwrap())
+        .map(|token| (&content[token.range], token.kind))
+        .collect::<Vec<_>>();
+    // Not the target of the assignment, nor the variable of `RETURN total`, which PL/pgSQL
+    // doesn't keep as an expression.
+    assert_eq!(
+        tokens,
+        vec![
+            ("total", SemanticTokenKind::Variable),
+            ("i", SemanticTokenKind::Variable),
+            ("customer", SemanticTokenKind::Parameter),
+            ("total", SemanticTokenKind::Variable),
+            ("i", SemanticTokenKind::Variable),
+        ]
+    );
+}
+
 /// Hover and code actions on a file with thousands of statements, on a thread with the 2 MiB
 /// stack of the language server's tokio workers. They used to recurse once per statement before
 /// or after the cursor and overflow the stack, which aborts the server.

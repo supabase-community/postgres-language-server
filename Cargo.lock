@@ -2515,6 +2515,7 @@ dependencies = [
  "insta",
  "pgls_catalog",
  "pgls_query",
+ "pgls_query_ext",
  "pgls_resolve",
  "pgls_test_utils",
  "pgls_text_size",
@@ -2786,6 +2787,7 @@ dependencies = [
 name = "pgls_semantic_tokens"
 version = "0.0.0"
 dependencies = [
+ "insta",
  "pgls_catalog",
  "pgls_line_index",
  "pgls_query",

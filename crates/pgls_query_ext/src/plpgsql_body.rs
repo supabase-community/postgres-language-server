@@ -119,6 +119,10 @@ pub struct VariableLocation<'f> {
     /// `OUT` parameters, the variables that PL/pgSQL declares, like `found`, and fields of
     /// records: their line is 0 or -1.
     pub name: Option<TextRange>,
+    /// The type that the declaration names, as written in the body, like `int[]`,
+    /// `users%rowtype` or `public.mood`. `None` where the name isn't located, and for
+    /// cursors, aliases and the variables of `FOR` loops, which name no type.
+    pub declared_type: Option<String>,
     /// The expressions of [`PLpgSqlDatum::expressions`].
     pub expressions: Vec<ExpressionLocation<'f>>,
 }
@@ -380,6 +384,7 @@ impl<'a> PlpgsqlBody<'a> {
             .map(|datum| VariableLocation {
                 datum,
                 name: None,
+                declared_type: None,
                 expressions: datum
                     .expressions()
                     .into_iter()
@@ -536,10 +541,10 @@ impl<'a> PlpgsqlBody<'a> {
         Some(self.to_statement(range))
     }
 
-    /// Pairs the variables with the names that declare them: those of the declarations, and the
-    /// variable of each `FOR` loop, which declares the record of a loop over a cursor, in source
-    /// order, by line and name. A variable whose declaration has expressions is paired with its
-    /// piece in `paired`.
+    /// Pairs the variables with the names that declare them: those of the declarations, with
+    /// their type as written, and the variable of each `FOR` loop, which declares the record of
+    /// a loop over a cursor, in source order, by line and name. A variable whose declaration has
+    /// expressions is paired with its piece in `paired`.
     fn name_variables(
         &self,
         variables: &mut [VariableLocation<'_>],
@@ -559,24 +564,31 @@ impl<'a> PlpgsqlBody<'a> {
                 }
                 PlpgsqlDeclarationKind::Alias => return None,
             };
-            Some((start(declaration.piece)?, declaration.name, piece))
+            let data_type = match declaration.kind {
+                PlpgsqlDeclarationKind::Variable | PlpgsqlDeclarationKind::CursorArgument => {
+                    declaration.data_type
+                }
+                _ => None,
+            };
+            Some((
+                start(declaration.piece)?,
+                declaration.name,
+                piece,
+                data_type,
+            ))
         });
         let loops = pieces.iter().filter_map(|piece| {
             let parent = piece.parent?;
             (piece.kind == PlpgsqlPieceKind::Target
                 && pieces.get(parent)?.kind
                     == PlpgsqlPieceKind::Statement(PlpgsqlStatementKind::For))
-            .then_some((start(parent)?, piece.range, None))
+            .then_some((start(parent)?, piece.range, None, None))
         });
-        let mut names: Vec<(TextSize, TextRange, Option<usize>)> =
+        let mut names: Vec<(TextSize, TextRange, Option<usize>, Option<TextRange>)> =
             declarations.chain(loops).collect();
-        names.sort_by_key(|(start, _, _)| *start);
+        names.sort_by_key(|(start, _, _, _)| *start);
         // The variable of an integer `FOR` loop is a declaration and the loop's target.
-        names.dedup_by_key(|(_, name, _)| *name);
-        let names: Vec<(TextRange, Option<usize>)> = names
-            .into_iter()
-            .map(|(_, name, piece)| (name, piece))
-            .collect();
+        names.dedup_by_key(|(_, name, _, _)| *name);
 
         let mut next = 0;
         for (index, variable) in variables.iter_mut().enumerate() {
@@ -596,7 +608,7 @@ impl<'a> PlpgsqlBody<'a> {
             };
             while names
                 .get(next)
-                .is_some_and(|(name, _)| self.lineno_of(name.start()) < lineno)
+                .is_some_and(|(_, name, _, _)| self.lineno_of(name.start()) < lineno)
             {
                 next += 1;
             }
@@ -605,16 +617,17 @@ impl<'a> PlpgsqlBody<'a> {
             };
             let Some(position) = rest
                 .iter()
-                .take_while(|(name, _)| self.lineno_of(name.start()) == lineno)
-                .position(|(name, _)| Identifier::new(self.text(*name)).name() == refname)
+                .take_while(|(_, name, _, _)| self.lineno_of(name.start()) == lineno)
+                .position(|(_, name, _, _)| Identifier::new(self.text(*name)).name() == refname)
             else {
                 continue;
             };
-            let Some(&(name, piece)) = rest.get(position) else {
+            let Some(&(_, name, piece, data_type)) = rest.get(position) else {
                 continue;
             };
             next += position + 1;
             variable.name = Some(self.to_statement(name));
+            variable.declared_type = data_type.map(|data_type| self.text(data_type).to_owned());
             if let Some(piece) = piece.and_then(|piece| paired.get_mut(piece)) {
                 *piece = Some(Paired::Variable(index));
             }
@@ -1201,6 +1214,44 @@ end $$";
                 ("for j in 1..ä loop", &["1", "ä"]),
                 ("-", &[]),
             ])
+        );
+    }
+
+    #[test]
+    fn declarations_have_their_type_as_written() {
+        let sql = r#"create function f(a int) returns int language plpgsql as $$
+declare
+  x int[] := '{}';
+  k constant public.mood not null default 'happy';
+  u users%rowtype;
+  t text collate "C";
+  d double precision = 1;
+  c cursor for select 1;
+  r record;
+begin
+  for i in 1..a loop null; end loop;
+  return 1;
+end $$"#;
+        let (body, function) = parse(sql);
+        let types: Vec<(&str, Option<String>)> = body
+            .locate(&function)
+            .variables
+            .into_iter()
+            .filter_map(|variable| Some((&sql[variable.name?], variable.declared_type)))
+            .collect();
+        let owned = |s: &str| Some(s.to_owned());
+        assert_eq!(
+            types,
+            [
+                ("x", owned("int[]")),
+                ("k", owned("public.mood")),
+                ("u", owned("users%rowtype")),
+                ("t", owned("text")),
+                ("d", owned("double precision")),
+                ("c", None),
+                ("r", owned("record")),
+                ("i", None),
+            ]
         );
     }
 
