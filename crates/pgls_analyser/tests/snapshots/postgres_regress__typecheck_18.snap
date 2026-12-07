@@ -40,6 +40,8 @@ constraints.sql:868:1
   `ALTER COLUMN a ADD GENERATED ALWAYS AS IDENTITY` fails because `a` has an invalid NOT NULL constraint, so `a` is no identity column
 foreign_key.sql:1193:1
   `CREATE TEMP TABLE fktable2 (fk int references pktable ENFORCED NOT ENFORCED)` fails, so no temporary `fktable2` shadows the one created later
+plpgsql.sql:1937:1
+  `constant_refcursor()` tests that `OPEN` of a `CONSTANT` refcursor without a value fails when it runs
 plpgsql.sql:2222:1 (body)
   `excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in exception handlers, which Postgres checks when they run
 plpgsql.sql:2222:1 (body)

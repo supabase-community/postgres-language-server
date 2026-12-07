@@ -36,6 +36,8 @@ unknownType 42704: 88
 unknownType 42P01: 2
 
 Known artefacts
+plpgsql.sql:1937:1
+  `constant_refcursor()` tests that `OPEN` of a `CONSTANT` refcursor without a value fails when it runs
 plpgsql.sql:2221:1 (body)
   `excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in exception handlers, which Postgres checks when they run
 plpgsql.sql:2221:1 (body)
