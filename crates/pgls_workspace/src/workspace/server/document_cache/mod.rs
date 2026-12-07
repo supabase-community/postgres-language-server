@@ -368,6 +368,12 @@ impl DocumentCache {
             .get_or_cache_tree(id, || self.is_current(generation))
     }
 
+    /// The tree-sitter tree of the statement `id`, which isn't cached: `id` isn't a statement of
+    /// the document, see [`Document::completion_statement`](super::Document::completion_statement).
+    pub(crate) fn uncached_tree(&self, id: &StatementId) -> Arc<tree_sitter::Tree> {
+        self.trees.get_or_cache_tree(id, || false)
+    }
+
     /// Drops what is cached for the top-level statements with the texts `removed`, and for the
     /// statements of their function bodies. Called after [`Self::content_changed`], with the
     /// statements that the change removed from the document.
