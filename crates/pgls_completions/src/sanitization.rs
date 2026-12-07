@@ -171,6 +171,7 @@ fn char_at(sql: &str, position: usize) -> Option<char> {
 /// select |from users; -- cursor "touches" from node. returns false.
 /// select | from users; -- cursor is between select and from nodes. returns true.
 /// vacuum (index_cleanup |) -- the next node is the closing parenthesis. returns true.
+/// select | -- the text ends in the space, like an empty PL/pgSQL expression as a select. returns true.
 /// ```
 fn cursor_inbetween_nodes(sql: &str, position: TextSize) -> bool {
     let position: usize = position.into();
@@ -178,7 +179,7 @@ fn cursor_inbetween_nodes(sql: &str, position: TextSize) -> bool {
     let previous_whitespace = char_before(sql, position).is_some_and(|c| c.is_ascii_whitespace());
 
     let next_node =
-        char_at(sql, position).is_some_and(|c| c.is_ascii_whitespace() || [')', ','].contains(&c));
+        char_at(sql, position).is_none_or(|c| c.is_ascii_whitespace() || [')', ','].contains(&c));
 
     previous_whitespace && next_node
 }
@@ -541,6 +542,10 @@ mod tests {
             "insert into t (a , b)",
             TextSize::new(17)
         ));
+        // select | <-- at the end of a text that ends in the space
+        assert!(cursor_inbetween_nodes("select ", TextSize::new(7)));
+        // select| <-- still on the select token at the end
+        assert!(!cursor_inbetween_nodes("select", TextSize::new(6)));
     }
 
     #[test]
