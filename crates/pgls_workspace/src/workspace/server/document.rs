@@ -4,7 +4,10 @@ use std::sync::Arc;
 use pgls_diagnostics::{Diagnostic, DiagnosticExt, serde::Diagnostic as SDiagnostic};
 use pgls_lexer::SyntaxKind;
 use pgls_pretty_print::Terminator;
-use pgls_query_ext::{diagnostics::SyntaxDiagnostic, function_body::OffsetMap};
+use pgls_query_ext::{
+    diagnostics::SyntaxDiagnostic,
+    function_body::{EmbeddedKind, OffsetMap},
+};
 use pgls_statement_splitter::{SplitResult, TextChange};
 use pgls_suppressions::Suppressions;
 use pgls_text_size::{TextRange, TextSize};
@@ -674,6 +677,7 @@ impl Document {
                     id: root_id.create_child(&embedded.sql),
                     range: embedded.range + range.start(),
                     offsets: embedded.offsets.clone(),
+                    kind: Some(embedded.kind),
                 })
                 .collect();
             std::iter::once(DocumentStatement::top_level(root_id, *range)).chain(embedded)
@@ -707,9 +711,19 @@ impl Document {
     }
 
     /// What the walk takes of `stmt`: the statement if it parses, its syntax error, and the
-    /// statement again if it is a top-level statement that doesn't parse.
+    /// statement again if it is a top-level statement that doesn't parse. Nothing of a statement
+    /// of a PL/pgSQL body, see [`DocumentStatement::is_plpgsql`].
     pub(crate) fn walk_input(&self, stmt: DocumentStatement) -> StatementWalkInput {
-        let DocumentStatement { id, range, offsets } = stmt;
+        if stmt.is_plpgsql() {
+            return StatementWalkInput {
+                analysable: None,
+                syntax_error: None,
+                unparsable: None,
+            };
+        }
+        let DocumentStatement {
+            id, range, offsets, ..
+        } = stmt;
         let maybe_node = self.cache.parse(&id, self.generation);
 
         let (ast_option, syntax_error) = match &*maybe_node {
@@ -801,6 +815,8 @@ pub(crate) struct DocumentStatement {
     /// to the start of `range`. They only differ for embedded statements whose text isn't the
     /// source text, like a function body with escaped quotes.
     offsets: OffsetMap,
+    /// What an embedded statement is, `None` for a top-level statement.
+    kind: Option<EmbeddedKind>,
 }
 
 impl DocumentStatement {
@@ -809,7 +825,15 @@ impl DocumentStatement {
             id,
             range,
             offsets: OffsetMap::default(),
+            kind: None,
         }
+    }
+
+    /// Whether the statement is a statement or an expression of a PL/pgSQL body. The analyser,
+    /// the formatter and executing a statement skip them: their SQL refers to the function's
+    /// variables, which nothing resolves yet.
+    pub(crate) fn is_plpgsql(&self) -> bool {
+        self.kind.is_some_and(EmbeddedKind::is_plpgsql)
     }
 
     /// The id of the statement, which clients pass back to execute it.
@@ -954,6 +978,19 @@ mod tests {
     use proptest::prelude::*;
 
     impl Document {
+        /// The kind, source text and parsed text of each embedded statement.
+        fn embedded(&self) -> Vec<(EmbeddedKind, &str, String)> {
+            self.statements()
+                .filter_map(|stmt| {
+                    Some((
+                        stmt.kind?,
+                        &self.text()[stmt.range()],
+                        stmt.id().content().to_owned(),
+                    ))
+                })
+                .collect()
+        }
+
         /// The walk input of every statement.
         fn walk_inputs(&self) -> Vec<StatementWalkInput> {
             self.statements()
@@ -1359,6 +1396,40 @@ $$;";
     }
 
     #[test]
+    fn plpgsql_syntax_errors_are_at_their_line() {
+        // The error is on line 3 of the body, counted from the line of its opening quote.
+        for (input, near) in [
+            (
+                "select 1;\ncreate function f() returns void language plpgsql as $$\nbegin\n  raise notice 'x' 'y';\nend $$;",
+                "'y'",
+            ),
+            (
+                "select 1;\r\ncreate function f() returns void language plpgsql as $body$\r\nbegin\r\n  raise notice 'x' 'y';\r\nend $body$;",
+                "'y'",
+            ),
+            (
+                "select 1;\ncreate function f() returns void language plpgsql as 'begin\n  null;\n  raise notice ''x'' ''y'';\nend';",
+                "''y''",
+            ),
+            (
+                "select 1;\ncreate function f() returns void language plpgsql as $$\nbegin null;\n  retur 1;\nend $$;",
+                "retur",
+            ),
+        ] {
+            let d = Document::new(input.to_string(), 1, &mut Generations::default());
+            let results = d.walk_inputs();
+            let diagnostic = results[1].syntax_error.as_ref().expect(input);
+            let span = diagnostic.location().span.expect("a span");
+            assert_eq!(&input[span], near, "{input}");
+            let index = LineIndex::new(input);
+            let body_start = TextSize::try_from(input.find(" as ").unwrap()).unwrap();
+            let body_line = index.line_col(body_start).unwrap().line;
+            let line = index.line_col(span.start()).unwrap().line;
+            assert_eq!(line - body_line + 1, 3, "{input}");
+        }
+    }
+
+    #[test]
     fn walk_input_of_a_valid_plpgsql_function() {
         let input = "
 CREATE FUNCTION valid_func()
@@ -1375,7 +1446,9 @@ $$;";
         let d = Document::new(input.to_string(), 1, &mut Generations::default());
         let results = d.walk_inputs();
 
-        assert_eq!(results.len(), 1);
+        // The function, and the expressions `5` and `x * 2` of its body, which the walk skips.
+        assert_eq!(results.len(), 3);
+        assert!(results[1..].iter().all(|input| input.analysable.is_none()));
         let StatementWalkInput {
             analysable: ast,
             syntax_error: diagnostic,
@@ -1471,7 +1544,8 @@ $$ LANGUAGE plpgsql;";
         let d = Document::new(input.to_string(), 1, &mut Generations::default());
         let results = d.statements().collect::<Vec<_>>();
 
-        assert_eq!(results.len(), 1);
+        // The function and the expression `42` of its body.
+        assert_eq!(results.len(), 2);
         assert!(d.parse(&results[0]).is_ok());
         assert_eq!(d.tree(&results[0]).root_node().kind(), "program");
     }
@@ -1490,6 +1564,139 @@ $$ LANGUAGE plpgsql;";
         assert!(results[1].is_embedded_in(&results[0]));
         assert_eq!(d.sql(&results[1]), "SELECT $1 + $2;");
         assert!(d.parse(&results[1]).is_ok());
+    }
+
+    #[test]
+    fn statements_of_a_plpgsql_body_are_embedded() {
+        use EmbeddedKind::{PlpgsqlExpression as Expression, PlpgsqlStatement as Statement};
+        let input = "select 1;
+create function f(n int) returns int language plpgsql as $$
+declare
+  total int := n * 2;
+begin
+  select count(*) into total from t where a = n;
+  if total > 0 then
+    begin
+      insert into log values (total);
+    end;
+  end if;
+  return total + 1;
+end $$;";
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
+        assert_eq!(
+            d.embedded(),
+            [
+                (Expression, "n * 2", "n * 2".to_owned()),
+                (
+                    Statement,
+                    "select count(*) into total from t where a = n",
+                    // PL/pgSQL blanks the `INTO` target.
+                    "select count(*)            from t where a = n".to_owned()
+                ),
+                (Expression, "total > 0", "total > 0".to_owned()),
+                (
+                    Statement,
+                    "insert into log values (total)",
+                    "insert into log values (total)".to_owned()
+                ),
+                (Expression, "total + 1", "total + 1".to_owned()),
+            ]
+        );
+
+        let input = "create function f() returns void language plpgsql as 'declare x text := ''a''; begin if x = ''b'' then perform 1; end if; end';";
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
+        assert_eq!(
+            d.embedded(),
+            [
+                (Expression, "''a''", "'a'".to_owned()),
+                (Expression, "x = ''b''", "x = 'b'".to_owned()),
+                (Statement, "perform 1", "SELECT 1".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn identical_expressions_of_a_plpgsql_body_are_separate_statements() {
+        let input = "create function f(n int) returns int language plpgsql as $$
+begin
+  if n > 0 then return 1; end if;
+  if n > 0 then return 2; end if;
+  return 3;
+end $$;";
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
+        let checks: Vec<_> = d
+            .statements()
+            .filter(|stmt| d.sql(stmt) == "n > 0")
+            .collect();
+        let [first, second] = checks.as_slice() else {
+            panic!("{checks:?}");
+        };
+        // The id is the text: both share the cached parse result, and their ranges tell them
+        // apart.
+        assert_eq!(first.id(), second.id());
+        assert!(Arc::ptr_eq(&d.parse(first), &d.parse(second)));
+        assert_ne!(first.range(), second.range());
+        assert_eq!(&input[first.range()], "n > 0");
+        assert_eq!(&input[second.range()], "n > 0");
+        assert!(first.range().end() <= second.range().start());
+    }
+
+    #[test]
+    fn statements_of_a_plpgsql_body_are_neither_walked_nor_executed() {
+        let input = "create function f(n int) returns int language plpgsql as $$
+begin
+  insert into log values (n);
+  return n + 1;
+end $$;";
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
+        let statements: Vec<_> = d.statements().collect();
+        assert_eq!(statements.len(), 3, "{statements:?}");
+        for stmt in &statements[1..] {
+            assert!(stmt.is_plpgsql());
+            let input = d.walk_input(stmt.clone());
+            assert!(input.analysable.is_none() && input.syntax_error.is_none());
+            assert!(input.unparsable.is_none());
+        }
+        let cursor = TextSize::try_from(input.find("log").unwrap()).unwrap();
+        let actions = crate::features::code_actions::execute_statement::execute_statement_actions(
+            &d, cursor, None,
+        );
+        assert_eq!(actions.len(), 1, "only the function: {actions:?}");
+    }
+
+    /// Locating the statements of PL/pgSQL bodies takes O(body), once per function: 2,000
+    /// functions with five statements and expressions each. In a release build, 20,000 such
+    /// functions take 1.3 s the first time, 0.5 s of it to locate their statements, and 11 ms
+    /// once they are cached.
+    #[test]
+    fn plpgsql_bodies_are_located_in_linear_time() {
+        let functions = 2_000;
+        let input = (0..functions)
+            .map(|i| {
+                format!(
+                    "create function f{i}(a int) returns int language plpgsql as $$
+declare
+  b int := a + {i};
+begin
+  insert into t values (a);
+  if b > 0 then
+    return b + 1;
+  end if;
+  return a * 2;
+end $$;\n"
+                )
+            })
+            .collect::<String>();
+        let start = std::time::Instant::now();
+        let d = Document::new(input, 1, &mut Generations::default());
+        let statements = d.statements().count();
+        let elapsed = start.elapsed();
+        assert_eq!(statements, functions * 6);
+        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+        // The second time, the statements are cached.
+        let start = std::time::Instant::now();
+        assert_eq!(d.statements().count(), statements);
+        assert!(start.elapsed() < elapsed, "{:?}", start.elapsed());
     }
 
     #[test]

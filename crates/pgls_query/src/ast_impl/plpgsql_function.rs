@@ -1,4 +1,6 @@
-use crate::protobuf::{PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt};
+use std::collections::HashSet;
+
+use crate::protobuf::{PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, p_lpg_sql_datum};
 
 impl PLpgSqlFunction {
     /// The statements of the function's body, depth first in source order, nested ones
@@ -17,6 +19,25 @@ impl PLpgSqlFunction {
             stack.extend(children);
             Some(stmt)
         })
+    }
+
+    /// The variables that are arguments of a cursor, which the cursor's declaration declares, by
+    /// their number.
+    pub fn cursor_arguments(&self) -> HashSet<i32> {
+        self.datums
+            .iter()
+            .filter_map(|datum| match &datum.node {
+                Some(p_lpg_sql_datum::Node::Var(var)) if var.cursor_explicit_argrow >= 0 => {
+                    usize::try_from(var.cursor_explicit_argrow).ok()
+                }
+                _ => None,
+            })
+            .filter_map(|argrow| match &self.datums.get(argrow)?.node {
+                Some(p_lpg_sql_datum::Node::Row(row)) => Some(row),
+                _ => None,
+            })
+            .flat_map(|row| row.fields.iter().map(|field| field.varno))
+            .collect()
     }
 
     /// The expressions of the function: the defaults and cursor queries of its variables, and
