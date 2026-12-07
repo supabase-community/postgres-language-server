@@ -677,7 +677,7 @@
           ]
         },
         "skipFnBodies": {
-          "description": "If `true`, skip formatting of SQL function bodies (keep them verbatim). Default: `false`.",
+          "description": "If `true`, skip formatting of SQL and PL/pgSQL function and `DO` bodies (keep them verbatim). Default: `false`.",
           "type": [
             "boolean",
             "null"
@@ -864,6 +864,17 @@
         },
         "nursery": {
           "description": "New rules that are still being tested. Never enabled by presets.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RulePlainConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "performance": {
+          "description": "Valid code that is slower than it needs to be. Not enabled by the recommended preset.",
           "anyOf": [
             {
               "$ref": "#/definitions/RulePlainConfiguration"
@@ -1656,6 +1667,17 @@
             }
           ]
         },
+        "invalidFormatString": {
+          "description": "A format() call whose format string Postgres rejects.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "invalidMerge": {
           "description": "A MERGE, or merge_action(), that Postgres rejects.",
           "anyOf": [
@@ -1711,6 +1733,116 @@
             }
           ]
         },
+        "noConstantAssignment": {
+          "description": "A CONSTANT variable passed to an output parameter of a procedure.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noCopyClientInFunction": {
+          "description": "COPY FROM STDIN or COPY TO STDOUT in PL/pgSQL.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noIntoWithoutReturning": {
+          "description": "INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noLabeledExpression": {
+          "description": "An expression of a PL/pgSQL function or DO block that ends in a word Postgres reads as a label.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noMultiColumnExpression": {
+          "description": "An expression of a PL/pgSQL function or DO block that returns several columns, like x := 1, 2.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noQueryInExpression": {
+          "description": "An expression of a PL/pgSQL function or DO block that is a query, like x := a from t.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noRefcursorName": {
+          "description": "A cursor name given as a string in a PL/pgSQL function or DO block, like curs := 'mycursor'.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noReraiseOutsideHandler": {
+          "description": "RAISE without parameters outside an exception handler.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noStackedDiagnosticsOutsideHandler": {
+          "description": "GET STACKED DIAGNOSTICS outside an exception handler.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noTransactionControlInFunction": {
+          "description": "Transaction control that PL/pgSQL rejects when it runs.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "noUnreachableCode": {
           "description": "Statements that control can never reach in a PL/pgSQL function or DO block.",
           "anyOf": [
@@ -1722,8 +1854,41 @@
             }
           ]
         },
+        "noUnusedFormatArguments": {
+          "description": "A format() call passes an argument that its format string never reads.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noWriteInStableFunction": {
+          "description": "A statement that writes in a STABLE or IMMUTABLE PL/pgSQL function.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "operatorTypeMismatch": {
           "description": "An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "preferAssignment": {
+          "description": "SELECT expr INTO variable without a FROM in a PL/pgSQL function or DO block, where an assignment variable := expr does the same.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
@@ -1965,6 +2130,17 @@
           "anyOf": [
             {
               "$ref": "#/definitions/RequireReturnConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "requireSelectInto": {
+          "description": "A query in PL/pgSQL whose rows go nowhere.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
             },
             {
               "type": "null"

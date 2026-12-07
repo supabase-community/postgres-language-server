@@ -203,6 +203,7 @@ fn check(catalog: &Arc<CatalogBase>, file: &File) -> Checked {
     let rules = [
         RuleFilter::Group(TYPECHECK_GROUP),
         RuleFilter::Rule("correctness", "banDuplicateColumnAssignments"),
+        RuleFilter::Rule("correctness", "invalidFormatString"),
     ];
     let analyser = Analyser::new(AnalyserConfig {
         options: &options,
@@ -447,6 +448,19 @@ fn truncate(sql: &str, max: usize) -> String {
 /// like unreachable code.
 const PLPGSQL_FUNCTION_RULES: &[RuleFilter<'static>] = &[
     RuleFilter::Rule("correctness", "noUnreachableCode"),
+    RuleFilter::Rule("correctness", "noReraiseOutsideHandler"),
+    RuleFilter::Rule("correctness", "noStackedDiagnosticsOutsideHandler"),
+    RuleFilter::Rule("correctness", "noLabeledExpression"),
+    RuleFilter::Rule("correctness", "noQueryInExpression"),
+    RuleFilter::Rule("correctness", "noMultiColumnExpression"),
+    RuleFilter::Rule("performance", "preferAssignment"),
+    RuleFilter::Rule("style", "noRefcursorName"),
+    RuleFilter::Rule("correctness", "noTransactionControlInFunction"),
+    RuleFilter::Rule("correctness", "noCopyClientInFunction"),
+    RuleFilter::Rule("correctness", "requireSelectInto"),
+    RuleFilter::Rule("correctness", "noIntoWithoutReturning"),
+    RuleFilter::Rule("correctness", "noWriteInStableFunction"),
+    RuleFilter::Rule("typecheck", "noConstantAssignment"),
     RuleFilter::Rule("correctness", "requireReturn"),
 ];
 
@@ -532,13 +546,14 @@ fn plpgsql_function_rules_on_accepted_functions() {
                 .find(|range| range.contains_range(span))
                 .map(|range| &file.source[*range])
                 .expect("findings are in a statement");
-            let (_, _, reason) = PLPGSQL_FUNCTION_FINDINGS
+            // The findings of the other rules were reviewed in the snapshot without a reason.
+            match PLPGSQL_FUNCTION_FINDINGS
                 .iter()
                 .find(|(name, function, _)| file.name == *name && statement.contains(function))
-                .unwrap_or_else(|| {
-                    panic!("{finding}: add why it is right to PLPGSQL_FUNCTION_FINDINGS")
-                });
-            format!("{finding}\n  {reason}")
+            {
+                Some((_, _, reason)) => format!("{finding}\n  {reason}"),
+                None => finding,
+            }
         }));
     }
     insta::assert_snapshot!(

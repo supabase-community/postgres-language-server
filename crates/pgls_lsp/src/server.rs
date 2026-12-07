@@ -317,6 +317,41 @@ impl LanguageServer for LSPServer {
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
+    async fn goto_definition(
+        &self,
+        params: GotoDefinitionParams,
+    ) -> LspResult<Option<GotoDefinitionResponse>> {
+        let uri = params
+            .text_document_position_params
+            .text_document
+            .uri
+            .clone();
+        let url = uri.clone();
+        self.run_document_request(
+            &uri,
+            move |session, doc| handlers::goto_definition::pull_definition(session, doc, params),
+            |session, doc, result| {
+                Ok(handlers::goto_definition::definition(
+                    session, doc, url, result,
+                ))
+            },
+        )
+        .await
+    }
+
+    #[tracing::instrument(level = "trace", skip_all)]
+    async fn references(&self, params: ReferenceParams) -> LspResult<Option<Vec<Location>>> {
+        let uri = params.text_document_position.text_document.uri.clone();
+        let url = uri.clone();
+        self.run_document_request(
+            &uri,
+            move |session, doc| handlers::references::pull_references(session, doc, params),
+            |session, doc, result| Ok(handlers::references::references(session, doc, url, result)),
+        )
+        .await
+    }
+
+    #[tracing::instrument(level = "trace", skip_all)]
     async fn inlay_hint(&self, params: InlayHintParams) -> LspResult<Option<Vec<InlayHint>>> {
         let uri = params.text_document.uri.clone();
         self.run_document_request(
