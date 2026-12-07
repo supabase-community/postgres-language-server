@@ -1,0 +1,1 @@
+CREATE TABLE measurement OF measurement_type (logdate WITH OPTIONS NOT NULL) PARTITION BY RANGE (logdate)
