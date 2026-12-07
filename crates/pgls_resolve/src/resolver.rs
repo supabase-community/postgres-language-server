@@ -20,7 +20,6 @@ use super::{
     plpgsql::PlpgsqlName,
     scope::{Cte, Level, OutputNames},
     span::Tokens,
-    utils::function_param_type,
 };
 use pgls_catalog::TypeKind;
 use pgls_catalog::typing::{ResolvedFunction, Type, TypeId};
@@ -303,12 +302,16 @@ impl<'a> Resolver<'a> {
     }
 
     /// What a name that is both a variable and a column resolves to. In a SQL function, a column
-    /// takes precedence over a parameter ([`sql_fn_post_column_ref`]).
+    /// takes precedence over a parameter ([`sql_fn_post_column_ref`]). In PL/pgSQL, the body's
+    /// `#variable_conflict` option decides, or else the database's `plpgsql.variable_conflict`
+    /// setting, `error` without a database.
     ///
     /// [`sql_fn_post_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/functions.c#L353
     pub(crate) fn variable_conflict(&self) -> VariableConflict {
         self.plpgsql().map_or(VariableConflict::UseColumn, |scope| {
-            scope.names.variable_conflict
+            scope.names.variable_conflict.unwrap_or_else(|| {
+                VariableConflict::of_setting(self.catalog.plpgsql_variable_conflict())
+            })
         })
     }
 
@@ -347,20 +350,15 @@ impl<'a> Resolver<'a> {
     /// The type of what `name` means, if it is certain.
     pub(crate) fn function_name_type(&self, name: FunctionName) -> Option<Type> {
         match name {
-            FunctionName::Param(index) => {
-                function_param_type(self, self.function?.params.get(index)?)
-            }
-            FunctionName::Variable(index) => {
-                let type_name = self.plpgsql()?.variable(index)?.type_name.as_deref()?;
-                let info = self
-                    .catalog
-                    .type_(Some("pg_catalog"), type_name, self.search_path)
-                    .found()?;
-                if info.kind == Some(TypeKind::Pseudo) {
-                    return None;
-                }
-                info.id.map(Type::Named)
-            }
+            FunctionName::Param(index) => self
+                .function?
+                .params
+                .get(index)?
+                .type_in(self.catalog, self.search_path),
+            FunctionName::Variable(index) => self
+                .plpgsql()?
+                .variable(index)?
+                .type_in(self.catalog, self.search_path),
             FunctionName::Alias => None,
         }
     }

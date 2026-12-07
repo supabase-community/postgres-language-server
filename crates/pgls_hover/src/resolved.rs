@@ -1,10 +1,13 @@
 //! Hover for names that the resolver resolved to exactly one object.
 
 use pgls_catalog::{Function, FunctionInfo, Snapshot, TypeId};
-use pgls_resolve::{ColumnSource, Reference};
+use pgls_resolve::{ColumnSource, FunctionContext, Reference};
 use pgls_text_size::{TextRange, TextSize};
 
-use crate::{hoverables::Hoverable, hovered_node::HoveredNode};
+use crate::{
+    hoverables::{Hoverable, Variable},
+    hovered_node::HoveredNode,
+};
 
 /// The object that the hovered name resolves to, if one of `references` is of its kind and the
 /// object is in the snapshot. `position` is the cursor in `sql`, the statement.
@@ -78,6 +81,34 @@ pub(crate) fn resolved_function<'a>(
         }
         _ => None,
     })
+}
+
+/// The parameter or PL/pgSQL variable that the name at `position` references, if one of
+/// `references` is one, of `function`, the function whose body the statement is in. Nothing on
+/// the qualifier of a qualified name, like the label `outer` in `outer.total`.
+pub(crate) fn resolved_variable(
+    references: &[Reference],
+    function: Option<&FunctionContext>,
+    sql: &str,
+    position: TextSize,
+) -> Option<Hoverable<'static>> {
+    let function = function?;
+    references
+        .iter()
+        .find_map(|reference| match reference {
+            Reference::Parameter { span, index, .. }
+                if span.is_some_and(|span| is_in_last_part(sql, span, position)) =>
+            {
+                Variable::parameter(function, *index)
+            }
+            Reference::Variable { span, index, .. }
+                if span.is_some_and(|span| is_in_last_part(sql, span, position)) =>
+            {
+                Variable::plpgsql(function, *index)
+            }
+            _ => None,
+        })
+        .map(Hoverable::Variable)
 }
 
 /// Whether `position` is in the last part of the qualified name at `span`, like `name` in

@@ -410,6 +410,18 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     },
     LinterRuleMetadata {
         group: "typecheck",
+        name: "intoTargetMismatch",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "typecheck",
+        name: "invalidCallArgument",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "typecheck",
         name: "invalidCast",
         recommended: true,
         severity: Severity::Error,
@@ -417,6 +429,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     LinterRuleMetadata {
         group: "correctness",
         name: "invalidDropTypeSignature",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "invalidFormatString",
         recommended: true,
         severity: Severity::Error,
     },
@@ -452,15 +470,201 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     },
     LinterRuleMetadata {
         group: "correctness",
+        name: "noAutomaticVariableAssignment",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "performance",
+        name: "noCompositeOutParameter",
+        recommended: false,
+        severity: Severity::Information,
+    },
+    LinterRuleMetadata {
+        group: "typecheck",
+        name: "noConstantAssignment",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "performance",
+        name: "noConstantExecute",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noCopyClientInFunction",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "performance",
+        name: "noImplicitAssignmentCast",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noIntoWithoutReturning",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noLabeledExpression",
+        recommended: true,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noMultiColumnExpression",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noQueryInExpression",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "style",
+        name: "noRefcursorName",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noReraiseOutsideHandler",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "style",
+        name: "noReservedKeywordNames",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "style",
+        name: "noShadowedParameters",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "style",
+        name: "noShadowedVariables",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noStackedDiagnosticsOutsideHandler",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noTransactionControlInFunction",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noUnassignedOutParameters",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noUnassignedRecord",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noUndefinedExecuteParameters",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
         name: "noUnreachableCode",
         recommended: true,
         severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noUnreadParameters",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noUnreadVariables",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "security",
+        name: "noUnsafeDynamicSql",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noUnusedExecuteParameters",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noUnusedFormatArguments",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noUnusedParameters",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noUnusedVariables",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noWriteInStableFunction",
+        recommended: true,
+        severity: Severity::Error,
     },
     LinterRuleMetadata {
         group: "typecheck",
         name: "operatorTypeMismatch",
         recommended: true,
         severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "typecheck",
+        name: "plpgsqlReturnTypeMismatch",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "typecheck",
+        name: "plpgsqlTypeMismatch",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "performance",
+        name: "preferAssignment",
+        recommended: false,
+        severity: Severity::Warning,
     },
     LinterRuleMetadata {
         group: "style",
@@ -571,6 +775,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
+        group: "security",
+        name: "requireFunctionSearchPath",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
         group: "safety",
         name: "requireIdleInTransactionTimeout",
         recommended: false,
@@ -587,6 +797,18 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
         name: "requireRelationSchema",
         recommended: false,
         severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "requireReturn",
+        recommended: true,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "requireSelectInto",
+        recommended: true,
+        severity: Severity::Error,
     },
     LinterRuleMetadata {
         group: "safety",
@@ -665,6 +887,7 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
 pub const LINTER_GROUPS: &[&str] = &[
     "correctness",
     "safety",
+    "security",
     "destructive",
     "performance",
     "style",
@@ -708,7 +931,7 @@ pub struct Rules {
     #[doc = "An unqualified column name matches columns of more than one relation in scope."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ambiguous_column: Option<RuleConfiguration<pgls_analyser::options::AmbiguousColumn>>,
-    #[doc = "An expression assigned to a column cannot be coerced to that column's type."]
+    #[doc = "An expression assigned to a column or a PL/pgSQL variable cannot be coerced to its type."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assignment_type_mismatch:
         Option<RuleConfiguration<pgls_analyser::options::AssignmentTypeMismatch>>,
@@ -914,6 +1137,13 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub insert_column_mismatch:
         Option<RuleConfiguration<pgls_analyser::options::InsertColumnMismatch>>,
+    #[doc = "A query of a PL/pgSQL function or DO block returns more or fewer columns than the variables it is assigned to."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub into_target_mismatch: Option<RuleConfiguration<pgls_analyser::options::IntoTargetMismatch>>,
+    #[doc = "A CALL in a PL/pgSQL function or DO block passes something other than a variable to an output parameter of the procedure."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invalid_call_argument:
+        Option<RuleConfiguration<pgls_analyser::options::InvalidCallArgument>>,
     #[doc = "An explicit cast is not permitted between the source and target types."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invalid_cast: Option<RuleConfiguration<pgls_analyser::options::InvalidCast>>,
@@ -921,6 +1151,10 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invalid_drop_type_signature:
         Option<RuleConfiguration<pgls_analyser::options::InvalidDropTypeSignature>>,
+    #[doc = "A format() call whose format string Postgres rejects."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invalid_format_string:
+        Option<RuleConfiguration<pgls_analyser::options::InvalidFormatString>>,
     #[doc = "A MERGE, or merge_action(), that Postgres rejects."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invalid_merge: Option<RuleConfiguration<pgls_analyser::options::InvalidMerge>>,
@@ -937,13 +1171,129 @@ pub struct Rules {
     #[doc = "Multiple ALTER TABLE statements on the same table should be combined into a single statement."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multiple_alter_table: Option<RuleConfiguration<pgls_analyser::options::MultipleAlterTable>>,
+    #[doc = "Assignments to the variables that PL/pgSQL sets itself: the variable of an integer FOR loop, FOUND and the TG_ variables."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_automatic_variable_assignment:
+        Option<RuleConfiguration<pgls_analyser::options::NoAutomaticVariableAssignment>>,
+    #[doc = "Composite OUT parameters of a PL/pgSQL function or procedure with other OUT parameters."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_composite_out_parameter:
+        Option<RuleConfiguration<pgls_analyser::options::NoCompositeOutParameter>>,
+    #[doc = "A CONSTANT variable passed to an output parameter of a procedure."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_constant_assignment:
+        Option<RuleConfiguration<pgls_analyser::options::NoConstantAssignment>>,
+    #[doc = "A PL/pgSQL EXECUTE of a string constant without parameters, which can be a plain SQL statement."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_constant_execute: Option<RuleConfiguration<pgls_analyser::options::NoConstantExecute>>,
+    #[doc = "COPY FROM STDIN or COPY TO STDOUT in PL/pgSQL."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_copy_client_in_function:
+        Option<RuleConfiguration<pgls_analyser::options::NoCopyClientInFunction>>,
+    #[doc = "A value of a PL/pgSQL function or DO block that is converted to the type of the variable it is assigned to each time it runs."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_implicit_assignment_cast:
+        Option<RuleConfiguration<pgls_analyser::options::NoImplicitAssignmentCast>>,
+    #[doc = "INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_into_without_returning:
+        Option<RuleConfiguration<pgls_analyser::options::NoIntoWithoutReturning>>,
+    #[doc = "An expression of a PL/pgSQL function or DO block that ends in a word Postgres reads as a label."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_labeled_expression:
+        Option<RuleConfiguration<pgls_analyser::options::NoLabeledExpression>>,
+    #[doc = "An expression of a PL/pgSQL function or DO block that returns several columns, like x := 1, 2."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_multi_column_expression:
+        Option<RuleConfiguration<pgls_analyser::options::NoMultiColumnExpression>>,
+    #[doc = "An expression of a PL/pgSQL function or DO block that is a query, like x := a from t."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_query_in_expression:
+        Option<RuleConfiguration<pgls_analyser::options::NoQueryInExpression>>,
+    #[doc = "A cursor name given as a string in a PL/pgSQL function or DO block, like curs := 'mycursor'."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_refcursor_name: Option<RuleConfiguration<pgls_analyser::options::NoRefcursorName>>,
+    #[doc = "RAISE without parameters outside an exception handler."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_reraise_outside_handler:
+        Option<RuleConfiguration<pgls_analyser::options::NoReraiseOutsideHandler>>,
+    #[doc = "A parameter, variable or label of a PL/pgSQL function or DO block whose name is a reserved keyword of SQL."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_reserved_keyword_names:
+        Option<RuleConfiguration<pgls_analyser::options::NoReservedKeywordNames>>,
+    #[doc = "A variable of a PL/pgSQL function that has the name of a parameter of the function."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_shadowed_parameters:
+        Option<RuleConfiguration<pgls_analyser::options::NoShadowedParameters>>,
+    #[doc = "A variable of a PL/pgSQL function or DO block that has the name of a variable of an enclosing block."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_shadowed_variables:
+        Option<RuleConfiguration<pgls_analyser::options::NoShadowedVariables>>,
+    #[doc = "GET STACKED DIAGNOSTICS outside an exception handler."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_stacked_diagnostics_outside_handler:
+        Option<RuleConfiguration<pgls_analyser::options::NoStackedDiagnosticsOutsideHandler>>,
+    #[doc = "Transaction control that PL/pgSQL rejects when it runs."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_transaction_control_in_function:
+        Option<RuleConfiguration<pgls_analyser::options::NoTransactionControlInFunction>>,
+    #[doc = "OUT parameters of a PL/pgSQL function or procedure that its body never assigns."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unassigned_out_parameters:
+        Option<RuleConfiguration<pgls_analyser::options::NoUnassignedOutParameters>>,
+    #[doc = "A record variable of a PL/pgSQL function or DO block whose fields are used, but that is never assigned."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unassigned_record: Option<RuleConfiguration<pgls_analyser::options::NoUnassignedRecord>>,
+    #[doc = "A $n in the SQL of a PL/pgSQL EXECUTE that its USING clause passes no value for."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_undefined_execute_parameters:
+        Option<RuleConfiguration<pgls_analyser::options::NoUndefinedExecuteParameters>>,
     #[doc = "Statements that control can never reach in a PL/pgSQL function or DO block."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unreachable_code: Option<RuleConfiguration<pgls_analyser::options::NoUnreachableCode>>,
+    #[doc = "Parameters of a PL/pgSQL function or procedure that its body assigns but never reads."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unread_parameters: Option<RuleConfiguration<pgls_analyser::options::NoUnreadParameters>>,
+    #[doc = "Variables of a PL/pgSQL function or DO block that are assigned but never read."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unread_variables: Option<RuleConfiguration<pgls_analyser::options::NoUnreadVariables>>,
+    #[doc = "A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoting it."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unsafe_dynamic_sql:
+        Option<RuleConfiguration<pgls_analyser::options::NoUnsafeDynamicSql>>,
+    #[doc = "A value of the USING clause of a PL/pgSQL EXECUTE that its SQL never reads."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unused_execute_parameters:
+        Option<RuleConfiguration<pgls_analyser::options::NoUnusedExecuteParameters>>,
+    #[doc = "A format() call passes an argument that its format string never reads."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unused_format_arguments:
+        Option<RuleConfiguration<pgls_analyser::options::NoUnusedFormatArguments>>,
+    #[doc = "Parameters of a PL/pgSQL function or procedure that its body never uses."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unused_parameters: Option<RuleConfiguration<pgls_analyser::options::NoUnusedParameters>>,
+    #[doc = "Variables that a PL/pgSQL function or DO block declares but never uses."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unused_variables: Option<RuleConfiguration<pgls_analyser::options::NoUnusedVariables>>,
+    #[doc = "A statement that writes in a STABLE or IMMUTABLE PL/pgSQL function."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_write_in_stable_function:
+        Option<RuleConfiguration<pgls_analyser::options::NoWriteInStableFunction>>,
     #[doc = "An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operator_type_mismatch:
         Option<RuleConfiguration<pgls_analyser::options::OperatorTypeMismatch>>,
+    #[doc = "A PL/pgSQL function returns a row that doesn't match its declared result."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plpgsql_return_type_mismatch:
+        Option<RuleConfiguration<pgls_analyser::options::PlpgsqlReturnTypeMismatch>>,
+    #[doc = "A FOREACH loop of a PL/pgSQL function or DO block over a value that isn't an array, or with a loop variable that doesn't match its SLICE."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plpgsql_type_mismatch:
+        Option<RuleConfiguration<pgls_analyser::options::PlpgsqlTypeMismatch>>,
+    #[doc = "SELECT expr INTO variable without a FROM in a PL/pgSQL function or DO block, where an assignment variable := expr does the same."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefer_assignment: Option<RuleConfiguration<pgls_analyser::options::PreferAssignment>>,
     #[doc = "Prefer BIGINT over smaller integer types."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefer_big_int: Option<RuleConfiguration<pgls_analyser::options::PreferBigInt>>,
@@ -1007,6 +1357,10 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub require_function_schema:
         Option<RuleConfiguration<pgls_analyser::options::RequireFunctionSchema>>,
+    #[doc = "A SQL or PL/pgSQL function or procedure without a safe search_path of its own."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_function_search_path:
+        Option<RuleConfiguration<pgls_analyser::options::RequireFunctionSearchPath>>,
     #[doc = "Dangerous lock statements should be preceded by SET idle_in_transaction_session_timeout."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub require_idle_in_transaction_timeout:
@@ -1019,6 +1373,12 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub require_relation_schema:
         Option<RuleConfiguration<pgls_analyser::options::RequireRelationSchema>>,
+    #[doc = "PL/pgSQL functions whose control reaches the end of the body without a RETURN."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_return: Option<RuleConfiguration<pgls_analyser::options::RequireReturn>>,
+    #[doc = "A query in PL/pgSQL whose rows go nowhere."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_select_into: Option<RuleConfiguration<pgls_analyser::options::RequireSelectInto>>,
     #[doc = "Validating a constraint in the same transaction it was added as NOT VALID defeats the purpose."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub require_separate_constraint_validation:
@@ -1284,9 +1644,21 @@ impl Rules {
                 .insert_column_mismatch
                 .as_ref()
                 .map(RuleConfiguration::level),
+            "intoTargetMismatch" => self
+                .into_target_mismatch
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "invalidCallArgument" => self
+                .invalid_call_argument
+                .as_ref()
+                .map(RuleConfiguration::level),
             "invalidCast" => self.invalid_cast.as_ref().map(RuleConfiguration::level),
             "invalidDropTypeSignature" => self
                 .invalid_drop_type_signature
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "invalidFormatString" => self
+                .invalid_format_string
                 .as_ref()
                 .map(RuleConfiguration::level),
             "invalidMerge" => self.invalid_merge.as_ref().map(RuleConfiguration::level),
@@ -1306,12 +1678,136 @@ impl Rules {
                 .multiple_alter_table
                 .as_ref()
                 .map(RuleConfiguration::level),
+            "noAutomaticVariableAssignment" => self
+                .no_automatic_variable_assignment
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noCompositeOutParameter" => self
+                .no_composite_out_parameter
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noConstantAssignment" => self
+                .no_constant_assignment
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noConstantExecute" => self
+                .no_constant_execute
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noCopyClientInFunction" => self
+                .no_copy_client_in_function
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noImplicitAssignmentCast" => self
+                .no_implicit_assignment_cast
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noIntoWithoutReturning" => self
+                .no_into_without_returning
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noLabeledExpression" => self
+                .no_labeled_expression
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noMultiColumnExpression" => self
+                .no_multi_column_expression
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noQueryInExpression" => self
+                .no_query_in_expression
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noRefcursorName" => self
+                .no_refcursor_name
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noReraiseOutsideHandler" => self
+                .no_reraise_outside_handler
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noReservedKeywordNames" => self
+                .no_reserved_keyword_names
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noShadowedParameters" => self
+                .no_shadowed_parameters
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noShadowedVariables" => self
+                .no_shadowed_variables
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noStackedDiagnosticsOutsideHandler" => self
+                .no_stacked_diagnostics_outside_handler
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noTransactionControlInFunction" => self
+                .no_transaction_control_in_function
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noUnassignedOutParameters" => self
+                .no_unassigned_out_parameters
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noUnassignedRecord" => self
+                .no_unassigned_record
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noUndefinedExecuteParameters" => self
+                .no_undefined_execute_parameters
+                .as_ref()
+                .map(RuleConfiguration::level),
             "noUnreachableCode" => self
                 .no_unreachable_code
                 .as_ref()
                 .map(RuleConfiguration::level),
+            "noUnreadParameters" => self
+                .no_unread_parameters
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noUnreadVariables" => self
+                .no_unread_variables
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noUnsafeDynamicSql" => self
+                .no_unsafe_dynamic_sql
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noUnusedExecuteParameters" => self
+                .no_unused_execute_parameters
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noUnusedFormatArguments" => self
+                .no_unused_format_arguments
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noUnusedParameters" => self
+                .no_unused_parameters
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noUnusedVariables" => self
+                .no_unused_variables
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noWriteInStableFunction" => self
+                .no_write_in_stable_function
+                .as_ref()
+                .map(RuleConfiguration::level),
             "operatorTypeMismatch" => self
                 .operator_type_mismatch
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "plpgsqlReturnTypeMismatch" => self
+                .plpgsql_return_type_mismatch
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "plpgsqlTypeMismatch" => self
+                .plpgsql_type_mismatch
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "preferAssignment" => self
+                .prefer_assignment
                 .as_ref()
                 .map(RuleConfiguration::level),
             "preferBigInt" => self.prefer_big_int.as_ref().map(RuleConfiguration::level),
@@ -1368,6 +1864,10 @@ impl Rules {
                 .require_function_schema
                 .as_ref()
                 .map(RuleConfiguration::level),
+            "requireFunctionSearchPath" => self
+                .require_function_search_path
+                .as_ref()
+                .map(RuleConfiguration::level),
             "requireIdleInTransactionTimeout" => self
                 .require_idle_in_transaction_timeout
                 .as_ref()
@@ -1378,6 +1878,11 @@ impl Rules {
                 .map(RuleConfiguration::level),
             "requireRelationSchema" => self
                 .require_relation_schema
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "requireReturn" => self.require_return.as_ref().map(RuleConfiguration::level),
+            "requireSelectInto" => self
+                .require_select_into
                 .as_ref()
                 .map(RuleConfiguration::level),
             "requireSeparateConstraintValidation" => self
@@ -1679,12 +2184,24 @@ impl Rules {
                 .insert_column_mismatch
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
+            "intoTargetMismatch" => self
+                .into_target_mismatch
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "invalidCallArgument" => self
+                .invalid_call_argument
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
             "invalidCast" => self
                 .invalid_cast
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "invalidDropTypeSignature" => self
                 .invalid_drop_type_signature
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "invalidFormatString" => self
+                .invalid_format_string
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "invalidMerge" => self
@@ -1707,12 +2224,136 @@ impl Rules {
                 .multiple_alter_table
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
+            "noAutomaticVariableAssignment" => self
+                .no_automatic_variable_assignment
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noCompositeOutParameter" => self
+                .no_composite_out_parameter
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noConstantAssignment" => self
+                .no_constant_assignment
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noConstantExecute" => self
+                .no_constant_execute
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noCopyClientInFunction" => self
+                .no_copy_client_in_function
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noImplicitAssignmentCast" => self
+                .no_implicit_assignment_cast
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noIntoWithoutReturning" => self
+                .no_into_without_returning
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noLabeledExpression" => self
+                .no_labeled_expression
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noMultiColumnExpression" => self
+                .no_multi_column_expression
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noQueryInExpression" => self
+                .no_query_in_expression
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noRefcursorName" => self
+                .no_refcursor_name
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noReraiseOutsideHandler" => self
+                .no_reraise_outside_handler
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noReservedKeywordNames" => self
+                .no_reserved_keyword_names
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noShadowedParameters" => self
+                .no_shadowed_parameters
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noShadowedVariables" => self
+                .no_shadowed_variables
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noStackedDiagnosticsOutsideHandler" => self
+                .no_stacked_diagnostics_outside_handler
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noTransactionControlInFunction" => self
+                .no_transaction_control_in_function
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noUnassignedOutParameters" => self
+                .no_unassigned_out_parameters
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noUnassignedRecord" => self
+                .no_unassigned_record
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noUndefinedExecuteParameters" => self
+                .no_undefined_execute_parameters
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
             "noUnreachableCode" => self
                 .no_unreachable_code
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
+            "noUnreadParameters" => self
+                .no_unread_parameters
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noUnreadVariables" => self
+                .no_unread_variables
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noUnsafeDynamicSql" => self
+                .no_unsafe_dynamic_sql
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noUnusedExecuteParameters" => self
+                .no_unused_execute_parameters
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noUnusedFormatArguments" => self
+                .no_unused_format_arguments
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noUnusedParameters" => self
+                .no_unused_parameters
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noUnusedVariables" => self
+                .no_unused_variables
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noWriteInStableFunction" => self
+                .no_write_in_stable_function
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
             "operatorTypeMismatch" => self
                 .operator_type_mismatch
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "plpgsqlReturnTypeMismatch" => self
+                .plpgsql_return_type_mismatch
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "plpgsqlTypeMismatch" => self
+                .plpgsql_type_mismatch
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "preferAssignment" => self
+                .prefer_assignment
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "preferBigInt" => self
@@ -1787,6 +2428,10 @@ impl Rules {
                 .require_function_schema
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
+            "requireFunctionSearchPath" => self
+                .require_function_search_path
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
             "requireIdleInTransactionTimeout" => self
                 .require_idle_in_transaction_timeout
                 .as_ref()
@@ -1797,6 +2442,14 @@ impl Rules {
                 .and_then(RuleConfiguration::get_options),
             "requireRelationSchema" => self
                 .require_relation_schema
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "requireReturn" => self
+                .require_return
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "requireSelectInto" => self
+                .require_select_into
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "requireSeparateConstraintValidation" => self
@@ -2546,6 +3199,9 @@ pub struct Groups {
     #[doc = "Valid code that may be dangerous against a live database: locks, rewrites, or blocking."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub safety: Option<RulePlainConfiguration>,
+    #[doc = "Code that can be exploited or that depends on an attacker-controlled search path. Not enabled by the recommended preset."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security: Option<RulePlainConfiguration>,
     #[doc = "Code that loses data or breaks existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destructive: Option<RulePlainConfiguration>,
@@ -2568,6 +3224,7 @@ impl Groups {
         match group {
             "correctness" => self.correctness,
             "safety" => self.safety,
+            "security" => self.security,
             "destructive" => self.destructive,
             "performance" => self.performance,
             "style" => self.style,
