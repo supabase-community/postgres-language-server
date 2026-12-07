@@ -1,11 +1,10 @@
-use pgls_query_ext::function_body::Language;
-
-/// Puts the formatted body into `CREATE FUNCTION ... AS '<body>'` for a `LANGUAGE sql` function.
+/// Puts a formatted body into a `CREATE FUNCTION ... AS '<body>'` or `DO '<body>'` statement:
+/// the body of a `LANGUAGE sql` function or of a PL/pgSQL function or `DO` block.
 ///
 /// A reformatted body goes on lines of its own between the quotes. A body that formatting leaves
 /// alone keeps the layout it was written with. Returns true when the body was replaced.
-pub(super) fn set_formatted_sql_fn_body(ast: &mut pgls_query::NodeEnum, formatted: &str) -> bool {
-    let Some(body) = sql_fn_body_mut(ast) else {
+pub(super) fn set_formatted_fn_body(ast: &mut pgls_query::NodeEnum, formatted: &str) -> bool {
+    let Some(body) = ast.string_body_mut() else {
         return false;
     };
 
@@ -15,20 +14,6 @@ pub(super) fn set_formatted_sql_fn_body(ast: &mut pgls_query::NodeEnum, formatte
 
     *body = format!("\n{formatted}\n");
     true
-}
-
-fn sql_fn_body_mut(ast: &mut pgls_query::NodeEnum) -> Option<&mut String> {
-    let pgls_query::NodeEnum::CreateFunctionStmt(create_fn) = ast else {
-        return None;
-    };
-
-    // The statements of a `BEGIN ATOMIC` or `RETURN` body are in the tree, not in a string. The
-    // parser accepts an `AS` string next to such a body, which only execution rejects.
-    if Language::of(create_fn) != Some(Language::Sql) || create_fn.sql_body.is_some() {
-        return None;
-    }
-
-    create_fn.option_value_mut("as")
 }
 
 #[cfg(test)]
@@ -44,7 +29,7 @@ mod tests {
 
         let mut ast = pgls_query::parse(input).unwrap().into_root().unwrap();
 
-        assert!(set_formatted_sql_fn_body(&mut ast, "select $1 + $2;"));
+        assert!(set_formatted_fn_body(&mut ast, "select $1 + $2;"));
 
         let create_fn = match &ast {
             pgls_query::NodeEnum::CreateFunctionStmt(stmt) => stmt,
@@ -61,6 +46,6 @@ mod tests {
 
         let mut ast = pgls_query::parse(input).unwrap().into_root().unwrap();
 
-        assert!(!set_formatted_sql_fn_body(&mut ast, "select 1;"));
+        assert!(!set_formatted_fn_body(&mut ast, "select 1;"));
     }
 }
