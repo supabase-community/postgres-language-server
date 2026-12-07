@@ -46,6 +46,14 @@ impl protobuf::ScanToken {
     pub fn text<'a>(&self, sql: &'a str) -> Option<&'a str> {
         sql.get(std::ops::Range::<usize>::from(self.range()?))
     }
+
+    /// Whether the token is a `--` or `/* */` comment.
+    pub fn is_comment(&self) -> bool {
+        matches!(
+            self.token(),
+            protobuf::Token::SqlComment | protobuf::Token::CComment
+        )
+    }
 }
 
 #[cfg(test)]
@@ -62,6 +70,8 @@ mod tests {
         assert_eq!(abc.range(), Some(TextRange::new(7.into(), 10.into())));
         assert_eq!(abc.text(sql), Some("abc"));
         assert_eq!(abc.text("select"), None);
+        assert!(!abc.is_comment());
+        assert!(crate::scan("-- c").unwrap().tokens[0].is_comment());
 
         let token = |start, end| ScanToken {
             start,

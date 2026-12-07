@@ -1,9 +1,11 @@
 mod common;
 mod ddl;
 mod dml;
+mod plpgsql;
 mod start;
 
 pub(crate) use common::source;
+pub(crate) use plpgsql::PlpgsqlSplitter;
 
 use pgls_lexer::{KeywordCategory, Lexed, SyntaxKind};
 use pgls_text_size::{TextRange, TextSize};

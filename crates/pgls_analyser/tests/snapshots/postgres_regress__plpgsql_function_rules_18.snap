@@ -4,8 +4,28 @@ expression: "format!(\"{functions} PL/pgSQL functions and DO blocks\\n\\n{}\",\n
 ---
 500 PL/pgSQL functions and DO blocks
 
+alter_table.sql:1683 noQueryInExpression: v_relfilenode := relfilenode FROM pg_class WHERE oid = p_tablename
+plancache.sql:84 noQueryInExpression: f1 from v1
+plpgsql.sql:164 noQueryInExpression: count(*) = 0 from Room where roomno = new.roomno
+plpgsql.sql:351 noQueryInExpression: count(*) > 0 from Hub where name = old.hubname
+plpgsql.sql:1074 noQueryInExpression: retval := comment from Hub H, HSlot HS
+			where HS.slotname = psrec.slotlink
+			  and H.name = HS.hubname
+plpgsql.sql:1078 noQueryInExpression: retval := retval || slotno::text from HSlot
+			where slotname = psrec.slotlink
+plpgsql.sql:1951 noRefcursorName: 'my_cursor_name'
+plpgsql.sql:2932 noRefcursorName: c := 'c'
+plpgsql.sql:2933 noRefcursorName: c2 := 'c2'
+plpgsql.sql:2948 noRefcursorName: c2 := 'special_name'
+plpgsql.sql:2989 noRefcursorName: 'fooled_ya'
 plpgsql.sql:3347 noReraiseOutsideHandler: raise;
 plpgsql.sql:3410 noStackedDiagnosticsOutsideHandler: get stacked diagnostics
         _message = message_text,
         _detail = pg_exception_detail,
         _hint = pg_exception_hint;
+polymorphism.sql:981 preferAssignment: select dfunc(a=>-- comment
+      1) into r;
+stats.sql:855 preferAssignment: SELECT (pg_stat_get_tuples_hot_updated('brin_hot'::regclass::oid) > 0) INTO updated;
+stats_ext.sql:248 noQueryInExpression: reltoastrelid::regclass FROM pg_class WHERE oid = 'tststats.t'::regclass
+transactions.sql:323 noQueryInExpression: max(a) from xacttest
+transactions.sql:331 noQueryInExpression: max(a) from xacttest

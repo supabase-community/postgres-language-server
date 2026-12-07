@@ -621,7 +621,7 @@ mod tests {
             .into_functions()
             .remove(0);
         let create = pgls_query::parse(create).unwrap().into_root().unwrap();
-        let (_, scope) = pgls_resolve::FunctionContext::plpgsql(&create, &function)
+        let (_, scope) = pgls_resolve::FunctionContext::plpgsql(&create, &function, &[])
             .unwrap()
             .remove(0);
         let reported = |function: Option<pgls_resolve::FunctionContext>| {

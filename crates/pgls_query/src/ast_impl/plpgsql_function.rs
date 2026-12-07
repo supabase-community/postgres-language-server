@@ -1,7 +1,9 @@
+use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
 use crate::protobuf::{
-    PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, PLpgSqlStmtBlock, p_lpg_sql_stmt::Node,
+    PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, PLpgSqlStmtBlock, p_lpg_sql_datum,
+    p_lpg_sql_stmt::Node,
 };
 
 impl PLpgSqlFunction {
@@ -21,6 +23,25 @@ impl PLpgSqlFunction {
             stack.extend(children);
             Some(stmt)
         })
+    }
+
+    /// The variables that are arguments of a cursor, which the cursor's declaration declares, by
+    /// their number.
+    pub fn cursor_arguments(&self) -> HashSet<i32> {
+        self.datums
+            .iter()
+            .filter_map(|datum| match &datum.node {
+                Some(p_lpg_sql_datum::Node::Var(var)) if var.cursor_explicit_argrow >= 0 => {
+                    usize::try_from(var.cursor_explicit_argrow).ok()
+                }
+                _ => None,
+            })
+            .filter_map(|argrow| match &self.datums.get(argrow)?.node {
+                Some(p_lpg_sql_datum::Node::Row(row)) => Some(row),
+                _ => None,
+            })
+            .flat_map(|row| row.fields.iter().map(|field| field.varno))
+            .collect()
     }
 
     /// The expressions of the function: the defaults and cursor queries of its variables, and
@@ -58,6 +79,30 @@ impl PLpgSqlFunction {
             .filter(|line| *line > 0)
             .min()?;
         Some(first..=lineno)
+    }
+
+    /// The datums that the target `dno` of an `INTO`, a `FETCH` or a query loop assigns to, in
+    /// source order: the fields of a row, which PL/pgSQL makes of a list of variables
+    /// ([`read_into_scalar_list`], [`make_scalar_list1`]), and the datum itself otherwise. Empty
+    /// for a `dno` that isn't one.
+    ///
+    /// [`read_into_scalar_list`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3650
+    /// [`make_scalar_list1`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3731
+    pub fn target_datums(&self, dno: i32) -> Vec<usize> {
+        let Some(datum) = usize::try_from(dno)
+            .ok()
+            .and_then(|dno| self.datums.get(dno).map(|datum| (dno, datum)))
+        else {
+            return Vec::new();
+        };
+        match &datum.1.node {
+            Some(p_lpg_sql_datum::Node::Row(row)) => row
+                .fields
+                .iter()
+                .filter_map(|field| usize::try_from(field.varno).ok())
+                .collect(),
+            _ => vec![datum.0],
+        }
     }
 }
 
