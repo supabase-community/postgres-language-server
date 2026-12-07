@@ -11,7 +11,7 @@ use pgls_diagnostics::{DiagnosticExt, serde::Diagnostic as SDiagnostic};
 use pgls_pretty_print::{FormatConfig, FormatStatementParams};
 use pgls_text_size::{TextRange, TextSize};
 
-use pgls_query_ext::diagnostics::SyntaxDiagnostic;
+use pgls_query_ext::{diagnostics::SyntaxDiagnostic, function_body::Language};
 use pgls_templating::Template;
 
 use super::{StatementId, document::Document, sql_function};
@@ -79,8 +79,8 @@ pub(super) fn format_document(
     }
     let mut formatted_sql_fn_bodies = HashMap::new();
 
-    // Only format SQL function bodies if skip_fn_bodies is false. A body with several
-    // statements is left as written.
+    // Only format SQL function bodies if skip_fn_bodies is false, like PL/pgSQL bodies below. A
+    // body with several statements is left as written.
     if !settings.skip_fn_bodies {
         let mut statements_per_body: HashMap<StatementId, usize> = HashMap::new();
         for (stmt, _) in &format_candidates {
@@ -229,10 +229,17 @@ pub(super) fn format_document(
                 };
                 if let Some(formatted_sql_fn_body) = formatted_sql_fn_bodies.get(stmt.id()) {
                     // Copies the tree only for the functions whose body is replaced.
-                    sql_function::set_formatted_sql_fn_body(
+                    sql_function::set_formatted_fn_body(
                         Arc::make_mut(&mut ast),
                         formatted_sql_fn_body,
                     );
+                } else if !settings.skip_fn_bodies
+                    && tagged.is_none()
+                    && Language::of_statement(&ast) == Some(Language::PlPgSql)
+                    // Left as written when it can't be formatted safely, see `PlpgsqlRefusal`.
+                    && let Ok(body) = pgls_pretty_print::format_plpgsql_body(&ast, text, &config)
+                {
+                    sql_function::set_formatted_fn_body(Arc::make_mut(&mut ast), &body);
                 }
 
                 match pgls_pretty_print::format_statement(FormatStatementParams {
@@ -511,14 +518,10 @@ fn restore_named_parameters(
             restored_text
         };
         let mut restored_ast = pgls_query::parse(&restored_text).ok()?.into_root()?;
-        // The formatted body of a SQL function, which `original_ast` has, see
-        // `sql_function::set_formatted_sql_fn_body`.
-        if let (
-            pgls_query::NodeEnum::CreateFunctionStmt(written),
-            pgls_query::NodeEnum::CreateFunctionStmt(formatted),
-        ) = (&mut written_ast, original_ast)
-            && let (Some(body), Some(formatted_body)) =
-                (written.option_value_mut("as"), formatted.option_value("as"))
+        // The formatted body of a function or `DO` block, which `original_ast` has, see
+        // `sql_function::set_formatted_fn_body`.
+        if let (Some(body), Some(formatted_body)) =
+            (written_ast.string_body_mut(), original_ast.string_body())
         {
             *body = formatted_body.to_string();
         }
