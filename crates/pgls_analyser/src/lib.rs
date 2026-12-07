@@ -17,6 +17,7 @@ mod linter_options;
 mod linter_registry;
 mod linter_rule;
 pub mod options;
+mod plpgsql_check_scope;
 mod registry;
 mod transaction_block;
 
@@ -34,6 +35,7 @@ pub use pgls_walk::{
     AnalysableStatement, AnalysedFileContext, Direction, ResolveOptions, STOP_CHECK_INTERVAL, Unit,
     UnparsableStatement, Walk, WalkParams, WalkState, is_plain_query, walk_statements,
 };
+pub use plpgsql_check_scope::PlpgsqlCheckScope;
 
 pub static METADATA: LazyLock<MetadataRegistry> = LazyLock::new(|| {
     let mut metadata = MetadataRegistry::default();
@@ -124,6 +126,10 @@ pub struct AnalysisResult {
     /// How often each rule that ran was called and how long it took, in the order the rules
     /// ran. Empty unless the analyser was built [`Analyser::with_rule_timings`].
     pub rule_timings: Vec<RuleTiming>,
+    /// Where the pragmas and in-comment options of plpgsql_check in the PL/pgSQL functions of
+    /// the file turn checks off, in the order in which they start, see [`PlpgsqlCheckScope`]. The
+    /// suppressions of the file apply them.
+    pub plpgsql_check_scopes: Vec<PlpgsqlCheckScope>,
 }
 
 /// How often a rule was called in one analysis, and how long the calls took in all.
@@ -271,6 +277,33 @@ impl<'a> Analyser<'a> {
                 .flatten();
             let statement = StatementContext::new(stmt, collect_lookups)
                 .with_plpgsql(plpgsql_function.as_deref());
+            // Code written for plpgsql_check turns its checks off with pragmas and in-comment
+            // options, which suppress the rules that port them.
+            if let Some(sql) = stmt
+                .sql
+                .as_deref()
+                .filter(|sql| stmt.function.is_none() && PlpgsqlCheckScope::mentioned_in(sql))
+            {
+                let function = match plpgsql_function.as_ref() {
+                    Some(function) => Some(Arc::clone(function)),
+                    None => stmt.plpgsql_function(),
+                };
+                if let Some(function) = &function {
+                    let len = TextSize::of(sql);
+                    let scopes = match statement.plpgsql() {
+                        Some(plpgsql) => PlpgsqlCheckScope::of(plpgsql, len),
+                        None => {
+                            PlpgsqlCheckScope::of(&PlpgsqlFunctionContext::new(stmt, function), len)
+                        }
+                    };
+                    result
+                        .plpgsql_check_scopes
+                        .extend(scopes.into_iter().map(|mut scope| {
+                            scope.range = stmt.document_range(scope.range);
+                            scope
+                        }));
+                }
+            }
             let plpgsql = stmt.is_plpgsql();
             // The pragmas of plpgsql_check in a PL/pgSQL body are calls of its function, like
             // `PERFORM plpgsql_check_pragma('disable:check')`, which no rule reports.
@@ -622,7 +655,7 @@ mod tests {
             .into_functions()
             .remove(0);
         let create = pgls_query::parse(create).unwrap().into_root().unwrap();
-        let (_, scope) = pgls_resolve::FunctionContext::plpgsql(&create, &function)
+        let (_, scope) = pgls_resolve::FunctionContext::plpgsql(&create, &function, &[])
             .unwrap()
             .remove(0);
         let reported = |function: Option<pgls_resolve::FunctionContext>| {

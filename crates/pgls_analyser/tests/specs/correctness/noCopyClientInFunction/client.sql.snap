@@ -1,0 +1,67 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noCopyClientInFunction
+-- expect_lint/noCopyClientInFunction
+-- expect_lint/noCopyClientInFunction
+-- expect_lint/noCopyClientInFunction
+create function f() returns void language plpgsql as $$
+begin
+  copy t from stdin;
+  if true then
+    copy (select * from t) to stdout with (format csv);
+  end if;
+exception when others then
+  copy t to stdout;
+end
+$$;
+
+do $$
+begin
+  copy t (a, b) from stdin;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noCopyClientInFunction ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × PL/pgSQL can't COPY from or to the client.
+  
+  i It fails when it runs: a function has no connection to the client to read from or write to.
+  
+  i Copy from or to a file on the server, or run the COPY from the client.
+  
+
+
+lint/noCopyClientInFunction ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × PL/pgSQL can't COPY from or to the client.
+  
+  i It fails when it runs: a function has no connection to the client to read from or write to.
+  
+  i Copy from or to a file on the server, or run the COPY from the client.
+  
+
+
+lint/noCopyClientInFunction ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × PL/pgSQL can't COPY from or to the client.
+  
+  i It fails when it runs: a function has no connection to the client to read from or write to.
+  
+  i Copy from or to a file on the server, or run the COPY from the client.
+  
+
+
+lint/noCopyClientInFunction ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × PL/pgSQL can't COPY from or to the client.
+  
+  i It fails when it runs: a function has no connection to the client to read from or write to.
+  
+  i Copy from or to a file on the server, or run the COPY from the client.

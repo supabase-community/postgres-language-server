@@ -4,8 +4,169 @@ expression: "format!(\"{functions} PL/pgSQL functions and DO blocks\\n\\n{}\",\n
 ---
 500 PL/pgSQL functions and DO blocks
 
+aggregates.sql:1295 noUnusedParameters: int4
+aggregates.sql:1430 noUnusedParameters: int8
+aggregates.sql:1464 noUnusedParameters: x
+alter_table.sql:1683 noQueryInExpression: v_relfilenode := relfilenode FROM pg_class WHERE oid = p_tablename
+alter_table.sql:1685 noUnsafeDynamicSql: p_ddl
+alter_table.sql:3010 noConstantExecute: 'create table tab_part_attach_1 (a int)'
+alter_table.sql:3011 noConstantExecute: 'alter table tab_part_attach attach partition tab_part_attach_1 for values in (1)'
+create_index.sql:520 noConstantExecute: 'SELECT txid_current()'
+create_operator.sql:59 noConstantExecute: $e$ select 2 !=-- comment
+      1 $e$
+create_table.sql:700 noConstantExecute: 'create table tab_part_create_1 partition of tab_part_create for values in (1)'
+domain.sql:626 noUnusedVariables: v
+domain.sql:634 noUnreadVariables: v
+drop_if_exists.sql:287 noUnusedParameters: int
+drop_if_exists.sql:288 noUnusedParameters: text
+encoding.sql:105 noUnusedVariables: len
+explain.sql:19 noUnsafeDynamicSql: $1
+explain.sql:44 noUnsafeDynamicSql: $1
+gin.sql:87 noUnsafeDynamicSql: query_sql
+gin.sql:99 noUnsafeDynamicSql: query_sql
+gin.sql:111 noUnsafeDynamicSql: query_sql
+guc.sql:247 noUnusedParameters: int
+guc.sql:264 noUnusedParameters: int
+incremental_sort.sql:24 noUnsafeDynamicSql: query
+incremental_sort.sql:41 noUnsafeDynamicSql: query
+interval.sql:671 noUnsafeDynamicSql: expr
 join_hash.sql:49 noImplicitAssignmentCast: original := hash_node->>'Original Hash Batches';
 join_hash.sql:50 noImplicitAssignmentCast: final := hash_node->>'Hash Batches';
+join_hash.sql:46 noUnsafeDynamicSql: query
+matview.sql:240 noConstantExecute: 'DROP INDEX IF EXISTS mvtest_mvschema.mvtest_drop_idx'
+numerology.sql:85 noShadowedVariables: i
+object_address.sql:36 requireReturn: BEGIN
+  an empty trigger function that the test attaches to list the trigger's address, and never fires
+plancache.sql:84 noQueryInExpression: f1 from v1
+plpgsql.sql:164 noQueryInExpression: count(*) = 0 from Room where roomno = new.roomno
+plpgsql.sql:252 noUnreadVariables: sysrec
+plpgsql.sql:280 noUnreadVariables: dummy
+plpgsql.sql:279 noUnusedVariables: hname
+plpgsql.sql:351 noQueryInExpression: count(*) > 0 from Hub where name = old.hubname
+plpgsql.sql:340 noUnusedVariables: xname
+plpgsql.sql:652 noUnreadVariables: dummy
+plpgsql.sql:804 noUnreadVariables: dummy
+plpgsql.sql:1011 noReservedKeywordNames: <<outer>>
+plpgsql.sql:1027 noShadowedVariables: rec
+plpgsql.sql:1074 noQueryInExpression: retval := comment from Hub H, HSlot HS
+			where HS.slotname = psrec.slotlink
+			  and H.name = HS.hubname
+plpgsql.sql:1078 noQueryInExpression: retval := retval || slotno::text from HSlot
+			where slotname = psrec.slotlink
+plpgsql.sql:1518 noShadowedVariables: i
+plpgsql.sql:1647 noUnusedParameters: y
+plpgsql.sql:1877 noUnusedParameters: rc
+plpgsql.sql:1879 noShadowedParameters: rc
+plpgsql.sql:1920 noUnreadVariables: nonsense
+plpgsql.sql:1951 noRefcursorName: 'my_cursor_name'
+plpgsql.sql:1966 noUnreadVariables: nonsense
+plpgsql.sql:1986 noUnreadVariables: nonsense
+plpgsql.sql:2043 noUnreadVariables: c1
+plpgsql.sql:2069 noShadowedParameters: p1
+plpgsql.sql:2177 requireReturn: begin
+  tests the error `control reached end of function without RETURN`
+plpgsql.sql:2203 noConstantExecute: 'select (row).* from (select row(10,1)::eifoo) s'
+plpgsql.sql:2209 noConstantExecute: 'select 1,2'
+plpgsql.sql:2202 noUnsafeDynamicSql: $1
+plpgsql.sql:2205 noUnsafeDynamicSql: $1
+plpgsql.sql:2207 noUnsafeDynamicSql: $1
+plpgsql.sql:2337 noConstantExecute: 'insert into foo values(5,6) returning *'
+plpgsql.sql:2347 noConstantExecute: 'insert into foo values(7,8),(9,10) returning *'
+plpgsql.sql:2389 noConstantExecute: 'select * from foo where f1 = 3'
+plpgsql.sql:2399 noConstantExecute: 'select * from foo where f1 = 0'
+plpgsql.sql:2409 noConstantExecute: 'select * from foo where f1 > 3'
+plpgsql.sql:2494 noConstantExecute: 'select * from foo where f1 > 3'
+plpgsql.sql:2544 noUnassignedOutParameters: out1
+plpgsql.sql:2543 noUnusedParameters: in1
+plpgsql.sql:2546 noUnusedVariables: in1
+plpgsql.sql:2547 noUnusedVariables: out1
+plpgsql.sql:2546 noShadowedParameters: in1
+plpgsql.sql:2547 noShadowedParameters: out1
+plpgsql.sql:2556 noUnassignedOutParameters: out1
+plpgsql.sql:2555 noUnusedParameters: in1
+plpgsql.sql:2558 noUnusedVariables: in1
+plpgsql.sql:2559 noUnusedVariables: out1
+plpgsql.sql:2558 noShadowedParameters: in1
+plpgsql.sql:2559 noShadowedParameters: out1
+plpgsql.sql:2570 noUnusedVariables: f1
+plpgsql.sql:2573 noUnusedVariables: f1
+plpgsql.sql:2573 noShadowedVariables: f1
+plpgsql.sql:2580 noUnusedParameters: in1
+plpgsql.sql:2583 noUnusedVariables: in1
+plpgsql.sql:2586 noUnusedVariables: in1
+plpgsql.sql:2583 noShadowedParameters: in1
+plpgsql.sql:2586 noShadowedParameters: in1
+plpgsql.sql:2586 noShadowedVariables: in1
+plpgsql.sql:2596 noUnusedVariables: f1
+plpgsql.sql:2597 noUnusedVariables: c1
+plpgsql.sql:2597 noShadowedVariables: f1
+plpgsql.sql:2615 noUnusedParameters: f1
+plpgsql.sql:2617 noUnusedVariables: f1
+plpgsql.sql:2617 noShadowedParameters: f1
+plpgsql.sql:2625 noUnreadVariables: x
+plpgsql.sql:2647 noUnreadVariables: x
+plpgsql.sql:2648 noUnreadVariables: y
 plpgsql.sql:2650 intoTargetMismatch: select 1 into x, y;
 plpgsql.sql:2652 intoTargetMismatch: select 1,2,3 into x, y;
+plpgsql.sql:2768 noConstantExecute: 'select f1 from int4_tbl'
+plpgsql.sql:2785 noConstantExecute: 'select f1 from int4_tbl'
+plpgsql.sql:2844 noShadowedParameters: param1
+plpgsql.sql:2848 noShadowedParameters: param1
+plpgsql.sql:2848 noShadowedVariables: param1
+plpgsql.sql:2932 noRefcursorName: c := 'c'
+plpgsql.sql:2933 noRefcursorName: c2 := 'c2'
+plpgsql.sql:2948 noRefcursorName: c2 := 'special_name'
+plpgsql.sql:2989 noRefcursorName: 'fooled_ya'
+plpgsql.sql:3014 noUnreadVariables: r1
+plpgsql.sql:3017 noUnreadVariables: r2
+plpgsql.sql:3015 noShadowedVariables: c1
+plpgsql.sql:3042 noConstantExecute: 'select * from (values(10),(20)) f'
+plpgsql.sql:3060 noConstantExecute: 'select * from tabwithcols'
+plpgsql.sql:3347 noReraiseOutsideHandler: raise;
+plpgsql.sql:3410 noStackedDiagnosticsOutsideHandler: get stacked diagnostics
+        _message = message_text,
+        _detail = pg_exception_detail,
+        _hint = pg_exception_hint;
+plpgsql.sql:3571 noConstantExecute: 'values(10),(20)'
+plpgsql.sql:3574 noConstantExecute: 'select * from (values(10),(20)) f(a) where false'
+plpgsql.sql:3596 noConstantExecute: 'select 10 into no_such_table'
+plpgsql.sql:3611 noUnreadVariables: v_var
+plpgsql.sql:3757 noUnreadVariables: x
+plpgsql.sql:3758 noUnreadVariables: x
+plpgsql.sql:3846 noConstantExecute: $ex$
+      do $$
+      declare x int = 0;
+      begin
+        x := 1 / x;
+      end;
+      $$;
+    $ex$
+plpgsql.sql:3891 noShadowedVariables: x
+plpgsql.sql:4292 noUnusedParameters: text
+plpgsql.sql:4373 noUnreadVariables: v_test
+plpgsql.sql:4425 noConstantExecute: $q$
+             EXPLAIN (TIMING off, COSTS off, VERBOSE on)
+             SELECT * FROM newtable
+           $q$
+plpgsql.sql:4462 noConstantExecute: $q$
+             EXPLAIN (TIMING off, COSTS off, VERBOSE on)
+             SELECT * FROM oldtable ot FULL JOIN newtable nt USING (id)
+           $q$
+plpgsql.sql:4511 noUnusedVariables: n
+plpgsql.sql:4532 noUnreadVariables: x
+polymorphism.sql:981 preferAssignment: select dfunc(a=>-- comment
+      1) into r;
+sqljson_queryfuncs.sql:417 noConstantExecute: 'select 1 union all select 1'
+stats.sql:855 preferAssignment: SELECT (pg_stat_get_tuples_hot_updated('brin_hot'::regclass::oid) > 0) INTO updated;
+stats_ext.sql:248 noQueryInExpression: reltoastrelid::regclass FROM pg_class WHERE oid = 'tststats.t'::regclass
+transactions.sql:323 noQueryInExpression: max(a) from xacttest
+transactions.sql:331 noQueryInExpression: max(a) from xacttest
 triggers.sql:356 noImplicitAssignmentCast: relid := TG_relid::regclass;
+triggers.sql:465 noUnusedVariables: rec
+triggers.sql:1214 requireReturn: begin
+  an empty trigger function for a trigger on a view that Postgres rejects
+triggers.sql:1226 requireReturn: begin
+  an empty trigger function that the test attaches to partitioned tables to check how triggers are created and dropped, and never fires
+triggers.sql:2558 requireReturn: begin
+  an empty trigger function that the test leaves attached to an empty table for other tests, and never fires
+updatable_views.sql:1514 noUnusedParameters: anyelement

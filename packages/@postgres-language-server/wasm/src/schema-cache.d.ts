@@ -266,6 +266,10 @@ export interface Version {
   active_connections?: number;
   major_version?: number;
   max_connections?: number;
+  /**
+   * The `plpgsql.variable_conflict` setting of the session that loaded the snapshot. `None` if PL/pgSQL wasn't loaded in it and the setting isn't set, so it has its default `error`.
+   */
+  plpgsql_variable_conflict?: string;
   version?: string;
   version_num?: number;
 }

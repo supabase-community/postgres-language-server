@@ -268,6 +268,10 @@ in the same registry, configuration and walk as the other rules. `ctx.stmt()` is
   it, and the statement before it in its list, plus whether control falls off the end.
 - `expressions()`: the names in scope at each expression (`FunctionContext::plpgsql`), to resolve
   it.
+- `usage()`: `PlpgsqlUsage`, per variable (`dno`) whether the body may read it and whether it
+  assigns it. Reads are a superset of Postgres': any name in an expression that may be the
+  variable, so "not read" is certain. `variable_range(dno)` and `parameter_range(index, tokens)`
+  are where to report a variable or parameter.
 - `resolved(expr, file_context)`: an expression parsed as its statement (`PLpgSqlExpr::statement`)
   and resolved against the catalog with those names, with what its query returns.
   `datum_types(file_context)`: the types of the parameters and variables by `dno`, where certain.
@@ -284,7 +288,7 @@ enabled. A shared analysis is a type in `pgls_query_ext` next to `plpgsql_flow.r
 statement or `dno` in flat arrays and walked with an explicit stack and a `*_max` limit; add one
 there, and a lazily computed accessor to `PlpgsqlFunctionContext`, when two rules need it.
 
-Report at a located range: `locations().statements[i].range`, `variables[dno].name`. Without one,
+Report at a located range: `locations().statements[i].range`, `variable_range(dno)`. Without one,
 report at `body_range()`, never at a guessed range. Skip the statements on line 0, which PL/pgSQL
 adds, and plpgsql_check's pragmas (`PLpgSqlStmt::is_plpgsql_check_pragma`).
 
@@ -305,6 +309,11 @@ unused parameter, anywhere in the `CREATE`, header included. A new kind of site 
 `RuleSites::of`, not into a rule. Where the rule stays silent, like on a case it doesn't
 model or a body libpg_query can't parse, plpgsql_check's finding is kept, so a rule needn't cover
 every case of the check: report where those rules match, and skip the cases you can't decide.
+
+plpgsql_check's pragmas and in-comment options, like `disable:extra_warnings`, suppress the rules
+whose source has a check of that class (`PlpgsqlCheckScope` in the analyser, applied by
+`pgls_suppressions`). The class of each catalogue id is in `PlpgsqlCheckSwitch::of_check`
+(`crates/pgls_analyse`); a port needs no change there as long as it uses the catalogue's id.
 
 Put the rule in the group that matches its meaning, like `performance` for an implicit cast:
 every rule reads the catalog (`ctx.catalog()`) when a database snapshot exists, so needing the
