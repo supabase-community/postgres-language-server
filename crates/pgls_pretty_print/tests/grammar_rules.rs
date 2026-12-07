@@ -21,14 +21,6 @@ use rayon::prelude::*;
 /// another change. A new failure fails the test; a listed one that passes is printed, to be removed.
 const KNOWN_FAILURES: &[(&str, &str)] = &[
     (
-        "any_operator: ColId '.' any_operator at 2 of ExclusionConstraintElem: index_elem WITH any_operator",
-        "a qualified operator in EXCLUDE, the name-form audit's",
-    ),
-    (
-        "any_operator: ColId '.' any_operator at 4 of ExclusionConstraintElem: index_elem WITH OPERATOR '(' any_operator ')'",
-        "a qualified operator in EXCLUDE, the name-form audit's",
-    ),
-    (
         "any_name: ColId attrs at 1 of common_func_opt_item: SUPPORT any_name",
         "a qualified support function, the name-form audit's",
     ),
