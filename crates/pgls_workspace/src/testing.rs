@@ -208,6 +208,26 @@ mod tests {
         assert_eq!(format.changed_program("select :b, $1", None), Ok(None));
     }
 
+    /// The workspace formats PL/pgSQL bodies, so the program stays the same when the formatted body
+    /// compiles to the same function, though its text differs. Found by the `formatter_roundtrip`
+    /// fuzz target and the grammar positions sweep.
+    #[test]
+    fn a_formatted_plpgsql_body_is_the_same_program() {
+        let format = TemplateFormat::new(Template::None);
+        for sql in [
+            "DO $$\nBEGIN\n    RETURN;\nEND $$;",
+            "CREATE FUNCTION deptest_func$1() RETURNS void LANGUAGE plpgsql\n  AS $$ BEGIN END; $$;",
+        ] {
+            assert_ne!(format.format(sql, None), sql, "{sql}");
+            assert_eq!(format.changed_program(sql, None), Ok(None), "{sql}");
+        }
+        // A changed body is still a changed program.
+        assert_ne!(
+            NormalizedStatements::of("do $$ begin perform 1; end $$"),
+            NormalizedStatements::of("do $$ begin perform 2; end $$")
+        );
+    }
+
     /// libpg_query reads `at $1` as the typed literal `at '...'`, but to the host `U%d` is the
     /// alias of the column `at`, also with a `$P` after it, which only parses converted. Found by
     /// the `formatter_roundtrip` fuzz target.
