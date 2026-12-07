@@ -23,6 +23,7 @@ pgls_query_ext   = { workspace = true }
 pgls_resolve     = { workspace = true }
 pgls_text_edit   = { workspace = true }
 pgls_text_size   = { workspace = true }
+pgls_tokenizer   = { workspace = true }
 pgls_walk        = { workspace = true }
 rustc-hash       = { workspace = true }
 schemars         = { workspace = true }
@@ -32,6 +33,7 @@ serde            = { workspace = true }
 dir-test                = { workspace = true }
 insta                   = { version = "1.42.1" }
 pgls_catalog            = { workspace = true, features = ["db"] }
+pgls_configuration      = { workspace = true }
 pgls_diagnostics        = { workspace = true }
 pgls_migrations         = { workspace = true }
 pgls_plpgsql_check      = { workspace = true }

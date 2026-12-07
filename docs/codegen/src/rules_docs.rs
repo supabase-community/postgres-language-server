@@ -1,10 +1,11 @@
 use anyhow::{Context, Result, bail};
 use convert_case::{Case, Casing};
 use pgls_analyse::{AnalysisFilter, AppliesTo, FixKind, RuleFilter, RuleMetadata};
-use pgls_analyser::{AnalysableStatement, Analyser, AnalyserConfig, LinterOptions};
+use pgls_analyser::{Analyser, AnalyserConfig, LinterOptions};
 use pgls_console::StdDisplay;
 use pgls_diagnostics::{Diagnostic, DiagnosticExt, PrintDiagnostic};
 use pgls_query_ext::diagnostics::SyntaxDiagnostic;
+use pgls_walk::AnalysableStatement;
 use pgls_workspace::settings::Settings;
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Parser, Tag, TagEnd};
 use std::{
@@ -516,7 +517,11 @@ fn print_diagnostics(
         match pgls_query::parse(sql) {
             Ok(ast) => {
                 if let Some(root) = ast.into_root() {
+                    // The statements of a function body follow the function, like in the
+                    // workspace.
+                    let body = AnalysableStatement::function_body(&root, sql, *stmt_range);
                     stmts.push(AnalysableStatement::new(root, *stmt_range).with_sql(sql));
+                    stmts.extend(body);
                 }
             }
             Err(e) => {

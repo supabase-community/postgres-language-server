@@ -371,6 +371,7 @@ impl CatalogBase {
                 left: (op.left != 0).then_some(TypeId::Snapshot(op.left)),
                 right: (op.right != 0).then_some(TypeId::Snapshot(op.right)),
                 result: (op.result != 0).then_some(TypeId::Snapshot(op.result)),
+                volatility: op.volatility.get(),
             });
         }
         Self {

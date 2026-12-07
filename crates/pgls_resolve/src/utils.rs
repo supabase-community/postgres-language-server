@@ -2,9 +2,9 @@
 
 use pgls_query::{Node, NodeEnum, protobuf::RangeVar};
 
-use super::{FunctionParam, expr::infer_expr, nodes::resolve_node, resolver::Resolver};
+use super::{expr::infer_expr, nodes::resolve_node, resolver::Resolver};
 use pgls_catalog::{
-    Lookup, OperatorInfo, OperatorKind, TypeKind,
+    OperatorInfo, OperatorKind, TypeKind,
     typing::{
         Decision, Polymorphic, Selection, Type, TypeId, TypedColumn, base_type, select_common_type,
         select_operator,
@@ -79,35 +79,6 @@ pub(super) fn row_columns(r: &Resolver<'_>, ty: &Type) -> Option<Option<Vec<Type
     }
 }
 
-/// The type of a parameter in the body of a SQL function. Postgres parses the body when the
-/// function is called, with polymorphic parameters (`anyelement`, `anyarray`, ...) resolved to
-/// the types of the call's arguments ([`prepare_sql_fn_parse_info`]), so their type in the body is
-/// unknown. Other pseudo-types are not allowed for parameters of SQL functions
-/// ([`fmgr_sql_validator`]).
-///
-/// [`prepare_sql_fn_parse_info`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/functions.c#L286
-/// [`fmgr_sql_validator`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_proc.c#L873
-pub(super) fn function_param_type(r: &Resolver<'_>, param: &FunctionParam) -> Option<Type> {
-    let Lookup::Found(mut info) = r.catalog.type_(
-        param.type_schema.as_deref(),
-        &param.type_name,
-        r.search_path,
-    ) else {
-        return None;
-    };
-    if info.kind == Some(TypeKind::Pseudo) {
-        return None;
-    }
-    if param.is_array {
-        let element = info.id.as_ref()?;
-        let Lookup::Found(array) = r.catalog.type_by_id(element) else {
-            return None;
-        };
-        return array.array.map(Type::Named);
-    }
-    info.id.take().map(Type::Named)
-}
-
 /// The common type of the arguments, if all their types are known ([`select_common_type`]).
 ///
 /// [`select_common_type`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_coerce.c#L1345
@@ -150,7 +121,10 @@ pub(super) fn check_operator(
     let failure = match selection {
         Selection::NoMatch => crate::MatchFailure::NoMatch,
         Selection::Ambiguous => crate::MatchFailure::Ambiguous,
-        Selection::Match(operator_result) => return Some(operator_result.operator),
+        Selection::Match(operator_result) => {
+            r.record_operator(&operator_result.operator, location);
+            return Some(operator_result.operator);
+        }
         Selection::Unknown => return None,
     };
     let span = r.operator_span(location);

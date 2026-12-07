@@ -1,0 +1,50 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select\n  version(),\n  current_setting('server_version_num') :: int8 AS version_num,\n  current_setting('server_version_num') :: int8 / 10000 AS major_version,\n  (\n    select\n      count(*) :: int8 AS active_connections\n    FROM\n      pg_stat_activity\n  ) AS active_connections,\n  current_setting('max_connections') :: int8 AS max_connections,\n  current_setting('plpgsql.variable_conflict', true) AS plpgsql_variable_conflict;\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "version_num",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "major_version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "active_connections",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "max_connections",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "plpgsql_variable_conflict",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "9566227a540b0406537f19cfcf9b4445dc37f017ed308c4797db3d6039b0bb09"
+}

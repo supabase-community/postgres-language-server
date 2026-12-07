@@ -11,8 +11,8 @@ use pgls_text_size::{TextRange, TextSize};
 use std::fmt::Debug;
 use std::ops::Range;
 
-use crate::AnalysableStatement;
 use crate::linter_context::LinterRuleContext;
+use crate::{AnalysableStatement, CollectReferences};
 
 /// Trait implemented by all AST-based linter rules
 pub trait LinterRule: RuleMeta + Sized {
@@ -21,6 +21,11 @@ pub trait LinterRule: RuleMeta + Sized {
     /// Whether the rule reads [`LinterRuleContext::lookups`]. The lookups are collected by the
     /// name resolution of each statement, only when an enabled rule reads them.
     const READS_LOOKUPS: bool = false;
+
+    /// Of which statements the rule reads [`LinterRuleContext::references`]. The references are
+    /// collected by the name resolution of those statements, only when an enabled rule reads
+    /// them.
+    const READS_REFERENCES: CollectReferences = CollectReferences::None;
 
     /// Whether the rule reports an error that Postgres also raises when it prepares the
     /// statement, without a position. The database check doesn't report Postgres' error again
@@ -48,6 +53,10 @@ pub enum RuleScope {
     /// Each PL/pgSQL function that a `CREATE FUNCTION` or `CREATE PROCEDURE` creates, and each
     /// PL/pgSQL `DO` block, once, with its parse tree: [`LinterRuleContext::plpgsql`].
     PlpgsqlFunction,
+    /// Each statement, like [`Self::Statement`], with [`LinterRuleContext::plpgsql`] set on those
+    /// of [`Self::PlpgsqlFunction`]: for a rule whose check of statements also covers PL/pgSQL
+    /// functions, like `assignmentTypeMismatch` for the assignments of their variables.
+    StatementAndPlpgsqlFunction,
 }
 
 /// Diagnostic object returned by a single linter rule

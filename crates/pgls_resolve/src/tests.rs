@@ -1266,6 +1266,7 @@ fn function_bodies() {
             },
         ],
         plpgsql: None,
+        volatility: None,
     };
     let findings = |sql: &str| -> Vec<FindingKind> {
         resolve_after("", sql, Some(&function))

@@ -1,0 +1,89 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noReservedKeywordNames
+-- expect_lint/noReservedKeywordNames
+-- expect_lint/noReservedKeywordNames
+-- expect_lint/noReservedKeywordNames
+-- expect_lint/noReservedKeywordNames
+-- expect_lint/noReservedKeywordNames
+-- expect_lint/noReservedKeywordNames
+-- Parameters, variables of blocks and loops, and labels of the function's block, of nested
+-- blocks and of loops. outer and left name types or functions, the others are reserved.
+create function f("user" int, out "order" int) language plpgsql as $$
+<<outer>>
+declare
+  "table" int;
+begin
+  <<left>>
+  declare
+    x int;
+  begin
+    for "select" in 1..2 loop
+      null;
+    end loop;
+  exception when others then
+    <<left>> loop exit; end loop;
+  end;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noReservedKeywordNames ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The name of the parameter user is a reserved keyword.
+  
+  i SQL reads the name as the keyword unless it is quoted. Choose another name.
+  
+
+
+lint/noReservedKeywordNames ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The name of the parameter order is a reserved keyword.
+  
+  i SQL reads the name as the keyword unless it is quoted. Choose another name.
+  
+
+
+lint/noReservedKeywordNames ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The name of the variable table is a reserved keyword.
+  
+  i SQL reads the name as the keyword unless it is quoted. Choose another name.
+  
+
+
+lint/noReservedKeywordNames ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The name of the variable select is a reserved keyword.
+  
+  i SQL reads the name as the keyword unless it is quoted. Choose another name.
+  
+
+
+lint/noReservedKeywordNames ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The name of the label outer is a reserved keyword.
+  
+  i SQL reads the name as the keyword unless it is quoted. Choose another name.
+  
+
+
+lint/noReservedKeywordNames ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The name of the label left is a reserved keyword.
+  
+  i SQL reads the name as the keyword unless it is quoted. Choose another name.
+  
+
+
+lint/noReservedKeywordNames ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The name of the label left is a reserved keyword.
+  
+  i SQL reads the name as the keyword unless it is quoted. Choose another name.

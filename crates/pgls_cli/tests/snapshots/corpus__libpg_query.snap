@@ -19,24 +19,41 @@ check:
   lint/creatingEnum: 1
   lint/lockTimeoutWarning: 2
   lint/multipleAlterTable: 3
+  lint/noConstantExecute: 8
+  lint/noCopyClientInFunction: 2
+  lint/noMultiColumnExpression: 1
+  lint/noQueryInExpression: 5
+  lint/noShadowedVariables: 3
+  lint/noTransactionControlInFunction: 7
+  lint/noUnassignedRecord: 1
   lint/noUnreachableCode: 13
+  lint/noUnreadVariables: 16
+  lint/noUnreadVariables: 16
+  lint/noUnsafeDynamicSql: 1
+  lint/noUnusedParameters: 5
+  lint/noUnusedVariables: 15
+  lint/noUnusedVariables: 15
+  lint/preferAssignment: 2
   lint/preferBigInt: 25
   lint/preferIdentity: 1
+  lint/preferLowerVolatility: 30
   lint/preferRobustStmts: 30
   lint/preferTimestamptz: 1
-  lint/requireColumnQualifier: 60
+  lint/requireColumnQualifier: 61
   lint/requireConcurrentIndexCreation: 1
+  lint/requireFunctionSchema: 278
   lint/requireFunctionSchema: 276
+  lint/requireFunctionSearchPath: 136
   lint/requireIdleInTransactionTimeout: 31
   lint/requireOperatorSchema: 141
-  lint/requireRelationSchema: 110
+  lint/requireRelationSchema: 112
   lint/requireStatementTimeout: 31
   lint/requireTableSchema: 30
   lint/requireTypeSchema: 184
   lint/transactionNesting: 34
   syntax: 9
 format:
-  format: 496
+  format: 564
 reformatted files: 60
   test/sql/deparse-depesz/12-explains.d/01-base.sql
   test/sql/deparse-depesz/12-explains.d/02-analyze.sql
@@ -63,3 +80,11 @@ crashes: 0
 format round-trip: 0
 splitter vs parser: 0
 lexer vs scanner: 0
+plpgsql: 253 parsed, 19 failed without a catalog
+plpgsql failed: 18
+  test/sql/plpgsql_regress/plpgsql_call.sql:17
+  test/sql/plpgsql_regress/plpgsql_control.sql:163
+  test/sql/plpgsql_regress/plpgsql_control.sql:172
+  test/sql/plpgsql_regress/plpgsql_control.sql:181
+  test/sql/plpgsql_regress/plpgsql_control.sql:192
+  and 13 more

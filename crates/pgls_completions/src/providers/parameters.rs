@@ -1,4 +1,4 @@
-use pgls_resolve::FunctionContext;
+use pgls_resolve::{FunctionContext, PlpgsqlScope};
 use pgls_tokenizer::NamePosition;
 use pgls_treesitter::TreesitterContext;
 
@@ -11,8 +11,12 @@ use crate::{
 
 use super::helper::with_schema_or_alias;
 
-/// The named parameters of the SQL function whose body is completed. Positional references
-/// like `$1` have no name to complete.
+/// The names of the function whose body is completed: the named parameters, and in a PL/pgSQL
+/// function the variables in scope at the cursor, see [`PlpgsqlScope::visible_variables`]. A
+/// variable hides a parameter of the same name. Positional references like `$1` have no name to
+/// complete.
+///
+/// [`PlpgsqlScope::visible_variables`]: pgls_resolve::PlpgsqlScope::visible_variables
 pub(crate) fn complete_parameters<'a>(
     ctx: &TreesitterContext<'a>,
     function: Option<&'a FunctionContext>,
@@ -22,10 +26,37 @@ pub(crate) fn complete_parameters<'a>(
         return;
     };
 
+    let variables = function
+        .plpgsql
+        .as_ref()
+        .map(PlpgsqlScope::visible_variables)
+        .unwrap_or_default();
+
+    for &variable in &variables {
+        let relevance = CompletionRelevanceData::Variable(variable);
+
+        builder.add_item(PossibleCompletionItem {
+            label: variable.name.clone(),
+            score: CompletionScore::from(relevance.clone()),
+            filter: CompletionFilter::from(relevance),
+            description: function.function_name.clone(),
+            kind: CompletionItemKind::Variable,
+            completion_text: Some(CompletionText {
+                is_snippet: false,
+                range: get_range_to_replace(ctx),
+                text: with_schema_or_alias(ctx, &variable.name, None, NamePosition::ColId),
+            }),
+            detail: variable.type_name.clone(),
+        });
+    }
+
     for param in &function.params {
         let Some(name) = param.name.as_deref() else {
             continue;
         };
+        if variables.iter().any(|variable| variable.name == name) {
+            continue;
+        }
         let relevance = CompletionRelevanceData::Parameter { function, param };
 
         builder.add_item(PossibleCompletionItem {
@@ -80,18 +111,52 @@ mod tests {
                     param(None, "int4", false),
                 ],
                 plpgsql: None,
+                volatility: None,
             };
             Self { pool, function }
         }
 
-        /// The parameters offered at the cursor of `sql`, as `label: detail => text`.
+        /// The body of a PL/pgSQL function `fn(user_id int4)` with the names in scope at its
+        /// `expression`th expression.
+        fn plpgsql(&self, expression: usize) -> Self {
+            let sql = "create function fn(user_id int4) returns void language plpgsql as $$
+                declare
+                  user_name text;
+                begin
+                  declare user_id int8; begin perform 1; end;
+                  perform 2;
+                end $$";
+            let stmt = pgls_query::parse(sql)
+                .expect("valid sql")
+                .into_root()
+                .expect("one statement");
+            let parsed = pgls_query::parse_plpgsql(sql).expect("valid PL/pgSQL");
+            let function = parsed.function().expect("one function");
+            let (_, function) = FunctionContext::plpgsql(&stmt, function, &[])
+                .expect("a PL/pgSQL function")
+                .into_iter()
+                .nth(expression)
+                .expect("the expression");
+            Self {
+                pool: self.pool,
+                function,
+            }
+        }
+
+        /// The parameters and variables offered at the cursor of `sql`, as
+        /// `label: detail => text`.
         async fn parameters_at(&self, sql: &str) -> Vec<String> {
             let (tree, snapshot) = get_test_deps(None, sql.into(), self.pool).await;
             let mut params = get_test_params(&tree, &snapshot, sql.into());
             params.function = Some(&self.function);
             complete(params)
                 .into_iter()
-                .filter(|item| item.kind == CompletionItemKind::Parameter)
+                .filter(|item| {
+                    matches!(
+                        item.kind,
+                        CompletionItemKind::Parameter | CompletionItemKind::Variable
+                    )
+                })
                 .map(|item| {
                     format!(
                         "{}: {} => {}",
@@ -150,5 +215,31 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn completes_the_variables_in_scope(pool: PgPool) {
+        let cursor = QueryWithCursorPosition::cursor_marker();
+        let sql = format!("select * from users where id = {cursor}");
+        let body = Body::new(&pool).await;
+
+        // In the inner block, its `user_id` hides the parameter.
+        assert_eq!(
+            body.plpgsql(0).parameters_at(&sql).await,
+            [
+                "found: bool => found",
+                "user_id: int8 => user_id",
+                "user_name: text => user_name"
+            ]
+        );
+        // After it, the parameter is in scope again.
+        assert_eq!(
+            body.plpgsql(1).parameters_at(&sql).await,
+            [
+                "found: bool => found",
+                "user_id: int4 => user_id",
+                "user_name: text => user_name"
+            ]
+        );
     }
 }

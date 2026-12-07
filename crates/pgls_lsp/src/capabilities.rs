@@ -71,6 +71,8 @@ pub(crate) fn server_capabilities(capabilities: &ClientCapabilities) -> ServerCa
         ),
         rename_provider: None,
         hover_provider: Some(HoverProviderCapability::Simple(true)),
+        definition_provider: Some(OneOf::Left(true)),
+        references_provider: Some(OneOf::Left(true)),
         inlay_hint_provider: Some(OneOf::Right(InlayHintServerCapabilities::Options(
             Default::default(),
         ))),

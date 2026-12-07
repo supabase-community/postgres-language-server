@@ -1,0 +1,181 @@
+use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, RuleScope};
+use pgls_analyse::{RuleSource, declare_lint_rule};
+use pgls_console::markup;
+use pgls_diagnostics::Severity;
+use pgls_query::{NodeEnum, protobuf::SelectStmt};
+
+declare_lint_rule! {
+    /// A statement that writes in a `STABLE` or `IMMUTABLE` PL/pgSQL function.
+    ///
+    /// A `STABLE` or `IMMUTABLE` function promises not to change the database, so PL/pgSQL runs
+    /// its statements read-only and fails when it runs one that isn't
+    /// ([`_SPI_execute_plan`](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L2653),
+    /// [`CommandIsReadOnly`](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/tcop/utility.c#L94)):
+    ///
+    /// - `INSERT`, `UPDATE`, `DELETE` and `MERGE`, also in `FOR ... IN` and `RETURN QUERY`,
+    /// - a `SELECT` with a data-modifying `WITH`,
+    /// - a `SELECT ... FOR UPDATE` or `FOR SHARE` that locks rows of a table,
+    /// - any other statement that isn't a query, like `CREATE`, `SET`, `LOCK` or `CALL`.
+    ///
+    /// Postgres accepts the function, so the mistake only shows when the statement runs. Dynamic
+    /// SQL, like `EXECUTE 'INSERT ...'`, and the functions that the statements call aren't
+    /// checked.
+    ///
+    /// ## Examples
+    ///
+    /// ### Invalid
+    ///
+    /// ```sql,expect_diagnostic
+    /// create function next_ticket() returns int stable language plpgsql as $$
+    /// declare
+    ///   ticket int;
+    /// begin
+    ///   update counters set value = value + 1 where name = 'ticket' returning value into ticket;
+    ///   return ticket;
+    /// end
+    /// $$;
+    /// ```
+    ///
+    /// ### Valid
+    ///
+    /// ```sql
+    /// create function next_ticket() returns int volatile language plpgsql as $$
+    /// declare
+    ///   ticket int;
+    /// begin
+    ///   update counters set value = value + 1 where name = 'ticket' returning value into ticket;
+    ///   return ticket;
+    /// end
+    /// $$;
+    /// ```
+    ///
+    pub NoWriteInStableFunction {
+        version: "next",
+        name: "noWriteInStableFunction",
+        severity: Severity::Error,
+        recommended: true,
+        sources: &[RuleSource::PlpgsqlCheck("write-in-readonly")],
+    }
+}
+
+impl LinterRule for NoWriteInStableFunction {
+    type Options = ();
+
+    const SCOPE: RuleScope = RuleScope::PlpgsqlFunction;
+
+    fn run(ctx: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic> {
+        let NodeEnum::CreateFunctionStmt(create) = ctx.stmt() else {
+            return Vec::new();
+        };
+        // Procedures and `DO` blocks are volatile.
+        let Some(volatility) = (match create.option_value("volatility") {
+            Some("stable") => Some("STABLE"),
+            Some("immutable") => Some("IMMUTABLE"),
+            _ => None,
+        }) else {
+            return Vec::new();
+        };
+        let Some(plpgsql) = ctx.plpgsql() else {
+            return Vec::new();
+        };
+        let queries = plpgsql.queries();
+        let mut diagnostics = Vec::new();
+        for (index, query) in queries.iter().enumerate() {
+            let what = match query {
+                None => continue,
+                Some(NodeEnum::InsertStmt(_)) => "INSERT",
+                Some(NodeEnum::UpdateStmt(_)) => "UPDATE",
+                Some(NodeEnum::DeleteStmt(_)) => "DELETE",
+                Some(NodeEnum::MergeStmt(_)) => "MERGE",
+                Some(NodeEnum::SelectStmt(select)) => {
+                    if Self::has_data_modifying_cte(select) {
+                        "A SELECT with a data-modifying WITH"
+                    } else if Self::locks_rows(select) {
+                        "A SELECT that locks rows"
+                    } else {
+                        continue;
+                    }
+                }
+                // Postgres treats every statement that isn't a query as one that writes.
+                Some(_) => "A statement that isn't a query",
+            };
+            diagnostics.push(
+                LinterDiagnostic::new(
+                    rule_category!(),
+                    plpgsql.statement_range(index),
+                    markup! { {what}" can't run in a function declared "{volatility}"." },
+                )
+                .detail(
+                    None,
+                    "PL/pgSQL runs the statements of a STABLE or IMMUTABLE function read-only, and fails when it runs one that writes.",
+                )
+                .note("Declare the function VOLATILE, or move the statement out of it."),
+            );
+        }
+        diagnostics
+    }
+}
+
+impl NoWriteInStableFunction {
+    /// Whether a CTE of the `SELECT` is an `INSERT`, `UPDATE`, `DELETE` or `MERGE`.
+    fn has_data_modifying_cte(select: &SelectStmt) -> bool {
+        select
+            .with_clause
+            .iter()
+            .flat_map(|with| &with.ctes)
+            .any(|cte| {
+                let Some(NodeEnum::CommonTableExpr(cte)) = &cte.node else {
+                    return false;
+                };
+                matches!(
+                    cte.ctequery
+                        .as_deref()
+                        .and_then(|query| query.node.as_ref()),
+                    Some(
+                        NodeEnum::InsertStmt(_)
+                            | NodeEnum::UpdateStmt(_)
+                            | NodeEnum::DeleteStmt(_)
+                            | NodeEnum::MergeStmt(_)
+                    )
+                )
+            })
+    }
+
+    /// Whether the `SELECT` certainly locks rows: it has `FOR UPDATE` or `FOR SHARE` without `OF`,
+    /// which locks the tables and views of its `FROM` and skips its other items, like functions
+    /// and CTEs ([`transformLockingClause`]), and a table or view in its `FROM` that isn't one of
+    /// its CTEs.
+    ///
+    /// [`transformLockingClause`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L3467
+    fn locks_rows(select: &SelectStmt) -> bool {
+        let locks_all = select.locking_clause.iter().any(|clause| {
+            matches!(&clause.node, Some(NodeEnum::LockingClause(clause)) if clause.locked_rels.is_empty())
+        });
+        if !locks_all {
+            return false;
+        }
+        let ctes: Vec<&str> = select
+            .with_clause
+            .iter()
+            .flat_map(|with| &with.ctes)
+            .filter_map(|cte| match &cte.node {
+                Some(NodeEnum::CommonTableExpr(cte)) => Some(cte.ctename.as_str()),
+                _ => None,
+            })
+            .collect();
+        // The tables of `FROM` and those that a join joins directly, like each table of
+        // `a JOIN b JOIN c`. Tables nested deeper are left out, which only reports less.
+        select
+            .from_clause
+            .iter()
+            .flat_map(|item| match &item.node {
+                Some(NodeEnum::JoinExpr(join)) => [join.larg.as_deref(), join.rarg.as_deref()],
+                _ => [Some(item), None],
+            })
+            .flatten()
+            .any(|item| {
+                matches!(&item.node, Some(NodeEnum::RangeVar(relation))
+                    if !relation.schemaname.is_empty() || !ctes.contains(&relation.relname.as_str()))
+            })
+    }
+}

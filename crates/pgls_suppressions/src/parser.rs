@@ -60,6 +60,7 @@ impl<'a> SuppressionsParser<'a> {
             range_suppressions: parser.range_suppressions,
             diagnostics: parser.diagnostics,
             statements: Vec::new(),
+            plpgsql_check_scopes: Vec::new(),
         }
     }
 
