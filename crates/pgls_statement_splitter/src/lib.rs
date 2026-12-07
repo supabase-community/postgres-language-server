@@ -866,6 +866,24 @@ END;";
         }
     }
 
+    /// A keyword that is an expression on its own, like `null` or `current_user`, is an operand
+    /// too, so a `case` after it is a column label. It took the statements after it up to the
+    /// next `end`, across `;`. Found by the grammar's rule-pair sentences.
+    #[test]
+    fn case_as_a_bare_label_after_a_keyword_operand() {
+        for (first, next) in [
+            ("select null case", "select 1"),
+            ("select null case;", "select a from t;"),
+            ("select true case", "update t set a = 1"),
+            ("select false case;", "select 1;"),
+            ("select current_date case", "select 1"),
+            ("select current_user case;", "select 1;"),
+            ("select localtimestamp case", "select 1"),
+        ] {
+            Tester::from(format!("{first}\n{next}").as_str()).expect_statements(vec![first, next]);
+        }
+    }
+
     #[test]
     fn nested_case() {
         Tester::from(
