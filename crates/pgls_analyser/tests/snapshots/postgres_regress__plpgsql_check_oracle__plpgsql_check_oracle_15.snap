@@ -34,12 +34,12 @@ noUnassignedRecord (record-not-assigned): 0, 10, 0
 noUndefinedExecuteParameters (execute-missing-param): 0, 0, 0
 noUnreachableCode (unreachable-code): 0, 0, 1
 noUnreadParameters (never-read-parameter): 0, 0, 0
-noUnreadVariables (never-read-variable): 15, 6, 0
+noUnreadVariables (never-read-variable): 16, 5, 0
 noUnsafeDynamicSql (sql-injection): 13, 3, 0
 noUnusedExecuteParameters (execute-unused-using): 0, 0, 0
 noUnusedFormatArguments (format-unused-args): 0, 0, 0
 noUnusedParameters (unused-parameter): 17, 4, 0
-noUnusedVariables (unused-variable): 17, 8, 0
+noUnusedVariables (unused-variable): 18, 7, 0
 noWriteInStableFunction (write-in-readonly): 0, 0, 0
 plpgsqlReturnTypeMismatch (return-composite-mismatch, return-query-structure, return-next-type): 5, 5, 0
 plpgsqlTypeMismatch (foreach-not-array): 0, 0, 1
@@ -179,7 +179,6 @@ plancache.sql:66 unknownRelation: relation "t1" does not exist
 plancache.sql:67 unknownRelation: relation "t1" does not exist
 plancache.sql:83 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
 plancache.sql:152 unknownRelation: relation "vv" does not exist
-plpgsql.sql:213 noUnreadVariables: never read variable "pfrec"
 plpgsql.sql:278 requireReturn: control reached end of function without RETURN
 plpgsql.sql:283 unknownFunction: function tg_hub_adjustslots(character, integer, integer) does not exist
 plpgsql.sql:290 unknownFunction: function tg_hub_adjustslots(character, integer, integer) does not exist
@@ -203,7 +202,6 @@ plpgsql.sql:1044 unknownFunction: function wslot_slotlink_view(character) does n
 plpgsql.sql:1046 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
 plpgsql.sql:1082 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
 plpgsql.sql:1132 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
-plpgsql.sql:1516 noUnusedVariables: unused variable "i"
 plpgsql.sql:1880 noUnreadVariables: never read variable "x"
 plpgsql.sql:1882 noRefcursorName: obsolete setting of refcursor or cursor variable
 plpgsql.sql:1884 noUnassignedRecord: record "x" is not assigned yet

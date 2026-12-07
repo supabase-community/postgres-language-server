@@ -172,11 +172,11 @@ impl PLpgSqlFunction {
     }
 
     /// The variables and records that the body declares, as indices into [`Self::datums`]: those
-    /// of its `DECLARE` sections, and the record of a `FOR` loop over a cursor. Not those that
-    /// PL/pgSQL declares itself, which are on line 0 or have no name: the parameters, `FOUND`,
-    /// the variables of triggers, the rows of `INTO a, b` and of `OUT` parameters, the variable
-    /// of a `CASE` and the `SQLSTATE` and `SQLERRM` of an exception handler. Nor the variable of
-    /// an integer `FOR` loop and the arguments of a cursor, which the loop and `OPEN` assign.
+    /// of its `DECLARE` sections. Not those that PL/pgSQL declares itself, which are on line 0 or
+    /// have no name: the parameters, `FOUND`, the variables of triggers, the rows of `INTO a, b`
+    /// and of `OUT` parameters, the variable of a `CASE` and the `SQLSTATE` and `SQLERRM` of an
+    /// exception handler. Nor the variable of an integer `FOR` loop, the record of a `FOR` loop
+    /// over a cursor and the arguments of a cursor, which the loop and `OPEN` declare and assign.
     ///
     /// Cost: O(statements + datums).
     pub fn declared_variables(&self) -> Vec<usize> {
@@ -194,6 +194,7 @@ impl PLpgSqlFunction {
         for stmt in self.statements() {
             match &stmt.node {
                 Some(Node::StmtFori(stmt)) => mark(stmt.var_dno),
+                Some(Node::StmtForc(stmt)) => mark(stmt.var_dno),
                 Some(Node::StmtCase(stmt)) => mark(stmt.t_varno),
                 Some(Node::StmtBlock(block)) => {
                     if let Some(exceptions) = &block.exceptions {

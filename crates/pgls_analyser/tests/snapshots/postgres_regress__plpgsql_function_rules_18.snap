@@ -57,11 +57,13 @@ join_hash.sql:49 noImplicitAssignmentCast: original := hash_node->>'Original Has
 join_hash.sql:50 noImplicitAssignmentCast: final := hash_node->>'Hash Batches';
 join_hash.sql:46 noUnsafeDynamicSql: query
 matview.sql:240 noConstantExecute: 'DROP INDEX IF EXISTS mvtest_mvschema.mvtest_drop_idx'
+numerology.sql:83 noUnusedVariables: i
 numerology.sql:85 noShadowedVariables: i
 object_address.sql:36 requireReturn: BEGIN
   an empty trigger function that the test attaches to list the trigger's address, and never fires
 plancache.sql:84 noQueryInExpression: f1 from v1
 plpgsql.sql:164 noQueryInExpression: count(*) = 0 from Room where roomno = new.roomno
+plpgsql.sql:213 noUnreadVariables: pfrec
 plpgsql.sql:252 noUnreadVariables: sysrec
 plpgsql.sql:280 noUnreadVariables: dummy
 plpgsql.sql:279 noUnusedVariables: hname
@@ -79,6 +81,7 @@ plpgsql.sql:1078 noQueryInExpression: retval := retval || slotno::text from HSlo
 plpgsql.sql:1134 preferLowerVolatility: language
 plpgsql.sql:1498 preferLowerVolatility: language
 plpgsql.sql:1510 preferLowerVolatility: language
+plpgsql.sql:1516 noUnusedVariables: i
 plpgsql.sql:1522 preferLowerVolatility: language
 plpgsql.sql:1518 noShadowedVariables: i
 plpgsql.sql:1540 preferLowerVolatility: language
@@ -171,8 +174,6 @@ plpgsql.sql:2932 noRefcursorName: c := 'c'
 plpgsql.sql:2933 noRefcursorName: c2 := 'c2'
 plpgsql.sql:2948 noRefcursorName: c2 := 'special_name'
 plpgsql.sql:2989 noRefcursorName: 'fooled_ya'
-plpgsql.sql:3014 noUnreadVariables: r1
-plpgsql.sql:3017 noUnreadVariables: r2
 plpgsql.sql:3015 noShadowedVariables: c1
 plpgsql.sql:3042 noConstantExecute: 'select * from (values(10),(20)) f'
 plpgsql.sql:3060 noConstantExecute: 'select * from tabwithcols'

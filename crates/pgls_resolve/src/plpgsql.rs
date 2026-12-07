@@ -168,12 +168,23 @@ pub struct PlpgsqlNames {
     blocks: Vec<Block>,
     /// The names that `ALIAS FOR` declarations give to variables, which libpg_query's tree
     /// doesn't keep. `None` without the body's text, so that any name may be one.
-    aliases: Option<Vec<String>>,
+    aliases: Option<Vec<PlpgsqlAlias>>,
     /// What the body's `#variable_conflict` option sets, if it has one. Otherwise the
     /// `plpgsql.variable_conflict` setting applies.
     pub variable_conflict: Option<VariableConflict>,
     /// Whether the function is a trigger function for `INSERT`, `UPDATE` and `DELETE`.
     pub dml_trigger: bool,
+}
+
+/// A `name ALIAS FOR target` declaration ([`decl_aliasitem`]).
+///
+/// [`decl_aliasitem`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L618
+#[derive(Debug, PartialEq, Eq)]
+struct PlpgsqlAlias {
+    name: String,
+    /// The last name of the target, like `x` of `outer.x`, or a parameter `$n`. `None` if the
+    /// declaration has no target.
+    target: Option<String>,
 }
 
 /// The names of a PL/pgSQL function and the scope of each of its expressions, see
@@ -453,7 +464,25 @@ impl PlpgsqlScope {
         self.names
             .aliases
             .as_ref()
-            .is_none_or(|aliases| aliases.iter().any(|alias| alias == name))
+            .is_none_or(|aliases| aliases.iter().any(|alias| alias.name == name))
+    }
+
+    /// The name that the alias `name` stands for, like `x` of `a ALIAS FOR outer.x`, or `$1`,
+    /// following an alias of an alias. `None` if `name` may be an alias of a name that isn't
+    /// known, or isn't one. The target may be any variable of that name in scope at the alias.
+    pub(crate) fn alias_target<'s>(&'s self, name: &'s str) -> Option<&'s str> {
+        let aliases = self.names.aliases.as_ref()?;
+        let mut name = name;
+        // Each step follows one alias, so more steps than aliases is a cycle.
+        for _ in 0..=aliases.len() {
+            let alias = aliases.iter().find(|alias| alias.name == name)?;
+            let target = alias.target.as_deref()?;
+            if !aliases.iter().any(|alias| alias.name == target) {
+                return Some(target);
+            }
+            name = target;
+        }
+        None
     }
 
     pub(crate) fn variable(&self, index: usize) -> Option<&PlpgsqlVariable> {
@@ -1034,14 +1063,31 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
     /// declare ([`decl_aliasitem`]).
     ///
     /// [`decl_aliasitem`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L618
-    fn aliases(split: &PlpgsqlSplit, body: &str) -> Vec<String> {
+    fn aliases(split: &PlpgsqlSplit, body: &str) -> Vec<PlpgsqlAlias> {
         split
             .declarations
             .iter()
             .filter(|declaration| declaration.kind == PlpgsqlDeclarationKind::Alias)
             .filter_map(|declaration| {
                 let name = body.get(std::ops::Range::<usize>::from(declaration.name))?;
-                Some(Identifier::new(name).name())
+                // The last token of the target is its last name or the parameter.
+                let target = declaration.alias_for.and_then(|target| {
+                    let tokens = split.tokens.get(split.token_index(target.start())..)?;
+                    let last = tokens
+                        .iter()
+                        .take_while(|token| token.range.end() <= target.end())
+                        .last()?;
+                    let text = body.get(std::ops::Range::<usize>::from(last.range))?;
+                    if last.is_word() {
+                        Some(Identifier::new(text).name())
+                    } else {
+                        text.starts_with('$').then(|| text.to_owned())
+                    }
+                });
+                Some(PlpgsqlAlias {
+                    name: Identifier::new(name).name(),
+                    target,
+                })
             })
             .collect()
     }
