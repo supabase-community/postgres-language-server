@@ -102,6 +102,8 @@ pub type InsertColumnMismatch =
     <lint::typecheck::insert_column_mismatch::InsertColumnMismatch as crate::LinterRule>::Options;
 pub type InvalidCast = <lint::typecheck::invalid_cast::InvalidCast as crate::LinterRule>::Options;
 pub type InvalidDropTypeSignature = < lint :: correctness :: invalid_drop_type_signature :: InvalidDropTypeSignature as crate :: LinterRule > :: Options ;
+pub type InvalidFormatString =
+    <lint::correctness::invalid_format_string::InvalidFormatString as crate::LinterRule>::Options;
 pub type InvalidMerge =
     <lint::typecheck::invalid_merge::InvalidMerge as crate::LinterRule>::Options;
 pub type InvalidSelectInto =
@@ -111,14 +113,38 @@ pub type LockTimeoutWarning =
 pub type MissingFromClauseEntry = < lint :: typecheck :: missing_from_clause_entry :: MissingFromClauseEntry as crate :: LinterRule > :: Options ;
 pub type MultipleAlterTable =
     <lint::safety::multiple_alter_table::MultipleAlterTable as crate::LinterRule>::Options;
+pub type NoConstantAssignment =
+    <lint::typecheck::no_constant_assignment::NoConstantAssignment as crate::LinterRule>::Options;
+pub type NoCopyClientInFunction = < lint :: correctness :: no_copy_client_in_function :: NoCopyClientInFunction as crate :: LinterRule > :: Options ;
+pub type NoIntoWithoutReturning = < lint :: correctness :: no_into_without_returning :: NoIntoWithoutReturning as crate :: LinterRule > :: Options ;
+pub type NoLabeledExpression =
+    <lint::correctness::no_labeled_expression::NoLabeledExpression as crate::LinterRule>::Options;
+pub type NoMultiColumnExpression = < lint :: correctness :: no_multi_column_expression :: NoMultiColumnExpression as crate :: LinterRule > :: Options ;
+pub type NoQueryInExpression =
+    <lint::correctness::no_query_in_expression::NoQueryInExpression as crate::LinterRule>::Options;
+pub type NoRefcursorName =
+    <lint::style::no_refcursor_name::NoRefcursorName as crate::LinterRule>::Options;
+pub type NoReraiseOutsideHandler = < lint :: correctness :: no_reraise_outside_handler :: NoReraiseOutsideHandler as crate :: LinterRule > :: Options ;
+pub type NoReservedKeywordNames =
+    <lint::style::no_reserved_keyword_names::NoReservedKeywordNames as crate::LinterRule>::Options;
+pub type NoShadowedParameters =
+    <lint::style::no_shadowed_parameters::NoShadowedParameters as crate::LinterRule>::Options;
+pub type NoShadowedVariables =
+    <lint::style::no_shadowed_variables::NoShadowedVariables as crate::LinterRule>::Options;
+pub type NoStackedDiagnosticsOutsideHandler = < lint :: correctness :: no_stacked_diagnostics_outside_handler :: NoStackedDiagnosticsOutsideHandler as crate :: LinterRule > :: Options ;
+pub type NoTransactionControlInFunction = < lint :: correctness :: no_transaction_control_in_function :: NoTransactionControlInFunction as crate :: LinterRule > :: Options ;
 pub type NoUnreachableCode =
     <lint::correctness::no_unreachable_code::NoUnreachableCode as crate::LinterRule>::Options;
 pub type NoUnreadVariables =
     <lint::correctness::no_unread_variables::NoUnreadVariables as crate::LinterRule>::Options;
+pub type NoUnusedFormatArguments = < lint :: correctness :: no_unused_format_arguments :: NoUnusedFormatArguments as crate :: LinterRule > :: Options ;
 pub type NoUnusedVariables =
     <lint::correctness::no_unused_variables::NoUnusedVariables as crate::LinterRule>::Options;
+pub type NoWriteInStableFunction = < lint :: correctness :: no_write_in_stable_function :: NoWriteInStableFunction as crate :: LinterRule > :: Options ;
 pub type OperatorTypeMismatch =
     <lint::typecheck::operator_type_mismatch::OperatorTypeMismatch as crate::LinterRule>::Options;
+pub type PreferAssignment =
+    <lint::performance::prefer_assignment::PreferAssignment as crate::LinterRule>::Options;
 pub type PreferBigInt = <lint::style::prefer_big_int::PreferBigInt as crate::LinterRule>::Options;
 pub type PreferIdentity =
     <lint::style::prefer_identity::PreferIdentity as crate::LinterRule>::Options;
@@ -150,6 +176,10 @@ pub type RequireOperatorSchema =
     <lint::style::require_operator_schema::RequireOperatorSchema as crate::LinterRule>::Options;
 pub type RequireRelationSchema =
     <lint::style::require_relation_schema::RequireRelationSchema as crate::LinterRule>::Options;
+pub type RequireReturn =
+    <lint::correctness::require_return::RequireReturn as crate::LinterRule>::Options;
+pub type RequireSelectInto =
+    <lint::correctness::require_select_into::RequireSelectInto as crate::LinterRule>::Options;
 pub type RequireSeparateConstraintValidation = < lint :: safety :: require_separate_constraint_validation :: RequireSeparateConstraintValidation as crate :: LinterRule > :: Options ;
 pub type RequireStatementTimeout = < lint :: safety :: require_statement_timeout :: RequireStatementTimeout as crate :: LinterRule > :: Options ;
 pub type RequireTableSchema =

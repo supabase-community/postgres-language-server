@@ -1,0 +1,43 @@
+---
+source: crates/pgls_hover/tests/plpgsql_hover_tests.rs
+expression: "FunctionHover :: new(&at(\"perform total\", 0, \"perform to\".len())).snapshot()"
+---
+# Input
+```sql
+create function totals(customer int, out c text) language plpgsql as $$
+declare
+  total int4 := 0;
+  label constant text := 'x';
+  r record;
+  c1 cursor (p int) for select p;
+  c2 refcursor;
+begin
+  for i in 1..customer loop
+    total := total + i;
+  end loop;
+  <<totals_block>>
+  declare
+    total numeric := 1;
+  begin
+    perform to↑tal, totals_block.total;
+  end;
+  for item in c1(1) loop
+    perform item;
+  end loop;
+  if found then
+    c := label;
+  end if;
+end $$
+```
+
+# Hover Results
+**`total`**  
+```plain  
+numeric - variable
+  
+```  
+---    
+```plain  
+Declared on line 14 of function totals
+  
+```
