@@ -789,6 +789,17 @@ impl Catalog {
             .and_then(|b| b.snapshot().version.version_num)
     }
 
+    /// The database's `plpgsql.variable_conflict` setting, as the snapshot read it. `None` without
+    /// a database snapshot, or if it didn't read the setting.
+    pub fn plpgsql_variable_conflict(&self) -> Option<&str> {
+        self.base
+            .as_ref()?
+            .snapshot()
+            .version
+            .plpgsql_variable_conflict
+            .as_deref()
+    }
+
     /// The identity of the builtin type `pg_catalog.<name>`, if it is known.
     pub fn builtin_type(&self, name: &str) -> Option<TypeId> {
         self.type_(Some("pg_catalog"), name, &[]).found()?.id

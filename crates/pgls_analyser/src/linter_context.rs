@@ -359,7 +359,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     /// Cost: one walk over the statements and a scan of the body, once.
     pub fn expressions(&self) -> &[(&'a PLpgSqlExpr, FunctionContext)] {
         self.expressions.get_or_init(|| {
-            FunctionContext::plpgsql(&self.stmt.root, self.function).unwrap_or_default()
+            FunctionContext::plpgsql(&self.stmt.root, self.function, &[]).unwrap_or_default()
         })
     }
 }

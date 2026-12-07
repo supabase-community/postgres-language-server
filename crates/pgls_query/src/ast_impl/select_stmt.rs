@@ -1,5 +1,5 @@
 use crate::NodeEnum;
-use crate::protobuf::{IntoClause, ResTarget, SelectStmt, SetOperation, a_const};
+use crate::protobuf::{IntoClause, Node, ResTarget, SelectStmt, SetOperation, a_const};
 
 /// How many arms of a chain of set operations, like `select 1 union select 2 union ...`, are
 /// followed to the left-most select. Postgres transforms the chain recursively, and fails with
@@ -100,6 +100,36 @@ impl SelectStmt {
                 _ => false,
             })
             .count()
+    }
+
+    /// The values of a `SELECT` that has nothing but a select list without names, like the
+    /// `SELECT x > 0` that Postgres parses a PL/pgSQL expression as. `None` for any other
+    /// `SELECT`.
+    pub fn select_list_values(&self) -> Option<Vec<&Node>> {
+        let only_a_select_list = self.op() == SetOperation::SetopNone
+            && self.distinct_clause.is_empty()
+            && self.into_clause.is_none()
+            && self.from_clause.is_empty()
+            && self.where_clause.is_none()
+            && self.group_clause.is_empty()
+            && self.having_clause.is_none()
+            && self.window_clause.is_empty()
+            && self.values_lists.is_empty()
+            && self.sort_clause.is_empty()
+            && self.limit_offset.is_none()
+            && self.limit_count.is_none()
+            && self.locking_clause.is_empty()
+            && self.with_clause.is_none();
+        if !only_a_select_list {
+            return None;
+        }
+        self.target_list
+            .iter()
+            .map(|target| match target.node.as_ref()? {
+                NodeEnum::ResTarget(target) if target.name.is_empty() => target.val.as_deref(),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Whether the query is a pragma of the plpgsql_check extension in a PL/pgSQL body: its first
