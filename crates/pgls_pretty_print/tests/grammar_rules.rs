@@ -7,8 +7,9 @@
 //! is a value in a place, like a qualified table in `COMMENT ON CONSTRAINT c ON s.t`, which no
 //! regression statement has (#1582).
 //!
-//! A sentence of the grammar that Postgres doesn't parse as one statement is skipped: the
-//! precedences and the actions of `gram.y` reject some. Takes about a second in debug for the
+//! A sentence of the grammar that Postgres doesn't parse as one statement in any of the spellings
+//! `LrParser::rule_sentences` tries is skipped: the precedences and the actions of `gram.y` reject
+//! some. Takes about a second in debug for the
 //! rules and two for the pairs.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -88,12 +89,21 @@ const KNOWN_FAILURES: &[(&str, &str)] = &[
         "b_expr: b_expr IS NOT DOCUMENT_P at 0 of b_expr: b_expr IS NOT DOCUMENT_P",
         "IS DOCUMENT's operand, fixed by #1599",
     ),
+    (
+        "OptPartitionSpec: PartitionSpec at 7 of CreateStmt: CREATE OptTemp TABLE qualified_name OF any_name OptTypedTableElementList OptPartitionSpec table_access_method_clause OptWith OnCommitOption OptTableSpace",
+        "PARTITION BY of a typed table, fixed by #1643",
+    ),
+    (
+        "OptPartitionSpec: PartitionSpec at 10 of CreateStmt: CREATE OptTemp TABLE IF_P NOT EXISTS qualified_name OF any_name OptTypedTableElementList OptPartitionSpec table_access_method_clause OptWith OnCommitOption OptTableSpace",
+        "PARTITION BY of a typed table, fixed by #1643",
+    ),
 ];
 
 /// The least share of the sentences, in percent, that Postgres parses as one statement. About
-/// 97% of the rules' and 90% of the pairs' do, the others being rejected by an action of `gram.y`;
-/// fewer means the sentences or their terminals went wrong, and the test checks little.
-const PARSED_PERCENT_MIN: usize = 85;
+/// 99% of the rules' and 93% of the pairs' do, the others being rejected by the precedences or an
+/// action of `gram.y`; fewer means the sentences or their terminals went wrong, and the test
+/// checks little.
+const PARSED_PERCENT_MIN: usize = 90;
 
 #[test]
 fn a_sentence_of_every_rule_round_trips() {
