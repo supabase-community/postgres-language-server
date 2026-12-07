@@ -572,7 +572,10 @@ mod tests {
         ] {
             let error = crate::parse_plpgsql(sql).unwrap_err();
             // The error of the function as written.
-            assert!(error.is_false_positive_without_catalog(), "{sql}: {error}");
+            assert!(
+                error.is_false_positive_without_catalog(sql),
+                "{sql}: {error}"
+            );
         }
     }
 }

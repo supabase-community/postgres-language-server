@@ -114,6 +114,88 @@ async fn client_disconnecting_mid_request_does_not_panic() -> Result<()> {
     Ok(())
 }
 
+/// The `pgls/*` methods that write files don't write the file of a document that the client has
+/// open, which only the session's steps write, and write it again once the document is closed.
+#[tokio::test]
+async fn workspace_methods_dont_write_open_documents() -> Result<()> {
+    use pgls_fs::PgLSPath;
+    use pgls_workspace::workspace::{
+        ChangeFileParams, CloseFileParams, GetFileContentParams, OpenFileParams, OpenFileResult,
+        ProjectKey,
+    };
+
+    let factory = ServerFactory::default();
+    let (service, client) = factory
+        .create_with_fs(None, DynRef::Owned(Box::new(MemoryFileSystem::default())))
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    server.initialize().await?;
+    server.initialized().await?;
+    server.open_document("select 1;").await?;
+
+    let project_key = ProjectKey::default();
+    let path = PgLSPath::new(Server::uri("document.sql").to_file_path().unwrap());
+    let open = OpenFileParams {
+        project_key,
+        path: path.clone(),
+        content: "select 2;".into(),
+        version: 7,
+    };
+    let change = ChangeFileParams {
+        project_key,
+        path: path.clone(),
+        version: 7,
+        content: "select 2;".into(),
+    };
+    let close = CloseFileParams {
+        project_key,
+        path: path.clone(),
+    };
+    let content = GetFileContentParams {
+        project_key,
+        path: path.clone(),
+        generation: None,
+    };
+    let refused = |response: Option<Response>| {
+        let error = response.and_then(|response| response.into_parts().1.err());
+        error.is_some_and(|error| error.message.contains("is protected"))
+    };
+
+    let opened = server.send_request("pgls/open_file", "open", &open).await?;
+    assert!(refused(opened.await?));
+    let changed = server
+        .send_request("pgls/change_file", "change", &change)
+        .await?;
+    assert!(refused(changed.await?));
+    let closed = server
+        .send_request("pgls/close_file", "close", &close)
+        .await?;
+    assert!(refused(closed.await?));
+    let text: Option<String> = server
+        .request("pgls/get_file_content", "content", &content)
+        .await?;
+    assert_eq!(text.as_deref(), Some("select 1;"));
+
+    server.close_document().await?;
+    server
+        .request::<_, OpenFileResult>("pgls/open_file", "reopen", &open)
+        .await?;
+    let text: Option<String> = server
+        .request("pgls/get_file_content", "reopened", &content)
+        .await?;
+    assert_eq!(text.as_deref(), Some("select 2;"));
+    server
+        .request::<_, ()>("pgls/close_file", "reclose", &close)
+        .await?;
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
 #[pgls_test_utils::db_test]
 async fn test_database_connection(test_db: PgPool) -> Result<()> {
     let factory = ServerFactory::default();

@@ -74,10 +74,10 @@ use crate::{
 };
 
 use super::{
-    FindProjectParams, GetFileContentParams, InvalidateSchemaCacheParams, IsPathIgnoredParams,
-    OpenFileParams, ProjectKey, RegisterProjectFolderParams, ServerInfo,
-    UnregisterProjectFolderParams, UpdateNestedSettingsParams, UpdateNestedSettingsResult,
-    UpdateSettingsParams, Workspace,
+    ChangeFileResult, FindProjectParams, GetFileContentParams, InvalidateSchemaCacheParams,
+    IsPathIgnoredParams, OpenFileParams, OpenFileResult, ProjectKey, RegisterProjectFolderParams,
+    ServerInfo, UnregisterProjectFolderParams, UpdateNestedSettingsParams,
+    UpdateNestedSettingsResult, UpdateSettingsParams, Workspace,
 };
 
 pub use statement_identifier::StatementId;
@@ -101,6 +101,8 @@ mod database;
 pub(crate) use database::DatabasePools;
 pub(crate) mod document;
 mod document_cache;
+#[cfg(all(test, feature = "db"))]
+mod explore;
 mod formatting;
 #[cfg(feature = "db")]
 mod pgpass;
@@ -145,6 +147,11 @@ pub struct WorkspaceServer {
     #[cfg(feature = "db")]
     started: Instant,
 
+    /// The time a test set, which [`WorkspaceServer::now`] reads instead of the clock's, see
+    /// [`WorkspaceServer::with_clock`].
+    #[cfg(all(feature = "db", feature = "testing"))]
+    clock: Option<Clock>,
+
     /// The statements that are being executed, to cancel them
     #[cfg(feature = "db")]
     running_statements: RunningStatements,
@@ -153,6 +160,25 @@ pub struct WorkspaceServer {
     /// checkpoints.
     #[cfg(test)]
     walked_statements: std::sync::atomic::AtomicUsize,
+}
+
+/// The time of a [`WorkspaceServer::with_clock`], shared with the test that advances it.
+#[cfg(all(feature = "db", feature = "testing"))]
+#[derive(Clone, Debug, Default)]
+pub struct Clock(Arc<Mutex<Duration>>);
+
+#[cfg(all(feature = "db", feature = "testing"))]
+impl Clock {
+    /// The time since the workspace started.
+    pub fn now(&self) -> Duration {
+        *self.0.lock()
+    }
+
+    /// Lets `duration` pass.
+    pub fn advance(&self, duration: Duration) {
+        let mut now = self.0.lock();
+        *now = now.saturating_add(duration);
+    }
 }
 
 /// The `Workspace` object is long-lived, so we want it to be able to cross
@@ -188,9 +214,22 @@ impl WorkspaceServer {
             document_caches: CacheBudget::new(DOCUMENT_CACHE_ENTRIES_MAX),
             database: Database::default(),
             started: Instant::now(),
+            #[cfg(feature = "testing")]
+            clock: None,
             running_statements: RunningStatements::default(),
             #[cfg(test)]
             walked_statements: Default::default(),
+        }
+    }
+
+    /// Create a new [Workspace] like [`Self::with_backoff`], whose time is that of `clock`: it
+    /// only passes when the test advances it, so that backoffs and idle deadlines pass without
+    /// waiting, at the times the test chooses.
+    #[cfg(all(feature = "db", feature = "testing"))]
+    pub fn with_clock(backoff: BackoffDurations, clock: Clock) -> Self {
+        Self {
+            clock: Some(clock),
+            ..Self::with_backoff(backoff)
         }
     }
 
@@ -211,6 +250,10 @@ impl WorkspaceServer {
     /// takes it as an argument.
     #[cfg(feature = "db")]
     fn now(&self) -> Duration {
+        #[cfg(feature = "testing")]
+        if let Some(clock) = &self.clock {
+            return clock.now();
+        }
         self.started.elapsed()
     }
 
@@ -233,6 +276,7 @@ impl WorkspaceServer {
     }
 
     /// The open document at `path`. The lock is only held to look it up.
+    #[cfg(test)]
     fn document(&self, path: &PgLSPath) -> Result<Arc<Document>, WorkspaceError> {
         self.state
             .lock()
@@ -1052,8 +1096,8 @@ impl Workspace for WorkspaceServer {
     /// Add a new file to the workspace
     #[ignored_path(project=params.project_key, path=&params.path)]
     #[tracing::instrument(level = "info", skip_all, fields(path = params.path.as_path().as_os_str().to_str()), err)]
-    fn open_file(&self, params: OpenFileParams) -> Result<(), WorkspaceError> {
-        let replaced = self.state.lock().open(
+    fn open_file(&self, params: OpenFileParams) -> Result<OpenFileResult, WorkspaceError> {
+        let (generation, replaced) = self.state.lock().open(
             params.project_key,
             params.path.clone(),
             params.content,
@@ -1062,7 +1106,9 @@ impl Workspace for WorkspaceServer {
         self.document_caches.remove(&params.path);
         drop(replaced);
 
-        Ok(())
+        Ok(OpenFileResult {
+            generation: Some(generation),
+        })
     }
 
     /// Remove a file from the workspace
@@ -1085,8 +1131,11 @@ impl Workspace for WorkspaceServer {
         version = params.version
     ), err)]
     #[ignored_path(project=params.project_key, path=&params.path)]
-    fn change_file(&self, params: super::ChangeFileParams) -> Result<(), WorkspaceError> {
-        let stale = self.state.lock().change(
+    fn change_file(
+        &self,
+        params: super::ChangeFileParams,
+    ) -> Result<ChangeFileResult, WorkspaceError> {
+        let (generation, stale) = self.state.lock().change(
             params.project_key,
             &params.path,
             params.content,
@@ -1096,7 +1145,9 @@ impl Workspace for WorkspaceServer {
             stale.drop_in_background();
         }
 
-        Ok(())
+        Ok(ChangeFileResult {
+            generation: Some(generation),
+        })
     }
 
     fn server_info(&self) -> Option<&ServerInfo> {
@@ -1105,7 +1156,8 @@ impl Workspace for WorkspaceServer {
 
     #[ignored_path(project=params.project_key, path=&params.path)]
     fn get_file_content(&self, params: GetFileContentParams) -> Result<String, WorkspaceError> {
-        let document = self.document(&params.path)?;
+        let snapshot = self.state.lock().snapshot(&params.path);
+        let document = snapshot.document(params.generation)?;
         Ok(document.get_document_content().to_string())
     }
 
@@ -1120,7 +1172,7 @@ impl Workspace for WorkspaceServer {
     ) -> Result<CodeActionsResult, WorkspaceError> {
         let now = self.now();
         let snapshot = self.snapshot(params.project_key, &params.path);
-        let document = snapshot.document()?;
+        let document = snapshot.document(params.generation)?;
         let doc: &Document = document;
 
         let settings = snapshot.settings_for(params.project_key, params.path.as_path());
@@ -1202,7 +1254,7 @@ impl Workspace for WorkspaceServer {
     fn fix_file(&self, params: FixFileParams) -> Result<FixFileResult, WorkspaceError> {
         let now = self.now();
         let snapshot = self.snapshot(params.project_key, &params.path);
-        let document = snapshot.document()?;
+        let document = snapshot.document(params.generation)?;
         let code = document.get_document_content().to_string();
 
         let Some(settings) = snapshot.settings_for(params.project_key, params.path.as_path())
@@ -1240,7 +1292,7 @@ impl Workspace for WorkspaceServer {
     ) -> Result<ExecuteStatementResult, WorkspaceError> {
         let now = self.now();
         let snapshot = self.snapshot(params.project_key, &params.path);
-        let document = snapshot.document()?;
+        let document = snapshot.document(None)?;
         let doc: &Document = document;
 
         let stmt = doc.statement(&params.statement_id).map(|stmt| {
@@ -1415,7 +1467,7 @@ impl Workspace for WorkspaceServer {
             }
         };
 
-        let doc: &Document = snapshot.document()?;
+        let doc: &Document = snapshot.document(None)?;
 
         /*
          * The statements in the document might already have associated diagnostics,
@@ -1707,7 +1759,7 @@ impl Workspace for WorkspaceServer {
             return Ok(PullFormattingResult::default());
         }
 
-        let doc: &Document = snapshot.document()?;
+        let doc: &Document = snapshot.document(params.generation)?;
 
         let should_stop = self.should_stop(&params.path, doc);
         let result = formatting::format_document(
@@ -1775,10 +1827,23 @@ impl Workspace for WorkspaceServer {
                 .collect()
         });
 
+        // The earliest end of the backoffs of the databases that can't be used.
+        let mut retry_after: Option<Duration> = None;
         for ((db, folders), result) in connections.iter().zip(results) {
             match result {
                 None | Some(Ok(())) => {}
                 Some(Err(err @ WorkspaceError::DatabaseConnectionError(_))) => {
+                    // A check that failed just now started the backoff, one during it found it.
+                    let checked_at = self.now();
+                    let retry = self
+                        .state
+                        .lock()
+                        .retry_at(&ConnectionKey::from(db), checked_at)
+                        .map(|at| at.saturating_sub(checked_at));
+                    retry_after = match (retry_after, retry) {
+                        (Some(first), Some(retry)) => Some(first.min(retry)),
+                        (first, retry) => first.or(retry),
+                    };
                     let folders: Vec<_> = folders
                         .iter()
                         .filter(|folder| !folder.as_os_str().is_empty())
@@ -1797,7 +1862,11 @@ impl Workspace for WorkspaceServer {
                 Some(Err(err)) => return Err(err),
             }
         }
-        Ok(CheckDatabaseConnectionResult { errors })
+        Ok(CheckDatabaseConnectionResult {
+            errors,
+            retry_after_ms: retry_after
+                .map(|retry| u64::try_from(retry.as_millis()).unwrap_or(u64::MAX)),
+        })
     }
 
     #[cfg(not(feature = "db"))]
@@ -1827,7 +1896,7 @@ impl Workspace for WorkspaceServer {
         params: GetCompletionsParams,
     ) -> Result<CompletionsResult, WorkspaceError> {
         let snapshot = self.snapshot(params.project_key, &params.path);
-        let document = snapshot.document()?;
+        let document = snapshot.document(params.generation)?;
         let doc: &Document = document;
 
         let settings = snapshot
@@ -1889,7 +1958,7 @@ impl Workspace for WorkspaceServer {
     ), err)]
     fn on_hover(&self, params: OnHoverParams) -> Result<OnHoverResult, WorkspaceError> {
         let snapshot = self.snapshot(params.project_key, &params.path);
-        let document = snapshot.document()?;
+        let document = snapshot.document(params.generation)?;
         let doc: &Document = document;
 
         let settings = snapshot
@@ -1950,7 +2019,7 @@ impl Workspace for WorkspaceServer {
         params: PullInlayHintsParams,
     ) -> Result<PullInlayHintsResult, WorkspaceError> {
         let snapshot = self.snapshot(params.project_key, &params.path);
-        let document = snapshot.document()?;
+        let document = snapshot.document(params.generation)?;
         let doc: &Document = document;
 
         let settings = snapshot
@@ -2030,7 +2099,7 @@ impl Workspace for WorkspaceServer {
         params: PullSemanticTokensParams,
     ) -> Result<PullSemanticTokensResult, WorkspaceError> {
         let snapshot = self.snapshot(params.project_key, &params.path);
-        let document = snapshot.document()?;
+        let document = snapshot.document(params.generation)?;
         let doc: &Document = document;
 
         let settings = snapshot

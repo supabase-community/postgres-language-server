@@ -56,7 +56,7 @@ impl Report {
         let parsed = match pgls_query::parse_plpgsql(sql) {
             Ok(parsed) => parsed,
             Err(error) => {
-                if error.is_false_positive_without_catalog() {
+                if error.is_false_positive_without_catalog(sql) {
                     self.without_catalog.push(format!("{at}: {error}"));
                 }
                 return;

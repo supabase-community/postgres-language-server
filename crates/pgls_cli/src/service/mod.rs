@@ -650,6 +650,7 @@ mod tests {
         assert_eq!(
             client
                 .get_file_content(GetFileContentParams {
+                    generation: None,
                     project_key,
                     path: path.clone(),
                 })
@@ -670,6 +671,7 @@ mod tests {
             .unwrap();
         let formatting = client
             .pull_file_formatting(PullFileFormattingParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 range: None,
@@ -690,6 +692,7 @@ mod tests {
             .unwrap();
         client
             .pull_code_actions(CodeActionsParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 cursor_position: TextSize::new(0),
@@ -699,6 +702,7 @@ mod tests {
             .unwrap();
         client
             .fix_file(FixFileParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 fix_file_mode: FixFileMode::SafeFixes,
@@ -708,6 +712,7 @@ mod tests {
             .unwrap();
         client
             .get_completions(GetCompletionsParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position: TextSize::new(0),
@@ -715,6 +720,7 @@ mod tests {
             .unwrap();
         client
             .on_hover(OnHoverParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position: TextSize::new(0),
@@ -722,6 +728,7 @@ mod tests {
             .unwrap();
         client
             .pull_inlay_hints(PullInlayHintsParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 range: TextRange::up_to(TextSize::of(content)),
@@ -729,6 +736,7 @@ mod tests {
             .unwrap();
         client
             .pull_semantic_tokens(PullSemanticTokensParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 range: None,

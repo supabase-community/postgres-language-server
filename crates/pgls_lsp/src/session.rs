@@ -1,7 +1,7 @@
 use crate::activity::{Activity, Job};
 use crate::adapters::negotiated_encoding;
 use crate::documents::Document;
-use crate::session_state::{Analyse, Effect, Event, SessionState};
+use crate::session_state::{Analyse, Effect, Event, SessionState, Write};
 use crate::utils::apply_document_changes;
 use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
@@ -10,7 +10,6 @@ use pgls_configuration::{ConfigurationPathHint, PartialConfiguration};
 use pgls_fs::{ConfigName, FileSystem, PgLSPath};
 use pgls_line_index::{PositionEncoding, WideEncoding};
 use pgls_workspace::DynRef;
-use pgls_workspace::Workspace;
 use pgls_workspace::configuration::{
     ConfigurationLayers, ConfigurationNotice, ConfigureProjectParams, ConfiguredProject,
     NestedConfiguration, NestedConfigurationSearch, VcsIntegration, apply_nested_configurations,
@@ -19,9 +18,10 @@ use pgls_workspace::configuration::{
 use pgls_workspace::features;
 use pgls_workspace::settings::FilesSettings;
 use pgls_workspace::workspace::{
-    FindProjectParams, GetFileContentParams, ProjectKey, RegisterProjectFolderParams,
-    UnregisterProjectFolderParams,
+    CloseFileParams, FindProjectParams, GetFileContentParams, ProjectKey,
+    RegisterProjectFolderParams, UnregisterProjectFolderParams,
 };
+use pgls_workspace::{Workspace, WorkspaceError};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 use std::future::Future;
@@ -558,6 +558,48 @@ impl Session {
         answer.await.ok().flatten()
     }
 
+    /// Applies `write`, the `pgls/open_file`, `pgls/change_file` or `pgls/close_file` of the file
+    /// at `path`, between the messages sent before and after it. A document that the client has
+    /// open is only written by the steps of the [`SessionState`], so the write fails while one is
+    /// open at `path`.
+    pub(crate) async fn write_file<R: Send + 'static>(
+        self: &Arc<Self>,
+        path: PgLSPath,
+        write: impl FnOnce(&dyn Workspace) -> Result<R, WorkspaceError> + Send + 'static,
+    ) -> Result<R, WorkspaceError> {
+        let (reply, answer) = oneshot::channel();
+        let write: FileWrite = Box::new(move |workspace| {
+            let _ = reply.send(workspace.and_then(write));
+        });
+        self.send(CoreMessage::Write { path, write }).await;
+        answer
+            .await
+            .unwrap_or_else(|_| Err(WorkspaceError::runtime("the write of the file panicked")))
+    }
+
+    /// Makes the change of the workspace's documents of a step of the [`SessionState`], and
+    /// returns the generation of the text the workspace has after it. A write that fails, e.g.
+    /// panics, closes the file, so that no read works on a text that the session's line index
+    /// isn't of.
+    fn write_document(&self, write: Write) -> Option<u64> {
+        let uri = write.uri().clone();
+        let path = PgLSPath::new(document_path(&uri));
+        let project_key = self.project_key(&path);
+        let written = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            write.apply(&*self.workspace, project_key)
+        }));
+        match written {
+            Ok(Ok(generation)) => generation,
+            failed => {
+                error!("Failed to update the document {}: {failed:?}", uri.as_str());
+                let close = CloseFileParams { project_key, path };
+                let _ =
+                    std::panic::catch_unwind(AssertUnwindSafe(|| self.workspace.close_file(close)));
+                None
+            }
+        }
+    }
+
     /// The text of `uri` after `changes`, made from the workspace's text.
     fn changed_text(
         &self,
@@ -568,6 +610,7 @@ impl Session {
         let params = GetFileContentParams {
             project_key: self.project_key(&path),
             path,
+            generation: None,
         };
         match self.workspace.get_file_content(params) {
             Ok(text) => Some(apply_document_changes(
@@ -631,13 +674,21 @@ impl Session {
         let params = features::diagnostics::CheckDatabaseConnectionParams {
             project_key: self.project_key(&document_path(&uri)),
         };
-        let reachable = self
+        let connection = self
             .spawn_blocking(move || workspace.check_database_connection(params))
-            .await
-            .is_ok_and(|connection| {
-                connection.is_ok_and(|connection| connection.errors.is_empty())
-            });
-        self.send(Event::Probed { reachable }.into()).await;
+            .await;
+        let (reachable, retry_after) = match connection {
+            Ok(Ok(connection)) => (
+                connection.errors.is_empty(),
+                connection.retry_after_ms.map(Duration::from_millis),
+            ),
+            _ => (false, None),
+        };
+        let probed = Event::Probed {
+            reachable,
+            retry_after,
+        };
+        self.send(probed.into()).await;
     }
 
     /// Runs `work` on the runtime, as a job of [`Activity`].
@@ -1193,7 +1244,17 @@ pub(crate) enum CoreMessage {
         uri: Uri,
         reply: oneshot::Sender<Option<Document>>,
     },
+    /// A `pgls/open_file`, `pgls/change_file` or `pgls/close_file` of the file at `path`, which
+    /// the task applies unless a document at `path` is open, see [`Session::write_file`].
+    Write {
+        path: PgLSPath,
+        write: FileWrite,
+    },
 }
+
+/// The call of a `pgls/*` method that writes a file, see [`CoreMessage::Write`]. It gets the
+/// workspace, or the error that refuses the write, and answers the request itself.
+type FileWrite = Box<dyn FnOnce(Result<&dyn Workspace, WorkspaceError>) + Send>;
 
 impl From<Event> for CoreMessage {
     fn from(event: Event) -> Self {
@@ -1269,12 +1330,19 @@ impl CoreTask {
                 let _ = reply.send(self.state.snapshot(&uri));
                 return;
             }
+            CoreMessage::Write { path, write } => {
+                if self.state.has_open(&path) {
+                    write(Err(WorkspaceError::protected_file(path.to_string_lossy())));
+                } else {
+                    write(Ok(&*session.workspace));
+                }
+                return;
+            }
         };
-        self.state.step(self.start.elapsed(), event, effects);
+        let write = |write| session.write_document(write);
+        self.state.step(self.start.elapsed(), event, write, effects);
         for effect in effects.drain(..) {
-            // Each effect on its own, so that one that panics doesn't lose the others: a close
-            // whose workspace write panicked would otherwise lose its clear, and the state would
-            // wait for that publish forever.
+            // Each effect on its own, so that one that panics doesn't lose the others.
             let applied =
                 std::panic::catch_unwind(AssertUnwindSafe(|| self.apply(session, effect)));
             if applied.is_err() {
@@ -1283,16 +1351,9 @@ impl CoreTask {
         }
     }
 
-    /// Applies a write of the workspace's documents at once, and starts the other effects.
+    /// Starts an effect.
     fn apply(&mut self, session: &Arc<Session>, effect: Effect) {
         match effect {
-            Effect::Write(write) => {
-                let uri = write.uri().clone();
-                let project_key = session.project_key(&document_path(&uri));
-                if let Err(err) = write.apply(&*session.workspace, project_key) {
-                    error!("Failed to update the document {}: {err}", uri.as_str());
-                }
-            }
             Effect::Analyse(analyse) => {
                 session.spawn(Arc::clone(session).analyse(analyse));
             }

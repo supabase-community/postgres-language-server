@@ -400,6 +400,7 @@ impl Workspace {
         let result = self
             .inner
             .pull_code_actions(CodeActionsParams {
+                generation: None,
                 project_key: self.project_key,
                 path: PgLSPath::new(PathBuf::from(path)),
                 cursor_position: TextSize::from(offset),
@@ -416,6 +417,7 @@ impl Workspace {
         self.fs.read(path)?;
         self.inner
             .fix_file(FixFileParams {
+                generation: None,
                 project_key: self.project_key,
                 path: PgLSPath::new(PathBuf::from(path)),
                 fix_file_mode: if unsafe_fixes {
@@ -506,6 +508,7 @@ impl Workspace {
         let result = self
             .inner
             .pull_file_formatting(PullFileFormattingParams {
+                generation: None,
                 project_key: self.project_key,
                 path,
                 range: None,
@@ -540,6 +543,7 @@ impl Workspace {
         let result = self
             .inner
             .get_completions(GetCompletionsParams {
+                generation: None,
                 project_key: self.project_key,
                 path: pgls_path,
                 position: TextSize::from(offset),
@@ -590,6 +594,7 @@ impl Workspace {
         let result = self
             .inner
             .on_hover(OnHoverParams {
+                generation: None,
                 project_key: self.project_key,
                 path: pgls_path,
                 position: TextSize::from(offset),
