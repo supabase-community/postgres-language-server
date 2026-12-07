@@ -56,6 +56,10 @@ plpgsql.sql:3189:1
   `compos()` tests that returning an integer variable from a function returning `compostype` fails when it runs
 plpgsql.sql:4001:1
   `foreach_test` tests that `FOREACH ... SLICE` into an integer variable fails when it runs
+returning.sql:300:1 (body)
+  `joinview_upd_trig_fn` tests that `new.f1` in `RETURNING` is ambiguous between the field of `NEW` and the new row, which PL/pgSQL raises when it runs
+returning.sql:300:1 (body)
+  `joinview_upd_trig_fn` tests that `new.f1` in `RETURNING` is ambiguous between the field of `NEW` and the new row, which PL/pgSQL raises when it runs
 sqljson.sql:158:1 (body)
   `mood_to_json` is declared IMMUTABLE while `to_json` is STABLE, for a cast that the test needs
 transactions.sql:108:1

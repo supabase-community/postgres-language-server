@@ -84,6 +84,12 @@ const KNOWN_ARTEFACTS: &[(&str, &str, &str)] = &[
          when it runs",
     ),
     (
+        "returning",
+        "RETURNING new.f1, new.f4 INTO new.f1, new.f4;  -- should fail",
+        "`joinview_upd_trig_fn` tests that `new.f1` in `RETURNING` is ambiguous between the \
+         field of `NEW` and the new row, which PL/pgSQL raises when it runs",
+    ),
+    (
         "transactions",
         "writetest",
         "`DROP TABLE writetest` fails in a read-only session, so the table still exists",
