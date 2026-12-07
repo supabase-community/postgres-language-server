@@ -15,6 +15,8 @@ mod node_structs;
 mod normalize;
 mod parse;
 mod plpgsql;
+#[cfg(feature = "testing")]
+mod plpgsql_oracle;
 mod scan;
 mod split;
 
@@ -34,6 +36,8 @@ pub use node_ref::*;
 pub use normalize::*;
 pub use parse::*;
 pub use plpgsql::*;
+#[cfg(feature = "testing")]
+pub use plpgsql_oracle::PlpgsqlOutcome;
 pub use scan::*;
 pub use split::*;
 

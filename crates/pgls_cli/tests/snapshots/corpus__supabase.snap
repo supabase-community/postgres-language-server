@@ -73,3 +73,5 @@ crashes: 0
 format round-trip: 0
 splitter vs parser: 0
 lexer vs scanner: 0
+plpgsql: 68 parsed, 0 failed without a catalog
+plpgsql failed: 0
