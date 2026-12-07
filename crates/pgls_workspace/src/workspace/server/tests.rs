@@ -3459,6 +3459,7 @@ async fn completions_offer_the_variables_in_scope_in_a_plpgsql_body(test_db: PgP
                 project_key,
                 path: path.clone(),
                 position,
+                generation: None,
             })
             .expect("Unable to request completions");
         workspace
@@ -3609,6 +3610,7 @@ end $$;\n"
                 project_key,
                 path: path.clone(),
                 position,
+                generation: None,
             })
             .expect("Unable to request completions");
         let elapsed = start.elapsed();
@@ -5406,6 +5408,7 @@ end $$;
             project_key,
             path: path.clone(),
             range: None,
+            generation: None,
         })
         .expect("Unable to pull semantic tokens")
         .tokens
