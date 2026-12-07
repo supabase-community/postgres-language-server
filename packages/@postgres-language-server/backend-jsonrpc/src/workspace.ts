@@ -1535,7 +1535,7 @@ export interface LinterRules {
    */
   noCompositeOutParameter?: RuleConfiguration_for_Null;
   /**
-   * A CONSTANT variable passed to an output parameter of a procedure.
+   * A CONSTANT variable passed to an output parameter of a procedure, or opened as a cursor without a name.
    */
   noConstantAssignment?: RuleConfiguration_for_Null;
   /**
@@ -1671,7 +1671,7 @@ export interface LinterRules {
    */
   preferJsonb?: RuleConfiguration_for_Null;
   /**
-   * A VOLATILE PL/pgSQL function that could be declared STABLE.
+   * A PL/pgSQL function that could be declared STABLE or IMMUTABLE.
    */
   preferLowerVolatility?: RuleConfiguration_for_Null;
   /**
