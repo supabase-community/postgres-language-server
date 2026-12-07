@@ -188,7 +188,7 @@ export interface PartialFormatConfiguration {
    */
   logicalOperatorPlacement?: LogicalOperatorPlacement;
   /**
-   * If `true`, skip formatting of SQL function bodies (keep them verbatim). Default: `false`.
+   * If `true`, skip formatting of SQL and PL/pgSQL function and `DO` bodies (keep them verbatim). Default: `false`.
    */
   skipFnBodies?: boolean;
   /**
@@ -742,6 +742,10 @@ export interface LinterRules {
    */
   invalidDropTypeSignature?: RuleConfiguration_for_Null;
   /**
+   * A format() call whose format string Postgres rejects.
+   */
+  invalidFormatString?: RuleConfiguration_for_Null;
+  /**
    * A MERGE, or merge_action(), that Postgres rejects.
    */
   invalidMerge?: RuleConfiguration_for_Null;
@@ -770,6 +774,58 @@ export interface LinterRules {
    */
   noCompositeOutParameter?: RuleConfiguration_for_Null;
   /**
+   * A CONSTANT variable passed to an output parameter of a procedure.
+   */
+  noConstantAssignment?: RuleConfiguration_for_Null;
+  /**
+   * COPY FROM STDIN or COPY TO STDOUT in PL/pgSQL.
+   */
+  noCopyClientInFunction?: RuleConfiguration_for_Null;
+  /**
+   * INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING.
+   */
+  noIntoWithoutReturning?: RuleConfiguration_for_Null;
+  /**
+   * An expression of a PL/pgSQL function or DO block that ends in a word Postgres reads as a label.
+   */
+  noLabeledExpression?: RuleConfiguration_for_Null;
+  /**
+   * An expression of a PL/pgSQL function or DO block that returns several columns, like x := 1, 2.
+   */
+  noMultiColumnExpression?: RuleConfiguration_for_Null;
+  /**
+   * An expression of a PL/pgSQL function or DO block that is a query, like x := a from t.
+   */
+  noQueryInExpression?: RuleConfiguration_for_Null;
+  /**
+   * A cursor name given as a string in a PL/pgSQL function or DO block, like curs := 'mycursor'.
+   */
+  noRefcursorName?: RuleConfiguration_for_Null;
+  /**
+   * RAISE without parameters outside an exception handler.
+   */
+  noReraiseOutsideHandler?: RuleConfiguration_for_Null;
+  /**
+   * A parameter, variable or label of a PL/pgSQL function or DO block whose name is a reserved keyword of SQL.
+   */
+  noReservedKeywordNames?: RuleConfiguration_for_Null;
+  /**
+   * A variable of a PL/pgSQL function that has the name of a parameter of the function.
+   */
+  noShadowedParameters?: RuleConfiguration_for_Null;
+  /**
+   * A variable of a PL/pgSQL function or DO block that has the name of a variable of an enclosing block.
+   */
+  noShadowedVariables?: RuleConfiguration_for_Null;
+  /**
+   * GET STACKED DIAGNOSTICS outside an exception handler.
+   */
+  noStackedDiagnosticsOutsideHandler?: RuleConfiguration_for_Null;
+  /**
+   * Transaction control that PL/pgSQL rejects when it runs.
+   */
+  noTransactionControlInFunction?: RuleConfiguration_for_Null;
+  /**
    * OUT parameters of a PL/pgSQL function or procedure that its body never assigns.
    */
   noUnassignedOutParameters?: RuleConfiguration_for_Null;
@@ -786,6 +842,10 @@ export interface LinterRules {
    */
   noUnreadVariables?: RuleConfiguration_for_Null;
   /**
+   * A format() call passes an argument that its format string never reads.
+   */
+  noUnusedFormatArguments?: RuleConfiguration_for_Null;
+  /**
    * Parameters of a PL/pgSQL function or procedure that its body never uses.
    */
   noUnusedParameters?: RuleConfiguration_for_Null;
@@ -794,9 +854,17 @@ export interface LinterRules {
    */
   noUnusedVariables?: RuleConfiguration_for_Null;
   /**
+   * A statement that writes in a STABLE or IMMUTABLE PL/pgSQL function.
+   */
+  noWriteInStableFunction?: RuleConfiguration_for_Null;
+  /**
    * An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates.
    */
   operatorTypeMismatch?: RuleConfiguration_for_Null;
+  /**
+   * SELECT expr INTO variable without a FROM in a PL/pgSQL function or DO block, where an assignment variable := expr does the same.
+   */
+  preferAssignment?: RuleConfiguration_for_Null;
   /**
    * Prefer BIGINT over smaller integer types.
    */
@@ -881,6 +949,14 @@ export interface LinterRules {
    * Relations in queries should be schema-qualified.
    */
   requireRelationSchema?: RuleConfiguration_for_Null;
+  /**
+   * PL/pgSQL functions whose control reaches the end of the body without a RETURN.
+   */
+  requireReturn?: RuleConfiguration_for_RequireReturnOptions;
+  /**
+   * A query in PL/pgSQL whose rows go nowhere.
+   */
+  requireSelectInto?: RuleConfiguration_for_Null;
   /**
    * Validating a constraint in the same transaction it was added as NOT VALID defeats the purpose.
    */
@@ -973,6 +1049,9 @@ export type RuleConfiguration_for_Null = RulePlainConfiguration | RuleWithOption
 export type RuleConfiguration_for_PreferBigIntOptions =
   | RulePlainConfiguration
   | RuleWithOptions_for_PreferBigIntOptions;
+export type RuleConfiguration_for_RequireReturnOptions =
+  | RulePlainConfiguration
+  | RuleWithOptions_for_RequireReturnOptions;
 /**
  * The former `linter.rules.safety` group, which contained all rules at the time.
  */
@@ -1289,12 +1368,28 @@ export interface RuleWithOptions_for_PreferBigIntOptions {
    */
   options: PreferBigIntOptions;
 }
+export interface RuleWithOptions_for_RequireReturnOptions {
+  /**
+   * The severity of the emitted diagnostics by the rule
+   */
+  level: RulePlainConfiguration;
+  /**
+   * Rule's options
+   */
+  options: RequireReturnOptions;
+}
 export type RuleConfiguration_for_SplinterRuleOptions =
   | RulePlainConfiguration
   | RuleWithOptions_for_SplinterRuleOptions;
 export interface PreferBigIntOptions {
   checkInt?: boolean;
   checkSmallint?: boolean;
+}
+export interface RequireReturnOptions {
+  /**
+   * Which functions to report: `"certain"`, those in which no `RETURN` of the body can be reached (the default), or `"possible"`, also those in which some path reaches the end.
+   */
+  report?: RequireReturnReport;
 }
 export interface RuleWithOptions_for_SplinterRuleOptions {
   /**
@@ -1306,6 +1401,10 @@ export interface RuleWithOptions_for_SplinterRuleOptions {
    */
   options: SplinterRuleOptions;
 }
+/**
+ * Which functions `requireReturn` reports.
+ */
+export type RequireReturnReport = "certain" | "possible";
 /**
  * Shared options for all splinter rules.
 

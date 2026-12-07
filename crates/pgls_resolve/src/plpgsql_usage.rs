@@ -257,7 +257,7 @@ mod tests {
             .into_functions()
             .remove(0);
         let stmt = pgls_query::parse(sql).unwrap().into_root().unwrap();
-        let expressions = FunctionContext::plpgsql(&stmt, &function).unwrap();
+        let expressions = FunctionContext::plpgsql(&stmt, &function, &[]).unwrap();
         let usage = PlpgsqlUsage::of(&function, &expressions);
         let names = |used: &dyn Fn(usize) -> bool| {
             function
@@ -402,7 +402,7 @@ mod tests {
             .into_functions()
             .remove(0);
         let stmt = pgls_query::parse(sql).unwrap().into_root().unwrap();
-        let expressions = FunctionContext::plpgsql(&stmt, &function).unwrap();
+        let expressions = FunctionContext::plpgsql(&stmt, &function, &[]).unwrap();
         let usage = PlpgsqlUsage::of(&function, &expressions);
         assert!(!usage.is_assigned(0) && usage.may_be_assigned(0));
         assert!(!usage.may_be_assigned(1));

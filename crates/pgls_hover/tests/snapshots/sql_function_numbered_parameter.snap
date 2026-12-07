@@ -1,0 +1,20 @@
+---
+source: crates/pgls_hover/tests/plpgsql_hover_tests.rs
+expression: "FunctionHover ::\nnew(\"create function add_one(int) returns int language sql as $$ select $1{} + 1 $$\").snapshot()"
+---
+# Input
+```sql
+create function add_one(int) returns int language sql as $$ select $1↑ + 1 $$
+```
+
+# Hover Results
+**`$1`**  
+```plain  
+int4 - parameter
+  
+```  
+---    
+```plain  
+$1 of function add_one
+  
+```
