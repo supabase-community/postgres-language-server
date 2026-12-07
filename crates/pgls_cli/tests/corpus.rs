@@ -11,6 +11,8 @@
 //! behind the `testing` features, and counts where they fail: `format_statement` doesn't refuse a
 //! statement for a failed round trip and its output formats to itself, the splitter's statements
 //! of a file that parses parse to the file's statements, and the lexer's tokens are the scanner's.
+//! It also parses every PL/pgSQL function and `DO` block with `parse_plpgsql` and counts how it
+//! reads them, see `PlpgsqlOutcome`.
 //!
 //! The run takes about a minute in release. In debug, `format` of GitLab's schema runs into the time
 //! limit, so the test refuses to run there. It is ignored in the regular run; CI runs it with
@@ -29,6 +31,7 @@
 
 use pgls_line_index::LineIndex;
 use pgls_pretty_print::FormatConfig;
+use pgls_query_ext::plpgsql_oracle::PlpgsqlOutcome;
 use pgls_text_size::TextSize;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -133,6 +136,14 @@ struct Oracles {
     split: Vec<String>,
     /// Files where the lexer's tokens differ from the scanner's. At the first token that differs.
     lex: Vec<String>,
+    /// PL/pgSQL functions and `DO` blocks that parse.
+    plpgsql_parsed: usize,
+    /// PL/pgSQL functions and `DO` blocks that fail with an error that comes from the missing
+    /// catalog, which the workspace doesn't report.
+    plpgsql_failed_without_catalog: usize,
+    /// PL/pgSQL functions and `DO` blocks that fail with another error, whose tree doesn't fit the
+    /// body, or where the check panicked.
+    plpgsql_failed: Vec<String>,
 }
 
 #[test]
@@ -463,6 +474,17 @@ impl fmt::Display for Summary {
         ] {
             Summary::write_listed(f, oracle, findings, FINDINGS_LISTED_MAX)?;
         }
+        writeln!(
+            f,
+            "plpgsql: {} parsed, {} failed without a catalog",
+            self.oracles.plpgsql_parsed, self.oracles.plpgsql_failed_without_catalog
+        )?;
+        Summary::write_listed(
+            f,
+            "plpgsql failed",
+            &self.oracles.plpgsql_failed,
+            FINDINGS_LISTED_MAX,
+        )?;
         Ok(())
     }
 }
@@ -522,6 +544,16 @@ impl Summary {
                     catch_unwind(|| !matches!(config.round_trip_failure(statement), Ok(Some(_))));
                 if !round_trips.unwrap_or(false) {
                     self.oracles.format.push(at(range.start()));
+                }
+                match catch_unwind(|| PlpgsqlOutcome::of(statement)) {
+                    Ok(None) => {}
+                    Ok(Some(PlpgsqlOutcome::Parsed)) => self.oracles.plpgsql_parsed += 1,
+                    Ok(Some(PlpgsqlOutcome::FailedWithoutCatalog(_))) => {
+                        self.oracles.plpgsql_failed_without_catalog += 1;
+                    }
+                    Ok(Some(PlpgsqlOutcome::Failed(_) | PlpgsqlOutcome::BadTree(_))) | Err(_) => {
+                        self.oracles.plpgsql_failed.push(at(range.start()));
+                    }
                 }
             }
             let split = catch_unwind(AssertUnwindSafe(|| split.parser_difference(&sql)));

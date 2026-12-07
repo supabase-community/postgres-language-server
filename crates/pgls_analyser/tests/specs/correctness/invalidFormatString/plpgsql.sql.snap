@@ -1,0 +1,90 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- Calls in PL/pgSQL bodies: expressions, statements, nested blocks, exception handlers.
+create function drop_partition(name text, id int) returns void language plpgsql as $$
+declare
+  -- expect_lint/invalidFormatString
+  label text := format('partition %d', id);
+begin
+  -- expect_lint/invalidFormatString
+  execute format('drop table %I.%I', name);
+  begin
+    -- expect_lint/invalidFormatString
+    raise notice '%', format('dropped %s %s', name);
+  exception when others then
+    -- expect_lint/invalidFormatString
+    raise exception using message = format('failed: %', sqlerrm);
+  end;
+  perform format('%s', name);
+end
+$$;
+
+-- The statements of DO blocks are not analysed as statements yet.
+do $$
+begin
+  perform format('%1$s %2$s', 'only one');
+end
+$$;
+
+-- A body in single quotes.
+create function greet(name text) returns text language plpgsql as '
+begin
+  -- expect_lint/invalidFormatString
+  return format(''hello %z'', name);
+end
+';
+
+```
+
+# Diagnostics
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Unrecognized format() specifier %d.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i The specifiers are %s, %I and %L. For a single %, write %%.
+  
+
+
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Too few arguments for format(): specifier %I reads argument 2, but the call passes 1.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i Pass an argument for each specifier.
+  
+
+
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Too few arguments for format(): specifier %s reads argument 2, but the call passes 1.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i Pass an argument for each specifier.
+  
+
+
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Unterminated format() specifier %.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i The specifiers are %s, %I and %L. For a single %, write %%.
+  
+
+
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Unrecognized format() specifier %z.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i The specifiers are %s, %I and %L. For a single %, write %%.

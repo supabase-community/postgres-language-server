@@ -31,6 +31,7 @@ pgls_pretty_print.workspace = true
 pgls_test_utils.workspace   = true
 
 pgls_query              = { workspace = true, features = ["testing"] }
+pgls_query_ext          = { workspace = true, features = ["testing"] }
 pgls_statement_splitter = { workspace = true, features = ["testing"] }
 
 [features]

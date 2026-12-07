@@ -45,7 +45,8 @@ use rayon::prelude::*;
 /// Findings on statements Postgres accepted only because an earlier statement of the file failed,
 /// or in PL/pgSQL bodies, which Postgres checks only when the function runs, on errors that the
 /// test expects then. The linter assumes every statement succeeds, like a migration that stops at
-/// the first error.
+/// the first error. Also the functions that a test declares more stable than they are on
+/// purpose, which Postgres doesn't check.
 const KNOWN_ARTEFACTS: &[(&str, &str, &str)] = &[
     (
         "triggers",
@@ -58,6 +59,17 @@ const KNOWN_ARTEFACTS: &[(&str, &str, &str)] = &[
         "create function excpt_test",
         "`excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in \
          exception handlers, which Postgres checks when they run",
+    ),
+    (
+        "plpgsql",
+        "declare x int;\nbegin\n  foreach x slice 1 in array $1",
+        "`foreach_test` tests that `FOREACH ... SLICE` into an integer variable fails when it runs",
+    ),
+    (
+        "plpgsql",
+        "declare x int := 42;\nbegin\n  return x;",
+        "`compos()` tests that returning an integer variable from a function returning \
+         `compostype` fails when it runs",
     ),
     (
         "transactions",
@@ -75,6 +87,18 @@ const KNOWN_ARTEFACTS: &[(&str, &str, &str)] = &[
         "UPDATE notnull_tbl1 SET a = 100 WHERE b = 1",
         "`ALTER COLUMN a ADD GENERATED ALWAYS AS IDENTITY` fails because `a` has an invalid NOT \
          NULL constraint, so `a` is no identity column",
+    ),
+    (
+        "vacuum",
+        "CREATE FUNCTION wrap_do_analyze",
+        "`wrap_do_analyze` is declared IMMUTABLE so that an index expression can call the \
+         VOLATILE `do_analyze`, to test `ANALYZE` while an index is built",
+    ),
+    (
+        "sqljson",
+        "CREATE FUNCTION mood_to_json",
+        "`mood_to_json` is declared IMMUTABLE while `to_json` is STABLE, for a cast that the test \
+         needs",
     ),
 ];
 
@@ -203,10 +227,14 @@ fn check(catalog: &Arc<CatalogBase>, file: &File) -> Checked {
     let rules = [
         RuleFilter::Group(TYPECHECK_GROUP),
         RuleFilter::Rule("correctness", "banDuplicateColumnAssignments"),
+        RuleFilter::Rule("correctness", "invalidFormatString"),
     ];
     let analyser = Analyser::new(AnalyserConfig {
         options: &options,
-        filter: AnalysisFilter::from_enabled_rules(&rules),
+        filter: AnalysisFilter {
+            disabled_rules: TYPECHECK_ADVICE_RULES,
+            ..AnalysisFilter::from_enabled_rules(&rules)
+        },
     });
     let Statements {
         stmts,
@@ -445,12 +473,83 @@ fn truncate(sql: &str, max: usize) -> String {
 
 /// The rules over whole PL/pgSQL functions, which report advice on functions Postgres accepts,
 /// like unreachable code.
-const PLPGSQL_FUNCTION_RULES: &[RuleFilter<'static>] =
-    &[RuleFilter::Rule("correctness", "noUnreachableCode")];
+const PLPGSQL_FUNCTION_RULES: &[RuleFilter<'static>] = &[
+    RuleFilter::Rule("correctness", "noUnreachableCode"),
+    RuleFilter::Rule("correctness", "noReraiseOutsideHandler"),
+    RuleFilter::Rule("correctness", "noStackedDiagnosticsOutsideHandler"),
+    RuleFilter::Rule("correctness", "noLabeledExpression"),
+    RuleFilter::Rule("correctness", "noQueryInExpression"),
+    RuleFilter::Rule("correctness", "noMultiColumnExpression"),
+    RuleFilter::Rule("performance", "preferAssignment"),
+    RuleFilter::Rule("style", "noRefcursorName"),
+    RuleFilter::Rule("correctness", "noTransactionControlInFunction"),
+    RuleFilter::Rule("correctness", "noCopyClientInFunction"),
+    RuleFilter::Rule("correctness", "requireSelectInto"),
+    RuleFilter::Rule("correctness", "noIntoWithoutReturning"),
+    RuleFilter::Rule("correctness", "noWriteInStableFunction"),
+    RuleFilter::Rule("typecheck", "noConstantAssignment"),
+    RuleFilter::Rule("correctness", "requireReturn"),
+    RuleFilter::Rule("style", "noShadowedParameters"),
+    RuleFilter::Rule("style", "noShadowedVariables"),
+    RuleFilter::Rule("style", "noReservedKeywordNames"),
+    RuleFilter::Rule("correctness", "noUnusedVariables"),
+    RuleFilter::Rule("correctness", "noUnreadVariables"),
+    RuleFilter::Rule("correctness", "noUnusedParameters"),
+    RuleFilter::Rule("correctness", "noUnreadParameters"),
+    RuleFilter::Rule("correctness", "noUnassignedOutParameters"),
+    RuleFilter::Rule("correctness", "noAutomaticVariableAssignment"),
+    RuleFilter::Rule("performance", "noCompositeOutParameter"),
+    RuleFilter::Rule("security", "noUnsafeDynamicSql"),
+    RuleFilter::Rule("correctness", "noUndefinedExecuteParameters"),
+    RuleFilter::Rule("correctness", "noUnusedExecuteParameters"),
+    RuleFilter::Rule("performance", "noConstantExecute"),
+    RuleFilter::Rule("typecheck", "intoTargetMismatch"),
+    RuleFilter::Rule("performance", "noImplicitAssignmentCast"),
+    RuleFilter::Rule("correctness", "noUnassignedRecord"),
+    RuleFilter::Rule("performance", "preferLowerVolatility"),
+];
+
+/// The typecheck rules of [`PLPGSQL_FUNCTION_RULES`], which report functions Postgres accepts.
+const TYPECHECK_ADVICE_RULES: &[RuleFilter<'static>] =
+    &[RuleFilter::Rule("typecheck", "intoTargetMismatch")];
+
+/// Why the rules over whole PL/pgSQL functions are right where they report on Postgres'
+/// regression suite: the file, a text of the function, and the reason.
+const PLPGSQL_FUNCTION_FINDINGS: &[(&str, &str, &str)] = &[
+    (
+        "plpgsql",
+        "create function missing_return_expr()",
+        "tests the error `control reached end of function without RETURN`",
+    ),
+    (
+        "object_address",
+        "CREATE FUNCTION addr_nsp.trig()",
+        "an empty trigger function that the test attaches to list the trigger's address, and \
+         never fires",
+    ),
+    (
+        "triggers",
+        "create function my_trigger_function()",
+        "an empty trigger function for a trigger on a view that Postgres rejects",
+    ),
+    (
+        "triggers",
+        "create function trigger_nothing()",
+        "an empty trigger function that the test attaches to partitioned tables to check how \
+         triggers are created and dropped, and never fires",
+    ),
+    (
+        "triggers",
+        "create function trigger_parted_trigfunc()",
+        "an empty trigger function that the test leaves attached to an empty table for other \
+         tests, and never fires",
+    ),
+];
 
 /// Runs the rules over whole PL/pgSQL functions on the functions and `DO` blocks Postgres
-/// accepted, on the newest version, and snapshots what they report, for review: each finding must
-/// be right. The analyser checks in debug builds that their spans are in their statement.
+/// accepted, on the newest version, and snapshots what they report with the reason from
+/// [`PLPGSQL_FUNCTION_FINDINGS`], for review: each finding must be right. The analyser checks in
+/// debug builds that their spans are in their statement.
 #[test]
 fn plpgsql_function_rules_on_accepted_functions() {
     let version = pgls_postgres_regress::versions()
@@ -472,24 +571,39 @@ fn plpgsql_function_rules_on_accepted_functions() {
             .iter()
             .filter(|stmt| stmt.function.is_none() && stmt.plpgsql_function().is_some())
             .count();
+        let ranges: Vec<TextRange> = stmts.iter().map(|stmt| stmt.range).collect();
         let diagnostics = analyser
             .analyse(AnalyserParams {
                 stmts,
                 unparsable,
                 catalog_base: Some(catalog.clone()),
                 search_path: vec!["public".into()],
+                typecheck: true,
                 ..Default::default()
             })
             .diagnostics;
         findings.extend(diagnostics.iter().map(|diagnostic| {
             let span = diagnostic.location().span.expect("findings have a span");
             let (line, _) = file.line_col_at(span.start());
-            format!(
+            let finding = format!(
                 "{}.sql:{line} {}: {}",
                 file.name,
                 diagnostic.get_category_name().trim_start_matches("lint/"),
                 &file.source[span]
-            )
+            );
+            let statement = ranges
+                .iter()
+                .find(|range| range.contains_range(span))
+                .map(|range| &file.source[*range])
+                .expect("findings are in a statement");
+            // The findings of the other rules were reviewed in the snapshot without a reason.
+            match PLPGSQL_FUNCTION_FINDINGS
+                .iter()
+                .find(|(name, function, _)| file.name == *name && statement.contains(function))
+            {
+                Some((_, _, reason)) => format!("{finding}\n  {reason}"),
+                None => finding,
+            }
         }));
     }
     insta::assert_snapshot!(
@@ -499,6 +613,662 @@ fn plpgsql_function_rules_on_accepted_functions() {
             findings.join("\n")
         )
     );
+}
+
+/// Compares the static ports of plpgsql_check's checks with the plpgsql_check extension, see
+/// [`plpgsql_check_oracle::plpgsql_check_agrees_with_static_ports`].
+#[cfg(target_os = "linux")]
+mod plpgsql_check_oracle {
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        path::Path,
+        sync::Arc,
+    };
+
+    use pgls_analyse::{AnalysisFilter, RegistryVisitor, RuleFilter, RuleMeta, RuleSource};
+    use pgls_analyser::{
+        AnalysableStatement, Analyser, AnalyserConfig, AnalyserParams, LinterOptions,
+    };
+    use pgls_catalog::{CatalogBase, Snapshot, Trigger};
+    use pgls_diagnostics::{Diagnostic, PrintDescription};
+    use pgls_plpgsql_check::{PlPgSqlCheckDiagnostic, PlPgSqlCheckParams, RuleSites};
+    use pgls_postgres_regress::{File, Verdict, Version};
+    use pgls_query::{NodeEnum, protobuf::PLpgSqlFunction};
+    use pgls_query_ext::{function_body::Language, plpgsql_body::PlpgsqlBody};
+    use pgls_text_size::{TextRange, TextSize};
+    use sqlx::{Acquire, PgConnection, PgPool};
+
+    use super::{Statements, catalog, parse, truncate};
+
+    /// libpg_query's copies of Postgres' PL/pgSQL regression files that don't set up what they
+    /// use themselves, with the reason.
+    const LIBPG_QUERY_SKIPPED: &[(&str, &str)] = &[(
+        "plpgsql_copy",
+        "copies from and to data files of Postgres' source tree, named by psql variables",
+    )];
+
+    /// How many characters of a finding's text or message the report shows.
+    const REPORTED_CHARS_MAX: usize = 80;
+
+    /// Compares the static ports of plpgsql_check's checks, the rules with a
+    /// `RuleSource::PlpgsqlCheck`, with the plpgsql_check extension, on every PL/pgSQL function
+    /// of Postgres' regression suite of the server's major version that Postgres accepted, and of
+    /// libpg_query's copies of Postgres' PL/pgSQL regression files.
+    ///
+    /// Each file runs in a transaction that is rolled back: the statements that change the
+    /// catalog, each behind a savepoint, so that a function sees what it saw when Postgres' suite
+    /// ran. plpgsql_check checks each function right after its `CREATE`, with every warning class,
+    /// and a trigger function at the first `CREATE TRIGGER` that uses it. Every rule runs over
+    /// the file like lint does. A plpgsql_check finding that has a rule's category
+    /// (`PlPgSqlCheckIssue::rule`) and a finding of that rule at one of its [`RuleSites`] are the
+    /// same finding, as in the workspace.
+    ///
+    /// The counts per rule, the plpgsql_check findings that no rule ports, by message, and the
+    /// findings of only one side are snapshotted per major version. A gap doesn't fail the test,
+    /// a change does: the PR of a port updates the snapshot.
+    #[pgls_test_utils::db_test]
+    async fn plpgsql_check_agrees_with_static_ports(test_db: PgPool) {
+        let major: i32 =
+            sqlx::query_scalar("select current_setting('server_version_num')::int / 10000")
+                .fetch_one(&test_db)
+                .await
+                .expect("the server version");
+        let version = pgls_postgres_regress::version(major.unsigned_abs())
+            .unwrap_or_else(|| panic!("no regression fixtures of Postgres {major}"));
+        sqlx::raw_sql(
+            "create schema extensions; grant usage on schema extensions to public; \
+             create extension plpgsql_check schema extensions;",
+        )
+        .execute(&test_db)
+        .await
+        .expect("the test database has the plpgsql_check extension");
+        let extension: String = sqlx::query_scalar(
+            "select extversion from pg_catalog.pg_extension where extname = 'plpgsql_check'",
+        )
+        .fetch_one(&test_db)
+        .await
+        .expect("the version of plpgsql_check");
+        let mut oracle = Oracle::new(
+            &version,
+            Snapshot::load(&test_db).await.expect("a snapshot"),
+        );
+        let mut conn = test_db.acquire().await.expect("a connection");
+
+        let files = version.files();
+        let regress = oracle.compare(&mut conn, files, true).await;
+        let libpg_query = oracle
+            .compare(&mut conn, Oracle::libpg_query_files(), false)
+            .await;
+
+        let skipped = LIBPG_QUERY_SKIPPED
+            .iter()
+            .map(|(file, reason)| format!("{file} ({reason})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        insta::assert_snapshot!(
+            format!("plpgsql_check_oracle_{}", version.major),
+            format!(
+                "{}, plpgsql_check {extension}: {regress}\nlibpg_query's PL/pgSQL regression files: \
+                 {libpg_query}; skipped {skipped}\n\n{}",
+                version.tag,
+                oracle.report()
+            )
+        );
+    }
+
+    /// The rules that port checks of plpgsql_check, with the ids of the checks.
+    #[derive(Default)]
+    struct PortedRules(BTreeMap<&'static str, Vec<&'static str>>);
+
+    impl PortedRules {
+        fn collect() -> Self {
+            let mut rules = Self::default();
+            pgls_analyser::visit_registry(&mut rules);
+            rules
+        }
+    }
+
+    impl RegistryVisitor for PortedRules {
+        fn record_rule<R>(&mut self)
+        where
+            R: RuleMeta + 'static,
+        {
+            let ids = R::METADATA
+                .sources
+                .iter()
+                .filter_map(|source| match source {
+                    RuleSource::PlpgsqlCheck(id) => Some(*id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if !ids.is_empty() {
+                self.0.insert(R::METADATA.name, ids);
+            }
+        }
+    }
+
+    /// A PL/pgSQL function that a file creates, with what plpgsql_check found in it.
+    struct CheckedFunction {
+        range: TextRange,
+        root: NodeEnum,
+        /// libpg_query's tree of the function, if it parses.
+        function: Option<Arc<PLpgSqlFunction>>,
+        diagnostics: Vec<PlPgSqlCheckDiagnostic>,
+    }
+
+    /// How often a rule and plpgsql_check report the same finding, and how often only one of them.
+    #[derive(Default)]
+    struct Counts {
+        both: usize,
+        extension_only: usize,
+        static_only: usize,
+    }
+
+    /// A line of the report about a place in a file, which sorts by file and line.
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct ReportLine {
+        file: String,
+        line: usize,
+        text: String,
+    }
+
+    impl ReportLine {
+        fn new(file: &File, offset: TextSize, text: String) -> Self {
+            Self {
+                file: file.name.clone(),
+                line: file.line_col_at(offset).0,
+                text,
+            }
+        }
+    }
+
+    impl std::fmt::Display for ReportLine {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}.sql:{} {}", self.file, self.line, self.text)
+        }
+    }
+
+    /// A finding of a rule in a function that plpgsql_check checked.
+    struct StaticFinding {
+        rule: String,
+        line: ReportLine,
+        /// Whether a plpgsql_check finding is the same finding.
+        matched: bool,
+    }
+
+    /// The comparison so far.
+    struct Oracle {
+        catalog: Arc<CatalogBase>,
+        /// The snapshot that `pgls_plpgsql_check::check` reads the extension's schema and the
+        /// triggers from.
+        snapshot: Snapshot,
+        ported: PortedRules,
+        rules: BTreeMap<String, Counts>,
+        /// The plpgsql_check findings without a rule's category, by SQLSTATE and message.
+        unmapped: BTreeMap<String, usize>,
+        extension_only: Vec<ReportLine>,
+        static_findings: Vec<StaticFinding>,
+        /// The functions that plpgsql_check didn't check, with the reason.
+        unchecked: Vec<ReportLine>,
+    }
+
+    impl Oracle {
+        fn new(version: &Version, snapshot: Snapshot) -> Self {
+            let ported = PortedRules::collect();
+            let rules = ported
+                .0
+                .keys()
+                .map(|rule| (rule.to_string(), Counts::default()))
+                .collect();
+            Self {
+                catalog: catalog(version),
+                snapshot,
+                ported,
+                rules,
+                unmapped: BTreeMap::new(),
+                extension_only: Vec::new(),
+                static_findings: Vec::new(),
+                unchecked: Vec::new(),
+            }
+        }
+
+        /// libpg_query's copies of Postgres' PL/pgSQL regression files, without verdicts: every
+        /// statement is accepted until it runs.
+        fn libpg_query_files() -> Vec<File> {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../pgls_query/vendor/libpg_query/test/sql/plpgsql_regress");
+            let mut paths = std::fs::read_dir(&dir)
+                .unwrap_or_else(|e| panic!("read {}: {e}; run `just setup`", dir.display()))
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|x| x == "sql"))
+                .collect::<Vec<_>>();
+            paths.sort();
+            paths
+                .into_iter()
+                .filter_map(|path| {
+                    let name = path.file_stem()?.to_string_lossy().into_owned();
+                    if LIBPG_QUERY_SKIPPED
+                        .iter()
+                        .any(|(skipped, _)| *skipped == name)
+                    {
+                        return None;
+                    }
+                    let raw = std::fs::read_to_string(&path).ok()?;
+                    let source = pgls_postgres_regress::preprocess(&raw);
+                    let statements = pgls_postgres_regress::split(&source)
+                        .into_iter()
+                        .map(|range| pgls_postgres_regress::Statement {
+                            range,
+                            verdict: Verdict::Accepted,
+                            output_types: None,
+                        })
+                        .collect();
+                    Some(File {
+                        name: format!("libpg_query/{name}"),
+                        source,
+                        statements,
+                        objects: Vec::new(),
+                    })
+                })
+                .collect()
+        }
+
+        /// Compares the rules with plpgsql_check on the PL/pgSQL functions of `files`. With
+        /// `recorded`, the files have Postgres' verdicts, and only the accepted statements run;
+        /// otherwise every statement runs, and those that fail are rejected. Returns how many
+        /// functions there were and how many plpgsql_check checked.
+        async fn compare(
+            &mut self,
+            conn: &mut PgConnection,
+            files: Vec<File>,
+            recorded: bool,
+        ) -> String {
+            let options = LinterOptions::default();
+            let groups = pgls_analyser::METADATA
+                .groups()
+                .into_iter()
+                .map(RuleFilter::Group)
+                .collect::<Vec<_>>();
+            let analyser = Analyser::new(AnalyserConfig {
+                options: &options,
+                filter: AnalysisFilter::from_enabled_rules(&groups),
+            });
+            let (mut functions, mut checked) = (0, 0);
+            for mut file in files {
+                let (created, checked_functions) = self.check(conn, &mut file, recorded).await;
+                functions += created;
+                checked += checked_functions.len();
+                if checked_functions.is_empty() {
+                    continue;
+                }
+                let Statements {
+                    stmts, unparsable, ..
+                } = Statements::accepted(&file);
+                let diagnostics = analyser
+                    .analyse(AnalyserParams {
+                        stmts,
+                        unparsable,
+                        catalog_base: Some(self.catalog.clone()),
+                        search_path: vec!["public".into()],
+                        typecheck: true,
+                        ..Default::default()
+                    })
+                    .diagnostics;
+                for function in &checked_functions {
+                    self.add(&file, function, &diagnostics);
+                }
+            }
+            format!("{functions} PL/pgSQL functions, {checked} checked")
+        }
+
+        /// Runs the statements of `file` that change the catalog in a transaction that is rolled
+        /// back, and checks each PL/pgSQL function with plpgsql_check after its `CREATE`. Returns
+        /// how many functions the file creates, and the checked ones.
+        async fn check(
+            &mut self,
+            conn: &mut PgConnection,
+            file: &mut File,
+            recorded: bool,
+        ) -> (usize, Vec<CheckedFunction>) {
+            // A PL/pgSQL function names its language, so the statements from the last that
+            // mentions it on only run for the triggers of trigger functions.
+            let Some(last) = file.statements.iter().rposition(|statement| {
+                file.source[statement.range]
+                    .to_ascii_lowercase()
+                    .contains("plpgsql")
+            }) else {
+                return (0, Vec::new());
+            };
+            let mut tx = conn.begin().await.expect("a transaction");
+            // Postgres' run cancelled statements after 5 seconds, see `pgls_postgres_regress`.
+            sqlx::raw_sql("set local statement_timeout = '5s'; set local lock_timeout = '5s'")
+                .execute(&mut *tx)
+                .await
+                .expect("set the timeouts");
+            self.snapshot.triggers.clear();
+            let mut created = 0;
+            let mut checked = Vec::new();
+            // Trigger functions that no trigger uses yet.
+            let mut pending: Vec<(TextRange, NodeEnum)> = Vec::new();
+            for index in 0..file.statements.len() {
+                if index > last && pending.is_empty() {
+                    break;
+                }
+                let statement = &file.statements[index];
+                if recorded && statement.verdict != Verdict::Accepted {
+                    continue;
+                }
+                let range = statement.range;
+                let sql = &file.source[range];
+                // Transaction control would end the file's transaction, and `DEALLOCATE` drop the
+                // connection's prepared statements. The rest doesn't change the catalog, which is
+                // all that plpgsql_check reads.
+                let root = match parse(sql) {
+                    Ok(Some((root, _)))
+                        if pgls_analyser::is_plain_query(&root)
+                            || matches!(
+                                root,
+                                NodeEnum::TransactionStmt(_)
+                                    | NodeEnum::CopyStmt(_)
+                                    | NodeEnum::DeallocateStmt(_)
+                                    | NodeEnum::DiscardStmt(_)
+                            ) =>
+                    {
+                        continue;
+                    }
+                    Ok(Some((root, _))) => Some(root),
+                    Ok(None) => continue,
+                    Err(()) => None,
+                };
+                let mut savepoint = (&mut *tx).begin().await.expect("a savepoint");
+                match sqlx::raw_sql(sql).execute(&mut *savepoint).await {
+                    Ok(_) => savepoint.commit().await.expect("release the savepoint"),
+                    Err(e) => {
+                        savepoint
+                            .rollback()
+                            .await
+                            .expect("roll back to the savepoint");
+                        if !recorded {
+                            let state = e.as_database_error().and_then(|e| e.code()).map_or_else(
+                                || "CLIENT_ERROR".to_owned(),
+                                |code| code.into_owned(),
+                            );
+                            file.statements[index].verdict = Verdict::Rejected(state);
+                        }
+                    }
+                }
+                if file.statements[index].verdict != Verdict::Accepted {
+                    continue;
+                }
+                let Some(root) = root else {
+                    continue;
+                };
+                if let NodeEnum::CreateFunctionStmt(create) = &root
+                    && Language::of(create) == Some(Language::PlPgSql)
+                {
+                    created += 1;
+                    pending.push((range, root));
+                } else if !matches!(root, NodeEnum::CreateTrigStmt(_)) {
+                    continue;
+                }
+                self.snapshot.triggers = Self::triggers(&mut tx).await;
+                let mut still_pending = Vec::new();
+                for (range, root) in pending.drain(..) {
+                    let sql = &file.source[range];
+                    match self.check_function(&mut tx, sql, &root).await {
+                        Ok(Some(diagnostics)) => {
+                            let function = AnalysableStatement::new(root.clone(), range)
+                                .with_sql(sql)
+                                .plpgsql_function();
+                            checked.push(CheckedFunction {
+                                range,
+                                root,
+                                function,
+                                diagnostics,
+                            });
+                        }
+                        Ok(None) => still_pending.push((range, root)),
+                        Err(e) => self.unchecked.push(ReportLine::new(
+                            file,
+                            range.start(),
+                            format!("failed: {}", truncate(&e.to_string(), REPORTED_CHARS_MAX)),
+                        )),
+                    }
+                }
+                pending = still_pending;
+            }
+            tx.rollback().await.expect("roll back the file");
+            for (range, _) in pending {
+                self.unchecked.push(ReportLine::new(
+                    file,
+                    range.start(),
+                    "not checked: a trigger function no trigger uses, or a `%TYPE` argument"
+                        .to_owned(),
+                ));
+            }
+            (created, checked)
+        }
+
+        /// Checks a function with plpgsql_check, in the transaction of its file, with every
+        /// warning class but the extra security warnings, which `all_warnings` turns on too: they
+        /// are the style rules that require qualified names (`requireFunctionSchema`, ...).
+        async fn check_function(
+            &self,
+            conn: &mut PgConnection,
+            sql: &str,
+            root: &NodeEnum,
+        ) -> Result<Option<Vec<PlPgSqlCheckDiagnostic>>, pgls_plpgsql_check::CheckError> {
+            pgls_plpgsql_check::check(PlPgSqlCheckParams {
+                conn,
+                sql,
+                ast: root,
+                snapshot: &self.snapshot,
+                fatal_errors: false,
+                other_warnings: true,
+                extra_warnings: true,
+                performance_warnings: true,
+                security_warnings: true,
+                compatibility_warnings: true,
+                without_warnings: false,
+                all_warnings: false,
+                use_incomment_options: true,
+                incomment_options_usage_warning: false,
+                constant_tracing: true,
+            })
+            .await
+        }
+
+        /// The triggers of the database, which tell `pgls_plpgsql_check::check` the tables to
+        /// check a trigger function for.
+        async fn triggers(conn: &mut PgConnection) -> Vec<Trigger> {
+            let rows: Vec<(String, String, String, String, String, i16)> = sqlx::query_as(
+                "select t.tgname::text, c.relname::text, n.nspname::text, p.proname::text, \
+                     pn.nspname::text, t.tgtype \
+                 from pg_catalog.pg_trigger t \
+                 join pg_catalog.pg_class c on c.oid = t.tgrelid \
+                 join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
+                 join pg_catalog.pg_proc p on p.oid = t.tgfoid \
+                 join pg_catalog.pg_namespace pn on pn.oid = p.pronamespace \
+                 where not t.tgisinternal",
+            )
+            .persistent(false)
+            .fetch_all(conn)
+            .await
+            .expect("the triggers");
+            rows.into_iter()
+                .map(
+                    |(name, table_name, table_schema, proc_name, proc_schema, tgtype)| Trigger {
+                        name,
+                        table_name,
+                        table_schema,
+                        proc_name,
+                        proc_schema,
+                        affected: tgtype.into(),
+                        timing: tgtype.into(),
+                        events: Vec::new(),
+                    },
+                )
+                .collect()
+        }
+
+        /// Compares what plpgsql_check found in `function` with the rules' `diagnostics` of its
+        /// file.
+        fn add(
+            &mut self,
+            file: &File,
+            function: &CheckedFunction,
+            diagnostics: &[pgls_analyser::LinterDiagnostic],
+        ) {
+            let range = function.range;
+            let sql = &file.source[range];
+            let body = PlpgsqlBody::of(&function.root, sql).expect("a checked function has a body");
+            // The rules' findings in the function, relative to it.
+            let mut findings = diagnostics
+                .iter()
+                .filter_map(|diagnostic| {
+                    let span = diagnostic.location().span?;
+                    let rule = diagnostic.category()?.name().strip_prefix("lint/")?;
+                    let span = span
+                        .checked_sub(range.start())
+                        .filter(|_| range.contains_range(span))?;
+                    Some((rule, span, false))
+                })
+                .collect::<Vec<_>>();
+            for diagnostic in &function.diagnostics {
+                let description = PrintDescription(diagnostic).to_string();
+                let message = description.split("\n\n").next().unwrap_or_default();
+                let at = diagnostic
+                    .span
+                    .map_or(range.start(), |span| range.start() + span.start());
+                let Some(rule) = diagnostic.category.name().strip_prefix("lint/") else {
+                    let state = diagnostic.advices.code.as_deref().unwrap_or("-");
+                    *self
+                        .unmapped
+                        .entry(format!("{state} {}", Self::message_template(message)))
+                        .or_default() += 1;
+                    self.extension_only.push(ReportLine::new(
+                        file,
+                        at,
+                        format!(
+                            "plpgsql_check {state}: {}",
+                            truncate(message, REPORTED_CHARS_MAX)
+                        ),
+                    ));
+                    continue;
+                };
+                let sites = diagnostic.span.map(|span| {
+                    RuleSites::of(span, &body, function.function.as_deref(), range.len())
+                });
+                let mut matched = false;
+                for (finding_rule, finding, finding_matched) in &mut findings {
+                    if *finding_rule == rule
+                        && sites.as_ref().is_some_and(|sites| sites.contains(*finding))
+                    {
+                        *finding_matched = true;
+                        matched = true;
+                    }
+                }
+                let counts = self.rules.entry(rule.to_owned()).or_default();
+                if matched {
+                    counts.both += 1;
+                } else {
+                    counts.extension_only += 1;
+                    self.extension_only.push(ReportLine::new(
+                        file,
+                        at,
+                        format!("{rule}: {}", truncate(message, REPORTED_CHARS_MAX)),
+                    ));
+                }
+            }
+            for (rule, finding, matched) in findings {
+                let text = sql[finding]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.static_findings.push(StaticFinding {
+                    rule: rule.to_owned(),
+                    line: ReportLine::new(
+                        file,
+                        range.start() + finding.start(),
+                        format!("{rule}: {}", truncate(&text, REPORTED_CHARS_MAX)),
+                    ),
+                    matched,
+                });
+            }
+        }
+
+        /// A message of plpgsql_check with `%s` for its quoted names and `%d` for its numbers,
+        /// so that the findings of one check count together.
+        fn message_template(message: &str) -> String {
+            let mut template = String::with_capacity(message.len());
+            let mut quoted = false;
+            let mut chars = message.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    quoted = !quoted;
+                    if quoted {
+                        template.push_str("\"%s");
+                    } else {
+                        template.push('"');
+                    }
+                } else if c.is_ascii_digit() && !quoted {
+                    while chars.next_if(char::is_ascii_digit).is_some() {}
+                    template.push_str("%d");
+                } else if !quoted {
+                    template.push(c);
+                }
+            }
+            template
+        }
+
+        /// The counts per rule, the plpgsql_check findings that no rule ports, the findings of
+        /// only one side, and the functions that weren't checked.
+        fn report(mut self) -> String {
+            // The rules that port a check, and those that plpgsql_check's findings map to.
+            let compared = self.rules.keys().cloned().collect::<BTreeSet<_>>();
+            let mut static_only = Vec::new();
+            for finding in self.static_findings.drain(..) {
+                if finding.matched || !compared.contains(&finding.rule) {
+                    continue;
+                }
+                if let Some(counts) = self.rules.get_mut(&finding.rule) {
+                    counts.static_only += 1;
+                }
+                static_only.push(finding.line);
+            }
+            let mut report =
+                String::from("Rule (plpgsql_check checks): both, extension only, static only\n");
+            for (rule, counts) in &self.rules {
+                let ids = self
+                    .ported
+                    .0
+                    .get(rule.as_str())
+                    .map_or_else(|| "no port".to_owned(), |ids| ids.join(", "));
+                report.push_str(&format!(
+                    "{rule} ({ids}): {}, {}, {}\n",
+                    counts.both, counts.extension_only, counts.static_only
+                ));
+            }
+            report
+                .push_str("\nplpgsql_check findings that no rule ports, by SQLSTATE and message\n");
+            for (message, count) in &self.unmapped {
+                report.push_str(&format!("{count:>5} {message}\n"));
+            }
+            for (title, lines) in [
+                ("Extension only", &mut self.extension_only),
+                ("Static only", &mut static_only),
+                ("Not checked", &mut self.unchecked),
+            ] {
+                lines.sort();
+                report.push_str(&format!("\n{title}\n"));
+                for line in lines.iter() {
+                    report.push_str(&format!("{line}\n"));
+                }
+            }
+            report
+        }
+    }
 }
 
 /// Compares the output columns that the resolver infers with the types that Postgres described

@@ -129,6 +129,31 @@ impl AnalysableStatement {
         let parsed = PlpgsqlSource::new(self.sql.as_deref()?).parse().ok()?;
         parsed.into_functions().pop().map(Arc::new)
     }
+
+    /// The statements of the function body in `self` among `stmts`, the statements of a file in
+    /// the order of their start, where the statements of a body follow the statement they are
+    /// in, like the workspace and the tests pass them: those after `self` in its range with a
+    /// function context. Empty if `self` isn't one of `stmts`.
+    ///
+    /// Cost: a binary search over `stmts`, and a step per statement of the body.
+    pub fn body_statements<'s>(
+        &self,
+        stmts: &'s [AnalysableStatement],
+    ) -> &'s [AnalysableStatement] {
+        let index = stmts.partition_point(|stmt| stmt.range.start() < self.range.start());
+        if !stmts
+            .get(index)
+            .is_some_and(|stmt| std::ptr::eq(stmt, self))
+        {
+            return &[];
+        }
+        let body = stmts.get(index + 1..).unwrap_or_default();
+        let len = body
+            .iter()
+            .take_while(|stmt| stmt.function.is_some() && self.range.contains_range(stmt.range))
+            .count();
+        body.get(..len).unwrap_or_default()
+    }
 }
 
 #[cfg(any(test, feature = "testing"))]

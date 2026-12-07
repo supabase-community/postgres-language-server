@@ -1,0 +1,25 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noShadowedParameters
+create function add_tax(amount numeric) returns numeric language plpgsql as $$
+declare
+  amount numeric := 0;
+begin
+  return amount * 1.2;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noShadowedParameters ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The variable amount shadows the parameter of the same name.
+  
+  i The parameter is declared here.
+  
+  i Where the variable is in scope, the parameter can only be read qualified with the function's name. Rename the variable.

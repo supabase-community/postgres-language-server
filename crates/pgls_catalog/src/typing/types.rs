@@ -74,6 +74,31 @@ pub(crate) fn type_category(c: &Catalog, id: &TypeId) -> Decision<(char, bool)> 
     }
 }
 
+/// Port of [`type_is_rowtype`]: whether the values of the type are rows: `record`, a composite
+/// type, or a domain over one. Unknown for unknown literals and other pseudo-types.
+///
+/// [`type_is_rowtype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/cache/lsyscache.c#L2957
+pub fn type_is_rowtype(c: &Catalog, ty: &Type) -> Decision<bool> {
+    let id = match ty {
+        Type::Record(_) => return Decision::Known(true),
+        Type::UnknownLiteral => return Decision::Unknown,
+        Type::Named(id) => id,
+    };
+    match lookup_builtin(c, "record") {
+        Decision::Known(Some(record)) if record == *id => return Decision::Known(true),
+        Decision::Known(_) => {}
+        Decision::Unknown => return Decision::Unknown,
+    }
+    match base_type(c, id).map(|base| info(c, &base)) {
+        Decision::Known(Decision::Known(t)) => match t.kind {
+            Some(TypeKind::Composite) => Decision::Known(true),
+            Some(TypeKind::Pseudo) | None => Decision::Unknown,
+            Some(_) => Decision::Known(false),
+        },
+        _ => Decision::Unknown,
+    }
+}
+
 /// Port of [`type_is_array`]: whether the type has an element type.
 ///
 /// [`type_is_array`]: https://github.com/postgres/postgres/blob/REL_18_6/src/include/utils/lsyscache.h#L218

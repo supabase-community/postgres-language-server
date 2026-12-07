@@ -9,15 +9,16 @@ use std::sync::Arc;
 
 use pgls_catalog::{Catalog, CatalogBase, Origin, Snapshot};
 use pgls_fs::PgLSPath;
-use pgls_resolve::{ColumnSource, Reference};
+use pgls_resolve::{ColumnSource, FunctionContext, Reference};
 use pgls_text_size::{TextRange, TextSize};
 use pgls_walk::{
-    AnalysableStatement, AnalysedFileContext, ResolveOptions, STOP_CHECK_INTERVAL, Unit, WalkParams,
+    AnalysableStatement, AnalysedFileContext, CollectReferences, ResolveOptions,
+    STOP_CHECK_INTERVAL, Unit, WalkParams,
 };
 
 use super::{
     WorkspaceServer,
-    document::{Document, DocumentStatement, StatementWalkInput},
+    document::{Document, DocumentStatement, PlpgsqlVariables, StatementWalkInput},
     document_cache::{CacheKey, MigrationContext, ResolvedStatement, WalkCache},
 };
 use crate::settings::Settings;
@@ -34,6 +35,16 @@ pub(super) struct EditorRequest<'a> {
     /// The migration sections of the document.
     sections: Vec<Unit>,
     context: MigrationContext,
+}
+
+/// A variable or parameter of a PL/pgSQL function and its uses, see
+/// [`WorkspaceServer::plpgsql_variable_at`].
+pub(super) struct PlpgsqlVariableUses {
+    /// Where it is declared in the document, if it was found.
+    pub(super) declaration: Option<TextRange>,
+    /// Where the statements and expressions of the function reference it in the document, in
+    /// order.
+    pub(super) references: Vec<TextRange>,
 }
 
 impl EditorRequest<'_> {
@@ -167,7 +178,7 @@ impl WorkspaceServer {
                 checkpoints: &checkpoints,
                 // The references of the statements, which the editor features read.
                 resolve: ResolveOptions {
-                    collect_references: true,
+                    collect_references: CollectReferences::All,
                     collect_lookups: false,
                 },
                 should_stop: &should_stop,
@@ -317,27 +328,46 @@ impl WorkspaceServer {
         (snapshot, Some(catalog))
     }
 
-    /// For hover on `stmt`: the references whose span contains `position`, and the database
-    /// snapshot as the statement sees it.
+    /// For hover on `stmt`: the references whose span contains `position`, the database
+    /// snapshot as the statement sees it, and the function whose parameters and variables the
+    /// references can be. That is the function whose body `stmt` is in, or the PL/pgSQL function
+    /// that `stmt` creates, whose declarations of variables are references too, see
+    /// [`PlpgsqlNames::declarations`](pgls_resolve::PlpgsqlNames::declarations).
     pub(super) fn hover_references(
         &self,
         request: &EditorRequest,
         doc: &Document,
         stmt: &DocumentStatement,
         position: TextSize,
-    ) -> (Vec<Reference>, Arc<Snapshot>) {
+    ) -> (Vec<Reference>, Arc<Snapshot>, Option<FunctionContext>) {
         let resolved = self.resolved_statements(request, doc, stmt.range());
-        let Some(resolved) = resolved
-            .iter()
-            .flat_map(|statements| statements.iter())
-            .find(|resolved| resolved.stmt.range == stmt.range())
-        else {
+        let Some((statements, resolved)) = resolved.iter().find_map(|statements| {
+            let resolved = statements
+                .iter()
+                .find(|resolved| resolved.stmt.range == stmt.range())?;
+            Some((statements, resolved))
+        }) else {
             // A statement that doesn't parse, or that has identifier parameters.
-            return (Vec::new(), self.snapshot_before(request, doc, stmt));
+            return (Vec::new(), self.snapshot_before(request, doc, stmt), None);
         };
         let position = resolved.stmt.statement_offset(position);
-        let (references, others): (Vec<_>, Vec<_>) =
-            resolved.references.iter().cloned().partition(|reference| {
+        let function = resolved
+            .stmt
+            .function
+            .as_ref()
+            .or_else(|| ResolvedStatement::plpgsql_function(statements));
+        // Only the statement that creates the function has its declarations.
+        let declarations = function
+            .filter(|_| resolved.stmt.function.is_none())
+            .and_then(|function| function.plpgsql.as_ref())
+            .into_iter()
+            .flat_map(|scope| scope.names.declarations());
+        let (references, others): (Vec<_>, Vec<_>) = resolved
+            .references
+            .iter()
+            .cloned()
+            .chain(declarations)
+            .partition(|reference| {
                 reference
                     .span()
                     .is_some_and(|span| span.contains_inclusive(position))
@@ -348,7 +378,7 @@ impl WorkspaceServer {
         } else {
             self.snapshot_before(request, doc, stmt)
         };
-        (references, snapshot)
+        (references, snapshot, function.cloned())
     }
 
     /// The references whose span contains `position`, in the innermost statement at `position`
@@ -385,6 +415,74 @@ impl WorkspaceServer {
             .collect();
         (start, references)
     }
+
+    /// The variable or parameter of the PL/pgSQL function at `position` that the name at
+    /// `position` declares or references, with its uses in the function. `None` if `position`
+    /// isn't on such a name: a name that is a column, or that the resolver can't tell from one,
+    /// has no reference to a variable.
+    ///
+    /// Cost: O(function at `position`) to locate its declarations, see
+    /// [`Document::plpgsql_variables`], and the resolved statements of the function, see
+    /// [`Self::resolved_statements`].
+    pub(super) fn plpgsql_variable_at(
+        &self,
+        request: &EditorRequest,
+        doc: &Document,
+        position: TextSize,
+    ) -> Option<PlpgsqlVariableUses> {
+        let function = doc.statements_at(position).next()?;
+        let PlpgsqlVariables {
+            declarations,
+            named,
+        } = doc.plpgsql_variables(&function)?;
+        // The uses of every variable of the function, by the index of its datum.
+        let mut uses = named;
+        for statements in self.resolved_statements(request, doc, function.range()) {
+            for resolved in statements.iter() {
+                let stmt = &resolved.stmt;
+                let scope = stmt
+                    .function
+                    .as_ref()
+                    .and_then(|function| function.plpgsql.as_ref());
+                let Some(scope) = scope.filter(|_| function.range().contains_range(stmt.range))
+                else {
+                    continue;
+                };
+                for reference in &resolved.references {
+                    // The parameters are the first datums of the function.
+                    let dno = match reference {
+                        Reference::Variable { index, .. } => scope
+                            .names
+                            .variables
+                            .get(*index)
+                            .map(|variable| variable.dno),
+                        Reference::Parameter { index, .. } => Some(*index),
+                        _ => None,
+                    };
+                    if let Some((dno, span)) = dno.zip(reference.span()) {
+                        uses.push((stmt.document_range(span), dno));
+                    }
+                }
+            }
+        }
+        uses.sort_by_key(|(range, _)| range.start());
+        let on = |range: &TextRange| range.contains_inclusive(position);
+        let dno = declarations
+            .iter()
+            .position(|declaration| declaration.as_ref().is_some_and(on))
+            .or_else(|| {
+                uses.iter()
+                    .find(|(range, _)| on(range))
+                    .map(|(_, dno)| *dno)
+            })?;
+        Some(PlpgsqlVariableUses {
+            declaration: declarations.get(dno).copied().flatten(),
+            references: uses
+                .into_iter()
+                .filter_map(|(range, of)| (of == dno).then_some(range))
+                .collect(),
+        })
+    }
 }
 
 /// Whether hover finds what `references` resolve to in the database snapshot: objects that the
@@ -415,6 +513,8 @@ fn in_database(references: &[Reference], others: &[Reference]) -> bool {
             Reference::Type { type_info, .. } | Reference::EnumLiteral { type_info, .. } => {
                 type_info.origin == Origin::Database
             }
+            // The catalog only has the operators of the database.
+            Reference::Operator { .. } => true,
             // Parameters and variables belong to a function of the file.
             Reference::Parameter { .. } | Reference::Variable { .. } => false,
             // The columns of a `*` can come from objects that the file changed, and so can the

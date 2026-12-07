@@ -1,6 +1,7 @@
 //! The formatter on any text that parses as one statement: `format_statement` doesn't panic,
 //! doesn't refuse because its output doesn't parse back to the same AST, and its output formats to
-//! itself (`FormatConfig::round_trip_failure`). The same oracle as the corpus test.
+//! itself, and so does the PL/pgSQL body of a function or `DO` block
+//! (`FormatConfig::round_trip_failure`). The same oracle as the corpus test.
 //!
 //! Every input is also formatted as a file without a template, whole and in a range picked from
 //! its bytes, and an input with a `%` or a `{` as a Go printf and a Rust fmt template, through the

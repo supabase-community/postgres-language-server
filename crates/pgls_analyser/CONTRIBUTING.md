@@ -268,13 +268,33 @@ in the same registry, configuration and walk as the other rules. `ctx.stmt()` is
   it, and the statement before it in its list, plus whether control falls off the end.
 - `expressions()`: the names in scope at each expression (`FunctionContext::plpgsql`), to resolve
   it.
+- `usage()`: `PlpgsqlUsage`, per variable (`dno`) whether the body may read it and whether it
+  assigns it. Reads are a superset of Postgres': any name in an expression that may be the
+  variable, so "not read" is certain. `variable_range(dno)` and `parameter_range(index, tokens)`
+  are where to report a variable or parameter.
+- `resolved(expr, file_context)`: an expression parsed as its statement (`PLpgSqlExpr::statement`)
+  and resolved against the catalog with those names, with what its query returns. `scope(expr)`:
+  the names in scope at it, to resolve it again, like with references.
+  `datum_types(file_context)`: the types of the parameters and variables by `dno`, where certain.
+- `assignments()` and `row_targets()`: the values assigned to typed variables (`x := value`,
+  defaults, `INTO`, `FOR` over a query) or returned as a scalar result, and the statements that
+  assign a query's columns to a list of variables.
+- `result()` and `returns()`: the declared columns of the result (`pgls_resolve::ResultShape`),
+  and the values of its `RETURN`s and `RETURN NEXT`s.
+- `body_statements()`: the statements and expressions of the body as the analyser lints them,
+  already parsed. Read their trees instead of parsing the expressions again; one that is missing
+  (not found, or doesn't parse) makes the count differ from `function().expressions()`.
+
+A rule whose check of statements also covers PL/pgSQL functions, like `assignmentTypeMismatch`,
+sets `RuleScope::StatementAndPlpgsqlFunction`: it runs on every statement, and `ctx.plpgsql()` is
+set on those that create a function.
 
 The analyses are computed on first use and shared by the rules, nothing when no such rule is
 enabled. A shared analysis is a type in `pgls_query_ext` next to `plpgsql_flow.rs`, indexed by
 statement or `dno` in flat arrays and walked with an explicit stack and a `*_max` limit; add one
 there, and a lazily computed accessor to `PlpgsqlFunctionContext`, when two rules need it.
 
-Report at a located range: `locations().statements[i].range`, `variables[dno].name`. Without one,
+Report at a located range: `locations().statements[i].range`, `variable_range(dno)`. Without one,
 report at `body_range()`, never at a guessed range. Skip the statements on line 0, which PL/pgSQL
 adds, and plpgsql_check's pragmas (`PLpgSqlStmt::is_plpgsql_check_pragma`).
 
@@ -296,6 +316,11 @@ unused parameter, anywhere in the `CREATE`, header included. A new kind of site 
 model or a body libpg_query can't parse, plpgsql_check's finding is kept, so a rule needn't cover
 every case of the check: report where those rules match, and skip the cases you can't decide.
 
+plpgsql_check's pragmas and in-comment options, like `disable:extra_warnings`, suppress the rules
+whose source has a check of that class (`PlpgsqlCheckScope` in the analyser, applied by
+`pgls_suppressions`). The class of each catalogue id is in `PlpgsqlCheckSwitch::of_check`
+(`crates/pgls_analyse`); a port needs no change there as long as it uses the catalogue's id.
+
 Put the rule in the group that matches its meaning, like `performance` for an implicit cast:
 every rule reads the catalog (`ctx.catalog()`) when a database snapshot exists, so needing the
 catalog is no reason to put a rule in `typecheck`, which is for errors Postgres raises.
@@ -303,6 +328,18 @@ catalog is no reason to put a rule in `typecheck`, which is for errors Postgres 
 Write the messages, docs and specs yourself; if you copy text or tests from plpgsql_check, vendor
 its MIT notice like `crates/pgls_pglinter/vendor`. Add the rule to `PLPGSQL_FUNCTION_RULES` in
 `tests/postgres_regress.rs` and review its findings on Postgres' regression suite.
+
+Then update the oracle snapshot. `plpgsql_check_agrees_with_static_ports` in
+`tests/postgres_regress.rs`, a database test on Linux, runs the extension and every rule on the
+PL/pgSQL functions of Postgres' regression suite and of libpg_query's PL/pgSQL regression files. It
+snapshots, per rule, how often both report a finding at one of its `RuleSites`, and how often only
+the extension or only the rule does, with each one-sided finding. The extension's findings that no
+rule ports are counted by message. A port moves its messages from that count to its rule's row:
+run the test with `INSTA_UPDATE=always` against `just db`, and explain each finding left on one side
+in the PR. There is one snapshot per Postgres major. Your database writes its major's. For the
+others, the failing `Test` jobs keep theirs in the artifact
+`snapshots-ubuntu-22.04-postgres-<major>`: `gh run download <run> -n <artifact> -D crates`, then
+rename the `.snap.new` files to `.snap`.
 
 Cost: `flow()` is O(statements) per function and `locations()` O(body), only when a rule reads
 them; 20,000 statements take 3 ms to follow in a release build. Without a function rule enabled the

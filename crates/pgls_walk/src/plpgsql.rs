@@ -2,7 +2,7 @@
 
 use pgls_query::{
     Identifier, NodeEnum,
-    protobuf::{PLpgSqlExpr, Token, a_const},
+    protobuf::{PLpgSqlExpr, Token},
 };
 use pgls_query_ext::plpgsql_source::PlpgsqlSource;
 
@@ -58,7 +58,7 @@ pub(crate) fn may_change_catalog(
             return Ok(true);
         }
         if let Some(dynamic) = stmt.dynamic_query() {
-            let Some(sql) = string_constant(&dynamic.query) else {
+            let Some(sql) = dynamic.string_constant() else {
                 return Ok(true);
             };
             if statement_may_change_catalog(&sql, &calls_catalog_function) {
@@ -123,31 +123,6 @@ fn statement_may_change_catalog(
         root => root,
     };
     !is_plain_query(runs) || calls_catalog_function(&root)
-}
-
-/// The value of `expr`, an expression of the body, if it is a string constant.
-fn string_constant(expr: &str) -> Option<String> {
-    let NodeEnum::SelectStmt(select) = pgls_query::parse(&format!("SELECT {expr}"))
-        .ok()?
-        .into_root()?
-    else {
-        return None;
-    };
-    let [target] = select.target_list.as_slice() else {
-        return None;
-    };
-    let Some(NodeEnum::ResTarget(target)) = &target.node else {
-        return None;
-    };
-    let Some(NodeEnum::AConst(constant)) = target.val.as_deref()?.node.as_ref() else {
-        return None;
-    };
-    match &constant.val {
-        Some(a_const::Val::Sval(value)) if select.from_clause.is_empty() => {
-            Some(value.sval.clone())
-        }
-        _ => None,
-    }
 }
 
 /// Whether a name in `expr` that is followed by `(` is one for which `is_function` is true.
