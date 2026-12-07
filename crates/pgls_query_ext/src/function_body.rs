@@ -63,8 +63,12 @@ impl EmbeddedStatement {
         }
     }
 
-    /// The range in the containing statement of `range` in [`Self::sql`].
+    /// The range in the statement that contains this one of `range` in [`Self::sql`].
     pub fn source_range(&self, range: TextRange) -> TextRange {
+        debug_assert!(
+            usize::from(range.end()) <= self.sql.len(),
+            "{range:?} is in the statement"
+        );
         self.offsets.range_to_source(range) + self.range.start()
     }
 }

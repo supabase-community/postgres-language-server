@@ -5,6 +5,8 @@ use crate::{ClauseBodyStyle, Comment, Layout};
 use super::prelude::*;
 
 pub(super) fn emit_select_stmt(e: &mut EventEmitter, n: &SelectStmt) {
+    // Taken before the WITH clause, so that only the outermost SELECT writes it.
+    let plpgsql_into = e.take_select_into();
     e.group_start();
 
     // Emit WITH clause (Common Table Expressions) if present
@@ -16,6 +18,8 @@ pub(super) fn emit_select_stmt(e: &mut EventEmitter, n: &SelectStmt) {
     // Check if this is a set operation (UNION/INTERSECT/EXCEPT)
     match n.op() {
         SetOperation::SetopUnion | SetOperation::SetopIntersect | SetOperation::SetopExcept => {
+            // The first operand writes it.
+            e.set_select_into(plpgsql_into);
             // Emit left operand - wrap in parentheses if it's a set operation that needs precedence protection
             // or if it has ORDER BY/LIMIT/OFFSET that would be ambiguous
             if let Some(ref larg) = n.larg {
@@ -146,6 +150,7 @@ pub(super) fn emit_select_stmt(e: &mut EventEmitter, n: &SelectStmt) {
 
     // Check if this is a VALUES clause (used in INSERT statements)
     if !n.values_lists.is_empty() {
+        e.set_select_into(plpgsql_into);
         e.token(TokenKind::VALUES_KW);
 
         e.indent_start();
@@ -214,6 +219,13 @@ pub(super) fn emit_select_stmt(e: &mut EventEmitter, n: &SelectStmt) {
             if indent {
                 e.indent_end();
             }
+        }
+
+        if n.target_list.is_empty() {
+            e.set_select_into(plpgsql_into);
+        } else if let Some(events) = plpgsql_into {
+            emit_layout_break(e);
+            e.events.extend(events);
         }
 
         // Emit INTO clause if present (SELECT ... INTO table_name)

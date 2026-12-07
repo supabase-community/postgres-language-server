@@ -1,5 +1,5 @@
 use pgls_catalog::Snapshot;
-use pgls_resolve::Reference;
+use pgls_resolve::{FunctionContext, Reference};
 use pgls_text_size::TextSize;
 use pgls_treesitter::TreeSitterContextParams;
 
@@ -7,7 +7,7 @@ use crate::{
     contextual_priority::prioritize_by_context,
     hoverables::Hoverable,
     hovered_node::HoveredNode,
-    resolved::{resolved_function, resolved_hoverable},
+    resolved::{resolved_function, resolved_hoverable, resolved_variable},
     to_markdown::format_hover_markdown,
 };
 
@@ -26,6 +26,10 @@ pub struct OnHoverParams<'a> {
     /// When one of them is of the hovered kind, hover shows the object it resolves to instead of
     /// the objects found by name.
     pub references: &'a [Reference],
+    /// The function whose body the statement is in, whose parameters and PL/pgSQL variables
+    /// [`Reference::Parameter`] and [`Reference::Variable`] reference. For the names that a
+    /// PL/pgSQL function declares, the function that the statement creates.
+    pub function: Option<&'a FunctionContext>,
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(
@@ -33,6 +37,19 @@ pub struct OnHoverParams<'a> {
     position = params.position.to_string()
 ))]
 pub fn on_hover(params: OnHoverParams) -> Option<Vec<String>> {
+    // A name that references a parameter or variable is nothing else, whatever the grammar
+    // makes of it, like `$1` or a name in a function body.
+    if let Some(item) = resolved_variable(
+        params.references,
+        params.function,
+        params.stmt_sql,
+        params.position,
+    ) {
+        return format_hover_markdown(&item, params.snapshot)
+            .ok()
+            .map(|markdown| vec![markdown]);
+    }
+
     let ctx = pgls_treesitter::context::TreesitterContext::new(TreeSitterContextParams {
         position: params.position,
         text: params.stmt_sql,
@@ -174,6 +191,7 @@ mod tests {
             stmt_sql: &sql,
             ts_tree: &tree,
             references: &[],
+            function: None,
         });
 
         assert!(hover.is_none());
@@ -218,6 +236,7 @@ mod tests {
             stmt_sql: &sql,
             ts_tree: &tree,
             references: &[],
+            function: None,
         })
     }
 

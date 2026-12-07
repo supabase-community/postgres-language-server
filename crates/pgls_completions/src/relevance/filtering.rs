@@ -185,6 +185,7 @@ impl CompletionFilter<'_> {
                 CompletionRelevanceData::Column(_)
                     | CompletionRelevanceData::Function(_)
                     | CompletionRelevanceData::Parameter { .. }
+                    | CompletionRelevanceData::Variable(_)
             )
         {
             return None;
@@ -193,7 +194,10 @@ impl CompletionFilter<'_> {
         // A column that can't be qualified, like the target of `SET col = ...`, is a name and
         // not a value.
         if current_node_kind == "column_identifier"
-            && matches!(self.data, CompletionRelevanceData::Parameter { .. })
+            && matches!(
+                self.data,
+                CompletionRelevanceData::Parameter { .. } | CompletionRelevanceData::Variable(_)
+            )
         {
             return None;
         }
@@ -229,7 +233,9 @@ impl CompletionFilter<'_> {
             "policy_identifier" => matches!(self.data, CompletionRelevanceData::Policy(_)),
 
             "any_identifier" => match self.data {
-                CompletionRelevanceData::Column(_) | CompletionRelevanceData::Parameter { .. } => {
+                CompletionRelevanceData::Column(_)
+                | CompletionRelevanceData::Parameter { .. }
+                | CompletionRelevanceData::Variable(_) => {
                     let matches_field = ctx.node_under_cursor_is_within_field(&[
                         "object_reference_1of1",
                         "object_reference_2of2",
@@ -400,7 +406,8 @@ impl CompletionFilter<'_> {
                     }
 
                     // A value, wherever a column is one, and on both sides of a condition.
-                    CompletionRelevanceData::Parameter { .. } => match clause {
+                    CompletionRelevanceData::Parameter { .. }
+                    | CompletionRelevanceData::Variable(_) => match clause {
                         WrappingClause::Select
                         | WrappingClause::Update
                         | WrappingClause::Delete
@@ -601,7 +608,8 @@ impl CompletionFilter<'_> {
         match self.data {
             CompletionRelevanceData::Table(_)
             | CompletionRelevanceData::Column(_)
-            | CompletionRelevanceData::Parameter { .. } => return None,
+            | CompletionRelevanceData::Parameter { .. }
+            | CompletionRelevanceData::Variable(_) => return None,
             _ => {}
         }
 
@@ -632,6 +640,9 @@ impl CompletionFilter<'_> {
             CompletionRelevanceData::Parameter { function, .. } => {
                 function.function_name == tail_qualifier && ctx.head_qualifier_sanitized().is_none()
             }
+
+            // Variables qualified with the label of their block aren't completed.
+            CompletionRelevanceData::Variable(_) => false,
 
             // we should never allow schema suggestions if there already was one.
             CompletionRelevanceData::Schema(_) => false,

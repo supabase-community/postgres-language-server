@@ -3,11 +3,14 @@ use std::cell::OnceCell;
 use pgls_analyse::{GroupCategory, RuleCategory, RuleGroup, RuleMetadata};
 use pgls_catalog::{Catalog, Session};
 use pgls_resolve::{
-    Finding, FunctionContext, PlpgsqlUsage, QueryOutput, Resolution, SearchPathLookup,
+    Finding, FunctionContext, PlpgsqlNames, PlpgsqlScopes, PlpgsqlUsage, QueryOutput, Resolution,
+    SearchPathLookup,
 };
 
 use pgls_query::Identifier;
-use pgls_query::protobuf::{PLpgSqlExpr, PLpgSqlFunction, RangeVar, ScanToken, Token};
+use pgls_query::protobuf::{
+    PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, RangeVar, ScanToken, SelectStmt, Token,
+};
 use pgls_query_ext::plpgsql_body::{PlpgsqlBody, PlpgsqlLocations};
 use pgls_query_ext::plpgsql_flow::PlpgsqlFlow;
 use pgls_text_size::TextRange;
@@ -216,7 +219,9 @@ impl<'a> StatementContext<'a> {
             body: OnceCell::new(),
             locations: OnceCell::new(),
             flow: OnceCell::new(),
-            expressions: OnceCell::new(),
+            queries: OnceCell::new(),
+            scopes: OnceCell::new(),
+            selects: OnceCell::new(),
             usage: OnceCell::new(),
         });
         self
@@ -276,7 +281,9 @@ pub struct PlpgsqlFunctionContext<'a> {
     body: OnceCell<Option<PlpgsqlBody<'a>>>,
     locations: OnceCell<Option<PlpgsqlLocations<'a>>>,
     flow: OnceCell<PlpgsqlFlow>,
-    expressions: OnceCell<Vec<(&'a PLpgSqlExpr, FunctionContext)>>,
+    queries: OnceCell<Vec<Option<pgls_query::NodeEnum>>>,
+    scopes: OnceCell<Option<PlpgsqlScopes<'a>>>,
+    selects: OnceCell<Vec<Option<SelectStmt>>>,
     usage: OnceCell<PlpgsqlUsage>,
 }
 
@@ -310,6 +317,14 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             .as_ref()
     }
 
+    /// Where the statement at `index` of [`PLpgSqlFunction::statements`] is, or else the body:
+    /// where a rule reports a finding on the statement.
+    pub fn statement_range(&self, index: usize) -> Option<TextRange> {
+        self.locations()
+            .and_then(|locations| locations.statements.get(index)?.range)
+            .or_else(|| self.body_range())
+    }
+
     /// Where control can go in the function, see [`PlpgsqlFlow`]. Its statements are in the order
     /// of [`PLpgSqlFunction::statements`].
     ///
@@ -318,15 +333,81 @@ impl<'a> PlpgsqlFunctionContext<'a> {
         self.flow.get_or_init(|| PlpgsqlFlow::of(self.function))
     }
 
+    /// The SQL statement that each statement of the function runs, parsed: see
+    /// [`PLpgSqlStmt::query`](pgls_query::protobuf::PLpgSqlStmt::query). `None` for the statements that run none and where it doesn't
+    /// parse. In the order of [`PLpgSqlFunction::statements`].
+    ///
+    /// Cost: a parse of each such statement, once.
+    pub fn queries(&self) -> &[Option<pgls_query::NodeEnum>] {
+        self.queries.get_or_init(|| {
+            self.function
+                .statements()
+                .map(|stmt| {
+                    let query = stmt.query()?;
+                    pgls_query::parse(&query.query).ok()?.into_root()
+                })
+                .collect()
+        })
+    }
+
+    /// The `SELECT` that Postgres parses each expression of the function as, see
+    /// [`PLpgSqlExpr::select`], in the order of [`PLpgSqlFunction::expressions`]. `None` for the
+    /// SQL statements, the arguments of cursors, which PL/pgSQL writes as a select list (see
+    /// [`PLpgSqlStmt::cursor_arguments`]), and what doesn't parse.
+    ///
+    /// Cost: a parse of each expression, once.
+    pub fn selects(&self) -> &[Option<SelectStmt>] {
+        self.selects.get_or_init(|| {
+            let arguments: Vec<&PLpgSqlExpr> = self
+                .function
+                .statements()
+                .filter_map(PLpgSqlStmt::cursor_arguments)
+                .collect();
+            self.function
+                .expressions()
+                .map(|expr| {
+                    let is_arguments = arguments.iter().any(|args| std::ptr::eq(*args, expr));
+                    if expr.is_statement() || is_arguments {
+                        return None;
+                    }
+                    expr.select()
+                })
+                .collect()
+        })
+    }
+
+    /// Where `expr`, an expression of the function, is in the statement, see
+    /// [`PlpgsqlLocations::expression`], or the body where it wasn't found.
+    pub fn expression_range(&self, expr: &PLpgSqlExpr) -> Option<TextRange> {
+        self.locations()
+            .and_then(|locations| locations.expression(expr))
+            .map(|statement| statement.range)
+            .or_else(|| self.body_range())
+    }
+
     /// The names in scope at each expression of the function, in the order of
     /// [`PLpgSqlFunction::expressions`], see [`FunctionContext::plpgsql`]. Empty if a parameter
     /// of the function can't be read.
     ///
     /// Cost: one walk over the statements and a scan of the body, once.
     pub fn expressions(&self) -> &[(&'a PLpgSqlExpr, FunctionContext)] {
-        self.expressions.get_or_init(|| {
-            FunctionContext::plpgsql(&self.stmt.root, self.function).unwrap_or_default()
-        })
+        self.scopes()
+            .map(|scopes| scopes.expressions.as_slice())
+            .unwrap_or_default()
+    }
+
+    /// The names that the function declares: its variables in their blocks, see
+    /// [`PlpgsqlNames::declared_variables`]. `None` if a parameter of the function can't be read.
+    ///
+    /// Cost: shared with [`Self::expressions`].
+    pub fn names(&self) -> Option<&PlpgsqlNames> {
+        self.scopes().map(|scopes| scopes.names.as_ref())
+    }
+
+    fn scopes(&self) -> Option<&PlpgsqlScopes<'a>> {
+        self.scopes
+            .get_or_init(|| PlpgsqlNames::of(&self.stmt.root, self.function, &[]))
+            .as_ref()
     }
 
     /// Which variables the function may read and which it assigns, by `dno`, see

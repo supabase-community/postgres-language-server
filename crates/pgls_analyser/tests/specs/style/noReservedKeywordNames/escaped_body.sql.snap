@@ -1,0 +1,17 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noReservedKeywordNames
+create function f() returns int language plpgsql as 'declare "order" int := 1; begin return "order"; end';
+
+```
+
+# Diagnostics
+lint/noReservedKeywordNames ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The name of the variable order is a reserved keyword.
+  
+  i SQL reads the name as the keyword unless it is quoted. Choose another name.

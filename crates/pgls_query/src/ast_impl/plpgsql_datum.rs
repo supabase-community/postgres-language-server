@@ -52,6 +52,15 @@ impl PLpgSqlDatum {
         }
     }
 
+    /// Whether the variable is declared `CONSTANT`. A row and a field of a record can't be.
+    pub fn is_constant(&self) -> bool {
+        match &self.node {
+            Some(p_lpg_sql_datum::Node::Var(var)) => var.isconst,
+            Some(p_lpg_sql_datum::Node::Rec(rec)) => rec.isconst,
+            _ => false,
+        }
+    }
+
     /// The default value of a variable, and the query of a cursor variable.
     pub fn expressions(&self) -> Vec<&PLpgSqlExpr> {
         match &self.node {

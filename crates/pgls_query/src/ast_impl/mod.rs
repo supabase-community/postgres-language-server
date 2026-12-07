@@ -7,6 +7,8 @@ mod constraint;
 mod create_function_stmt;
 mod def_elem;
 mod do_stmt;
+mod fetch_stmt;
+mod func_call;
 mod node;
 mod object_type;
 mod plpgsql_datum;
@@ -23,3 +25,4 @@ mod variable_set_stmt;
 
 pub use alter_domain_stmt::AlterDomainKind;
 pub use alter_table_stmt::ConstraintSite;
+pub use plpgsql_expr::PLpgSqlExprSql;

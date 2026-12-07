@@ -24,9 +24,26 @@ Code that fails at runtime for reasons other than names or types.
 | [banUncommittedTransaction](./rules/ban-uncommitted-transaction.md) ✅ 🛠 🔧 | A transaction is started but never committed or rolled back. | [squawk/ban-uncommitted-transaction](https://squawkhq.com/docs/ban-uncommitted-transaction) |
 | [identifierTooLong](./rules/identifier-too-long.md) ✅ 🔧 | Identifiers longer than 63 bytes are silently truncated. | [squawk/identifier-too-long](https://squawkhq.com/docs/identifier-too-long) |
 | [invalidDropTypeSignature](./rules/invalid-drop-type-signature.md) ✅ | `DROP TYPE` and `DROP DOMAIN` don't take a parameter list. |  |
+| [invalidFormatString](./rules/invalid-format-string.md) ✅ | A `format()` call whose format string Postgres rejects. | [plpgsql_check/format-too-few-args](https://github.com/okbob/plpgsql_check), [plpgsql_check/format-unterminated](https://github.com/okbob/plpgsql_check), [plpgsql_check/format-bad-specifier](https://github.com/okbob/plpgsql_check), [plpgsql_check/format-arg-zero](https://github.com/okbob/plpgsql_check), [plpgsql_check/format-width-dollar](https://github.com/okbob/plpgsql_check), [plpgsql_check/format-out-of-range](https://github.com/okbob/plpgsql_check) |
+| [noAutomaticVariableAssignment](./rules/no-automatic-variable-assignment.md) | Assignments to the variables that PL/pgSQL sets itself: the variable of an integer `FOR` loop, `FOUND` and the `TG_` variables. | [plpgsql_check/modified-auto-variable](https://github.com/okbob/plpgsql_check) |
+| [noCopyClientInFunction](./rules/no-copy-client-in-function.md) ✅ | `COPY FROM STDIN` or `COPY TO STDOUT` in PL/pgSQL. | [plpgsql_check/copy-client](https://github.com/okbob/plpgsql_check) |
+| [noIntoWithoutReturning](./rules/no-into-without-returning.md) ✅ | `INTO` on an `INSERT`, `UPDATE`, `DELETE` or `MERGE` without `RETURNING`. | [plpgsql_check/into-without-data](https://github.com/okbob/plpgsql_check) |
+| [noLabeledExpression](./rules/no-labeled-expression.md) ✅ | An expression of a PL/pgSQL function or `DO` block that ends in a word Postgres reads as a label. | [plpgsql_check/expression-label](https://github.com/okbob/plpgsql_check) |
+| [noMultiColumnExpression](./rules/no-multi-column-expression.md) ✅ | An expression of a PL/pgSQL function or `DO` block that returns several columns, like `x := 1, 2`. | [plpgsql_check/expr-column-count](https://github.com/okbob/plpgsql_check) |
+| [noQueryInExpression](./rules/no-query-in-expression.md) | An expression of a PL/pgSQL function or `DO` block that is a query, like `x := a from t`. | [plpgsql_check/impure-expression](https://github.com/okbob/plpgsql_check) |
+| [noReraiseOutsideHandler](./rules/no-reraise-outside-handler.md) ✅ | `RAISE` without parameters outside an exception handler. | [plpgsql_check/raise-outside-handler](https://github.com/okbob/plpgsql_check) |
+| [noStackedDiagnosticsOutsideHandler](./rules/no-stacked-diagnostics-outside-handler.md) ✅ | `GET STACKED DIAGNOSTICS` outside an exception handler. | [plpgsql_check/getdiag-outside-handler](https://github.com/okbob/plpgsql_check) |
+| [noTransactionControlInFunction](./rules/no-transaction-control-in-function.md) ✅ | Transaction control that PL/pgSQL rejects when it runs. | [plpgsql_check/commit-in-function](https://github.com/okbob/plpgsql_check), [plpgsql_check/commit-in-subtransaction](https://github.com/okbob/plpgsql_check), [plpgsql_check/sql-transaction-stmt](https://github.com/okbob/plpgsql_check) |
+| [noUnassignedOutParameters](./rules/no-unassigned-out-parameters.md) | `OUT` parameters of a PL/pgSQL function or procedure that its body never assigns. | [plpgsql_check/unmodified-out](https://github.com/okbob/plpgsql_check) |
 | [noUnreachableCode](./rules/no-unreachable-code.md) ✅ | Statements that control can never reach in a PL/pgSQL function or `DO` block. | [plpgsql_check/unreachable-code](https://github.com/okbob/plpgsql_check) |
+| [noUnreadParameters](./rules/no-unread-parameters.md) | Parameters of a PL/pgSQL function or procedure that its body assigns but never reads. | [plpgsql_check/never-read-parameter](https://github.com/okbob/plpgsql_check) |
 | [noUnreadVariables](./rules/no-unread-variables.md) | Variables of a PL/pgSQL function or `DO` block that are assigned but never read. | [plpgsql_check/never-read-variable](https://github.com/okbob/plpgsql_check) |
+| [noUnusedFormatArguments](./rules/no-unused-format-arguments.md) | A `format()` call passes an argument that its format string never reads. | [plpgsql_check/format-unused-args](https://github.com/okbob/plpgsql_check) |
+| [noUnusedParameters](./rules/no-unused-parameters.md) | Parameters of a PL/pgSQL function or procedure that its body never uses. | [plpgsql_check/unused-parameter](https://github.com/okbob/plpgsql_check) |
 | [noUnusedVariables](./rules/no-unused-variables.md) | Variables that a PL/pgSQL function or `DO` block declares but never uses. | [plpgsql_check/unused-variable](https://github.com/okbob/plpgsql_check) |
+| [noWriteInStableFunction](./rules/no-write-in-stable-function.md) ✅ | A statement that writes in a `STABLE` or `IMMUTABLE` PL/pgSQL function. | [plpgsql_check/write-in-readonly](https://github.com/okbob/plpgsql_check) |
+| [requireReturn](./rules/require-return.md) ✅ | PL/pgSQL functions whose control reaches the end of the body without a `RETURN`. | [plpgsql_check/missing-return](https://github.com/okbob/plpgsql_check) |
+| [requireSelectInto](./rules/require-select-into.md) ✅ | A query in PL/pgSQL whose rows go nowhere. | [plpgsql_check/no-destination](https://github.com/okbob/plpgsql_check) |
 | [transactionNesting](./rules/transaction-nesting.md) | Detects problematic transaction nesting that could lead to unexpected behavior. | [squawk/transaction-nesting](https://squawkhq.com/docs/transaction-nesting) |
 
 ## Destructive
@@ -73,6 +90,13 @@ Code that loses data or breaks existing clients.
 | [renamingColumn](./rules/renaming-column.md) 🛠 | Renaming columns may break existing queries and application code. | [squawk/renaming-column](https://squawkhq.com/docs/renaming-column) |
 | [renamingObject](./rules/renaming-object.md) 🛠 | Renaming an object or an enum value may break existing clients. | [squawk/renaming-object](https://squawkhq.com/docs/renaming-object) |
 | [renamingTable](./rules/renaming-table.md) 🛠 | Renaming tables may break existing queries and application code. | [squawk/renaming-table](https://squawkhq.com/docs/renaming-table) |
+
+## Performance
+
+| Rule | Description | Source |
+| --- | --- | --- |
+| [noCompositeOutParameter](./rules/no-composite-out-parameter.md) | Composite `OUT` parameters of a PL/pgSQL function or procedure with other `OUT` parameters. | [plpgsql_check/composite-out-not-single](https://github.com/okbob/plpgsql_check) |
+| [preferAssignment](./rules/prefer-assignment.md) | `SELECT expr INTO variable` without a `FROM` in a PL/pgSQL function or `DO` block, where an assignment `variable := expr` does the same. | [plpgsql_check/select-into-assign](https://github.com/okbob/plpgsql_check) |
 
 ## Safety
 
@@ -126,6 +150,10 @@ Schema design preferences. Not enabled by the recommended preset.
 | --- | --- | --- |
 | [banCharField](./rules/ban-char-field.md) 🔧 | Using CHAR(n) or CHARACTER(n) types is discouraged. | [squawk/ban-char-field](https://squawkhq.com/docs/ban-char-field) |
 | [creatingEnum](./rules/creating-enum.md) | Creating enum types is not recommended for new applications. | [eugene/W13](https://kaveland.no/eugene/hints/W13/index.html) |
+| [noRefcursorName](./rules/no-refcursor-name.md) | A cursor name given as a string in a PL/pgSQL function or `DO` block, like `curs := 'mycursor'`. | [plpgsql_check/refcursor-name](https://github.com/okbob/plpgsql_check) |
+| [noReservedKeywordNames](./rules/no-reserved-keyword-names.md) | A parameter, variable or label of a PL/pgSQL function or `DO` block whose name is a reserved keyword of SQL. | [plpgsql_check/reserved-keyword-param](https://github.com/okbob/plpgsql_check), [plpgsql_check/reserved-keyword-variable](https://github.com/okbob/plpgsql_check), [plpgsql_check/reserved-keyword-label](https://github.com/okbob/plpgsql_check) |
+| [noShadowedParameters](./rules/no-shadowed-parameters.md) | A variable of a PL/pgSQL function that has the name of a parameter of the function. | [plpgsql_check/shadowed-parameter](https://github.com/okbob/plpgsql_check) |
+| [noShadowedVariables](./rules/no-shadowed-variables.md) | A variable of a PL/pgSQL function or `DO` block that has the name of a variable of an enclosing block. | [plpgsql_check/shadowed-variable](https://github.com/okbob/plpgsql_check) |
 | [preferBigInt](./rules/prefer-big-int.md) | Prefer BIGINT over smaller integer types. | [squawk/prefer-big-int](https://squawkhq.com/docs/prefer-big-int) |
 | [preferIdentity](./rules/prefer-identity.md) | Prefer using IDENTITY columns over serial columns. | [squawk/prefer-identity](https://squawkhq.com/docs/prefer-identity) |
 | [preferJsonb](./rules/prefer-jsonb.md) 🔧 | Prefer JSONB over JSON types. | [eugene/E3](https://kaveland.no/eugene/hints/E3/index.html) |
@@ -155,6 +183,7 @@ Code that fails at runtime because of names or types.
 | [invalidMerge](./rules/invalid-merge.md) ✅ 🔌 | A `MERGE`, or `merge_action()`, that Postgres rejects. |  |
 | [invalidSelectInto](./rules/invalid-select-into.md) ✅ 🔌 | A `SELECT ... INTO` that Postgres rejects. |  |
 | [missingFromClauseEntry](./rules/missing-from-clause-entry.md) ✅ 🔌 | A column is qualified with a name that is not in the `FROM` clause. |  |
+| [noConstantAssignment](./rules/no-constant-assignment.md) ✅ 🔌 | A `CONSTANT` variable passed to an output parameter of a procedure. | [plpgsql_check/assign-constant](https://github.com/okbob/plpgsql_check) |
 | [operatorTypeMismatch](./rules/operator-type-mismatch.md) ✅ 🔌 | An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates. |  |
 | [unknownColumn](./rules/unknown-column.md) ✅ 🔌 | A column does not exist on the relation or record it is taken from. |  |
 | [unknownFunction](./rules/unknown-function.md) ✅ 🔌 | No function with this name accepts this number of arguments. |  |

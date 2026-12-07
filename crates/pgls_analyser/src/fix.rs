@@ -1,6 +1,7 @@
 //! Helpers to compute the edits of rule fixes from the tokens of a statement.
 
 use pgls_line_index::LineBreak;
+use pgls_query::Identifier;
 use pgls_query::protobuf::{KeywordKind, ScanToken, Token};
 use pgls_text_size::{TextRange, TextSize};
 
@@ -81,6 +82,16 @@ impl<'a> StatementTokens<'a> {
             .find(|&index| self.kind(index) == Some(Token::Ascii40))?;
         let last = open.checked_sub(1).filter(|&last| last > keyword)?;
         Some(self.range(keyword + 1).cover(self.range(last)))
+    }
+
+    /// The range of the identifier `name` at `offset` or in the token after it, e.g. the name of
+    /// a function parameter, whose location is that of its mode in `OUT a int`.
+    pub fn name_at(&self, offset: i32, name: &str) -> Option<TextRange> {
+        let index = self.at(offset)?;
+        (index..=index + 1)
+            .filter(|&index| index < self.tokens.len())
+            .find(|&index| Identifier::new(self.text(index)).name() == name)
+            .map(|index| self.range(index))
     }
 
     /// The closing parenthesis that matches the opening one at `open`.
