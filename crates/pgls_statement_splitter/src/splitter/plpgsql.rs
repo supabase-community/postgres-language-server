@@ -10,7 +10,7 @@ use pgls_text_size::{TextRange, TextSize};
 use super::{NEEDS_OPERAND, Splitter};
 use crate::plpgsql::{
     PlpgsqlDeclaration, PlpgsqlDeclarationKind, PlpgsqlPiece, PlpgsqlPieceKind, PlpgsqlSplit,
-    PlpgsqlStatementKind,
+    PlpgsqlStatementKind, PlpgsqlToken,
 };
 
 /// The most blocks, branches and loops open at once. Bison stops PL/pgSQL's parser at 10,000
@@ -135,9 +135,27 @@ impl<'a> PlpgsqlSplitter<'a> {
                 .all(|piece| usize::from(piece.range.end()) <= self.text.len()),
             "the pieces are in the body"
         );
+        let tokens = (0..self.p.lexed.len())
+            .filter(|&index| {
+                !matches!(
+                    self.p.lexed.kind(index),
+                    SyntaxKind::SPACE
+                        | SyntaxKind::TAB
+                        | SyntaxKind::VERTICAL_TAB
+                        | SyntaxKind::FORM_FEED
+                        | SyntaxKind::LINE_ENDING
+                        | SyntaxKind::EOF
+                )
+            })
+            .map(|index| PlpgsqlToken {
+                kind: self.p.lexed.kind(index),
+                range: self.p.lexed.range(index),
+            })
+            .collect();
         PlpgsqlSplit {
             pieces: self.pieces,
             declarations: self.declarations,
+            tokens,
         }
     }
 
@@ -431,19 +449,9 @@ impl<'a> PlpgsqlSplitter<'a> {
             }
             Some(PlpgsqlKeyword::Execute) => self.execute_statement(),
             Some(PlpgsqlKeyword::Open) => self.open_statement(),
-            Some(PlpgsqlKeyword::Fetch) => {
-                let piece = self.start_statement(PlpgsqlStatementKind::Fetch);
-                if self
-                    .skip_until(&[Until::Keyword(PlpgsqlKeyword::Into)])
-                    .is_some()
-                    && self.eat(PlpgsqlKeyword::Into)
-                {
-                    self.target(piece);
-                }
-                self.end_statement(piece);
-            }
+            Some(PlpgsqlKeyword::Fetch) => self.fetch_statement(PlpgsqlStatementKind::Fetch),
+            Some(PlpgsqlKeyword::Move) => self.fetch_statement(PlpgsqlStatementKind::Move),
             Some(PlpgsqlKeyword::Get) => self.get_diagnostics_statement(),
-            Some(PlpgsqlKeyword::Move) => self.skipped_statement(PlpgsqlStatementKind::Move),
             Some(PlpgsqlKeyword::Close) => self.skipped_statement(PlpgsqlStatementKind::Close),
             Some(PlpgsqlKeyword::Null) => self.skipped_statement(PlpgsqlStatementKind::Null),
             Some(PlpgsqlKeyword::Commit) => self.skipped_statement(PlpgsqlStatementKind::Commit),
@@ -763,6 +771,62 @@ impl<'a> PlpgsqlSplitter<'a> {
             } else {
                 break;
             }
+        }
+        self.end_statement(piece);
+    }
+
+    /// `stmt_fetch` and `stmt_move`: `FETCH [direction] [FROM | IN] cursor INTO target` and
+    /// `MOVE [direction] [FROM | IN] cursor`. The count of a direction, like the `2` of
+    /// `RELATIVE 2` or `FORWARD 2`, is an expression up to the `FROM` or `IN`, which
+    /// `read_fetch_direction` also reads when no keyword comes before it.
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3197
+    fn fetch_statement(&mut self, kind: PlpgsqlStatementKind) {
+        let piece = self.start_statement(kind);
+        self.bump();
+        let from = [
+            Until::Keyword(PlpgsqlKeyword::From),
+            Until::Keyword(PlpgsqlKeyword::In),
+        ];
+        let count = match self.keyword_of(self.p.current_pos) {
+            Some(PlpgsqlKeyword::Absolute | PlpgsqlKeyword::Relative) => {
+                self.bump();
+                true
+            }
+            // `complete_direction`: `FORWARD [count | ALL]`.
+            Some(PlpgsqlKeyword::Forward | PlpgsqlKeyword::Backward) => {
+                self.bump();
+                !matches!(
+                    self.keyword_of(self.p.current_pos),
+                    Some(PlpgsqlKeyword::From | PlpgsqlKeyword::In | PlpgsqlKeyword::All)
+                )
+            }
+            Some(
+                PlpgsqlKeyword::Next
+                | PlpgsqlKeyword::Prior
+                | PlpgsqlKeyword::First
+                | PlpgsqlKeyword::Last
+                | PlpgsqlKeyword::All
+                | PlpgsqlKeyword::From
+                | PlpgsqlKeyword::In,
+            ) => false,
+            // A count before `FROM` or `IN`, or else the cursor.
+            _ => {
+                let start = self.p.current_pos;
+                self.skip_until(&from);
+                let count = from.iter().any(|from| self.is(self.p.current_pos, *from));
+                self.p.current_pos = start;
+                count
+            }
+        };
+        if count {
+            self.construct(PlpgsqlPieceKind::Expression, piece, &from);
+        }
+        if self
+            .skip_until(&[Until::Keyword(PlpgsqlKeyword::Into)])
+            .is_some()
+            && self.eat(PlpgsqlKeyword::Into)
+        {
+            self.target(piece);
         }
         self.end_statement(piece);
     }

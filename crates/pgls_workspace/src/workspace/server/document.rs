@@ -656,7 +656,7 @@ impl Document {
     /// [`PlpgsqlBody::uncompiled_at`]. Only completions see it, and its tree isn't cached: its
     /// text changes with every keystroke, and nothing removes it from the cache.
     ///
-    /// Cost: a scan of `stmt` to find its body. If it doesn't compile, a scan of the body and a
+    /// Cost: a scan of `stmt` to find its body. If it doesn't compile, a split of the body and a
     /// tree-sitter parse of the statement at `position`.
     pub(crate) fn completion_statement(
         &self,
@@ -689,7 +689,8 @@ impl Document {
                 if let Some(body) = PlpgsqlBody::of(ast, sql).filter(|body| in_body(body.range())) {
                     let UncompiledStatement { statement, blocks } =
                         body.uncompiled_at(position - stmt.range.start())?;
-                    let function = pgls_resolve::FunctionContext::uncompiled_plpgsql(ast, blocks);
+                    let function =
+                        pgls_resolve::FunctionContext::uncompiled_plpgsql(ast, &body, blocks);
                     let uncompiled = DocumentStatement {
                         id: stmt.id.create_child(&statement.sql),
                         range: statement.range + stmt.range.start(),
