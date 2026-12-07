@@ -5,15 +5,13 @@
 use pgls_lexer::KeywordCategory;
 use pgls_pretty_print::normalize_ast;
 use pgls_query::Identifier;
-use pgls_query::protobuf::{
-    PLpgSqlFunction, PLpgSqlStmt, Token, p_lpg_sql_datum, p_lpg_sql_stmt::Node,
-};
+use pgls_query::protobuf::{PLpgSqlFunction, Token, p_lpg_sql_datum, p_lpg_sql_stmt::Node};
 use pgls_query::{LrParser, NodeEnum};
 use pgls_text_size::TextSize;
 
 use crate::SplitResult;
 use crate::plpgsql::{
-    PlpgsqlDeclarationKind, PlpgsqlKeyword, PlpgsqlPieceKind, PlpgsqlSplit, PlpgsqlStatementKind,
+    PlpgsqlDeclarationKind, PlpgsqlPieceKind, PlpgsqlSplit, PlpgsqlStatementKind,
 };
 
 /// The keywords at which the splitter starts a statement without a `;`, see `STATEMENT_STARTS`.
@@ -237,12 +235,8 @@ impl PlpgsqlSplit {
     /// Where the statements and declarations differ from `function`, the tree libpg_query
     /// compiled from `body`, one line each: the statements of [`PLpgSqlFunction::statements`]
     /// with a line, by kind and line, and the variables that the `DECLARE` section of each block
-    /// declares (`initvarnos`), by name and line. `NULL;`, which PL/pgSQL drops, and the
-    /// outermost block aren't statements of the tree, unless PL/pgSQL wraps it in a block of its
-    /// own, on line 0, because it has an exception handler or a label ([`add_dummy_return`]). The
-    /// oracle of the regression tests.
-    ///
-    /// [`add_dummy_return`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L940
+    /// declares (`initvarnos`), by name and line, see [`Self::tree_statements`]. The oracle of
+    /// the regression tests.
     pub fn tree_differences(&self, body: &str, function: &PLpgSqlFunction) -> Vec<String> {
         let wrapped = function
             .action
@@ -258,24 +252,17 @@ impl PlpgsqlSplit {
         let tree: Vec<(PlpgsqlStatementKind, usize)> = function
             .statements()
             .filter(|stmt| stmt.lineno() > 0)
-            .filter_map(|stmt| Some((Self::tree_kind(stmt)?, usize::try_from(stmt.lineno()).ok()?)))
+            .filter_map(|stmt| {
+                Some((
+                    PlpgsqlStatementKind::of(stmt)?,
+                    usize::try_from(stmt.lineno()).ok()?,
+                ))
+            })
             .collect();
         let statements: Vec<(PlpgsqlStatementKind, usize)> = self
-            .pieces
-            .iter()
-            .enumerate()
-            .filter_map(|(index, piece)| match piece.kind {
-                PlpgsqlPieceKind::Statement(PlpgsqlStatementKind::Null) => None,
-                PlpgsqlPieceKind::Statement(PlpgsqlStatementKind::Block) => {
-                    // A block is on the line of its `BEGIN`.
-                    let begin = self.pieces.iter().find(|keyword| {
-                        keyword.parent == Some(index)
-                            && keyword.kind == PlpgsqlPieceKind::Keyword(PlpgsqlKeyword::Begin)
-                    })?;
-                    (piece.parent.is_some() || wrapped)
-                        .then(|| (PlpgsqlStatementKind::Block, line(begin.range.start())))
-                }
-                PlpgsqlPieceKind::Statement(kind) => Some((kind, line(piece.range.start()))),
+            .tree_statements(function)
+            .filter_map(|(index, at)| match self.pieces.get(index)?.kind {
+                PlpgsqlPieceKind::Statement(kind) => Some((kind, line(at))),
                 _ => None,
             })
             .collect();
@@ -353,40 +340,6 @@ impl PlpgsqlSplit {
             ));
         }
         differences
-    }
-
-    /// The kind of a statement of the tree.
-    fn tree_kind(stmt: &PLpgSqlStmt) -> Option<PlpgsqlStatementKind> {
-        Some(match stmt.node.as_ref()? {
-            Node::StmtBlock(_) => PlpgsqlStatementKind::Block,
-            Node::StmtAssign(_) => PlpgsqlStatementKind::Assign,
-            Node::StmtIf(_) => PlpgsqlStatementKind::If,
-            Node::StmtCase(_) => PlpgsqlStatementKind::Case,
-            Node::StmtLoop(_) => PlpgsqlStatementKind::Loop,
-            Node::StmtWhile(_) => PlpgsqlStatementKind::While,
-            Node::StmtFori(_) | Node::StmtFors(_) | Node::StmtForc(_) | Node::StmtDynfors(_) => {
-                PlpgsqlStatementKind::For
-            }
-            Node::StmtForeachA(_) => PlpgsqlStatementKind::Foreach,
-            Node::StmtExit(stmt) if stmt.is_exit => PlpgsqlStatementKind::Exit,
-            Node::StmtExit(_) => PlpgsqlStatementKind::Continue,
-            Node::StmtReturn(_) => PlpgsqlStatementKind::Return,
-            Node::StmtReturnNext(_) => PlpgsqlStatementKind::ReturnNext,
-            Node::StmtReturnQuery(_) => PlpgsqlStatementKind::ReturnQuery,
-            Node::StmtRaise(_) => PlpgsqlStatementKind::Raise,
-            Node::StmtAssert(_) => PlpgsqlStatementKind::Assert,
-            Node::StmtExecsql(_) => PlpgsqlStatementKind::ExecSql,
-            Node::StmtDynexecute(_) => PlpgsqlStatementKind::DynExecute,
-            Node::StmtGetdiag(_) => PlpgsqlStatementKind::GetDiagnostics,
-            Node::StmtOpen(_) => PlpgsqlStatementKind::Open,
-            Node::StmtFetch(stmt) if stmt.is_move => PlpgsqlStatementKind::Move,
-            Node::StmtFetch(_) => PlpgsqlStatementKind::Fetch,
-            Node::StmtClose(_) => PlpgsqlStatementKind::Close,
-            Node::StmtPerform(_) => PlpgsqlStatementKind::Perform,
-            Node::StmtCall(_) => PlpgsqlStatementKind::Call,
-            Node::StmtCommit(_) => PlpgsqlStatementKind::Commit,
-            Node::StmtRollback(_) => PlpgsqlStatementKind::Rollback,
-        })
     }
 }
 

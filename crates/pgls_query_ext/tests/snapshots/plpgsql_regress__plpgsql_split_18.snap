@@ -2,4 +2,4 @@
 source: crates/pgls_query_ext/tests/plpgsql_regress.rs
 expression: snapshot
 ---
-500 bodies, 7293 pieces, 397 declarations, 0 differences
+500 bodies, 7297 pieces, 397 declarations, 0 differences

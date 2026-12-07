@@ -3,10 +3,11 @@
 //!
 //! The tree has no offsets: statements and variables have the line they start on, counted from
 //! the line of the opening quote of the body at `\n` only ([`plpgsql_location_to_lineno`]), and
-//! expressions keep their SQL as text, copied from the body. [`PlpgsqlBody::locate`] finds each
-//! expression after the one before it, from the line of its statement, among the tokens of the
-//! body, which PL/pgSQL scans with Postgres' scanner too. The text of an expression is the text of
-//! the body, except that PL/pgSQL
+//! expressions keep their SQL as text, copied from the body. [`PlpgsqlBody::locate`] pairs the
+//! statements and variables of the tree with the statements and declarations that
+//! [`PlpgsqlSplit`] splits the body into, in order, by kind and line, and each expression with a
+//! piece of its statement or declaration whose text is its query. The text of an expression is
+//! the text of the body, except that PL/pgSQL
 //!
 //! - replaces the `INTO target` of a SQL statement with as many spaces ([`make_execsql_stmt`]),
 //! - writes `SELECT` for the `PERFORM` of a `PERFORM` statement ([`stmt_perform`]),
@@ -23,22 +24,25 @@
 //! [`make_case`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L4122
 //! [`read_cursor_args`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3833
 
+use pgls_lexer::SyntaxKind;
 use pgls_query::NodeEnum;
 use pgls_query::protobuf::{
-    PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, Token, p_lpg_sql_datum,
-    p_lpg_sql_stmt::Node,
+    PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, p_lpg_sql_datum, p_lpg_sql_stmt::Node,
 };
 use pgls_query::{CASE_VARIABLE_PREFIX, Identifier};
+use pgls_statement_splitter::plpgsql::{
+    PlpgsqlDeclarationKind, PlpgsqlKeyword, PlpgsqlPieceKind, PlpgsqlSplit, PlpgsqlStatementKind,
+};
 use pgls_text_size::{TextRange, TextSize};
 
 use crate::function_body::{
     EmbeddedKind, EmbeddedStatement, Escape, Language, OffsetMap, StringBody, string_body, tokens,
 };
 
-/// How many steps [`PlpgsqlBody::locate`] takes: about four per statement and one per
-/// expression. Postgres stores the number of a statement in 32 bits, and a body of millions of
-/// statements takes it minutes to compile, so a walk that gets this far is broken.
-const WALK_STEPS_MAX: usize = 10_000_000;
+/// The most statements of a tree that [`PlpgsqlBody::locate`] pairs with the body. Postgres
+/// stores the number of a statement in 32 bits, and a body of millions of statements takes it
+/// minutes to compile, so a tree this large is broken.
+const STATEMENTS_MAX: usize = 10_000_000;
 
 /// The body of a PL/pgSQL function or `DO` block in the text of the statement that holds it.
 #[derive(Debug, Clone)]
@@ -51,17 +55,11 @@ pub struct PlpgsqlBody<'a> {
     range: TextRange,
     /// Maps offsets in `value` to the constant's text, which differ where it escapes characters.
     offsets: OffsetMap,
-    /// The tokens of `value`, comments included.
-    tokens: Vec<BodyToken>,
+    /// The pieces and tokens of `value`.
+    split: PlpgsqlSplit,
     /// The offset in `value` of the start of each line, line 1 first. PL/pgSQL counts lines at
     /// `\n` only, unlike [`pgls_line_index`], which also breaks them at a lone `\r`.
     line_starts: Vec<TextSize>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct BodyToken {
-    kind: Token,
-    range: TextRange,
 }
 
 /// Where the statements, expressions and variables of a PL/pgSQL function are in the statement
@@ -100,7 +98,7 @@ pub struct StatementLocation<'f> {
     pub stmt: &'f PLpgSqlStmt,
     /// A statement up to its `;`, or the head of one with a body: an `IF` up to its `THEN`, a
     /// loop up to its `LOOP`, a `CASE` up to its test expression and a block's `BEGIN`. `None`
-    /// for a statement that PL/pgSQL adds and where its first token isn't on its line.
+    /// for a statement that PL/pgSQL adds, which has no line.
     pub range: Option<TextRange>,
     /// The expressions of [`PLpgSqlStmt::expressions`], in source order.
     pub expressions: Vec<ExpressionLocation<'f>>,
@@ -133,42 +131,13 @@ struct Found {
     replaced: Vec<Escape>,
 }
 
-/// How the head of a statement ends, see [`StatementLocation::range`].
+/// What a piece of the body is paired with, see [`PlpgsqlBody::locate`].
 #[derive(Debug, Clone, Copy)]
-enum HeadEnd {
-    /// At the `;` that ends the statement.
-    Semicolon,
-    /// At the keyword, like the `THEN` of an `IF`.
-    Keyword(&'static str),
-    /// After its start or its expressions.
-    Located,
-}
-
-/// A step of [`PlpgsqlBody::locate`], in source order.
-enum Step<'f> {
-    Statement(&'f PLpgSqlStmt),
-    /// The first token of the statement at `index`: one of `keywords`, on its line.
-    Start {
-        index: usize,
-        keywords: &'static [&'static str],
-    },
-    /// Moves past a keyword, like the `IN` of a `FOR` loop, which its variable comes before.
-    Skip(&'static str),
-    /// An expression of the statement at `index`, on line `lineno` or after it.
-    Expression {
-        index: usize,
-        expr: &'f PLpgSqlExpr,
-        lineno: i32,
-    },
-    /// An expression that PL/pgSQL builds instead of copying it from the body.
-    Rewritten {
-        index: usize,
-        expr: &'f PLpgSqlExpr,
-    },
-    End {
-        index: usize,
-        end: HeadEnd,
-    },
+enum Paired {
+    /// The statement at this index of [`PlpgsqlLocations::statements`].
+    Statement(usize),
+    /// The variable at this index of [`PlpgsqlLocations::variables`].
+    Variable(usize),
 }
 
 impl EmbeddedKind {
@@ -184,8 +153,10 @@ impl EmbeddedKind {
 
 impl<'a> PlpgsqlBody<'a> {
     /// The body of the PL/pgSQL function that `stmt` creates, or of the PL/pgSQL `DO` block
-    /// `stmt` is. `sql` is the text of `stmt`. `None` for other statements, and if the body can't
-    /// be found in `sql` or scanned, like a string with an invalid escape.
+    /// `stmt` is, split into its pieces. `sql` is the text of `stmt`. `None` for other
+    /// statements, and if the body can't be found in `sql`, like a string with an invalid escape.
+    ///
+    /// Takes O(statement): it is scanned once, and the body split once, see [`PlpgsqlSplit`].
     pub fn of(stmt: &NodeEnum, sql: &'a str) -> Option<Self> {
         if Language::of_statement(stmt) != Some(Language::PlPgSql) {
             return None;
@@ -205,17 +176,7 @@ impl<'a> PlpgsqlBody<'a> {
             offsets,
         } = body;
         let size = |offset: usize| TextSize::try_from(offset).ok();
-        let tokens = pgls_query::scan(&value)
-            .ok()?
-            .tokens
-            .iter()
-            .map(|token| {
-                Some(BodyToken {
-                    kind: token.token(),
-                    range: token.range()?,
-                })
-            })
-            .collect::<Option<Vec<_>>>()?;
+        let split = PlpgsqlSplit::new(&value);
         let line_starts = std::iter::once(Some(TextSize::from(0)))
             .chain(value.match_indices('\n').map(|(i, _)| size(i + 1)))
             .collect::<Option<Vec<_>>>()?;
@@ -228,7 +189,7 @@ impl<'a> PlpgsqlBody<'a> {
             value,
             range,
             offsets,
-            tokens,
+            split,
             line_starts,
         })
     }
@@ -258,22 +219,35 @@ impl<'a> PlpgsqlBody<'a> {
         let offset = self
             .offsets
             .to_statement(offset.checked_sub(self.range.start())?);
-        let index = self
-            .tokens
-            .partition_point(|token| token.range.end() <= offset);
-        let token = self.tokens.get(index)?;
-        token
-            .range
-            .contains(offset)
-            .then(|| self.to_statement(token.range))
+        let token = self.split.token_at(offset)?;
+        Some(self.to_statement(token.range))
     }
 
-    /// The expression whose query is `query`, on line `lineno` or after it, see [`Self::find`].
-    /// `None` if there is none, or the line is not in the body. Its kind is
+    /// The expression whose query is `query`, starting on line `lineno` or, before the next `;`,
+    /// after it. `None` if there is none, or the line is not in the body. Its kind is
     /// [`EmbeddedKind::PlpgsqlExpression`]: a query alone doesn't tell whether it is a statement.
+    ///
+    /// Takes O(log pieces + the pieces on the line × query).
     pub fn find_expression(&self, query: &str, lineno: i32) -> Option<EmbeddedStatement> {
         let line = self.line(lineno)?;
-        let found = self.find(query, line.start(), line.end())?;
+        let first = self.split.token_index(line.start());
+        let semicolon = self
+            .split
+            .tokens
+            .get(first..)?
+            .iter()
+            .find(|token| token.kind == SyntaxKind::SEMICOLON)
+            .map_or(TextSize::of(self.value.as_str()), |token| {
+                token.range.start()
+            });
+        let end = line.end().max(semicolon);
+        let pieces = &self.split.pieces;
+        let first = pieces.partition_point(|piece| piece.range.start() < line.start());
+        let found = pieces
+            .get(first..)?
+            .iter()
+            .take_while(|piece| piece.range.start() < end)
+            .find_map(|piece| self.found_at(query, piece.range.start()))?;
         Some(self.embedded(query, found, EmbeddedKind::PlpgsqlExpression))
     }
 
@@ -296,9 +270,12 @@ impl<'a> PlpgsqlBody<'a> {
         };
         let near = error.near()?;
         let line = self.line(*lineno)?;
-        let token = (self.token_index(line.start())..self.tokens.len())
-            .find(|&i| self.text(i) == near)
-            .and_then(|i| self.tokens.get(i))?;
+        let token = self
+            .split
+            .tokens
+            .get(self.split.token_index(line.start())..)?
+            .iter()
+            .find(|token| self.text(token.range) == near)?;
         Some(self.to_statement(token.range))
     }
 
@@ -308,384 +285,355 @@ impl<'a> PlpgsqlBody<'a> {
     /// the line.
     pub fn statement_at(&self, lineno: i32, name: &str) -> Option<TextRange> {
         let line = self.line(lineno)?;
-        let first = self.token_index(line.start());
-        let last = self.token_index(line.end());
+        let tokens = &self.split.tokens;
+        let first = self.split.token_index(line.start());
+        let last = self.split.token_index(line.end());
+        let word = |i: usize, word: &str| {
+            i < last
+                && tokens.get(i).is_some_and(|token| {
+                    token.is_word() && self.text(token.range).eq_ignore_ascii_case(word)
+                })
+        };
+        let comment = |i: usize| tokens.get(i).is_some_and(|token| token.is_comment());
         let words: Vec<&str> = name.split_whitespace().collect();
         let start = (first..last)
-            .find(|&i| {
-                words.iter().enumerate().all(|(j, word)| {
-                    self.is_word(i + j)
-                        && i + j < last
-                        && self.text(i + j).eq_ignore_ascii_case(word)
-                })
-            })
-            .or_else(|| (first..last).find(|&i| !self.is_comment(i)))?;
+            .find(|&i| words.iter().enumerate().all(|(j, name)| word(i + j, name)))
+            .or_else(|| (first..last).find(|&i| !comment(i)))?;
         let end = if name.eq_ignore_ascii_case("if") || name.eq_ignore_ascii_case("elsif") {
-            (start..self.tokens.len()).find(|&i| self.is_keyword(i, "then"))?
+            (start..tokens.len()).find(|&i| {
+                tokens.get(i).is_some_and(|token| {
+                    token.is_word() && self.text(token.range).eq_ignore_ascii_case("then")
+                })
+            })?
         } else {
             (start..last)
-                .find(|&i| self.tokens.get(i).is_some_and(|t| t.kind == Token::Ascii59))
-                .or_else(|| (start..last).rev().find(|&i| !self.is_comment(i)))?
+                .find(|&i| {
+                    tokens
+                        .get(i)
+                        .is_some_and(|token| token.kind == SyntaxKind::SEMICOLON)
+                })
+                .or_else(|| (start..last).rev().find(|&i| !comment(i)))?
         };
         Some(self.to_statement(TextRange::new(
-            self.tokens.get(start)?.range.start(),
-            self.tokens.get(end)?.range.end(),
+            tokens.get(start)?.range.start(),
+            tokens.get(end)?.range.end(),
         )))
     }
 
     /// Where the statements, expressions and variables of `function`, the parse tree of this
-    /// body, are in the statement. Each expression is searched for after the one before it, from
-    /// the line of its statement, so that the same text twice on a line is told apart.
+    /// body, are in the statement. The statements of the tree pair with the body's statements in
+    /// order, by kind and line ([`PlpgsqlSplit::tree_statements`]), and its variables with the
+    /// names that its declarations and `FOR` loops declare, by name and line. An expression is a
+    /// piece of its statement or declaration whose text is its query, the first after the one
+    /// before it.
     ///
-    /// Takes O(body): the body was scanned once by [`Self::of`], each query is scanned, and the
-    /// cursor only moves forward. A search that fails, like for a statement that PL/pgSQL
-    /// rewrote, scans the rest of its line and its statement again.
+    /// Takes O(body): one pass over the statements and one over the pieces, each compared with
+    /// the queries of its statement that aren't found yet, which is one unless PL/pgSQL rewrote
+    /// one.
     pub fn locate<'f>(&self, function: &'f PLpgSqlFunction) -> PlpgsqlLocations<'f> {
+        let pieces = &self.split.pieces;
+        let mut paired: Vec<Option<Paired>> = vec![None; pieces.len()];
+
+        let body_statements: Vec<(usize, TextSize)> =
+            self.split.tree_statements(function).collect();
+        let mut next = 0;
         let mut statements = Vec::new();
-        // The start of each statement in `statements`, in the body's value.
-        let mut starts: Vec<Option<TextSize>> = Vec::new();
-        // Where the search for the next statement or expression starts, in the body's value.
-        let mut cursor = TextSize::from(0);
-        let mut stack: Vec<Step<'f>> = Vec::new();
-        if let Some(action) = &function.action {
-            let handlers = action.exceptions.iter().flat_map(|block| &block.exc_list);
-            stack.extend(
-                handlers
-                    .flat_map(|handler| &handler.action)
-                    .rev()
-                    .map(Step::Statement),
-            );
-            stack.extend(action.body.iter().rev().map(Step::Statement));
-        }
-        let mut steps = 0;
-        while let Some(step) = stack.pop() {
-            steps += 1;
-            if steps > WALK_STEPS_MAX {
+        for stmt in function.statements() {
+            if statements.len() == STATEMENTS_MAX {
                 tracing::warn!(
-                    "stopped locating the statements of a PL/pgSQL body after {WALK_STEPS_MAX} steps"
+                    "stopped locating the statements of a PL/pgSQL body after {STATEMENTS_MAX}"
                 );
                 break;
             }
-            match step {
-                Step::Statement(stmt) => {
-                    let index = statements.len();
-                    statements.push(StatementLocation {
-                        stmt,
-                        range: None,
-                        expressions: Vec::new(),
-                    });
-                    starts.push(None);
-                    stack.extend(Self::steps(stmt, index).into_iter().rev());
-                }
-                Step::Start { index, keywords } => {
-                    let Some(lineno) = statements.get(index).map(|s| s.stmt.lineno()) else {
-                        continue;
-                    };
-                    let Some(line) = self.line(lineno) else {
-                        continue;
-                    };
-                    let first = self.token_index(line.start().max(cursor));
-                    let last = self.token_index(line.end());
-                    let keyword = (first..last)
-                        .find(|&i| keywords.iter().any(|keyword| self.is_keyword(i, keyword)));
-                    if let Some(token) = keyword.and_then(|i| self.tokens.get(i)) {
-                        if let Some(start) = starts.get_mut(index) {
-                            *start = Some(token.range.start());
-                        }
-                        cursor = token.range.end();
-                    }
-                }
-                Step::Skip(keyword) => {
-                    let first = self.token_index(cursor);
-                    let found = (first..self.window_end(first))
-                        .find(|&i| self.is_keyword(i, keyword))
-                        .and_then(|i| self.tokens.get(i));
-                    if let Some(token) = found {
-                        cursor = token.range.end();
-                    }
-                }
-                Step::Expression {
-                    index,
-                    expr,
-                    lineno,
-                } => {
-                    let found = self.line(lineno).and_then(|line| {
-                        self.find(&expr.query, line.start().max(cursor), line.end())
-                    });
-                    let statement = found.map(|found| {
-                        cursor = found.range.end();
-                        if let Some(start @ None) = starts.get_mut(index) {
-                            *start = Some(found.range.start());
-                        }
-                        self.expression(expr, found)
-                    });
-                    if let Some(location) = statements.get_mut(index) {
-                        location
-                            .expressions
-                            .push(ExpressionLocation { expr, statement });
-                    }
-                }
-                Step::Rewritten { index, expr } => {
-                    if let Some(location) = statements.get_mut(index) {
-                        location.expressions.push(ExpressionLocation {
-                            expr,
-                            statement: None,
-                        });
-                    }
-                }
-                Step::End { index, end } => {
-                    let Some(Some(start)) = starts.get(index).copied() else {
-                        continue;
-                    };
-                    let from = self.token_index(cursor.max(start));
-                    let token = match end {
-                        HeadEnd::Semicolon => (from..self.tokens.len()).find(|&i| {
-                            self.tokens.get(i).is_some_and(|t| t.kind == Token::Ascii59)
-                        }),
-                        HeadEnd::Keyword(keyword) => {
-                            (from..self.window_end(from)).find(|&i| self.is_keyword(i, keyword))
-                        }
-                        HeadEnd::Located => None,
-                    };
-                    let end = token
-                        .and_then(|i| self.tokens.get(i))
-                        .map_or(cursor.max(start), |token| token.range.end());
-                    cursor = end;
-                    if let Some(location) = statements.get_mut(index) {
-                        location.range = Some(self.to_statement(TextRange::new(start, end)));
-                    }
-                }
+            let piece = self.statement_piece(stmt, &body_statements, &mut next);
+            if let Some(piece) = piece.and_then(|piece| paired.get_mut(piece)) {
+                *piece = Some(Paired::Statement(statements.len()));
             }
+            let mut expressions = stmt.expressions();
+            // The parameters of `RAISE` come before its options.
+            if let Some(Node::StmtRaise(raise)) = &stmt.node {
+                let options = raise.options.iter().filter(|o| o.expr.is_some()).count();
+                let options = options.min(expressions.len());
+                expressions.rotate_left(options);
+            }
+            statements.push(StatementLocation {
+                stmt,
+                range: piece.and_then(|piece| self.head(piece)),
+                expressions: expressions
+                    .into_iter()
+                    .map(|expr| ExpressionLocation {
+                        expr,
+                        statement: None,
+                    })
+                    .collect(),
+            });
+        }
+
+        let mut variables: Vec<VariableLocation<'f>> = function
+            .datums
+            .iter()
+            .map(|datum| VariableLocation {
+                datum,
+                name: None,
+                expressions: datum
+                    .expressions()
+                    .into_iter()
+                    .map(|expr| ExpressionLocation {
+                        expr,
+                        statement: None,
+                    })
+                    .collect(),
+            })
+            .collect();
+        self.name_variables(&mut variables, &mut paired);
+
+        // The expressions of the statements and variables, and the heads of the statements whose
+        // head ends at a keyword or at their first expression.
+        let mut next_expression = vec![0; statements.len()];
+        let mut head_done = vec![false; statements.len()];
+        let mut next_default = vec![0; variables.len()];
+        for (index, piece) in pieces.iter().enumerate() {
+            let Some(parent) = piece.parent else {
+                continue;
+            };
+            match paired.get(parent).copied().flatten() {
+                Some(Paired::Statement(at)) => {
+                    let (Some(location), Some(next), Some(done), Some(statement)) = (
+                        statements.get_mut(at),
+                        next_expression.get_mut(at),
+                        head_done.get_mut(at),
+                        pieces.get(parent),
+                    ) else {
+                        continue;
+                    };
+                    let PlpgsqlPieceKind::Statement(kind) = statement.kind else {
+                        continue;
+                    };
+                    let start = match (kind, piece.kind) {
+                        // `PERFORM` is written as `SELECT`, and an assignment has its target.
+                        (PlpgsqlStatementKind::Perform, PlpgsqlPieceKind::Expression)
+                        | (PlpgsqlStatementKind::Assign, PlpgsqlPieceKind::Target) => {
+                            statement.range.start()
+                        }
+                        (_, PlpgsqlPieceKind::Expression | PlpgsqlPieceKind::Query) => {
+                            piece.range.start()
+                        }
+                        (_, PlpgsqlPieceKind::Keyword(keyword)) => {
+                            if !*done {
+                                *done = matches!(
+                                    keyword,
+                                    PlpgsqlKeyword::Then
+                                        | PlpgsqlKeyword::Loop
+                                        | PlpgsqlKeyword::When
+                                );
+                                if *done && keyword != PlpgsqlKeyword::When {
+                                    location.range = location
+                                        .range
+                                        .map(|head| head.cover(self.to_statement(piece.range)));
+                                }
+                            }
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    let found = self.locate_expression(&mut location.expressions, next, start);
+                    // The head of a `CASE` ends at its test expression.
+                    if let Some(found) = found
+                        && kind == PlpgsqlStatementKind::Case
+                        && !*done
+                    {
+                        location.range = location.range.map(|head| head.cover(found));
+                    }
+                }
+                Some(Paired::Variable(at)) => {
+                    if let (Some(location), Some(next)) =
+                        (variables.get_mut(at), next_default.get_mut(at))
+                        && matches!(
+                            piece.kind,
+                            PlpgsqlPieceKind::Expression | PlpgsqlPieceKind::Query
+                        )
+                    {
+                        self.locate_expression(
+                            &mut location.expressions,
+                            next,
+                            piece.range.start(),
+                        );
+                    }
+                }
+                None => {}
+            }
+            debug_assert!(index > parent, "a parent comes before its pieces");
         }
         PlpgsqlLocations {
             statements,
-            variables: function
-                .datums
-                .iter()
-                .map(|datum| self.variable(datum))
-                .collect(),
+            variables,
         }
     }
 
-    /// The steps that locate `stmt`, the statement at `index`: its start, its expressions in
-    /// source order, the end of its head, and the statements and expressions of its body.
-    fn steps<'f>(stmt: &'f PLpgSqlStmt, index: usize) -> Vec<Step<'f>> {
-        let lineno = stmt.lineno();
-        let start = |keywords: &'static [&'static str]| Step::Start { index, keywords };
-        let expression = |expr: &'f PLpgSqlExpr| Step::Expression {
-            index,
-            expr,
-            lineno,
-        };
-        let expressions = |exprs: &[&'f Option<PLpgSqlExpr>]| {
-            exprs
-                .iter()
-                .filter_map(|expr| expr.as_ref())
-                .map(expression)
-                .collect::<Vec<_>>()
-        };
-        let list = |exprs: &'f [PLpgSqlExpr]| exprs.iter().map(expression).collect::<Vec<_>>();
-        let end = |end| Step::End { index, end };
-        let statements = |stmts: &'f [PLpgSqlStmt]| stmts.iter().map(Step::Statement);
-        let Some(node) = &stmt.node else {
-            return Vec::new();
-        };
-        let mut steps = Vec::new();
-        match node {
-            Node::StmtBlock(block) => {
-                steps.extend([start(&["begin"]), end(HeadEnd::Located)]);
-                steps.extend(statements(&block.body));
-                let handlers = block.exceptions.iter().flat_map(|block| &block.exc_list);
-                steps.extend(handlers.flat_map(|handler| statements(&handler.action)));
-            }
-            Node::StmtAssign(stmt) => {
-                steps.extend(expressions(&[&stmt.expr]));
-                steps.push(end(HeadEnd::Semicolon));
-            }
-            Node::StmtIf(stmt) => {
-                steps.push(start(&["if"]));
-                steps.extend(expressions(&[&stmt.cond]));
-                steps.push(end(HeadEnd::Keyword("then")));
-                steps.extend(statements(&stmt.then_body));
-                for elsif in &stmt.elsif_list {
-                    if let Some(cond) = &elsif.cond {
-                        steps.push(Step::Expression {
-                            index,
-                            expr: cond,
-                            lineno: elsif.lineno,
-                        });
-                    }
-                    steps.extend(statements(&elsif.stmts));
-                }
-                steps.extend(statements(&stmt.else_body));
-            }
-            Node::StmtCase(stmt) => {
-                steps.push(start(&["case"]));
-                steps.extend(expressions(&[&stmt.t_expr]));
-                steps.push(end(HeadEnd::Located));
-                for when in &stmt.case_when_list {
-                    if let Some(expr) = &when.expr {
-                        steps.push(Step::Expression {
-                            index,
-                            expr,
-                            lineno: when.lineno,
-                        });
-                    }
-                    steps.extend(statements(&when.stmts));
-                }
-                steps.extend(statements(&stmt.else_stmts));
-            }
-            Node::StmtLoop(stmt) => {
-                steps.extend([start(&["loop"]), end(HeadEnd::Located)]);
-                steps.extend(statements(&stmt.body));
-            }
-            Node::StmtWhile(stmt) => {
-                steps.push(start(&["while"]));
-                steps.extend(expressions(&[&stmt.cond]));
-                steps.push(end(HeadEnd::Keyword("loop")));
-                steps.extend(statements(&stmt.body));
-            }
-            Node::StmtFori(stmt) => {
-                steps.extend([start(&["for"]), Step::Skip("in")]);
-                steps.extend(expressions(&[&stmt.lower, &stmt.upper, &stmt.step]));
-                steps.push(end(HeadEnd::Keyword("loop")));
-                steps.extend(statements(&stmt.body));
-            }
-            Node::StmtFors(stmt) => {
-                steps.extend([start(&["for"]), Step::Skip("in")]);
-                steps.extend(expressions(&[&stmt.query]));
-                steps.push(end(HeadEnd::Keyword("loop")));
-                steps.extend(statements(&stmt.body));
-            }
-            Node::StmtForc(stmt) => {
-                steps.push(start(&["for"]));
-                if let Some(expr) = &stmt.argquery {
-                    steps.push(Step::Rewritten { index, expr });
-                }
-                steps.push(end(HeadEnd::Keyword("loop")));
-                steps.extend(statements(&stmt.body));
-            }
-            Node::StmtForeachA(stmt) => {
-                steps.extend([start(&["foreach"]), Step::Skip("array")]);
-                steps.extend(expressions(&[&stmt.expr]));
-                steps.push(end(HeadEnd::Keyword("loop")));
-                steps.extend(statements(&stmt.body));
-            }
-            Node::StmtDynfors(stmt) => {
-                steps.extend([start(&["for"]), Step::Skip("in")]);
-                steps.extend(expressions(&[&stmt.query]));
-                steps.extend(list(&stmt.params));
-                steps.push(end(HeadEnd::Keyword("loop")));
-                steps.extend(statements(&stmt.body));
-            }
-            Node::StmtExit(stmt) => {
-                steps.push(start(&["exit", "continue"]));
-                steps.extend(expressions(&[&stmt.cond]));
-                steps.push(end(HeadEnd::Semicolon));
-            }
-            Node::StmtReturn(stmt) => {
-                steps.push(start(&["return"]));
-                steps.extend(expressions(&[&stmt.expr]));
-                steps.push(end(HeadEnd::Semicolon));
-            }
-            Node::StmtReturnNext(stmt) => {
-                steps.push(start(&["return"]));
-                steps.extend(expressions(&[&stmt.expr]));
-                steps.push(end(HeadEnd::Semicolon));
-            }
-            Node::StmtReturnQuery(stmt) => {
-                steps.push(start(&["return"]));
-                steps.extend(expressions(&[&stmt.query, &stmt.dynquery]));
-                steps.extend(list(&stmt.params));
-                steps.push(end(HeadEnd::Semicolon));
-            }
-            Node::StmtRaise(stmt) => {
-                steps.push(start(&["raise"]));
-                steps.extend(list(&stmt.params));
-                let options: Vec<_> = stmt.options.iter().map(|option| &option.expr).collect();
-                steps.extend(expressions(&options));
-                steps.push(end(HeadEnd::Semicolon));
-            }
-            Node::StmtAssert(stmt) => {
-                steps.push(start(&["assert"]));
-                steps.extend(expressions(&[&stmt.cond, &stmt.message]));
-                steps.push(end(HeadEnd::Semicolon));
-            }
-            Node::StmtExecsql(stmt) => {
-                steps.extend(expressions(&[&stmt.sqlstmt]));
-                steps.push(end(HeadEnd::Semicolon));
-            }
-            Node::StmtDynexecute(stmt) => {
-                steps.push(start(&["execute"]));
-                steps.extend(expressions(&[&stmt.query]));
-                steps.extend(list(&stmt.params));
-                steps.push(end(HeadEnd::Semicolon));
-            }
-            Node::StmtOpen(stmt) => {
-                steps.push(start(&["open"]));
-                if let Some(expr) = &stmt.argquery {
-                    steps.push(Step::Rewritten { index, expr });
-                }
-                steps.extend(expressions(&[&stmt.query, &stmt.dynquery]));
-                steps.extend(list(&stmt.params));
-                steps.push(end(HeadEnd::Semicolon));
-            }
-            Node::StmtFetch(stmt) => {
-                steps.push(start(&["fetch", "move"]));
-                steps.extend(expressions(&[&stmt.expr]));
-                steps.push(end(HeadEnd::Semicolon));
-            }
-            Node::StmtPerform(stmt) => {
-                steps.extend(expressions(&[&stmt.expr]));
-                steps.push(end(HeadEnd::Semicolon));
-            }
-            Node::StmtCall(stmt) => {
-                steps.extend(expressions(&[&stmt.expr]));
-                steps.push(end(HeadEnd::Semicolon));
-            }
-            Node::StmtGetdiag(_) => steps.extend([start(&["get"]), end(HeadEnd::Semicolon)]),
-            Node::StmtClose(_) => steps.extend([start(&["close"]), end(HeadEnd::Semicolon)]),
-            Node::StmtCommit(_) => steps.extend([start(&["commit"]), end(HeadEnd::Semicolon)]),
-            Node::StmtRollback(_) => {
-                steps.extend([start(&["rollback"]), end(HeadEnd::Semicolon)]);
-            }
+    /// The statement of the body that `stmt`, a statement of the tree, is: the first of
+    /// `statements` from `next` on, the statements of [`PlpgsqlSplit::tree_statements`], on its
+    /// line and of its kind. Moves `next` past it. `None` for a statement without a line, which
+    /// PL/pgSQL adds.
+    fn statement_piece(
+        &self,
+        stmt: &PLpgSqlStmt,
+        statements: &[(usize, TextSize)],
+        next: &mut usize,
+    ) -> Option<usize> {
+        let lineno = usize::try_from(stmt.lineno()).ok().filter(|&n| n > 0)?;
+        let kind = PlpgsqlStatementKind::of(stmt)?;
+        // Statements of the body before the line aren't in the tree.
+        while statements
+            .get(*next)
+            .is_some_and(|&(_, at)| self.lineno_of(at) < lineno)
+        {
+            *next += 1;
         }
-        steps
+        let rest = statements.get(*next..)?;
+        let position = rest
+            .iter()
+            .take_while(|&&(_, at)| self.lineno_of(at) == lineno)
+            .position(|&(piece, _)| {
+                self.split.pieces.get(piece).map(|piece| piece.kind)
+                    == Some(PlpgsqlPieceKind::Statement(kind))
+            })?;
+        *next += position + 1;
+        rest.get(position).map(|&(piece, _)| piece)
     }
 
-    /// Where `datum` is declared, by its name on its line, and its expressions after the name.
-    fn variable<'f>(&self, datum: &'f PLpgSqlDatum) -> VariableLocation<'f> {
-        let refname = match &datum.node {
-            Some(p_lpg_sql_datum::Node::Var(var)) => var.refname.as_str(),
-            Some(p_lpg_sql_datum::Node::Row(row)) => row.refname.as_str(),
-            Some(p_lpg_sql_datum::Node::Rec(rec)) => rec.refname.as_str(),
-            Some(p_lpg_sql_datum::Node::Recfield(_)) | None => "",
+    /// The head of the statement at `piece`, as far as the statement itself tells: a block's
+    /// `BEGIN`, the first token of a statement with a body, which its `THEN`, `LOOP` or test
+    /// expression extends in [`Self::locate`], and any other statement up to its `;`.
+    fn head(&self, piece: usize) -> Option<TextRange> {
+        let statement = self.split.pieces.get(piece)?;
+        let range = match statement.kind {
+            PlpgsqlPieceKind::Statement(PlpgsqlStatementKind::Block) => {
+                self.split
+                    .pieces
+                    .get(piece + 1..)?
+                    .iter()
+                    .find(|keyword| {
+                        keyword.parent == Some(piece)
+                            && keyword.kind == PlpgsqlPieceKind::Keyword(PlpgsqlKeyword::Begin)
+                    })?
+                    .range
+            }
+            PlpgsqlPieceKind::Statement(
+                PlpgsqlStatementKind::If
+                | PlpgsqlStatementKind::Case
+                | PlpgsqlStatementKind::Loop
+                | PlpgsqlStatementKind::While
+                | PlpgsqlStatementKind::For
+                | PlpgsqlStatementKind::Foreach,
+            ) => self.split.token_at(statement.range.start())?.range,
+            _ => statement.range,
         };
-        let line = datum.lineno().and_then(|lineno| self.line(lineno));
-        let name = line.and_then(|line| {
-            let first = self.token_index(line.start());
-            let last = self.token_index(line.end());
-            (first..last)
-                .find(|&i| self.is_word(i) && Identifier::new(self.text(i)).name() == refname)
-                .and_then(|i| self.tokens.get(i))
-                .map(|token| token.range)
+        Some(self.to_statement(range))
+    }
+
+    /// Pairs the variables with the names that declare them: those of the declarations, and the
+    /// variable of each `FOR` loop, which declares the record of a loop over a cursor, in source
+    /// order, by line and name. A variable whose declaration has expressions is paired with its
+    /// piece in `paired`.
+    fn name_variables(
+        &self,
+        variables: &mut [VariableLocation<'_>],
+        paired: &mut [Option<Paired>],
+    ) {
+        let pieces = &self.split.pieces;
+        let start = |piece: usize| pieces.get(piece).map(|piece| piece.range.start());
+        // In the order of the pieces that declare them, which puts the arguments of a cursor
+        // before it, like PL/pgSQL.
+        let declarations = self.split.declarations.iter().filter_map(|declaration| {
+            let piece = match declaration.kind {
+                PlpgsqlDeclarationKind::Variable | PlpgsqlDeclarationKind::Cursor => {
+                    Some(declaration.piece)
+                }
+                PlpgsqlDeclarationKind::CursorArgument | PlpgsqlDeclarationKind::LoopVariable => {
+                    None
+                }
+                PlpgsqlDeclarationKind::Alias => return None,
+            };
+            Some((start(declaration.piece)?, declaration.name, piece))
         });
-        let expressions = datum
-            .expressions()
+        let loops = pieces.iter().filter_map(|piece| {
+            let parent = piece.parent?;
+            (piece.kind == PlpgsqlPieceKind::Target
+                && pieces.get(parent)?.kind
+                    == PlpgsqlPieceKind::Statement(PlpgsqlStatementKind::For))
+            .then_some((start(parent)?, piece.range, None))
+        });
+        let mut names: Vec<(TextSize, TextRange, Option<usize>)> =
+            declarations.chain(loops).collect();
+        names.sort_by_key(|(start, _, _)| *start);
+        // The variable of an integer `FOR` loop is a declaration and the loop's target.
+        names.dedup_by_key(|(_, name, _)| *name);
+        let names: Vec<(TextRange, Option<usize>)> = names
             .into_iter()
-            .map(|expr| ExpressionLocation {
-                expr,
-                statement: name
-                    .zip(line)
-                    .and_then(|(name, line)| self.find(&expr.query, name.end(), line.end()))
-                    .map(|found| self.expression(expr, found)),
-            })
+            .map(|(_, name, piece)| (name, piece))
             .collect();
-        VariableLocation {
-            datum,
-            name: name.map(|name| self.to_statement(name)),
-            expressions,
+
+        let mut next = 0;
+        for (index, variable) in variables.iter_mut().enumerate() {
+            let refname = match &variable.datum.node {
+                Some(p_lpg_sql_datum::Node::Var(var)) => var.refname.as_str(),
+                Some(p_lpg_sql_datum::Node::Row(row)) => row.refname.as_str(),
+                Some(p_lpg_sql_datum::Node::Rec(rec)) => rec.refname.as_str(),
+                Some(p_lpg_sql_datum::Node::Recfield(_)) | None => continue,
+            };
+            let Some(lineno) = variable
+                .datum
+                .lineno()
+                .and_then(|lineno| usize::try_from(lineno).ok())
+                .filter(|&lineno| lineno > 0)
+            else {
+                continue;
+            };
+            while names
+                .get(next)
+                .is_some_and(|(name, _)| self.lineno_of(name.start()) < lineno)
+            {
+                next += 1;
+            }
+            let Some(rest) = names.get(next..) else {
+                continue;
+            };
+            let Some(position) = rest
+                .iter()
+                .take_while(|(name, _)| self.lineno_of(name.start()) == lineno)
+                .position(|(name, _)| Identifier::new(self.text(*name)).name() == refname)
+            else {
+                continue;
+            };
+            let Some(&(name, piece)) = rest.get(position) else {
+                continue;
+            };
+            next += position + 1;
+            variable.name = Some(self.to_statement(name));
+            if let Some(piece) = piece.and_then(|piece| paired.get_mut(piece)) {
+                *piece = Some(Paired::Variable(index));
+            }
         }
+    }
+
+    /// Locates the first of `expressions` from `next` on whose query is the text at `start` of
+    /// the body's value, and moves `next` past it. Returns where it is in the statement.
+    fn locate_expression(
+        &self,
+        expressions: &mut [ExpressionLocation<'_>],
+        next: &mut usize,
+        start: TextSize,
+    ) -> Option<TextRange> {
+        let rest = expressions.get_mut(*next..)?;
+        let (position, found) = rest.iter().enumerate().find_map(|(position, expression)| {
+            Some((position, self.found_at(&expression.expr.query, start)?))
+        })?;
+        let expression = rest.get_mut(position)?;
+        let statement = self.expression(expression.expr, found);
+        let range = statement.range;
+        expression.statement = Some(statement);
+        *next += position + 1;
+        Some(range)
     }
 
     /// The range in the body's value of line `lineno`, without its `\n`. `None` if the body has
@@ -703,55 +651,21 @@ impl<'a> PlpgsqlBody<'a> {
         Some(TextRange::new(start, end))
     }
 
-    /// The index of the first token that starts at `offset` of the value or after it.
-    fn token_index(&self, offset: TextSize) -> usize {
-        self.tokens
-            .partition_point(|token| token.range.start() < offset)
+    /// The line of `offset` of the body's value, as PL/pgSQL counts them, see [`Self::line`].
+    fn lineno_of(&self, offset: TextSize) -> usize {
+        self.line_starts.partition_point(|&start| start <= offset)
     }
 
-    /// The index of the first `;` from the token at `index` on, where a statement ends.
-    fn window_end(&self, index: usize) -> usize {
-        self.tokens
-            .get(index..)
-            .and_then(|tokens| tokens.iter().position(|token| token.kind == Token::Ascii59))
-            .map_or(self.tokens.len(), |position| index + position)
-    }
-
-    fn text(&self, index: usize) -> &str {
-        self.tokens
-            .get(index)
-            .and_then(|token| self.value.get(std::ops::Range::<usize>::from(token.range)))
+    fn text(&self, range: TextRange) -> &str {
+        self.value
+            .get(std::ops::Range::<usize>::from(range))
             .unwrap_or_default()
     }
 
-    fn is_comment(&self, index: usize) -> bool {
-        self.tokens
-            .get(index)
-            .is_some_and(|token| matches!(token.kind, Token::SqlComment | Token::CComment))
-    }
-
-    /// Whether the token at `index` is a word, a keyword or an identifier, and not a constant,
-    /// an operator or a comment.
-    fn is_word(&self, index: usize) -> bool {
-        self.text(index)
-            .starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '"')
-            && self.tokens.get(index).is_some_and(|token| {
-                !matches!(
-                    token.kind,
-                    Token::SqlComment | Token::CComment | Token::Sconst | Token::Usconst
-                )
-            })
-    }
-
-    fn is_keyword(&self, index: usize, keyword: &str) -> bool {
-        self.is_word(index) && self.text(index).eq_ignore_ascii_case(keyword)
-    }
-
-    /// The expression whose query is `query` at `from` of the body's value or after it. It starts
-    /// before `line_end`, the end of the line of its statement, or before the next `;`, and
-    /// doesn't contain a `;`: PL/pgSQL reads expressions up to a `;` outside of string constants,
-    /// like the scanner splits them. So a search takes O(line + statement).
-    fn find(&self, query: &str, from: TextSize, line_end: TextSize) -> Option<Found> {
+    /// The expression whose query is `query` at `start` of the body's value: the text from
+    /// `start` on is a copy of the query, except for what PL/pgSQL rewrites, see the module
+    /// documentation. Takes O(query).
+    fn found_at(&self, query: &str, start: TextSize) -> Option<Found> {
         // The `WHEN` values of a `CASE` with a test expression are compared to a variable.
         let (prefix, inner, suffix) = match query
             .strip_prefix('"')
@@ -762,130 +676,75 @@ impl<'a> PlpgsqlBody<'a> {
             Some(values) => (query.len() - values.len() - 1, values, 1),
             None => (0, query, 0),
         };
-        let query_tokens: Vec<TextRange> = pgls_query::scan(inner)
-            .ok()?
-            .tokens
-            .iter()
-            .map(|token| token.range())
-            .collect::<Option<_>>()?;
-        let first = self.token_index(from);
-        let mut end = self.window_end(first);
-        let last = end.max(self.token_index(line_end));
-        let mut found = None;
-        for i in first..last {
-            if i == end {
-                end = self.window_end(i + 1);
-                continue;
+        let size = |offset: usize| TextSize::try_from(offset).ok();
+        let text = self.value.get(usize::from(start)..)?;
+        let mut replaced = Vec::new();
+        let perform = "perform".len();
+        let len = match (inner.strip_prefix("SELECT"), text.get(..perform)) {
+            // `PERFORM` is written as `SELECT`, which is one byte shorter.
+            (Some(rest), Some(keyword))
+                if keyword.eq_ignore_ascii_case("perform")
+                    && text.get(perform..perform + rest.len()) == Some(rest) =>
+            {
+                replaced.push(Escape {
+                    statement: TextRange::up_to(TextSize::of("SELECT")),
+                    source: TextRange::up_to(TextSize::of("perform")),
+                });
+                inner.len() + 1
             }
-            found = self.match_at(i, end, inner, &query_tokens);
-            if found.is_some() {
-                break;
+            _ => {
+                let copy = text.get(..inner.len())?;
+                if copy != inner {
+                    // The `INTO target` of a SQL statement is blanked in its query, up to the
+                    // token after it.
+                    let into = inner
+                        .bytes()
+                        .zip(copy.bytes())
+                        .position(|(query, text)| query != text)?;
+                    let blank = inner
+                        .get(into..)?
+                        .bytes()
+                        .take_while(|&byte| byte == b' ')
+                        .count();
+                    let target = TextRange::new(size(into)?, size(into + blank)?);
+                    if !copy
+                        .get(into..into + "into".len())
+                        .is_some_and(|word| word.eq_ignore_ascii_case("into"))
+                        || inner.get(into + blank..) != copy.get(into + blank..)
+                    {
+                        return None;
+                    }
+                    replaced.push(Escape {
+                        statement: target,
+                        source: target,
+                    });
+                }
+                inner.len()
             }
-        }
-        let mut found = found?;
+        };
+        let mut found = Found {
+            range: TextRange::at(start, size(len)?),
+            replaced,
+        };
         if prefix > 0 {
-            let size = |offset: usize| TextSize::try_from(offset).unwrap_or_default();
             let len = found.range.len();
             let at = |offset: TextSize| TextRange::empty(offset);
             for part in &mut found.replaced {
-                part.statement += size(prefix);
+                part.statement += size(prefix)?;
             }
             found.replaced.insert(
                 0,
                 Escape {
-                    statement: TextRange::up_to(size(prefix)),
+                    statement: TextRange::up_to(size(prefix)?),
                     source: at(0.into()),
                 },
             );
             found.replaced.push(Escape {
-                statement: TextRange::at(size(prefix) + size(inner.len()), size(suffix)),
+                statement: TextRange::at(size(prefix)? + size(inner.len())?, size(suffix)?),
                 source: at(len),
             });
         }
         Some(found)
-    }
-
-    /// The match of `query`, whose tokens are `query_tokens`, at the token at `index`, with the
-    /// tokens before `end`.
-    fn match_at(
-        &self,
-        index: usize,
-        end: usize,
-        query: &str,
-        query_tokens: &[TextRange],
-    ) -> Option<Found> {
-        let query_text = |j: usize| {
-            query_tokens
-                .get(j)
-                .and_then(|range| query.get(std::ops::Range::<usize>::from(*range)))
-        };
-        let start = self.tokens.get(index)?.range.start();
-        let mut replaced = Vec::new();
-        let (mut j, mut k) = (0, index);
-        // `PERFORM` is written as `SELECT`, which is one byte shorter.
-        let perform = query_text(0) == Some("SELECT") && self.is_keyword(index, "perform");
-        if perform {
-            replaced.push(Escape {
-                statement: TextRange::up_to(TextSize::of("SELECT")),
-                source: TextRange::up_to(TextSize::of("perform")),
-            });
-            (j, k) = (1, index + 1);
-        }
-        while let Some(text) = query_text(j) {
-            if k >= end {
-                return None;
-            }
-            if self.text(k) == text {
-                j += 1;
-                k += 1;
-                continue;
-            }
-            // The `INTO target` of a SQL statement is blanked in its query.
-            let token = self.tokens.get(k)?;
-            if token.kind != Token::Into || !replaced.is_empty() {
-                return None;
-            }
-            k = self.skip_into_target(k, end)?;
-            let target = TextRange::new(token.range.start(), self.tokens.get(k)?.range.start())
-                .checked_sub(start)?;
-            replaced.push(Escape {
-                statement: target,
-                source: target,
-            });
-        }
-        let range = TextRange::new(start, self.tokens.get(k.checked_sub(1)?)?.range.end());
-        // The query is a copy of the body, so a match elsewhere with other whitespace or
-        // comments isn't it.
-        let len = TextSize::try_from(query.len()).ok()? + TextSize::from(u32::from(perform));
-        (range.len() == len).then_some(Found { range, replaced })
-    }
-
-    /// The index of the token after the `INTO [STRICT] target` at `index`, which PL/pgSQL reads
-    /// in [`read_into_target`]: a variable, or a list of them, each with its fields.
-    ///
-    /// [`read_into_target`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3606
-    fn skip_into_target(&self, index: usize, end: usize) -> Option<usize> {
-        let next = |mut i: usize| {
-            while self.is_comment(i) {
-                i += 1;
-            }
-            (i < end).then_some(i)
-        };
-        let mut i = next(index + 1)?;
-        if self.is_keyword(i, "strict") {
-            i = next(i + 1)?;
-        }
-        loop {
-            // A variable, and its fields.
-            i = next(i + 1)?;
-            while self.text(i) == "." {
-                i = next(next(i + 1)? + 1)?;
-            }
-            if self.text(i) != "," {
-                return Some(i);
-            }
-            i = next(i + 1)?;
-        }
     }
 
     /// The expression `expr`, `found` in the statement: a statement as it is, and any other
@@ -1419,6 +1278,40 @@ end $$";
                 ("-", &[]),
             ])
         );
+    }
+
+    #[test]
+    fn locates_fetch_counts_and_only_declared_variables() {
+        let sql = "create function f(c refcursor) returns text language plpgsql as $$
+declare x int;
+begin
+  fetch relative -2 from c into x;
+  move backward 2 from c;
+  fetch c into x;
+  return x;
+exception when others then
+  return sqlerrm;
+end $$";
+        assert_eq!(
+            statements(sql),
+            owned(&[
+                ("fetch relative -2 from c into x;", &["-2"]),
+                ("move backward 2 from c;", &["2"]),
+                ("fetch c into x;", &[]),
+                ("return x;", &[]),
+                ("return sqlerrm;", &[]),
+            ])
+        );
+        // `sqlstate` and `sqlerrm`, which the exception handler declares, have no declaration,
+        // also where their name is on its line.
+        let (body, function) = parse(sql);
+        let names: Vec<_> = body
+            .locate(&function)
+            .variables
+            .iter()
+            .filter_map(|variable| variable.name.map(|range| &sql[range]))
+            .collect();
+        assert_eq!(names, ["x"]);
     }
 
     #[test]
