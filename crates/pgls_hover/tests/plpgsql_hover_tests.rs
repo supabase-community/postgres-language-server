@@ -1,0 +1,216 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
+)]
+
+//! Hover on the parameters and variables of functions, in their bodies, without a database.
+
+use std::sync::Arc;
+
+use pgls_catalog::{Catalog, Snapshot};
+use pgls_hover::{OnHoverParams, on_hover};
+use pgls_resolve::{FunctionContext, Reference, ResolveParams, resolve};
+use pgls_text_size::TextSize;
+
+/// A `CREATE FUNCTION` with the cursor in it, hovered like the workspace does: in the innermost
+/// statement of its body at the cursor, or on the statement itself.
+struct FunctionHover {
+    sql: String,
+    position: TextSize,
+}
+
+impl FunctionHover {
+    /// `query` with `{}` at the cursor.
+    fn new(query: &str) -> Self {
+        let cursor = query.find("{}").expect("a cursor");
+        Self {
+            sql: query.replacen("{}", "", 1),
+            position: TextSize::new(cursor as u32),
+        }
+    }
+
+    /// The statement at the cursor, the cursor in it, its references at the cursor and its
+    /// function.
+    fn statement(&self) -> (String, TextSize, Vec<Reference>, Option<FunctionContext>) {
+        let root = pgls_query::parse(&self.sql).unwrap().into_root().unwrap();
+        let pgls_query::NodeEnum::CreateFunctionStmt(create_fn) = &root else {
+            panic!("a CREATE FUNCTION");
+        };
+        let embedded = match pgls_query_ext::function_body::Language::of(create_fn) {
+            Some(pgls_query_ext::function_body::Language::PlPgSql) => {
+                let parsed = pgls_query::parse_plpgsql(&self.sql).expect("a valid body");
+                let function = parsed.into_functions().pop().unwrap();
+                FunctionContext::plpgsql_statements(&root, &self.sql, &function)
+            }
+            _ => {
+                let context = FunctionContext::from_create_function(create_fn);
+                pgls_query_ext::function_body::sql_function_body(&root, &self.sql)
+                    .into_iter()
+                    .map(|embedded| (embedded, context.clone()))
+                    .collect()
+            }
+        };
+        let snapshot = Arc::new(Snapshot::default());
+        let catalog = Catalog::from_snapshot(snapshot);
+        let at_cursor = |span: Option<pgls_text_size::TextRange>, position| {
+            span.is_some_and(|span| span.contains_inclusive(position))
+        };
+        if let Some((stmt, function)) = embedded
+            .iter()
+            .rfind(|(stmt, _)| stmt.range.contains_inclusive(self.position))
+        {
+            let position = stmt
+                .offsets
+                .to_statement(self.position - stmt.range.start());
+            let root = pgls_query::parse(&stmt.sql).unwrap().into_root().unwrap();
+            let references = resolve(ResolveParams {
+                stmt: &root,
+                catalog: &catalog,
+                search_path: &[],
+                function: function.as_ref(),
+                sql: Some(&stmt.sql),
+                collect_references: true,
+                collect_lookups: false,
+            })
+            .references
+            .into_iter()
+            .filter(|reference| at_cursor(reference.span(), position))
+            .collect();
+            return (stmt.sql.clone(), position, references, function.clone());
+        }
+        // The names that the function declares.
+        let function = embedded
+            .into_iter()
+            .find_map(|(_, function)| function.filter(|function| function.plpgsql.is_some()));
+        let references = function
+            .iter()
+            .flat_map(|function| function.plpgsql.as_ref().unwrap().names.declarations())
+            .filter(|reference| at_cursor(reference.span(), self.position))
+            .collect();
+        (self.sql.clone(), self.position, references, function)
+    }
+
+    fn snapshot(&self) -> String {
+        let (sql, position, references, function) = self.statement();
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(&sql, None).unwrap();
+        let hover = on_hover(OnHoverParams {
+            position,
+            snapshot: &Snapshot::default(),
+            stmt_sql: &sql,
+            ts_tree: &tree,
+            references: &references,
+            function: function.as_ref(),
+        })
+        .unwrap_or_default();
+
+        let mut snapshot = String::from("# Input\n```sql\n");
+        let cursor = usize::from(self.position);
+        snapshot.push_str(&self.sql[..cursor]);
+        snapshot.push('↑');
+        snapshot.push_str(&self.sql[cursor..]);
+        snapshot.push_str("\n```\n\n# Hover Results\n");
+        if hover.is_empty() {
+            snapshot.push_str("No hover information found.\n");
+        }
+        for result in hover {
+            snapshot.push_str(&result);
+            snapshot.push('\n');
+        }
+        snapshot
+    }
+}
+
+macro_rules! hover_test {
+    ($name:ident, $query:expr) => {
+        #[test]
+        fn $name() {
+            insta::with_settings!({ prepend_module_to_snapshot => false }, {
+                insta::assert_snapshot!(
+                    stringify!($name),
+                    FunctionHover::new($query).snapshot()
+                );
+            });
+        }
+    };
+}
+
+const FUNCTION: &str = "create function totals(customer int, out c text) language plpgsql as $$
+declare
+  total int4 := 0;
+  label constant text := 'x';
+  r record;
+  c1 cursor (p int) for select p;
+  c2 refcursor;
+begin
+  for i in 1..customer loop
+    total := total + i;
+  end loop;
+  <<totals_block>>
+  declare
+    total numeric := 1;
+  begin
+    perform total, totals_block.total;
+  end;
+  for item in c1(1) loop
+    perform item;
+  end loop;
+  if found then
+    c := label;
+  end if;
+end $$";
+
+/// The cursor at the `n`th `needle` of [`FUNCTION`], before its `offset`th byte.
+fn at(needle: &str, n: usize, offset: usize) -> String {
+    let start = FUNCTION
+        .match_indices(needle)
+        .nth(n)
+        .map(|(start, _)| start)
+        .expect("the needle");
+    let cursor = start + offset;
+    format!("{}{{}}{}", &FUNCTION[..cursor], &FUNCTION[cursor..])
+}
+
+hover_test!(
+    plpgsql_parameter,
+    &at("i in 1..customer", 0, "i in 1..cust".len())
+);
+hover_test!(plpgsql_variable, &at("total + i", 0, 2));
+hover_test!(plpgsql_loop_variable, &at("total + i", 0, "total + ".len()));
+hover_test!(
+    plpgsql_shadowing_variable,
+    &at("perform total", 0, "perform to".len())
+);
+hover_test!(
+    plpgsql_labelled_variable,
+    &at("totals_block.total", 0, "totals_block.to".len())
+);
+hover_test!(
+    plpgsql_label_is_not_the_variable,
+    &at("totals_block.total", 0, 2)
+);
+hover_test!(
+    plpgsql_loop_record,
+    &at("perform item", 0, "perform r".len())
+);
+hover_test!(plpgsql_constant, &at("c := label", 0, "c := la".len()));
+hover_test!(plpgsql_special_variable, &at("if found", 0, "if fo".len()));
+hover_test!(plpgsql_declared_variable, &at("total int4", 0, 2));
+hover_test!(plpgsql_declared_record, &at("r record", 0, 0));
+hover_test!(plpgsql_declared_cursor, &at("c1 cursor", 0, 1));
+hover_test!(plpgsql_declared_refcursor, &at("c2 refcursor", 0, 1));
+hover_test!(plpgsql_declared_loop_variable, &at("i in 1..", 0, 0));
+hover_test!(plpgsql_type_is_not_a_variable, &at("int4 := 0", 0, 1));
+hover_test!(
+    sql_function_parameter,
+    "create function add_one(n int) returns int language sql as $$ select n{} + 1 $$"
+);
+hover_test!(
+    sql_function_numbered_parameter,
+    "create function add_one(int) returns int language sql as $$ select $1{} + 1 $$"
+);

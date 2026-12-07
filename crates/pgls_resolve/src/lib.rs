@@ -26,9 +26,14 @@ pub use nodes::create_function_stmt::{DeclaredResult, ResultShape};
 mod output;
 pub use output::{QueryOutput, Star, TargetOutput};
 mod plpgsql;
-pub use plpgsql::{PlpgsqlNames, PlpgsqlScope, PlpgsqlVariable, VariableConflict};
+pub use plpgsql::{
+    PlpgsqlNames, PlpgsqlScope, PlpgsqlScopes, PlpgsqlVariable, PlpgsqlVariableKind,
+    VariableConflict,
+};
 #[cfg(test)]
 mod plpgsql_tests;
+mod plpgsql_usage;
+pub use plpgsql_usage::PlpgsqlUsage;
 #[cfg(test)]
 mod reference_tests;
 mod resolver;
@@ -206,7 +211,8 @@ pub enum FindingKind {
     /// An `INTO` on a select of a set operation other than the left-most one.
     IntoNotOnFirstSelect,
     /// An unqualified name in a PL/pgSQL function is both a variable and a column, under
-    /// `#variable_conflict error`, the default. Postgres raises `42702 ambiguous_column`
+    /// `#variable_conflict error`, or the `plpgsql.variable_conflict` setting `error`, its
+    /// default. Postgres raises `42702 ambiguous_column`
     /// ([`plpgsql_post_column_ref`]).
     ///
     /// [`plpgsql_post_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1183

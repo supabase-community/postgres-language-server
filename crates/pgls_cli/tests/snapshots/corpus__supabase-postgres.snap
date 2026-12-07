@@ -31,6 +31,9 @@ check:
   lint/creatingEnum: 4
   lint/lockTimeoutWarning: 6
   lint/multipleAlterTable: 18
+  lint/noConstantExecute: 1
+  lint/noUnusedParameters: 23
+  lint/preferAssignment: 5
   lint/preferBigInt: 163
   lint/preferIdentity: 80
   lint/preferJsonb: 5
@@ -42,17 +45,19 @@ check:
   lint/requireConcurrentRefreshMatview: 1
   lint/requireEnumValueOrdering: 3
   lint/requireFunctionSchema: 604
+  lint/requireFunctionSearchPath: 95
   lint/requireIdleInTransactionTimeout: 130
   lint/requireOperatorSchema: 874
   lint/requireRelationSchema: 682
+  lint/requireSelectInto: 3
   lint/requireStatementTimeout: 130
   lint/requireTableSchema: 352
   lint/requireTypeSchema: 1006
   lint/runningStatementWhileHoldingAccessExclusive: 25
   lint/transactionNesting: 116
 format:
-  format: 1451
-reformatted files: 213
+  format: 1490
+reformatted files: 219
   migrations/db/init-scripts/00000000000000-initial-schema.sql
   migrations/db/init-scripts/00000000000001-auth-schema.sql
   migrations/db/init-scripts/00000000000002-storage-schema.sql
@@ -73,8 +78,10 @@ reformatted files: 213
   migrations/db/migrations/20220613123923_pg_graphql-pg-dump-perms.sql
   migrations/db/migrations/20220713082019_pg_cron-pg_net-temp-perms-fix.sql
   migrations/db/migrations/20221028101028_set_authenticator_timeout.sql
-  and 193 more
+  and 199 more
 crashes: 0
 format round-trip: 0
 splitter vs parser: 0
 lexer vs scanner: 0
+plpgsql: 137 parsed, 1 failed without a catalog
+plpgsql failed: 0
