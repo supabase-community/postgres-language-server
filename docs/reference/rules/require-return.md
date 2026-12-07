@@ -14,19 +14,19 @@ When a function gets to the end of its body without returning, Postgres raises
 `void` or a set, or have `OUT` parameters, procedures, event triggers and `DO` blocks may
 end without one: PL/pgSQL returns there for them ([`plpgsql_compile_callback`](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L691)).
 
-By default, the rule reports a function when no `RETURN` of its body can be reached, so
-that every call that doesn't raise an error fails. With the option `report` set to
-`"possible"`, it also reports a function when some path reaches the end of the body,
+The rule reports a function when no `RETURN` of its body can be reached, so that every
+call that doesn't raise an error fails, and when some path reaches the end of the body,
 whatever the values of the conditions: an `IF` without `ELSE`, a `WHILE` or `FOR` loop,
 which may run zero times, an `EXIT` from a labelled block, or an exception handler that
 doesn't return. Such a function only fails for the values that take that path, like a
-trigger function that handles `INSERT` and `UPDATE` but is also fired on `DELETE`.
+trigger function that handles `INSERT` and `UPDATE` but is also fired on `DELETE`. With
+the option `report` set to `"certain"`, it only reports the functions that always fail.
 
 ```json
 {
   "linter": {
     "rules": {
-      "requireReturn": { "level": "warn", "options": { "report": "possible" } }
+      "requireReturn": { "level": "warn", "options": { "report": "certain" } }
     }
   }
 }

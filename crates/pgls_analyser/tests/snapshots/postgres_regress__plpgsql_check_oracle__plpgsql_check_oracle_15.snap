@@ -46,7 +46,7 @@ plpgsqlTypeMismatch (foreach-not-array): 0, 0, 1
 preferAssignment (select-into-assign): 1, 0, 1
 preferLowerVolatility (volatility-too-high): 113, 140, 0
 requireFunctionSearchPath (no-search-path, search-path-catalog-first, search-path-pg-temp): 0, 0, 538
-requireReturn (missing-return): 5, 8, 0
+requireReturn (missing-return): 13, 0, 0
 requireSelectInto (no-destination): 0, 0, 0
 unknownColumn (record-no-field, SQLSTATE 42703): 4, 2, 0
 unknownFunction (SQLSTATE 42883): 4, 18, 0
@@ -179,24 +179,19 @@ plancache.sql:66 unknownRelation: relation "t1" does not exist
 plancache.sql:67 unknownRelation: relation "t1" does not exist
 plancache.sql:83 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
 plancache.sql:152 unknownRelation: relation "vv" does not exist
-plpgsql.sql:278 requireReturn: control reached end of function without RETURN
 plpgsql.sql:283 unknownFunction: function tg_hub_adjustslots(character, integer, integer) does not exist
 plpgsql.sql:290 unknownFunction: function tg_hub_adjustslots(character, integer, integer) does not exist
 plpgsql.sql:294 unknownFunction: function tg_hub_adjustslots(character, integer, integer) does not exist
-plpgsql.sql:651 requireReturn: control reached end of function without RETURN
 plpgsql.sql:656 unknownFunction: function tg_backlink_set(character, character) does not exist
 plpgsql.sql:663 unknownFunction: function tg_backlink_unset(character, character) does not exist
 plpgsql.sql:666 unknownFunction: function tg_backlink_set(character, character) does not exist
 plpgsql.sql:670 unknownFunction: function tg_slotlink_set(character, character) does not exist
 plpgsql.sql:677 unknownFunction: function tg_backlink_unset(character, character) does not exist
-plpgsql.sql:757 requireReturn: control reached end of function without RETURN
-plpgsql.sql:803 requireReturn: control reached end of function without RETURN
 plpgsql.sql:808 unknownFunction: function tg_slotlink_set(character, character) does not exist
 plpgsql.sql:815 unknownFunction: function tg_slotlink_unset(character, character) does not exist
 plpgsql.sql:818 unknownFunction: function tg_slotlink_set(character, character) does not exist
 plpgsql.sql:822 unknownFunction: function tg_slotlink_set(character, character) does not exist
 plpgsql.sql:829 unknownFunction: function tg_slotlink_unset(character, character) does not exist
-plpgsql.sql:945 requireReturn: control reached end of function without RETURN
 plpgsql.sql:1011 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
 plpgsql.sql:1044 unknownFunction: function wslot_slotlink_view(character) does not exist
 plpgsql.sql:1046 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
@@ -235,7 +230,6 @@ plpgsql.sql:2230 preferLowerVolatility: routine is marked as VOLATILE, should be
 plpgsql.sql:2241 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:2248 plpgsql_check 22012: division by zero
 plpgsql.sql:2262 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-plpgsql.sql:2262 requireReturn: control reached end of function without RETURN
 plpgsql.sql:2263 plpgsql_check 22012: division by zero
 plpgsql.sql:2275 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:2279 assignmentTypeMismatch: target type is different type than source type; hint: The input expression type does not have an assignment cast to the target type.
@@ -371,8 +365,6 @@ truncate.sql:252 unknownRelation: relation "truncprim" does not exist
 truncate.sql:253 unknownRelation: relation "truncpart" does not exist
 truncate.sql:258 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 truncate.sql:261 unknownRelation: relation "truncprim" does not exist
-updatable_views.sql:319 requireReturn: control reached end of function without RETURN
-updatable_views.sql:1120 requireReturn: control reached end of function without RETURN
 updatable_views.sql:1195 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 update.sql:271 unknownRelation: relation "old_table" does not exist
 update.sql:272 unknownRelation: relation "new_table" does not exist
