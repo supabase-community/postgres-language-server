@@ -9,10 +9,12 @@ mod postgres_type;
 mod role;
 mod schema;
 mod table;
+mod variable;
 
 mod test_helper;
 
 pub(crate) use derived_column::DerivedColumn;
+pub(crate) use variable::Variable;
 
 /// Mapper type that will be used for filtering and turning data to markdown.
 #[derive(Debug)]
@@ -24,6 +26,7 @@ pub(crate) enum Hoverable<'a> {
     Schema(&'a pgls_catalog::Schema),
     PostgresType(&'a pgls_catalog::PostgresType),
     DerivedColumn(DerivedColumn),
+    Variable(Variable),
 }
 
 impl<'a> From<&'a pgls_catalog::Schema> for Hoverable<'a> {
@@ -72,6 +75,7 @@ impl ContextualPriority for Hoverable<'_> {
             Hoverable::Schema(schema) => schema.relevance_score(ctx),
             Hoverable::PostgresType(type_) => type_.relevance_score(ctx),
             Hoverable::DerivedColumn(column) => column.relevance_score(ctx),
+            Hoverable::Variable(variable) => variable.relevance_score(ctx),
         }
     }
 }
@@ -96,6 +100,9 @@ impl ToHoverMarkdown for Hoverable<'_> {
             Hoverable::DerivedColumn(column) => {
                 ToHoverMarkdown::hover_headline(column, writer, snapshot)
             }
+            Hoverable::Variable(variable) => {
+                ToHoverMarkdown::hover_headline(variable, writer, snapshot)
+            }
         }
     }
 
@@ -115,6 +122,9 @@ impl ToHoverMarkdown for Hoverable<'_> {
             Hoverable::PostgresType(type_) => ToHoverMarkdown::hover_body(*type_, writer, snapshot),
             Hoverable::DerivedColumn(column) => {
                 ToHoverMarkdown::hover_body(column, writer, snapshot)
+            }
+            Hoverable::Variable(variable) => {
+                ToHoverMarkdown::hover_body(variable, writer, snapshot)
             }
         }
     }
@@ -138,6 +148,9 @@ impl ToHoverMarkdown for Hoverable<'_> {
             Hoverable::DerivedColumn(column) => {
                 ToHoverMarkdown::hover_footer(column, writer, snapshot)
             }
+            Hoverable::Variable(variable) => {
+                ToHoverMarkdown::hover_footer(variable, writer, snapshot)
+            }
         }
     }
 
@@ -150,6 +163,7 @@ impl ToHoverMarkdown for Hoverable<'_> {
             Hoverable::Schema(schema) => schema.body_markdown_type(),
             Hoverable::PostgresType(type_) => type_.body_markdown_type(),
             Hoverable::DerivedColumn(column) => column.body_markdown_type(),
+            Hoverable::Variable(variable) => variable.body_markdown_type(),
         }
     }
 
@@ -162,6 +176,7 @@ impl ToHoverMarkdown for Hoverable<'_> {
             Hoverable::Schema(schema) => schema.footer_markdown_type(),
             Hoverable::PostgresType(type_) => type_.footer_markdown_type(),
             Hoverable::DerivedColumn(column) => column.footer_markdown_type(),
+            Hoverable::Variable(variable) => variable.footer_markdown_type(),
         }
     }
 }

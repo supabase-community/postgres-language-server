@@ -131,7 +131,7 @@ mod tests {
                 .expect("one statement");
             let parsed = pgls_query::parse_plpgsql(sql).expect("valid PL/pgSQL");
             let function = parsed.function().expect("one function");
-            let (_, function) = FunctionContext::plpgsql(&stmt, function)
+            let (_, function) = FunctionContext::plpgsql(&stmt, function, &[])
                 .expect("a PL/pgSQL function")
                 .into_iter()
                 .nth(expression)
