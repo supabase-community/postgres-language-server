@@ -1,0 +1,11 @@
+---
+source: crates/pgls_pretty_print/tests/plpgsql.rs
+input_file: crates/pgls_pretty_print/tests/data/plpgsql/alias_refused.sql
+---
+-- left as written: the body has a declaration that can't be read
+create function f(int) returns int language plpgsql as $$
+declare
+  a alias for $1;
+begin
+  return a;
+end $$;
