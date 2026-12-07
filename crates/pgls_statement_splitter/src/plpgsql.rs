@@ -2,8 +2,9 @@
 //! of its blocks, branches and loops, read from the tokens of [`pgls_lexer`] like PL/pgSQL's own
 //! grammar reads them, also while the body is typed and doesn't compile, see [`PlpgsqlSplit`].
 
-use pgls_lexer::Lexer;
 pub use pgls_lexer::PlpgsqlKeyword;
+use pgls_lexer::{Lexer, SyntaxKind};
+use pgls_query::protobuf::{PLpgSqlFunction, PLpgSqlStmt, p_lpg_sql_stmt::Node};
 use pgls_text_size::{TextRange, TextSize};
 
 use crate::splitter::PlpgsqlSplitter;
@@ -21,6 +22,25 @@ pub struct PlpgsqlSplit {
     /// The variables of the targets of `INTO`, `FETCH ... INTO` and `GET DIAGNOSTICS`, in source
     /// order, see [`PlpgsqlTarget`].
     pub targets: Vec<PlpgsqlTarget>,
+    /// The tokens of the body, comments included, without whitespace, in order.
+    pub tokens: Vec<PlpgsqlToken>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlpgsqlToken {
+    pub kind: SyntaxKind,
+    pub range: TextRange,
+}
+
+impl PlpgsqlToken {
+    /// Whether it is a name or a keyword, quoted or not.
+    pub fn is_word(&self) -> bool {
+        self.kind == SyntaxKind::IDENT || self.kind.is_keyword()
+    }
+
+    pub fn is_comment(&self) -> bool {
+        self.kind == SyntaxKind::COMMENT
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +129,42 @@ pub enum PlpgsqlStatementKind {
     Rollback,
 }
 
+impl PlpgsqlStatementKind {
+    /// The kind of `stmt`, a statement of the tree that libpg_query compiles.
+    pub fn of(stmt: &PLpgSqlStmt) -> Option<PlpgsqlStatementKind> {
+        Some(match stmt.node.as_ref()? {
+            Node::StmtBlock(_) => PlpgsqlStatementKind::Block,
+            Node::StmtAssign(_) => PlpgsqlStatementKind::Assign,
+            Node::StmtIf(_) => PlpgsqlStatementKind::If,
+            Node::StmtCase(_) => PlpgsqlStatementKind::Case,
+            Node::StmtLoop(_) => PlpgsqlStatementKind::Loop,
+            Node::StmtWhile(_) => PlpgsqlStatementKind::While,
+            Node::StmtFori(_) | Node::StmtFors(_) | Node::StmtForc(_) | Node::StmtDynfors(_) => {
+                PlpgsqlStatementKind::For
+            }
+            Node::StmtForeachA(_) => PlpgsqlStatementKind::Foreach,
+            Node::StmtExit(stmt) if stmt.is_exit => PlpgsqlStatementKind::Exit,
+            Node::StmtExit(_) => PlpgsqlStatementKind::Continue,
+            Node::StmtReturn(_) => PlpgsqlStatementKind::Return,
+            Node::StmtReturnNext(_) => PlpgsqlStatementKind::ReturnNext,
+            Node::StmtReturnQuery(_) => PlpgsqlStatementKind::ReturnQuery,
+            Node::StmtRaise(_) => PlpgsqlStatementKind::Raise,
+            Node::StmtAssert(_) => PlpgsqlStatementKind::Assert,
+            Node::StmtExecsql(_) => PlpgsqlStatementKind::ExecSql,
+            Node::StmtDynexecute(_) => PlpgsqlStatementKind::DynExecute,
+            Node::StmtGetdiag(_) => PlpgsqlStatementKind::GetDiagnostics,
+            Node::StmtOpen(_) => PlpgsqlStatementKind::Open,
+            Node::StmtFetch(stmt) if stmt.is_move => PlpgsqlStatementKind::Move,
+            Node::StmtFetch(_) => PlpgsqlStatementKind::Fetch,
+            Node::StmtClose(_) => PlpgsqlStatementKind::Close,
+            Node::StmtPerform(_) => PlpgsqlStatementKind::Perform,
+            Node::StmtCall(_) => PlpgsqlStatementKind::Call,
+            Node::StmtCommit(_) => PlpgsqlStatementKind::Commit,
+            Node::StmtRollback(_) => PlpgsqlStatementKind::Rollback,
+        })
+    }
+}
+
 /// A name that a `DECLARE` section, a cursor or an integer `FOR` loop declares, see
 /// [`decl_statement`].
 ///
@@ -191,6 +247,54 @@ impl PlpgsqlSplit {
                 self.pieces
                     .get(index)
                     .is_some_and(|piece| offset <= piece.range.end().max(piece.next_token))
+            })
+    }
+
+    /// The index of the first token that starts at `offset` or after it. Takes O(log tokens).
+    pub fn token_index(&self, offset: TextSize) -> usize {
+        self.tokens
+            .partition_point(|token| token.range.start() < offset)
+    }
+
+    /// The token that `offset` is in. Takes O(log tokens).
+    pub fn token_at(&self, offset: TextSize) -> Option<&PlpgsqlToken> {
+        let index = self
+            .tokens
+            .partition_point(|token| token.range.end() <= offset);
+        self.tokens
+            .get(index)
+            .filter(|token| token.range.contains(offset))
+    }
+
+    /// The statements that `function`, the tree libpg_query compiled from the body, has with a
+    /// line, in its order ([`PLpgSqlFunction::statements`]), each with where its line is: the
+    /// statement pieces without `NULL;`, which PL/pgSQL drops, and without the outermost block,
+    /// unless PL/pgSQL wraps it in a block of its own, on line 0, because it has an exception
+    /// handler or a label ([`add_dummy_return`]). A block is on the line of its `BEGIN`.
+    ///
+    /// [`add_dummy_return`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L940
+    pub fn tree_statements<'s>(
+        &'s self,
+        function: &PLpgSqlFunction,
+    ) -> impl Iterator<Item = (usize, TextSize)> + 's {
+        let wrapped = function
+            .action
+            .as_ref()
+            .is_some_and(|action| action.lineno == 0);
+        self.pieces
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, piece)| match piece.kind {
+                PlpgsqlPieceKind::Statement(PlpgsqlStatementKind::Null) => None,
+                PlpgsqlPieceKind::Statement(PlpgsqlStatementKind::Block) => {
+                    let begin = self.pieces.get(index + 1..)?.iter().find(|keyword| {
+                        keyword.parent == Some(index)
+                            && keyword.kind == PlpgsqlPieceKind::Keyword(PlpgsqlKeyword::Begin)
+                    })?;
+                    (piece.parent.is_some() || wrapped).then_some((index, begin.range.start()))
+                }
+                PlpgsqlPieceKind::Statement(_) => Some((index, piece.range.start())),
+                _ => None,
             })
     }
 
