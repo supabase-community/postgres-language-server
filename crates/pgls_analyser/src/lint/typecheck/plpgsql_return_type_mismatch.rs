@@ -180,9 +180,23 @@ impl LinterRule for PlpgsqlReturnTypeMismatch {
 
 impl PlpgsqlReturnTypeMismatch {
     /// The types of the columns of a row of type `ty`, if they are known.
+    /// The types of the columns of a row of type `ty`. A literal of unknown type in a `ROW`
+    /// stays `unknown` ([`transformRowExpr`]), which matches no declared column type.
+    ///
+    /// [`transformRowExpr`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_expr.c#L2188
     fn columns(catalog: &Catalog, ty: &Type) -> Option<Vec<Option<Type>>> {
         match ty {
-            Type::Record(columns) => Some(columns.iter().map(|column| column.ty.clone()).collect()),
+            Type::Record(columns) => Some(
+                columns
+                    .iter()
+                    .map(|column| match &column.ty {
+                        Some(Type::UnknownLiteral) => {
+                            catalog.builtin_type("unknown").map(Type::Named)
+                        }
+                        ty => ty.clone(),
+                    })
+                    .collect(),
+            ),
             Type::Named(id) => Some(
                 catalog
                     .type_by_id(id)

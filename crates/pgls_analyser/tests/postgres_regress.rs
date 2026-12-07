@@ -73,6 +73,12 @@ const KNOWN_ARTEFACTS: &[(&str, &str, &str)] = &[
     ),
     (
         "plpgsql",
+        "begin\n  return (1, 'hello');\nend",
+        "`compos()` tests that returning a row of an integer and an unknown literal from a \
+         function returning `compostype` fails when it runs",
+    ),
+    (
+        "plpgsql",
         "rc constant refcursor;\nbegin\n    open rc",
         "`constant_refcursor()` tests that `OPEN` of a `CONSTANT` refcursor without a value fails \
          when it runs",

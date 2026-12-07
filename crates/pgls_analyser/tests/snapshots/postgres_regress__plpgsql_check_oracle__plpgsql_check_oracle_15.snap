@@ -41,7 +41,7 @@ noUnusedFormatArguments (format-unused-args): 0, 0, 0
 noUnusedParameters (unused-parameter): 17, 4, 0
 noUnusedVariables (unused-variable): 18, 7, 0
 noWriteInStableFunction (write-in-readonly): 0, 0, 0
-plpgsqlReturnTypeMismatch (return-composite-mismatch, return-query-structure, return-next-type): 5, 5, 0
+plpgsqlReturnTypeMismatch (return-composite-mismatch, return-query-structure, return-next-type): 6, 4, 0
 plpgsqlTypeMismatch (foreach-not-array): 0, 0, 1
 preferAssignment (select-into-assign): 1, 0, 1
 preferLowerVolatility (volatility-too-high): 118, 135, 0
@@ -258,7 +258,6 @@ plpgsql.sql:2986 assignmentTypeMismatch: target type is different type than sour
 plpgsql.sql:3019 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:3036 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
 plpgsql.sql:3070 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
-plpgsql.sql:3101 plpgsqlReturnTypeMismatch: returned record type does not match expected record type
 plpgsql.sql:3109 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:3143 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:3159 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE

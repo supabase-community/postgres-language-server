@@ -929,6 +929,8 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             FunctionContext::plpgsql_datum_types(
                 &self.stmt.root,
                 self.function,
+                self.locations()
+                    .map_or(&[][..], |locations| locations.variables.as_slice()),
                 file_context.catalog(),
                 file_context.session().search_path(),
             )
