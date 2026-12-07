@@ -1,0 +1,117 @@
+# Set up the Postgres Language Server
+
+These are instructions for a coding agent that sets up the Postgres Language Server in a repository. The Postgres Language Server lints, type-checks and formats Postgres SQL. Its CLI is `postgres-language-server`. Docs: https://pg-language-server.com/latest/
+
+You are done when the CLI is installed, a `postgres-language-server.jsonc` is in the repository, `postgres-language-server check` ran on the SQL of the repository, and you have summarized its findings. You have not changed any SQL.
+
+Rules:
+
+- Use only the commands and flags in this file, in the docs, or in `postgres-language-server --help` and `postgres-language-server <command> --help`. Never invent one.
+- Show a plan and wait for the user's OK before you change anything. Ask when a choice can't be inferred from the repository.
+- Never write a password, or a connection string to a database that isn't local, into a committed file. Don't print the values of environment variables or the contents of `.env` files.
+- Never point the tool at a production database. Use a local or development database.
+- Don't fix, format or suppress anything unless the user asks.
+
+## 1. Inspect the repository
+
+Only read in this step.
+
+- **Package manager**: the lockfile (`pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`, `bun.lock` or `bun.lockb`). Without a `package.json`, the repository isn't a JavaScript project: see step 3.
+- **Existing configuration**: a `postgres-language-server.jsonc`, or the deprecated `postgrestools.jsonc`, in the root or in a subfolder. If there is one, keep it and skip `init`.
+- **SQL files**: where the `*.sql` files are, leaving out `node_modules`, vendored and build folders. Common places: `supabase/migrations`, `db/migrations`, `migrations`, `sql`.
+- **Migration tool**:
+  - Supabase: a `supabase/config.toml`, migrations in `supabase/migrations`.
+  - dbmate: migration files that start with `-- migrate:up`, by default in `db/migrations`.
+  - goose: migration files with `-- +goose Up`.
+- **Database**: whether there is a local development database, such as `supabase start` or a Postgres service in a Docker Compose file. Check whether `DATABASE_URL`, `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` or `PGDATABASE` are set in the environment, without printing their values: they override the connection of the configuration file.
+- **CI**: `.github/workflows/` or `.gitlab-ci.yml`.
+- **Agent instructions**: an `AGENTS.md` or another instructions file that coding agents read.
+
+## 2. Show a plan and wait
+
+Tell the user what you found and what you will do: the install command, where the configuration goes, the database it connects to, and the folders you will check. List the optional steps of step 6 that apply, and ask which they want. Wait for their OK.
+
+## 3. Install the CLI
+
+In a JavaScript project, add `@postgres-language-server/cli` as an exact development dependency with the package manager of the repository:
+
+```sh
+pnpm add -D -E @postgres-language-server/cli
+npm install -D -E @postgres-language-server/cli
+yarn add -D -E @postgres-language-server/cli
+bun add --dev --exact @postgres-language-server/cli
+```
+
+Then run the CLI through the package manager, e.g. `pnpm exec postgres-language-server` or `npx postgres-language-server`. Below, `postgres-language-server` stands for that.
+
+Otherwise, ask the user how to install it: Homebrew (`brew install postgres-language-server`), Nix (`nixpkgs#postgres-language-server`) or a release binary. See https://pg-language-server.com/latest/installation/
+
+Check that it runs:
+
+```sh
+postgres-language-server --version
+```
+
+## 4. Configure
+
+Run `init` in the root of the repository:
+
+```sh
+postgres-language-server init
+```
+
+It creates `postgres-language-server.jsonc` and fails if the file exists. In a Supabase project (`supabase/config.toml`, also one or two folders below the root), it connects to the local Supabase database and sets `migrations.migrationsDir` and `migrations.tool`. In a dbmate project with its migrations in `db/migrations`, it sets them for dbmate. Read its output: it says what it detected, and warns when it found several projects and left the connection alone.
+
+Then edit the file:
+
+- **Migrations**: if `init` didn't set them, set `migrations.migrationsDir` to the migrations folder and `migrations.tool` to `"supabase"`, `"dbmate"`, `"goose"` or `"none"`. `init` never detects goose. See https://pg-language-server.com/latest/guides/checking_migrations/
+- **Database**: `init` writes a local connection: `127.0.0.1`, port `5432` (or the port of the local Supabase database), and `postgres` as username, password and database. These local defaults may be committed. Change them to match the local development database. Credentials of any other database go into the environment (`DATABASE_URL`, or `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` and `PGDATABASE`) or into a `~/.pgpass` entry, never into the file. See https://pg-language-server.com/latest/guides/configure_database/
+- **Git**: set `vcs` so that files ignored by git are skipped and `check --changed` knows the default branch:
+
+```json
+{
+  "vcs": {
+    "enabled": true,
+    "clientKind": "git",
+    "useIgnoreFile": true,
+    "defaultBranch": "main"
+  }
+}
+```
+
+Use the actual default branch of the repository.
+
+## 5. Check and summarize
+
+Run `check` on the SQL folders:
+
+```sh
+postgres-language-server check supabase/migrations
+```
+
+The terminal output shows at most 20 diagnostics. For all of them in a form you can parse, add `--reporter=json --max-diagnostics=none`. Each diagnostic has a `severity`, a `message`, a `category` such as `lint/banDropTable`, and a `location` with the `path`.
+
+The command exits with a non-zero code when it finds errors. That's expected here.
+
+If it reports a `database/connection` error, the database isn't reachable. Don't start a database without asking. Tell the user, and run the checks that don't need a database with `--disable-db`.
+
+Summarize for the user: the number of errors and warnings, the rules that report the most, the files with the most findings, and syntax errors. If most findings are in old migrations that have already run, suggest setting `migrations.after` to the version of the last of them, so only newer migrations are checked.
+
+Don't change SQL, add `-- pgls-ignore` comments or disable rules.
+
+## 6. Optional steps, only if the user agreed
+
+- **CI**: add a job that runs `check` on the SQL folders, following https://pg-language-server.com/latest/guides/continuous_integration/ . On GitHub Actions, use the `supabase-community/postgres-language-server-cli-action` action and `--reporter=github` for annotations on the pull request. Without a Postgres service in the job, add `--disable-db`. On GitLab, `--reporter=gitlab` prints a Code Quality report.
+- **Agent instructions**: add these lines to `AGENTS.md`, or to the instructions file that the coding agents of the repository read. Write the command the way this repository runs it, e.g. `pnpm exec postgres-language-server`.
+
+  ```markdown
+  - After changing SQL files, run `postgres-language-server check <changed files>` and fix what it reports before finishing.
+  - Don't run `postgres-language-server check --fix --unsafe` or `postgres-language-server format --write` unless asked.
+  ```
+
+- **Fixes**: `check --fix` applies the safe fixes of the lint rules. `--unsafe` also applies fixes that may change what a statement does. Show the diff to the user.
+- **Formatting**: the formatter is in preview and off by default. Enable it with `"format": { "enabled": true }`. `format` without `--write` only reports, `format --write` rewrites the files. See https://pg-language-server.com/latest/features/formatting/
+
+## 7. Report back
+
+Tell the user which files you changed, the command to run the checks, the summary of the findings, and what they could do next.
