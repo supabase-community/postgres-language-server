@@ -172,28 +172,48 @@ impl FormatConfig {
 }
 
 /// The statements of a text as the round trip of the formatter compares them: normalized, see
-/// [`normalize_ast`], and with the body of a function that parses as SQL in its deparsed form,
-/// since the formatter reformats SQL function bodies. Two texts with the same statements are the
-/// same program to Postgres, which tests of a file's formatting check.
+/// [`normalize_ast`], with the body of a function that parses as SQL in its deparsed form, and a
+/// PL/pgSQL body that compiles as its function, see [`normalize::NormalizedPlpgsqlFunction`],
+/// since the formatter reformats both. Two texts with the same statements are the same program to
+/// Postgres, which tests of a file's formatting check.
 #[cfg(feature = "testing")]
 #[derive(Debug, Clone, PartialEq)]
-pub struct NormalizedStatements(Vec<NodeEnum>);
+pub struct NormalizedStatements(Vec<(NodeEnum, Option<normalize::NormalizedPlpgsqlFunction>)>);
 
 #[cfg(feature = "testing")]
 impl NormalizedStatements {
     /// The statements of `sql`, if it parses.
     pub fn of(sql: &str) -> Option<Self> {
         let parsed = pgls_query::parse(sql).ok()?;
+        // The text of each statement, which PL/pgSQL compiles. `stmt_len` 0 is the rest of `sql`.
+        let texts = parsed.protobuf.stmts.iter().map(|raw| {
+            let start = usize::try_from(raw.stmt_location).ok()?;
+            match usize::try_from(raw.stmt_len).ok()? {
+                0 => sql.get(start..),
+                len => sql.get(start..start.checked_add(len)?),
+            }
+        });
         Some(Self(
             parsed
                 .stmts()
                 .into_iter()
-                .map(|statement| {
+                .zip(texts)
+                .map(|(statement, text)| {
                     let mut statement = statement.clone();
-                    // A body with named parameters, like `select $name` or `select :a`, parses
-                    // with them converted, like the formatter reads it.
-                    if let NodeEnum::CreateFunctionStmt(function) = &mut statement
+                    let plpgsql = text
+                        .and_then(|text| pgls_query::parse_plpgsql(text).ok())
+                        .and_then(|parsed| {
+                            Some(normalize::normalize_plpgsql_function(parsed.function()?))
+                        });
+                    if plpgsql.is_some() {
+                        // The body compiles: its function stands for its text.
+                        if let Some(body) = statement.string_body_mut() {
+                            body.clear();
+                        }
+                    } else if let NodeEnum::CreateFunctionStmt(function) = &mut statement
                         && let Some(body) = function.option_value_mut("as")
+                        // A body with named parameters, like `select $name` or `select :a`,
+                        // parses with them converted, like the formatter reads it.
                         && let Some(deparsed) = pgls_query::parse(body)
                             .or_else(|_| {
                                 pgls_query::parse(&pgls_lexer::convert_to_positional_params(body))
@@ -204,7 +224,7 @@ impl NormalizedStatements {
                         *body = deparsed;
                     }
                     normalize_ast(&mut statement);
-                    statement
+                    (statement, plpgsql)
                 })
                 .collect(),
         ))
