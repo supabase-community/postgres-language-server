@@ -11,12 +11,16 @@ check:
   lint/banCreateDomainWithConstraint: 1
   lint/creatingEnum: 1
   lint/multipleAlterTable: 109
+  lint/noConstantExecute: 1
   lint/preferBigInt: 264
   lint/preferRobustStmts: 75
   lint/preferTimestamptz: 2
   lint/requireColumnQualifier: 13
   lint/requireFunctionSchema: 177
+  lint/requireFunctionSearchPath: 9
+  lint/requireOperatorSchema: 102
   lint/requireOperatorSchema: 101
+  lint/requireRelationSchema: 18
   lint/requireRelationSchema: 17
   lint/requireTableSchema: 5
   lint/requireTypeSchema: 176
@@ -33,3 +37,5 @@ crashes: 0
 format round-trip: 0
 splitter vs parser: 0
 lexer vs scanner: 0
+plpgsql: 5 parsed, 0 failed without a catalog
+plpgsql failed: 0

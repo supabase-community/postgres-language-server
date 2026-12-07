@@ -140,16 +140,50 @@ export type Category =
   | "lint/generatedColumnAssignment"
   | "lint/identifierTooLong"
   | "lint/insertColumnMismatch"
+  | "lint/intoTargetMismatch"
+  | "lint/invalidCallArgument"
   | "lint/invalidCast"
   | "lint/invalidDropTypeSignature"
+  | "lint/invalidFormatString"
   | "lint/invalidMerge"
   | "lint/invalidSelectInto"
   | "lint/invalidSequenceReference"
   | "lint/lockTimeoutWarning"
   | "lint/missingFromClauseEntry"
   | "lint/multipleAlterTable"
+  | "lint/noAutomaticVariableAssignment"
+  | "lint/noCompositeOutParameter"
+  | "lint/noConstantAssignment"
+  | "lint/noConstantExecute"
+  | "lint/noCopyClientInFunction"
+  | "lint/noImplicitAssignmentCast"
+  | "lint/noIntoWithoutReturning"
+  | "lint/noLabeledExpression"
+  | "lint/noMultiColumnExpression"
+  | "lint/noQueryInExpression"
+  | "lint/noRefcursorName"
+  | "lint/noReraiseOutsideHandler"
+  | "lint/noReservedKeywordNames"
+  | "lint/noShadowedParameters"
+  | "lint/noShadowedVariables"
+  | "lint/noStackedDiagnosticsOutsideHandler"
+  | "lint/noTransactionControlInFunction"
+  | "lint/noUnassignedOutParameters"
+  | "lint/noUnassignedRecord"
+  | "lint/noUndefinedExecuteParameters"
   | "lint/noUnreachableCode"
+  | "lint/noUnreadParameters"
+  | "lint/noUnreadVariables"
+  | "lint/noUnsafeDynamicSql"
+  | "lint/noUnusedExecuteParameters"
+  | "lint/noUnusedFormatArguments"
+  | "lint/noUnusedParameters"
+  | "lint/noUnusedVariables"
+  | "lint/noWriteInStableFunction"
   | "lint/operatorTypeMismatch"
+  | "lint/plpgsqlReturnTypeMismatch"
+  | "lint/plpgsqlTypeMismatch"
+  | "lint/preferAssignment"
   | "lint/preferBigInt"
   | "lint/preferIdentity"
   | "lint/preferJsonb"
@@ -168,9 +202,12 @@ export type Category =
   | "lint/requireConcurrentReindex"
   | "lint/requireEnumValueOrdering"
   | "lint/requireFunctionSchema"
+  | "lint/requireFunctionSearchPath"
   | "lint/requireIdleInTransactionTimeout"
   | "lint/requireOperatorSchema"
   | "lint/requireRelationSchema"
+  | "lint/requireReturn"
+  | "lint/requireSelectInto"
   | "lint/requireSeparateConstraintValidation"
   | "lint/requireStatementTimeout"
   | "lint/requireTableSchema"
@@ -537,7 +574,8 @@ export type CompletionItemKind =
   | "schema"
   | "policy"
   | "role"
-  | "keyword";
+  | "keyword"
+  | "variable";
 export interface OnHoverParams {
   path: PgLSPath;
   position: TextSize;
@@ -548,6 +586,32 @@ export interface OnHoverResult {
    * Can contain multiple blocks of markdown if the hovered-on item is ambiguous.
    */
   markdown_blocks: string[];
+}
+export interface GoToDefinitionParams {
+  path: PgLSPath;
+  position: TextSize;
+  project_key: ProjectKey;
+}
+export interface GoToDefinitionResult {
+  /**
+   * Where the name at the position is declared, in the same file. Empty if it isn't a variable or parameter of a PL/pgSQL function, or its declaration wasn't found.
+   */
+  ranges: TextRange[];
+}
+export interface FindReferencesParams {
+  /**
+   * Whether the declaration is one of the references.
+   */
+  include_declaration: boolean;
+  path: PgLSPath;
+  position: TextSize;
+  project_key: ProjectKey;
+}
+export interface FindReferencesResult {
+  /**
+   * The uses of the name at the position in the same file, in order. Empty if it isn't a variable or parameter of a PL/pgSQL function.
+   */
+  ranges: TextRange[];
 }
 export interface PullInlayHintsParams {
   path: PgLSPath;
@@ -829,7 +893,7 @@ export interface PartialFormatConfiguration {
    */
   logicalOperatorPlacement?: LogicalOperatorPlacement;
   /**
-   * If `true`, skip formatting of SQL function bodies (keep them verbatim). Default: `false`.
+   * If `true`, skip formatting of SQL and PL/pgSQL function and `DO` bodies (keep them verbatim). Default: `false`.
    */
   skipFnBodies?: boolean;
   /**
@@ -1101,6 +1165,10 @@ export interface LinterGroups {
    */
   safety?: RulePlainConfiguration;
   /**
+   * Code that can be exploited or that depends on an attacker-controlled search path. Not enabled by the recommended preset.
+   */
+  security?: RulePlainConfiguration;
+  /**
    * Schema design preferences. Not enabled by the recommended preset.
    */
   style?: RulePlainConfiguration;
@@ -1143,7 +1211,7 @@ export interface LinterRules {
    */
   ambiguousColumn?: RuleConfiguration_for_Null;
   /**
-   * An expression assigned to a column cannot be coerced to that column's type.
+   * An expression assigned to a column or a PL/pgSQL variable cannot be coerced to its type.
    */
   assignmentTypeMismatch?: RuleConfiguration_for_Null;
   /**
@@ -1375,6 +1443,14 @@ export interface LinterRules {
    */
   insertColumnMismatch?: RuleConfiguration_for_Null;
   /**
+   * A query of a PL/pgSQL function or DO block returns more or fewer columns than the variables it is assigned to.
+   */
+  intoTargetMismatch?: RuleConfiguration_for_Null;
+  /**
+   * A CALL in a PL/pgSQL function or DO block passes something other than a variable to an output parameter of the procedure.
+   */
+  invalidCallArgument?: RuleConfiguration_for_Null;
+  /**
    * An explicit cast is not permitted between the source and target types.
    */
   invalidCast?: RuleConfiguration_for_Null;
@@ -1382,6 +1458,10 @@ export interface LinterRules {
    * DROP TYPE and DROP DOMAIN don't take a parameter list.
    */
   invalidDropTypeSignature?: RuleConfiguration_for_Null;
+  /**
+   * A format() call whose format string Postgres rejects.
+   */
+  invalidFormatString?: RuleConfiguration_for_Null;
   /**
    * A MERGE, or merge_action(), that Postgres rejects.
    */
@@ -1407,13 +1487,137 @@ export interface LinterRules {
    */
   multipleAlterTable?: RuleConfiguration_for_Null;
   /**
+   * Assignments to the variables that PL/pgSQL sets itself: the variable of an integer FOR loop, FOUND and the TG_ variables.
+   */
+  noAutomaticVariableAssignment?: RuleConfiguration_for_Null;
+  /**
+   * Composite OUT parameters of a PL/pgSQL function or procedure with other OUT parameters.
+   */
+  noCompositeOutParameter?: RuleConfiguration_for_Null;
+  /**
+   * A CONSTANT variable passed to an output parameter of a procedure.
+   */
+  noConstantAssignment?: RuleConfiguration_for_Null;
+  /**
+   * A PL/pgSQL EXECUTE of a string constant without parameters, which can be a plain SQL statement.
+   */
+  noConstantExecute?: RuleConfiguration_for_Null;
+  /**
+   * COPY FROM STDIN or COPY TO STDOUT in PL/pgSQL.
+   */
+  noCopyClientInFunction?: RuleConfiguration_for_Null;
+  /**
+   * A value of a PL/pgSQL function or DO block that is converted to the type of the variable it is assigned to each time it runs.
+   */
+  noImplicitAssignmentCast?: RuleConfiguration_for_Null;
+  /**
+   * INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING.
+   */
+  noIntoWithoutReturning?: RuleConfiguration_for_Null;
+  /**
+   * An expression of a PL/pgSQL function or DO block that ends in a word Postgres reads as a label.
+   */
+  noLabeledExpression?: RuleConfiguration_for_Null;
+  /**
+   * An expression of a PL/pgSQL function or DO block that returns several columns, like x := 1, 2.
+   */
+  noMultiColumnExpression?: RuleConfiguration_for_Null;
+  /**
+   * An expression of a PL/pgSQL function or DO block that is a query, like x := a from t.
+   */
+  noQueryInExpression?: RuleConfiguration_for_Null;
+  /**
+   * A cursor name given as a string in a PL/pgSQL function or DO block, like curs := 'mycursor'.
+   */
+  noRefcursorName?: RuleConfiguration_for_Null;
+  /**
+   * RAISE without parameters outside an exception handler.
+   */
+  noReraiseOutsideHandler?: RuleConfiguration_for_Null;
+  /**
+   * A parameter, variable or label of a PL/pgSQL function or DO block whose name is a reserved keyword of SQL.
+   */
+  noReservedKeywordNames?: RuleConfiguration_for_Null;
+  /**
+   * A variable of a PL/pgSQL function that has the name of a parameter of the function.
+   */
+  noShadowedParameters?: RuleConfiguration_for_Null;
+  /**
+   * A variable of a PL/pgSQL function or DO block that has the name of a variable of an enclosing block.
+   */
+  noShadowedVariables?: RuleConfiguration_for_Null;
+  /**
+   * GET STACKED DIAGNOSTICS outside an exception handler.
+   */
+  noStackedDiagnosticsOutsideHandler?: RuleConfiguration_for_Null;
+  /**
+   * Transaction control that PL/pgSQL rejects when it runs.
+   */
+  noTransactionControlInFunction?: RuleConfiguration_for_Null;
+  /**
+   * OUT parameters of a PL/pgSQL function or procedure that its body never assigns.
+   */
+  noUnassignedOutParameters?: RuleConfiguration_for_Null;
+  /**
+   * A record variable of a PL/pgSQL function or DO block whose fields are used, but that is never assigned.
+   */
+  noUnassignedRecord?: RuleConfiguration_for_Null;
+  /**
+   * A $n in the SQL of a PL/pgSQL EXECUTE that its USING clause passes no value for.
+   */
+  noUndefinedExecuteParameters?: RuleConfiguration_for_Null;
+  /**
    * Statements that control can never reach in a PL/pgSQL function or DO block.
    */
   noUnreachableCode?: RuleConfiguration_for_Null;
   /**
+   * Parameters of a PL/pgSQL function or procedure that its body assigns but never reads.
+   */
+  noUnreadParameters?: RuleConfiguration_for_Null;
+  /**
+   * Variables of a PL/pgSQL function or DO block that are assigned but never read.
+   */
+  noUnreadVariables?: RuleConfiguration_for_Null;
+  /**
+   * A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoting it.
+   */
+  noUnsafeDynamicSql?: RuleConfiguration_for_Null;
+  /**
+   * A value of the USING clause of a PL/pgSQL EXECUTE that its SQL never reads.
+   */
+  noUnusedExecuteParameters?: RuleConfiguration_for_Null;
+  /**
+   * A format() call passes an argument that its format string never reads.
+   */
+  noUnusedFormatArguments?: RuleConfiguration_for_Null;
+  /**
+   * Parameters of a PL/pgSQL function or procedure that its body never uses.
+   */
+  noUnusedParameters?: RuleConfiguration_for_Null;
+  /**
+   * Variables that a PL/pgSQL function or DO block declares but never uses.
+   */
+  noUnusedVariables?: RuleConfiguration_for_Null;
+  /**
+   * A statement that writes in a STABLE or IMMUTABLE PL/pgSQL function.
+   */
+  noWriteInStableFunction?: RuleConfiguration_for_Null;
+  /**
    * An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates.
    */
   operatorTypeMismatch?: RuleConfiguration_for_Null;
+  /**
+   * A PL/pgSQL function returns a row that doesn't match its declared result.
+   */
+  plpgsqlReturnTypeMismatch?: RuleConfiguration_for_Null;
+  /**
+   * A FOREACH loop of a PL/pgSQL function or DO block over a value that isn't an array, or with a loop variable that doesn't match its SLICE.
+   */
+  plpgsqlTypeMismatch?: RuleConfiguration_for_Null;
+  /**
+   * SELECT expr INTO variable without a FROM in a PL/pgSQL function or DO block, where an assignment variable := expr does the same.
+   */
+  preferAssignment?: RuleConfiguration_for_Null;
   /**
    * Prefer BIGINT over smaller integer types.
    */
@@ -1491,6 +1695,10 @@ export interface LinterRules {
    */
   requireFunctionSchema?: RuleConfiguration_for_Null;
   /**
+   * A SQL or PL/pgSQL function or procedure without a safe search_path of its own.
+   */
+  requireFunctionSearchPath?: RuleConfiguration_for_Null;
+  /**
    * Dangerous lock statements should be preceded by SET idle_in_transaction_session_timeout.
    */
   requireIdleInTransactionTimeout?: RuleConfiguration_for_Null;
@@ -1502,6 +1710,14 @@ export interface LinterRules {
    * Relations in queries should be schema-qualified.
    */
   requireRelationSchema?: RuleConfiguration_for_Null;
+  /**
+   * PL/pgSQL functions whose control reaches the end of the body without a RETURN.
+   */
+  requireReturn?: RuleConfiguration_for_RequireReturnOptions;
+  /**
+   * A query in PL/pgSQL whose rows go nowhere.
+   */
+  requireSelectInto?: RuleConfiguration_for_Null;
   /**
    * Validating a constraint in the same transaction it was added as NOT VALID defeats the purpose.
    */
@@ -1598,6 +1814,9 @@ export type RuleConfiguration_for_Null = RulePlainConfiguration | RuleWithOption
 export type RuleConfiguration_for_PreferBigIntOptions =
   | RulePlainConfiguration
   | RuleWithOptions_for_PreferBigIntOptions;
+export type RuleConfiguration_for_RequireReturnOptions =
+  | RulePlainConfiguration
+  | RuleWithOptions_for_RequireReturnOptions;
 /**
  * The former `linter.rules.safety` group, which contained all rules at the time.
  */
@@ -1914,12 +2133,28 @@ export interface RuleWithOptions_for_PreferBigIntOptions {
    */
   options: PreferBigIntOptions;
 }
+export interface RuleWithOptions_for_RequireReturnOptions {
+  /**
+   * The severity of the emitted diagnostics by the rule
+   */
+  level: RulePlainConfiguration;
+  /**
+   * Rule's options
+   */
+  options: RequireReturnOptions;
+}
 export type RuleConfiguration_for_SplinterRuleOptions =
   | RulePlainConfiguration
   | RuleWithOptions_for_SplinterRuleOptions;
 export interface PreferBigIntOptions {
   checkInt?: boolean;
   checkSmallint?: boolean;
+}
+export interface RequireReturnOptions {
+  /**
+   * Which functions to report: `"certain"`, those in which no `RETURN` of the body can be reached (the default), or `"possible"`, also those in which some path reaches the end.
+   */
+  report?: RequireReturnReport;
 }
 export interface RuleWithOptions_for_SplinterRuleOptions {
   /**
@@ -1931,6 +2166,10 @@ export interface RuleWithOptions_for_SplinterRuleOptions {
    */
   options: SplinterRuleOptions;
 }
+/**
+ * Which functions `requireReturn` reports.
+ */
+export type RequireReturnReport = "certain" | "possible";
 /**
  * Shared options for all splinter rules.
 
@@ -2085,6 +2324,8 @@ export interface Workspace {
   fixFile(params: FixFileParams): Promise<FixFileResult>;
   getCompletions(params: GetCompletionsParams): Promise<CompletionsResult>;
   onHover(params: OnHoverParams): Promise<OnHoverResult>;
+  goToDefinition(params: GoToDefinitionParams): Promise<GoToDefinitionResult>;
+  findReferences(params: FindReferencesParams): Promise<FindReferencesResult>;
   pullInlayHints(params: PullInlayHintsParams): Promise<PullInlayHintsResult>;
   pullSemanticTokens(params: PullSemanticTokensParams): Promise<PullSemanticTokensResult>;
   registerProjectFolder(params: RegisterProjectFolderParams): Promise<ProjectKey>;
@@ -2127,6 +2368,12 @@ export function createWorkspace(transport: Transport): Workspace {
     },
     onHover(params) {
       return transport.request("pgls/on_hover", params);
+    },
+    goToDefinition(params) {
+      return transport.request("pgls/go_to_definition", params);
+    },
+    findReferences(params) {
+      return transport.request("pgls/find_references", params);
     },
     pullInlayHints(params) {
       return transport.request("pgls/pull_inlay_hints", params);

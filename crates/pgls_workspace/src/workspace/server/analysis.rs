@@ -1,6 +1,6 @@
 //! The lint and typecheck analysis of a document.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{borrow::Cow, path::Path, sync::Arc, time::Duration};
 
 use pgls_analyse::{AnalysisFilter, RuleCategories, RuleCategoriesBuilder, RuleFilter};
 use pgls_analyser::{
@@ -11,6 +11,7 @@ use pgls_configuration::RuleSelector;
 use pgls_fs::PgLSPath;
 use pgls_migrations::Role;
 use pgls_query_ext::diagnostics::SyntaxDiagnostic;
+use pgls_suppressions::Suppressions;
 use pgls_text_size::{TextRange, TextSize};
 
 use super::{
@@ -111,6 +112,20 @@ impl DocumentAnalysis {
     #[cfg(feature = "db")]
     pub(crate) fn statement(&self, range: TextRange) -> Option<&pgls_analyser::StatementAnalysis> {
         self.result.statement(range)
+    }
+
+    /// The suppressions of `doc`, the analysed document, with the scopes where the pragmas and
+    /// in-comment options of plpgsql_check turn the rules that port its checks off, see
+    /// [`pgls_analyser::PlpgsqlCheckScope`]. A copy only where the file has such scopes.
+    pub(crate) fn suppressions<'d>(&self, doc: &'d Document) -> Cow<'d, Suppressions> {
+        if self.result.plpgsql_check_scopes.is_empty() {
+            return Cow::Borrowed(doc.suppressions());
+        }
+        Cow::Owned(
+            doc.suppressions()
+                .clone()
+                .with_plpgsql_check_scopes(&self.result.plpgsql_check_scopes),
+        )
     }
 
     pub(crate) fn syntax_diagnostics(&self) -> &[SyntaxDiagnostic] {
@@ -359,7 +374,7 @@ impl WorkspaceServer {
         else {
             return Vec::new();
         };
-        let suppressions = doc.suppressions();
+        let suppressions = analysis.suppressions(doc);
         analysis
             .lint_diagnostics()
             .iter()

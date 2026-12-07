@@ -22,12 +22,18 @@ pub use lookups::{LookupKind, OperatorConstruct, SearchPathLookup};
 #[cfg(test)]
 mod lookup_tests;
 mod nodes;
+pub use nodes::create_function_stmt::{DeclaredResult, ResultShape};
 mod output;
 pub use output::{QueryOutput, Star, TargetOutput};
 mod plpgsql;
-pub use plpgsql::{PlpgsqlNames, PlpgsqlScope, PlpgsqlVariable, VariableConflict};
+pub use plpgsql::{
+    PlpgsqlNames, PlpgsqlScope, PlpgsqlScopes, PlpgsqlVariable, PlpgsqlVariableKind,
+    VariableConflict,
+};
 #[cfg(test)]
 mod plpgsql_tests;
+mod plpgsql_usage;
+pub use plpgsql_usage::PlpgsqlUsage;
 #[cfg(test)]
 mod reference_tests;
 mod resolver;
@@ -44,8 +50,8 @@ mod utils;
 mod volatility;
 pub use volatility::contains_volatile_functions;
 
-use pgls_catalog::Catalog;
-use pgls_catalog::typing::{TypedColumn, resolve_unknown_outputs};
+use pgls_catalog::typing::{Type, TypedColumn, resolve_unknown_outputs};
+use pgls_catalog::{Catalog, Lookup, TypeKind};
 use pgls_query::{NodeEnum, protobuf};
 use pgls_text_size::TextRange;
 use resolver::Resolver;
@@ -71,6 +77,33 @@ impl FunctionParam {
             label.push_str("[]");
         }
         label
+    }
+
+    /// The type of the parameter in the body of its function. Postgres parses the body when the
+    /// function is called, with polymorphic parameters (`anyelement`, `anyarray`, ...) resolved
+    /// to the types of the call's arguments ([`prepare_sql_fn_parse_info`]), so their type in
+    /// the body is unknown. Other pseudo-types are not allowed for parameters of SQL functions
+    /// ([`fmgr_sql_validator`]).
+    ///
+    /// [`prepare_sql_fn_parse_info`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/functions.c#L286
+    /// [`fmgr_sql_validator`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_proc.c#L873
+    pub fn type_in(&self, catalog: &Catalog, search_path: &[String]) -> Option<Type> {
+        let Lookup::Found(mut info) =
+            catalog.type_(self.type_schema.as_deref(), &self.type_name, search_path)
+        else {
+            return None;
+        };
+        if info.kind == Some(TypeKind::Pseudo) {
+            return None;
+        }
+        if self.is_array {
+            let element = info.id.as_ref()?;
+            let Lookup::Found(array) = catalog.type_by_id(element) else {
+                return None;
+            };
+            return array.array.map(Type::Named);
+        }
+        info.id.take().map(Type::Named)
     }
 }
 
@@ -181,7 +214,8 @@ pub enum FindingKind {
     /// An `INTO` on a select of a set operation other than the left-most one.
     IntoNotOnFirstSelect,
     /// An unqualified name in a PL/pgSQL function is both a variable and a column, under
-    /// `#variable_conflict error`, the default. Postgres raises `42702 ambiguous_column`
+    /// `#variable_conflict error`, or the `plpgsql.variable_conflict` setting `error`, its
+    /// default. Postgres raises `42702 ambiguous_column`
     /// ([`plpgsql_post_column_ref`]).
     ///
     /// [`plpgsql_post_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1183

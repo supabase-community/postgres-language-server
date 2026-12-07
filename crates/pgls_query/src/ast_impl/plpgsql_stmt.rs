@@ -53,6 +53,26 @@ impl PLpgSqlStmt {
         }
     }
 
+    /// Whether the statement has a body of statements that ends with an `END`, like an `IF`, a
+    /// `CASE`, a loop or a block, even if its lists of statements are empty.
+    pub fn has_body(&self) -> bool {
+        matches!(
+            self.node,
+            Some(
+                Node::StmtBlock(_)
+                    | Node::StmtIf(_)
+                    | Node::StmtCase(_)
+                    | Node::StmtLoop(_)
+                    | Node::StmtWhile(_)
+                    | Node::StmtFori(_)
+                    | Node::StmtFors(_)
+                    | Node::StmtForc(_)
+                    | Node::StmtForeachA(_)
+                    | Node::StmtDynfors(_)
+            )
+        )
+    }
+
     /// The expressions of this statement, not those of the statements nested in it.
     pub fn expressions(&self) -> Vec<&PLpgSqlExpr> {
         let Some(node) = &self.node else {
@@ -145,6 +165,35 @@ impl PLpgSqlStmt {
         }
     }
 
+    /// The SQL statement that this statement runs, if the body has its text: the statement of a
+    /// SQL statement, the `SELECT` of `PERFORM`, the query of `FOR ... IN`, `RETURN QUERY` and
+    /// `OPEN ... FOR`, and the `CALL` or `DO` of `CALL` and `DO`. Not the statements of
+    /// [`Self::dynamic_query`], which are only known when they run.
+    pub fn query(&self) -> Option<&PLpgSqlExpr> {
+        match self.node.as_ref()? {
+            Node::StmtExecsql(stmt) => stmt.sqlstmt.as_ref(),
+            Node::StmtPerform(stmt) => stmt.expr.as_ref(),
+            Node::StmtFors(stmt) => stmt.query.as_ref(),
+            Node::StmtReturnQuery(stmt) => stmt.query.as_ref(),
+            Node::StmtOpen(stmt) => stmt.query.as_ref(),
+            Node::StmtCall(stmt) => stmt.expr.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The arguments of the cursor that an `OPEN` or `FOR` over a bound cursor passes, like
+    /// `1, 'a'` of `OPEN c(1, 'a')`. PL/pgSQL writes them as the select list of an expression,
+    /// with a label for each named argument ([`read_cursor_args`]), and runs it as a query.
+    ///
+    /// [`read_cursor_args`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3908
+    pub fn cursor_arguments(&self) -> Option<&PLpgSqlExpr> {
+        match self.node.as_ref()? {
+            Node::StmtOpen(stmt) => stmt.argquery.as_ref(),
+            Node::StmtForc(stmt) => stmt.argquery.as_ref(),
+            _ => None,
+        }
+    }
+
     /// The expression whose value is the SQL statement that this statement runs, if it runs
     /// dynamic SQL: `EXECUTE`, `FOR ... IN EXECUTE`, `RETURN QUERY EXECUTE` and
     /// `OPEN ... FOR EXECUTE`.
@@ -158,26 +207,112 @@ impl PLpgSqlStmt {
         }
     }
 
+    /// The variables that the statement assigns, as indices into
+    /// [`PLpgSqlFunction::datums`](crate::protobuf::PLpgSqlFunction::datums): the target of an
+    /// assignment, of `INTO` and of `FETCH`, the variable of a `FOR` or `FOREACH` loop, the
+    /// targets of `GET DIAGNOSTICS`, the cursor variable of `OPEN`, and the row of the variables
+    /// that `CALL` passes to `OUT` parameters. A target may be a row of variables, like that of
+    /// `INTO a, b`, or a field of a record.
+    pub fn targets(&self) -> Vec<usize> {
+        let Some(node) = &self.node else {
+            return Vec::new();
+        };
+        // libpg_query writes -1 for a target that the statement doesn't have, like the `INTO` of a
+        // statement without one.
+        let dnos = match node {
+            Node::StmtAssign(stmt) => vec![stmt.varno],
+            Node::StmtFori(stmt) => vec![stmt.var_dno],
+            Node::StmtFors(stmt) => vec![stmt.var_dno],
+            Node::StmtForc(stmt) => vec![stmt.var_dno],
+            Node::StmtDynfors(stmt) => vec![stmt.var_dno],
+            Node::StmtForeachA(stmt) => vec![stmt.varno],
+            Node::StmtExecsql(stmt) => vec![stmt.target_dno],
+            Node::StmtDynexecute(stmt) => vec![stmt.target_dno],
+            Node::StmtFetch(stmt) => vec![stmt.target_dno],
+            Node::StmtCall(stmt) => vec![stmt.target_dno],
+            Node::StmtOpen(stmt) => vec![stmt.curvar],
+            Node::StmtGetdiag(stmt) => stmt.diag_items.iter().map(|item| item.target).collect(),
+            _ => Vec::new(),
+        };
+        dnos.into_iter()
+            .filter_map(|dno| usize::try_from(dno).ok())
+            .collect()
+    }
+
+    /// The variables that the statement reads without naming them in an expression, as indices
+    /// into [`PLpgSqlFunction::datums`](crate::protobuf::PLpgSqlFunction::datums): the variable of
+    /// `RETURN x` and `RETURN NEXT x`, which PL/pgSQL compiles without an expression, also the row
+    /// of the `OUT` parameters that a `RETURN` without a value returns ([`make_return_stmt`]),
+    /// and the cursor of `FETCH`, `MOVE`, `CLOSE` and of a `FOR` loop over a cursor.
+    ///
+    /// [`make_return_stmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3355
+    pub fn variables_read(&self) -> Vec<usize> {
+        let dno = match self.node.as_ref() {
+            Some(Node::StmtReturn(stmt)) => stmt.retvarno,
+            Some(Node::StmtReturnNext(stmt)) => stmt.retvarno,
+            Some(Node::StmtFetch(stmt)) => stmt.curvar,
+            Some(Node::StmtClose(stmt)) => stmt.curvar,
+            Some(Node::StmtForc(stmt)) => stmt.curvar,
+            _ => return Vec::new(),
+        };
+        usize::try_from(dno).ok().into_iter().collect()
+    }
+
+    /// The values of the `USING` clause of a statement that runs dynamic SQL, see
+    /// [`Self::dynamic_query`], which the SQL reads as `$1`, `$2` and so on. Empty for other
+    /// statements.
+    pub fn dynamic_parameters(&self) -> &[PLpgSqlExpr] {
+        match self.node.as_ref() {
+            Some(Node::StmtDynexecute(stmt)) => &stmt.params,
+            Some(Node::StmtDynfors(stmt)) => &stmt.params,
+            Some(Node::StmtReturnQuery(stmt)) => &stmt.params,
+            Some(Node::StmtOpen(stmt)) => &stmt.params,
+            _ => &[],
+        }
+    }
+
+    /// The numbers of the `$n` parameters that the dynamic SQL of the statement reads, sorted and
+    /// without repeats, if its query is a string constant ([`PLpgSqlExpr::string_constant`]) that
+    /// parses. `None` for other statements, and if the `$n` of a statement of the SQL aren't the
+    /// values of the `USING` clause, see [`NodeEnum::passed_parameters`].
+    ///
+    /// Cost: a scan and two parses of the query, and a walk over the parsed SQL.
+    ///
+    /// [`NodeEnum::passed_parameters`]: crate::NodeEnum::passed_parameters
+    pub fn dynamic_sql_parameters(&self) -> Option<Vec<i32>> {
+        let sql = self.dynamic_query()?.string_constant()?;
+        let parsed = crate::parse(&sql).ok()?;
+        let mut numbers = Vec::new();
+        for stmt in parsed.stmts() {
+            numbers.extend(
+                stmt.passed_parameters()?
+                    .into_iter()
+                    .map(|param| param.number),
+            );
+        }
+        numbers.sort_unstable();
+        numbers.dedup();
+        Some(numbers)
+    }
+
     /// Whether the statement is a `PERFORM` of a pragma of the plpgsql_check extension, like
     /// `PERFORM plpgsql_check_pragma('disable:check')` or `PERFORM 'PRAGMA:disable:check'`, see
     /// [`SelectStmt::is_plpgsql_check_pragma`](crate::protobuf::SelectStmt::is_plpgsql_check_pragma).
     ///
     /// Cost: parsing the query of a `PERFORM` that mentions `pragma`.
     pub fn is_plpgsql_check_pragma(&self) -> bool {
+        self.plpgsql_check_pragmas().is_some()
+    }
+
+    /// The pragmas of plpgsql_check that the statement gives, if it is a `PERFORM` of a pragma,
+    /// see [`PLpgSqlExpr::plpgsql_check_pragmas`].
+    ///
+    /// Cost: parsing the query of a `PERFORM` that mentions `pragma`.
+    pub fn plpgsql_check_pragmas(&self) -> Option<Vec<String>> {
         let Some(Node::StmtPerform(perform)) = &self.node else {
-            return false;
+            return None;
         };
-        let Some(query) = perform.expr.as_ref().map(|expr| expr.query.as_str()) else {
-            return false;
-        };
-        // A pragma is a short call or string, so most queries are told apart without a parse.
-        if !query.to_ascii_lowercase().contains("pragma") {
-            return false;
-        }
-        matches!(
-            crate::parse(query).ok().and_then(|parsed| parsed.into_root()),
-            Some(crate::NodeEnum::SelectStmt(select)) if select.is_plpgsql_check_pragma(true)
-        )
+        perform.expr.as_ref()?.plpgsql_check_pragmas(true)
     }
 }
 
@@ -191,5 +326,52 @@ impl PLpgSqlStmtRaise {
     /// report a message.
     pub fn raises_error(&self) -> bool {
         self.elog_level >= Self::ERROR_LEVEL
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::parse_plpgsql;
+
+    #[test]
+    fn parameters_of_dynamic_sql() {
+        let result = parse_plpgsql(
+            "create function f(a int, t text) returns setof int language plpgsql as $f$
+            declare r record; c refcursor;
+            begin
+              execute 'select $2, $1, $2' using a, t;
+              for r in execute 'select 1' loop end loop;
+              return query execute 'select $1; select $3' using a;
+              open c for execute 'select $1' using a;
+              execute 'prepare p as select $1';
+              execute 'select ' || t using a;
+              execute 'select (' into r;
+              return query select a;
+            end $f$",
+        )
+        .unwrap();
+        let function = result.function().unwrap();
+        let parameters: Vec<_> = function
+            .statements()
+            .filter(|stmt| stmt.dynamic_query().is_some())
+            .map(|stmt| {
+                (
+                    stmt.dynamic_sql_parameters(),
+                    stmt.dynamic_parameters().len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            parameters,
+            [
+                (Some(vec![1, 2]), 2),
+                (Some(vec![]), 0),
+                (Some(vec![1, 3]), 1),
+                (Some(vec![1]), 1),
+                (None, 0),
+                (None, 1),
+                (None, 0),
+            ]
+        );
     }
 }

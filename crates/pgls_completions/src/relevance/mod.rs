@@ -12,6 +12,8 @@ pub(crate) enum CompletionRelevanceData<'a> {
         function: &'a pgls_resolve::FunctionContext,
         param: &'a pgls_resolve::FunctionParam,
     },
+    /// A variable of a PL/pgSQL function in scope at the cursor.
+    Variable(&'a pgls_resolve::PlpgsqlVariable),
     Schema(&'a pgls_catalog::Schema),
     Policy(&'a pgls_catalog::Policy),
     Role(&'a pgls_catalog::Role),

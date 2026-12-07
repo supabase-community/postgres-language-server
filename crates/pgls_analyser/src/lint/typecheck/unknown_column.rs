@@ -1,5 +1,5 @@
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext};
-use pgls_analyse::declare_lint_rule;
+use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
 use pgls_resolve::FindingKind;
@@ -8,7 +8,9 @@ declare_lint_rule! {
     /// A column does not exist on the relation or record it is taken from.
     ///
     /// Columns are resolved against the relations in scope: tables, views, subqueries, CTEs,
-    /// functions in `FROM`, and the parameters of SQL functions.
+    /// functions in `FROM`, and the parameters of SQL functions. In a PL/pgSQL function, a field
+    /// of a parameter of a composite type fails when the statement runs: `record "p" has no
+    /// field "x"`. The fields of record and `%ROWTYPE` variables aren't checked.
     ///
     /// Postgres raises `42703 undefined_column` for these statements.
     ///
@@ -33,6 +35,7 @@ declare_lint_rule! {
         name: "unknownColumn",
         severity: Severity::Error,
         recommended: true,
+        sources: &[RuleSource::PlpgsqlCheck("record-no-field")],
     }
 }
 

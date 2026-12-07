@@ -1,0 +1,64 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noTransactionControlInFunction
+-- expect_lint/noTransactionControlInFunction
+-- expect_lint/noTransactionControlInFunction
+-- expect_lint/noTransactionControlInFunction
+create procedure p() language plpgsql as $$
+begin
+  start transaction;
+  savepoint s;
+  release savepoint s;
+end
+$$;
+
+do $$
+begin
+  abort;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noTransactionControlInFunction ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × PL/pgSQL can't run this transaction command.
+  
+  i It fails when it runs: in PL/pgSQL, only COMMIT and ROLLBACK of a procedure control the transaction.
+  
+  i Use a block with an EXCEPTION clause to roll back part of the work.
+  
+
+
+lint/noTransactionControlInFunction ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × PL/pgSQL can't run this transaction command.
+  
+  i It fails when it runs: in PL/pgSQL, only COMMIT and ROLLBACK of a procedure control the transaction.
+  
+  i Use a block with an EXCEPTION clause to roll back part of the work.
+  
+
+
+lint/noTransactionControlInFunction ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × PL/pgSQL can't run this transaction command.
+  
+  i It fails when it runs: in PL/pgSQL, only COMMIT and ROLLBACK of a procedure control the transaction.
+  
+  i Use a block with an EXCEPTION clause to roll back part of the work.
+  
+
+
+lint/noTransactionControlInFunction ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × PL/pgSQL can't run this transaction command.
+  
+  i It fails when it runs: in PL/pgSQL, only COMMIT and ROLLBACK of a procedure control the transaction.
+  
+  i Use a block with an EXCEPTION clause to roll back part of the work.
