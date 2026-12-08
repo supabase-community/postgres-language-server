@@ -287,9 +287,7 @@ impl Derivations {
             }
             let Some(symbols) = self.sentence(rule, inner, swaps, edit) else {
                 // Only an edit can fail to derive, not the sentence the edits change.
-                if edit.is_none() {
-                    return None;
-                }
+                edit?;
                 continue;
             };
             let sql = Rules::render(&symbols, identifiers);
