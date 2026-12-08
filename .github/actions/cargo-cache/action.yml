@@ -59,3 +59,8 @@ runs:
         ln -s "$(realpath "$TARGET")/.cargo-home/registry" ~/.cargo/registry
         ln -s "$(realpath "$TARGET")/.cargo-home/git" ~/.cargo/git
         df -h "$TARGET"
+
+    - name: Restore the source mtimes
+      uses: ./.github/actions/source-mtimes
+      with:
+        manifest: ${{ inputs.path }}/.source-blobs

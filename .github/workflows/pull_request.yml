@@ -51,6 +51,9 @@ env:
   RUST_LOG: info
   RUST_BACKTRACE: 1
   RUSTUP_WINDOWS_PATH_ADD_BIN: 1
+  # insta looks for the workspace root with `cargo metadata` in every process, and nextest runs every test in a
+  # process of its own (ruff #31446, uv #23539).
+  INSTA_WORKSPACE_ROOT: ${{ github.workspace }}
 
 jobs:
   # Docs-only changes skip the build and test jobs, but still run the checks that cover docs:
@@ -448,6 +451,9 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    env:
+      # LLD instead of MSVC's link.exe for the ~120 test binaries.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
     strategy:
       # A failure on one platform or major doesn't cancel the others, so it shows where it fails.
       fail-fast: false
@@ -494,12 +500,20 @@ jobs:
         with:
           name: test
           commit: ${{ matrix.postgres == 15 }}
+      # With the workspace crates, which .github/actions/source-mtimes keeps fresh.
       - name: Cache Rust build
         if: runner.os != 'Linux'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
         with:
           shared-key: test-${{ runner.os }}
+          cache-workspace-crates: true
+          cache-directories: ~/.cache/pgls-source-blobs
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Restore the source mtimes
+        if: runner.os != 'Linux'
+        uses: ./.github/actions/source-mtimes
+        with:
+          manifest: ~/.cache/pgls-source-blobs/manifest
 
       - name: Setup Postgres
         uses: ./.github/actions/setup-postgres
