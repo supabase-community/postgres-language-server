@@ -14,3 +14,9 @@ corpus = { max-threads = 1 }
 [[profile.ci.overrides]]
 filter     = 'binary(corpus)'
 test-group = 'corpus'
+
+# The tests that take 20 s or more somewhere start first, so a run that is short of threads doesn't end waiting for
+# one that started late. Not the tests that measure how their time grows: they need the cores the others would take.
+[[profile.ci.overrides]]
+filter   = 'binary(postgres_regress) | binary(simulation) | binary(edit_churn) | binary(memory_bounds) | test(/walks_a_deep_tree|every_field_is_set|quotes_names_that_need_it/)'
+priority = 100

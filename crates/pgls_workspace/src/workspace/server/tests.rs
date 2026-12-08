@@ -52,7 +52,7 @@ use crate::{
         RegisterProjectFolderParams, StatementId, UnregisterProjectFolderParams,
         UpdateNestedSettingsParams, UpdateSettingsParams,
         server::{
-            WorkspaceServer,
+            BackoffDurations, Clock, WorkspaceServer,
             catalogs::CatalogStatus,
             connection_key::ConnectionKey,
             state::{Effect, Event},
@@ -146,6 +146,7 @@ fn pulled_diagnostics_are_for_the_version_of_the_document() {
     assert_eq!(
         workspace
             .get_file_content(crate::workspace::GetFileContentParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
             })
@@ -532,6 +533,7 @@ fn the_migration_tool_follows_the_project_of_an_open_file() {
     let fixed = |project_key| {
         workspace
             .fix_file(FixFileParams {
+                generation: None,
                 project_key,
                 path: indexes.clone(),
                 fix_file_mode: FixFileMode::SafeFixes,
@@ -624,37 +626,61 @@ ALTER TABLE users DROP COLUMN deprecated_field;"#;
     );
 }
 
+/// A database that refuses connections is backed off: the pulls during the backoff report the
+/// static diagnostics without connecting, and the first one after it connects again. The
+/// workspace's clock only moves when the test moves it, so the backoff ends exactly then.
 #[test]
 fn test_unreachable_database_diagnostics_keep_static_results_and_back_off() {
+    // A port that refuses connections.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     let mut conf = PartialConfiguration::init();
     conf.merge_with(PartialConfiguration {
         db: Some(PartialDatabaseConfiguration {
-            connection_string: Some(
-                "postgres://postgres:postgres@127.0.0.1:65432/postgres".to_string(),
-            ),
+            connection_string: Some(format!(
+                "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
+            )),
             conn_timeout_secs: Some(1),
             ..Default::default()
         }),
         ..Default::default()
     });
-
-    let (workspace, project_key) =
-        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let clock = Clock::default();
+    let backoff = BackoffDurations::default();
+    let workspace = WorkspaceServer::with_clock(backoff, clock.clone());
+    let project_key = workspace
+        .register_project_folder(RegisterProjectFolderParams {
+            path: None,
+            real_path: None,
+        })
+        .unwrap();
+    workspace
+        .update_settings(UpdateSettingsParams {
+            project_key,
+            configuration: conf,
+            gitignore_matches: vec![],
+            vcs_base_path: None,
+            workspace_directory: None,
+            replace: false,
+        })
+        .unwrap();
+    let key = ConnectionKey::from(&workspace.settings().get_settings(project_key).unwrap().db);
 
     let path = PgLSPath::new("test.sql");
-    let content = "drop table non_existing_table;";
-
     workspace
         .open_file(OpenFileParams {
             project_key,
             path: path.clone(),
-            content: content.into(),
+            content: "drop table non_existing_table;".into(),
             version: 1,
         })
         .expect("Unable to open test file");
 
     let pull_diagnostics = || {
-        workspace
+        let diagnostics = workspace
             .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
                 project_key,
                 path: path.clone(),
@@ -665,31 +691,77 @@ fn test_unreachable_database_diagnostics_keep_static_results_and_back_off() {
                 database_checks: DatabaseChecks::Run,
             })
             .expect("Unable to pull diagnostics")
-            .diagnostics
+            .diagnostics;
+        assert!(
+            diagnostics.iter().any(|d| d
+                .category()
+                .is_some_and(|c| c.name() == "lint/banDropTable")),
+            "Expected static lint diagnostics even when database is unreachable"
+        );
     };
+    // Whether the connection is backed off at `at`.
+    let backed_off = |at: Duration| {
+        matches!(
+            workspace.state.lock().catalog(&key, at),
+            CatalogStatus::Unavailable(_)
+        )
+    };
+    let tick = Duration::from_millis(1);
 
-    let diagnostics = pull_diagnostics();
-    assert!(
-        diagnostics.iter().any(|d| d
-            .category()
-            .is_some_and(|c| c.name() == "lint/banDropTable")),
-        "Expected static lint diagnostics even when database is unreachable"
-    );
+    pull_diagnostics();
+    assert!(backed_off(backoff.initial - tick));
+    assert!(!backed_off(backoff.initial));
+    // A pull during the backoff doesn't connect: a failure would back it off longer.
+    clock.advance(backoff.initial - tick);
+    pull_diagnostics();
+    assert!(!backed_off(backoff.initial));
 
-    let second_pull_started = Instant::now();
-    let diagnostics = pull_diagnostics();
-    let second_pull_elapsed = second_pull_started.elapsed();
+    // The first pull after it connects again, fails again, and backs off twice as long.
+    clock.advance(tick);
+    pull_diagnostics();
+    let retry_at = backoff.initial + 2 * backoff.initial;
+    assert!(backed_off(retry_at - tick));
+    assert!(!backed_off(retry_at));
+}
 
-    assert!(
-        diagnostics.iter().any(|d| d
-            .category()
-            .is_some_and(|c| c.name() == "lint/banDropTable")),
-        "Expected static lint diagnostics during database retry backoff"
-    );
-    assert!(
-        second_pull_elapsed < Duration::from_millis(750),
-        "Expected diagnostics during database retry backoff to finish quickly, took {second_pull_elapsed:?}"
-    );
+/// The check of the connection says when a database that refused it is tried again, also during
+/// the backoff, so that the language server can check it again then.
+#[test]
+fn the_connection_check_says_when_a_backed_off_database_is_tried_again() {
+    // A port that refuses connections.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            connection_string: Some(format!(
+                "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
+            )),
+            conn_timeout_secs: Some(1),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let initial = u64::try_from(BackoffDurations::default().initial.as_millis()).unwrap();
+    for _ in 0..2 {
+        let checked = workspace
+            .check_database_connection(
+                crate::features::diagnostics::CheckDatabaseConnectionParams { project_key },
+            )
+            .unwrap();
+        assert_eq!(checked.errors.len(), 1, "{checked:?}");
+        assert!(
+            checked
+                .retry_after_ms
+                .is_some_and(|retry| retry > 0 && retry <= initial),
+            "{checked:?}"
+        );
+    }
 }
 
 /// A connection that fails while the database checks run, after its catalog loaded, is backed
@@ -962,6 +1034,7 @@ async fn format_preserves_named_parameters() {
 
     let result = workspace
         .pull_file_formatting(PullFileFormattingParams {
+            generation: None,
             project_key,
             path,
             range: None,
@@ -1025,6 +1098,7 @@ async fn format_restores_psql_string_variables_and_defined_tests() {
 
     let result = workspace
         .pull_file_formatting(PullFileFormattingParams {
+            generation: None,
             project_key,
             path,
             range: None,
@@ -2432,6 +2506,7 @@ async fn non_ascii_names_get_whole_spans(test_db: PgPool) {
     let position = content.find("ße from").unwrap();
     let blocks = workspace
         .on_hover(OnHoverParams {
+            generation: None,
             project_key,
             path: path.clone(),
             position: u32::try_from(position).unwrap().into(),
@@ -2616,6 +2691,7 @@ async fn test_format_keeps_sql_function_body_intact() {
 
     let result = workspace
         .pull_file_formatting(PullFileFormattingParams {
+            generation: None,
             project_key,
             path: path.clone(),
             range: None,
@@ -2718,6 +2794,7 @@ fn format_content(content: &str) -> String {
 
     workspace
         .pull_file_formatting(PullFileFormattingParams {
+            generation: None,
             project_key,
             path,
             range: None,
@@ -3244,6 +3321,7 @@ select * from auth.users;
 
     let completions = workspace
         .get_completions(crate::features::completions::GetCompletionsParams {
+            generation: None,
             project_key,
             path: path.clone(),
             position,
@@ -3301,6 +3379,7 @@ async fn completions_after_the_end_of_an_unterminated_statement(test_db: PgPool)
 
     let completions = workspace
         .get_completions(crate::features::completions::GetCompletionsParams {
+            generation: None,
             project_key,
             path: path.clone(),
             position: TextSize::of(content),
@@ -3366,6 +3445,7 @@ async fn completions_offer_the_parameters_of_a_sql_function_in_its_body(test_db:
         let at = content.find(typed).expect("the typed text") + typed.len();
         let completions = workspace
             .get_completions(crate::features::completions::GetCompletionsParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position: TextSize::new(u32::try_from(at).unwrap()),
@@ -3705,6 +3785,7 @@ async fn completions_see_the_ddl_before_the_statement(test_db: PgPool) {
             .expect("Unable to open test file");
         let completions = workspace
             .get_completions(crate::features::completions::GetCompletionsParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position,
@@ -3825,6 +3906,7 @@ fn execute_sql_at(
 
     let action = workspace
         .pull_code_actions(CodeActionsParams {
+            generation: None,
             project_key,
             path: path.clone(),
             cursor_position,
@@ -4251,6 +4333,7 @@ async fn execute_statement_can_be_cancelled(test_db: PgPool) {
         .unwrap();
     let statement_id = workspace
         .pull_code_actions(CodeActionsParams {
+            generation: None,
             project_key,
             path: path.clone(),
             cursor_position: TextSize::new(0),
@@ -4509,6 +4592,7 @@ fn fixed(
         .expect("Unable to open test file");
     let code = workspace
         .fix_file(FixFileParams {
+            generation: None,
             project_key,
             path: path.clone(),
             fix_file_mode,
@@ -4542,6 +4626,7 @@ fn test_code_actions_fix_and_suppress_lint_diagnostics() {
 
     let actions = workspace
         .pull_code_actions(crate::features::code_actions::CodeActionsParams {
+            generation: None,
             project_key,
             path: path.clone(),
             cursor_position: 37.into(),
@@ -4605,6 +4690,7 @@ fn test_no_concurrently_fix_in_a_transaction() {
 
     let titles: Vec<_> = workspace
         .pull_code_actions(crate::features::code_actions::CodeActionsParams {
+            generation: None,
             project_key,
             path: path.clone(),
             cursor_position: 15.into(),
@@ -4771,6 +4857,7 @@ fn code_actions_reuse_the_analysis() {
     let lint_actions = || {
         workspace
             .pull_code_actions(crate::features::code_actions::CodeActionsParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 cursor_position: 3.into(),
@@ -4859,6 +4946,7 @@ fn test_fix_file() {
     let fix = |fix_file_mode| {
         workspace
             .fix_file(FixFileParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 fix_file_mode,
@@ -4927,6 +5015,7 @@ fn test_fix_file_keeps_the_caches_of_the_open_document() {
     // `char(10)` becomes `varchar(10)`, and then `text` in the next pass.
     let result = workspace
         .fix_file(FixFileParams {
+            generation: None,
             project_key,
             path: path.clone(),
             fix_file_mode: FixFileMode::SafeAndUnsafeFixes,
@@ -5258,6 +5347,7 @@ async fn test_inlay_hints(test_db: PgPool) {
     let third_line = content.rfind("select").unwrap();
     let hints = workspace
         .pull_inlay_hints(PullInlayHintsParams {
+            generation: None,
             project_key,
             path: path.clone(),
             range: TextRange::new(
@@ -5333,6 +5423,7 @@ async fn test_semantic_tokens(test_db: PgPool) {
     let tokens = |range: Option<TextRange>| {
         workspace
             .pull_semantic_tokens(PullSemanticTokensParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 range,
@@ -5500,6 +5591,7 @@ async fn test_hover_shows_resolved_references(test_db: PgPool) {
         let offset = content.find(needle).expect("needle in content") + 2;
         workspace
             .on_hover(OnHoverParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position: u32::try_from(offset).unwrap().into(),
@@ -5582,6 +5674,7 @@ async fn test_editor_features_after_unmodelled_statements(test_db: PgPool) {
     );
     let hints = workspace
         .pull_inlay_hints(PullInlayHintsParams {
+            generation: None,
             project_key,
             path: path.clone(),
             range,
@@ -5604,6 +5697,7 @@ async fn test_editor_features_after_unmodelled_statements(test_db: PgPool) {
 
     let tokens = workspace
         .pull_semantic_tokens(PullSemanticTokensParams {
+            generation: None,
             project_key,
             path: path.clone(),
             range: Some(range),
@@ -5626,6 +5720,7 @@ async fn test_editor_features_after_unmodelled_statements(test_db: PgPool) {
 
     let blocks = workspace
         .on_hover(OnHoverParams {
+            generation: None,
             project_key,
             path: path.clone(),
             position: u32::try_from(offset_of("db_proc") + 2).unwrap().into(),
@@ -5672,24 +5767,29 @@ async fn hover_follows_the_ddl_before_the_statement(test_db: PgPool) {
         select id from hover_db_tags;\n";
     let hover = |content: &str, version: i32, needle: &str| {
         if version == 1 {
-            workspace.open_file(OpenFileParams {
-                project_key,
-                path: path.clone(),
-                content: content.into(),
-                version,
-            })
+            workspace
+                .open_file(OpenFileParams {
+                    project_key,
+                    path: path.clone(),
+                    content: content.into(),
+                    version,
+                })
+                .map(drop)
         } else {
-            workspace.change_file(crate::workspace::ChangeFileParams {
-                project_key,
-                path: path.clone(),
-                content: content.into(),
-                version,
-            })
+            workspace
+                .change_file(crate::workspace::ChangeFileParams {
+                    project_key,
+                    path: path.clone(),
+                    content: content.into(),
+                    version,
+                })
+                .map(drop)
         }
         .expect("Unable to update test file");
         let offset = content.find(needle).expect("needle in content") + 2;
         let blocks = workspace
             .on_hover(OnHoverParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position: u32::try_from(offset).unwrap().into(),
@@ -5855,6 +5955,7 @@ async fn hover_and_code_actions_on_long_files(test_db: PgPool) {
                 for position in [first, last] {
                     let blocks = workspace
                         .on_hover(OnHoverParams {
+                            generation: None,
                             project_key,
                             path: path.clone(),
                             position: position.into(),
@@ -5869,6 +5970,7 @@ async fn hover_and_code_actions_on_long_files(test_db: PgPool) {
 
                     let actions = workspace
                         .pull_code_actions(crate::features::code_actions::CodeActionsParams {
+                            generation: None,
                             project_key,
                             path: path.clone(),
                             cursor_position: position.into(),
@@ -5936,6 +6038,7 @@ async fn test_code_actions_expand_star(test_db: PgPool) {
         let offset = content.find(needle).expect("needle in content");
         workspace
             .pull_code_actions(crate::features::code_actions::CodeActionsParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 cursor_position: u32::try_from(offset).unwrap().into(),
@@ -6053,6 +6156,7 @@ async fn test_inlay_hints_follow_migration_sections(test_db: PgPool) {
 
     let hints = workspace
         .pull_inlay_hints(PullInlayHintsParams {
+            generation: None,
             project_key,
             path: path.clone(),
             range: TextRange::new(0.into(), u32::try_from(content.len()).unwrap().into()),
@@ -6121,6 +6225,7 @@ fn suppress(content: &str, cursor: usize, rule: &str) -> (RangeEdit, usize) {
         .expect("Unable to open test file");
     let actions = workspace
         .pull_code_actions(crate::features::code_actions::CodeActionsParams {
+            generation: None,
             project_key,
             path: path.clone(),
             cursor_position: u32::try_from(cursor).unwrap().into(),
@@ -7300,6 +7405,7 @@ async fn test_inlay_hints_parameter_names_setting(test_db: PgPool) {
             .expect("Unable to open test file");
         workspace
             .pull_inlay_hints(PullInlayHintsParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 range: TextRange::up_to(TextSize::of(content)),
@@ -7371,6 +7477,7 @@ async fn test_sql_function_bodies(test_db: PgPool) {
 
     let tokens = workspace
         .pull_semantic_tokens(PullSemanticTokensParams {
+            generation: None,
             project_key,
             path: path.clone(),
             range: None,
@@ -7410,6 +7517,7 @@ async fn test_sql_function_bodies(test_db: PgPool) {
         let offset = content.find(needle).expect("needle in content") + 1;
         workspace
             .on_hover(OnHoverParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position: u32::try_from(offset).unwrap().into(),
@@ -7566,6 +7674,7 @@ fn test_goose_envsub_expansions_stay_as_written() {
 
     let fixed = workspace
         .fix_file(FixFileParams {
+            generation: None,
             project_key,
             path: path.clone(),
             fix_file_mode: FixFileMode::SafeAndUnsafeFixes,
@@ -7583,6 +7692,7 @@ fn test_goose_envsub_expansions_stay_as_written() {
     // The formatter formats the statement around the expansion, which stays as written.
     let formatted = workspace
         .pull_file_formatting(PullFileFormattingParams {
+            generation: None,
             project_key,
             path: path.clone(),
             range: None,
@@ -7624,6 +7734,7 @@ fn test_no_fix_inside_a_goose_envsub_expansion() {
         .expect("Unable to open test file");
     let fixed = workspace
         .fix_file(FixFileParams {
+            generation: None,
             project_key,
             path,
             fix_file_mode: FixFileMode::SafeAndUnsafeFixes,
@@ -7741,6 +7852,7 @@ impl TemplateFile {
         let content = self
             .workspace
             .get_file_content(crate::workspace::GetFileContentParams {
+                generation: None,
                 project_key: self.project_key,
                 path: self.path.clone(),
             })
@@ -7779,6 +7891,7 @@ impl TemplateFile {
         let result = self
             .workspace
             .pull_file_formatting(PullFileFormattingParams {
+                generation: None,
                 project_key: self.project_key,
                 path: self.path.clone(),
                 range: None,
@@ -7857,6 +7970,7 @@ fn template_directives_are_not_fixed_but_formatted_around() {
     let fixed = file
         .workspace
         .fix_file(FixFileParams {
+            generation: None,
             project_key: file.project_key,
             path: file.path.clone(),
             fix_file_mode: FixFileMode::SafeAndUnsafeFixes,
@@ -8145,6 +8259,7 @@ async fn lint_hover_and_completions_see_the_same_catalog(test_db: PgPool) {
             .collect();
         let completions: Vec<_> = workspace
             .get_completions(crate::features::completions::GetCompletionsParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position: u32::try_from(cursor).unwrap().into(),
@@ -8160,6 +8275,7 @@ async fn lint_hover_and_completions_see_the_same_catalog(test_db: PgPool) {
                 let offset = content.rfind(needle).expect("needle in content") + 2;
                 workspace
                     .on_hover(OnHoverParams {
+                        generation: None,
                         project_key,
                         path: path.clone(),
                         position: u32::try_from(offset).unwrap().into(),
@@ -8284,6 +8400,7 @@ async fn walks_resume_from_checkpoints_before_the_edit(test_db: PgPool) {
         let offset = content.rfind(needle).expect("needle in content") + 2;
         workspace
             .on_hover(OnHoverParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position: u32::try_from(offset).unwrap().into(),
@@ -8295,6 +8412,7 @@ async fn walks_resume_from_checkpoints_before_the_edit(test_db: PgPool) {
         let offset = content.rfind(needle).expect("needle in content") + needle.len();
         workspace
             .get_completions(crate::features::completions::GetCompletionsParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position: u32::try_from(offset).unwrap().into(),
@@ -8453,6 +8571,7 @@ async fn walks_from_checkpoints_match_full_walks(test_db: PgPool) {
             // resume from the checkpoints that the requests before them recorded.
             let blocks = workspace
                 .on_hover(OnHoverParams {
+                    generation: None,
                     project_key,
                     path: path.clone(),
                     position: u32::try_from(offset + 7).unwrap().into(),
@@ -8463,6 +8582,7 @@ async fn walks_from_checkpoints_match_full_walks(test_db: PgPool) {
         }
         let hints = workspace
             .pull_inlay_hints(PullInlayHintsParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 range: TextRange::new(
@@ -8479,6 +8599,7 @@ async fn walks_from_checkpoints_match_full_walks(test_db: PgPool) {
         );
         let tokens = workspace
             .pull_semantic_tokens(PullSemanticTokensParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 range: Some(TextRange::new(
@@ -8693,6 +8814,7 @@ async fn test_cancelled_requests_stop_walking(test_db: PgPool) {
     let tokens = || {
         workspace
             .pull_semantic_tokens(PullSemanticTokensParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 range: None,
@@ -8747,6 +8869,7 @@ async fn test_cancelled_analysis_stops() {
     let actions = || {
         workspace
             .pull_code_actions(crate::features::code_actions::CodeActionsParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 cursor_position: last,
@@ -8901,6 +9024,7 @@ async fn cached_walks_see_the_implicit_blocks_of_queries(test_db: PgPool) {
         let (offset, _) = content.match_indices("from t").nth(nth).expect("needle");
         workspace
             .on_hover(OnHoverParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position: u32::try_from(offset + 5).unwrap().into(),
@@ -9079,6 +9203,7 @@ async fn test_cancelled_formatting_stops() {
     let format = || {
         workspace
             .pull_file_formatting(PullFileFormattingParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 range: None,
@@ -9183,6 +9308,7 @@ fn format_ignore_and_include_select_the_formatted_files() {
             .unwrap();
         workspace
             .pull_file_formatting(PullFileFormattingParams {
+                generation: None,
                 project_key,
                 path,
                 range: None,
@@ -9249,6 +9375,7 @@ fn files_larger_than_max_size_are_not_checked() {
     assert_eq!(
         workspace
             .get_file_content(crate::workspace::GetFileContentParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
             })
@@ -9258,6 +9385,7 @@ fn files_larger_than_max_size_are_not_checked() {
     assert!(
         workspace
             .get_completions(crate::features::completions::GetCompletionsParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position: TextSize::from(7),
@@ -9470,6 +9598,7 @@ async fn test_settings_update_during_database_checks_does_not_block_requests(tes
                 .expect("Unable to change the file");
             workspace
                 .on_hover(OnHoverParams {
+                    generation: None,
                     project_key,
                     path,
                     position: TextSize::from(7),
