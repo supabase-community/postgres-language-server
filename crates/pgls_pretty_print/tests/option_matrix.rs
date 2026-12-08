@@ -170,8 +170,9 @@ fn format(sql: &str, config: &FormatConfig) -> Result<Option<String>, String> {
         format_statement(FormatStatementParams::new(&ast, sql, config))
     })) {
         Ok(Ok(result)) => Ok(Some(result.formatted)),
-        // A comment that can't be placed leaves the statement as written, by design.
-        Ok(Err(FormatError::UnplaceableComment { .. })) => Ok(None),
+        // A comment that can't be placed, or an empty string the AST doesn't keep, leaves the
+        // statement as written, by design.
+        Ok(Err(FormatError::UnplaceableComment { .. } | FormatError::LostEmptyString)) => Ok(None),
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err("the formatter panicked".to_string()),
     }
