@@ -16,7 +16,7 @@ noCompositeOutParameter (composite-out-not-single): 0, 0, 0
 noConstantAssignment (assign-constant): 0, 2, 0
 noConstantExecute (execute-constant): 23, 0, 4
 noCopyClientInFunction (copy-client): 0, 0, 0
-noImplicitAssignmentCast (assign-cast-perf): 5, 31, 2
+noImplicitAssignmentCast (assign-cast-perf): 6, 30, 2
 noIntoWithoutReturning (into-without-data): 0, 0, 0
 noLabeledExpression (expression-label): 0, 0, 0
 noMultiColumnExpression (expr-column-count): 0, 0, 0
@@ -37,13 +37,13 @@ noUnreadVariables (never-read-variable): 15, 5, 0
 noUnsafeDynamicSql (sql-injection): 13, 3, 0
 noUnusedExecuteParameters (execute-unused-using): 0, 0, 0
 noUnusedFormatArguments (format-unused-args): 0, 0, 0
-noUnusedParameters (unused-parameter): 18, 5, 0
+noUnusedParameters (unused-parameter): 19, 4, 0
 noUnusedVariables (unused-variable): 18, 8, 0
 noWriteInStableFunction (write-in-readonly): 0, 0, 0
 plpgsqlReturnTypeMismatch (return-composite-mismatch, return-query-structure, return-next-type): 5, 5, 0
 plpgsqlTypeMismatch (foreach-not-array): 0, 0, 1
 preferAssignment (select-into-assign): 2, 0, 1
-preferLowerVolatility (volatility-too-high): 107, 150, 0
+preferLowerVolatility (volatility-too-high): 114, 143, 0
 requireFunctionSearchPath (no-search-path, search-path-catalog-first, search-path-pg-temp): 0, 0, 548
 requireReturn (missing-return): 5, 8, 0
 requireSelectInto (no-destination): 0, 0, 0
@@ -150,18 +150,10 @@ libpg_query/plpgsql_domain.sql:60 noImplicitAssignmentCast: target type is diffe
 libpg_query/plpgsql_domain.sql:70 noImplicitAssignmentCast: target type is different type than source type
 libpg_query/plpgsql_domain.sql:100 noImplicitAssignmentCast: target type is different type than source type
 libpg_query/plpgsql_domain.sql:108 noImplicitAssignmentCast: target type is different type than source type
-libpg_query/plpgsql_domain.sql:124 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-libpg_query/plpgsql_domain.sql:132 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-libpg_query/plpgsql_domain.sql:133 noImplicitAssignmentCast: target type is different type than source type
 libpg_query/plpgsql_domain.sql:142 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-libpg_query/plpgsql_domain.sql:162 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_domain.sql:178 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_domain.sql:189 noImplicitAssignmentCast: target type is different type than source type
-libpg_query/plpgsql_domain.sql:228 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-libpg_query/plpgsql_domain.sql:259 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_domain.sql:260 assignmentTypeMismatch: target type is different type than source type
-libpg_query/plpgsql_domain.sql:269 noUnusedParameters: unused parameter "z"
-libpg_query/plpgsql_domain.sql:269 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_domain.sql:270 assignmentTypeMismatch: target type is different type than source type
 libpg_query/plpgsql_record.sql:12 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_record.sql:17 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
@@ -372,7 +364,6 @@ plpgsql.sql:4646 plpgsql_check 42P01: relation "d" does not exist
 plpgsql.sql:4647 plpgsql_check 42P01: relation "i" does not exist
 plpgsql.sql:4694 plpgsql_check 42P01: relation "new_test" does not exist
 plpgsql.sql:4697 plpgsql_check 42P01: relation "new_test" does not exist
-plpgsql.sql:4736 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
 polymorphism.sql:556 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 psql.sql:1327 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 psql.sql:1409 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
