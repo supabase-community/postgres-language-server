@@ -52,6 +52,8 @@ Check that it runs:
 postgres-language-server --version
 ```
 
+The docs and this file describe the latest release. With an older version, check `--help` before you use a flag.
+
 ## 4. Configure
 
 Run `init` in the root of the repository:
@@ -93,7 +95,7 @@ The terminal output shows at most 20 diagnostics. For all of them in a form you 
 
 The command exits with a non-zero code when it finds errors. That's expected here.
 
-If it reports a `database/connection` error, the database isn't reachable. Don't start a database without asking. Tell the user, and run the checks that don't need a database with `--disable-db`.
+If it reports a `database/connection` error, the database isn't reachable. The other findings still count. Don't start a database without asking: tell the user, e.g. that a Supabase project's local database runs with `supabase start`. To leave out the database checks, run `check` with `--disable-db`.
 
 Summarize for the user: the number of errors and warnings, the rules that report the most, the files with the most findings, and syntax errors. If most findings are in old migrations that have already run, suggest setting `migrations.after` to the version of the last of them, so only newer migrations are checked.
 
@@ -105,8 +107,9 @@ Don't change SQL, add `-- pgls-ignore` comments or disable rules.
 - **Agent instructions**: add these lines to `AGENTS.md`, or to the instructions file that the coding agents of the repository read. Write the command the way this repository runs it, e.g. `pnpm exec postgres-language-server`.
 
   ```markdown
-  - After changing SQL files, run `postgres-language-server check <changed files>` and fix what it reports before finishing.
-  - Don't run `postgres-language-server check --fix --unsafe` or `postgres-language-server format --write` unless asked.
+  - After changing SQL files, run `postgres-language-server check <changed files>` and fix what it reports in those files before finishing.
+  - Don't add `-- pgls-ignore` comments or disable rules to silence a finding, and don't run `check --fix --unsafe` or `format --write`, unless asked.
+  - A `database/connection` error means the database isn't running: tell the user. The other findings still count.
   ```
 
 - **Fixes**: `check --fix` applies the safe fixes of the lint rules. `--unsafe` also applies fixes that may change what a statement does. Show the diff to the user.

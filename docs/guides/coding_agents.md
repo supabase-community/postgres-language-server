@@ -17,7 +17,7 @@ Read https://pg-language-server.com/latest/setup.txt and set up the Postgres Lan
 3. Installs the CLI, as a development dependency in a JavaScript project, and runs `postgres-language-server init`.
 4. Keeps credentials out of committed files: they go into `DATABASE_URL` or the `PG*` environment variables, or into `~/.pgpass`.
 5. Runs `postgres-language-server check` on your SQL and summarizes the findings, without fixing them.
-6. If you agree, adds a CI job and a line to `AGENTS.md`, applies fixes, or enables the formatter.
+6. If you agree, adds a CI job and the lines below to `AGENTS.md`, applies fixes, or enables the formatter.
 
 To set it up yourself, follow [Installation](../installation.md) and the [Quick Start](../getting_started.md).
 
@@ -39,16 +39,17 @@ a plan and wait for my OK.
 
 ## Check what the agent changes
 
-Add these lines to `AGENTS.md`, or to the instructions file your agent reads (such as `CLAUDE.md`), so that the agent checks the SQL it changes:
+Add these lines to `AGENTS.md`, or to the instructions file your agent reads (such as `CLAUDE.md`). The agent reads them in every session, so they work more reliably than instructions it has to look up:
 
 ```markdown
-- After changing SQL files, run `npx postgres-language-server check <changed files>` and fix what it reports before finishing.
-- Don't run `npx postgres-language-server check --fix --unsafe` or `npx postgres-language-server format --write` unless asked.
+- After changing SQL files, run `npx postgres-language-server check <changed files>` and fix what it reports in those files before finishing.
+- Don't add `-- pgls-ignore` comments or disable rules to silence a finding, and don't run `check --fix --unsafe` or `format --write`, unless asked.
+- A `database/connection` error means the database isn't running: tell the user. The other findings still count.
 ```
 
 Replace `npx` with how your repository runs the CLI, e.g. `pnpm exec`.
 
-`check` exits with a non-zero code when it finds errors, so an agent, a hook or a CI job can use it as a gate. Add `--error-on-warnings` to fail on warnings too. Pick the files to check:
+The agent may still skip the check. `check` exits with a non-zero code when it finds errors, so for a gate it can't skip, run the same command in a hook after each edit, if your agent supports hooks, in a pre-commit hook with `--staged`, or in CI. Add `--error-on-warnings` to fail on warnings too. Pick the files to check:
 
 | Files | Command |
 | --- | --- |
