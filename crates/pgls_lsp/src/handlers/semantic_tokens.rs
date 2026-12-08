@@ -52,7 +52,7 @@ fn token_type(kind: SemanticTokenKind) -> u32 {
 
 /// The tokens of the document, or of the statements that overlap `range`, `None` if the
 /// database can't be reached.
-#[tracing::instrument(level = "debug", skip(session, doc), err)]
+#[tracing::instrument(level = "debug", skip(session, doc))]
 pub(crate) fn pull_semantic_tokens(
     session: &Session,
     doc: &Document,
