@@ -80,7 +80,7 @@ impl<'a> PlpgsqlSource<'a> {
             return None;
         }
         let mut result = pgls_query::parse_plpgsql(&parsed.deparse().ok()?).ok()?;
-        let functions = &mut result.protobuf.functions;
+        let functions = result.functions_mut();
         (functions.len() == replaced.len()
             && functions
                 .iter_mut()
