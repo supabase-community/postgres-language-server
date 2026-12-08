@@ -30,13 +30,15 @@ runs:
       id: disk
       shell: bash
       env:
-        COMMIT: ${{ inputs.commit == 'true' && github.ref == 'refs/heads/main' }}
+        COMMIT: ${{ inputs.commit == 'true' && (github.ref == 'refs/heads/main' || github.head_ref == 'ci/blacksmith') }} # TEMPORARY: measured
       run: echo "commit=$([ "$COMMIT" = true ] && echo on-change || echo false)" >> "$GITHUB_OUTPUT"
 
+    # The number after `cargo` is the disks' generation: raise it to start every target directory from empty, e.g.
+    # after a tool wrote files Cargo can't overwrite. Blacksmith evicts the old disks 7 days after their last mount.
     - name: Mount the target directory
       uses: useblacksmith/stickydisk@v1.8.0
       with:
-        key: ${{ github.repository }}-cargo-${{ inputs.name }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
+        key: ${{ github.repository }}-cargo-2-${{ inputs.name }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
         path: ${{ inputs.path }}
         commit: ${{ steps.disk.outputs.commit }}
 

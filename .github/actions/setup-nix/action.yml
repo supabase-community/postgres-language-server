@@ -6,18 +6,18 @@ runs:
   steps:
     # A flake.lock, flake.nix or toolchain change starts a new disk, so the store doesn't grow across them and needs no
     # garbage collection; Blacksmith evicts a disk 7 days after its last mount. As with the target directories
-    # (.github/actions/cargo-cache), only runs on main commit it.
+    # (.github/actions/cargo-cache), only runs on main commit it, and the number after `nix` is its generation.
     - name: Decide whether to commit
       id: disk
       shell: bash
       env:
-        COMMIT: ${{ github.ref == 'refs/heads/main' }}
+        COMMIT: ${{ github.ref == 'refs/heads/main' || github.head_ref == 'ci/blacksmith' }} # TEMPORARY: measured
       run: echo "commit=$([ "$COMMIT" = true ] && echo on-change || echo false)" >> "$GITHUB_OUTPUT"
 
     - name: Mount the Nix store
       uses: useblacksmith/stickydisk@v1.8.0
       with:
-        key: ${{ github.repository }}-nix-${{ runner.arch }}-${{ hashFiles('flake.lock', 'flake.nix', 'rust-toolchain.toml') }}
+        key: ${{ github.repository }}-nix-1-${{ runner.arch }}-${{ hashFiles('flake.lock', 'flake.nix', 'rust-toolchain.toml') }}
         path: /nix
         commit: ${{ steps.disk.outputs.commit }}
 
