@@ -451,13 +451,14 @@ fn emit_sql_syntax_call(e: &mut EventEmitter, n: &FuncCall) -> bool {
             emit_node(e, expr);
             e.token(TokenKind::R_PAREN);
         }
-        // The XML document is a `c_expr`.
+        // The XPath and the XML document are `c_expr`s.
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L16060
         ("xmlexists", [xpath, document]) => {
             e.token(TokenKind::XMLEXISTS_KW);
             open_call_arguments(e);
             // The arguments stay together on the indented line when they fit there.
             e.group_start();
-            emit_node(e, xpath);
+            emit_parenthesized_unless_simple(e, xpath);
             e.line(LineType::SoftOrSpace);
             e.token(TokenKind::PASSING_KW);
             e.space();
