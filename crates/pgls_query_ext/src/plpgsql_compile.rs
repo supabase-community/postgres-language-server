@@ -15,8 +15,9 @@ use pgls_text_size::TextRange;
 /// the errors that remain and Postgres may not raise are told apart from the others.
 #[derive(Debug)]
 pub enum PlpgsqlCompiled {
-    /// The parse tree of the function, maybe with variables of unknown type.
-    Function(PLpgSqlFunction),
+    /// The parse tree of the function, maybe with variables of unknown type. Boxed: the tree is
+    /// much larger than an error.
+    Function(Box<PLpgSqlFunction>),
     /// An error that libpg_query reports only because it compiles without a catalog: the
     /// function may be valid, but there is no tree, see
     /// [`Self::is_false_positive_without_catalog`].
@@ -51,7 +52,7 @@ impl PlpgsqlCompiled {
     pub(crate) fn of(stmt: &NodeEnum, sql: &str, body: &str, split: &PlpgsqlSplit) -> Self {
         let error = match pgls_query::parse_plpgsql(sql) {
             Ok(result) => match Self::single(result.into_functions()) {
-                Some(function) => return Self::Function(function),
+                Some(function) => return Self::Function(Box::new(function)),
                 None => Error::Parse("libpg_query compiled no single function".to_owned()),
             },
             Err(error) => error,
@@ -59,7 +60,7 @@ impl PlpgsqlCompiled {
         if error.needs_catalog()
             && let Some(function) = Self::with_unknown_types(stmt, body, split)
         {
-            return Self::Function(function);
+            return Self::Function(Box::new(function));
         }
         if Self::is_false_positive_without_catalog(stmt, body, split, &error) {
             Self::RejectedWithoutCatalog(error)
@@ -270,7 +271,7 @@ mod tests {
     /// The function of `sql`.
     fn function(sql: &str) -> PLpgSqlFunction {
         match compile(sql) {
-            PlpgsqlCompiled::Function(function) => function,
+            PlpgsqlCompiled::Function(function) => *function,
             compiled => panic!("{sql}: {compiled:?}"),
         }
     }

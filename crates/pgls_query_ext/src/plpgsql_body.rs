@@ -334,7 +334,7 @@ impl PlpgsqlBody {
     /// The parse tree of the function, if libpg_query compiles it.
     pub fn function(&self) -> Option<&PLpgSqlFunction> {
         match &self.compiled {
-            PlpgsqlCompiled::Function(function) => Some(function),
+            PlpgsqlCompiled::Function(function) => Some(function.as_ref()),
             PlpgsqlCompiled::RejectedWithoutCatalog(_) | PlpgsqlCompiled::Rejected(_) => None,
         }
     }
