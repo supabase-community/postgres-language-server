@@ -16,6 +16,7 @@ fn format_with_guard(ctx: &TraversalOptions, workspace_file: &mut WorkspaceFile)
 
     let guard = workspace_file.guard();
     let format_result = guard.pull_file_formatting(PullFileFormattingParams {
+        generation: None,
         project_key: guard.project_key(),
         path: pgls_path.clone(),
         range: None,
