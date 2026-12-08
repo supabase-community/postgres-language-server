@@ -27,6 +27,9 @@ pub enum WorkspaceError {
     CantReadFile(CantReadFile),
     /// The file does not exist in the [crate::Workspace]
     NotFound(NotFound),
+    /// A request names a generation of the file's content that the [crate::Workspace] no longer
+    /// has: the file was changed or closed since
+    DocumentChanged(DocumentChanged),
     /// The project is not registered in the [crate::Workspace]
     NoProject(NoProject),
     /// Error emitted by the underlying transport layer for a remote Workspace
@@ -48,6 +51,10 @@ impl WorkspaceError {
 
     pub fn not_found() -> Self {
         Self::NotFound(NotFound)
+    }
+
+    pub fn document_changed() -> Self {
+        Self::DocumentChanged(DocumentChanged)
     }
 
     pub fn no_project() -> Self {
@@ -311,6 +318,14 @@ pub(crate) fn is_connection_failure(err: &sqlx::Error) -> bool {
     tags(INTERNAL)
 )]
 pub struct NotFound;
+
+#[derive(Debug, Serialize, Deserialize, Diagnostic)]
+#[diagnostic(
+    category = "internalError/fs",
+    message = "The file changed since the content the request is for.",
+    tags(INTERNAL)
+)]
+pub struct DocumentChanged;
 
 #[derive(Debug, Serialize, Deserialize, Diagnostic)]
 #[diagnostic(
