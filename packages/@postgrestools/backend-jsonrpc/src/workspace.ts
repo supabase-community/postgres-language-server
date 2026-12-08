@@ -572,6 +572,10 @@ export interface OnHoverResult {
   markdown_blocks: string[];
 }
 export interface GoToDefinitionParams {
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   path: PgLSPath;
   position: TextSize;
   project_key: ProjectKey;
@@ -583,6 +587,10 @@ export interface GoToDefinitionResult {
   ranges: TextRange[];
 }
 export interface FindReferencesParams {
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   /**
    * Whether the declaration is one of the references.
    */
