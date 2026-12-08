@@ -6,6 +6,7 @@ REL_16_15, plpgsql_check 2.11: 437 PL/pgSQL functions, 430 checked
 libpg_query's PL/pgSQL regression files: 118 PL/pgSQL functions, 118 checked; skipped plpgsql_copy (copies from and to data files of Postgres' source tree, named by psql variables)
 
 Rule (plpgsql_check checks): both, extension only, static only
+ambiguousColumn (SQLSTATE 42702): 0, 0, 0
 assignmentTypeMismatch (assign-cast-no-assign, assign-cast-none, composite-to-scalar, scalar-to-composite): 0, 17, 0
 intoTargetMismatch (into-target-count): 0, 1, 0
 invalidCallArgument (call-out-not-writable): 0, 0, 0
@@ -13,7 +14,7 @@ invalidFormatString (format-too-few-args, format-unterminated, format-bad-specif
 invalidSequenceReference (not-a-sequence): 0, 0, 0
 noAutomaticVariableAssignment (modified-auto-variable): 0, 0, 0
 noCompositeOutParameter (composite-out-not-single): 0, 0, 0
-noConstantAssignment (assign-constant): 0, 2, 0
+noConstantAssignment (assign-constant): 1, 1, 0
 noConstantExecute (execute-constant): 23, 0, 4
 noCopyClientInFunction (copy-client): 0, 0, 0
 noImplicitAssignmentCast (assign-cast-perf): 6, 30, 2
@@ -33,21 +34,24 @@ noUnassignedRecord (record-not-assigned): 0, 10, 0
 noUndefinedExecuteParameters (execute-missing-param): 0, 0, 0
 noUnreachableCode (unreachable-code): 0, 0, 1
 noUnreadParameters (never-read-parameter): 0, 0, 0
-noUnreadVariables (never-read-variable): 15, 5, 0
-noUnsafeDynamicSql (sql-injection): 13, 3, 0
+noUnreadVariables (never-read-variable): 16, 4, 0
+noUnsafeDynamicSql (sql-injection): 16, 0, 0
 noUnusedExecuteParameters (execute-unused-using): 0, 0, 0
 noUnusedFormatArguments (format-unused-args): 0, 0, 0
 noUnusedParameters (unused-parameter): 19, 4, 0
-noUnusedVariables (unused-variable): 18, 8, 0
+noUnusedVariables (unused-variable): 19, 7, 0
 noWriteInStableFunction (write-in-readonly): 0, 0, 0
 plpgsqlReturnTypeMismatch (return-composite-mismatch, return-query-structure, return-next-type): 5, 5, 0
 plpgsqlTypeMismatch (foreach-not-array): 0, 0, 1
 preferAssignment (select-into-assign): 2, 0, 1
-preferLowerVolatility (volatility-too-high): 114, 143, 0
+preferLowerVolatility (volatility-too-high): 120, 137, 0
 requireFunctionSearchPath (no-search-path, search-path-catalog-first, search-path-pg-temp): 0, 0, 548
-requireReturn (missing-return): 5, 8, 0
+requireReturn (missing-return): 13, 0, 0
 requireSelectInto (no-destination): 0, 0, 0
-unknownColumn (record-no-field): 0, 1, 4
+unknownColumn (record-no-field, SQLSTATE 42703): 4, 2, 0
+unknownFunction (SQLSTATE 42883): 4, 19, 0
+unknownRelation (SQLSTATE 42P01): 0, 44, 0
+unknownType (SQLSTATE 42704): 0, 1, 0
 volatilityMismatch (volatility-too-low): 1, 1, 0
 
 plpgsql_check findings that no rule ports, by SQLSTATE and message
@@ -55,106 +59,82 @@ plpgsql_check findings that no rule ports, by SQLSTATE and message
     1 20000 case not found
     6 22012 division by zero
     1 39P03 pg_event_trigger_table_rewrite_oid() can only be called in a table_rewrite event trigger function
-    4 42703 column "%s" does not exist
-    1 42703 could not identify column "%s" in record data type
-    1 42704 type "%s" does not exist
-    1 42883 function fipshash(text) does not exist
-    1 42883 function leaker_%d(boolean) does not exist
-    1 42883 function make_tuple_indirect(indtoasttest) does not exist
-    1 42883 function sql_recurse(double precision) does not exist
-    1 42883 function test_bytea_to_text(bytea) does not exist
-    2 42883 function test_enc_conversion(bytea, text, text, boolean) does not exist
-    1 42883 function test_valid_server_encoding(text) does not exist
-    1 42883 function test_wchars_to_text(text, integer[]) does not exist
-    2 42883 function tg_backlink_set(character, character) does not exist
-    2 42883 function tg_backlink_unset(character, character) does not exist
-    3 42883 function tg_hub_adjustslots(character, integer, integer) does not exist
-    4 42883 function tg_slotlink_set(character, character) does not exist
-    2 42883 function tg_slotlink_unset(character, character) does not exist
-    1 42883 function wslot_slotlink_view(character) does not exist
-   44 42P01 relation "%s" does not exist
     2 XX000 expression does not return data
     1 XX000 returned row from not a CallStmt
 
 Extension only
 aggregates.sql:1012 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-aggregates.sql:1017 noImplicitAssignmentCast: target type is different type than source type
-aggregates.sql:1038 noImplicitAssignmentCast: target type is different type than source type
-aggregates.sql:1049 noImplicitAssignmentCast: target type is different type than source type
+aggregates.sql:1017 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
+aggregates.sql:1038 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
+aggregates.sql:1049 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
 aggregates.sql:1142 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-aggregates.sql:1283 noImplicitAssignmentCast: target type is different type than source type
+aggregates.sql:1283 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
 alter_table.sql:1666 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
 alter_table.sql:3009 noUnreadVariables: never read variable "r"
-alter_table.sql:3011 plpgsql_check 42P01: relation "old" does not exist
+alter_table.sql:3011 unknownRelation: relation "old" does not exist
 alter_table.sql:3012 noUnassignedRecord: record "r" is not assigned yet
 alter_table.sql:3012 noUnassignedRecord: record "r" is not assigned yet
 case.sql:207 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 conversion.sql:70 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-conversion.sql:77 plpgsql_check 42883: function test_enc_conversion(bytea, text, text, boolean) does not exist
-conversion.sql:82 plpgsql_check 42883: function test_enc_conversion(bytea, text, text, boolean) does not exist
 copy2.sql:380 volatilityMismatch: routine is marked as IMMUTABLE, but expression is STABLE
 create_index.sql:1021 noUnassignedOutParameters: OUT variable "relkind" is maybe unmodified
 create_index.sql:1021 noUnassignedOutParameters: OUT variable "relname" is maybe unmodified
 create_index.sql:1021 noUnassignedOutParameters: OUT variable "state" is maybe unmodified
 create_index.sql:1021 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
-domain.sql:574 noImplicitAssignmentCast: target type is different type than source type
+domain.sql:574 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
 domain.sql:581 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-domain.sql:582 noImplicitAssignmentCast: target type is different type than source type
-domain.sql:584 noImplicitAssignmentCast: target type is different type than source type
-domain.sql:712 assignmentTypeMismatch: target type is different type than source type
+domain.sql:582 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
+domain.sql:584 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
+domain.sql:712 assignmentTypeMismatch: target type is different type than source type; hint: The input expression type does not have an assignment cast to the target type.
 encoding.sql:103 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-encoding.sql:115 plpgsql_check 42883: function test_valid_server_encoding(text) does not exist
-encoding.sql:116 plpgsql_check 42883: function test_bytea_to_text(bytea) does not exist
-encoding.sql:117 plpgsql_check 42883: function test_wchars_to_text(text, integer[]) does not exist
+encoding.sql:115 unknownFunction: function test_valid_server_encoding(text) does not exist
 enum.sql:239 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
 event_trigger.sql:190 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 explain.sql:16 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 explain.sql:40 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 explain.sql:150 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-expressions.sql:107 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
-expressions.sql:113 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
 fast_default.sql:43 plpgsql_check 39P03: pg_event_trigger_table_rewrite_oid() can only be called in a table_rewrite event…
 fast_default.sql:171 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
 gin.sql:84 noUnassignedOutParameters: OUT variable "explain_line" is maybe unmodified
 incremental_sort.sql:20 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 incremental_sort.sql:36 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
-indirect_toast.sql:51 plpgsql_check 42883: function make_tuple_indirect(indtoasttest) does not exist
+indirect_toast.sql:51 unknownFunction: function make_tuple_indirect(indtoasttest) does not exist
 insert_conflict.sql:565 noUnreadVariables: never read variable "r"
-insert_conflict.sql:567 plpgsql_check 42P01: relation "inserted" does not exist
+insert_conflict.sql:567 unknownRelation: relation "inserted" does not exist
 insert_conflict.sql:568 noUnassignedRecord: record "r" is not assigned yet
 insert_conflict.sql:568 noUnassignedRecord: record "r" is not assigned yet
 insert_conflict.sql:568 noUnassignedRecord: record "r" is not assigned yet
-join_hash.sql:49 assignmentTypeMismatch: target type is different type than source type
-join_hash.sql:50 assignmentTypeMismatch: target type is different type than source type
+join_hash.sql:49 assignmentTypeMismatch: target type is different type than source type; hint: The input expression type does not have an assignment cast to the target type.
+join_hash.sql:50 assignmentTypeMismatch: target type is different type than source type; hint: The input expression type does not have an assignment cast to the target type.
 libpg_query/plpgsql_cache.sql:33 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_cache.sql:34 noUnreadVariables: never read variable "r"
 libpg_query/plpgsql_cache.sql:37 plpgsql_check 00000: cannot determinate a result of dynamic SQL
 libpg_query/plpgsql_cache.sql:38 noUnassignedRecord: record "r" is not assigned yet
 libpg_query/plpgsql_cache.sql:39 noUnassignedRecord: record "r" is not assigned yet
-libpg_query/plpgsql_call.sql:168 noImplicitAssignmentCast: target type is different type than source type
-libpg_query/plpgsql_call.sql:183 noImplicitAssignmentCast: target type is different type than source type
+libpg_query/plpgsql_call.sql:168 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
+libpg_query/plpgsql_call.sql:183 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
 libpg_query/plpgsql_control.sql:216 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_control.sql:231 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_control.sql:385 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_control.sql:400 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-libpg_query/plpgsql_control.sql:415 noImplicitAssignmentCast: target type is different type than source type
-libpg_query/plpgsql_control.sql:415 noImplicitAssignmentCast: target type is different type than source type
-libpg_query/plpgsql_control.sql:419 noImplicitAssignmentCast: target type is different type than source type
-libpg_query/plpgsql_control.sql:419 noImplicitAssignmentCast: target type is different type than source type
+libpg_query/plpgsql_control.sql:415 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
+libpg_query/plpgsql_control.sql:415 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
+libpg_query/plpgsql_control.sql:419 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
+libpg_query/plpgsql_control.sql:419 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
 libpg_query/plpgsql_control.sql:460 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_control.sql:461 plpgsql_check 20000: case not found
-libpg_query/plpgsql_domain.sql:9 noImplicitAssignmentCast: target type is different type than source type
-libpg_query/plpgsql_domain.sql:19 noImplicitAssignmentCast: target type is different type than source type
-libpg_query/plpgsql_domain.sql:44 noImplicitAssignmentCast: target type is different type than source type
-libpg_query/plpgsql_domain.sql:60 noImplicitAssignmentCast: target type is different type than source type
-libpg_query/plpgsql_domain.sql:70 noImplicitAssignmentCast: target type is different type than source type
-libpg_query/plpgsql_domain.sql:100 noImplicitAssignmentCast: target type is different type than source type
-libpg_query/plpgsql_domain.sql:108 noImplicitAssignmentCast: target type is different type than source type
+libpg_query/plpgsql_domain.sql:9 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
+libpg_query/plpgsql_domain.sql:19 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
+libpg_query/plpgsql_domain.sql:44 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
+libpg_query/plpgsql_domain.sql:60 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
+libpg_query/plpgsql_domain.sql:70 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
+libpg_query/plpgsql_domain.sql:100 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
+libpg_query/plpgsql_domain.sql:108 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
 libpg_query/plpgsql_domain.sql:142 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_domain.sql:178 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-libpg_query/plpgsql_domain.sql:189 noImplicitAssignmentCast: target type is different type than source type
-libpg_query/plpgsql_domain.sql:260 assignmentTypeMismatch: target type is different type than source type
-libpg_query/plpgsql_domain.sql:270 assignmentTypeMismatch: target type is different type than source type
+libpg_query/plpgsql_domain.sql:189 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
+libpg_query/plpgsql_domain.sql:260 assignmentTypeMismatch: target type is different type than source type; hint: There are no possible explicit coercion between those types, possibly bug!
+libpg_query/plpgsql_domain.sql:270 assignmentTypeMismatch: target type is different type than source type; hint: There are no possible explicit coercion between those types, possibly bug!
 libpg_query/plpgsql_record.sql:12 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_record.sql:17 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_record.sql:27 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
@@ -170,15 +150,15 @@ libpg_query/plpgsql_record.sql:280 preferLowerVolatility: routine is marked as V
 libpg_query/plpgsql_record.sql:289 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_record.sql:298 noUnassignedRecord: record "x" is not assigned yet
 libpg_query/plpgsql_record.sql:298 noUnusedParameters: unused parameter "x"
-libpg_query/plpgsql_record.sql:313 plpgsql_check 42703: could not identify column "f2" in record data type
+libpg_query/plpgsql_record.sql:313 unknownColumn: could not identify column "f2" in record data type
 libpg_query/plpgsql_record.sql:331 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_record.sql:349 noUnassignedRecord: record "r" is not assigned yet
 libpg_query/plpgsql_record.sql:371 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_record.sql:385 noUnusedParameters: unused parameter "x"
 libpg_query/plpgsql_record.sql:385 unknownColumn: record "x" has no field "f3"
-libpg_query/plpgsql_record.sql:400 plpgsql_check 42704: type "mutable2" does not exist
+libpg_query/plpgsql_record.sql:400 unknownType: type "mutable2" does not exist
 libpg_query/plpgsql_record.sql:460 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-libpg_query/plpgsql_record.sql:495 assignmentTypeMismatch: target type is different type than source type
+libpg_query/plpgsql_record.sql:495 assignmentTypeMismatch: target type is different type than source type; hint: There are no possible explicit coercion between those types, possibly bug!
 libpg_query/plpgsql_record.sql:495 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_simple.sql:34 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_simple.sql:73 plpgsql_check 22012: division by zero
@@ -186,63 +166,52 @@ libpg_query/plpgsql_transaction.sql:153 plpgsql_check XX000: returned row from n
 libpg_query/plpgsql_trap.sql:6 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_trap.sql:38 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
 memoize.sql:10 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
-memoize.sql:15 noUnsafeDynamicSql: text type variable is not sanitized
 multirangetypes.sql:869 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-partition_prune.sql:547 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
 partition_prune.sql:575 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
-partition_prune.sql:580 noUnsafeDynamicSql: text type variable is not sanitized
 plancache.sql:60 noUnusedParameters: unused parameter "$1"
-plancache.sql:63 plpgsql_check 42P01: relation "t1" does not exist
-plancache.sql:64 plpgsql_check 42P01: relation "t1" does not exist
-plancache.sql:65 plpgsql_check 42P01: relation "t1" does not exist
-plancache.sql:66 plpgsql_check 42P01: relation "t1" does not exist
-plancache.sql:67 plpgsql_check 42P01: relation "t1" does not exist
+plancache.sql:63 unknownRelation: relation "t1" does not exist
+plancache.sql:64 unknownRelation: relation "t1" does not exist
+plancache.sql:65 unknownRelation: relation "t1" does not exist
+plancache.sql:66 unknownRelation: relation "t1" does not exist
+plancache.sql:67 unknownRelation: relation "t1" does not exist
 plancache.sql:83 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
-plancache.sql:152 plpgsql_check 42P01: relation "vv" does not exist
-plpgsql.sql:213 noUnreadVariables: never read variable "pfrec"
-plpgsql.sql:278 requireReturn: control reached end of function without RETURN
-plpgsql.sql:283 plpgsql_check 42883: function tg_hub_adjustslots(character, integer, integer) does not exist
-plpgsql.sql:290 plpgsql_check 42883: function tg_hub_adjustslots(character, integer, integer) does not exist
-plpgsql.sql:294 plpgsql_check 42883: function tg_hub_adjustslots(character, integer, integer) does not exist
-plpgsql.sql:651 requireReturn: control reached end of function without RETURN
-plpgsql.sql:656 plpgsql_check 42883: function tg_backlink_set(character, character) does not exist
-plpgsql.sql:663 plpgsql_check 42883: function tg_backlink_unset(character, character) does not exist
-plpgsql.sql:666 plpgsql_check 42883: function tg_backlink_set(character, character) does not exist
-plpgsql.sql:670 plpgsql_check 42883: function tg_slotlink_set(character, character) does not exist
-plpgsql.sql:677 plpgsql_check 42883: function tg_backlink_unset(character, character) does not exist
-plpgsql.sql:757 requireReturn: control reached end of function without RETURN
-plpgsql.sql:803 requireReturn: control reached end of function without RETURN
-plpgsql.sql:808 plpgsql_check 42883: function tg_slotlink_set(character, character) does not exist
-plpgsql.sql:815 plpgsql_check 42883: function tg_slotlink_unset(character, character) does not exist
-plpgsql.sql:818 plpgsql_check 42883: function tg_slotlink_set(character, character) does not exist
-plpgsql.sql:822 plpgsql_check 42883: function tg_slotlink_set(character, character) does not exist
-plpgsql.sql:829 plpgsql_check 42883: function tg_slotlink_unset(character, character) does not exist
-plpgsql.sql:945 requireReturn: control reached end of function without RETURN
+plancache.sql:152 unknownRelation: relation "vv" does not exist
+plpgsql.sql:283 unknownFunction: function tg_hub_adjustslots(character, integer, integer) does not exist
+plpgsql.sql:290 unknownFunction: function tg_hub_adjustslots(character, integer, integer) does not exist
+plpgsql.sql:294 unknownFunction: function tg_hub_adjustslots(character, integer, integer) does not exist
+plpgsql.sql:656 unknownFunction: function tg_backlink_set(character, character) does not exist
+plpgsql.sql:663 unknownFunction: function tg_backlink_unset(character, character) does not exist
+plpgsql.sql:666 unknownFunction: function tg_backlink_set(character, character) does not exist
+plpgsql.sql:670 unknownFunction: function tg_slotlink_set(character, character) does not exist
+plpgsql.sql:677 unknownFunction: function tg_backlink_unset(character, character) does not exist
+plpgsql.sql:808 unknownFunction: function tg_slotlink_set(character, character) does not exist
+plpgsql.sql:815 unknownFunction: function tg_slotlink_unset(character, character) does not exist
+plpgsql.sql:818 unknownFunction: function tg_slotlink_set(character, character) does not exist
+plpgsql.sql:822 unknownFunction: function tg_slotlink_set(character, character) does not exist
+plpgsql.sql:829 unknownFunction: function tg_slotlink_unset(character, character) does not exist
 plpgsql.sql:1011 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
-plpgsql.sql:1044 plpgsql_check 42883: function wslot_slotlink_view(character) does not exist
-plpgsql.sql:1046 noImplicitAssignmentCast: target type is different type than source type
-plpgsql.sql:1082 noImplicitAssignmentCast: target type is different type than source type
-plpgsql.sql:1132 noImplicitAssignmentCast: target type is different type than source type
-plpgsql.sql:1516 noUnusedVariables: unused variable "i"
+plpgsql.sql:1044 unknownFunction: function wslot_slotlink_view(character) does not exist
+plpgsql.sql:1046 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
+plpgsql.sql:1082 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
+plpgsql.sql:1132 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
 plpgsql.sql:1880 noUnreadVariables: never read variable "x"
 plpgsql.sql:1882 noRefcursorName: obsolete setting of refcursor or cursor variable
 plpgsql.sql:1884 noUnassignedRecord: record "x" is not assigned yet
 plpgsql.sql:1918 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
-plpgsql.sql:1941 noConstantAssignment: variable "rc" is declared CONSTANT
-plpgsql.sql:1952 assignmentTypeMismatch: target type is different type than source type
+plpgsql.sql:1952 assignmentTypeMismatch: target type is different type than source type; hint: The input expression type does not have an assignment cast to the target type.
 plpgsql.sql:1953 noConstantAssignment: variable "rc" is declared CONSTANT
 plpgsql.sql:1964 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
 plpgsql.sql:1984 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
-plpgsql.sql:2041 plpgsql_check 42P01: relation "tenk1" does not exist
+plpgsql.sql:2041 unknownRelation: relation "tenk1" does not exist
 plpgsql.sql:2042 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:2043 noUnusedVariables: unused variable "p1"
 plpgsql.sql:2043 noUnusedVariables: unused variable "p2"
 plpgsql.sql:2046 plpgsql_check 22012: division by zero
-plpgsql.sql:2053 plpgsql_check 42P01: relation "tenk1" does not exist
+plpgsql.sql:2053 unknownRelation: relation "tenk1" does not exist
 plpgsql.sql:2054 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:2055 noUnusedVariables: unused variable "p1"
 plpgsql.sql:2055 noUnusedVariables: unused variable "p2"
-plpgsql.sql:2067 plpgsql_check 42P01: relation "tenk1" does not exist
+plpgsql.sql:2067 unknownRelation: relation "tenk1" does not exist
 plpgsql.sql:2068 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:2069 noUnusedVariables: unused variable "debug"
 plpgsql.sql:2069 noUnusedVariables: unused variable "p1"
@@ -253,55 +222,50 @@ plpgsql.sql:2168 preferLowerVolatility: routine is marked as VOLATILE, should be
 plpgsql.sql:2193 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:2204 plpgsql_check 00000: cannot determinate a result of dynamic SQL
 plpgsql.sql:2222 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-plpgsql.sql:2223 plpgsql_check 42703: column "sqlerrm" does not exist
-plpgsql.sql:2223 plpgsql_check 42703: column "sqlstate" does not exist
 plpgsql.sql:2230 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-plpgsql.sql:2233 plpgsql_check 42703: column "sqlerrm" does not exist
-plpgsql.sql:2233 plpgsql_check 42703: column "sqlstate" does not exist
 plpgsql.sql:2241 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:2248 plpgsql_check 22012: division by zero
 plpgsql.sql:2262 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-plpgsql.sql:2262 requireReturn: control reached end of function without RETURN
 plpgsql.sql:2263 plpgsql_check 22012: division by zero
 plpgsql.sql:2275 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-plpgsql.sql:2279 assignmentTypeMismatch: target type is different type than source type
-plpgsql.sql:2279 noImplicitAssignmentCast: target type is different type than source type
+plpgsql.sql:2279 assignmentTypeMismatch: target type is different type than source type; hint: The input expression type does not have an assignment cast to the target type.
+plpgsql.sql:2279 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
 plpgsql.sql:2292 noUnusedParameters: unused parameter "p1"
 plpgsql.sql:2292 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-plpgsql.sql:2296 plpgsql_check 42P01: relation "tenk1" does not exist
+plpgsql.sql:2296 unknownRelation: relation "tenk1" does not exist
 plpgsql.sql:2568 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:2581 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:2594 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-plpgsql.sql:2616 assignmentTypeMismatch: target type is different type than source type
-plpgsql.sql:2711 plpgsql_check 42P01: relation "int4_tbl" does not exist
+plpgsql.sql:2616 assignmentTypeMismatch: target type is different type than source type; hint: The input expression type does not have an assignment cast to the target type.
+plpgsql.sql:2711 unknownRelation: relation "int4_tbl" does not exist
 plpgsql.sql:2712 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-plpgsql.sql:2728 plpgsql_check 42P01: relation "int4_tbl" does not exist
+plpgsql.sql:2728 unknownRelation: relation "int4_tbl" does not exist
 plpgsql.sql:2729 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:2746 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-plpgsql.sql:2750 plpgsql_check 42P01: relation "int4_tbl" does not exist
-plpgsql.sql:2762 plpgsql_check 42P01: relation "int4_tbl" does not exist
+plpgsql.sql:2750 unknownRelation: relation "int4_tbl" does not exist
+plpgsql.sql:2762 unknownRelation: relation "int4_tbl" does not exist
 plpgsql.sql:2763 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-plpgsql.sql:2779 plpgsql_check 42P01: relation "int4_tbl" does not exist
+plpgsql.sql:2779 unknownRelation: relation "int4_tbl" does not exist
 plpgsql.sql:2780 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:2798 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:2820 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:2841 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:2863 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:2877 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-plpgsql.sql:2878 plpgsql_check 42883: function fipshash(text) does not exist
+plpgsql.sql:2878 unknownFunction: function fipshash(text) does not exist
 plpgsql.sql:2887 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:2902 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:2924 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-plpgsql.sql:2989 assignmentTypeMismatch: target type is different type than source type
+plpgsql.sql:2989 assignmentTypeMismatch: target type is different type than source type; hint: The input expression type does not have an assignment cast to the target type.
 plpgsql.sql:3039 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:3056 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
-plpgsql.sql:3090 noImplicitAssignmentCast: target type is different type than source type
+plpgsql.sql:3090 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
 plpgsql.sql:3121 plpgsqlReturnTypeMismatch: returned record type does not match expected record type
 plpgsql.sql:3129 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:3163 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:3179 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:3180 plpgsqlReturnTypeMismatch: cannot return non-composite value from function returning composite type
-plpgsql.sql:3203 noImplicitAssignmentCast: target type is different type than source type
+plpgsql.sql:3203 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
 plpgsql.sql:3204 plpgsqlReturnTypeMismatch: returned record type does not match expected record type
 plpgsql.sql:3212 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:3213 assignmentTypeMismatch: cannot return composite value from function returning number
@@ -328,10 +292,10 @@ plpgsql.sql:3541 preferLowerVolatility: routine is marked as VOLATILE, should be
 plpgsql.sql:3565 plpgsql_check XX000: expression does not return data
 plpgsql.sql:3574 plpgsql_check XX000: expression does not return data
 plpgsql.sql:3588 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-plpgsql.sql:3592 plpgsql_check 42883: function leaker_2(boolean) does not exist
+plpgsql.sql:3592 unknownFunction: function leaker_2(boolean) does not exist
 plpgsql.sql:3666 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-plpgsql.sql:3668 plpgsql_check 42883: function sql_recurse(double precision) does not exist
-plpgsql.sql:3710 noImplicitAssignmentCast: target type is different type than source type
+plpgsql.sql:3668 unknownFunction: function sql_recurse(double precision) does not exist
+plpgsql.sql:3710 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
 plpgsql.sql:3742 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:3743 plpgsql_check 22012: division by zero
 plpgsql.sql:3757 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
@@ -342,7 +306,7 @@ plpgsql.sql:3924 preferLowerVolatility: routine is marked as VOLATILE, should be
 plpgsql.sql:3935 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:3967 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:3981 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-plpgsql.sql:3983 assignmentTypeMismatch: target type is different type than source type
+plpgsql.sql:3983 assignmentTypeMismatch: target type is different type than source type; hint: There are no possible explicit coercion between those types, possibly bug!
 plpgsql.sql:3996 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:4011 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:4031 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
@@ -350,62 +314,56 @@ plpgsql.sql:4033 assignmentTypeMismatch: cannot assign scalar variable to compos
 plpgsql.sql:4045 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:4047 assignmentTypeMismatch: cannot assign scalar variable to composite target
 plpgsql.sql:4060 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-plpgsql.sql:4062 assignmentTypeMismatch: target type is different type than source type
+plpgsql.sql:4062 assignmentTypeMismatch: target type is different type than source type; hint: There are no possible explicit coercion between those types, possibly bug!
 plpgsql.sql:4082 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-plpgsql.sql:4123 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
-plpgsql.sql:4129 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
-plpgsql.sql:4393 plpgsql_check 42P01: relation "newtable" does not exist
-plpgsql.sql:4430 plpgsql_check 42P01: relation "oldtable" does not exist
-plpgsql.sql:4491 plpgsql_check 42P01: relation "p" does not exist
-plpgsql.sql:4513 plpgsql_check 42P01: relation "i" does not exist
-plpgsql.sql:4539 plpgsql_check 42P01: relation "i" does not exist
-plpgsql.sql:4589 plpgsql_check 42P01: relation "dx" does not exist
-plpgsql.sql:4646 plpgsql_check 42P01: relation "d" does not exist
-plpgsql.sql:4647 plpgsql_check 42P01: relation "i" does not exist
-plpgsql.sql:4694 plpgsql_check 42P01: relation "new_test" does not exist
-plpgsql.sql:4697 plpgsql_check 42P01: relation "new_test" does not exist
+plpgsql.sql:4393 unknownRelation: relation "newtable" does not exist
+plpgsql.sql:4430 unknownRelation: relation "oldtable" does not exist
+plpgsql.sql:4491 unknownRelation: relation "p" does not exist
+plpgsql.sql:4513 unknownRelation: relation "i" does not exist
+plpgsql.sql:4539 unknownRelation: relation "i" does not exist
+plpgsql.sql:4589 unknownRelation: relation "dx" does not exist
+plpgsql.sql:4646 unknownRelation: relation "d" does not exist
+plpgsql.sql:4647 unknownRelation: relation "i" does not exist
+plpgsql.sql:4694 unknownRelation: relation "new_test" does not exist
+plpgsql.sql:4697 unknownRelation: relation "new_test" does not exist
 polymorphism.sql:556 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 psql.sql:1327 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 psql.sql:1409 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-random.sql:36 noImplicitAssignmentCast: target type is different type than source type
-random.sql:82 noImplicitAssignmentCast: target type is different type than source type
+random.sql:36 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
+random.sql:82 noImplicitAssignmentCast: target type is different type than source type; hint: Hidden casting can be a performance issue.
 rowsecurity.sql:41 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 rowsecurity.sql:2139 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 select_parallel.sql:227 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-select_parallel.sql:232 plpgsql_check 42P01: relation "tenk1" does not exist
+select_parallel.sql:232 unknownRelation: relation "tenk1" does not exist
 select_parallel.sql:272 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 select_parallel.sql:356 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 select_views.sql:19 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-sqljson.sql:414 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
 stats.sql:132 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 stats.sql:134 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 stats_ext.sql:13 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
-stats_ext.sql:19 noUnsafeDynamicSql: text type variable is not sanitized
 subselect.sql:786 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 transactions.sql:414 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-transactions.sql:422 plpgsql_check 42P01: relation "new_table" does not exist
-triggers.sql:1633 assignmentTypeMismatch: target type is different type than source type
-triggers.sql:1633 assignmentTypeMismatch: target type is different type than source type
-triggers.sql:1991 plpgsql_check 42P01: relation "new_table" does not exist
-triggers.sql:2001 plpgsql_check 42P01: relation "old_table" does not exist
-triggers.sql:2002 plpgsql_check 42P01: relation "new_table" does not exist
-triggers.sql:2012 plpgsql_check 42P01: relation "old_table" does not exist
-triggers.sql:2203 plpgsql_check 42P01: relation "new_table" does not exist
-triggers.sql:2211 plpgsql_check 42P01: relation "old_table" does not exist
-triggers.sql:2759 plpgsql_check 42P01: relation "old_table" does not exist
-triggers.sql:2770 plpgsql_check 42P01: relation "new_table" does not exist
-triggers.sql:2787 plpgsql_check 42P01: relation "old_table" does not exist
-triggers.sql:2788 plpgsql_check 42P01: relation "new_table" does not exist
+transactions.sql:422 unknownRelation: relation "new_table" does not exist
+triggers.sql:1633 assignmentTypeMismatch: target type is different type than source type; hint: The input expression type does not have an assignment cast to the target type.
+triggers.sql:1633 assignmentTypeMismatch: target type is different type than source type; hint: The input expression type does not have an assignment cast to the target type.
+triggers.sql:1991 unknownRelation: relation "new_table" does not exist
+triggers.sql:2001 unknownRelation: relation "old_table" does not exist
+triggers.sql:2002 unknownRelation: relation "new_table" does not exist
+triggers.sql:2012 unknownRelation: relation "old_table" does not exist
+triggers.sql:2203 unknownRelation: relation "new_table" does not exist
+triggers.sql:2211 unknownRelation: relation "old_table" does not exist
+triggers.sql:2759 unknownRelation: relation "old_table" does not exist
+triggers.sql:2770 unknownRelation: relation "new_table" does not exist
+triggers.sql:2787 unknownRelation: relation "old_table" does not exist
+triggers.sql:2788 unknownRelation: relation "new_table" does not exist
 truncate.sql:251 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-truncate.sql:252 plpgsql_check 42P01: relation "truncprim" does not exist
-truncate.sql:253 plpgsql_check 42P01: relation "truncpart" does not exist
+truncate.sql:252 unknownRelation: relation "truncprim" does not exist
+truncate.sql:253 unknownRelation: relation "truncpart" does not exist
 truncate.sql:258 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-truncate.sql:261 plpgsql_check 42P01: relation "truncprim" does not exist
-updatable_views.sql:319 requireReturn: control reached end of function without RETURN
-updatable_views.sql:1120 requireReturn: control reached end of function without RETURN
+truncate.sql:261 unknownRelation: relation "truncprim" does not exist
 updatable_views.sql:1195 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-update.sql:271 plpgsql_check 42P01: relation "old_table" does not exist
-update.sql:272 plpgsql_check 42P01: relation "new_table" does not exist
+update.sql:271 unknownRelation: relation "old_table" does not exist
+update.sql:272 unknownRelation: relation "new_table" does not exist
 
 Static only
 aggregates.sql:1010 requireFunctionSearchPath: avg_transfn
@@ -719,11 +677,7 @@ plpgsql.sql:2167 requireFunctionSearchPath: void_return_expr
 plpgsql.sql:2175 requireFunctionSearchPath: missing_return_expr
 plpgsql.sql:2192 requireFunctionSearchPath: execute_into_test
 plpgsql.sql:2221 requireFunctionSearchPath: excpt_test1
-plpgsql.sql:2223 unknownColumn: sqlerrm
-plpgsql.sql:2223 unknownColumn: sqlstate
 plpgsql.sql:2229 requireFunctionSearchPath: excpt_test2
-plpgsql.sql:2233 unknownColumn: sqlerrm
-plpgsql.sql:2233 unknownColumn: sqlstate
 plpgsql.sql:2240 requireFunctionSearchPath: excpt_test3
 plpgsql.sql:2261 requireFunctionSearchPath: excpt_test4
 plpgsql.sql:2274 requireFunctionSearchPath: raise_exprs
