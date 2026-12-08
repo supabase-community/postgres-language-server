@@ -88,7 +88,7 @@ impl LinterRule for NoConstantAssignment {
         for (index, stmt) in function.statements().enumerate() {
             let call = match &stmt.node {
                 Some(Node::StmtOpen(open)) => {
-                    diagnostics.extend(Self::open_of_unnamed_constant(&plpgsql, index, open));
+                    diagnostics.extend(Self::open_of_unnamed_constant(plpgsql, index, open));
                     continue;
                 }
                 Some(Node::StmtCall(call)) => call,
