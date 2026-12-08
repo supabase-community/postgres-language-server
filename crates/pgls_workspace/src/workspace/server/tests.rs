@@ -5106,6 +5106,7 @@ end $$;
 
     let tokens: Vec<_> = workspace
         .pull_semantic_tokens(PullSemanticTokensParams {
+            generation: None,
             project_key,
             path: path.clone(),
             range: None,
