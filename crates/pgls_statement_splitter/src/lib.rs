@@ -861,6 +861,20 @@ END;";
         }
     }
 
+    /// A statement of a `BEGIN ATOMIC` body can be a function with a `BEGIN ATOMIC` body of its
+    /// own, whose `END` closed the outer one. Found by the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn begin_atomic_nested() {
+        for function in [
+            "CREATE FUNCTION _()BEGIN ATOMIC\nCREATE FUNCTION f()BEGIN ATOMIC END;END",
+            "CREATE FUNCTION f() BEGIN ATOMIC SELECT 1; CREATE FUNCTION g() BEGIN ATOMIC SELECT 2; END; SELECT 3; END;",
+        ] {
+            Tester::from(format!("{function}\nSELECT 1;").as_str())
+                .assert_no_errors()
+                .expect_statements(vec![function, "SELECT 1;"]);
+        }
+    }
+
     /// `case` is a column label without `AS` after an expression, and opens no `CASE ... END`
     /// block there, which took every statement up to the next `end`.
     #[test]
