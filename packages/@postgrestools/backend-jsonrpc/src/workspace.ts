@@ -351,6 +351,10 @@ export interface BacktraceSymbol {
   name?: string;
 }
 export interface PullFileFormattingParams {
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   path: PgLSPath;
   project_key: ProjectKey;
   /**
@@ -390,9 +394,17 @@ export interface CheckDatabaseConnectionResult {
    * Why the configured databases cannot be used, one message per database that can't.
    */
   errors: string[];
+  /**
+   * In how many milliseconds the first of the databases that can't be used is tried again, if they are backed off. A check before then finds them unusable without connecting.
+   */
+  retry_after_ms?: number;
 }
 export interface CodeActionsParams {
   cursor_position: TextSize;
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   only: RuleCode[];
   path: PgLSPath;
   project_key: ProjectKey;
@@ -473,6 +485,10 @@ export type StatementId =
   | { Child: { content: string; parent_content: string } };
 export interface FixFileParams {
   fix_file_mode: FixFileMode;
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   only: RuleCode[];
   path: PgLSPath;
   project_key: ProjectKey;
@@ -497,6 +513,10 @@ export interface FixFileResult {
   skipped_suggested_fixes: number;
 }
 export interface GetCompletionsParams {
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   /**
    * The File for which a completion is requested.
    */
@@ -546,6 +566,10 @@ export type CompletionItemKind =
   | "keyword"
   | "variable";
 export interface OnHoverParams {
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   path: PgLSPath;
   position: TextSize;
   project_key: ProjectKey;
@@ -583,6 +607,10 @@ export interface FindReferencesResult {
   ranges: TextRange[];
 }
 export interface PullInlayHintsParams {
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   path: PgLSPath;
   project_key: ProjectKey;
   /**
@@ -603,6 +631,10 @@ export interface InlayHint {
 }
 export type InlayHintKind = "parameter";
 export interface PullSemanticTokensParams {
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   path: PgLSPath;
   project_key: ProjectKey;
   /**
@@ -2042,6 +2074,15 @@ export interface OpenFileParams {
   project_key: ProjectKey;
   version: number;
 }
+/**
+ * What `open_file` did.
+ */
+export interface OpenFileResult {
+  /**
+   * The generation of the file's content, `None` if the workspace ignores the file. It is unique across all files and contents, and a change of the settings keeps it. The reads that take a `generation` then work on exactly this content.
+   */
+  generation?: number;
+}
 export interface CloseFileParams {
   path: PgLSPath;
   project_key: ProjectKey;
@@ -2052,7 +2093,20 @@ export interface ChangeFileParams {
   project_key: ProjectKey;
   version: number;
 }
+/**
+ * What `change_file` did.
+ */
+export interface ChangeFileResult {
+  /**
+   * The generation of the new content, see [`OpenFileResult::generation`].
+   */
+  generation?: number;
+}
 export interface GetFileContentParams {
+  /**
+   * The content to read, see [`OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   path: PgLSPath;
   project_key: ProjectKey;
 }
@@ -2151,9 +2205,9 @@ export interface Workspace {
   unregisterProjectFolder(params: UnregisterProjectFolderParams): Promise<void>;
   updateSettings(params: UpdateSettingsParams): Promise<void>;
   updateNestedSettings(params: UpdateNestedSettingsParams): Promise<UpdateNestedSettingsResult>;
-  openFile(params: OpenFileParams): Promise<void>;
+  openFile(params: OpenFileParams): Promise<OpenFileResult>;
   closeFile(params: CloseFileParams): Promise<void>;
-  changeFile(params: ChangeFileParams): Promise<void>;
+  changeFile(params: ChangeFileParams): Promise<ChangeFileResult>;
   getFileContent(params: GetFileContentParams): Promise<string>;
   isPathIgnored(params: IsPathIgnoredParams): Promise<boolean>;
   executeStatement(params: ExecuteStatementParams): Promise<ExecuteStatementResult>;
