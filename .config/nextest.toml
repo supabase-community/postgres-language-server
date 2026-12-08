@@ -20,3 +20,9 @@ test-group = 'corpus'
 [[profile.ci.overrides]]
 filter   = 'binary(postgres_regress) | binary(simulation) | binary(edit_churn) | binary(memory_bounds) | test(/walks_a_deep_tree|every_field_is_set|quotes_names_that_need_it/)'
 priority = 100
+
+# The tests that measure how their time grows with the input run alone: next to tests on every other core, their
+# timings are too noisy on runners with many cores.
+[[profile.ci.overrides]]
+filter           = 'binary(scaling) | binary(time_scaling) | test(/_in_linear_time$|_takes_linear_time$|_take_linear_time$/)'
+threads-required = 'num-test-threads'
