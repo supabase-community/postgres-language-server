@@ -4279,7 +4279,16 @@ pub struct PLpgSqlParseResult {
     #[prost(int32, tag = "1")]
     pub version: i32,
     #[prost(message, repeated, tag = "2")]
-    pub functions: ::prost::alloc::vec::Vec<PLpgSqlFunction>,
+    pub functions: ::prost::alloc::vec::Vec<PLpgSqlRawFunction>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PLpgSqlRawFunction {
+    #[prost(message, optional, tag = "1")]
+    pub function: ::core::option::Option<PLpgSqlFunction>,
+    #[prost(int32, tag = "2")]
+    pub stmt_location: i32,
+    #[prost(int32, tag = "3")]
+    pub stmt_len: i32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PLpgSqlFunction {
