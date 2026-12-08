@@ -22,6 +22,7 @@ impl Default for BackoffDurations {
 
 /// How long to wait before retrying an operation that failed, see [BackoffDurations]. The times
 /// are the time since the workspace started, see [`super::WorkspaceServer::now`].
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct Backoff {
     attempts: u32,
     delay: Duration,
