@@ -108,6 +108,8 @@ mod formatting;
 mod pgpass;
 #[cfg(feature = "db")]
 mod runtime;
+#[cfg(all(feature = "db", feature = "testing"))]
+pub mod simulated;
 mod sql_function;
 mod state;
 mod statement_identifier;
@@ -233,6 +235,16 @@ impl WorkspaceServer {
         }
     }
 
+    /// Create a new [Workspace] like [`Self::with_clock`], with the backoffs and the clock of
+    /// `database`, that talks to `database` instead of Postgres. It starts no thread: the
+    /// database answers at once on the thread that asks.
+    #[cfg(all(feature = "db", feature = "testing"))]
+    pub fn simulated(database: Arc<simulated::SimulatedDatabase>) -> Self {
+        let mut workspace = Self::with_clock(database.backoff(), database.clock().clone());
+        workspace.database.simulated = Some(database);
+        workspace
+    }
+
     /// Create a new [Workspace] without database support
     #[cfg(not(feature = "db"))]
     pub fn new() -> Self {
@@ -276,7 +288,7 @@ impl WorkspaceServer {
     }
 
     /// The open document at `path`. The lock is only held to look it up.
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "db", feature = "testing")))]
     fn document(&self, path: &PgLSPath) -> Result<Arc<Document>, WorkspaceError> {
         self.state
             .lock()
@@ -517,6 +529,11 @@ impl WorkspaceServer {
             .database
             .pools(settings)
             .map(|pools| pools.map(|pools| self.database.load_catalog(&pools).map(Arc::new)));
+        #[cfg(feature = "testing")]
+        let loaded = match &self.database.simulated {
+            Some(simulated) => Ok(Some(simulated.load_catalog(settings))),
+            None => loaded,
+        };
         let loaded = match loaded {
             Ok(Some(loaded)) => Some(loaded),
             Ok(None) => None,
@@ -602,6 +619,23 @@ impl WorkspaceServer {
         now: Duration,
         operation: impl FnOnce(&DatabasePools) -> Result<T, WorkspaceError>,
     ) -> Option<Result<T, WorkspaceError>> {
+        self.with_connection(settings, now, || match self.database.pools(settings) {
+            Ok(Some(pools)) => Some(operation(&pools)),
+            Ok(None) => None,
+            Err(err) => Some(Err(err)),
+        })
+    }
+
+    /// Runs `operation` on the connection of the database in `settings` for a request that came
+    /// in at `now`, and steps its result. `None` if connections are disabled, the connection
+    /// failed recently, or `operation` didn't run.
+    #[cfg(feature = "db")]
+    fn with_connection<T>(
+        &self,
+        settings: &DatabaseSettings,
+        now: Duration,
+        operation: impl FnOnce() -> Option<Result<T, WorkspaceError>>,
+    ) -> Option<Result<T, WorkspaceError>> {
         if !settings.enable_connection {
             tracing::info!("Database connection disabled.");
             return None;
@@ -621,11 +655,7 @@ impl WorkspaceServer {
             }
         }
 
-        let result = match self.database.pools(settings) {
-            Ok(Some(pools)) => operation(&pools),
-            Ok(None) => return None,
-            Err(err) => Err(err),
-        };
+        let result = operation()?;
         // A connection fails when its timeout ends, which can be after the first backoff, so the
         // backoff starts when the operation returned.
         let returned_at = self.now();
@@ -830,6 +860,28 @@ impl WorkspaceServer {
                 return Ok(Some(DatabaseResults::default()));
             }
         };
+        #[cfg(feature = "testing")]
+        if let Some(simulated) = &self.database.simulated {
+            let statements = doc
+                .statements()
+                .filter(|stmt| !stmt.id().is_child() && !analysis.is_skipped(stmt.range().start()))
+                .map(|stmt| (stmt.id().clone(), stmt.range()))
+                .collect();
+            let checked = self.with_connection(&settings.db, now, || {
+                Some(simulated.check(&settings.db, statements))
+            });
+            return match checked {
+                Some(Ok(checked)) => {
+                    let mut results = DatabaseResults::new(checked);
+                    results.checked_with = Some((Arc::downgrade(&snapshot), plpgsql_check));
+                    Ok(Some(results))
+                }
+                None | Some(Err(WorkspaceError::DatabaseConnectionError(_))) => {
+                    Ok(Some(DatabaseResults::default()))
+                }
+                Some(Err(err)) => Err(err),
+            };
+        }
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let db_diagnostics = self.with_pools(&settings.db, now, |pools| {
             let pool = &pools.pool;
@@ -1370,15 +1422,23 @@ impl Workspace for WorkspaceServer {
             });
         };
 
-        let result = self.with_pools(&db, now, |pools| {
-            let statement_pools = pools.clone();
-            self.database
-                .runtime
-                .run(async move {
-                    execution::execute_statement(&statement_pools, &content, options, cancelled)
-                        .await
-                })?
-                .map_err(WorkspaceError::from)
+        #[cfg(feature = "testing")]
+        let simulated = self.database.simulated.as_ref().map(|simulated| {
+            self.with_connection(&db, now, || Some(simulated.execute(&db, &content)))
+        });
+        #[cfg(not(feature = "testing"))]
+        let simulated = None;
+        let result = simulated.unwrap_or_else(|| {
+            self.with_pools(&db, now, |pools| {
+                let statement_pools = pools.clone();
+                self.database
+                    .runtime
+                    .run(async move {
+                        execution::execute_statement(&statement_pools, &content, options, cancelled)
+                            .await
+                    })?
+                    .map_err(WorkspaceError::from)
+            })
         });
 
         let Some(result) = result else {
@@ -1806,22 +1866,31 @@ impl Workspace for WorkspaceServer {
 
         // Concurrently, so that unreachable databases time out together rather than one after
         // the other.
-        let results: Vec<_> = std::thread::scope(|scope| {
-            let checks: Vec<_> = connections
-                .iter()
-                .map(|(db, _)| {
-                    scope.spawn(|| self.try_catalog(db, now).map(|catalog| catalog.map(|_| ())))
-                })
-                .collect();
-            checks
-                .into_iter()
-                .map(|check| {
-                    check.join().unwrap_or_else(|_| {
-                        Some(Err(WorkspaceError::runtime("A connection check panicked.")))
+        let check =
+            |db: &DatabaseSettings| self.try_catalog(db, now).map(|catalog| catalog.map(|_| ()));
+        // The simulated database answers at once, and in the order of the connections.
+        #[cfg(feature = "testing")]
+        let simulated = self.database.simulated.is_some();
+        #[cfg(not(feature = "testing"))]
+        let simulated = false;
+        let results: Vec<_> = if simulated {
+            connections.iter().map(|(db, _)| check(db)).collect()
+        } else {
+            std::thread::scope(|scope| {
+                let checks: Vec<_> = connections
+                    .iter()
+                    .map(|(db, _)| scope.spawn(|| check(db)))
+                    .collect();
+                checks
+                    .into_iter()
+                    .map(|check| {
+                        check.join().unwrap_or_else(|_| {
+                            Some(Err(WorkspaceError::runtime("A connection check panicked.")))
+                        })
                     })
-                })
-                .collect()
-        });
+                    .collect()
+            })
+        };
 
         // The earliest end of the backoffs of the databases that can't be used.
         let mut retry_after: Option<Duration> = None;

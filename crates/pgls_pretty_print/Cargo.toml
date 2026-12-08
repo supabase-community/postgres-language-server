@@ -23,6 +23,8 @@ camino.workspace                  = true
 dir-test.workspace                = true
 insta.workspace                   = true
 pgls_postgres_regress.workspace   = true
+pgls_pretty_print                 = { workspace = true, features = ["testing"] }
+pgls_query                        = { workspace = true, features = ["testing"] }
 pgls_statement_splitter.workspace = true
 prost-reflect.workspace           = true
 protox.workspace                  = true
