@@ -12,8 +12,8 @@
 //! as statements of the file on top of the snapshot.
 //!
 //! Besides the hand-written cases, [`Calls`] generates a call of every operator and function of
-//! `pg_catalog` per kind of argument, and Postgres decides whether it accepts it. The rejections
-//! we don't report are only counted.
+//! `pg_catalog` per kind of argument, also without the arguments with defaults and by name, and
+//! Postgres decides whether it accepts it. The rejections we don't report are only counted.
 
 use std::sync::Arc;
 
@@ -1046,6 +1046,17 @@ struct Calls<'a> {
     others: Vec<i64>,
 }
 
+/// The type of an argument a call passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Concrete {
+    /// A type of `pg_catalog`, by oid, with the columns `c<oid>` and `d<oid>` in `t`.
+    Catalog(i64),
+    /// The enum `mood` of `SETUP`, for `anyenum`, with the columns `cmood` and `dmood`.
+    Enum,
+    /// The composite type `pair` of `SETUP`, for `record`, with the columns `cpair` and `dpair`.
+    Row,
+}
+
 /// How a call passes each argument, alternating by position.
 #[derive(Debug, Clone, Copy)]
 enum Argument {
@@ -1075,6 +1086,62 @@ impl Argument {
         Argument::Array,
         Argument::Other,
     ];
+}
+
+/// An operator or function to call.
+struct Signature {
+    /// The name, schema-qualified for a function.
+    name: String,
+    /// The kind of an operator, `None` for a function.
+    kind: Option<OperatorKind>,
+    /// The argument types.
+    arguments: Vec<i64>,
+    /// The parameter names of a function that isn't variadic, empty for an unnamed one.
+    names: Vec<String>,
+    /// The number of trailing arguments with defaults.
+    defaults: usize,
+}
+
+impl Signature {
+    /// How the calls pass the arguments: how many, and from which position on by name. All of
+    /// them by position; without the ones with defaults; and each of those by name from the last
+    /// unnamed parameter on, if that leaves any.
+    fn shapes(&self) -> Vec<(usize, usize)> {
+        let mut counts = vec![self.arguments.len()];
+        if self.defaults > 0 {
+            counts.push(self.arguments.len().saturating_sub(self.defaults));
+        }
+        let mut shapes = Vec::new();
+        for passed in counts {
+            shapes.push((passed, passed));
+            let named_from = (0..passed)
+                .rev()
+                .find(|&i| self.names.get(i).is_none_or(|name| name.is_empty()))
+                .map_or(0, |i| i + 1);
+            if named_from < passed {
+                shapes.push((passed, named_from));
+            }
+        }
+        shapes
+    }
+
+    /// The call with the `passed` arguments, by name from `named_from` on, in reverse order.
+    fn call(&self, passed: &[String], named_from: usize) -> String {
+        match (self.kind, passed) {
+            (Some(OperatorKind::Prefix), [right]) => format!("{} {right}", self.name),
+            (Some(OperatorKind::Infix), [left, right]) => format!("{left} {} {right}", self.name),
+            _ => {
+                let (positional, named) = passed.split_at(named_from.min(passed.len()));
+                let named = named
+                    .iter()
+                    .zip(self.names.get(named_from..).unwrap_or_default())
+                    .rev()
+                    .map(|(value, name)| format!("\"{name}\" => {value}"));
+                let arguments: Vec<String> = positional.iter().cloned().chain(named).collect();
+                format!("{}({})", self.name, arguments.join(", "))
+            }
+        }
+    }
 }
 
 impl<'a> Calls<'a> {
@@ -1137,26 +1204,34 @@ impl<'a> Calls<'a> {
             columns.push(format!("c{} {}", ty.id, ty.format));
             columns.push(format!("d{} dom{}", ty.id, ty.id));
         }
+        for ty in ["mood", "pair"] {
+            sql.push_str(&format!("create domain dom{ty} as {ty};\n"));
+            columns.push(format!("c{ty} {ty}"));
+            columns.push(format!("d{ty} dom{ty}"));
+        }
         sql.push_str(&format!("create table t ({});\n", columns.join(", ")));
         sql
     }
 
     /// The concrete type of an argument of type `ty` at `position`, `None` if we don't call it.
-    fn concrete(&self, ty: i64, position: usize) -> Option<i64> {
+    fn concrete(&self, ty: i64, position: usize) -> Option<Concrete> {
         let ty = self.types.get(&ty)?;
         if ty.typtype.get() != Some(TypeKind::Pseudo) {
-            return self.column(ty.id).then_some(ty.id);
+            return self.column(ty.id).then_some(Concrete::Catalog(ty.id));
         }
         let alternate = position % 2;
-        match ty.name.as_str() {
+        let oid = match ty.name.as_str() {
             "anyelement" | "anynonarray" | "anycompatible" | "anycompatiblenonarray" | "any" => {
-                Some(self.elements[alternate])
+                self.elements[alternate]
             }
-            "anyarray" | "anycompatiblearray" => Some(self.arrays[alternate]),
-            "anyrange" | "anycompatiblerange" => Some(self.ranges[alternate]),
-            "anymultirange" | "anycompatiblemultirange" => Some(self.multiranges[alternate]),
-            _ => None,
-        }
+            "anyarray" | "anycompatiblearray" => self.arrays[alternate],
+            "anyrange" | "anycompatiblerange" => self.ranges[alternate],
+            "anymultirange" | "anycompatiblemultirange" => self.multiranges[alternate],
+            "anyenum" => return Some(Concrete::Enum),
+            "record" => return Some(Concrete::Row),
+            _ => return None,
+        };
+        Some(Concrete::Catalog(oid))
     }
 
     fn column(&self, ty: i64) -> bool {
@@ -1164,39 +1239,43 @@ impl<'a> Calls<'a> {
     }
 
     /// An argument of the concrete type `ty`, passed as `how`.
-    fn argument(&self, ty: i64, how: Argument, call: usize) -> String {
-        let format = |ty: i64| &self.types[&ty].format;
+    fn argument(&self, ty: Concrete, how: Argument, call: usize) -> String {
+        let (key, format) = match ty {
+            Concrete::Catalog(oid) => (oid.to_string(), self.types[&oid].format.as_str()),
+            Concrete::Enum => ("mood".to_owned(), "mood"),
+            Concrete::Row => ("pair".to_owned(), "pair"),
+        };
         match how {
-            Argument::Column => format!("c{ty}"),
-            Argument::Typed => format!("null::{}", format(ty)),
+            Argument::Column => format!("c{key}"),
+            Argument::Typed => format!("null::{format}"),
             Argument::Unknown => "'1'".to_owned(),
             Argument::Null => "null".to_owned(),
-            Argument::Domain => format!("d{ty}"),
-            Argument::Array => {
-                let element = self.types[&ty].typelem;
-                if self.types[&ty].is_array && self.column(element) {
-                    format!("array[c{element}]")
-                } else {
-                    format!("array[c{ty}]")
+            Argument::Domain => format!("d{key}"),
+            Argument::Array => match ty {
+                Concrete::Catalog(oid)
+                    if self.types[&oid].is_array && self.column(self.types[&oid].typelem) =>
+                {
+                    format!("array[c{}]", self.types[&oid].typelem)
                 }
-            }
+                _ => format!("array[c{key}]"),
+            },
             Argument::Other => {
                 let other = self
                     .others
                     .iter()
                     .cycle()
                     .skip(call % self.others.len())
-                    .find(|other| **other != ty)
+                    .find(|other| Concrete::Catalog(**other) != ty)
                     .unwrap();
                 format!("c{other}")
             }
         }
     }
 
-    /// The statements calling every `every`th signature, each in one call per argument kind.
+    /// The statements calling every `every`th signature, each in one call per argument kind and
+    /// [`Signature::shapes`].
     fn generate(&self, every: usize) -> Vec<String> {
-        // The name, the kind of an operator (`None` for a function), and the argument types.
-        let mut signatures: Vec<(String, Option<OperatorKind>, Vec<i64>)> = Vec::new();
+        let mut signatures: Vec<Signature> = Vec::new();
         let mut operators: Vec<&PostgresOperator> = self
             .snapshot
             .operators
@@ -1211,7 +1290,13 @@ impl<'a> Calls<'a> {
                 Some(OperatorKind::Prefix) => vec![operator.right],
                 None => continue,
             };
-            signatures.push((operator.name.clone(), kind, arguments));
+            signatures.push(Signature {
+                name: operator.name.clone(),
+                kind,
+                arguments,
+                names: Vec::new(),
+                defaults: 0,
+            });
         }
         let mut functions: Vec<&Function> = self
             .snapshot
@@ -1231,6 +1316,15 @@ impl<'a> Calls<'a> {
                     }
                 })
                 .collect();
+            // A variadic argument passes its element type, which its name can't.
+            let names = if function.variadic_type_id == 0 {
+                function
+                    .call_arguments()
+                    .map(|arg| arg.name.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let name = if function
                 .name
                 .bytes()
@@ -1240,12 +1334,19 @@ impl<'a> Calls<'a> {
             } else {
                 format!("\"{}\"", function.name)
             };
-            signatures.push((format!("pg_catalog.{name}"), None, arguments));
+            signatures.push(Signature {
+                name: format!("pg_catalog.{name}"),
+                kind: None,
+                arguments,
+                names,
+                defaults: usize::try_from(function.input_defaults).unwrap_or(0),
+            });
         }
 
         let mut statements = Vec::new();
-        for (index, (name, kind, arguments)) in signatures.iter().enumerate().step_by(every) {
-            let Some(arguments): Option<Vec<i64>> = arguments
+        for (index, signature) in signatures.iter().enumerate().step_by(every) {
+            let Some(arguments): Option<Vec<Concrete>> = signature
+                .arguments
                 .iter()
                 .enumerate()
                 .map(|(position, ty)| self.concrete(*ty, position))
@@ -1253,24 +1354,24 @@ impl<'a> Calls<'a> {
             else {
                 continue;
             };
-            for call in 0..Argument::ALL.len() {
-                let passed: Vec<String> = arguments
-                    .iter()
-                    .enumerate()
-                    .map(|(position, ty)| {
-                        let how = Argument::ALL[(call + position) % Argument::ALL.len()];
-                        self.argument(*ty, how, index + call)
-                    })
-                    .collect();
-                let expr = match (kind, passed.as_slice()) {
-                    (Some(OperatorKind::Prefix), [right]) => format!("{name} {right}"),
-                    (Some(OperatorKind::Infix), [left, right]) => format!("{left} {name} {right}"),
-                    _ => format!("{name}({})", passed.join(", ")),
-                };
-                statements.push(format!("select {expr} from t"));
-                // A call without arguments is the same whatever the kind.
-                if arguments.is_empty() {
-                    break;
+            for (passed, named_from) in signature.shapes() {
+                for call in 0..Argument::ALL.len() {
+                    let values: Vec<String> = arguments[..passed]
+                        .iter()
+                        .enumerate()
+                        .map(|(position, ty)| {
+                            let how = Argument::ALL[(call + position) % Argument::ALL.len()];
+                            self.argument(*ty, how, index + call)
+                        })
+                        .collect();
+                    statements.push(format!(
+                        "select {} from t",
+                        signature.call(&values, named_from)
+                    ));
+                    // A call without arguments is the same whatever the kind.
+                    if passed == 0 {
+                        break;
+                    }
                 }
             }
         }

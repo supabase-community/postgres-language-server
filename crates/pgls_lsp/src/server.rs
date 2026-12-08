@@ -44,7 +44,8 @@ impl LSPServer {
     /// exactly the text that the document's line index is of, and converts what it read with
     /// that index. If the session changed or closed the document since, the workspace answers
     /// `DocumentChanged` instead, and the request fails with `ContentModified`, which tells the
-    /// client to ask again.
+    /// client to ask again. That is a race with the client's edits, not an error, so it is logged
+    /// at debug level; `into_lsp_error` logs the other errors at error level.
     ///
     /// When the client cancels the request, tower-lsp drops this future, which tells `request` to
     /// stop through [`pgls_workspace::cancellation`].
@@ -75,6 +76,7 @@ impl LSPServer {
         .await?
         .map_err(|err| {
             if err.is_document_changed() {
+                tracing::debug!("{} changed while a request ran on it", uri.as_str());
                 jsonrpc::Error::content_modified()
             } else {
                 into_lsp_error(err)
