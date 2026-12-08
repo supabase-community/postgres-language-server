@@ -105,6 +105,7 @@ pub(super) enum Effect {
 /// document gets settings older than ones it already has. A read takes a [`FileSnapshot`] under
 /// the lock and works on it without the lock.
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct WorkspaceState {
     /// The settings of the projects. A change copies them if a read still uses them.
     settings: Arc<WorkspaceSettings>,
@@ -125,6 +126,7 @@ pub(super) struct WorkspaceState {
 
 /// What a read of a file works on: the settings and the open document at its path, both as they
 /// were at the same point.
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct FileSnapshot {
     settings: Arc<WorkspaceSettings>,
     document: Option<Arc<Document>>,
@@ -140,9 +142,21 @@ impl FileSnapshot {
         self.settings.get_settings_for_path(project_key, path)
     }
 
-    /// The open document.
-    pub(super) fn document(&self) -> Result<&Arc<Document>, WorkspaceError> {
-        self.document.as_ref().ok_or_else(WorkspaceError::not_found)
+    /// The open document, if it has the content of `generation` (see
+    /// [`Document::content_generation`]) when the request names one. A request that names a
+    /// generation works on exactly that content, so its offsets are of the text its client wrote.
+    /// O(1).
+    pub(super) fn document(
+        &self,
+        generation: Option<u64>,
+    ) -> Result<&Arc<Document>, WorkspaceError> {
+        let Some(expected) = generation else {
+            return self.document.as_ref().ok_or_else(WorkspaceError::not_found);
+        };
+        self.document
+            .as_ref()
+            .filter(|document| document.content_generation() == expected)
+            .ok_or_else(WorkspaceError::document_changed)
     }
 }
 
@@ -227,6 +241,12 @@ impl WorkspaceState {
         self.catalogs.status(key, now)
     }
 
+    /// When a request at `now` may use the connection of `key` again, if it is backed off.
+    #[cfg(feature = "db")]
+    pub(super) fn retry_at(&self, key: &ConnectionKey, now: Duration) -> Option<Duration> {
+        self.catalogs.retry_at(key, now)
+    }
+
     /// The catalog set from JSON.
     pub(super) fn schema_json(&self) -> Option<Arc<Snapshot>> {
         self.catalogs.json()
@@ -236,6 +256,18 @@ impl WorkspaceState {
     #[cfg(all(test, feature = "db"))]
     pub(super) fn connection_count(&self) -> usize {
         self.catalogs.connection_count()
+    }
+
+    /// The load of the catalog of `key` in flight.
+    #[cfg(all(test, feature = "db"))]
+    pub(super) fn loading(&self, key: &ConnectionKey) -> Option<LoadId> {
+        self.catalogs.loading(key)
+    }
+
+    /// The version of the current settings, see [`Document::has_migration_tool_of`].
+    #[cfg(all(test, feature = "db"))]
+    pub(super) fn settings_version(&self) -> u64 {
+        self.settings_version
     }
 
     /// Registers a project whose settings use the database of `db`: the core only keeps the
@@ -249,6 +281,40 @@ impl WorkspaceState {
         project_key
     }
 
+    /// Hashes what decides the next steps into `state`, for the explorer of the core: the
+    /// settings version, the documents and the catalogs. A generation is hashed as its index in
+    /// `generations` and a load as its index in `loads`, since the core only compares them for
+    /// equality. Which settings and catalogs these are is left to the explorer, which applied
+    /// them.
+    #[cfg(all(test, feature = "db"))]
+    pub(super) fn fingerprint(
+        &self,
+        state: &mut impl std::hash::Hasher,
+        generations: &[u64],
+        loads: &[LoadId],
+    ) {
+        use std::hash::Hash;
+
+        self.settings_version.hash(state);
+        let mut documents: Vec<_> = self.documents.iter().collect();
+        documents.sort_unstable_by_key(|(path, _)| *path);
+        for (path, doc) in documents {
+            let generation = generations.iter().position(|g| *g == doc.generation());
+            (
+                path,
+                generation,
+                doc.version(),
+                doc.text(),
+                doc.settings_version(),
+            )
+                .hash(state);
+            std::mem::discriminant(&doc.migration_tool()).hash(state);
+            let results = doc.database_results().reuse(doc.top_level_statements());
+            (results.plpgsql_checked, results.unchecked).hash(state);
+        }
+        self.catalogs.fingerprint(state, loads);
+    }
+
     /// Drops the connections that no settings of any project use any more, after a
     /// configuration changed or a project was removed. Otherwise every database a configuration
     /// ever pointed at would stay in memory until the server stops. Also after a load or an
@@ -258,16 +324,21 @@ impl WorkspaceState {
     fn drop_unused_connections(&mut self, effects: &mut Vec<Effect>) {
         #[cfg(feature = "db")]
         {
-            let used: std::collections::HashSet<ConnectionKey> = self
-                .settings
-                .every_settings()
-                .filter(|settings| settings.db.enable_connection)
-                .map(|settings| ConnectionKey::from(&settings.db))
-                .collect();
+            let used = self.used_connections();
             self.catalogs.retain(|key| used.contains(key), effects);
         }
         #[cfg(not(feature = "db"))]
         let _ = effects;
+    }
+
+    /// The connections that some settings use.
+    #[cfg(feature = "db")]
+    fn used_connections(&self) -> std::collections::HashSet<ConnectionKey> {
+        self.settings
+            .every_settings()
+            .filter(|settings| settings.db.enable_connection)
+            .map(|settings| ConnectionKey::from(&settings.db))
+            .collect()
     }
 
     /// The settings as they are now. A read keeps them while later changes copy them.
@@ -452,17 +523,19 @@ impl WorkspaceState {
 
     /// Opens the document at `path` with `content`. A client that opens the file again without
     /// closing it sends its current text, which replaces the document and its caches like a close
-    /// and an open. Returns the replaced document, for the caller to drop without the lock.
+    /// and an open. Returns the generation of the content, see [`Document::content_generation`],
+    /// and the replaced document, for the caller to drop without the lock.
     pub(super) fn open(
         &mut self,
         project_key: ProjectKey,
         path: PgLSPath,
         content: String,
         version: i32,
-    ) -> Option<Arc<Document>> {
+    ) -> (u64, Option<Arc<Document>>) {
         let settings = self.document_settings(project_key, &path);
         let document = Document::open(settings, content, version, &mut self.generations);
-        self.documents.insert(path, Arc::new(document))
+        let generation = document.content_generation();
+        (generation, self.documents.insert(path, Arc::new(document)))
     }
 
     /// Closes the document at `path`. Returns it, for the caller to drop without the lock.
@@ -471,24 +544,26 @@ impl WorkspaceState {
     }
 
     /// Replaces the content of the document at `path`, after giving it the current settings of
-    /// `project_key` if it doesn't have them, or opens it. Returns what the changes invalidated in
-    /// its cache, for the caller to drop without the lock.
+    /// `project_key` if it doesn't have them, or opens it. Returns the generation of the content,
+    /// see [`Document::content_generation`], and what the changes invalidated in its cache, for
+    /// the caller to drop without the lock.
     pub(super) fn change(
         &mut self,
         project_key: ProjectKey,
         path: &PgLSPath,
         content: String,
         version: i32,
-    ) -> [Option<StaleEntries>; 2] {
+    ) -> (u64, [Option<StaleEntries>; 2]) {
         let stale_settings = self.refresh(project_key, path);
         let Some(doc) = self.documents.get_mut(path) else {
-            self.open(project_key, path.clone(), content, version);
-            return [stale_settings, None];
+            let (generation, _) = self.open(project_key, path.clone(), content, version);
+            return (generation, [stale_settings, None]);
         };
         // A read that still works on the previous version keeps it. The copy shares the
         // document's cache.
-        let stale = Arc::make_mut(doc).update_content(content, version, &mut self.generations);
-        [stale_settings, Some(stale)]
+        let doc = Arc::make_mut(doc);
+        let stale = doc.update_content(content, version, &mut self.generations);
+        (doc.content_generation(), [stale_settings, Some(stale)])
     }
 
     /// Gives the open document at `path` the current settings of `project_key`, if the settings
@@ -519,166 +594,83 @@ impl WorkspaceState {
     }
 }
 
-#[cfg(test)]
+/// The invariants of the core that hold whatever the shell does, which the explorer of the core
+/// (`explore.rs`) and the simulations of the language server check after their steps. What they
+/// check beyond these depends on what they model of the shell.
+#[cfg(all(any(test, feature = "testing"), feature = "db"))]
+impl WorkspaceState {
+    /// W1: no open document has older settings than it had. `had` is the newest settings
+    /// version that each path had, which this updates.
+    pub(super) fn check_settings_only_get_newer(&self, had: &mut HashMap<PgLSPath, u64>) {
+        for (path, doc) in &self.documents {
+            let version = doc.settings_version();
+            let newest = had.entry(path.clone()).or_insert(version);
+            assert!(
+                *newest <= version,
+                "W1: the document {} got older settings than it had",
+                path.as_path().display()
+            );
+            *newest = version;
+        }
+    }
+
+    /// W3: the catalog that the core keeps of a connection is one that `is_current` accepts: the
+    /// load started after the last schema change or invalidation that the core learned of.
+    pub(super) fn check_catalogs(
+        &self,
+        is_current: impl Fn(&ConnectionKey, &Arc<Snapshot>) -> bool,
+    ) {
+        for (key, catalog) in self.catalogs.connections() {
+            if let Some(catalog) = catalog {
+                assert!(
+                    is_current(key, catalog),
+                    "W3: the core keeps a catalog of {} loaded before a schema change",
+                    key.database
+                );
+            }
+        }
+    }
+
+    /// W5, once no request has anything left to do: no load is stuck in `Loading`, the core keeps
+    /// no connection that no settings use, and the connections whose `pools` the shell holds are
+    /// kept, with a deadline that drops them.
+    pub(super) fn check_quiescent(&self, pools: &[ConnectionKey]) {
+        let used = self.used_connections();
+        for (key, _) in self.catalogs.connections() {
+            assert_eq!(
+                self.catalogs.loading(key),
+                None,
+                "W5: the load of the catalog of {} is stuck",
+                key.database
+            );
+            assert!(
+                used.contains(key),
+                "W5: the core keeps the connection to {}, which no settings use",
+                key.database
+            );
+        }
+        for key in pools {
+            assert!(
+                self.catalogs.connections().any(|(kept, _)| kept == key),
+                "W5: pools of the connection to {}, which the core doesn't keep",
+                key.database
+            );
+        }
+        assert!(
+            pools.is_empty() || self.next_deadline().is_some(),
+            "W5: pools without a deadline"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "db"))]
 mod tests {
-    use pgls_configuration::{PartialConfiguration, migrations::PartialMigrationsConfiguration};
-    use pgls_migrations::MigrationTool;
-
     use super::*;
-
-    /// The changes the tests apply to a state with one project and one file, in every order.
-    #[derive(Debug, Clone, Copy)]
-    enum Change {
-        Open,
-        Edit,
-        Close,
-        /// New root settings with this migration tool.
-        Settings(MigrationTool),
-        /// A read: refreshes the document and takes a snapshot.
-        Read,
-    }
-
-    impl Change {
-        const ALL: [Change; 6] = [
-            Change::Open,
-            Change::Edit,
-            Change::Settings(MigrationTool::Dbmate),
-            Change::Read,
-            Change::Settings(MigrationTool::Plain),
-            Change::Close,
-        ];
-
-        /// Calls `visit` with every order of [`Change::ALL`], by Heap's algorithm without
-        /// recursion.
-        fn every_order(mut visit: impl FnMut(&[Change])) {
-            let mut changes = Self::ALL;
-            let mut counters = [0; Self::ALL.len()];
-            visit(&changes);
-            let mut i = 0;
-            while i < changes.len() {
-                if counters[i] < i {
-                    let swapped = if i % 2 == 0 { 0 } else { counters[i] };
-                    changes.swap(swapped, i);
-                    visit(&changes);
-                    counters[i] += 1;
-                    i = 0;
-                } else {
-                    counters[i] = 0;
-                    i += 1;
-                }
-            }
-        }
-
-        /// Root settings of `project_key` with the migration tool `tool`.
-        fn settings(project_key: ProjectKey, tool: MigrationTool) -> UpdateSettingsParams {
-            UpdateSettingsParams {
-                project_key,
-                configuration: PartialConfiguration {
-                    migrations: Some(PartialMigrationsConfiguration {
-                        tool: Some(tool),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                gitignore_matches: vec![],
-                vcs_base_path: None,
-                workspace_directory: None,
-                replace: true,
-            }
-        }
-    }
-
-    /// In every order of opens, edits, closes, settings changes and reads, a document never gets
-    /// settings older than ones it got, every change and read leaves it with the current ones,
-    /// and a read of a document that has them doesn't make the reads on it outdated. A snapshot
-    /// keeps the settings and the document it took, consistent with each other, while later
-    /// changes copy them.
-    #[test]
-    fn documents_only_get_newer_settings_and_reads_keep_their_snapshot() {
-        let path = PgLSPath::new("20250301120000_migration.sql");
-        let mut orders = 0;
-        Change::every_order(|order| {
-            orders += 1;
-            let mut state = WorkspaceState::default();
-            let project_key = state.register_project(PathBuf::new(), None);
-            let mut snapshots: Vec<(FileSnapshot, u64, MigrationTool)> = Vec::new();
-            let mut got: Option<u64> = None;
-            for (version, change) in (1..).zip(order) {
-                match *change {
-                    Change::Open => {
-                        drop(state.open(project_key, path.clone(), "select 1;".into(), version));
-                    }
-                    Change::Edit => {
-                        let stale = state.change(project_key, &path, "select 2;".into(), version);
-                        for stale in stale.into_iter().flatten() {
-                            stale.drop_in_background();
-                        }
-                    }
-                    Change::Close => {
-                        drop(state.close(&path));
-                        got = None;
-                    }
-                    Change::Settings(tool) => {
-                        state
-                            .update_settings(Change::settings(project_key, tool), &mut Vec::new())
-                            .expect("valid settings");
-                    }
-                    Change::Read => {
-                        let before = state.document(&path);
-                        if let Some(stale) = state.refresh(project_key, &path) {
-                            stale.drop_in_background();
-                        }
-                        // A read of a document that already has the current settings keeps it
-                        // current.
-                        let snapshot = state.snapshot(&path);
-                        if let (Some(before), Some(after)) = (&before, &snapshot.document) {
-                            assert_eq!(
-                                before.generation() == after.generation(),
-                                before.has_migration_tool_of(project_key, state.settings_version),
-                                "{order:?}"
-                            );
-                        }
-                        let tool = snapshot
-                            .settings_for(project_key, path.as_path())
-                            .and_then(|settings| settings.migrations.as_ref().map(|m| m.tool))
-                            .unwrap_or_default();
-                        snapshots.push((snapshot, state.settings_version, tool));
-                    }
-                }
-
-                if let Some(doc) = state.document(&path) {
-                    let version = doc.settings_version();
-                    assert!(got.is_none_or(|got| got <= version), "{order:?}");
-                    got = Some(version);
-                    if !matches!(change, Change::Settings(_)) {
-                        assert!(
-                            doc.has_migration_tool_of(project_key, state.settings_version),
-                            "{order:?}"
-                        );
-                    }
-                }
-                for (snapshot, settings_version, tool) in &snapshots {
-                    // The document of a snapshot has the settings of the snapshot.
-                    if let Some(doc) = &snapshot.document {
-                        assert_eq!(doc.settings_version(), *settings_version, "{order:?}");
-                        assert_eq!(doc.migration_tool(), *tool, "{order:?}");
-                    }
-                    let current = snapshot
-                        .settings_for(project_key, path.as_path())
-                        .and_then(|settings| settings.migrations.as_ref().map(|m| m.tool))
-                        .unwrap_or_default();
-                    assert_eq!(current, *tool, "{order:?}");
-                }
-            }
-        });
-        assert_eq!(orders, 720);
-    }
 
     /// The results of the database checks are only kept for the content they checked: a check of
     /// content that changed doesn't start, and results that arrive after a change are dropped.
     /// Results of the current content are kept and reused for the statements that later edits
     /// leave unchanged, while a read that took the document before keeps what it had.
-    #[cfg(feature = "db")]
     #[test]
     fn database_results_are_only_kept_for_the_checked_content() {
         use pgls_text_size::TextRange;
@@ -688,7 +680,11 @@ mod tests {
         let path = PgLSPath::new("file.sql");
         let mut state = WorkspaceState::default();
         let project_key = state.register_project(PathBuf::new(), None);
-        drop(state.open(project_key, path.clone(), "select a;".into(), 1));
+        drop(
+            state
+                .open(project_key, path.clone(), "select a;".into(), 1)
+                .1,
+        );
 
         let generation = |state: &WorkspaceState| state.document(&path).unwrap().generation();
         let check = |state: &mut WorkspaceState, generation: u64| {
@@ -725,6 +721,7 @@ mod tests {
         let edit = |state: &mut WorkspaceState, content: &str, version: i32| {
             for stale in state
                 .change(project_key, &path, content.into(), version)
+                .1
                 .into_iter()
                 .flatten()
             {
