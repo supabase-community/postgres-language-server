@@ -9,6 +9,11 @@ pub struct FindReferencesParams {
     pub position: TextSize,
     /// Whether the declaration is one of the references.
     pub include_declaration: bool,
+    /// The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has
+    /// another one, the request fails with `DocumentChanged`. `None` reads the content the file
+    /// has.
+    #[serde(default)]
+    pub generation: Option<u64>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, Default)]
