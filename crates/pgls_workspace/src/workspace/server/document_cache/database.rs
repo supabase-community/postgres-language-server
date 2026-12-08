@@ -117,6 +117,13 @@ impl DatabaseResults {
         }
     }
 
+    /// The result of the first occurrence of the statement with the text `text`, for the
+    /// recording of the simulated database.
+    #[cfg(feature = "testing")]
+    pub(crate) fn first_result(&self, text: &StatementId) -> Option<&StatementDatabaseResult> {
+        self.statements.get(text)?.first()
+    }
+
     /// The plpgsql_check diagnostics that the last run found for the statement with the text
     /// `text`, if it checked it. They depend only on the text, the snapshot and the settings, so
     /// every occurrence of the text has those of the first.

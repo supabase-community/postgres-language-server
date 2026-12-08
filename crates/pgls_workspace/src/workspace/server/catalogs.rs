@@ -561,8 +561,22 @@ impl Catalogs {
         self.connections.len()
     }
 
+    /// The connections that are kept, with their loaded catalog if they have one.
+    #[cfg(all(any(test, feature = "testing"), feature = "db"))]
+    pub(super) fn connections(
+        &self,
+    ) -> impl Iterator<Item = (&ConnectionKey, Option<&Arc<Snapshot>>)> {
+        self.connections.iter().map(|(key, connection)| {
+            let catalog = match &connection.catalog {
+                Catalog::Loaded { catalog, .. } => Some(catalog),
+                _ => None,
+            };
+            (key, catalog)
+        })
+    }
+
     /// The load of the catalog of `key` in flight.
-    #[cfg(all(test, feature = "db"))]
+    #[cfg(all(any(test, feature = "testing"), feature = "db"))]
     pub(super) fn loading(&self, key: &ConnectionKey) -> Option<LoadId> {
         match self.connections.get(key)?.catalog {
             Catalog::Loading { load, .. } => Some(load),

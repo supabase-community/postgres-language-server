@@ -5,7 +5,7 @@ use crate::{
     adapters::get_cursor_position, diagnostics::LspError, documents::Document, session::Session,
 };
 
-#[tracing::instrument(level = "debug", skip(session, doc), err)]
+#[tracing::instrument(level = "debug", skip(session, doc))]
 pub(crate) fn on_hover(
     session: &Session,
     doc: &Document,
@@ -51,10 +51,8 @@ pub(crate) fn on_hover(
                     value,
                 })))
             }
-            _ => {
-                tracing::error!("Received an error: {:#?}", e);
-                Err(e.into())
-            }
+            // `run_document_request` logs it.
+            _ => Err(e.into()),
         },
     }
 }
