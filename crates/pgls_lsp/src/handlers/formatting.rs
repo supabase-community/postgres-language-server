@@ -14,6 +14,7 @@ use crate::{
 /// The formatted document.
 pub(crate) fn pull_formatting(
     session: &Session,
+    doc: &Document,
     params: DocumentFormattingParams,
 ) -> Result<PullFormattingResult, LspError> {
     let url = params.text_document.uri;
@@ -26,6 +27,7 @@ pub(crate) fn pull_formatting(
             project_key,
             path,
             range: None,
+            generation: doc.generation,
         })?)
 }
 
@@ -46,6 +48,7 @@ pub(crate) fn pull_range_formatting(
             project_key,
             path,
             range: Some(range),
+            generation: doc.generation,
         })?)
 }
 
