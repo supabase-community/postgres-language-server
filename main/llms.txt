@@ -1,0 +1,176 @@
+# Postgres Language Server
+
+> A collection of language tools and a Language Server Protocol (LSP) implementation for Postgres, focusing on developer experience and reliable SQL tooling.
+
+One binary, `postgres-language-server`, runs both the CLI and the language server. It lints migrations, type-checks and formats SQL, and completes it in the editor, against a snapshot of the schema of a Postgres database it connects to. Configuration lives in `postgres-language-server.jsonc`, created by `postgres-language-server init`. The checks that need the database are skipped when its connection is disabled (`--disable-db`).
+
+## Getting Started
+
+- [Postgres Language Server](<https://pg-language-server.com/main/index.md>): Overview of the features
+- [Installation](<https://pg-language-server.com/main/installation/index.md>): Install the CLI with a package manager, Homebrew, Nix or a binary
+- [Quick Start](<https://pg-language-server.com/main/getting_started/index.md>): Create a configuration file and run the first check
+- [Use in your IDE](<https://pg-language-server.com/main/guides/ide_setup/index.md>): Set up VS Code, Neovim, Emacs, Helix, Zed, Sublime Text and others
+
+## Configuration
+
+- [Configuration File](<https://pg-language-server.com/main/configuration/index.md>): Every option of `postgres-language-server.jsonc`
+- [Database Connection](<https://pg-language-server.com/main/guides/configure_database/index.md>): Connect to a database, Supabase projects, read-only access
+- [Files and VCS](<https://pg-language-server.com/main/guides/vcs_integration/index.md>): Choose the files to check, use the VCS ignore file, check changed files
+- [Suppressions](<https://pg-language-server.com/main/guides/suppressions/index.md>): Suppress a rule for a statement, a block or a file
+
+## Features
+
+- [Syntax Diagnostics](<https://pg-language-server.com/main/features/syntax_diagnostics/index.md>)
+- [Linting](<https://pg-language-server.com/main/features/linting/index.md>): Lint rules for migrations
+- [Database Linting](<https://pg-language-server.com/main/features/database_linting/index.md>): Lints run against the database
+- [Type Checking](<https://pg-language-server.com/main/features/type_checking/index.md>): Type check statements against the database
+- [Formatting](<https://pg-language-server.com/main/features/formatting/index.md>): Format SQL
+- [PL/pgSQL Support](<https://pg-language-server.com/main/features/plpgsql/index.md>)
+- [Editor Features](<https://pg-language-server.com/main/features/editor_features/index.md>): Completions, hover, inlay hints, semantic highlighting
+
+## Guides
+
+- [Checking Migrations](<https://pg-language-server.com/main/guides/checking_migrations/index.md>)
+- [Continuous Integration](<https://pg-language-server.com/main/guides/continuous_integration/index.md>): Run the checks in CI with GitHub Actions
+- [Formatting Declarative Schemas](<https://pg-language-server.com/main/guides/formatting_declarative_schemas/index.md>)
+- [SQL Templates in Go and Rust](<https://pg-language-server.com/main/guides/sql_templates/index.md>)
+- [Use in the browser](<https://pg-language-server.com/main/guides/browser/index.md>): Run it in a web worker with Monaco or CodeMirror
+
+## Reference
+
+- [CLI Commands](<https://pg-language-server.com/main/reference/cli/index.md>): Every command and option of the CLI
+- [Linter Rules](<https://pg-language-server.com/main/reference/rules/index.md>): All lint rules, with links to each rule
+- [Database Linter Rules](<https://pg-language-server.com/main/reference/database_rules/index.md>): All database lint rules
+- [Environment Variables](<https://pg-language-server.com/main/reference/env_variables/index.md>)
+- [Editor Integration API](<https://pg-language-server.com/main/reference/editor_integration/index.md>)
+- [Upgrading to 0.27](<https://pg-language-server.com/main/guides/upgrading_to_0_27/index.md>)
+
+## Optional
+
+- [addSerialColumn](<https://pg-language-server.com/main/reference/rules/add-serial-column/index.md>)
+- [addingFieldWithDefault](<https://pg-language-server.com/main/reference/rules/adding-field-with-default/index.md>)
+- [addingForeignKeyConstraint](<https://pg-language-server.com/main/reference/rules/adding-foreign-key-constraint/index.md>)
+- [addingNotNullField](<https://pg-language-server.com/main/reference/rules/adding-not-null-field/index.md>)
+- [addingPrimaryKeyConstraint](<https://pg-language-server.com/main/reference/rules/adding-primary-key-constraint/index.md>)
+- [addingRequiredField](<https://pg-language-server.com/main/reference/rules/adding-required-field/index.md>)
+- [ambiguousColumn](<https://pg-language-server.com/main/reference/rules/ambiguous-column/index.md>)
+- [assignmentTypeMismatch](<https://pg-language-server.com/main/reference/rules/assignment-type-mismatch/index.md>)
+- [avoidAddingExclusionConstraint](<https://pg-language-server.com/main/reference/rules/avoid-adding-exclusion-constraint/index.md>)
+- [avoidAlterEnumAddValue](<https://pg-language-server.com/main/reference/rules/avoid-alter-enum-add-value/index.md>)
+- [avoidAttachingPartition](<https://pg-language-server.com/main/reference/rules/avoid-attaching-partition/index.md>)
+- [avoidCreateTrigger](<https://pg-language-server.com/main/reference/rules/avoid-create-trigger/index.md>)
+- [avoidEnableDisableTrigger](<https://pg-language-server.com/main/reference/rules/avoid-enable-disable-trigger/index.md>)
+- [avoidWideLockWindow](<https://pg-language-server.com/main/reference/rules/avoid-wide-lock-window/index.md>)
+- [banAlterDatabaseOptions](<https://pg-language-server.com/main/reference/rules/ban-alter-database-options/index.md>)
+- [banAlterDomainWithAddConstraint](<https://pg-language-server.com/main/reference/rules/ban-alter-domain-with-add-constraint/index.md>)
+- [banAlterExtension](<https://pg-language-server.com/main/reference/rules/ban-alter-extension/index.md>)
+- [banAlterFunctionOptions](<https://pg-language-server.com/main/reference/rules/ban-alter-function-options/index.md>)
+- [banAlterGeneratedExpression](<https://pg-language-server.com/main/reference/rules/ban-alter-generated-expression/index.md>)
+- [banAlterIdentity](<https://pg-language-server.com/main/reference/rules/ban-alter-identity/index.md>)
+- [banAlterPolicyCondition](<https://pg-language-server.com/main/reference/rules/ban-alter-policy-condition/index.md>)
+- [banAlterPolicyRoles](<https://pg-language-server.com/main/reference/rules/ban-alter-policy-roles/index.md>)
+- [banAlterRoleOptions](<https://pg-language-server.com/main/reference/rules/ban-alter-role-options/index.md>)
+- [banAlterRowLevelSecurity](<https://pg-language-server.com/main/reference/rules/ban-alter-row-level-security/index.md>)
+- [banAlterSystemOptions](<https://pg-language-server.com/main/reference/rules/ban-alter-system-options/index.md>)
+- [banAlterViewOptions](<https://pg-language-server.com/main/reference/rules/ban-alter-view-options/index.md>)
+- [banCharField](<https://pg-language-server.com/main/reference/rules/ban-char-field/index.md>)
+- [banConcurrentIndexCreationInTransaction](<https://pg-language-server.com/main/reference/rules/ban-concurrent-index-creation-in-transaction/index.md>)
+- [banCreateDomainWithConstraint](<https://pg-language-server.com/main/reference/rules/ban-create-domain-with-constraint/index.md>)
+- [banDeleteWithoutWhere](<https://pg-language-server.com/main/reference/rules/ban-delete-without-where/index.md>)
+- [banDropColumn](<https://pg-language-server.com/main/reference/rules/ban-drop-column/index.md>)
+- [banDropConstraint](<https://pg-language-server.com/main/reference/rules/ban-drop-constraint/index.md>)
+- [banDropDatabase](<https://pg-language-server.com/main/reference/rules/ban-drop-database/index.md>)
+- [banDropDefault](<https://pg-language-server.com/main/reference/rules/ban-drop-default/index.md>)
+- [banDropDomain](<https://pg-language-server.com/main/reference/rules/ban-drop-domain/index.md>)
+- [banDropExtension](<https://pg-language-server.com/main/reference/rules/ban-drop-extension/index.md>)
+- [banDropFunction](<https://pg-language-server.com/main/reference/rules/ban-drop-function/index.md>)
+- [banDropGeneratedExpression](<https://pg-language-server.com/main/reference/rules/ban-drop-generated-expression/index.md>)
+- [banDropNotNull](<https://pg-language-server.com/main/reference/rules/ban-drop-not-null/index.md>)
+- [banDropPolicy](<https://pg-language-server.com/main/reference/rules/ban-drop-policy/index.md>)
+- [banDropSchema](<https://pg-language-server.com/main/reference/rules/ban-drop-schema/index.md>)
+- [banDropSequence](<https://pg-language-server.com/main/reference/rules/ban-drop-sequence/index.md>)
+- [banDropTable](<https://pg-language-server.com/main/reference/rules/ban-drop-table/index.md>)
+- [banDropTrigger](<https://pg-language-server.com/main/reference/rules/ban-drop-trigger/index.md>)
+- [banDropType](<https://pg-language-server.com/main/reference/rules/ban-drop-type/index.md>)
+- [banDropView](<https://pg-language-server.com/main/reference/rules/ban-drop-view/index.md>)
+- [banDuplicateColumnAssignments](<https://pg-language-server.com/main/reference/rules/ban-duplicate-column-assignments/index.md>)
+- [banNonTransactionalStatementInTransaction](<https://pg-language-server.com/main/reference/rules/ban-non-transactional-statement-in-transaction/index.md>)
+- [banReplaceViewFunction](<https://pg-language-server.com/main/reference/rules/ban-replace-view-function/index.md>)
+- [banReplicaIdentity](<https://pg-language-server.com/main/reference/rules/ban-replica-identity/index.md>)
+- [banSetSchema](<https://pg-language-server.com/main/reference/rules/ban-set-schema/index.md>)
+- [banTruncateCascade](<https://pg-language-server.com/main/reference/rules/ban-truncate-cascade/index.md>)
+- [banTruncate](<https://pg-language-server.com/main/reference/rules/ban-truncate/index.md>)
+- [banUncommittedTransaction](<https://pg-language-server.com/main/reference/rules/ban-uncommitted-transaction/index.md>)
+- [banUpdateWithoutWhere](<https://pg-language-server.com/main/reference/rules/ban-update-without-where/index.md>)
+- [banVacuumFull](<https://pg-language-server.com/main/reference/rules/ban-vacuum-full/index.md>)
+- [changingColumnType](<https://pg-language-server.com/main/reference/rules/changing-column-type/index.md>)
+- [constraintMissingNotValid](<https://pg-language-server.com/main/reference/rules/constraint-missing-not-valid/index.md>)
+- [creatingEnum](<https://pg-language-server.com/main/reference/rules/creating-enum/index.md>)
+- [disallowUniqueConstraint](<https://pg-language-server.com/main/reference/rules/disallow-unique-constraint/index.md>)
+- [functionArgumentMismatch](<https://pg-language-server.com/main/reference/rules/function-argument-mismatch/index.md>)
+- [functionReturnTypeMismatch](<https://pg-language-server.com/main/reference/rules/function-return-type-mismatch/index.md>)
+- [generatedColumnAssignment](<https://pg-language-server.com/main/reference/rules/generated-column-assignment/index.md>)
+- [identifierTooLong](<https://pg-language-server.com/main/reference/rules/identifier-too-long/index.md>)
+- [insertColumnMismatch](<https://pg-language-server.com/main/reference/rules/insert-column-mismatch/index.md>)
+- [invalidCast](<https://pg-language-server.com/main/reference/rules/invalid-cast/index.md>)
+- [invalidDropTypeSignature](<https://pg-language-server.com/main/reference/rules/invalid-drop-type-signature/index.md>)
+- [invalidMerge](<https://pg-language-server.com/main/reference/rules/invalid-merge/index.md>)
+- [invalidSelectInto](<https://pg-language-server.com/main/reference/rules/invalid-select-into/index.md>)
+- [lockTimeoutWarning](<https://pg-language-server.com/main/reference/rules/lock-timeout-warning/index.md>)
+- [missingFromClauseEntry](<https://pg-language-server.com/main/reference/rules/missing-from-clause-entry/index.md>)
+- [multipleAlterTable](<https://pg-language-server.com/main/reference/rules/multiple-alter-table/index.md>)
+- [operatorTypeMismatch](<https://pg-language-server.com/main/reference/rules/operator-type-mismatch/index.md>)
+- [preferBigInt](<https://pg-language-server.com/main/reference/rules/prefer-big-int/index.md>)
+- [preferIdentity](<https://pg-language-server.com/main/reference/rules/prefer-identity/index.md>)
+- [preferJsonb](<https://pg-language-server.com/main/reference/rules/prefer-jsonb/index.md>)
+- [preferRobustStmts](<https://pg-language-server.com/main/reference/rules/prefer-robust-stmts/index.md>)
+- [preferTextField](<https://pg-language-server.com/main/reference/rules/prefer-text-field/index.md>)
+- [preferTimestamptz](<https://pg-language-server.com/main/reference/rules/prefer-timestamptz/index.md>)
+- [renamingColumn](<https://pg-language-server.com/main/reference/rules/renaming-column/index.md>)
+- [renamingObject](<https://pg-language-server.com/main/reference/rules/renaming-object/index.md>)
+- [renamingTable](<https://pg-language-server.com/main/reference/rules/renaming-table/index.md>)
+- [requireColumnQualifier](<https://pg-language-server.com/main/reference/rules/require-column-qualifier/index.md>)
+- [requireConcurrentDetachPartition](<https://pg-language-server.com/main/reference/rules/require-concurrent-detach-partition/index.md>)
+- [requireConcurrentIndexCreation](<https://pg-language-server.com/main/reference/rules/require-concurrent-index-creation/index.md>)
+- [requireConcurrentIndexDeletion](<https://pg-language-server.com/main/reference/rules/require-concurrent-index-deletion/index.md>)
+- [requireConcurrentRefreshMatview](<https://pg-language-server.com/main/reference/rules/require-concurrent-refresh-matview/index.md>)
+- [requireConcurrentReindex](<https://pg-language-server.com/main/reference/rules/require-concurrent-reindex/index.md>)
+- [requireEnumValueOrdering](<https://pg-language-server.com/main/reference/rules/require-enum-value-ordering/index.md>)
+- [requireFunctionSchema](<https://pg-language-server.com/main/reference/rules/require-function-schema/index.md>)
+- [requireIdleInTransactionTimeout](<https://pg-language-server.com/main/reference/rules/require-idle-in-transaction-timeout/index.md>)
+- [requireOperatorSchema](<https://pg-language-server.com/main/reference/rules/require-operator-schema/index.md>)
+- [requireRelationSchema](<https://pg-language-server.com/main/reference/rules/require-relation-schema/index.md>)
+- [requireSeparateConstraintValidation](<https://pg-language-server.com/main/reference/rules/require-separate-constraint-validation/index.md>)
+- [requireStatementTimeout](<https://pg-language-server.com/main/reference/rules/require-statement-timeout/index.md>)
+- [requireTableSchema](<https://pg-language-server.com/main/reference/rules/require-table-schema/index.md>)
+- [requireTypeSchema](<https://pg-language-server.com/main/reference/rules/require-type-schema/index.md>)
+- [runningStatementWhileHoldingAccessExclusive](<https://pg-language-server.com/main/reference/rules/running-statement-while-holding-access-exclusive/index.md>)
+- [transactionNesting](<https://pg-language-server.com/main/reference/rules/transaction-nesting/index.md>)
+- [unknownColumn](<https://pg-language-server.com/main/reference/rules/unknown-column/index.md>)
+- [unknownFunction](<https://pg-language-server.com/main/reference/rules/unknown-function/index.md>)
+- [unknownRelation](<https://pg-language-server.com/main/reference/rules/unknown-relation/index.md>)
+- [unknownSchema](<https://pg-language-server.com/main/reference/rules/unknown-schema/index.md>)
+- [unknownType](<https://pg-language-server.com/main/reference/rules/unknown-type/index.md>)
+- [authRlsInitplan](<https://pg-language-server.com/main/reference/database-rules/auth-rls-initplan/index.md>)
+- [authUsersExposed](<https://pg-language-server.com/main/reference/database-rules/auth-users-exposed/index.md>)
+- [duplicateIndex](<https://pg-language-server.com/main/reference/database-rules/duplicate-index/index.md>)
+- [extensionInPublic](<https://pg-language-server.com/main/reference/database-rules/extension-in-public/index.md>)
+- [extensionVersionsOutdated](<https://pg-language-server.com/main/reference/database-rules/extension-versions-outdated/index.md>)
+- [fkeyToAuthUnique](<https://pg-language-server.com/main/reference/database-rules/fkey-to-auth-unique/index.md>)
+- [foreignTableInApi](<https://pg-language-server.com/main/reference/database-rules/foreign-table-in-api/index.md>)
+- [functionSearchPathMutable](<https://pg-language-server.com/main/reference/database-rules/function-search-path-mutable/index.md>)
+- [insecureQueueExposedInApi](<https://pg-language-server.com/main/reference/database-rules/insecure-queue-exposed-in-api/index.md>)
+- [materializedViewInApi](<https://pg-language-server.com/main/reference/database-rules/materialized-view-in-api/index.md>)
+- [multiplePermissivePolicies](<https://pg-language-server.com/main/reference/database-rules/multiple-permissive-policies/index.md>)
+- [noPrimaryKey](<https://pg-language-server.com/main/reference/database-rules/no-primary-key/index.md>)
+- [policyExistsRlsDisabled](<https://pg-language-server.com/main/reference/database-rules/policy-exists-rls-disabled/index.md>)
+- [rlsDisabledInPublic](<https://pg-language-server.com/main/reference/database-rules/rls-disabled-in-public/index.md>)
+- [rlsEnabledNoPolicy](<https://pg-language-server.com/main/reference/database-rules/rls-enabled-no-policy/index.md>)
+- [rlsPolicyAlwaysTrue](<https://pg-language-server.com/main/reference/database-rules/rls-policy-always-true/index.md>)
+- [rlsReferencesUserMetadata](<https://pg-language-server.com/main/reference/database-rules/rls-references-user-metadata/index.md>)
+- [securityDefinerView](<https://pg-language-server.com/main/reference/database-rules/security-definer-view/index.md>)
+- [sensitiveColumnsExposed](<https://pg-language-server.com/main/reference/database-rules/sensitive-columns-exposed/index.md>)
+- [tableBloat](<https://pg-language-server.com/main/reference/database-rules/table-bloat/index.md>)
+- [unindexedForeignKeys](<https://pg-language-server.com/main/reference/database-rules/unindexed-foreign-keys/index.md>)
+- [unsupportedRegTypes](<https://pg-language-server.com/main/reference/database-rules/unsupported-reg-types/index.md>)
+- [unusedIndex](<https://pg-language-server.com/main/reference/database-rules/unused-index/index.md>)
