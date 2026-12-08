@@ -79,28 +79,37 @@ impl Splitter<'_> {
     /// the end of the statement:
     /// https://github.com/postgres/postgres/blob/REL_18_6/src/fe_utils/psqlscan.l#L1080
     ///
-    /// The statements of a `BEGIN ATOMIC` body hold no blocks, and neither does an expression, so
-    /// a `begin` there is a column name, as `begin` is an unreserved keyword. Each of its
-    /// statements ends with a `;`, so outside a `CASE` its `END` follows a `;` or `ATOMIC`: after
+    /// A statement of a `BEGIN ATOMIC` body can be a function with a body of its own, which opens
+    /// another level. An expression holds no body, so the `CASE`s are the innermost levels, and a
+    /// `begin` in one is a column name, as `begin` is an unreserved keyword. Each statement of a
+    /// body ends with a `;`, so outside a `CASE` its `END` follows a `;` or `ATOMIC`: after
     /// anything else, `end` is a column label without `AS`, e.g. `SELECT t end;`.
     /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8859
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8874
     /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17259
     ///
-    /// The depth is a counter, so nesting costs neither stack nor memory, and every iteration
+    /// The depths are counters, so nesting costs neither stack nor memory, and every iteration
     /// moves by one token.
     fn block(&mut self) -> SplitterResult {
         let atomic = self.current() == SyntaxKind::BEGIN_KW;
         self.advance()?;
 
-        let mut depth: usize = 1;
+        let (mut atomic_depth, mut case_depth): (usize, usize) =
+            if atomic { (1, 0) } else { (0, 1) };
 
         loop {
             match self.current() {
-                SyntaxKind::CASE_KW if self.opens_case() => depth += 1,
+                SyntaxKind::CASE_KW if self.opens_case() => case_depth += 1,
+                SyntaxKind::BEGIN_KW
+                    if case_depth == 0
+                        && !self.at_label()
+                        && self.look_ahead() == SyntaxKind::ATOMIC_KW =>
+                {
+                    atomic_depth += 1
+                }
                 SyntaxKind::END_KW
                     if !self.at_label()
-                        && (!atomic
-                            || depth > 1
+                        && (case_depth > 0
                             || matches!(
                                 self.look_back(),
                                 Some(SyntaxKind::SEMICOLON | SyntaxKind::ATOMIC_KW)
@@ -113,8 +122,12 @@ impl Splitter<'_> {
                     if atomic {
                         self.eat(SyntaxKind::CASE_KW)?;
                     }
-                    depth -= 1;
-                    if depth == 0 {
+                    if case_depth > 0 {
+                        case_depth -= 1;
+                    } else {
+                        atomic_depth -= 1;
+                    }
+                    if atomic_depth == 0 && case_depth == 0 {
                         break;
                     }
                     continue;
@@ -258,9 +271,15 @@ impl Splitter<'_> {
                         }
                         if !continues {
                             // Noted either way: [`crate::split`] decides with Postgres' parser
-                            // whether it starts a statement after all.
+                            // whether it starts a statement after all. A keyword that needs an
+                            // operand can also be a name that ends a finished statement, like the
+                            // column label `when` in `select d when`.
                             if self.at_operand() {
-                                self.operand_keywords.push(self.current_pos);
+                                if self.after_name_keyword() && self.after_finished_statement() {
+                                    self.unfinished_keywords.push(self.current_pos);
+                                } else {
+                                    self.operand_keywords.push(self.current_pos);
+                                }
                             } else if self.after_unfinished_statement() {
                                 self.unfinished_keywords.push(self.current_pos);
                             } else {

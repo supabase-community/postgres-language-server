@@ -25,7 +25,7 @@ pub use deparse::*;
 pub use error::*;
 pub use fingerprint::*;
 #[cfg(feature = "testing")]
-pub use grammar::LrParser;
+pub use grammar::{LrParser, RuleCoverage, RuleSentence};
 pub use identifier::Identifier;
 pub use iter_mut::*;
 pub use iter_ref::*;
