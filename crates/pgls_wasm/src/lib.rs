@@ -627,6 +627,7 @@ impl Workspace {
         let result = self
             .inner
             .go_to_definition(GoToDefinitionParams {
+                generation: None,
                 project_key: self.project_key,
                 path: PgLSPath::new(PathBuf::from(path)),
                 position: TextSize::from(offset),
@@ -657,6 +658,7 @@ impl Workspace {
         let result = self
             .inner
             .find_references(FindReferencesParams {
+                generation: None,
                 project_key: self.project_key,
                 path: PgLSPath::new(PathBuf::from(path)),
                 position: TextSize::from(offset),
