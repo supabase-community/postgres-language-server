@@ -315,7 +315,7 @@ jobs:
     name: Build Release
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
     steps:
       - name: Checkout PR branch
@@ -452,26 +452,27 @@ jobs:
       # A failure on one platform or major doesn't cancel the others, so it shows where it fails.
       fail-fast: false
       # `os` names the job, and branch protection requires "Test (ubuntu-22.04)", "Test (windows-2022)" and
-      # "Test (macos-15)" by name; `runner` is where it runs.
+      # "Test (macos-15)" by name; `runner` is where it runs. Blacksmith has Windows Server 2025 only. Windows sets
+      # how long the run takes (~7 min), so Linux needs no more than 8 cores to finish before it.
       matrix:
         include:
           - os: windows-2022
-            runner: windows-2022
+            runner: blacksmith-8vcpu-windows-2025
             postgres: 15
           - os: ubuntu-22.04
-            runner: blacksmith-16vcpu-ubuntu-2404
+            runner: blacksmith-8vcpu-ubuntu-2404
             postgres: 15
           - os: ubuntu-22.04
-            runner: blacksmith-16vcpu-ubuntu-2404
+            runner: blacksmith-8vcpu-ubuntu-2404
             postgres: 16
           - os: ubuntu-22.04
-            runner: blacksmith-16vcpu-ubuntu-2404
+            runner: blacksmith-8vcpu-ubuntu-2404
             postgres: 17
           - os: ubuntu-22.04
-            runner: blacksmith-16vcpu-ubuntu-2404
+            runner: blacksmith-8vcpu-ubuntu-2404
             postgres: 18
           - os: macos-15
-            runner: macos-15
+            runner: blacksmith-6vcpu-macos-15
             postgres: 15
     steps:
       - name: Checkout PR branch
@@ -486,7 +487,7 @@ jobs:
           cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      # Blacksmith's sticky disks are Linux only. The other platforms keep Swatinem's cache.
+      # Blacksmith's sticky disks are Linux only. The other platforms keep Swatinem's cache, in Blacksmith's cache.
       - name: Cache Rust build
         if: runner.os == 'Linux'
         uses: ./.github/actions/cargo-cache
@@ -498,7 +499,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: test-${{ runner.os }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.head_ref == 'ci/blacksmith' }} # TEMPORARY: ci/blacksmith saves while it's measured
 
       - name: Setup Postgres
         uses: ./.github/actions/setup-postgres
