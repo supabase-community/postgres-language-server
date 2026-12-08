@@ -6,6 +6,12 @@ use pgls_text_size::TextRange;
 
 use crate::protobuf::Token;
 
+mod coverage;
+mod sentences;
+
+pub use coverage::RuleCoverage;
+pub use sentences::RuleSentence;
+
 mod tables {
     include!(concat!(env!("OUT_DIR"), "/grammar_tables.rs"));
 }
@@ -133,7 +139,13 @@ impl LrParser {
     /// Shifts `token`, a token of the text rather than its end. Returns `false` and leaves the
     /// parser as it was if `token` is a syntax error here.
     pub fn push(&mut self, token: Token) -> bool {
-        let Step::Shift { kept, pushed } = self.step(token) else {
+        self.push_reducing(token, |_| {})
+    }
+
+    /// [`LrParser::push`], calling `reduced` with each rule it reduces before the shift, also
+    /// when `token` turns out to be a syntax error.
+    fn push_reducing(&mut self, token: Token, reduced: impl FnMut(usize)) -> bool {
+        let Step::Shift { kept, pushed } = self.step_reducing(token, reduced) else {
             return false;
         };
         self.states.truncate(kept);
@@ -149,14 +161,25 @@ impl LrParser {
     /// Whether the text can end here: the tokens so far are complete statements. This rather than
     /// whether a `;` can come next, which it also can inside a `BEGIN ATOMIC` body.
     pub fn can_end(&self) -> bool {
-        matches!(self.step(Token::Nul), Step::Accept)
+        self.can_end_reducing(|_| {})
+    }
+
+    /// [`LrParser::can_end`], calling `reduced` with each rule the end of the text reduces.
+    fn can_end_reducing(&self, reduced: impl FnMut(usize)) -> bool {
+        matches!(self.step_reducing(Token::Nul, reduced), Step::Accept)
     }
 
     /// What `token` does to the stack, the reductions before its shift included, without
     /// changing it.
+    fn step(&self, token: Token) -> Step {
+        self.step_reducing(token, |_| {})
+    }
+
+    /// [`LrParser::step`], calling `reduced` with the number of each rule it reduces, in order,
+    /// also when `token` turns out to be a syntax error after them.
     ///
     /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y
-    fn step(&self, token: Token) -> Step {
+    fn step_reducing(&self, token: Token, mut reduced: impl FnMut(usize)) -> Step {
         let symbol = Self::symbol(token);
         let mut kept = self.states.len();
         let mut pushed: Vec<u16> = Vec::new();
@@ -201,6 +224,7 @@ impl LrParser {
                     if kept + pushed.len() > STATES_MAX {
                         return Step::Error;
                     }
+                    reduced(rule);
                 }
             }
         }
