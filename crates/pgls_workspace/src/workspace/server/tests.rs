@@ -3376,6 +3376,7 @@ async fn completions_offer_the_variables_in_scope_in_a_plpgsql_body(test_db: PgP
         let position = TextSize::new(u32::try_from(at).unwrap());
         let completions = workspace
             .get_completions(crate::features::completions::GetCompletionsParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position,
@@ -3526,6 +3527,7 @@ end $$;\n"
         let start = Instant::now();
         let completions = workspace
             .get_completions(crate::features::completions::GetCompletionsParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position,
