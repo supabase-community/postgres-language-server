@@ -730,6 +730,7 @@ mod tests {
             .unwrap();
         client
             .go_to_definition(GoToDefinitionParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position: TextSize::new(0),
@@ -737,6 +738,7 @@ mod tests {
             .unwrap();
         client
             .find_references(FindReferencesParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position: TextSize::new(0),
