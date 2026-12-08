@@ -30,10 +30,10 @@ const KNOWN_FAILURES: &[(&str, &str)] = &[(
 )];
 
 /// The least share of the sentences, in percent, that Postgres parses as one statement. About
-/// 99% of the rules' and 93% of the pairs' do, the others being rejected by the precedences or an
-/// action of `gram.y`; fewer means the sentences or their terminals went wrong, and the test
+/// 99.6% of the rules' and 93.7% of the pairs' do, the others being rejected by the precedences or
+/// an action of `gram.y`; fewer means the sentences or their terminals went wrong, and the test
 /// checks little.
-const PARSED_PERCENT_MIN: usize = 90;
+const PARSED_PERCENT_MIN: usize = 93;
 
 #[test]
 fn a_sentence_of_every_rule_round_trips() {
