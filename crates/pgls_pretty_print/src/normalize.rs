@@ -25,7 +25,6 @@ use crate::nodes::clauses::function_options::function_option_order;
 pub fn normalize_ast(node: &mut NodeEnum) {
     clear_location(node);
     normalize_bool_expr_associativity(node);
-    normalize_foreign_table_partbound(node);
     normalize_function_options(node);
 }
 
@@ -488,35 +487,6 @@ fn clear_location(node: &mut NodeEnum) {
             }
             _ => {}
         });
-    }
-}
-
-/// Normalize CreateForeignTableStmt partbound.
-///
-/// When partbound is None but inh_relations is non-empty, set a default partition bound.
-/// Also clear table_elts for partitions since they inherit from parent.
-fn normalize_foreign_table_partbound(node: &mut NodeEnum) {
-    if let NodeEnum::CreateForeignTableStmt(stmt) = node
-        && let Some(ref mut base) = stmt.base_stmt
-    {
-        // If we have partition inheritance
-        if !base.inh_relations.is_empty() {
-            // Add a default partbound if missing
-            if base.partbound.is_none() {
-                base.partbound = Some(pgls_query::protobuf::PartitionBoundSpec {
-                    strategy: String::new(),
-                    is_default: true,
-                    modulus: 0,
-                    remainder: 0,
-                    listdatums: vec![],
-                    lowerdatums: vec![],
-                    upperdatums: vec![],
-                    location: 0,
-                });
-            }
-            // Clear table_elts since partition columns come from parent
-            base.table_elts.clear();
-        }
     }
 }
 
