@@ -2086,7 +2086,7 @@ impl Workspace for WorkspaceServer {
         params: GoToDefinitionParams,
     ) -> Result<GoToDefinitionResult, WorkspaceError> {
         let snapshot = self.snapshot(params.project_key, &params.path);
-        let document = snapshot.document()?;
+        let document = snapshot.document(params.generation)?;
         let doc: &Document = document;
 
         let settings = snapshot
@@ -2133,7 +2133,7 @@ impl Workspace for WorkspaceServer {
         params: FindReferencesParams,
     ) -> Result<FindReferencesResult, WorkspaceError> {
         let snapshot = self.snapshot(params.project_key, &params.path);
-        let document = snapshot.document()?;
+        let document = snapshot.document(params.generation)?;
         let doc: &Document = document;
 
         let settings = snapshot

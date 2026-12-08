@@ -9290,6 +9290,7 @@ impl NavigationFile {
         let result = self
             .workspace
             .go_to_definition(GoToDefinitionParams {
+                generation: None,
                 project_key: self.project_key,
                 path: self.path.clone(),
                 position,
@@ -9302,6 +9303,7 @@ impl NavigationFile {
         let result = self
             .workspace
             .find_references(FindReferencesParams {
+                generation: None,
                 project_key: self.project_key,
                 path: self.path.clone(),
                 position,
