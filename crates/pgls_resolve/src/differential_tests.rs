@@ -12,8 +12,9 @@
 //! as statements of the file on top of the snapshot.
 //!
 //! Besides the hand-written cases, [`Calls`] generates a call of every operator and function of
-//! `pg_catalog` per kind of argument, also without the arguments with defaults and by name, and
-//! Postgres decides whether it accepts it. The rejections we don't report are only counted.
+//! `pg_catalog` per kind of argument, also without the arguments with defaults, by name and with
+//! `VARIADIC`, and Postgres decides whether it accepts it. The rejections we don't report are
+//! only counted.
 
 use std::sync::Arc;
 
@@ -1044,6 +1045,8 @@ struct Calls<'a> {
     multiranges: [i64; 2],
     /// The types an `Other` argument takes, in turn.
     others: Vec<i64>,
+    /// `anyarray`, which a `VARIADIC` argument of a `VARIADIC "any"` parameter takes.
+    any_array: i64,
 }
 
 /// The type of an argument a call passes.
@@ -1094,50 +1097,114 @@ struct Signature {
     name: String,
     /// The kind of an operator, `None` for a function.
     kind: Option<OperatorKind>,
-    /// The argument types.
+    /// The argument types, with the element type for a variadic parameter.
     arguments: Vec<i64>,
-    /// The parameter names of a function that isn't variadic, empty for an unnamed one.
+    /// The parameter names of a function, empty for an unnamed one.
     names: Vec<String>,
     /// The number of trailing arguments with defaults.
     defaults: usize,
+    /// The type of the variadic parameter of a variadic function, `anyarray` for `"any"`, which
+    /// a call passes with `VARIADIC`.
+    variadic: Option<i64>,
+}
+
+/// How a call passes the arguments of a [`Signature`].
+struct Shape {
+    /// How many parameters, from the first on, it passes by position.
+    positional: usize,
+    /// The parameters it passes by name after them, in this order.
+    named: Vec<usize>,
+    /// Whether it marks the last argument `VARIADIC`, passing the variadic array itself.
+    variadic: bool,
+}
+
+impl Shape {
+    /// The parameters the call passes, in its order.
+    fn parameters(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.positional).chain(self.named.iter().copied())
+    }
 }
 
 impl Signature {
-    /// How the calls pass the arguments: how many, and from which position on by name. All of
-    /// them by position; without the ones with defaults; and each of those by name from the last
-    /// unnamed parameter on, if that leaves any.
-    fn shapes(&self) -> Vec<(usize, usize)> {
-        let mut counts = vec![self.arguments.len()];
+    /// How the calls pass the arguments. All of them by position; without the ones with
+    /// defaults; and each of those by name from the last unnamed parameter on, in reverse order,
+    /// if that leaves any. With two defaults or more, the last parameter by name, leaving out
+    /// the defaults before it. For a variadic function, the array with `VARIADIC`, by position
+    /// and by name: without it, Postgres matches no variadic function by name.
+    fn shapes(&self) -> Vec<Shape> {
+        let all = self.arguments.len();
+        let required = all.saturating_sub(self.defaults);
+        let named = |i: usize| self.names.get(i).is_some_and(|name| !name.is_empty());
+        let by_name = |i: usize| self.variadic.is_none() && named(i);
+        let mut counts = vec![all];
         if self.defaults > 0 {
-            counts.push(self.arguments.len().saturating_sub(self.defaults));
+            counts.push(required);
         }
         let mut shapes = Vec::new();
         for passed in counts {
-            shapes.push((passed, passed));
+            shapes.push(Shape {
+                positional: passed,
+                named: Vec::new(),
+                variadic: false,
+            });
             let named_from = (0..passed)
                 .rev()
-                .find(|&i| self.names.get(i).is_none_or(|name| name.is_empty()))
+                .find(|&i| !by_name(i))
                 .map_or(0, |i| i + 1);
             if named_from < passed {
-                shapes.push((passed, named_from));
+                shapes.push(Shape {
+                    positional: named_from,
+                    named: (named_from..passed).rev().collect(),
+                    variadic: false,
+                });
+            }
+        }
+        if let Some(last) = all.checked_sub(1) {
+            if self.defaults >= 2 && by_name(last) {
+                shapes.push(Shape {
+                    positional: required,
+                    named: vec![last],
+                    variadic: false,
+                });
+            }
+            if self.variadic.is_some() {
+                shapes.push(Shape {
+                    positional: all,
+                    named: Vec::new(),
+                    variadic: true,
+                });
+                if named(last) {
+                    shapes.push(Shape {
+                        positional: last,
+                        named: vec![last],
+                        variadic: true,
+                    });
+                }
             }
         }
         shapes
     }
 
-    /// The call with the `passed` arguments, by name from `named_from` on, in reverse order.
-    fn call(&self, passed: &[String], named_from: usize) -> String {
-        match (self.kind, passed) {
+    /// The call passing `values` as `shape` says.
+    fn call(&self, shape: &Shape, values: &[String]) -> String {
+        match (self.kind, values) {
             (Some(OperatorKind::Prefix), [right]) => format!("{} {right}", self.name),
             (Some(OperatorKind::Infix), [left, right]) => format!("{left} {} {right}", self.name),
             _ => {
-                let (positional, named) = passed.split_at(named_from.min(passed.len()));
-                let named = named
-                    .iter()
-                    .zip(self.names.get(named_from..).unwrap_or_default())
-                    .rev()
-                    .map(|(value, name)| format!("\"{name}\" => {value}"));
-                let arguments: Vec<String> = positional.iter().cloned().chain(named).collect();
+                let mut arguments: Vec<String> = shape
+                    .parameters()
+                    .zip(values)
+                    .enumerate()
+                    .map(|(i, (parameter, value))| match self.names.get(parameter) {
+                        Some(name) if i >= shape.positional => format!("\"{name}\" => {value}"),
+                        _ => value.clone(),
+                    })
+                    .collect();
+                if shape.variadic
+                    && let Some(last) = arguments.last_mut()
+                {
+                    last.insert_str(0, "variadic ");
+                }
                 format!("{}({})", self.name, arguments.join(", "))
             }
         }
@@ -1191,6 +1258,7 @@ impl<'a> Calls<'a> {
             ]
             .map(oid)
             .to_vec(),
+            any_array: oid("anyarray"),
             types,
         }
     }
@@ -1296,6 +1364,7 @@ impl<'a> Calls<'a> {
                 arguments,
                 names: Vec::new(),
                 defaults: 0,
+                variadic: None,
             });
         }
         let mut functions: Vec<&Function> = self
@@ -1316,15 +1385,24 @@ impl<'a> Calls<'a> {
                     }
                 })
                 .collect();
-            // A variadic argument passes its element type, which its name can't.
-            let names = if function.variadic_type_id == 0 {
-                function
-                    .call_arguments()
-                    .map(|arg| arg.name.clone())
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let names = function
+                .call_arguments()
+                .map(|arg| arg.name.clone())
+                .collect();
+            let variadic = function
+                .call_arguments()
+                .find(|arg| arg.mode() == Some(FunctionArgumentMode::Variadic))
+                .map(|arg| {
+                    if self
+                        .types
+                        .get(&arg.type_id)
+                        .is_some_and(|ty| ty.name == "any")
+                    {
+                        self.any_array
+                    } else {
+                        arg.type_id
+                    }
+                });
             let name = if function
                 .name
                 .bytes()
@@ -1340,6 +1418,7 @@ impl<'a> Calls<'a> {
                 arguments,
                 names,
                 defaults: usize::try_from(function.input_defaults).unwrap_or(0),
+                variadic,
             });
         }
 
@@ -1354,22 +1433,32 @@ impl<'a> Calls<'a> {
             else {
                 continue;
             };
-            for (passed, named_from) in signature.shapes() {
+            for shape in signature.shapes() {
+                let parameters: Vec<usize> = shape.parameters().collect();
+                let Some(types): Option<Vec<Concrete>> = parameters
+                    .iter()
+                    .map(|&position| match signature.variadic {
+                        Some(array) if shape.variadic && position + 1 == arguments.len() => {
+                            self.concrete(array, position)
+                        }
+                        _ => arguments.get(position).copied(),
+                    })
+                    .collect()
+                else {
+                    continue;
+                };
                 for call in 0..Argument::ALL.len() {
-                    let values: Vec<String> = arguments[..passed]
+                    let values: Vec<String> = parameters
                         .iter()
-                        .enumerate()
+                        .zip(&types)
                         .map(|(position, ty)| {
                             let how = Argument::ALL[(call + position) % Argument::ALL.len()];
                             self.argument(*ty, how, index + call)
                         })
                         .collect();
-                    statements.push(format!(
-                        "select {} from t",
-                        signature.call(&values, named_from)
-                    ));
+                    statements.push(format!("select {} from t", signature.call(&shape, &values)));
                     // A call without arguments is the same whatever the kind.
-                    if passed == 0 {
+                    if parameters.is_empty() {
                         break;
                     }
                 }
