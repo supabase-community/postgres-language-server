@@ -15,7 +15,7 @@ use tower_lsp_server::ls_types::{
 use tracing::warn;
 
 /// The completions at the position of `params`, `None` if the database can't be reached.
-#[tracing::instrument(level = "debug", skip(session, doc), err)]
+#[tracing::instrument(level = "debug", skip(session, doc))]
 pub(crate) fn pull_completions(
     session: &Session,
     doc: &Document,
