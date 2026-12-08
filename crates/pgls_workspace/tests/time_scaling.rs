@@ -154,6 +154,7 @@ impl EditedFile {
         self.pull_diagnostics();
         self.workspace
             .pull_semantic_tokens(PullSemanticTokensParams {
+                generation: None,
                 project_key: self.project_key,
                 path: self.path.clone(),
                 range: None,
