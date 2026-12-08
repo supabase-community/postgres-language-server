@@ -917,14 +917,22 @@ create function g() returns void language plpgsql as 'begin perform ''x'' || mis
     /// Linting a PL/pgSQL function costs O(statements and expressions of its body): each is
     /// resolved once with the names in scope at it, and its scope costs a copy of the function's
     /// parameters. The rules over whole functions read the statements that the walk parsed, and
-    /// don't parse them again. 4,000 functions with four statements and expressions each, with
-    /// every rule and typechecking on. In a release build, 20,000 such functions (100,000
-    /// statements) take 5.3 s.
+    /// don't parse them again. Functions with four statements and expressions each, with every
+    /// rule and typechecking on: 4,000 of them take less than 8 times as long as 1,000, which
+    /// holds on any machine, where a quadratic cost would take 16 times as long. In a release
+    /// build, 20,000 such functions (100,000 statements) take 5.3 s.
     #[test]
     fn plpgsql_bodies_are_linted_in_linear_time() {
+        let few = lint_plpgsql_functions(1_000);
+        let many = lint_plpgsql_functions(4_000);
+        assert!(many < few * 8, "1,000 functions: {few:?}, 4,000: {many:?}");
+    }
+
+    /// Lints `functions` PL/pgSQL functions, checks what is reported and returns how long the
+    /// analyser took, without parsing them and loading the catalog.
+    fn lint_plpgsql_functions(functions: usize) -> std::time::Duration {
         use pgls_text_size::TextSize;
 
-        let functions = 4_000;
         let function = |i: usize| {
             format!(
                 "create function f{i}(a int4) returns int4 language plpgsql as $$
@@ -958,10 +966,11 @@ end $$;\n"
             options: &options,
             filter: AnalysisFilter::default(),
         });
+        let catalog_base = Some(regress_catalog());
         let started = std::time::Instant::now();
         let result = analyser.analyse(crate::AnalyserParams {
             stmts,
-            catalog_base: Some(regress_catalog()),
+            catalog_base,
             search_path: vec!["public".into()],
             typecheck: true,
             ..Default::default()
@@ -985,7 +994,7 @@ end $$;\n"
             })
             .count();
         assert_eq!(in_bodies, 0, "{:?}", result.diagnostics.first());
-        assert!(elapsed < std::time::Duration::from_secs(60), "{elapsed:?}");
+        elapsed
     }
 
     /// Top-level statements and the statements of a SQL function body between them are found by
