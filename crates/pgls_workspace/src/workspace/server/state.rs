@@ -324,16 +324,21 @@ impl WorkspaceState {
     fn drop_unused_connections(&mut self, effects: &mut Vec<Effect>) {
         #[cfg(feature = "db")]
         {
-            let used: std::collections::HashSet<ConnectionKey> = self
-                .settings
-                .every_settings()
-                .filter(|settings| settings.db.enable_connection)
-                .map(|settings| ConnectionKey::from(&settings.db))
-                .collect();
+            let used = self.used_connections();
             self.catalogs.retain(|key| used.contains(key), effects);
         }
         #[cfg(not(feature = "db"))]
         let _ = effects;
+    }
+
+    /// The connections that some settings use.
+    #[cfg(feature = "db")]
+    fn used_connections(&self) -> std::collections::HashSet<ConnectionKey> {
+        self.settings
+            .every_settings()
+            .filter(|settings| settings.db.enable_connection)
+            .map(|settings| ConnectionKey::from(&settings.db))
+            .collect()
     }
 
     /// The settings as they are now. A read keeps them while later changes copy them.
@@ -586,6 +591,75 @@ impl WorkspaceState {
         // A read that still works with the previous settings keeps its copy, and stops since it
         // is outdated.
         Some(Arc::make_mut(doc).set_settings(settings, &mut self.generations))
+    }
+}
+
+/// The invariants of the core that hold whatever the shell does, which the explorer of the core
+/// (`explore.rs`) and the simulations of the language server check after their steps. What they
+/// check beyond these depends on what they model of the shell.
+#[cfg(all(any(test, feature = "testing"), feature = "db"))]
+impl WorkspaceState {
+    /// W1: no open document has older settings than it had. `had` is the newest settings
+    /// version that each path had, which this updates.
+    pub(super) fn check_settings_only_get_newer(&self, had: &mut HashMap<PgLSPath, u64>) {
+        for (path, doc) in &self.documents {
+            let version = doc.settings_version();
+            let newest = had.entry(path.clone()).or_insert(version);
+            assert!(
+                *newest <= version,
+                "W1: the document {} got older settings than it had",
+                path.as_path().display()
+            );
+            *newest = version;
+        }
+    }
+
+    /// W3: the catalog that the core keeps of a connection is one that `is_current` accepts: the
+    /// load started after the last schema change or invalidation that the core learned of.
+    pub(super) fn check_catalogs(
+        &self,
+        is_current: impl Fn(&ConnectionKey, &Arc<Snapshot>) -> bool,
+    ) {
+        for (key, catalog) in self.catalogs.connections() {
+            if let Some(catalog) = catalog {
+                assert!(
+                    is_current(key, catalog),
+                    "W3: the core keeps a catalog of {} loaded before a schema change",
+                    key.database
+                );
+            }
+        }
+    }
+
+    /// W5, once no request has anything left to do: no load is stuck in `Loading`, the core keeps
+    /// no connection that no settings use, and the connections whose `pools` the shell holds are
+    /// kept, with a deadline that drops them.
+    pub(super) fn check_quiescent(&self, pools: &[ConnectionKey]) {
+        let used = self.used_connections();
+        for (key, _) in self.catalogs.connections() {
+            assert_eq!(
+                self.catalogs.loading(key),
+                None,
+                "W5: the load of the catalog of {} is stuck",
+                key.database
+            );
+            assert!(
+                used.contains(key),
+                "W5: the core keeps the connection to {}, which no settings use",
+                key.database
+            );
+        }
+        for key in pools {
+            assert!(
+                self.catalogs.connections().any(|(kept, _)| kept == key),
+                "W5: pools of the connection to {}, which the core doesn't keep",
+                key.database
+            );
+        }
+        assert!(
+            pools.is_empty() || self.next_deadline().is_some(),
+            "W5: pools without a deadline"
+        );
     }
 }
 
