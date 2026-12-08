@@ -2,11 +2,14 @@
 //! plain data that one task owns and changes one event at a time ([`SessionState::step`]).
 //!
 //! A step decides everything about an event at once: whether a run's diagnostics are current,
-//! what the client gets next, and how the workspace's documents change. The workspace writes are
-//! applied in the same step, so the workspace has a file exactly while its document is open here,
-//! and a run whose document changed or closed since it started is never published. The publishes
-//! leave in the order the steps decided on, one at a time, and a document has at most one
-//! waiting: a newer one replaces it.
+//! what the client gets next, and how the workspace's documents change. The step writes the
+//! workspace itself, so the workspace has a file exactly while its document is open here, and
+//! keeps the generation that the workspace gave the text: a document's state and the workspace's
+//! content are the same one, and a run whose document changed or closed since it started is
+//! never published. Nothing else writes the file of an open document: the `pgls/*` requests that
+//! write files are refused for one ([`SessionState::has_open`]). The publishes leave in the order
+//! the steps decided on, one at a time, and a document has at most one waiting: a newer one
+//! replaces it.
 //!
 //! The task that owns the state does the effects of a step (`Session::run_core`); the simulation
 //! tests do them in an order of their choosing. The state reads no clock: each step gets the time
@@ -14,6 +17,7 @@
 //! [`Event::Timer`].
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,7 +26,9 @@ use pgls_fs::PgLSPath;
 use pgls_line_index::{LineIndex, PositionEncoding};
 use pgls_workspace::Workspace;
 use pgls_workspace::WorkspaceError;
-use pgls_workspace::features::diagnostics::{DatabaseChecks, PullFileDiagnosticsParams};
+use pgls_workspace::features::diagnostics::{
+    CheckDatabaseConnectionResult, DatabaseChecks, PullFileDiagnosticsParams,
+};
 use pgls_workspace::workspace::{ChangeFileParams, CloseFileParams, OpenFileParams, ProjectKey};
 use rustc_hash::FxHashMap;
 use tower_lsp_server::ls_types::{self as lsp, Uri};
@@ -31,6 +37,20 @@ use tracing::{debug, error};
 use crate::documents::Document;
 use crate::session::{DebounceDurations, document_path};
 use crate::utils;
+
+/// The most probes of a document in a row after a backoff that find its database unreachable, see
+/// [`Slot::retry`]. The workspace's backoffs start at 5 seconds and double up to a minute, so the
+/// retries cover about five minutes (5 + 10 + 20 + 40 + 4 × 60 seconds). The workspace backs off
+/// each database, so the probes of the documents of one database make one connection attempt per
+/// backoff together. A database that stays down longer is checked again on the next edit, save,
+/// settings reload or request, as without the retries.
+const PROBE_RETRIES_MAX: u32 = 8;
+
+/// The most documents whose probe waits for the one in flight, see [`SessionState::waiting`]. A
+/// probe answers at once unless its connection times out, so the queue holds about the documents
+/// that published while one connection attempt was in flight. Beyond that the oldest is dropped,
+/// and its document is checked again on its next run.
+const PROBES_WAITING_MAX: usize = 256;
 
 /// See the module documentation.
 #[derive(Clone)]
@@ -42,16 +62,20 @@ pub(crate) struct SessionState {
     free: Vec<u32>,
     /// The index of each document in `slots`.
     by_uri: FxHashMap<Uri, u32>,
-    /// The generation of the next state of a document, see [`Document::generation`].
-    next_generation: u64,
     /// The number of the next diagnostics run.
     next_run: u64,
     /// The documents with a publish waiting, oldest first, each once.
     outbox: VecDeque<u32>,
     /// Whether a publish is on its way to the client, see [`Event::Sent`].
     sending: bool,
-    /// The check whether the database is reachable, see [`Effect::Probe`].
-    probe: Probe,
+    /// The document whose database the probe in flight checks, see [`Effect::Probe`]. One probe
+    /// is in flight at a time.
+    probing: Option<Uri>,
+    /// The documents whose database is probed after the probe in flight, oldest first, each once,
+    /// at most [`PROBES_WAITING_MAX`]. Each document keeps its own, since the documents of a burst
+    /// of publishes can belong to projects with other databases: one that replaced another's
+    /// could find its own database and leave the other's document stale.
+    waiting: VecDeque<Uri>,
     /// Whether diagnostics, inlay hints or semantic tokens were computed while the database was
     /// unreachable, so without it. Once a probe finds it reachable, every document is checked
     /// again (#1371).
@@ -74,22 +98,24 @@ struct Slot {
     /// The version and diagnostics the client gets next for the document, no version and none
     /// for the clear of a close. It is in the outbox exactly when it is `Some`.
     pending: Option<(Option<i32>, Vec<lsp::Diagnostic>)>,
-}
-
-/// At most one probe is in flight, and one more waits for it: a burst of publishes probes twice.
-#[derive(Clone, Hash)]
-enum Probe {
-    Idle,
-    InFlight,
-    /// The probe in flight is answered, then the database of this document is probed again.
-    Wanted(Uri),
+    /// When the database of the document is probed again, after a probe of it found it
+    /// unreachable: once the workspace's backoff of the database ends, so that a document checked
+    /// without it is checked again when it is back, also if nothing else happens until then. Only
+    /// while the document is open and something was checked without the database since the last
+    /// refresh: a close or a refresh (after every settings reload) drops it, and a probe of the
+    /// document that finds the database ends it. A workspace that doesn't say when it retries
+    /// (`retry_after_ms`) gets no retry, as before.
+    retry: Option<Duration>,
+    /// The probes of `retry` in a row, at most [`PROBE_RETRIES_MAX`]. Any other probe of the
+    /// document, e.g. after a run, starts the count again.
+    retries: u32,
 }
 
 #[derive(Clone, Copy)]
 struct Run {
     id: u64,
     /// The generation of the document that the run analyses.
-    generation: u64,
+    generation: Option<u64>,
 }
 
 /// What happens to the session, in the order the task handles it.
@@ -117,9 +143,11 @@ pub(crate) enum Event {
     /// was invalidated or a statement was executed.
     Refresh,
     /// The run `run` of [`Effect::Analyse`] finished, with the diagnostics it found, or none if
-    /// it failed or its document changed meanwhile. The step converts them with the line index
-    /// of the document once it knows that the run analysed its current text: a document closed
-    /// and opened again can have the version of the run, but another text.
+    /// it failed or a change stopped it. The step converts them with the line index of the
+    /// document once it knows that the document's generation is still the run's: only the steps
+    /// change the workspace's text of an open document, each with a new generation, so the run
+    /// read the text of that line index. A document closed and opened again can have the version
+    /// of the run, but another text.
     Analysed {
         slot: u32,
         run: u64,
@@ -127,9 +155,11 @@ pub(crate) enum Event {
     },
     /// The publish of the last [`Effect::Send`] was written to the client.
     Sent,
-    /// The [`Effect::Probe`] in flight found the database reachable or not.
+    /// The [`Effect::Probe`] in flight found the database reachable or not, and if not, in how
+    /// long the workspace tries it again.
     Probed {
         reachable: bool,
+        retry_after: Option<Duration>,
     },
     /// A request of `uri` found the database unreachable, and answered without it.
     AnsweredWithoutDatabase {
@@ -137,10 +167,26 @@ pub(crate) enum Event {
     },
 }
 
+impl Event {
+    /// The [`Event::Probed`] of what the check of the connection of a probe returned. A check
+    /// that failed finds the database unreachable, and so does a workspace that doesn't say when
+    /// it retries (`retry_after_ms`), without a time to probe again.
+    pub(crate) fn probed(checked: Result<CheckDatabaseConnectionResult, WorkspaceError>) -> Self {
+        match checked {
+            Ok(connection) => Event::Probed {
+                reachable: connection.errors.is_empty(),
+                retry_after: connection.retry_after_ms.map(Duration::from_millis),
+            },
+            Err(_) => Event::Probed {
+                reachable: false,
+                retry_after: None,
+            },
+        }
+    }
+}
+
 /// What a step asks the task to do.
 pub(crate) enum Effect {
-    /// A change of the workspace's documents, which the task applies before the next step.
-    Write(Write),
     /// Runs the diagnostics of a document, and sends [`Event::Analysed`] when they are done.
     Analyse(Analyse),
     /// Publishes diagnostics, and sends [`Event::Sent`] when they were written. One is in flight
@@ -157,7 +203,7 @@ pub(crate) enum Effect {
     RefreshEditorFeatures,
 }
 
-/// A change of a document of the workspace.
+/// A change of a document of the workspace, which a step makes through the `write` it gets.
 pub(crate) enum Write {
     Open {
         uri: Uri,
@@ -181,26 +227,34 @@ impl Write {
         }
     }
 
+    /// Writes the workspace, and returns the generation of the text it has now, see
+    /// [`Document::generation`].
     pub(crate) fn apply(
         self,
         workspace: &dyn Workspace,
         project_key: ProjectKey,
-    ) -> Result<(), WorkspaceError> {
+    ) -> Result<Option<u64>, WorkspaceError> {
         let path = PgLSPath::new(document_path(self.uri()));
         match self {
-            Write::Open { version, text, .. } => workspace.open_file(OpenFileParams {
-                project_key,
-                path,
-                version,
-                content: text,
-            }),
-            Write::Change { version, text, .. } => workspace.change_file(ChangeFileParams {
-                project_key,
-                path,
-                version,
-                content: text,
-            }),
-            Write::Close { .. } => workspace.close_file(CloseFileParams { project_key, path }),
+            Write::Open { version, text, .. } => workspace
+                .open_file(OpenFileParams {
+                    project_key,
+                    path,
+                    version,
+                    content: text,
+                })
+                .map(|opened| opened.generation),
+            Write::Change { version, text, .. } => workspace
+                .change_file(ChangeFileParams {
+                    project_key,
+                    path,
+                    version,
+                    content: text,
+                })
+                .map(|changed| changed.generation),
+            Write::Close { .. } => workspace
+                .close_file(CloseFileParams { project_key, path })
+                .map(|()| None),
         }
     }
 }
@@ -211,14 +265,13 @@ pub(crate) struct Analyse {
     pub(crate) slot: u32,
     pub(crate) run: u64,
     pub(crate) uri: Uri,
-    /// The version of the document when the run started.
-    pub(crate) version: i32,
     pub(crate) checks: DatabaseChecks,
 }
 
 impl Analyse {
     /// Analyses the document as `workspace` has it now. Its text is that of the run's start
-    /// unless a step changed the document since, and then the step drops the result.
+    /// unless a step changed the document since, with a new generation, and then the step drops
+    /// the result.
     pub(crate) fn execute(
         &self,
         workspace: &dyn Workspace,
@@ -243,15 +296,10 @@ impl Analyse {
                 return None;
             }
         };
-        // Stopped by a change of the document or of its settings, which keeps the version, or
-        // the `pgls/*_file` requests changed the document behind the session. A stopped pull
-        // has no diagnostics, which doesn't mean that the document has none: the step that
-        // stopped it starts another run, or the refresh after the settings reload does.
-        let outdated = result.stopped
-            || result
-                .version
-                .is_some_and(|version| version != self.version);
-        (!outdated).then_some(result.diagnostics)
+        // Stopped by a change of the document or of its settings. A stopped pull has no
+        // diagnostics, which doesn't mean that the document has none: the step that stopped it
+        // starts another run, or the refresh after the settings reload does.
+        (!result.stopped).then_some(result.diagnostics)
     }
 }
 
@@ -262,25 +310,42 @@ impl SessionState {
             slots: Vec::new(),
             free: Vec::new(),
             by_uri: FxHashMap::default(),
-            next_generation: 0,
             next_run: 0,
             outbox: VecDeque::new(),
             sending: false,
-            probe: Probe::Idle,
+            probing: None,
+            waiting: VecDeque::new(),
             checked_without_database: false,
             debounce,
             encoding,
         }
     }
 
-    /// Handles `event` at `now`, the time since the session started, and appends what the task
-    /// has to do to `effects`, in order. O(1), except for building the line index of a text,
-    /// converting the diagnostics of a run, and [`Event::Refresh`] and [`Event::Timer`], which
-    /// are O(documents).
-    pub(crate) fn step(&mut self, now: Duration, event: Event, effects: &mut Vec<Effect>) {
+    /// Handles `event` at `now`, the time since the session started, makes its changes of the
+    /// workspace's documents with `write`, which returns the generation of the text the
+    /// workspace has after it, and appends what the task has to do to `effects`, in order. O(1),
+    /// except for building the line index of a text, the writes, converting the diagnostics of a
+    /// run, and [`Event::Refresh`] and [`Event::Timer`], which are O(documents).
+    pub(crate) fn step(
+        &mut self,
+        now: Duration,
+        event: Event,
+        mut write: impl FnMut(Write) -> Option<u64>,
+        effects: &mut Vec<Effect>,
+    ) {
         match event {
             Event::DidOpen { uri, version, text } => {
-                let doc = self.next_document(version, &text);
+                let line_index = Arc::new(LineIndex::new(&text));
+                let generation = write(Write::Open {
+                    uri: uri.clone(),
+                    version,
+                    text,
+                });
+                let doc = Document {
+                    generation,
+                    version,
+                    line_index,
+                };
                 let slot = self.slot_of(&uri, &doc);
                 let Some(s) = self.slots.get_mut(slot as usize) else {
                     return;
@@ -290,7 +355,6 @@ impl SessionState {
                 s.wanted = None;
                 // A clear that an earlier close left waiting stays: the run below replaces it,
                 // or, if the run fails, it clears the diagnostics of the closed document.
-                effects.push(Effect::Write(Write::Open { uri, version, text }));
                 self.start(slot, DatabaseChecks::Run, effects);
             }
             Event::DidChange { uri, version, text } => {
@@ -298,7 +362,17 @@ impl SessionState {
                     debug!("ignoring a change of {}, which isn't open", uri.as_str());
                     return;
                 };
-                let doc = self.next_document(version, &text);
+                let line_index = Arc::new(LineIndex::new(&text));
+                let generation = write(Write::Change {
+                    uri: uri.clone(),
+                    version,
+                    text,
+                });
+                let doc = Document {
+                    generation,
+                    version,
+                    line_index,
+                };
                 let at = now + self.debounce.diagnostics;
                 let Some(s) = self.slots.get_mut(slot as usize) else {
                     return;
@@ -312,7 +386,6 @@ impl SessionState {
                     _ => DatabaseChecks::Reuse,
                 };
                 s.wanted = Some((checks, at));
-                effects.push(Effect::Write(Write::Change { uri, version, text }));
             }
             Event::DidSave { uri } => {
                 let Some(slot) = self.open_slot(&uri) else {
@@ -331,11 +404,24 @@ impl SessionState {
                 if let Some(s) = self.slots.get_mut(slot as usize) {
                     s.open = false;
                     s.wanted = None;
+                    s.retry = None;
+                    s.retries = 0;
                 }
-                effects.push(Effect::Write(Write::Close { uri }));
+                self.waiting.retain(|waiting| *waiting != uri);
+                write(Write::Close { uri });
                 self.publish(slot, (None, Vec::new()), effects);
             }
             Event::Timer => {
+                for slot in 0..self.slots.len() {
+                    let retried = self.slots.get_mut(slot).and_then(|s| {
+                        s.retry.take_if(|at| *at <= now)?;
+                        s.retries += 1;
+                        Some(s.uri.clone())
+                    });
+                    if let Some(uri) = retried.filter(|_| self.checked_without_database) {
+                        self.probe(uri, effects);
+                    }
+                }
                 for slot in 0..self.slots.len() {
                     let due = self
                         .slots
@@ -349,6 +435,9 @@ impl SessionState {
             Event::Refresh => {
                 // A run that still finds the database unreachable is probed after it publishes.
                 self.checked_without_database = false;
+                for s in &mut self.slots {
+                    s.retry = None;
+                }
                 self.refresh(effects);
             }
             Event::Analysed {
@@ -398,39 +487,72 @@ impl SessionState {
                 // A run skips the checks against a database it can't reach, and only an edit, a
                 // save or a refresh would run them again. A failed connection is backed off, so
                 // the probe finds the database unreachable whenever the run did.
+                if let Some(s) = self.slots.get_mut(slot as usize) {
+                    s.retries = 0;
+                }
                 self.probe(uri, effects);
             }
             Event::Sent => {
                 self.sending = false;
                 self.kick(effects);
             }
-            Event::Probed { reachable } => {
-                self.probe = match std::mem::replace(&mut self.probe, Probe::Idle) {
-                    Probe::Wanted(uri) => {
-                        effects.push(Effect::Probe { uri });
-                        Probe::InFlight
-                    }
-                    Probe::Idle | Probe::InFlight => Probe::Idle,
-                };
+            Event::Probed {
+                reachable,
+                retry_after,
+            } => {
+                let probed = self.probing.take();
+                if let Some(uri) = self.waiting.pop_front() {
+                    effects.push(Effect::Probe { uri: uri.clone() });
+                    self.probing = Some(uri);
+                }
+                let probed = probed
+                    .and_then(|uri| self.open_slot(&uri))
+                    .and_then(|slot| self.slots.get_mut(slot as usize));
                 if !reachable {
                     self.checked_without_database = true;
-                } else if std::mem::take(&mut self.checked_without_database) {
-                    self.refresh(effects);
+                    // A probe during the backoff of a database that is back finds it unreachable
+                    // too, and nothing else may come until the backoff ends.
+                    if let Some(s) = probed {
+                        s.retry = None;
+                        if s.retries < PROBE_RETRIES_MAX {
+                            s.retry = retry_after.map(|retry| now + retry);
+                        } else {
+                            debug!(
+                                "not probing the database of {} again after {PROBE_RETRIES_MAX} probes in a row",
+                                s.uri.as_str()
+                            );
+                        }
+                    }
+                } else {
+                    if let Some(s) = probed {
+                        s.retry = None;
+                        s.retries = 0;
+                    }
+                    if std::mem::take(&mut self.checked_without_database) {
+                        self.refresh(effects);
+                    }
                 }
             }
             Event::AnsweredWithoutDatabase { uri } => {
                 // The database may be back already, which a probe before this didn't know.
                 self.checked_without_database = true;
+                if let Some(s) = self
+                    .open_slot(&uri)
+                    .and_then(|slot| self.slots.get_mut(slot as usize))
+                {
+                    s.retries = 0;
+                }
                 self.probe(uri, effects);
             }
         }
     }
 
-    /// When the next debounced run is due, see [`Event::Timer`]. O(documents).
+    /// When the next debounced run or the next probe after a backoff is due, see
+    /// [`Event::Timer`]. O(documents).
     pub(crate) fn next_deadline(&self) -> Option<Duration> {
         self.slots
             .iter()
-            .filter_map(|s| s.wanted.map(|(_, at)| at))
+            .flat_map(|s| s.wanted.map(|(_, at)| at).into_iter().chain(s.retry))
             .min()
     }
 
@@ -438,6 +560,13 @@ impl SessionState {
     pub(crate) fn snapshot(&self, uri: &Uri) -> Option<Document> {
         let slot = self.open_slot(uri)?;
         self.slots.get(slot as usize).map(|s| s.doc.clone())
+    }
+
+    /// Whether a document whose workspace file is at `path` is open. O(documents).
+    pub(crate) fn has_open(&self, path: &Path) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.open && document_path(&s.uri) == path)
     }
 
     fn open_slot(&self, uri: &Uri) -> Option<u32> {
@@ -460,6 +589,8 @@ impl SessionState {
             run: None,
             wanted: None,
             pending: None,
+            retry: None,
+            retries: 0,
         };
         let slot = match self.free.pop() {
             Some(slot) => {
@@ -477,26 +608,26 @@ impl SessionState {
         slot
     }
 
-    fn next_document(&mut self, version: i32, text: &str) -> Document {
-        let generation = self.next_generation;
-        self.next_generation += 1;
-        Document {
-            generation,
-            version,
-            line_index: Arc::new(LineIndex::new(text)),
-        }
-    }
-
     /// Checks whether the database of `uri` is reachable, after the probe in flight if there is
     /// one.
     fn probe(&mut self, uri: Uri, effects: &mut Vec<Effect>) {
-        self.probe = match self.probe {
-            Probe::Idle => {
-                effects.push(Effect::Probe { uri });
-                Probe::InFlight
-            }
-            Probe::InFlight | Probe::Wanted(_) => Probe::Wanted(uri),
-        };
+        if self.probing.is_none() {
+            effects.push(Effect::Probe { uri: uri.clone() });
+            self.probing = Some(uri);
+            return;
+        }
+        if self.waiting.contains(&uri) {
+            return;
+        }
+        if self.waiting.len() == PROBES_WAITING_MAX
+            && let Some(dropped) = self.waiting.pop_front()
+        {
+            debug!(
+                "not probing the database of {}: {PROBES_WAITING_MAX} probes wait",
+                dropped.as_str()
+            );
+        }
+        self.waiting.push_back(uri);
     }
 
     /// Runs every open document again, and asks the client to request inlay hints and semantic
@@ -525,7 +656,6 @@ impl SessionState {
             slot,
             run: id,
             uri: s.uri.clone(),
-            version: s.doc.version,
             checks,
         }));
     }
@@ -588,9 +718,9 @@ impl SessionState {
     pub(crate) fn ids(&self, runs: &mut Vec<u64>, generations: &mut Vec<u64>) {
         for (index, s) in self.slots.iter().enumerate() {
             if !self.free.contains(&(index as u32)) {
-                generations.push(s.doc.generation);
+                generations.extend(s.doc.generation);
                 runs.extend(s.run.map(|run| run.id));
-                generations.extend(s.run.map(|run| run.generation));
+                generations.extend(s.run.and_then(|run| run.generation));
             }
         }
     }
@@ -610,7 +740,7 @@ impl SessionState {
         use std::hash::Hash;
         let rank = |ids: &[u64], id: u64| ids.binary_search(&id).ok();
         (self.sending, &self.free, &self.outbox).hash(state);
-        (&self.probe, self.checked_without_database).hash(state);
+        (&self.probing, &self.waiting, self.checked_without_database).hash(state);
         for (index, s) in self.slots.iter().enumerate() {
             if self.free.contains(&(index as u32)) {
                 continue;
@@ -618,16 +748,20 @@ impl SessionState {
             (
                 &s.uri,
                 s.open,
-                rank(generations, s.doc.generation),
+                s.doc.generation.map(|g| rank(generations, g)),
                 s.doc.version,
             )
                 .hash(state);
             s.run
-                .map(|run| (rank(runs, run.id), rank(generations, run.generation)))
+                .map(|run| {
+                    let generation = run.generation.map(|g| rank(generations, g));
+                    (rank(runs, run.id), generation)
+                })
                 .hash(state);
             s.wanted
                 .map(|(checks, at)| (checks == DatabaseChecks::Run, at.saturating_sub(now)))
                 .hash(state);
+            (s.retry.map(|at| at.saturating_sub(now)), s.retries).hash(state);
             if let Some((version, diagnostics)) = &s.pending {
                 version.hash(state);
                 for diagnostic in diagnostics {
@@ -644,6 +778,7 @@ mod tests {
     //! The races that the server had, each as the order of events that caused it.
 
     use std::str::FromStr;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
 
@@ -655,17 +790,40 @@ mod tests {
         SessionState::new(DebounceDurations::default(), PositionEncoding::Utf8)
     }
 
+    /// The generation that the workspace gives the text of `write`: a new one for each.
+    fn generation_of(write: &Write) -> Option<u64> {
+        static GENERATIONS: AtomicU64 = AtomicU64::new(0);
+        match write {
+            Write::Open { .. } | Write::Change { .. } => {
+                Some(GENERATIONS.fetch_add(1, Ordering::Relaxed))
+            }
+            Write::Close { .. } => None,
+        }
+    }
+
     fn step(state: &mut SessionState, event: Event) -> Vec<Effect> {
         let mut effects = Vec::new();
-        state.step(Duration::ZERO, event, &mut effects);
+        state.step(Duration::ZERO, event, |w| generation_of(&w), &mut effects);
         effects
+    }
+
+    /// The writes of the step of `event`.
+    fn writes(state: &mut SessionState, event: Event) -> Vec<Write> {
+        let mut writes = Vec::new();
+        let write = |write: Write| {
+            let generation = generation_of(&write);
+            writes.push(write);
+            generation
+        };
+        state.step(Duration::ZERO, event, write, &mut Vec::new());
+        writes
     }
 
     /// Steps `state` at the time of its next deadline.
     fn timer(state: &mut SessionState) -> Vec<Effect> {
         let mut effects = Vec::new();
         if let Some(now) = state.next_deadline() {
-            state.step(now, Event::Timer, &mut effects);
+            state.step(now, Event::Timer, |w| generation_of(&w), &mut effects);
         }
         effects
     }
@@ -681,8 +839,8 @@ mod tests {
         ))
     }
 
-    fn change(state: &mut SessionState, version: i32) -> Vec<Effect> {
-        step(
+    fn change(state: &mut SessionState, version: i32) -> Vec<Write> {
+        writes(
             state,
             Event::DidChange {
                 uri: uri(),
@@ -736,7 +894,7 @@ mod tests {
 
     /// The generation of the document's current state, if it is open.
     fn generation(state: &SessionState) -> Option<u64> {
-        state.snapshot(&uri()).map(|doc| doc.generation)
+        state.snapshot(&uri()).and_then(|doc| doc.generation)
     }
 
     /// #1008: the version repeats on a reopen, the generation doesn't.
@@ -775,8 +933,8 @@ mod tests {
         let first = open(&mut state, 0);
         let changed = change(&mut state, 1);
         assert!(matches!(
-            changed.first(),
-            Some(Effect::Write(Write::Change { version: 1, .. }))
+            changed.as_slice(),
+            [Write::Change { version: 1, .. }]
         ));
         assert!(sent(&analysed(&mut state, first)).is_empty());
         let second = run_of(&timer(&mut state));
@@ -828,11 +986,8 @@ mod tests {
     fn a_close_closes_the_file_and_the_document_at_once() {
         let mut state = state();
         open(&mut state, 0);
-        let closed = close(&mut state);
-        assert!(matches!(
-            closed.first(),
-            Some(Effect::Write(Write::Close { .. }))
-        ));
+        let closed = writes(&mut state, Event::DidClose { uri: uri() });
+        assert!(matches!(closed.as_slice(), [Write::Close { .. }]));
         assert!(state.snapshot(&uri()).is_none());
     }
 
@@ -902,17 +1057,15 @@ mod tests {
             })
             .unwrap();
         let mut state = state();
-        // Applies the writes of `event`, and returns the run it starts.
+        // Steps `event` with the workspace, and returns the run it starts.
         let handle = |state: &mut SessionState, event| {
-            let mut run = None;
-            for effect in step(state, event) {
-                match effect {
-                    Effect::Write(write) => write.apply(&workspace, project_key).unwrap(),
-                    Effect::Analyse(analyse) => run = Some(analyse),
-                    _ => {}
-                }
-            }
-            run
+            let mut effects = Vec::new();
+            let write = |write: Write| write.apply(&workspace, project_key).unwrap();
+            state.step(Duration::ZERO, event, write, &mut effects);
+            effects.into_iter().find_map(|effect| match effect {
+                Effect::Analyse(analyse) => Some(analyse),
+                _ => None,
+            })
         };
         let open = |text: &str| Event::DidOpen {
             uri: uri(),
@@ -970,14 +1123,162 @@ mod tests {
         let refreshed = run_of(&step(&mut state, Event::Refresh));
         assert_eq!(probes(&analysed(&mut state, refreshed)), 0);
         assert_eq!(
-            probes(&step(&mut state, Event::Probed { reachable: false })),
+            probes(&step(
+                &mut state,
+                Event::Probed {
+                    reachable: false,
+                    retry_after: None,
+                }
+            )),
             1
         );
-        let back = step(&mut state, Event::Probed { reachable: true });
+        let back = step(
+            &mut state,
+            Event::Probed {
+                reachable: true,
+                retry_after: None,
+            },
+        );
         assert!(matches!(
             back.as_slice(),
             [Effect::Analyse(_), Effect::RefreshEditorFeatures]
         ));
+    }
+
+    /// A probe during the workspace's backoff of the database finds it unreachable, also if it is
+    /// back. The database is probed again when the backoff ends, so that the documents checked
+    /// without it are checked again, also if nothing else happens until then.
+    #[test]
+    fn a_probe_during_a_backoff_probes_again_when_it_ends() {
+        let mut state = state();
+        let run = open(&mut state, 0);
+        analysed(&mut state, run);
+        let backoff = Duration::from_secs(5);
+        let unreachable = Event::Probed {
+            reachable: false,
+            retry_after: Some(backoff),
+        };
+        assert!(step(&mut state, unreachable).is_empty());
+        assert_eq!(state.next_deadline(), Some(backoff));
+        let probes = timer(&mut state);
+        assert!(matches!(probes.as_slice(), [Effect::Probe { .. }]));
+        let back = step(
+            &mut state,
+            Event::Probed {
+                reachable: true,
+                retry_after: None,
+            },
+        );
+        assert!(matches!(
+            back.as_slice(),
+            [Effect::Analyse(_), Effect::RefreshEditorFeatures]
+        ));
+        assert_eq!(state.next_deadline(), None);
+    }
+
+    /// Seed 172 of the seeded simulation with faults: the probes of documents that publish
+    /// while one is in flight wait each, so a document's probe isn't replaced by that of another
+    /// document, whose project may have another database or none. And each document keeps its
+    /// own probe after a backoff, so two unreachable databases are both probed again.
+    #[test]
+    fn every_document_keeps_its_probe() {
+        let mut state = state();
+        let document =
+            |name: &str| Uri::from_str(&format!("file:///workspace/{name}.sql")).unwrap();
+        let probed = |effects: &[Effect]| -> Vec<Uri> {
+            effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::Probe { uri } => Some(uri.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut runs = Vec::new();
+        for name in ["a", "b", "c"] {
+            let opened = Event::DidOpen {
+                uri: document(name),
+                version: 0,
+                text: "select 1;".into(),
+            };
+            runs.push(run_of(&step(&mut state, opened)));
+        }
+        let mut probes = Vec::new();
+        for run in runs {
+            probes.extend(probed(&analysed(&mut state, run)));
+        }
+        assert_eq!(probes, [document("a")]);
+
+        let reachable = Event::Probed {
+            reachable: true,
+            retry_after: None,
+        };
+        assert_eq!(probed(&step(&mut state, reachable)), [document("b")]);
+        // `b`'s and `c`'s databases are both unreachable, with backoffs that end at other times:
+        // each document is probed again when its own ends (#1575 kept one retry in total).
+        let unreachable = |retry_after| Event::Probed {
+            reachable: false,
+            retry_after: Some(retry_after),
+        };
+        let (first, second) = (Duration::from_secs(5), Duration::from_secs(10));
+        assert_eq!(
+            probed(&step(&mut state, unreachable(first))),
+            [document("c")]
+        );
+        assert!(probed(&step(&mut state, unreachable(second))).is_empty());
+        assert_eq!(state.next_deadline(), Some(first));
+        assert_eq!(probed(&timer(&mut state)), [document("b")]);
+        let third = Duration::from_secs(20);
+        assert!(probed(&step(&mut state, unreachable(third))).is_empty());
+        assert_eq!(probed(&timer(&mut state)), [document("c")]);
+    }
+
+    /// The probe after a backoff only runs while it can refresh something: a close of its
+    /// document or a refresh drops it, a workspace that doesn't say when it retries schedules
+    /// none, and a database that stays down is probed at most [`PROBE_RETRIES_MAX`] times in a
+    /// row.
+    #[test]
+    fn the_probes_after_a_backoff_stop() {
+        let backoff = Duration::from_secs(5);
+        let unreachable = |retry_after| Event::Probed {
+            reachable: false,
+            retry_after,
+        };
+        let probed_after_a_run = |state: &mut SessionState| {
+            let run = open(state, 0);
+            analysed(state, run);
+        };
+
+        // An older workspace, or one without a backoff.
+        let mut session = state();
+        probed_after_a_run(&mut session);
+        step(&mut session, unreachable(None));
+        assert_eq!(session.next_deadline(), None);
+
+        let mut session = state();
+        probed_after_a_run(&mut session);
+        step(&mut session, unreachable(Some(backoff)));
+        close(&mut session);
+        assert_eq!(session.next_deadline(), None);
+
+        let mut session = state();
+        probed_after_a_run(&mut session);
+        step(&mut session, unreachable(Some(backoff)));
+        let refreshed = run_of(&step(&mut session, Event::Refresh));
+        analysed(&mut session, refreshed);
+        assert_eq!(session.next_deadline(), None);
+
+        let mut session = state();
+        probed_after_a_run(&mut session);
+        step(&mut session, unreachable(Some(backoff)));
+        for _ in 0..PROBE_RETRIES_MAX {
+            assert!(matches!(
+                timer(&mut session).as_slice(),
+                [Effect::Probe { .. }]
+            ));
+            step(&mut session, unreachable(Some(backoff)));
+        }
+        assert_eq!(session.next_deadline(), None);
     }
 
     /// A request that answered without the database after a probe found it back is probed, so
@@ -988,7 +1289,13 @@ mod tests {
         open(&mut state, 0);
         let answered = step(&mut state, Event::AnsweredWithoutDatabase { uri: uri() });
         assert!(matches!(answered.as_slice(), [Effect::Probe { .. }]));
-        let back = step(&mut state, Event::Probed { reachable: true });
+        let back = step(
+            &mut state,
+            Event::Probed {
+                reachable: true,
+                retry_after: None,
+            },
+        );
         assert!(matches!(back.last(), Some(Effect::RefreshEditorFeatures)));
     }
 
