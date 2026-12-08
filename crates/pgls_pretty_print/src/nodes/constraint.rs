@@ -563,16 +563,9 @@ fn emit_exclusion(e: &mut EventEmitter, exclusion: &pgls_query::Node) {
         e.token(TokenKind::WITH_KW);
         e.space();
 
+        // The parts of one operator's name, `OPERATOR(schema.&&)` when it is qualified
         match operators.node.as_ref() {
-            Some(pgls_query::NodeEnum::List(op_list)) => {
-                for (op_idx, op) in op_list.items.iter().enumerate() {
-                    if op_idx > 0 {
-                        e.token(TokenKind::COMMA);
-                        e.space();
-                    }
-                    emit_operator_part(e, op);
-                }
-            }
+            Some(pgls_query::NodeEnum::List(op_list)) => emit_operator(e, &op_list.items),
             _ => emit_operator_part(e, operators),
         }
     }

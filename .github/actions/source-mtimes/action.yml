@@ -1,0 +1,50 @@
+name: Source Mtimes
+description: Give the sources a cached build was built from an old mtime, so Cargo rebuilds only what changed since
+
+# Cargo decides whether a workspace crate or a build script is fresh by comparing the mtimes of its sources with
+# its last build. A checkout gives every file the current time, so a restored target directory rebuilds every
+# workspace crate, and every build script that watches a directory of the libpg_query submodule. This keeps, next
+# to the cached build, the blob id of every tracked file it was built from. A file whose blob is the same, and a
+# directory whose tracked entries are the same, get an mtime in 2000, older than any build; everything else keeps
+# the checkout's, newer than any build, so Cargo rebuilds it and what depends on it. The list is written for the
+# checkout this job builds, and the cache only keeps it when the job succeeds, as the build it describes.
+inputs:
+  manifest:
+    description: The file next to the cached build that lists the sources it was built from
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Restore the source mtimes
+      shell: bash
+      env:
+        MANIFEST: ${{ inputs.manifest }}
+        LC_ALL: C
+      run: |
+        set -euo pipefail
+        MANIFEST="${MANIFEST/#\~/$HOME}"
+        current="$RUNNER_TEMP/source-blobs"
+        # The blob and path of every tracked file, the submodule's included, but not symlinks or gitlinks.
+        git -c core.quotePath=false ls-files --stage --recurse-submodules \
+          | awk -F '\t' '{ split($1, m, " "); if (m[1] != "120000" && m[1] != "160000") print m[2] "\t" $2 }' \
+          | sort > "$current"
+        if [ -f "$MANIFEST" ]; then
+          # Every directory with the names of its tracked entries.
+          entries() {
+            cut -f 2- "$1" \
+              | awk -F / '{ d = "."; for (i = 1; i <= NF; i++) { print d "\t" $i; d = (d == "." ? $i : d "/" $i) } }' \
+              | sort -u \
+              | awk -F '\t' '$1 != dir { if (NR > 1) print dir "\t" names; dir = $1; names = "" } { names = names "/" $2 } END { if (NR) print dir "\t" names }' \
+              | sort
+          }
+          comm -12 "$MANIFEST" "$current" | cut -f 2- > "$RUNNER_TEMP/unchanged"
+          files=$(wc -l < "$RUNNER_TEMP/unchanged")
+          comm -12 <(entries "$MANIFEST") <(entries "$current") | cut -f 1 >> "$RUNNER_TEMP/unchanged"
+          tr '\n' '\0' < "$RUNNER_TEMP/unchanged" | xargs -0 touch -c -t 200001010000
+          echo "$files of $(wc -l < "$current") files are as in the cached build"
+        else
+          echo "The cached build lists no sources: Cargo rebuilds every workspace crate"
+        fi
+        mkdir -p "$(dirname "$MANIFEST")"
+        cp "$current" "$MANIFEST"
