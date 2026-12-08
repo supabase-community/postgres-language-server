@@ -157,6 +157,12 @@ pub(super) fn emit_create_stmt(e: &mut EventEmitter, n: &CreateStmt) {
             e.line(LineType::Soft);
             e.token(TokenKind::R_PAREN);
         }
+
+        if let Some(ref partspec) = n.partspec {
+            emit_comments_before_clause(e, partspec.location);
+            e.line(LineType::SoftOrSpace);
+            super::emit_partition_spec(e, partspec);
+        }
     } else {
         // Regular table with columns and constraints
         let has_content = !n.table_elts.is_empty() || !n.constraints.is_empty();
