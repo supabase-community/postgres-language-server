@@ -30,7 +30,7 @@ runs:
       id: disk
       shell: bash
       env:
-        COMMIT: ${{ inputs.commit == 'true' && (github.ref == 'refs/heads/main' || github.head_ref == 'ci/blacksmith') }} # TEMPORARY: measured
+        COMMIT: ${{ inputs.commit == 'true' && github.ref == 'refs/heads/main' }}
       run: echo "commit=$([ "$COMMIT" = true ] && echo on-change || echo false)" >> "$GITHUB_OUTPUT"
 
     # The number after `cargo` is the disks' generation: raise it to start every target directory from empty, e.g.
