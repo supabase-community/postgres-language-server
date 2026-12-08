@@ -75,6 +75,7 @@ fn check(
             let mut content = payload.content.clone();
             if let Some(fix_file_mode) = fix {
                 let fixed = workspace.fix_file(FixFileParams {
+                    generation: None,
                     project_key,
                     path: pgls_path.clone(),
                     fix_file_mode,
@@ -130,6 +131,7 @@ fn format(
             },
         )?;
         guard.pull_file_formatting(PullFileFormattingParams {
+            generation: None,
             project_key,
             path: pgls_path,
             range: None,

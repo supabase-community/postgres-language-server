@@ -8,7 +8,7 @@
     reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
 )]
 
-use pgls_pretty_print::{FormatConfig, FormatStatementParams, format_statement};
+use pgls_pretty_print::{FormatConfig, FormatError, FormatStatementParams, format_statement};
 
 fn format(sql: &str) -> String {
     let config = FormatConfig::default();
@@ -592,4 +592,39 @@ fn grant_on_a_parameter() {
         format("GRANT SET, ALTER SYSTEM ON PARAMETER work_mem, plpgsql.extra_warnings TO u"),
         "grant set, alter system on parameter work_mem, plpgsql.extra_warnings to u;"
     );
+}
+
+/// The AST has `""` for both `''` and a string that isn't written, so the output would drop the
+/// `''` and change the statement's meaning, or fail the round trip. `COMMENT ... IS ''` means the
+/// same as `IS NULL`, but is still written as it was.
+#[test]
+fn a_statement_whose_empty_string_the_ast_loses_is_left_as_written() {
+    let config = FormatConfig::default();
+    for sql in [
+        "COPY t TO ''",
+        "COPY t FROM ''",
+        "ALTER TYPE e ADD VALUE 'a' AFTER ''",
+        "ALTER TYPE e ADD VALUE 'a' BEFORE ''",
+        "ALTER TYPE e RENAME VALUE '' TO 'a'",
+        "ALTER SERVER s VERSION ''",
+        "COMMENT ON TABLE t IS E''",
+    ] {
+        let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let result = format_statement(FormatStatementParams::new(&ast, sql, &config));
+        assert!(
+            matches!(result, Err(FormatError::LostEmptyString)),
+            "{sql}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_statement_that_keeps_its_empty_strings_is_formatted() {
+    assert_eq!(format("COPY t TO STDOUT"), "copy t to stdout;");
+    assert_eq!(
+        format("ALTER TYPE e ADD VALUE ''"),
+        "alter type e add value '';"
+    );
+    assert_eq!(format("SELECT '', E'', $a$$a$"), "select '', '', '';");
+    assert_eq!(format("SELECT $$''$$"), "select '''''';");
 }

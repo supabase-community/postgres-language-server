@@ -97,6 +97,7 @@ fn use_document(
     let last = TextSize::try_from(content.rfind("select t.id").unwrap()).unwrap();
     workspace
         .on_hover(OnHoverParams {
+            generation: None,
             project_key,
             path: path.clone(),
             position: last + TextSize::from(9),
@@ -106,6 +107,7 @@ fn use_document(
     let start = TextSize::try_from(content.len().saturating_sub(4_000)).unwrap();
     workspace
         .pull_inlay_hints(PullInlayHintsParams {
+            generation: None,
             project_key,
             path: path.clone(),
             range: TextRange::new(start, len),
@@ -113,6 +115,7 @@ fn use_document(
         .unwrap();
     workspace
         .pull_code_actions(CodeActionsParams {
+            generation: None,
             project_key,
             path: path.clone(),
             cursor_position: last + TextSize::from(9),

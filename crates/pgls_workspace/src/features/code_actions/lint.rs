@@ -25,6 +25,11 @@ pub struct FixFileParams {
     pub fix_file_mode: FixFileMode,
     pub only: Vec<RuleSelector>,
     pub skip: Vec<RuleSelector>,
+    /// The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has
+    /// another one, the request fails with `DocumentChanged`. `None` reads the content the file
+    /// has.
+    #[serde(default)]
+    pub generation: Option<u64>,
 }
 
 /// Which fixes `fix_file` applies.

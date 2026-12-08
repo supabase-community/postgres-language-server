@@ -147,6 +147,7 @@ impl Syntax {
             .unwrap();
         let result = workspace
             .pull_file_formatting(PullFileFormattingParams {
+                generation: None,
                 project_key,
                 path,
                 range: None,
