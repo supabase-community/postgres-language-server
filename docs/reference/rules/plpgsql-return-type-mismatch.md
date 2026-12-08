@@ -15,7 +15,9 @@ the value is `NULL`. A row it returns with `RETURN` or `RETURN NEXT`, and the ro
 type, not one that converts to it ([`build_attrmap_by_position`](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/common/attmap.c#L75)). Otherwise the function
 fails with `42804 datatype_mismatch` when the statement runs, also for a query that
 returns no rows. A `RETURN NEXT` of a single variable fails in a function whose rows have
-several columns ([`exec_stmt_return_next`](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L3326)).
+several columns ([`exec_stmt_return_next`](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L3326)). A variable declared `record` has the type of
+the row assigned to it, which the rule knows where the assignment comes before the
+`RETURN` in the same list of statements.
 
 A value returned as a scalar result is converted like an assignment, and checked by
 `assignmentTypeMismatch`.

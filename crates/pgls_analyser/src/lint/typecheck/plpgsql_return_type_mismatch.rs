@@ -18,7 +18,9 @@ declare_lint_rule! {
     /// type, not one that converts to it ([`build_attrmap_by_position`]). Otherwise the function
     /// fails with `42804 datatype_mismatch` when the statement runs, also for a query that
     /// returns no rows. A `RETURN NEXT` of a single variable fails in a function whose rows have
-    /// several columns ([`exec_stmt_return_next`]).
+    /// several columns ([`exec_stmt_return_next`]). A variable declared `record` has the type of
+    /// the row assigned to it, which the rule knows where the assignment comes before the
+    /// `RETURN` in the same list of statements.
     ///
     /// A value returned as a scalar result is converted like an assignment, and checked by
     /// `assignmentTypeMismatch`.
@@ -84,13 +86,16 @@ impl LinterRule for PlpgsqlReturnTypeMismatch {
             for returned in plpgsql.returns(file_context) {
                 let range = plpgsql.statement_range(returned.statement);
                 let (value, variable) = match returned.value {
-                    PlpgsqlReturnValue::Variable(dno) => {
-                        (types.get(dno).and_then(Option::as_ref), true)
-                    }
+                    PlpgsqlReturnValue::Variable(dno) => (
+                        types.get(dno).cloned().flatten().or_else(|| {
+                            plpgsql.record_type_at(dno, returned.statement, file_context)
+                        }),
+                        true,
+                    ),
                     PlpgsqlReturnValue::Expression(value) if value.is_null() => (None, false),
-                    PlpgsqlReturnValue::Expression(value) => (value.value_type(), false),
+                    PlpgsqlReturnValue::Expression(value) => (value.value_type().cloned(), false),
                 };
-                let Some(value) = value else {
+                let Some(value) = &value else {
                     continue;
                 };
                 match type_is_rowtype(catalog, value) {
