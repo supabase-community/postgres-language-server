@@ -508,7 +508,7 @@ jobs:
           shared-key: test-${{ runner.os }}
           cache-workspace-crates: true
           cache-directories: ~/.cache/pgls-source-blobs
-          save-if: ${{ github.ref == 'refs/heads/main' || github.head_ref == 'ci/blacksmith' }} # TEMPORARY: measured
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Restore the source mtimes
         if: runner.os != 'Linux'
         uses: ./.github/actions/source-mtimes
