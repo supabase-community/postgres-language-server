@@ -29,12 +29,12 @@ check:
   lint/noUnreachableCode: 13
   lint/noUnreadVariables: 16
   lint/noUnsafeDynamicSql: 1
-  lint/noUnusedParameters: 5
-  lint/noUnusedVariables: 15
+  lint/noUnusedParameters: 6
+  lint/noUnusedVariables: 20
   lint/preferAssignment: 2
   lint/preferBigInt: 25
   lint/preferIdentity: 1
-  lint/preferLowerVolatility: 30
+  lint/preferLowerVolatility: 34
   lint/preferRobustStmts: 30
   lint/preferTimestamptz: 1
   lint/requireColumnQualifier: 61
@@ -77,7 +77,7 @@ crashes: 0
 format round-trip: 0
 splitter vs parser: 0
 lexer vs scanner: 0
-plpgsql: 253 parsed, 19 failed without a catalog
+plpgsql: 269 parsed, 3 failed without a catalog
 plpgsql failed: 18
   test/sql/plpgsql_regress/plpgsql_call.sql:17
   test/sql/plpgsql_regress/plpgsql_control.sql:163
