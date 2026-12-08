@@ -20,6 +20,16 @@ runs:
         database: postgres
         port: 5432
 
+    # nextest runs a test per core, and each test of the workspace and the language server opens up to 20 connections
+    # of its own, so the default of 100 runs out on a runner with more than a few cores and the tests fail with
+    # `PoolTimedOut`. The Linux image raises it the same way (Dockerfile).
+    - name: Allow more connections (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        echo "max_connections = 500" >> "$RUNNER_TEMP/pgdata/postgresql.conf"
+        pg_ctl restart --pgdata="$RUNNER_TEMP/pgdata" --log="$RUNNER_TEMP/postgres.log" --wait
+
     # Windows has no Linux containers either. EnterpriseDB's binaries, kept in the Actions cache:
     # the action above installs them with Chocolatey, whose feed often answers 504.
     - name: Restore Postgres binaries (Windows)
@@ -56,6 +66,8 @@ runs:
         initdb --pgdata="$RUNNER_TEMP/pgdata" --username=postgres --pwfile="$RUNNER_TEMP/pwfile" \
           --auth=scram-sha-256 --encoding=UTF-8 --locale=en_US.UTF-8 --no-instructions
         echo "port = 5432" >> "$RUNNER_TEMP/pgdata/postgresql.conf"
+        # As on macOS above.
+        echo "max_connections = 500" >> "$RUNNER_TEMP/pgdata/postgresql.conf"
         pg_ctl start --pgdata="$RUNNER_TEMP/pgdata" --log="$RUNNER_TEMP/postgres.log" --wait
 
     # For Linux, use custom Docker image with plpgsql_check and pglinter, for any supported major

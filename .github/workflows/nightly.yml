@@ -18,7 +18,7 @@ jobs:
   # runs only when the cache misses.
   corpus-sources:
     name: Corpus Sources
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -29,9 +29,6 @@ jobs:
         with:
           path: target/tmp/corpus
           key: corpus-sources-${{ hashFiles('crates/pgls_cli/tests/corpus.toml') }}
-      - name: Free Disk Space
-        if: steps.cache.outputs.cache-hit != 'true'
-        uses: ./.github/actions/free-disk-space
       - name: Install toolchain
         if: steps.cache.outputs.cache-hit != 'true'
         uses: moonrepo/setup-rust@v1
@@ -54,20 +51,22 @@ jobs:
   # (crates/pgls_cli/tests/grammar_positions.rs). The pull requests check a sample of it.
   grammar-positions:
     name: Grammar Positions
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Free Disk Space
-        uses: ./.github/actions/free-disk-space
       - name: Install toolchain
         uses: moonrepo/setup-rust@v1
         with:
-          cache-base: main
+          cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-grammar-positions
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
@@ -81,20 +80,22 @@ jobs:
   # (crates/pgls_workspace/tests/exhaustive.rs). The pull requests check shorter ones.
   exhaustive:
     name: Exhaustive
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Free Disk Space
-        uses: ./.github/actions/free-disk-space
       - name: Install toolchain
         uses: moonrepo/setup-rust@v1
         with:
-          cache-base: main
+          cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-exhaustive
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
@@ -110,20 +111,22 @@ jobs:
   # statement hides such a part at any affordable size.
   scaling:
     name: Scaling
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Free Disk Space
-        uses: ./.github/actions/free-disk-space
       - name: Install toolchain
         uses: moonrepo/setup-rust@v1
         with:
-          cache-base: main
+          cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-scaling
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
@@ -144,20 +147,22 @@ jobs:
   simulation:
     name: LSP Simulation
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Free Disk Space
-        uses: ./.github/actions/free-disk-space
       - name: Install toolchain
         uses: moonrepo/setup-rust@v1
         with:
-          cache-base: main
+          cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-simulation
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
@@ -185,20 +190,22 @@ jobs:
   split-edited:
     name: Split Edited
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Free Disk Space
-        uses: ./.github/actions/free-disk-space
       - name: Install toolchain
         uses: moonrepo/setup-rust@v1
         with:
-          cache-base: main
+          cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-split-edited
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
@@ -217,7 +224,7 @@ jobs:
   # call every 25th.
   generated-calls:
     name: Generated Calls (Postgres ${{ matrix.postgres }})
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -230,9 +237,14 @@ jobs:
       - name: Install toolchain
         uses: moonrepo/setup-rust@v1
         with:
-          cache-base: main
+          cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-generated-calls
+          commit: ${{ matrix.postgres == 15 }}
       - name: Setup Postgres
         uses: ./.github/actions/setup-postgres
         with:
@@ -246,6 +258,31 @@ jobs:
       - name: Check
         run: cargo test -p pgls_resolve --lib -- --ignored --exact differential_tests::all_generated_calls_agree_with_postgres --nocapture
 
+  # The corpora the fuzz jobs found on GitHub's runners are in GitHub's Actions cache, which Blacksmith's runners can't
+  # read: there, the cache actions use Blacksmith's. This hands each one over as an artifact once, for the first run
+  # on Blacksmith. Remove it, and the step that downloads it, once a nightly run on main has saved the corpora.
+  github-corpus:
+    name: Corpus ${{ matrix.target }} from GitHub
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        target: [splitter_vs_parser, formatter_roundtrip, lexer_vs_scan, lsp_messages, lsp_sessions]
+    steps:
+      - name: Restore the corpus
+        uses: actions/cache/restore@v5
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Upload the corpus
+        uses: actions/upload-artifact@v4
+        with:
+          name: github-corpus-${{ matrix.target }}
+          path: fuzz/corpus/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 1
+
   # Runs each target of fuzz/ for its seconds with debug assertions, seeded from the regression SQL
   # and the corpus sources, and with AddressSanitizer in libpg_query and the tree-sitter grammar
   # (fuzz/asan-cc). The corpus a run finds is kept in the Actions cache for the next one; a crash
@@ -253,8 +290,8 @@ jobs:
   # cached corpus (-runs=0), so it fails on a known input but leaves new finds to the nightly run.
   fuzz:
     name: Fuzz ${{ matrix.target }}
-    needs: corpus-sources
-    runs-on: ubuntu-22.04
+    needs: [corpus-sources, github-corpus]
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 60
     # AddressSanitizer keeps the stack of every allocation and free, 30 frames by default, and
     # never frees one. The formatter's recursion makes most of them unique, so formatter_roundtrip
@@ -283,14 +320,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Free Disk Space
-        uses: ./.github/actions/free-disk-space
       - name: Install toolchain
         uses: moonrepo/setup-rust@v1
         with:
-          cache-base: main
+          cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-fuzz-${{ matrix.target }}
+          path: fuzz/target
       - name: Install cargo-fuzz
         uses: taiki-e/install-action@v2
         with:
@@ -306,6 +346,16 @@ jobs:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
           restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Check for a corpus
+        id: corpus
+        run: echo "missing=$([ -d fuzz/corpus/${{ matrix.target }} ] && echo false || echo true)" >> "$GITHUB_OUTPUT"
+      - name: Download the corpus from GitHub
+        if: steps.corpus.outputs.missing == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: github-corpus-${{ matrix.target }}
+          path: fuzz/corpus/${{ matrix.target }}
       - name: Restore the corpus sources
         uses: actions/cache/restore@v5
         with:
