@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::str::FromStr;
+#[cfg(feature = "testing")]
+use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::RwLock;
@@ -56,6 +58,11 @@ pub(super) struct Database {
 
     /// Where the database queries run.
     pub(super) runtime: WorkspaceRuntime,
+
+    /// The database of a simulation that answers instead of Postgres, see
+    /// [`super::WorkspaceServer::simulated`]. The operations that it doesn't answer find no pools.
+    #[cfg(feature = "testing")]
+    pub(super) simulated: Option<Arc<super::simulated::SimulatedDatabase>>,
 }
 
 impl Database {
@@ -69,6 +76,10 @@ impl Database {
         &self,
         settings: &DatabaseSettings,
     ) -> Result<Option<DatabasePools>, WorkspaceError> {
+        #[cfg(feature = "testing")]
+        if self.simulated.is_some() {
+            return Ok(None);
+        }
         let key = ConnectionKey::from(settings);
         let fingerprint = ConnectionKey::fingerprint(settings);
         if let Some(cached) = self.pools.read().get(&key)
