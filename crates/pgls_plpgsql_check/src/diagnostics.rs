@@ -184,8 +184,12 @@ impl PlPgSqlCheckIssue {
             }
             // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L2818
             "query has no destination for result data" => Some(category!("lint/requireSelectInto")),
+            // The second is its internal error for a query that `RETURN QUERY` runs.
             // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L2836
-            "query does not return data" => Some(category!("lint/noIntoWithoutReturning")),
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L1536
+            "query does not return data" | "expression does not return data" => {
+                Some(category!("lint/noIntoWithoutReturning"))
+            }
             // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L1441
             message if message.ends_with(" is not allowed in a non volatile function") => {
                 Some(category!("lint/noWriteInStableFunction"))

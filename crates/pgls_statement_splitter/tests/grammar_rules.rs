@@ -5,6 +5,7 @@
 //! regression statements don't use every rule, and the cut checks of `pgls_postgres_regress` only
 //! put statements after their prefixes, not after a statement that ends in each rule.
 
+use pgls_pretty_print::normalize_ast;
 use pgls_query::{LrParser, RuleSentence};
 use pgls_statement_splitter::split;
 
@@ -23,7 +24,9 @@ fn the_splitter_cuts_sentences_of_every_rule_like_the_parser() {
     for RuleSentence { rule, sql } in &sentences {
         if pgls_query::parse(sql).is_ok() {
             let split = split(sql);
-            if split.parser_difference(sql).is_some() && !split.has_bare_label_cut(sql) {
+            if split.parser_difference(sql, normalize_ast).is_some()
+                && !split.has_bare_label_cut(sql)
+            {
                 cut.push(format!("{sql:?} ({rule})"));
             }
         }
@@ -32,7 +35,7 @@ fn the_splitter_cuts_sentences_of_every_rule_like_the_parser() {
         if split.missed_cut(&sql).is_some() {
             missed.push(format!("{sql:?} ({rule})"));
         } else if pgls_query::parse(&sql).is_ok()
-            && split.parser_difference(&sql).is_some()
+            && split.parser_difference(&sql, normalize_ast).is_some()
             && !split.has_bare_label_cut(&sql)
         {
             cut.push(format!("{sql:?} ({rule})"));

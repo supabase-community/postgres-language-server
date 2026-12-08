@@ -2,8 +2,8 @@ use std::cell::OnceCell;
 
 use pgls_analyse::{GroupCategory, RuleCategory, RuleGroup, RuleMetadata};
 use pgls_catalog::typing::{Decision, Type, TypeId, type_is_rowtype};
-use pgls_catalog::{Catalog, Session};
-use pgls_query::NodeEnum;
+use pgls_catalog::{Catalog, RelationInfo, Session};
+use pgls_query::{NodeEnum, QualifiedName};
 use pgls_resolve::{
     DeclaredResult, Finding, FunctionContext, PlpgsqlNames, PlpgsqlScopes, PlpgsqlUsage,
     QueryOutput, Reference, Resolution, ResolveParams, ResultShape, SearchPathLookup,
@@ -12,8 +12,8 @@ use rustc_hash::FxHashMap;
 
 use pgls_query::Identifier;
 use pgls_query::protobuf::{
-    AConst, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlRowField, PLpgSqlStmt, RangeVar, ScanToken,
-    SelectStmt, Token, p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
+    AConst, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlRowField, PLpgSqlStmt, PLpgSqlTrigtype, RangeVar,
+    ScanToken, SelectStmt, Token, p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
 };
 use pgls_query_ext::plpgsql_body::{PlpgsqlBody, PlpgsqlLocations};
 use pgls_query_ext::plpgsql_flow::PlpgsqlFlow;
@@ -729,9 +729,25 @@ impl<'a> PlpgsqlFunctionContext<'a> {
         let function = self.function;
         let types = self.datum_types(file_context);
         let locations = self.locations();
-        // The `dno` and the type of a variable whose type is certain.
+        let catalog = file_context.catalog();
+        // The `dno` and the type of a variable whose type is certain, or of a field of a record
+        // whose type is, like `r.total`.
         let typed = |varno: i32| {
             let dno = usize::try_from(varno).ok()?;
+            if let Some(Datum::Recfield(field)) = &function.datums.get(dno)?.node {
+                let parent = usize::try_from(field.recparentno).ok()?;
+                let Some(Type::Named(record)) = types.get(parent)? else {
+                    return None;
+                };
+                let attributes = catalog.type_by_id(record).found()?.attributes?;
+                let attribute = attributes
+                    .iter()
+                    .find(|attribute| attribute.name == field.fieldname)?;
+                return match &attribute.ty {
+                    Some(Type::Named(id)) => Some((dno, id.clone())),
+                    _ => None,
+                };
+            }
             match types.get(dno)? {
                 Some(Type::Named(id)) => Some((dno, id.clone())),
                 _ => None,
@@ -919,17 +935,114 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     }
 
     /// The type of each datum of the function by `dno`, where it is certain, see
-    /// [`FunctionContext::plpgsql_datum_types`].
+    /// [`FunctionContext::plpgsql_datum_types`]. `NEW` and `OLD` of a trigger function have the
+    /// row type of the table of its triggers, see [`Self::trigger_relation`].
     ///
-    /// Cost: a type lookup per parameter and variable, once.
+    /// Cost: a type lookup per parameter and variable, and [`Self::trigger_relation`], once.
     pub fn datum_types(&self, file_context: &AnalysedFileContext) -> &[Option<Type>] {
         self.datum_types.get_or_init(|| {
-            FunctionContext::plpgsql_datum_types(
+            let catalog = file_context.catalog();
+            let search_path = file_context.session().search_path();
+            let mut types = FunctionContext::plpgsql_datum_types(
                 &self.stmt.root,
                 self.function,
-                file_context.catalog(),
-                file_context.session().search_path(),
-            )
+                self.locations()
+                    .map_or(&[][..], |locations| locations.variables.as_slice()),
+                catalog,
+                search_path,
+            );
+            let row_type = self.trigger_relation(file_context).and_then(|relation| {
+                let info = catalog
+                    .type_(Some(&relation.schema), &relation.name, search_path)
+                    .found()?;
+                (info.kind == Some(pgls_catalog::TypeKind::Composite)).then_some(info.id?)
+            });
+            if let Some(row_type) = row_type {
+                for dno in [self.function.new_varno, self.function.old_varno] {
+                    if let Some(ty) = usize::try_from(dno).ok().and_then(|dno| types.get_mut(dno)) {
+                        *ty = Some(Type::Named(row_type.clone()));
+                    }
+                }
+            }
+            types
         })
+    }
+
+    /// The table that the triggers that run this trigger function are on, if it is one for all
+    /// of them and each fires for each row, so that `NEW` and `OLD` are rows of the table, like
+    /// plpgsql_check checks a trigger function with the table of its trigger. The triggers are
+    /// the `CREATE TRIGGER` statements of the file that run a function of this name, before or
+    /// after the function, and those of the database. The table is as the function sees it when
+    /// it is created. `None` for a function that isn't a trigger function for `INSERT`, `UPDATE`
+    /// and `DELETE`, if no trigger runs it, if one fires for each statement or is on another
+    /// table, or if a later statement of the file creates, alters or drops a table of the name,
+    /// which may change the row the function gets when the trigger fires.
+    ///
+    /// Cost: a pass over the statements of the file and the triggers of the database.
+    pub fn trigger_relation(&self, file_context: &AnalysedFileContext) -> Option<RelationInfo> {
+        if self.function.fn_is_trigger() != PLpgSqlTrigtype::PlpgsqlDmlTrigger {
+            return None;
+        }
+        let NodeEnum::CreateFunctionStmt(create) = &*self.stmt.root else {
+            return None;
+        };
+        let function = QualifiedName::of(&create.funcname)?;
+        let search_path = file_context.session().search_path();
+        let catalog = file_context.catalog();
+        // The tables, by schema and name, and whether every trigger fires for each row.
+        let mut tables: Vec<(Option<String>, String)> = Vec::new();
+        let mut every_row = true;
+        let stmts = file_context
+            .previous_stmts()
+            .iter()
+            .chain(file_context.later_stmts());
+        for stmt in stmts {
+            let NodeEnum::CreateTrigStmt(trigger) = stmt else {
+                continue;
+            };
+            if QualifiedName::of(&trigger.funcname).is_none_or(|name| name.name != function.name) {
+                continue;
+            }
+            let relation = trigger.relation.as_ref()?;
+            let name = QualifiedName::of_range_var(relation);
+            every_row &= trigger.row;
+            tables.push((name.schema.map(str::to_owned), name.name.to_owned()));
+        }
+        for trigger in catalog.snapshot_triggers_of(function.name) {
+            every_row &= trigger.affected == pgls_catalog::TriggerAffected::Row;
+            tables.push((
+                Some(trigger.table_schema.clone()),
+                trigger.table_name.clone(),
+            ));
+        }
+        if !every_row {
+            return None;
+        }
+        let mut relations = tables.iter().map(|(schema, name)| {
+            catalog
+                .relation(schema.as_deref(), name, search_path)
+                .found()
+        });
+        let first = relations.next()??;
+        let one_table = relations.all(|relation| {
+            relation.is_some_and(|relation| {
+                relation.schema == first.schema && relation.name == first.name
+            })
+        });
+        let changed_later = file_context.later_stmts().iter().any(|stmt| {
+            let named = |relation: Option<&RangeVar>| {
+                relation.is_some_and(|relation| relation.relname == first.name)
+            };
+            match stmt {
+                NodeEnum::CreateStmt(create) => named(create.relation.as_ref()),
+                NodeEnum::AlterTableStmt(alter) => named(alter.relation.as_ref()),
+                NodeEnum::RenameStmt(rename) => named(rename.relation.as_ref()),
+                NodeEnum::DropStmt(_) => stmt.iter().any(|node| {
+                    matches!(node, pgls_query::NodeRef::String(name) if name.sval == first.name)
+                }),
+                _ => false,
+            }
+        });
+        (one_table && !changed_later).then_some(first)
     }
 }

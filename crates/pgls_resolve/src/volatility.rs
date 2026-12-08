@@ -9,7 +9,7 @@ use pgls_query::{NodeEnum, protobuf};
 
 use super::{expr::infer_expr, resolver::Resolver};
 use pgls_catalog::Behavior;
-use pgls_catalog::typing::{Decision, Type, TypeId, normalize_type_name};
+use pgls_catalog::typing::{Decision, Type, normalize_type_name};
 use pgls_catalog::{FunctionInfo, Lookup, OperatorKind, RelationKind};
 
 /// How many nodes of an expression [`contains_volatile_functions`] visits. A column default or a
@@ -387,17 +387,13 @@ fn cast_volatility(r: &mut Resolver<'_>, cast: &protobuf::TypeCast) -> Decision<
     };
     match source {
         Some(Type::Named(source)) if source == target => Decision::Known(false),
-        Some(Type::Named(source)) if is_builtin_type(&source) && is_builtin_type(&target) => {
+        Some(Type::Named(source)) if source.is_builtin() && target.is_builtin() => {
             Decision::Known(false)
         }
         // Expressions of unknown type other than literals become `text`.
-        Some(Type::UnknownLiteral) if is_builtin_type(&target) => Decision::Known(false),
+        Some(Type::UnknownLiteral) if target.is_builtin() => Decision::Known(false),
         _ => Decision::Unknown,
     }
-}
-
-fn is_builtin_type(id: &TypeId) -> bool {
-    matches!(id, TypeId::Snapshot(oid) if (1..FIRST_NORMAL_OBJECT_ID).contains(oid))
 }
 
 /// Whether the operators of an `A_Expr` are volatile. `BETWEEN` compares with `>=` and `<=`, and

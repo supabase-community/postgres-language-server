@@ -15,21 +15,22 @@ version              = "0.0.0"
 pgls_lexer                          = { workspace = true, optional = true }
 pgls_pretty_print_codegen.workspace = true
 pgls_query.workspace                = true
+pgls_statement_splitter.workspace   = true
+pgls_text_size.workspace            = true
 pgls_tokenizer.workspace            = true
 thiserror.workspace                 = true
 
 [dev-dependencies]
-camino.workspace                  = true
-dir-test.workspace                = true
-insta.workspace                   = true
-pgls_postgres_regress.workspace   = true
-pgls_pretty_print                 = { workspace = true, features = ["testing"] }
-pgls_query                        = { workspace = true, features = ["testing"] }
-pgls_statement_splitter.workspace = true
-prost-reflect.workspace           = true
-protox.workspace                  = true
-rayon.workspace                   = true
-regex.workspace                   = true
+camino.workspace                = true
+dir-test.workspace              = true
+insta.workspace                 = true
+pgls_postgres_regress.workspace = true
+pgls_pretty_print               = { workspace = true, features = ["testing"] }
+pgls_query                      = { workspace = true, features = ["testing"] }
+prost-reflect.workspace         = true
+protox.workspace                = true
+rayon.workspace                 = true
+regex.workspace                 = true
 
 [features]
 # `FormatResult::formats_to_itself`, for tests that check that formatting is idempotent, and

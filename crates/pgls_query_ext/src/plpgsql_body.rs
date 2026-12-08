@@ -49,6 +49,11 @@ use crate::plpgsql_compile::PlpgsqlCompiled;
 /// minutes to compile, so a tree this large is broken.
 const STATEMENTS_MAX: usize = 10_000_000;
 
+/// How many statements and expressions [`PlpgsqlBody::error_range`] parses to find a syntax error
+/// of their SQL. PL/pgSQL reports the line of the statement it located last, and the error is in
+/// it or in one of the next few expressions of the same statement, like the branches of an `IF`.
+const ERROR_PIECES_MAX: usize = 8;
+
 /// The body of a PL/pgSQL function or `DO` block in the text of the statement that holds it,
 /// split into its pieces, and what libpg_query's PL/pgSQL compiler makes of it: everything that
 /// is read of a body without a catalog, read once per text of the statement, see [`Self::of`].
@@ -518,24 +523,30 @@ impl PlpgsqlBody {
     }
 
     /// Where in the statement libpg_query's PL/pgSQL parser rejects the body, see
-    /// [`pgls_query::Error::Plpgsql`]: the first token from the start of the line of the error
-    /// on whose text its message says it is at or near. The line can be one before the statement
-    /// that fails, so the token can be an earlier one with the same text. `None`
-    /// for an error without a line or a token, like `RETURN cannot have a parameter in function
-    /// returning void`, and if the token isn't in the body, like the `SELECT` that PL/pgSQL
-    /// writes for a `PERFORM`.
+    /// [`pgls_query::Error::Plpgsql`]. A syntax error of the SQL of a statement or an expression
+    /// is where the SQL parser puts it, in the first of [`ERROR_PIECES_MAX`] statements and
+    /// expressions from the line of the error that it rejects with the same message: libpg_query
+    /// doesn't keep the position of an error inside the body (`internalpos`). Otherwise it is the
+    /// first token from the start of the line on whose text the message says it is at or near.
+    /// The line can be one before the statement that fails, so the token can be an earlier one
+    /// with the same text. `None` for an error without a line or a token, like `RETURN cannot
+    /// have a parameter in function returning void`, and if the token isn't in the body, like
+    /// the `SELECT` that PL/pgSQL writes for a `PERFORM`.
     ///
-    /// Takes O(body).
+    /// Takes O(body), and a parse of each statement and expression it tries.
     pub fn error_range(&self, error: &pgls_query::Error) -> Option<TextRange> {
         let pgls_query::Error::Plpgsql {
             lineno: Some(lineno),
-            ..
+            message,
         } = error
         else {
             return None;
         };
         let near = error.near()?;
         let line = self.line(*lineno)?;
+        if let Some(range) = self.sql_error_range(message, line) {
+            return Some(self.to_statement(range));
+        }
         let token = self
             .split
             .tokens
@@ -543,6 +554,46 @@ impl PlpgsqlBody {
             .iter()
             .find(|token| self.text(token.range) == near)?;
         Some(self.to_statement(token.range))
+    }
+
+    /// The token where the SQL parser rejects the SQL of a statement or an expression from `line`
+    /// on, with `message`, see [`Self::error_range`]. In the body.
+    fn sql_error_range(&self, message: &str, line: TextRange) -> Option<TextRange> {
+        let pieces = &self.split.pieces;
+        let first = pieces.partition_point(|piece| piece.range.start() < line.start());
+        let sql_pieces = pieces.get(first..)?.iter().filter(|piece| {
+            matches!(
+                piece.kind,
+                PlpgsqlPieceKind::Query | PlpgsqlPieceKind::Expression
+            )
+        });
+        for (index, piece) in sql_pieces.enumerate() {
+            if index == ERROR_PIECES_MAX {
+                tracing::debug!(
+                    "looked for a syntax error in {ERROR_PIECES_MAX} statements and expressions"
+                );
+                return None;
+            }
+            // PL/pgSQL parses an expression as `SELECT <expression>`.
+            let prefix = if piece.kind == PlpgsqlPieceKind::Expression {
+                "SELECT "
+            } else {
+                ""
+            };
+            let sql = format!("{prefix}{}", self.text(piece.range));
+            let Some((found, offset)) = pgls_query::syntax_error(&sql) else {
+                continue;
+            };
+            if found != message {
+                continue;
+            }
+            let offset = TextSize::try_from(offset.checked_sub(prefix.len())?).ok()?;
+            let at = piece.range.start() + offset;
+            let token = self.split.token_at(at)?;
+            debug_assert!(piece.range.contains_range(token.range));
+            return Some(token.range);
+        }
+        None
     }
 
     /// The statement that plpgsql_check names `name` on line `lineno`, like `RETURN QUERY` or
@@ -2764,15 +2815,26 @@ end $$";
             };
             assert_eq!(error_at(sql).as_deref(), Some(expected), "{sql}");
         }
-        // The error names line 1, the token is the first `from` after it.
+        // The error names line 1. The SQL parser rejects the second `from`.
         let sql = "create function f() returns void language plpgsql as $$\nbegin\n  null; select from from;\nend $$";
-        let start = sql.find("from").unwrap();
+        let start = sql.rfind("from").unwrap();
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let body = PlpgsqlBody::of(&ast, sql).unwrap();
         let error = pgls_query::parse_plpgsql(sql).unwrap_err();
         assert_eq!(
             body.error_range(&error).map(std::ops::Range::<usize>::from),
             Some(start..start + 4)
+        );
+        // In an expression, which PL/pgSQL parses as `SELECT <expression>`: the `*`.
+        let sql = "create function f(a int) returns int language plpgsql as $$\nbegin\n  return a + + * 2;\nend $$";
+        let start = sql.find("* 2").unwrap();
+        let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let body = PlpgsqlBody::of(&ast, sql).unwrap();
+        let error = pgls_query::parse_plpgsql(sql).unwrap_err();
+        assert_eq!(
+            body.error_range(&error).map(std::ops::Range::<usize>::from),
+            Some(start..start + 1),
+            "{error}"
         );
         // Neither a token nor one that is in the body.
         for sql in [

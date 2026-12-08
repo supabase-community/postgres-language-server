@@ -4,7 +4,7 @@ use super::prelude::*;
 
 /// Emits the declaration of a record, `r record;` or `r t%rowtype;`.
 pub(super) fn emit_plpgsql_rec(e: &mut EventEmitter, n: &PLpgSqlRec) {
-    let Some(declaration) = e.plpgsql_declaration(n.dno).cloned() else {
+    let Some(declaration) = e.plpgsql_declaration(n.dno) else {
         debug_assert!(false, "record {} has no declaration", n.refname);
         return;
     };

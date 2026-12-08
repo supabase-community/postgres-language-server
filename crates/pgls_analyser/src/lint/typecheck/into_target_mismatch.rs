@@ -41,7 +41,7 @@ declare_lint_rule! {
         version: "next",
         name: "intoTargetMismatch",
         severity: Severity::Warning,
-        recommended: false,
+        recommended: true,
         sources: &[RuleSource::PlpgsqlCheck("into-target-count")],
     }
 }

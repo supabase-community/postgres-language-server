@@ -1,4 +1,3 @@
--- options: {"report": "possible"}
 -- expect_lint/requireReturn
 -- expect_lint/requireReturn
 -- expect_lint/requireReturn
@@ -6,7 +5,7 @@
 -- expect_lint/requireReturn
 -- expect_lint/requireReturn
 -- expect_lint/requireReturn
--- Every path ends without a RETURN, as by default.
+-- Every path ends without a RETURN.
 create function f() returns int language plpgsql as $$
 begin
   raise notice 'no result';

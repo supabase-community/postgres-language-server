@@ -1,19 +1,26 @@
-use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, RuleScope};
+use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, PlpgsqlFunctionContext, RuleScope};
 use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
-use pgls_query::{NodeEnum, protobuf::p_lpg_sql_stmt::Node};
+use pgls_query::{
+    NodeEnum,
+    protobuf::{PLpgSqlStmtOpen, p_lpg_sql_datum, p_lpg_sql_stmt::Node},
+};
 use pgls_resolve::{Reference, ResolveParams};
 
 declare_lint_rule! {
-    /// A `CONSTANT` variable passed to an output parameter of a procedure.
+    /// A `CONSTANT` variable passed to an output parameter of a procedure, or opened as a cursor
+    /// without a name.
     ///
     /// `CALL` in PL/pgSQL stores the values of the procedure's `OUT` and `INOUT` parameters in
     /// the variables passed for them. A variable declared `CONSTANT` can't change, so PL/pgSQL
     /// fails when it runs the `CALL`
     /// ([`make_callstmt_target`](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2372)).
+    /// `OPEN` of a `refcursor` variable that is `NULL` stores the name of the new cursor in it,
+    /// so it fails the same way for a `CONSTANT` variable without a value
+    /// ([`exec_stmt_open`](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4657)).
     /// Postgres rejects the other assignments to a constant, like `:=` and `INTO`, when it
-    /// creates the function, but accepts this one, so it only shows when the statement runs.
+    /// creates the function, but accepts these, so they only show when the statement runs.
     ///
     /// The rule needs the procedure, from the database or created earlier in the file, to know
     /// which of its parameters are output parameters.
@@ -79,8 +86,13 @@ impl LinterRule for NoConstantAssignment {
         let queries = plpgsql.queries();
         let mut diagnostics = Vec::new();
         for (index, stmt) in function.statements().enumerate() {
-            let Some(Node::StmtCall(call)) = &stmt.node else {
-                continue;
+            let call = match &stmt.node {
+                Some(Node::StmtOpen(open)) => {
+                    diagnostics.extend(Self::open_of_unnamed_constant(plpgsql, index, open));
+                    continue;
+                }
+                Some(Node::StmtCall(call)) => call,
+                _ => continue,
             };
             let (Some(expr), Some(Some(root @ NodeEnum::CallStmt(call_stmt)))) =
                 (&call.expr, queries.get(index))
@@ -175,5 +187,38 @@ impl LinterRule for NoConstantAssignment {
             }
         }
         diagnostics
+    }
+}
+
+impl NoConstantAssignment {
+    /// The finding of an `OPEN` of a `CONSTANT` variable without a default, which is `NULL`, so
+    /// that `OPEN` stores the name of the new cursor in it.
+    fn open_of_unnamed_constant(
+        plpgsql: &PlpgsqlFunctionContext<'_>,
+        index: usize,
+        open: &PLpgSqlStmtOpen,
+    ) -> Option<LinterDiagnostic> {
+        let datum = usize::try_from(open.curvar)
+            .ok()
+            .and_then(|dno| plpgsql.function().datums.get(dno))?;
+        let Some(p_lpg_sql_datum::Node::Var(var)) = &datum.node else {
+            return None;
+        };
+        if !var.isconst || var.default_val.is_some() {
+            return None;
+        }
+        let name = &var.refname;
+        Some(
+            LinterDiagnostic::new(
+                rule_category!(),
+                plpgsql.statement_range(index),
+                markup! { "The OPEN assigns to the constant "<Emphasis>{name}</Emphasis>"." },
+            )
+            .detail(
+                None,
+                "The variable is NULL, so OPEN stores the name of the new cursor in it, and PL/pgSQL fails because it is CONSTANT.",
+            )
+            .note("Give the constant the name of the cursor as its value, or drop CONSTANT."),
+        )
     }
 }

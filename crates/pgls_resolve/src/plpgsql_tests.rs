@@ -983,6 +983,12 @@ const RUNTIME_ERRORS: &[(&str, &str, &str)] = &[
          accepted statement",
     ),
     (
+        "returning",
+        "RETURNING new.f1, new.f4",
+        "`joinview_upd_trig_fn` tests that RETURNING new.f1 in a trigger function is ambiguous \
+         between NEW and RETURNING's new: its trigger fails with 42702",
+    ),
+    (
         "truncate",
         "truncprim",
         "the function is created before the tables it fills",

@@ -411,7 +411,7 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     LinterRuleMetadata {
         group: "typecheck",
         name: "intoTargetMismatch",
-        recommended: false,
+        recommended: true,
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
@@ -579,7 +579,7 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     LinterRuleMetadata {
         group: "correctness",
         name: "noUnassignedOutParameters",
-        recommended: false,
+        recommended: true,
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
@@ -609,7 +609,7 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     LinterRuleMetadata {
         group: "correctness",
         name: "noUnreadVariables",
-        recommended: false,
+        recommended: true,
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
@@ -633,13 +633,13 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     LinterRuleMetadata {
         group: "correctness",
         name: "noUnusedParameters",
-        recommended: false,
+        recommended: true,
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
         group: "correctness",
         name: "noUnusedVariables",
-        recommended: false,
+        recommended: true,
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
@@ -1189,7 +1189,7 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_composite_out_parameter:
         Option<RuleConfiguration<pgls_analyser::options::NoCompositeOutParameter>>,
-    #[doc = "A CONSTANT variable passed to an output parameter of a procedure."]
+    #[doc = "A CONSTANT variable passed to an output parameter of a procedure, or opened as a cursor without a name."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_constant_assignment:
         Option<RuleConfiguration<pgls_analyser::options::NoConstantAssignment>>,
@@ -1204,7 +1204,7 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_implicit_assignment_cast:
         Option<RuleConfiguration<pgls_analyser::options::NoImplicitAssignmentCast>>,
-    #[doc = "INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING."]
+    #[doc = "INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING, or RETURN QUERY of a statement that returns no rows."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_into_without_returning:
         Option<RuleConfiguration<pgls_analyser::options::NoIntoWithoutReturning>>,
@@ -1313,7 +1313,7 @@ pub struct Rules {
     #[doc = "Prefer JSONB over JSON types."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefer_jsonb: Option<RuleConfiguration<pgls_analyser::options::PreferJsonb>>,
-    #[doc = "A VOLATILE PL/pgSQL function that could be declared STABLE."]
+    #[doc = "A PL/pgSQL function that could be declared STABLE or IMMUTABLE."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefer_lower_volatility:
         Option<RuleConfiguration<pgls_analyser::options::PreferLowerVolatility>>,

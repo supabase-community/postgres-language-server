@@ -165,7 +165,10 @@ impl Sweep {
         if pgls_query::parse(sql).is_ok() {
             let split = catch_unwind(|| {
                 let split = pgls_statement_splitter::split(sql);
-                split.parser_difference(sql).is_some() && !split.has_bare_label_cut(sql)
+                split
+                    .parser_difference(sql, pgls_pretty_print::normalize_ast)
+                    .is_some()
+                    && !split.has_bare_label_cut(sql)
             });
             if split.unwrap_or(true) {
                 self.find("splitter", sql);

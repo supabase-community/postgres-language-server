@@ -8,6 +8,9 @@ begin
   execute 'delete from ' || quote_ident(tab);
   execute 'delete from t where name = ' || quote_literal(tab) || ' or name = ' || quote_nullable(tab);
   execute format('delete from %I', tab);
+  execute format('delete from %I where name = %L', tab, tab);
+  -- A format string that isn't a literal.
+  execute format(tab, n);
   execute 'delete from t where name = $1' using tab;
   -- Not a string.
   execute 'delete from t where id = ' || n;

@@ -10,7 +10,10 @@
 //! expression, like `RETURN x`.
 //!
 //! A read is claimed wherever an expression may read the variable: a name in it is that of a
-//! variable in scope, or of a parameter, or a `$n` names the parameter. A name that is also a
+//! variable in scope, or of a parameter, or a `$n` names the parameter. An unqualified name reads
+//! the innermost variable of that name, as Postgres resolves it, so a variable that the variable
+//! of a `FOR` loop hides isn't read in the loop. A qualified name, like `outer.x`, may read any
+//! variable of that name in scope. A name that is also a
 //! column, a field or a function counts too, so the reads are a superset of Postgres' and a
 //! variable that isn't read certainly isn't. Like plpgsql_check, the target of an assignment
 //! isn't read by it unless its value or subscripts name it, and the text of dynamic SQL, which
@@ -201,18 +204,14 @@ impl PlpgsqlUsage {
                 self.reads_unknown = true;
                 return reads;
             };
+            let mut qualified = false;
             for token in &scanned.tokens {
+                let after_dot = std::mem::replace(&mut qualified, token.token() == Token::Ascii46);
                 let Some(token_text) = token.text(text) else {
                     continue;
                 };
                 if token.token() == Token::Param {
-                    // `$n` names the n-th parameter, whose datum is the n-th.
-                    let parameter = token_text
-                        .strip_prefix('$')
-                        .and_then(|number| number.parse::<usize>().ok())
-                        .and_then(|number| number.checked_sub(1))
-                        .filter(|&index| index < context.params.len());
-                    reads.extend(parameter);
+                    reads.extend(Self::parameter(token_text, context));
                     continue;
                 }
                 if token.token() != Token::Ident && token.keyword_kind() == KeywordKind::NoKeyword {
@@ -232,15 +231,50 @@ impl PlpgsqlUsage {
                     continue;
                 };
                 if scope.may_be_alias(&name) {
-                    self.reads_unknown = true;
+                    // An alias reads its target, any variable of that name in scope.
+                    match scope.alias_target(&name) {
+                        Some(target) if target.starts_with('$') => {
+                            reads.extend(Self::parameter(target, context));
+                        }
+                        Some(target) => {
+                            reads.extend(
+                                context
+                                    .params
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, param)| param.name.as_deref() == Some(target))
+                                    .map(|(index, _)| index),
+                            );
+                            reads
+                                .extend(scope.variables_named(target).map(|variable| variable.dno));
+                        }
+                        None => self.reads_unknown = true,
+                    }
                 }
-                reads.extend(scope.variables_named(&name).map(|variable| variable.dno));
+                if after_dot {
+                    reads.extend(scope.variables_named(&name).map(|variable| variable.dno));
+                } else {
+                    reads.extend(
+                        scope
+                            .variables_named(&name)
+                            .next()
+                            .map(|variable| variable.dno),
+                    );
+                }
             }
         }
         if pragma {
             reads.extend(target);
         }
         reads
+    }
+
+    /// The datum of the parameter `$n`, the n-th datum.
+    fn parameter(text: &str, context: &FunctionContext) -> Option<usize> {
+        text.strip_prefix('$')
+            .and_then(|number| number.parse::<usize>().ok())
+            .and_then(|number| number.checked_sub(1))
+            .filter(|&index| index < context.params.len())
     }
 }
 
@@ -365,17 +399,41 @@ mod tests {
     }
 
     #[test]
-    fn aliases_may_read_any_variable() {
+    fn aliases_read_their_target() {
         let (read, _) = usage(
             "create function f(int) returns int language plpgsql as $$
             declare
               a alias for $1;
+              x int;
+              b alias for x;
+              c alias for b;
               unused int;
             begin
-              return a + 1;
+              return a + c;
             end $$",
         );
-        assert_eq!(read, ["$1", "unused"]);
+        assert_eq!(read, ["$1", "x"]);
+    }
+
+    #[test]
+    fn loop_variables_hide_variables_of_their_name() {
+        let (read, _) = usage(
+            "create function f() returns setof int language plpgsql as $$
+            <<blk>>
+            declare
+              i int;
+              j int;
+            begin
+              for i in 1 .. 2 loop
+                return next i;
+              end loop;
+              for j in 1 .. 2 loop
+                return next blk.j + 1;
+              end loop;
+            end $$",
+        );
+        // The first loop's `i`, and a qualified `j` may be either.
+        assert_eq!(read, ["j", "i", "j"]);
     }
 
     #[test]

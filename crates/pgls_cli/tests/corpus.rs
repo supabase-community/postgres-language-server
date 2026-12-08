@@ -556,7 +556,9 @@ impl Summary {
                     }
                 }
             }
-            let split = catch_unwind(AssertUnwindSafe(|| split.parser_difference(&sql)));
+            let split = catch_unwind(AssertUnwindSafe(|| {
+                split.parser_difference(&sql, pgls_pretty_print::normalize_ast)
+            }));
             if let Some(offset) = split.unwrap_or(Some(TextSize::from(0))) {
                 self.oracles.split.push(at(offset));
             }

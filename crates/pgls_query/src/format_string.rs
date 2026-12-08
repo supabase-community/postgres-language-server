@@ -21,6 +21,9 @@ pub struct FormatCheck {
     /// For each argument after the format string, whether a conversion reads it, up to the
     /// error. Empty if the number of arguments is unknown.
     pub read: Vec<bool>,
+    /// For each argument after the format string, whether a `%s` inserts it as it is, without
+    /// quoting, up to the error. Empty if the number of arguments is unknown.
+    pub unquoted: Vec<bool>,
 }
 
 /// An error that `format()` raises.
@@ -91,14 +94,24 @@ impl<'a> FormatString<'a> {
     /// Cost: O(length of the string).
     pub fn check(&self, arguments: Option<usize>) -> FormatCheck {
         let mut read = vec![false; arguments.unwrap_or(0)];
-        let error = self.scan(arguments, &mut read).err();
-        FormatCheck { error, read }
+        let mut unquoted = vec![false; arguments.unwrap_or(0)];
+        let error = self.scan(arguments, &mut read, &mut unquoted).err();
+        FormatCheck {
+            error,
+            read,
+            unquoted,
+        }
     }
 
     /// The main loop of [`text_format`].
     ///
     /// [`text_format`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/varlena.c#L5899
-    fn scan(&self, arguments: Option<usize>, read: &mut [bool]) -> Result<(), FormatError> {
+    fn scan(
+        &self,
+        arguments: Option<usize>,
+        read: &mut [bool],
+        unquoted: &mut [bool],
+    ) -> Result<(), FormatError> {
         let mut scanner = Scanner {
             text: self.text,
             bytes: self.text.as_bytes(),
@@ -107,15 +120,16 @@ impl<'a> FormatString<'a> {
         };
         // The next argument to read, counted from 1 after the format string.
         let mut next: u64 = 1;
-        let mut read_argument = |scanner: &Scanner, argument: u64| {
+        let mut read_argument = |scanner: &Scanner, argument: u64, as_is: bool| {
             // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/varlena.c#L6082
             if arguments.is_none() {
                 return Ok(());
             }
-            match usize::try_from(argument - 1)
-                .ok()
-                .and_then(|index| read.get_mut(index))
-            {
+            let index = usize::try_from(argument - 1).ok();
+            if as_is && let Some(unquoted) = index.and_then(|index| unquoted.get_mut(index)) {
+                *unquoted = true;
+            }
+            match index.and_then(|index| read.get_mut(index)) {
                 Some(read) => {
                     *read = true;
                     Ok(())
@@ -154,13 +168,14 @@ impl<'a> FormatString<'a> {
                 if let Width::At(argument) = width {
                     next = u64::from(argument);
                 }
-                read_argument(&scanner, next)?;
+                read_argument(&scanner, next, false)?;
                 next += 1;
             }
             if let Some(argument) = specifier.argument {
                 next = u64::from(argument);
             }
-            read_argument(&scanner, next)?;
+            // `%s` inserts the value as it is, `%I` and `%L` quote it.
+            read_argument(&scanner, next, scanner.current() == Some(b's'))?;
             next += 1;
 
             scanner.at += 1;
@@ -383,5 +398,16 @@ mod tests {
         assert_eq!(read("%*3$s", 4), [false, false, true, true]);
         assert_eq!(read("%1$*3$s %s", 3), [true, true, true]);
         assert_eq!(read("%10s %%", 1), [true]);
+    }
+
+    #[test]
+    fn arguments_inserted_as_they_are() {
+        let unquoted = |format: &str, arguments: usize| {
+            FormatString::new(format).check(Some(arguments)).unquoted
+        };
+        assert_eq!(unquoted("%s %I %L", 3), [true, false, false]);
+        // The width isn't inserted.
+        assert_eq!(unquoted("%*s", 2), [false, true]);
+        assert_eq!(unquoted("%2$I %1$s", 2), [true, false]);
     }
 }

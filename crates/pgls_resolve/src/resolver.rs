@@ -337,6 +337,23 @@ impl<'a> Resolver<'a> {
         })
     }
 
+    /// Whether PL/pgSQL certainly reads `qualifier.name` as its own: a field of the record
+    /// variable `qualifier`, or the variable `name` of the block labelled `qualifier`
+    /// ([`resolve_column_ref`]). Not a name that an `ALIAS FOR` may give.
+    ///
+    /// [`resolve_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1083
+    pub(crate) fn is_plpgsql_qualified_name(&self, qualifier: &str, name: &str) -> bool {
+        let Some(scope) = self.plpgsql() else {
+            return false;
+        };
+        if scope.labelled_variable(qualifier, name).is_some() {
+            return true;
+        }
+        scope
+            .variable_named(qualifier)
+            .is_some_and(|variable| variable.record)
+    }
+
     /// Whether a relation that the catalog doesn't have may be a transition table of a trigger
     /// that calls the PL/pgSQL trigger function being resolved, like `new_table` in
     /// `REFERENCING NEW TABLE AS new_table`, which queries reference by unqualified name

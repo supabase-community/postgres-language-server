@@ -72,6 +72,24 @@ const KNOWN_ARTEFACTS: &[(&str, &str, &str)] = &[
          `compostype` fails when it runs",
     ),
     (
+        "plpgsql",
+        "begin\n  return (1, 'hello');\nend",
+        "`compos()` tests that returning a row of an integer and an unknown literal from a \
+         function returning `compostype` fails when it runs",
+    ),
+    (
+        "plpgsql",
+        "rc constant refcursor;\nbegin\n    open rc",
+        "`constant_refcursor()` tests that `OPEN` of a `CONSTANT` refcursor without a value fails \
+         when it runs",
+    ),
+    (
+        "returning",
+        "RETURNING new.f1, new.f4 INTO new.f1, new.f4;  -- should fail",
+        "`joinview_upd_trig_fn` tests that `new.f1` in `RETURNING` is ambiguous between the \
+         field of `NEW` and the new row, which PL/pgSQL raises when it runs",
+    ),
+    (
         "transactions",
         "writetest",
         "`DROP TABLE writetest` fails in a read-only session, so the table still exists",
@@ -655,6 +673,26 @@ mod plpgsql_check_oracle {
     /// How many characters of a finding's text or message the report shows.
     const REPORTED_CHARS_MAX: usize = 80;
 
+    /// The rules that report Postgres' errors which plpgsql_check passes on without a check of
+    /// its own, by SQLSTATE: the integration shows them under `plpgsql_check`.
+    const RULES_OF_SQLSTATES: &[(&str, &str)] = &[
+        ("42P01", "unknownRelation"),
+        ("42883", "unknownFunction"),
+        ("42703", "unknownColumn"),
+        ("42702", "ambiguousColumn"),
+        ("42704", "unknownType"),
+    ];
+
+    /// plpgsql_check's message whose hint tells which rule it is: a conversion that may fail
+    /// (`assignmentTypeMismatch`) or one that only costs (`noImplicitAssignmentCast`). Both rules
+    /// tell a conversion through text that certainly fails from one that may succeed, which the
+    /// hint doesn't, so a finding of either rule at its sites is the same finding.
+    const MESSAGE_WITH_RULE_IN_HINT: &str = "target type is different type than source type";
+
+    /// The rules that may report what plpgsql_check reports with [`MESSAGE_WITH_RULE_IN_HINT`].
+    const RULES_OF_MESSAGE_WITH_RULE_IN_HINT: &[&str] =
+        &["assignmentTypeMismatch", "noImplicitAssignmentCast"];
+
     /// Compares the static ports of plpgsql_check's checks, the rules with a
     /// `RuleSource::PlpgsqlCheck`, with the plpgsql_check extension, on every PL/pgSQL function
     /// of Postgres' regression suite of the server's major version that Postgres accepted, and of
@@ -666,7 +704,8 @@ mod plpgsql_check_oracle {
     /// and a trigger function at the first `CREATE TRIGGER` that uses it. Every rule runs over
     /// the file like lint does. A plpgsql_check finding that has a rule's category
     /// (`PlPgSqlCheckIssue::rule`) and a finding of that rule at one of its [`RuleSites`] are the
-    /// same finding, as in the workspace.
+    /// same finding, as in the workspace. So are one with a SQLSTATE of [`RULES_OF_SQLSTATES`],
+    /// which the workspace shows under `plpgsql_check`, and a finding of the rule of the SQLSTATE.
     ///
     /// The counts per rule, the plpgsql_check findings that no rule ports, by message, and the
     /// findings of only one side are snapshotted per major version. A gap doesn't fail the test,
@@ -822,7 +861,9 @@ mod plpgsql_check_oracle {
             let rules = ported
                 .0
                 .keys()
-                .map(|rule| (rule.to_string(), Counts::default()))
+                .copied()
+                .chain(RULES_OF_SQLSTATES.iter().map(|(_, rule)| *rule))
+                .map(|rule| (rule.to_owned(), Counts::default()))
                 .collect();
             Self {
                 catalog: catalog(version),
@@ -1144,11 +1185,26 @@ mod plpgsql_check_oracle {
             for diagnostic in &function.diagnostics {
                 let description = PrintDescription(diagnostic).to_string();
                 let message = description.split("\n\n").next().unwrap_or_default();
+                let mut shown = truncate(message, REPORTED_CHARS_MAX);
+                if message == MESSAGE_WITH_RULE_IN_HINT {
+                    let hint = diagnostic.advices.hint.as_deref().unwrap_or("none");
+                    shown.push_str(&format!("; hint: {}", truncate(hint, REPORTED_CHARS_MAX)));
+                }
                 let at = diagnostic
                     .span
                     .map_or(range.start(), |span| range.start() + span.start());
-                let Some(rule) = diagnostic.category.name().strip_prefix("lint/") else {
-                    let state = diagnostic.advices.code.as_deref().unwrap_or("-");
+                let state = diagnostic.advices.code.as_deref().unwrap_or("-");
+                let rule = diagnostic
+                    .category
+                    .name()
+                    .strip_prefix("lint/")
+                    .or_else(|| {
+                        RULES_OF_SQLSTATES
+                            .iter()
+                            .find(|(code, _)| *code == state)
+                            .map(|(_, rule)| *rule)
+                    });
+                let Some(rule) = rule else {
                     *self
                         .unmapped
                         .entry(format!("{state} {}", Self::message_template(message)))
@@ -1156,35 +1212,36 @@ mod plpgsql_check_oracle {
                     self.extension_only.push(ReportLine::new(
                         file,
                         at,
-                        format!(
-                            "plpgsql_check {state}: {}",
-                            truncate(message, REPORTED_CHARS_MAX)
-                        ),
+                        format!("plpgsql_check {state}: {shown}"),
                     ));
                     continue;
                 };
                 let sites = diagnostic
                     .span
                     .map(|span| RuleSites::of(span, body, body.function(), range.len()));
-                let mut matched = false;
+                let rules = if message == MESSAGE_WITH_RULE_IN_HINT {
+                    RULES_OF_MESSAGE_WITH_RULE_IN_HINT
+                } else {
+                    std::slice::from_ref(&rule)
+                };
+                let mut matched = None;
                 for (finding_rule, finding, finding_matched) in &mut findings {
-                    if *finding_rule == rule
+                    if rules.contains(finding_rule)
                         && sites.as_ref().is_some_and(|sites| sites.contains(*finding))
                     {
                         *finding_matched = true;
-                        matched = true;
+                        matched = Some(*finding_rule);
                     }
                 }
+                let rule = matched.unwrap_or(rule);
+                let matched = matched.is_some();
                 let counts = self.rules.entry(rule.to_owned()).or_default();
                 if matched {
                     counts.both += 1;
                 } else {
                     counts.extension_only += 1;
-                    self.extension_only.push(ReportLine::new(
-                        file,
-                        at,
-                        format!("{rule}: {}", truncate(message, REPORTED_CHARS_MAX)),
-                    ));
+                    self.extension_only
+                        .push(ReportLine::new(file, at, format!("{rule}: {shown}")));
                 }
             }
             for (rule, finding, matched) in findings {
@@ -1250,7 +1307,22 @@ mod plpgsql_check_oracle {
                     .ported
                     .0
                     .get(rule.as_str())
-                    .map_or_else(|| "no port".to_owned(), |ids| ids.join(", "));
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .map(str::to_owned)
+                    .chain(
+                        RULES_OF_SQLSTATES
+                            .iter()
+                            .filter(|(_, of)| of == rule)
+                            .map(|(code, _)| format!("SQLSTATE {code}")),
+                    )
+                    .collect::<Vec<_>>();
+                let ids = if ids.is_empty() {
+                    "no port".to_owned()
+                } else {
+                    ids.join(", ")
+                };
                 report.push_str(&format!(
                     "{rule} ({ids}): {}, {}, {}\n",
                     counts.both, counts.extension_only, counts.static_only
