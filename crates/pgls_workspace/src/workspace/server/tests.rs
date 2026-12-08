@@ -2619,6 +2619,7 @@ async fn skip_fn_bodies_leaves_plpgsql_bodies_as_written() {
             project_key,
             path,
             range: None,
+            generation: None,
         })
         .expect("Unable to pull formatting")
         .formatted;
