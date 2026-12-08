@@ -72,6 +72,53 @@ nav:
 plugins:
   - search
   - mike
+  # Writes llms.txt, llms-full.txt and a Markdown copy of each page listed here next to its HTML
+  # (getting_started/index.md), for coding agents. Add new pages here: a page missing from these
+  # sections gets no copy.
+  - llmstxt:
+      markdown_description: >-
+        One binary, `postgres-language-server`, runs both the CLI and the language server. It lints
+        migrations, type-checks and formats SQL, and completes it in the editor, against a snapshot
+        of the schema of a Postgres database it connects to. Configuration lives in
+        `postgres-language-server.jsonc`, created by `postgres-language-server init`. The checks that
+        need the database are skipped when its connection is disabled (`--disable-db`).
+      full_output: llms-full.txt
+      sections:
+        Getting Started:
+          - index.md: Overview of the features
+          - installation.md: Install the CLI with a package manager, Homebrew, Nix or a binary
+          - getting_started.md: Create a configuration file and run the first check
+          - guides/ide_setup.md: Set up VS Code, Neovim, Emacs, Helix, Zed, Sublime Text and others
+        Configuration:
+          - configuration.md: Every option of `postgres-language-server.jsonc`
+          - guides/configure_database.md: Connect to a database, Supabase projects, read-only access
+          - guides/vcs_integration.md: Choose the files to check, use the VCS ignore file, check changed files
+          - guides/suppressions.md: Suppress a rule for a statement, a block or a file
+        Features:
+          - features/syntax_diagnostics.md
+          - features/linting.md: Lint rules for migrations
+          - features/database_linting.md: Lints run against the database
+          - features/type_checking.md: Type check statements against the database
+          - features/formatting.md: Format SQL
+          - features/plpgsql.md
+          - features/editor_features.md: Completions, hover, inlay hints, semantic highlighting
+        Guides:
+          - guides/checking_migrations.md
+          - guides/continuous_integration.md: Run the checks in CI with GitHub Actions
+          - guides/formatting_declarative_schemas.md
+          - guides/sql_templates.md
+          - guides/browser.md: Run it in a web worker with Monaco or CodeMirror
+        Reference:
+          - reference/cli.md: Every command and option of the CLI
+          - reference/rules.md: All lint rules, with links to each rule
+          - reference/database_rules.md: All database lint rules
+          - reference/env_variables.md
+          - reference/editor_integration.md
+          - guides/upgrading_to_0_27.md
+        # One page per rule. llmstxt.org marks this section as skippable.
+        Optional:
+          - reference/rules/*.md
+          - reference/database-rules/*.md
   # The docs generator lives in docs/codegen, the README demos' sources in docs/demos.
   - exclude:
       glob:
