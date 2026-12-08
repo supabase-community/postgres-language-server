@@ -28,6 +28,7 @@ pub(crate) fn pull_references(
         path,
         position: get_cursor_position(session, doc, position)?,
         include_declaration: params.context.include_declaration,
+        generation: doc.generation,
     }) {
         Ok(result) => Ok(Some(result)),
         Err(WorkspaceError::DatabaseConnectionError(_)) => Ok(None),
