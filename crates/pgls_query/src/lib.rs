@@ -27,7 +27,7 @@ pub use error::*;
 pub use fingerprint::*;
 pub use format_string::{FormatCheck, FormatError, FormatErrorKind, FormatString};
 #[cfg(feature = "testing")]
-pub use grammar::LrParser;
+pub use grammar::{LrParser, RuleCoverage, RuleSentence};
 pub use identifier::Identifier;
 pub use iter_mut::*;
 pub use iter_ref::*;
