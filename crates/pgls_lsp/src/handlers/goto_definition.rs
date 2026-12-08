@@ -28,6 +28,7 @@ pub(crate) fn pull_definition(
         project_key,
         path,
         position: get_cursor_position(session, doc, position)?,
+        generation: doc.generation,
     }) {
         Ok(result) => Ok(Some(result)),
         Err(WorkspaceError::DatabaseConnectionError(_)) => Ok(None),
