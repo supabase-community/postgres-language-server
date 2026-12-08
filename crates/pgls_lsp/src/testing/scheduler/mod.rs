@@ -34,6 +34,13 @@
     clippy::indexing_slicing,
     reason = "a test should fail loudly on what it didn't expect"
 )]
+#![cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the exhaustive explorations run in the tests; the `lsp_steps` fuzz target only walks"
+    )
+)]
 
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
@@ -55,7 +62,7 @@ use pgls_workspace::workspace::{
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use tower_lsp_server::ls_types::{self as lsp, PublishDiagnosticsParams, Uri};
 
-mod faults;
+pub(super) mod faults;
 
 use super::Server;
 use super::simulation::{

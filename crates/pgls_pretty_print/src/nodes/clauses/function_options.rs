@@ -206,8 +206,10 @@ pub(crate) fn format_function_option(e: &mut EventEmitter, d: &pgls_query::proto
             "support" => {
                 e.token(TokenKind::IDENT("support".to_string()));
                 e.space();
+                // The list of the parts of the function's name, `schema.name`.
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8784
                 if let Some(ref arg) = d.arg {
-                    emit_node(e, arg);
+                    emit_any_name(e, arg);
                 }
             }
             "set" => {
