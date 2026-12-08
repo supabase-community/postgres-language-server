@@ -315,6 +315,19 @@ const CASES: &[(&str, Expect)] = &[
         Detect("42883", Kind::Function),
     ),
     ("select add_one(now())", Detect("42883", Kind::Function)),
+    // `VARIADIC` passes the variadic array itself, also by name.
+    (
+        "select total(variadic array[1, 2]), total(variadic nums => array[1]), \
+         concat(variadic array['a', 'b'])",
+        Accept,
+    ),
+    (
+        "select total(variadic array['x'::text])",
+        Detect("42883", Kind::Function),
+    ),
+    ("select concat(variadic 1)", Miss("42804")),
+    // Named arguments match a variadic parameter only with `VARIADIC`.
+    ("select total(nums => 1)", Miss("42883")),
     ("call note_item(1::int8, 'x')", Accept),
     ("call note_item(1, 'x')", Detect("42725", Kind::Function)),
     (
