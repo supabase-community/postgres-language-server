@@ -33,6 +33,7 @@
     reason = "a test should fail loudly on what it didn't expect"
 )]
 
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
@@ -265,7 +266,7 @@ struct World {
     /// Whether the shell holds pools of the connection.
     pools: bool,
     /// The newest settings version each document had (W1).
-    settings_versions: Vec<Option<u64>>,
+    settings_versions: HashMap<PgLSPath, u64>,
     /// The catalogs that loads returned, with the schema changes before each load started (W3).
     catalogs: Vec<(Arc<Snapshot>, u32)>,
     /// The fingerprint of the settings that the connection last failed with, until it works (W2).
@@ -298,7 +299,7 @@ impl World {
             changes: 0,
             waits: 0,
             pools: false,
-            settings_versions: vec![None; documents],
+            settings_versions: HashMap::new(),
             catalogs: Vec::new(),
             connection_failed_with: None,
             query_failed_with: None,
@@ -353,7 +354,9 @@ impl World {
         }
         (self.now, self.configuration, self.configured).hash(&mut state);
         (&self.opens, &self.versions, self.changes, self.waits).hash(&mut state);
-        (self.pools, &self.settings_versions).hash(&mut state);
+        let mut settings_versions: Vec<_> = self.settings_versions.iter().collect();
+        settings_versions.sort_unstable();
+        (self.pools, settings_versions).hash(&mut state);
         (self.connection_failed_with, self.query_failed_with).hash(&mut state);
         state.finish()
     }
@@ -762,16 +765,8 @@ impl World {
 
     /// The invariants that hold after every step.
     fn check(&mut self) {
-        for doc in 0..self.opens.len() {
-            if let Some(document) = self.state.document(&Self::path(doc)) {
-                let version = document.settings_version();
-                assert!(
-                    self.settings_versions[doc].is_none_or(|had| had <= version),
-                    "W1: a document got older settings than it had"
-                );
-                self.settings_versions[doc] = Some(version);
-            }
-        }
+        self.state
+            .check_settings_only_get_newer(&mut self.settings_versions);
         for request in &self.requests {
             let doc = request.snapshot.document(None).unwrap();
             let path = Self::path(request.doc);
@@ -787,18 +782,11 @@ impl World {
                 "W1: a snapshot's settings or its document's changed"
             );
         }
-        if let CatalogStatus::Loaded(catalog) = self.state.catalog(&self.key, self.now) {
-            let started = self
-                .catalogs
+        self.state.check_catalogs(|_, catalog| {
+            self.catalogs
                 .iter()
-                .find(|(loaded, _)| Arc::ptr_eq(loaded, &catalog))
-                .map(|(_, started)| *started);
-            assert_eq!(
-                started,
-                Some(self.changes),
-                "W3: the core's catalog was loaded before a schema change"
-            );
-        }
+                .any(|(loaded, started)| Arc::ptr_eq(loaded, catalog) && *started == self.changes)
+        });
     }
 
     /// W5: what holds when no request has anything left to do.
@@ -809,22 +797,12 @@ impl World {
                 .all(|request| request.phase == Phase::Done),
             "W5: a request waits for a load that isn't in flight"
         );
-        assert_eq!(self.state.loading(&self.key), None, "W5: a load is stuck");
-        if self.configuration == Configuration::NoDatabase {
-            assert_eq!(
-                self.state.connection_count(),
-                0,
-                "W5: the core keeps a connection that no settings use"
-            );
-            assert!(
-                !self.pools,
-                "W5: pools of a connection that no settings use"
-            );
-        }
-        assert!(
-            !self.pools || self.state.next_deadline().is_some(),
-            "W5: pools without a deadline"
-        );
+        let pools = if self.pools {
+            std::slice::from_ref(&self.key)
+        } else {
+            &[]
+        };
+        self.state.check_quiescent(pools);
     }
 
     /// Explores every order within `bounds`. Returns the states visited.
