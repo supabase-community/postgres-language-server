@@ -119,7 +119,7 @@ impl PlpgsqlParseResult {
             return None;
         }
         let mut result = Self::compile(&parsed.deparse().ok()?).ok()?;
-        let functions = &mut result.protobuf.functions;
+        let functions = &mut result.functions;
         (functions.len() == replaced.len()
             && functions
                 .iter_mut()
