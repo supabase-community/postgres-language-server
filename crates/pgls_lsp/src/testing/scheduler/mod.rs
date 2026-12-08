@@ -49,10 +49,13 @@ use pgls_line_index::{LineIndex, PositionEncoding, WideEncoding};
 use pgls_workspace::Workspace;
 use pgls_workspace::workspace::server::WorkspaceServer;
 use pgls_workspace::workspace::{
-    CloseFileParams, OpenFileParams, ProjectKey, RegisterProjectFolderParams, UpdateSettingsParams,
+    CloseFileParams, FindProjectParams, OpenFileParams, ProjectKey, RegisterProjectFolderParams,
+    UpdateSettingsParams,
 };
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use tower_lsp_server::ls_types::{self as lsp, PublishDiagnosticsParams, Uri};
+
+mod faults;
 
 use super::Server;
 use super::simulation::{
@@ -146,6 +149,8 @@ enum Choice {
     Probed,
     /// A request reads the workspace with its snapshot's generation, and converts what it read.
     Read(usize),
+    /// The client, the configuration, the database or the clock of [`faults`] do something.
+    Act(faults::Act),
 }
 
 /// A publish on its way to the client, with the time the document was open that it belongs to.
@@ -190,8 +195,11 @@ impl Request {
 /// workspace holds when a run reads it.
 struct Workspaces {
     uris: Vec<Uri>,
-    live: Option<(WorkspaceServer, ProjectKey)>,
-    scratch: (WorkspaceServer, ProjectKey),
+    live: Option<(Arc<WorkspaceServer>, ProjectKey)>,
+    scratch: (Arc<WorkspaceServer>, ProjectKey),
+    /// The simulated databases, the clock and the projects of [`faults`], whose scratch workspace
+    /// has the settings of the live one.
+    faults: Option<faults::Faults>,
     /// The diagnostics of a fresh analysis, see [`ClientDocument::sorted`], by linter setting and
     /// text.
     fresh: [FxHashMap<String, Vec<String>>; 2],
@@ -238,7 +246,7 @@ impl Workspaces {
 
     fn new(documents: usize, live: bool) -> Self {
         let workspace = || {
-            let workspace = WorkspaceServer::new();
+            let workspace = Arc::new(WorkspaceServer::new());
             let key = workspace
                 .register_project_folder(RegisterProjectFolderParams {
                     path: None,
@@ -254,6 +262,7 @@ impl Workspaces {
                 .collect(),
             live: live.then(workspace),
             scratch: workspace(),
+            faults: None,
             fresh: Default::default(),
             results: Vec::new(),
             analyses: FxHashMap::default(),
@@ -262,6 +271,28 @@ impl Workspaces {
 
     fn doc(&self, uri: &Uri) -> usize {
         self.uris.iter().position(|u| u == uri).unwrap()
+    }
+
+    /// The project of `uri` in `workspace`, found as the session finds it: the project whose
+    /// folder contains it, else `fallback`, the project without a folder.
+    fn project_key(workspace: &WorkspaceServer, fallback: ProjectKey, uri: &Uri) -> ProjectKey {
+        let path = PgLSPath::new(document_path(uri));
+        workspace
+            .find_project(FindProjectParams { path })
+            .ok()
+            .flatten()
+            .unwrap_or(fallback)
+    }
+
+    /// Writes `write` to `workspace` as the session does: a write that fails closes the file.
+    fn write(workspace: &WorkspaceServer, fallback: ProjectKey, write: Write) -> Option<u64> {
+        let uri = write.uri().clone();
+        let project_key = Self::project_key(workspace, fallback, &uri);
+        write.apply(workspace, project_key).unwrap_or_else(|_| {
+            let path = PgLSPath::new(document_path(&uri));
+            let _ = workspace.close_file(CloseFileParams { project_key, path });
+            None
+        })
     }
 
     /// Runs `analyse` on the scratch workspace with `text`, or closed.
@@ -292,21 +323,29 @@ impl Workspaces {
                 });
             }
         }
-        analyse.execute(workspace, *key)
+        analyse.execute(&**workspace, *key)
     }
 
     /// The diagnostics that a fresh session and workspace publish for `text`.
     fn fresh(&mut self, doc: usize, text: &str, linter: bool) -> Vec<String> {
-        if let Some(diagnostics) = self.fresh[usize::from(linter)].get(text) {
+        // With faults, the scratch workspace has the live one's settings and schemas, and the
+        // cache is cleared when they change.
+        let (linter, cached) = match &mut self.faults {
+            Some(faults) => (true, faults.fresh_key(&self.scratch.0, doc, text)),
+            None => (linter, text.to_string()),
+        };
+        if let Some(diagnostics) = self.fresh[usize::from(linter)].get(&cached) {
             return diagnostics.clone();
         }
         let (workspace, project_key) = &self.scratch;
-        Self::set_linter(workspace, *project_key, linter);
+        if self.faults.is_none() {
+            Self::set_linter(workspace, *project_key, linter);
+        }
         let mut core = SessionState::new(DebounceDurations::default(), Self::ENCODING);
         let mut effects = VecDeque::new();
         let mut published = None;
         let mut next = Vec::new();
-        let write = |write: Write| write.apply(workspace, *project_key).unwrap();
+        let write = |write: Write| Self::write(workspace, *project_key, write);
         core.step(
             Duration::ZERO,
             Event::DidOpen {
@@ -321,10 +360,11 @@ impl Workspaces {
         while let Some(effect) = effects.pop_front() {
             match effect {
                 Effect::Analyse(analyse) => {
+                    let key = Self::project_key(workspace, *project_key, &analyse.uri);
                     let analysed = Event::Analysed {
                         slot: analyse.slot,
                         run: analyse.run,
-                        diagnostics: analyse.execute(workspace, *project_key),
+                        diagnostics: analyse.execute(&**workspace, key),
                     };
                     core.step(Duration::ZERO, analysed, write, &mut next);
                     effects.extend(next.drain(..));
@@ -336,7 +376,7 @@ impl Workspaces {
             }
         }
         let diagnostics = published.expect("a fresh session publishes");
-        self.fresh[usize::from(linter)].insert(text.to_string(), diagnostics.clone());
+        self.fresh[usize::from(linter)].insert(cached, diagnostics.clone());
         diagnostics
     }
 }
@@ -368,6 +408,8 @@ struct World {
     backoff: bool,
     /// Whether a probe is in flight.
     probing: bool,
+    /// The document whose database the probe in flight checks.
+    probe: Option<Uri>,
     /// Whether a probe finds the database as soon as it starts: when the database can't go
     /// down, the order of the probes only multiplies the states.
     probes_at_once: bool,
@@ -380,6 +422,9 @@ struct World {
     requests: Vec<Option<Request>>,
     /// The choices so far, for the report of a failure.
     trace: Vec<Choice>,
+    /// The last steps of the core, for the report of a failure of [`faults`], at most
+    /// [`World::LOG_MAX`].
+    log: VecDeque<String>,
 }
 
 impl World {
@@ -399,11 +444,13 @@ impl World {
             database: true,
             backoff: false,
             probing: false,
+            probe: None,
             probes_at_once: false,
             without_database: false,
             probed: false,
             requests: Vec::new(),
             trace: Vec::new(),
+            log: VecDeque::new(),
         }
     }
 
@@ -470,6 +517,38 @@ impl World {
         (self.without_database, self.probed).hash(&mut state);
         (&self.client, &self.handled_opens).hash(&mut state);
         state.finish()
+    }
+
+    /// The steps that [`World::log`] keeps.
+    const LOG_MAX: usize = 400;
+
+    /// `event` in a line of [`World::log`].
+    fn describe(event: &Event, workspaces: &Workspaces) -> String {
+        let doc = |uri: &Uri| workspaces.doc(uri);
+        match event {
+            Event::DidOpen { uri, version, .. } => format!("open {} at {version}", doc(uri)),
+            Event::DidChange { uri, version, .. } => format!("change {} to {version}", doc(uri)),
+            Event::DidSave { uri } => format!("save {}", doc(uri)),
+            Event::DidClose { uri } => format!("close {}", doc(uri)),
+            Event::Timer => "timer".to_string(),
+            Event::Refresh => "refresh".to_string(),
+            Event::Analysed {
+                slot,
+                run,
+                diagnostics,
+            } => format!(
+                "run {run} in slot {slot} found {:?}",
+                diagnostics.as_ref().map(Vec::len)
+            ),
+            Event::Sent => "sent".to_string(),
+            Event::Probed {
+                reachable,
+                retry_after,
+            } => format!("probed reachable {reachable} retry {retry_after:?}"),
+            Event::AnsweredWithoutDatabase { uri } => {
+                format!("answered without the database {}", doc(uri))
+            }
+        }
     }
 
     /// The choices of the server, in a fixed order.
@@ -610,7 +689,8 @@ impl World {
                 let doc = workspaces.doc(&analyse.uri);
                 let result = match &workspaces.live {
                     Some((live, key)) => {
-                        let result = analyse.execute(live, *key);
+                        let key = Workspaces::project_key(live, *key, &analyse.uri);
+                        let result = analyse.execute(&**live, key);
                         workspaces.results.push(result);
                         workspaces.results.len() - 1
                     }
@@ -650,10 +730,24 @@ impl World {
                 self.step(Event::Sent, workspaces);
             }
             Choice::AdvanceTo => {
-                self.now = self.core.next_deadline().unwrap();
+                let deadline = self.core.next_deadline().unwrap();
+                self.advance_to(deadline, workspaces);
                 self.step(Event::Timer, workspaces);
             }
             Choice::DatabaseUp => self.database = true,
+            Choice::Probed if workspaces.faults.is_some() => {
+                let uri = self.start_probe();
+                let probed = workspaces.probe(&uri);
+                self.probed_with(probed, workspaces);
+            }
+            Choice::Read(index) if workspaces.faults.is_some() => {
+                let request = self.requests[index].take().unwrap();
+                if self.start_read(&request) {
+                    let without_database = workspaces.read(&request);
+                    self.read_with(&request, without_database);
+                }
+            }
+            Choice::Act(act) => self.act_with_faults(act, workspaces),
             Choice::Probed => {
                 self.probing = false;
                 let reachable = self.database && !std::mem::take(&mut self.backoff);
@@ -729,6 +823,10 @@ impl World {
     /// Steps the core with `event`, with the writes of the simulated workspace and the live one,
     /// and does its effects as the session's task would start them.
     fn step(&mut self, event: Event, workspaces: &mut Workspaces) {
+        let logged = workspaces
+            .faults
+            .is_some()
+            .then(|| Self::describe(&event, workspaces));
         let mut effects = Vec::new();
         let (workspace, written) = (&mut self.workspace, &mut self.written);
         let write = |write: Write| {
@@ -739,13 +837,33 @@ impl World {
             };
             *written += u64::from(text.is_some());
             let generation = match &workspaces.live {
-                Some((live, key)) => write.apply(live, *key).unwrap(),
+                Some((live, key)) => Workspaces::write(live, *key, write),
                 None => text.is_some().then_some(*written),
             };
             workspace[doc] = generation.zip(text);
             generation
         };
         self.core.step(self.now, event, write, &mut effects);
+        if let Some(logged) = logged {
+            let effects: Vec<String> = effects
+                .iter()
+                .map(|effect| match effect {
+                    Effect::Analyse(analyse) => {
+                        format!("run {} of {}", analyse.run, workspaces.doc(&analyse.uri))
+                    }
+                    Effect::Send { uri, version, .. } => {
+                        format!("send {version:?} of {}", workspaces.doc(uri))
+                    }
+                    Effect::Probe { uri } => format!("probe {}", workspaces.doc(uri)),
+                    Effect::RefreshEditorFeatures => "refresh features".to_string(),
+                })
+                .collect();
+            if self.log.len() == Self::LOG_MAX {
+                self.log.pop_front();
+            }
+            self.log
+                .push_back(format!("{:?}: {logged} -> {effects:?}", self.now));
+        }
         for effect in effects {
             match effect {
                 Effect::Analyse(analyse) => self.runs.push((analyse, None)),
@@ -764,9 +882,10 @@ impl World {
                         diagnostics,
                     });
                 }
-                Effect::Probe { .. } => {
+                Effect::Probe { uri } => {
                     assert!(!self.probing, "a probe started while another was in flight");
                     self.probing = true;
+                    self.probe = Some(uri);
                 }
                 Effect::RefreshEditorFeatures => self.without_database = false,
             }
@@ -789,6 +908,9 @@ impl World {
                 "document {doc} has another generation in the session than in the workspace"
             );
         }
+        if let Some(faults) = &mut workspaces.faults {
+            faults.check_core(&workspaces.live.as_ref().unwrap().0);
+        }
     }
 
     /// The client receives `publish`, whose diagnostics are those of a fresh analysis of their
@@ -807,7 +929,10 @@ impl World {
             version,
         };
         let linter = self.linter;
-        if let Some(text) = self.client[doc].check_published(doc, Some(open), params) {
+        let checked = self.client[doc].check_published(doc, Some(open), params);
+        // With faults, what a run found depends on the database and the settings when it ran;
+        // the settles compare what the client shows with a fresh analysis.
+        if let Some(text) = checked.filter(|_| workspaces.faults.is_none()) {
             let matches = [linter, !linter]
                 .into_iter()
                 .any(|linter| workspaces.fresh(doc, &text.0, linter) == sorted);
