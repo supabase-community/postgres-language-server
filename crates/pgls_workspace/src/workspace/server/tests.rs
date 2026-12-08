@@ -1120,6 +1120,16 @@ fn format_restores_a_psql_identifier_variable_named_like_a_column() {
     );
 }
 
+/// The printer dollar-quotes the body of a DO statement, also the string that stands in for psql's
+/// `:'dobody'`. Found in libpg_query's `plpgsql_copy.sql` by the corpus.
+#[test]
+fn format_restores_a_psql_string_variable_that_the_printer_dollar_quotes() {
+    assert_eq!(
+        format_content("DO LANGUAGE plpgsql :'dobody';\n"),
+        "do language plpgsql :'dobody';\n"
+    );
+}
+
 /// A parameter that runs into the next one, like `$x:i`, is one name to psql. The conversion pads
 /// `$x` with a space, `J.x $1`, which reads as a cast, and the formatter wrote
 /// `cast(:i as j.$x)`. The statement stays as written. Found by the `formatter_roundtrip` fuzz

@@ -65,6 +65,22 @@ impl NamedParameterConversion {
     pub fn replaces_value(&self, number: i32) -> bool {
         usize::try_from(number).is_ok_and(|index| self.value_replacements.contains_key(&index))
     }
+
+    /// The source text of the string placeholder that the string constant `text` of the kind
+    /// `kind` is. A printer may write the placeholder `':name'` dollar-quoted, like `$$:name$$`
+    /// as the body of a DO statement.
+    pub fn string_replacement(&self, kind: SyntaxKind, text: &str) -> Option<&String> {
+        match kind {
+            SyntaxKind::STRING => self.string_replacements.get(text),
+            SyntaxKind::DOLLAR_QUOTED_STRING => {
+                // The tag is `$$` or `$tag$`, at both ends.
+                let tag_len = text.get(1..)?.find('$')? + 2;
+                let body = text.get(tag_len..text.len().checked_sub(tag_len)?)?;
+                self.string_replacements.get(&format!("'{body}'"))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Converts named parameters in a SQL query string to parser-compatible placeholders.
@@ -701,6 +717,29 @@ mod tests {
                 "{input}"
             );
         }
+    }
+
+    #[test]
+    fn finds_string_placeholders_in_either_quoting() {
+        let conversion = convert_to_positional_params_with_metadata("DO LANGUAGE plpgsql :'body'");
+        let found = |kind, text| {
+            conversion
+                .string_replacement(kind, text)
+                .map(String::as_str)
+        };
+
+        assert_eq!(found(SyntaxKind::STRING, "':body'"), Some(":'body'"));
+        assert_eq!(
+            found(SyntaxKind::DOLLAR_QUOTED_STRING, "$$:body$$"),
+            Some(":'body'")
+        );
+        assert_eq!(
+            found(SyntaxKind::DOLLAR_QUOTED_STRING, "$b$:body$b$"),
+            Some(":'body'")
+        );
+        assert_eq!(found(SyntaxKind::DOLLAR_QUOTED_STRING, "$$:other$$"), None);
+        assert_eq!(found(SyntaxKind::DOLLAR_QUOTED_STRING, "$$"), None);
+        assert_eq!(found(SyntaxKind::IDENT, "':body'"), None);
     }
 
     #[test]
