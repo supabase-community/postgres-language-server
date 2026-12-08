@@ -177,7 +177,17 @@ pub fn convert_to_positional_params_with_metadata(text: &str) -> NamedParameterC
                     string_replacements.insert(placeholder, token_text.to_string());
                     continue;
                 }
-                Some(NamedParamFlavor::ColonIdentifier) => true,
+                // psql replaces `:"name"` with a quoted identifier. Swapping the colon and the
+                // quote makes one of the same length, which no name of the statement collides
+                // with unless it is written that way too.
+                Some(NamedParamFlavor::ColonIdentifier) => {
+                    let placeholder = token_text.replacen(":\"", "\":", 1);
+                    has_identifier_parameters = true;
+                    restorable &= !plain_identifiers.contains(placeholder.as_str());
+                    result.push_str(&placeholder);
+                    identifier_replacements.insert(placeholder, token_text.to_string());
+                    continue;
+                }
                 Some(NamedParamFlavor::ColonDefined) => false,
                 _ if next == Some(SyntaxKind::DOT) => true,
                 // A relation of a FROM list, like `$b` in `from a, $b`.
@@ -402,7 +412,6 @@ fn push_padded_replacement(result: &mut String, replacement: &str, original_len:
 fn identifier_replacement(token_text: &str, max_len: usize) -> String {
     let name: String = token_text
         .trim_start_matches([':', '@', '$'])
-        .trim_matches('"')
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect::<String>()
@@ -466,7 +475,7 @@ mod tests {
             ),
             (
                 "select * from :\"schema\".items",
-                "select * from schema_  .items",
+                "select * from \":schema\".items",
             ),
             (
                 "cross join :raw_data.migration_infos",
@@ -737,7 +746,7 @@ mod tests {
     fn identifier_variables_stay_identifiers() {
         let conversion = convert_to_positional_params_with_metadata("COPY :\"t\" FROM :'fname'");
 
-        assert_eq!(conversion.sql, "COPY t    FROM ':fname'");
+        assert_eq!(conversion.sql, "COPY \":t\" FROM ':fname'");
         assert!(conversion.has_identifier_parameters);
     }
 

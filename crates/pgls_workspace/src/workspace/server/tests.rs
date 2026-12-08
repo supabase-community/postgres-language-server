@@ -1109,6 +1109,17 @@ async fn format_restores_psql_string_variables_and_defined_tests() {
     );
 }
 
+/// psql writes `:"status"` as a quoted identifier, which stands in for it, so a name of the same
+/// statement, like the column `status`, doesn't collide with it. Found in sqlfluff's
+/// `psql_variable_bare.sql` by the corpus.
+#[test]
+fn format_restores_a_psql_identifier_variable_named_like_a_column() {
+    assert_eq!(
+        format_content("SELECT count(*) FROM foo WHERE status = :\"status\";\n"),
+        "select count(*) from foo where status = :\"status\";\n"
+    );
+}
+
 /// The printer dollar-quotes the body of a DO statement, also the string that stands in for psql's
 /// `:'dobody'`. Found in libpg_query's `plpgsql_copy.sql` by the corpus.
 #[test]
