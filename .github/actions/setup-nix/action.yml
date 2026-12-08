@@ -11,7 +11,7 @@ runs:
       id: disk
       shell: bash
       env:
-        COMMIT: ${{ github.ref == 'refs/heads/main' || github.head_ref == 'ci/blacksmith' }} # TEMPORARY: ci/blacksmith commits while it's measured
+        COMMIT: ${{ github.ref == 'refs/heads/main' }}
       run: echo "commit=$([ "$COMMIT" = true ] && echo on-change || echo false)" >> "$GITHUB_OUTPUT"
 
     - name: Mount the Nix store

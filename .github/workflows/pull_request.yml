@@ -499,7 +499,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: test-${{ runner.os }}
-          save-if: ${{ github.ref == 'refs/heads/main' || github.head_ref == 'ci/blacksmith' }} # TEMPORARY: ci/blacksmith saves while it's measured
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Setup Postgres
         uses: ./.github/actions/setup-postgres
