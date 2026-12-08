@@ -2762,6 +2762,7 @@ async fn skip_fn_bodies_leaves_plpgsql_bodies_as_written() {
             project_key,
             path,
             range: None,
+            generation: None,
         })
         .expect("Unable to pull formatting")
         .formatted;
@@ -3516,6 +3517,7 @@ async fn completions_offer_the_variables_in_scope_in_a_plpgsql_body(test_db: PgP
         let position = TextSize::new(u32::try_from(at).unwrap());
         let completions = workspace
             .get_completions(crate::features::completions::GetCompletionsParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position,
@@ -3706,6 +3708,7 @@ end $$;\n"
         let start = Instant::now();
         let completions = workspace
             .get_completions(crate::features::completions::GetCompletionsParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position: TextSize::new(u32::try_from(position).unwrap()),
@@ -5521,6 +5524,7 @@ end $$;
 
     let tokens: Vec<_> = workspace
         .pull_semantic_tokens(PullSemanticTokensParams {
+            generation: None,
             project_key,
             path: path.clone(),
             range: None,
@@ -5861,6 +5865,7 @@ end $$;
         let offset = content.find(needle).expect("needle in content");
         let blocks = workspace
             .on_hover(OnHoverParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position: u32::try_from(offset).unwrap().into(),
@@ -5886,6 +5891,7 @@ end $$;
 
     let tokens = workspace
         .pull_semantic_tokens(PullSemanticTokensParams {
+            generation: None,
             project_key,
             path: path.clone(),
             range: None,
@@ -9795,6 +9801,7 @@ impl NavigationFile {
         let result = self
             .workspace
             .go_to_definition(GoToDefinitionParams {
+                generation: None,
                 project_key: self.project_key,
                 path: self.path.clone(),
                 position,
@@ -9807,6 +9814,7 @@ impl NavigationFile {
         let result = self
             .workspace
             .find_references(FindReferencesParams {
+                generation: None,
                 project_key: self.project_key,
                 path: self.path.clone(),
                 position,
