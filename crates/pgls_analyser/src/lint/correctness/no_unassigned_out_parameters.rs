@@ -44,7 +44,7 @@ declare_lint_rule! {
         version: "next",
         name: "noUnassignedOutParameters",
         severity: Severity::Warning,
-        recommended: false,
+        recommended: true,
         sources: &[RuleSource::PlpgsqlCheck("unmodified-out")],
     }
 }

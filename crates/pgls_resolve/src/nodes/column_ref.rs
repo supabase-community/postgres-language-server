@@ -141,10 +141,30 @@ fn resolve_unqualified_column(r: &mut Resolver, name: &str, location: i32) {
     }
 }
 
+/// PL/pgSQL reads `record.field` and `label.variable` as its own, whether or not the record has
+/// the field ([`resolve_column_ref`]), so a column of the same qualified name is ambiguous as
+/// `#variable_conflict` says, like an unqualified one, see [`resolve_unqualified_column`].
+///
+/// [`resolve_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1083
 fn resolve_qualified_column(r: &mut Resolver, qualifier: &str, name: &str, location: i32) {
     // PL/pgSQL reads `label.variable` and `record.field` too, before or after columns.
     let plpgsql_qualifier = r.is_plpgsql_qualifier(qualifier);
     if let Some(item) = find_item(r.levels(), qualifier) {
+        if plpgsql_qualifier
+            && r.variable_conflict() == VariableConflict::Error
+            && item.has_column(name) == Some(true)
+            && r.reports_variable_conflicts()
+            && r.is_plpgsql_qualified_name(qualifier, name)
+        {
+            r.report(
+                FindingKind::VariableConflict {
+                    name: format!("{qualifier}.{name}"),
+                    relations: item.name.clone().into_iter().collect(),
+                },
+                location,
+            );
+            return;
+        }
         // A missing column makes PL/pgSQL look for a variable, and a column that is also one is
         // ambiguous, unless columns take precedence.
         if plpgsql_qualifier

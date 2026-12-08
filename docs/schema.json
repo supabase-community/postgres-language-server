@@ -1800,7 +1800,7 @@
           ]
         },
         "noConstantAssignment": {
-          "description": "A CONSTANT variable passed to an output parameter of a procedure.",
+          "description": "A CONSTANT variable passed to an output parameter of a procedure, or opened as a cursor without a name.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
@@ -1844,7 +1844,7 @@
           ]
         },
         "noIntoWithoutReturning": {
-          "description": "INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING.",
+          "description": "INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING, or RETURN QUERY of a statement that returns no rows.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
@@ -2174,7 +2174,7 @@
           ]
         },
         "preferLowerVolatility": {
-          "description": "A VOLATILE PL/pgSQL function that could be declared STABLE.",
+          "description": "A PL/pgSQL function that could be declared STABLE or IMMUTABLE.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
@@ -2992,8 +2992,8 @@
       "type": "object",
       "properties": {
         "report": {
-          "description": "Which functions to report: `\"certain\"`, those in which no `RETURN` of the body can be reached (the default), or `\"possible\"`, also those in which some path reaches the end.",
-          "default": "certain",
+          "description": "Which functions to report: `\"certain\"`, those in which no `RETURN` of the body can be reached, or `\"possible\"`, also those in which some path reaches the end (the default).",
+          "default": "possible",
           "allOf": [
             {
               "$ref": "#/definitions/RequireReturnReport"

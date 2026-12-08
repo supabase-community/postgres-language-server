@@ -1535,7 +1535,7 @@ export interface LinterRules {
    */
   noCompositeOutParameter?: RuleConfiguration_for_Null;
   /**
-   * A CONSTANT variable passed to an output parameter of a procedure.
+   * A CONSTANT variable passed to an output parameter of a procedure, or opened as a cursor without a name.
    */
   noConstantAssignment?: RuleConfiguration_for_Null;
   /**
@@ -1551,7 +1551,7 @@ export interface LinterRules {
    */
   noImplicitAssignmentCast?: RuleConfiguration_for_Null;
   /**
-   * INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING.
+   * INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING, or RETURN QUERY of a statement that returns no rows.
    */
   noIntoWithoutReturning?: RuleConfiguration_for_Null;
   /**
@@ -1671,7 +1671,7 @@ export interface LinterRules {
    */
   preferJsonb?: RuleConfiguration_for_Null;
   /**
-   * A VOLATILE PL/pgSQL function that could be declared STABLE.
+   * A PL/pgSQL function that could be declared STABLE or IMMUTABLE.
    */
   preferLowerVolatility?: RuleConfiguration_for_Null;
   /**
@@ -2192,7 +2192,7 @@ export interface PreferBigIntOptions {
 }
 export interface RequireReturnOptions {
   /**
-   * Which functions to report: `"certain"`, those in which no `RETURN` of the body can be reached (the default), or `"possible"`, also those in which some path reaches the end.
+   * Which functions to report: `"certain"`, those in which no `RETURN` of the body can be reached, or `"possible"`, also those in which some path reaches the end (the default).
    */
   report?: RequireReturnReport;
 }

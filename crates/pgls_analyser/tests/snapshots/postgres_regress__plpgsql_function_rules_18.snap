@@ -43,6 +43,8 @@ drop_if_exists.sql:288 noUnusedParameters: text
 encoding.sql:105 noUnusedVariables: len
 explain.sql:19 noUnsafeDynamicSql: $1
 explain.sql:44 noUnsafeDynamicSql: $1
+expressions.sql:110 preferLowerVolatility: stable
+expressions.sql:116 preferLowerVolatility: stable
 fast_default.sql:34 preferLowerVolatility: LANGUAGE
 gin.sql:87 noUnsafeDynamicSql: query_sql
 gin.sql:99 noUnsafeDynamicSql: query_sql
@@ -57,18 +59,31 @@ join_hash.sql:49 noImplicitAssignmentCast: original := hash_node->>'Original Has
 join_hash.sql:50 noImplicitAssignmentCast: final := hash_node->>'Hash Batches';
 join_hash.sql:46 noUnsafeDynamicSql: query
 matview.sql:240 noConstantExecute: 'DROP INDEX IF EXISTS mvtest_mvschema.mvtest_drop_idx'
+memoize.sql:15 noUnsafeDynamicSql: query
+misc_functions.sql:28 noUnsafeDynamicSql: query
+numerology.sql:83 noUnusedVariables: i
 numerology.sql:85 noShadowedVariables: i
 object_address.sql:36 requireReturn: BEGIN
   an empty trigger function that the test attaches to list the trigger's address, and never fires
+partition_prune.sql:16 noUnsafeDynamicSql: query
+partition_prune.sql:573 preferLowerVolatility: stable
+partition_prune.sql:606 noUnsafeDynamicSql: $1
+partition_prune.sql:1404 preferLowerVolatility: stable
 plancache.sql:84 noQueryInExpression: f1 from v1
 plpgsql.sql:164 noQueryInExpression: count(*) = 0 from Room where roomno = new.roomno
+plpgsql.sql:213 noUnreadVariables: pfrec
 plpgsql.sql:252 noUnreadVariables: sysrec
 plpgsql.sql:280 noUnreadVariables: dummy
 plpgsql.sql:279 noUnusedVariables: hname
+plpgsql.sql:278 requireReturn: declare
 plpgsql.sql:351 noQueryInExpression: count(*) > 0 from Hub where name = old.hubname
 plpgsql.sql:340 noUnusedVariables: xname
 plpgsql.sql:652 noUnreadVariables: dummy
+plpgsql.sql:651 requireReturn: declare
+plpgsql.sql:757 requireReturn: declare
 plpgsql.sql:804 noUnreadVariables: dummy
+plpgsql.sql:803 requireReturn: declare
+plpgsql.sql:945 requireReturn: declare
 plpgsql.sql:1011 noReservedKeywordNames: <<outer>>
 plpgsql.sql:1027 noShadowedVariables: rec
 plpgsql.sql:1074 noQueryInExpression: retval := comment from Hub H, HSlot HS
@@ -79,6 +94,7 @@ plpgsql.sql:1078 noQueryInExpression: retval := retval || slotno::text from HSlo
 plpgsql.sql:1134 preferLowerVolatility: language
 plpgsql.sql:1498 preferLowerVolatility: language
 plpgsql.sql:1510 preferLowerVolatility: language
+plpgsql.sql:1516 noUnusedVariables: i
 plpgsql.sql:1522 preferLowerVolatility: language
 plpgsql.sql:1518 noShadowedVariables: i
 plpgsql.sql:1540 preferLowerVolatility: language
@@ -106,6 +122,7 @@ plpgsql.sql:1879 noShadowedParameters: rc
 plpgsql.sql:1895 preferLowerVolatility: language
 plpgsql.sql:1920 noUnreadVariables: nonsense
 plpgsql.sql:1944 preferLowerVolatility: language
+plpgsql.sql:1941 noConstantAssignment: open rc for select a from rc_test;
 plpgsql.sql:1956 preferLowerVolatility: language
 plpgsql.sql:1951 noRefcursorName: 'my_cursor_name'
 plpgsql.sql:1966 noUnreadVariables: nonsense
@@ -121,6 +138,7 @@ plpgsql.sql:2209 noConstantExecute: 'select 1,2'
 plpgsql.sql:2202 noUnsafeDynamicSql: $1
 plpgsql.sql:2205 noUnsafeDynamicSql: $1
 plpgsql.sql:2207 noUnsafeDynamicSql: $1
+plpgsql.sql:2263 requireReturn: begin
 plpgsql.sql:2337 noConstantExecute: 'insert into foo values(5,6) returning *'
 plpgsql.sql:2347 noConstantExecute: 'insert into foo values(7,8),(9,10) returning *'
 plpgsql.sql:2389 noConstantExecute: 'select * from foo where f1 = 3'
@@ -171,8 +189,6 @@ plpgsql.sql:2932 noRefcursorName: c := 'c'
 plpgsql.sql:2933 noRefcursorName: c2 := 'c2'
 plpgsql.sql:2948 noRefcursorName: c2 := 'special_name'
 plpgsql.sql:2989 noRefcursorName: 'fooled_ya'
-plpgsql.sql:3014 noUnreadVariables: r1
-plpgsql.sql:3017 noUnreadVariables: r2
 plpgsql.sql:3015 noShadowedVariables: c1
 plpgsql.sql:3042 noConstantExecute: 'select * from (values(10),(20)) f'
 plpgsql.sql:3060 noConstantExecute: 'select * from tabwithcols'
@@ -191,6 +207,8 @@ plpgsql.sql:3410 noStackedDiagnosticsOutsideHandler: get stacked diagnostics
         _hint = pg_exception_hint;
 plpgsql.sql:3571 noConstantExecute: 'values(10),(20)'
 plpgsql.sql:3574 noConstantExecute: 'select * from (values(10),(20)) f(a) where false'
+plpgsql.sql:3587 noIntoWithoutReturning: return query select 10 into no_such_table;
+plpgsql.sql:3596 noIntoWithoutReturning: return query execute 'select 10 into no_such_table';
 plpgsql.sql:3596 noConstantExecute: 'select 10 into no_such_table'
 plpgsql.sql:3611 noUnreadVariables: v_var
 plpgsql.sql:3632 preferLowerVolatility: LANGUAGE
@@ -209,6 +227,8 @@ plpgsql.sql:3846 noConstantExecute: $ex$
     $ex$
 plpgsql.sql:3891 noShadowedVariables: x
 plpgsql.sql:4122 preferLowerVolatility: language
+plpgsql.sql:4147 preferLowerVolatility: stable
+plpgsql.sql:4152 preferLowerVolatility: stable
 plpgsql.sql:4292 noUnusedParameters: text
 plpgsql.sql:4300 preferLowerVolatility: language
 plpgsql.sql:4373 noUnreadVariables: v_test
@@ -233,8 +253,10 @@ select_parallel.sql:13 preferLowerVolatility: language
 select_parallel.sql:377 preferLowerVolatility: volatile
 select_parallel.sql:505 preferLowerVolatility: language
 sqljson.sql:523 preferLowerVolatility: VOLATILE
+sqljson.sql:524 preferLowerVolatility: STABLE
 sqljson_queryfuncs.sql:417 noConstantExecute: 'select 1 union all select 1'
 stats.sql:855 preferAssignment: SELECT (pg_stat_get_tuples_hot_updated('brin_hot'::regclass::oid) > 0) INTO updated;
+stats_ext.sql:19 noUnsafeDynamicSql: $1
 stats_ext.sql:248 noQueryInExpression: reltoastrelid::regclass FROM pg_class WHERE oid = 'tststats.t'::regclass
 transactions.sql:323 noQueryInExpression: max(a) from xacttest
 transactions.sql:331 noQueryInExpression: max(a) from xacttest
@@ -248,4 +270,6 @@ triggers.sql:1226 requireReturn: begin
   an empty trigger function that the test attaches to partitioned tables to check how triggers are created and dropped, and never fires
 triggers.sql:2558 requireReturn: begin
   an empty trigger function that the test leaves attached to an empty table for other tests, and never fires
+updatable_views.sql:421 requireReturn: BEGIN
+updatable_views.sql:1424 requireReturn: BEGIN
 updatable_views.sql:1514 noUnusedParameters: anyelement

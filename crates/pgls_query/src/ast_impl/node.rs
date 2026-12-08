@@ -24,7 +24,12 @@ impl Node {
 
     /// The operands of the `||` operators that build the value of the expression, left to right,
     /// like `'select ' `, `name` and `';'` of `'select ' || name || ';'`, or the expression itself
-    /// if it isn't one. Parentheses don't count, other operators and functions end the walk.
+    /// if it isn't one. The arguments that a call of `format()` with a literal format string
+    /// inserts with `%s` are operands too, like `name` of `format('select %s', name)`: an
+    /// unqualified `format` is taken to be the built-in one, see [`FuncCall::format_string`].
+    /// Parentheses don't count, other operators and functions end the walk.
+    ///
+    /// [`FuncCall::format_string`]: crate::protobuf::FuncCall::format_string
     pub fn concatenation_operands(&self) -> Vec<&Node> {
         let mut operands = Vec::new();
         let mut stack = vec![self];
@@ -39,6 +44,22 @@ impl Node {
                 Some(NodeEnum::AExpr(expr)) if expr.is_concatenation() => {
                     stack.extend(expr.rexpr.as_deref());
                     stack.extend(expr.lexpr.as_deref());
+                }
+                Some(NodeEnum::FuncCall(call)) if !call.func_variadic => {
+                    let (Some(format), Some(arguments)) =
+                        (call.format_string(), call.args.get(1..))
+                    else {
+                        operands.push(node);
+                        continue;
+                    };
+                    let unquoted = format.check(Some(arguments.len())).unquoted;
+                    stack.extend(
+                        arguments
+                            .iter()
+                            .zip(unquoted)
+                            .rev()
+                            .filter_map(|(argument, unquoted)| unquoted.then_some(argument)),
+                    );
                 }
                 _ => operands.push(node),
             }
@@ -87,6 +108,10 @@ mod tests {
             ["'select'", "a", "$1)", "f(c", "e", "';'"]
         );
         assert_eq!(operands("a"), ["a"]);
+        assert_eq!(
+            operands("'x' || format('%s %I %s', b, c, d || $1) || format(e, f)"),
+            ["'x'", "b,", "d", "$1)", "format(e,"]
+        );
         assert_eq!(operands("a + b"), ["+"]);
         assert_eq!(operands("a operator(app.||) b"), ["operator(app.||)"]);
     }

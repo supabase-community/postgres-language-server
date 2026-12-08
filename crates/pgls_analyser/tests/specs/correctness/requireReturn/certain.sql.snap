@@ -4,6 +4,7 @@ expression: snapshot
 ---
 # Input
 ```
+-- options: {"report": "certain"}
 -- expect_lint/requireReturn
 -- expect_lint/requireReturn
 -- expect_lint/requireReturn
@@ -46,8 +47,8 @@ $$;
 -- A function that returns a row type, in a quoted body.
 create function f() returns pg_class language plpgsql as 'begin perform 1; end';
 
--- Where some path returns, by default nothing is reported: the trigger may only fire on
--- INSERT and UPDATE.
+-- Where some path returns, nothing is reported: the trigger may only fire on INSERT and
+-- UPDATE.
 create function f() returns trigger language plpgsql as $$
 begin
   if tg_op = 'INSERT' then

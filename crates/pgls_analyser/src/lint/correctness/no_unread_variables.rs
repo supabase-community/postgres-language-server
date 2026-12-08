@@ -12,10 +12,10 @@ declare_lint_rule! {
     ///
     /// The rule only reports a variable that certainly isn't read: any name in an expression that
     /// may be the variable counts as a read, also where it is a column, a field or a function of
-    /// the same name. Variables that PL/pgSQL declares itself, like `FOUND`, the variable of an
-    /// integer `FOR` loop and the arguments of a cursor aren't reported, nor any variable of a
-    /// body that reads a name of an `ALIAS FOR` declaration. Parameters are reported by
-    /// `noUnreadParameters`.
+    /// the same name, and a name of an `ALIAS FOR` declaration reads the variables it may name.
+    /// Variables that PL/pgSQL declares itself, like `FOUND`, the variable of an integer `FOR`
+    /// loop, the record of a `FOR` loop over a cursor and the arguments of a cursor aren't
+    /// reported. Parameters are reported by `noUnreadParameters`.
     ///
     /// ## Examples
     ///
@@ -50,7 +50,7 @@ declare_lint_rule! {
         version: "next",
         name: "noUnreadVariables",
         severity: Severity::Warning,
-        recommended: false,
+        recommended: true,
         sources: &[RuleSource::PlpgsqlCheck("never-read-variable")],
     }
 }

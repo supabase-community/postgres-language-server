@@ -171,12 +171,28 @@ impl PLpgSqlFunction {
         dnos
     }
 
+    /// The name of the datum `dno` as the body writes it: its name, or for a field of a record
+    /// the record's name and the field's, like `r.total`. `None` for a datum without a name.
+    pub fn datum_name(&self, dno: usize) -> Option<String> {
+        use crate::protobuf::p_lpg_sql_datum::Node as Datum;
+
+        let datum = self.datums.get(dno)?;
+        if let Some(Datum::Recfield(field)) = &datum.node {
+            let record = usize::try_from(field.recparentno)
+                .ok()
+                .and_then(|parent| self.datums.get(parent))?
+                .name()?;
+            return Some(format!("{record}.{}", field.fieldname));
+        }
+        datum.name().map(str::to_owned)
+    }
+
     /// The variables and records that the body declares, as indices into [`Self::datums`]: those
-    /// of its `DECLARE` sections, and the record of a `FOR` loop over a cursor. Not those that
-    /// PL/pgSQL declares itself, which are on line 0 or have no name: the parameters, `FOUND`,
-    /// the variables of triggers, the rows of `INTO a, b` and of `OUT` parameters, the variable
-    /// of a `CASE` and the `SQLSTATE` and `SQLERRM` of an exception handler. Nor the variable of
-    /// an integer `FOR` loop and the arguments of a cursor, which the loop and `OPEN` assign.
+    /// of its `DECLARE` sections. Not those that PL/pgSQL declares itself, which are on line 0 or
+    /// have no name: the parameters, `FOUND`, the variables of triggers, the rows of `INTO a, b`
+    /// and of `OUT` parameters, the variable of a `CASE` and the `SQLSTATE` and `SQLERRM` of an
+    /// exception handler. Nor the variable of an integer `FOR` loop, the record of a `FOR` loop
+    /// over a cursor and the arguments of a cursor, which the loop and `OPEN` declare and assign.
     ///
     /// Cost: O(statements + datums).
     pub fn declared_variables(&self) -> Vec<usize> {
@@ -194,6 +210,7 @@ impl PLpgSqlFunction {
         for stmt in self.statements() {
             match &stmt.node {
                 Some(Node::StmtFori(stmt)) => mark(stmt.var_dno),
+                Some(Node::StmtForc(stmt)) => mark(stmt.var_dno),
                 Some(Node::StmtCase(stmt)) => mark(stmt.t_varno),
                 Some(Node::StmtBlock(block)) => {
                     if let Some(exceptions) = &block.exceptions {

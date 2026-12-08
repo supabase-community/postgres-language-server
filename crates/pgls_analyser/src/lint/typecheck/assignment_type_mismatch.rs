@@ -111,12 +111,7 @@ impl LinterRule for AssignmentTypeMismatch {
             };
             let title = match assignment.target {
                 PlpgsqlTarget::Variable(dno) => {
-                    let Some(name) = plpgsql
-                        .function()
-                        .datums
-                        .get(dno)
-                        .and_then(|datum| datum.name())
-                    else {
+                    let Some(name) = plpgsql.function().datum_name(dno) else {
                         continue;
                     };
                     markup! {

@@ -1,0 +1,25 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- An alias reads the variable it names, not every variable.
+-- expect_lint/noUnusedVariables
+create function aliases(int) returns int language plpgsql as $$
+declare
+  a alias for $1;
+  b int;
+begin
+  return a + 1;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noUnusedVariables ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The variable b is never used.
+  
+  i Remove its declaration.
