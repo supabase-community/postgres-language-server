@@ -9,12 +9,15 @@ use pgls_line_index::LineIndex;
 /// [`SessionState`]: crate::session_state::SessionState
 #[derive(Clone, Debug)]
 pub(crate) struct Document {
-    /// The number of this state among all states of all documents of the session. It tells
-    /// whether a result is outdated: unlike the version, it never repeats, also not when the
-    /// document is closed and opened again.
-    pub(crate) generation: u64,
+    /// The workspace's generation of the text, which its `open_file` or `change_file` returned,
+    /// `None` if the workspace doesn't have the text. It tells whether a result is outdated:
+    /// unlike the version, it never repeats, also not when the document is closed and opened
+    /// again. A request passes it to the workspace, which then reads exactly this text.
+    pub(crate) generation: Option<u64>,
     /// The client's version of the document. It is only sent back to the client, e.g. with the
     /// diagnostics.
     pub(crate) version: i32,
+    /// The line index of the text, which the workspace's offsets of a read of `generation` are
+    /// in.
     pub(crate) line_index: Arc<LineIndex>,
 }
