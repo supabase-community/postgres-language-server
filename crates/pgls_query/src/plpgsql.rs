@@ -90,6 +90,10 @@ impl PlpgsqlParseResult {
         &self.functions
     }
 
+    pub fn functions_mut(&mut self) -> &mut [PLpgSqlFunction] {
+        &mut self.functions
+    }
+
     pub fn into_functions(self) -> Vec<PLpgSqlFunction> {
         self.functions
     }
