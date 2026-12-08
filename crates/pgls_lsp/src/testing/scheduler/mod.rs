@@ -3,17 +3,19 @@
 //! session's task starts (runs, publishes, and the queries of requests), and the session's timer,
 //! on a simulated clock. Only *when* an effect completes or the timer fires is chosen here. What a
 //! run finds comes from a real workspace through [`Analyse::execute`], and the workspace's
-//! documents change by the [`Write`]s of the steps.
+//! documents change by the [`Write`]s of the steps, which number each text.
 //!
 //! [`World::explore`] tries every order of a small session on one document, with the bounds of
 //! the TLA+ model that it replaced; [`World::run_random`] follows one seeded order of a session
 //! that [`Session::generate`] makes, on three documents. Checked:
-//! - after every step, that the workspace has a document's text exactly while it is open;
+//! - after every step, that the workspace has a document's text exactly while it is open, with the
+//!   generation that the session's state of the document has;
 //! - for every publish the client receives: within one open, the version never goes back (I1);
 //!   nothing of an open comes after its clear, and a clear comes once and only after the
 //!   publishes of earlier opens (I2); diagnostics are those of their version's text;
-//! - a request whose document is still current at its end read the text the client had when it
-//!   sent it (I9), and converts what it read with the line index of that text (I10);
+//! - a request reads the workspace with its snapshot's generation and, if the workspace still has
+//!   it, reads the text the client had when it sent the request (I9) and converts what it read
+//!   with the line index of that text (I10);
 //! - whenever the server has nothing left to do, the client shows what a fresh session and
 //!   workspace publish for its texts (I5);
 //! - #1371: a probe that finds the database reachable after a run didn't, or after the session's
@@ -47,10 +49,13 @@ use pgls_line_index::{LineIndex, PositionEncoding, WideEncoding};
 use pgls_workspace::Workspace;
 use pgls_workspace::workspace::server::WorkspaceServer;
 use pgls_workspace::workspace::{
-    CloseFileParams, OpenFileParams, ProjectKey, RegisterProjectFolderParams, UpdateSettingsParams,
+    CloseFileParams, FindProjectParams, OpenFileParams, ProjectKey, RegisterProjectFolderParams,
+    UpdateSettingsParams,
 };
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use tower_lsp_server::ls_types::{self as lsp, PublishDiagnosticsParams, Uri};
+
+mod faults;
 
 use super::Server;
 use super::simulation::{
@@ -114,10 +119,6 @@ enum Message {
     Snapshot {
         request: usize,
     },
-    /// The `is_current` query after a request read the workspace, before it converts what it read.
-    IsCurrent {
-        request: usize,
-    },
     /// A request of `doc` answered without the database.
     AnsweredWithoutDatabase {
         doc: usize,
@@ -146,9 +147,10 @@ enum Choice {
     DatabaseUp,
     /// The probe in flight finds the database reachable or not.
     Probed,
-    /// A request reads the workspace, and asks whether its document is still current before it
-    /// converts what it read.
+    /// A request reads the workspace with its snapshot's generation, and converts what it read.
     Read(usize),
+    /// The client, the configuration, the database or the clock of [`faults`] do something.
+    Act(faults::Act),
 }
 
 /// A publish on its way to the client, with the time the document was open that it belongs to.
@@ -160,27 +162,31 @@ struct Publish {
     diagnostics: Vec<lsp::Diagnostic>,
 }
 
-/// A request of the client: the text it had, its snapshot, and what it read.
+/// A request of the client: the text it had, and its snapshot.
 #[derive(Clone, Debug)]
 struct Request {
     doc: usize,
     text: Arc<str>,
     snapshot: Option<Document>,
-    read: Option<Option<Arc<str>>>,
 }
 
 impl Request {
-    /// Converts what the request read, as `LSPServer::run_document_request` does once the
-    /// document is still current after the read: with the line index of the snapshot, which has
-    /// to be that of the text read (I10).
-    fn convert(&self) {
-        let (Some(snapshot), Some(Some(read))) = (&self.snapshot, &self.read) else {
-            return;
-        };
+    /// Reads `file`, the generation and text that the workspace has, as the workspace does for a
+    /// read that names the snapshot's generation, and converts what it read with the line index
+    /// of the snapshot as `LSPServer::run_document_request` does. `None` if the workspace refused
+    /// the read, and the request answered `ContentModified`.
+    fn read(&self, file: Option<&(u64, Arc<str>)>) -> Option<()> {
+        let snapshot = self.snapshot.as_ref()?;
+        let (_, read) = file.filter(|(generation, _)| Some(*generation) == snapshot.generation)?;
         assert!(
             *snapshot.line_index == LineIndex::new(read),
             "I10: a request converted what it read of {read:?} with the line index of another text"
         );
+        assert_eq!(
+            *read, self.text,
+            "I9: a request read another text than the client had"
+        );
+        Some(())
     }
 }
 
@@ -189,8 +195,11 @@ impl Request {
 /// workspace holds when a run reads it.
 struct Workspaces {
     uris: Vec<Uri>,
-    live: Option<(WorkspaceServer, ProjectKey)>,
-    scratch: (WorkspaceServer, ProjectKey),
+    live: Option<(Arc<WorkspaceServer>, ProjectKey)>,
+    scratch: (Arc<WorkspaceServer>, ProjectKey),
+    /// The simulated databases, the clock and the projects of [`faults`], whose scratch workspace
+    /// has the settings of the live one.
+    faults: Option<faults::Faults>,
     /// The diagnostics of a fresh analysis, see [`ClientDocument::sorted`], by linter setting and
     /// text.
     fresh: [FxHashMap<String, Vec<String>>; 2],
@@ -204,11 +213,9 @@ struct Workspaces {
 /// [`Workspaces::analyses`].
 #[derive(PartialEq, Eq, Hash)]
 struct AnalysisKey {
-    /// The version and text that the workspace holds, if it has the document.
-    file: Option<(i32, Arc<str>)>,
+    /// The text that the workspace holds, if it has the document.
+    file: Option<Arc<str>>,
     linter: bool,
-    /// The version of the document when the run started.
-    version: i32,
 }
 
 impl Workspaces {
@@ -239,7 +246,7 @@ impl Workspaces {
 
     fn new(documents: usize, live: bool) -> Self {
         let workspace = || {
-            let workspace = WorkspaceServer::new();
+            let workspace = Arc::new(WorkspaceServer::new());
             let key = workspace
                 .register_project_folder(RegisterProjectFolderParams {
                     path: None,
@@ -255,6 +262,7 @@ impl Workspaces {
                 .collect(),
             live: live.then(workspace),
             scratch: workspace(),
+            faults: None,
             fresh: Default::default(),
             results: Vec::new(),
             analyses: FxHashMap::default(),
@@ -265,25 +273,49 @@ impl Workspaces {
         self.uris.iter().position(|u| u == uri).unwrap()
     }
 
-    /// Runs `analyse` on the scratch workspace with `text` at `version`, or closed.
+    /// The project of `uri` in `workspace`, found as the session finds it: the project whose
+    /// folder contains it, else `fallback`, the project without a folder.
+    fn project_key(workspace: &WorkspaceServer, fallback: ProjectKey, uri: &Uri) -> ProjectKey {
+        let path = PgLSPath::new(document_path(uri));
+        workspace
+            .find_project(FindProjectParams { path })
+            .ok()
+            .flatten()
+            .unwrap_or(fallback)
+    }
+
+    /// Writes `write` to `workspace` as the session does: a write that fails closes the file.
+    fn write(workspace: &WorkspaceServer, fallback: ProjectKey, write: Write) -> Option<u64> {
+        let uri = write.uri().clone();
+        let project_key = Self::project_key(workspace, fallback, &uri);
+        write.apply(workspace, project_key).unwrap_or_else(|_| {
+            let path = PgLSPath::new(document_path(&uri));
+            let _ = workspace.close_file(CloseFileParams { project_key, path });
+            None
+        })
+    }
+
+    /// Runs `analyse` on the scratch workspace with `text`, or closed.
     fn scratch_run(
         &self,
         analyse: &Analyse,
-        file: Option<(i32, &str)>,
+        file: Option<&str>,
         linter: bool,
     ) -> Option<Vec<pgls_diagnostics::serde::Diagnostic>> {
         let (workspace, key) = &self.scratch;
         let path = PgLSPath::new(document_path(&analyse.uri));
         Self::set_linter(workspace, *key, linter);
         match file {
-            Some((version, text)) => workspace
-                .open_file(OpenFileParams {
-                    project_key: *key,
-                    path,
-                    version,
-                    content: text.to_string(),
-                })
-                .unwrap(),
+            Some(text) => {
+                workspace
+                    .open_file(OpenFileParams {
+                        project_key: *key,
+                        path,
+                        version: OPEN_VERSION,
+                        content: text.to_string(),
+                    })
+                    .unwrap();
+            }
             None => {
                 let _ = workspace.close_file(CloseFileParams {
                     project_key: *key,
@@ -291,20 +323,29 @@ impl Workspaces {
                 });
             }
         }
-        analyse.execute(workspace, *key)
+        analyse.execute(&**workspace, *key)
     }
 
     /// The diagnostics that a fresh session and workspace publish for `text`.
     fn fresh(&mut self, doc: usize, text: &str, linter: bool) -> Vec<String> {
-        if let Some(diagnostics) = self.fresh[usize::from(linter)].get(text) {
+        // With faults, the scratch workspace has the live one's settings and schemas, and the
+        // cache is cleared when they change.
+        let (linter, cached) = match &mut self.faults {
+            Some(faults) => (true, faults.fresh_key(&self.scratch.0, doc, text)),
+            None => (linter, text.to_string()),
+        };
+        if let Some(diagnostics) = self.fresh[usize::from(linter)].get(&cached) {
             return diagnostics.clone();
         }
         let (workspace, project_key) = &self.scratch;
-        Self::set_linter(workspace, *project_key, linter);
+        if self.faults.is_none() {
+            Self::set_linter(workspace, *project_key, linter);
+        }
         let mut core = SessionState::new(DebounceDurations::default(), Self::ENCODING);
         let mut effects = VecDeque::new();
         let mut published = None;
         let mut next = Vec::new();
+        let write = |write: Write| Self::write(workspace, *project_key, write);
         core.step(
             Duration::ZERO,
             Event::DidOpen {
@@ -312,19 +353,20 @@ impl Workspaces {
                 version: 0,
                 text: text.to_string(),
             },
+            write,
             &mut next,
         );
         effects.extend(next.drain(..));
         while let Some(effect) = effects.pop_front() {
             match effect {
-                Effect::Write(write) => write.apply(workspace, *project_key).unwrap(),
                 Effect::Analyse(analyse) => {
+                    let key = Self::project_key(workspace, *project_key, &analyse.uri);
                     let analysed = Event::Analysed {
                         slot: analyse.slot,
                         run: analyse.run,
-                        diagnostics: analyse.execute(workspace, *project_key),
+                        diagnostics: analyse.execute(&**workspace, key),
                     };
-                    core.step(Duration::ZERO, analysed, &mut next);
+                    core.step(Duration::ZERO, analysed, write, &mut next);
                     effects.extend(next.drain(..));
                 }
                 Effect::Send { diagnostics, .. } => {
@@ -334,7 +376,7 @@ impl Workspaces {
             }
         }
         let diagnostics = published.expect("a fresh session publishes");
-        self.fresh[usize::from(linter)].insert(text.to_string(), diagnostics.clone());
+        self.fresh[usize::from(linter)].insert(cached, diagnostics.clone());
         diagnostics
     }
 }
@@ -347,8 +389,11 @@ struct World {
     /// The runs started, and the index of what they found once they read the workspace.
     runs: Vec<(Analyse, Option<usize>)>,
     in_flight: Vec<Publish>,
-    /// The version and text the workspace holds of each document.
-    workspace: Vec<Option<(i32, Arc<str>)>>,
+    /// The generation and text the workspace holds of each document.
+    workspace: Vec<Option<(u64, Arc<str>)>>,
+    /// The number of texts written to the simulated workspace, the generation of the next one
+    /// without a live workspace.
+    written: u64,
     linter: bool,
     configured: bool,
     client: Vec<DocumentSlot>,
@@ -363,6 +408,8 @@ struct World {
     backoff: bool,
     /// Whether a probe is in flight.
     probing: bool,
+    /// The document whose database the probe in flight checks.
+    probe: Option<Uri>,
     /// Whether a probe finds the database as soon as it starts: when the database can't go
     /// down, the order of the probes only multiplies the states.
     probes_at_once: bool,
@@ -375,6 +422,9 @@ struct World {
     requests: Vec<Option<Request>>,
     /// The choices so far, for the report of a failure.
     trace: Vec<Choice>,
+    /// The last steps of the core, for the report of a failure of [`faults`], at most
+    /// [`World::LOG_MAX`].
+    log: VecDeque<String>,
 }
 
 impl World {
@@ -385,6 +435,7 @@ impl World {
             runs: Vec::new(),
             in_flight: Vec::new(),
             workspace: vec![None; documents],
+            written: 0,
             linter: true,
             configured: false,
             client: vec![DocumentSlot::default(); documents],
@@ -393,11 +444,13 @@ impl World {
             database: true,
             backoff: false,
             probing: false,
+            probe: None,
             probes_at_once: false,
             without_database: false,
             probed: false,
             requests: Vec::new(),
             trace: Vec::new(),
+            log: VecDeque::new(),
         }
     }
 
@@ -416,7 +469,13 @@ impl World {
             self.requests
                 .iter()
                 .flatten()
-                .filter_map(|r| r.snapshot.as_ref().map(|doc| doc.generation)),
+                .filter_map(|r| r.snapshot.as_ref().and_then(|doc| doc.generation)),
+        );
+        generations.extend(
+            self.workspace
+                .iter()
+                .flatten()
+                .map(|(generation, _)| *generation),
         );
         for ids in [&mut runs, &mut generations] {
             ids.sort_unstable();
@@ -437,8 +496,8 @@ impl World {
                     let generation = r
                         .snapshot
                         .as_ref()
-                        .map(|d| rank(&generations, d.generation));
-                    (r.doc, &r.text, generation, &r.read)
+                        .map(|d| d.generation.map(|g| rank(&generations, g)));
+                    (r.doc, &r.text, generation)
                 })
                 .hash(&mut state);
         }
@@ -448,11 +507,48 @@ impl World {
                 (diagnostic.range, &diagnostic.message).hash(&mut state);
             }
         }
-        (&self.workspace, self.linter, self.configured).hash(&mut state);
+        for file in &self.workspace {
+            file.as_ref()
+                .map(|(generation, text)| (rank(&generations, *generation), text))
+                .hash(&mut state);
+        }
+        (self.linter, self.configured).hash(&mut state);
         (self.database, self.backoff, self.probing).hash(&mut state);
         (self.without_database, self.probed).hash(&mut state);
         (&self.client, &self.handled_opens).hash(&mut state);
         state.finish()
+    }
+
+    /// The steps that [`World::log`] keeps.
+    const LOG_MAX: usize = 400;
+
+    /// `event` in a line of [`World::log`].
+    fn describe(event: &Event, workspaces: &Workspaces) -> String {
+        let doc = |uri: &Uri| workspaces.doc(uri);
+        match event {
+            Event::DidOpen { uri, version, .. } => format!("open {} at {version}", doc(uri)),
+            Event::DidChange { uri, version, .. } => format!("change {} to {version}", doc(uri)),
+            Event::DidSave { uri } => format!("save {}", doc(uri)),
+            Event::DidClose { uri } => format!("close {}", doc(uri)),
+            Event::Timer => "timer".to_string(),
+            Event::Refresh => "refresh".to_string(),
+            Event::Analysed {
+                slot,
+                run,
+                diagnostics,
+            } => format!(
+                "run {run} in slot {slot} found {:?}",
+                diagnostics.as_ref().map(Vec::len)
+            ),
+            Event::Sent => "sent".to_string(),
+            Event::Probed {
+                reachable,
+                retry_after,
+            } => format!("probed reachable {reachable} retry {retry_after:?}"),
+            Event::AnsweredWithoutDatabase { uri } => {
+                format!("answered without the database {}", doc(uri))
+            }
+        }
     }
 
     /// The choices of the server, in a fixed order.
@@ -478,7 +574,7 @@ impl World {
             let Some(request) = request else {
                 continue;
             };
-            if request.snapshot.is_some() && request.read.is_none() {
+            if request.snapshot.is_some() {
                 choices.push(Choice::Read(index));
             }
         }
@@ -552,7 +648,6 @@ impl World {
             doc,
             text: self.client[doc].open().unwrap().text().0.as_str().into(),
             snapshot: None,
-            read: None,
         }));
         self.send(Message::Snapshot {
             request: self.requests.len() - 1,
@@ -594,21 +689,21 @@ impl World {
                 let doc = workspaces.doc(&analyse.uri);
                 let result = match &workspaces.live {
                     Some((live, key)) => {
-                        let result = analyse.execute(live, *key);
+                        let key = Workspaces::project_key(live, *key, &analyse.uri);
+                        let result = analyse.execute(&**live, key);
                         workspaces.results.push(result);
                         workspaces.results.len() - 1
                     }
                     None => {
-                        let file = self.workspace[doc].clone();
+                        let file = self.workspace[doc].as_ref().map(|(_, text)| text.clone());
                         let key = AnalysisKey {
                             file,
                             linter: self.linter,
-                            version: analyse.version,
                         };
                         match workspaces.analyses.get(&key) {
                             Some(&result) => result,
                             None => {
-                                let file = key.file.as_ref().map(|(v, text)| (*v, &**text));
+                                let file = key.file.as_deref();
                                 let result = workspaces.scratch_run(analyse, file, self.linter);
                                 workspaces.results.push(result);
                                 let index = workspaces.results.len() - 1;
@@ -635,29 +730,43 @@ impl World {
                 self.step(Event::Sent, workspaces);
             }
             Choice::AdvanceTo => {
-                self.now = self.core.next_deadline().unwrap();
+                let deadline = self.core.next_deadline().unwrap();
+                self.advance_to(deadline, workspaces);
                 self.step(Event::Timer, workspaces);
             }
             Choice::DatabaseUp => self.database = true,
+            Choice::Probed if workspaces.faults.is_some() => {
+                let uri = self.start_probe();
+                let probed = workspaces.probe(&uri);
+                self.probed_with(probed, workspaces);
+            }
+            Choice::Read(index) if workspaces.faults.is_some() => {
+                let request = self.requests[index].take().unwrap();
+                if self.start_read(&request) {
+                    let without_database = workspaces.read(&request);
+                    self.read_with(&request, without_database);
+                }
+            }
+            Choice::Act(act) => self.act_with_faults(act, workspaces),
             Choice::Probed => {
                 self.probing = false;
                 let reachable = self.database && !std::mem::take(&mut self.backoff);
                 self.probed = reachable;
-                self.step(Event::Probed { reachable }, workspaces);
+                let probed = Event::Probed {
+                    reachable,
+                    retry_after: None,
+                };
+                self.step(probed, workspaces);
                 self.check_refreshed();
             }
             Choice::Read(index) => {
-                let request = self.requests[index].as_mut().unwrap();
+                let request = self.requests[index].take().unwrap();
                 let doc = request.doc;
-                request.read = Some(
-                    self.workspace[request.doc]
-                        .as_ref()
-                        .map(|(_, text)| text.clone()),
-                );
-                if !self.reaches_database() {
+                // The workspace refuses a read of another generation before it needs the database.
+                if request.read(self.workspace[doc].as_ref()).is_some() && !self.reaches_database()
+                {
                     self.send(Message::AnsweredWithoutDatabase { doc });
                 }
-                self.send(Message::IsCurrent { request: index });
             }
         }
     }
@@ -707,44 +816,56 @@ impl World {
                 request.snapshot = snapshot;
                 return;
             }
-            Message::IsCurrent { request } => {
-                let request = self.requests[request].take().unwrap();
-                let current = self
-                    .core
-                    .snapshot(&uri(request.doc))
-                    .map(|doc| doc.generation);
-                if current == request.snapshot.as_ref().map(|doc| doc.generation) {
-                    request.convert();
-                    assert_eq!(
-                        request.read.unwrap(),
-                        Some(request.text),
-                        "I9: a current request read another text than the client had"
-                    );
-                }
-                return;
-            }
         };
         self.step(event, workspaces);
     }
 
-    /// Steps the core with `event` and does its effects as the session's task would start them.
+    /// Steps the core with `event`, with the writes of the simulated workspace and the live one,
+    /// and does its effects as the session's task would start them.
     fn step(&mut self, event: Event, workspaces: &mut Workspaces) {
+        let logged = workspaces
+            .faults
+            .is_some()
+            .then(|| Self::describe(&event, workspaces));
         let mut effects = Vec::new();
-        self.core.step(self.now, event, &mut effects);
+        let (workspace, written) = (&mut self.workspace, &mut self.written);
+        let write = |write: Write| {
+            let doc = workspaces.doc(write.uri());
+            let text: Option<Arc<str>> = match &write {
+                Write::Open { text, .. } | Write::Change { text, .. } => Some(text.as_str().into()),
+                Write::Close { .. } => None,
+            };
+            *written += u64::from(text.is_some());
+            let generation = match &workspaces.live {
+                Some((live, key)) => Workspaces::write(live, *key, write),
+                None => text.is_some().then_some(*written),
+            };
+            workspace[doc] = generation.zip(text);
+            generation
+        };
+        self.core.step(self.now, event, write, &mut effects);
+        if let Some(logged) = logged {
+            let effects: Vec<String> = effects
+                .iter()
+                .map(|effect| match effect {
+                    Effect::Analyse(analyse) => {
+                        format!("run {} of {}", analyse.run, workspaces.doc(&analyse.uri))
+                    }
+                    Effect::Send { uri, version, .. } => {
+                        format!("send {version:?} of {}", workspaces.doc(uri))
+                    }
+                    Effect::Probe { uri } => format!("probe {}", workspaces.doc(uri)),
+                    Effect::RefreshEditorFeatures => "refresh features".to_string(),
+                })
+                .collect();
+            if self.log.len() == Self::LOG_MAX {
+                self.log.pop_front();
+            }
+            self.log
+                .push_back(format!("{:?}: {logged} -> {effects:?}", self.now));
+        }
         for effect in effects {
             match effect {
-                Effect::Write(write) => {
-                    let doc = workspaces.doc(write.uri());
-                    self.workspace[doc] = match &write {
-                        Write::Open { version, text, .. } | Write::Change { version, text, .. } => {
-                            Some((*version, text.as_str().into()))
-                        }
-                        Write::Close { .. } => None,
-                    };
-                    if let Some((live, key)) = &workspaces.live {
-                        write.apply(live, *key).unwrap();
-                    }
-                }
                 Effect::Analyse(analyse) => self.runs.push((analyse, None)),
                 Effect::Send {
                     uri,
@@ -761,24 +882,34 @@ impl World {
                         diagnostics,
                     });
                 }
-                Effect::Probe { .. } => {
+                Effect::Probe { uri } => {
                     assert!(!self.probing, "a probe started while another was in flight");
                     self.probing = true;
+                    self.probe = Some(uri);
                 }
                 Effect::RefreshEditorFeatures => self.without_database = false,
             }
         }
         if self.probing && self.probes_at_once {
             self.probing = false;
-            self.step(Event::Probed { reachable: true }, workspaces);
+            let probed = Event::Probed {
+                reachable: true,
+                retry_after: None,
+            };
+            self.step(probed, workspaces);
         }
         for (doc, uri) in workspaces.uris.iter().enumerate() {
-            let snapshot = self.core.snapshot(uri).map(|doc| doc.version);
-            let file = self.workspace[doc].as_ref().map(|(version, _)| *version);
+            let snapshot = self.core.snapshot(uri).map(|doc| doc.generation);
+            let file = self.workspace[doc]
+                .as_ref()
+                .map(|(generation, _)| Some(*generation));
             assert_eq!(
                 snapshot, file,
-                "document {doc} is at another version in the session than in the workspace"
+                "document {doc} has another generation in the session than in the workspace"
             );
+        }
+        if let Some(faults) = &mut workspaces.faults {
+            faults.check_core(&workspaces.live.as_ref().unwrap().0);
         }
     }
 
@@ -798,7 +929,10 @@ impl World {
             version,
         };
         let linter = self.linter;
-        if let Some(text) = self.client[doc].check_published(doc, Some(open), params) {
+        let checked = self.client[doc].check_published(doc, Some(open), params);
+        // With faults, what a run found depends on the database and the settings when it ran;
+        // the settles compare what the client shows with a fresh analysis.
+        if let Some(text) = checked.filter(|_| workspaces.faults.is_none()) {
             let matches = [linter, !linter]
                 .into_iter()
                 .any(|linter| workspaces.fresh(doc, &text.0, linter) == sorted);
@@ -974,8 +1108,10 @@ impl World {
 /// - #1420: a run that started before a settings change published after the newer run. Only the
 ///   current run of a document publishes.
 /// - #1487 and #1489: a request answered for a closed document, or found it open without its file.
-///   A request is current only while the generation of its document is, and the workspace has the
-///   file exactly while the document is open.
+///   A request reads the generation of its snapshot, which the workspace has exactly while the
+///   document is open in that state.
+/// - #1503: a request converted the offsets of a text that a change gave the workspace after its
+///   snapshot with the snapshot's line index. The workspace refuses a read of another generation.
 /// - #1371: a document checked while the database was down wasn't checked again once it was back.
 ///   A probe that finds the database after something was checked without it refreshes everything.
 #[cfg(test)]
