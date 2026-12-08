@@ -1,0 +1,10 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/single/create_foreign_table_stmt_partition_0.sql
+---
+create foreign table measurement_y2016
+partition of measurement (
+  logdate not null,
+  constraint logdate_set check (note <> '') no inherit
+)
+for values from ('2016-07-01') to ('2016-08-01') server archive;
