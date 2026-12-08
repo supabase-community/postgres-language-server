@@ -56,30 +56,37 @@ pub fn parse_plpgsql(stmt: &str) -> Result<PlpgsqlParseResult> {
 /// The result of parsing PL/pgSQL functions, see [`parse_plpgsql`].
 #[derive(Debug)]
 pub struct PlpgsqlParseResult {
-    /// The parsed protobuf result
-    pub protobuf: protobuf::PLpgSqlParseResult,
+    /// One per `CREATE FUNCTION`, `CREATE PROCEDURE` and `DO` statement of the input, in order. A
+    /// function in another language has no body (`action`).
+    functions: Vec<PLpgSqlFunction>,
 }
 
 impl PlpgsqlParseResult {
+    /// libpg_query leaves out the function of a statement in another language.
     pub fn new(protobuf: protobuf::PLpgSqlParseResult) -> Self {
-        Self { protobuf }
+        let functions = protobuf
+            .functions
+            .into_iter()
+            .map(|raw| raw.function.unwrap_or_default())
+            .collect();
+        Self { functions }
     }
 
     /// The parsed function, if there is exactly one.
     pub fn function(&self) -> Option<&PLpgSqlFunction> {
-        match self.protobuf.functions.as_slice() {
+        match self.functions.as_slice() {
             [function] => Some(function),
             _ => None,
         }
     }
 
-    /// The parsed functions, one per statement of the input that has a PL/pgSQL body.
+    /// The parsed functions, one per `CREATE FUNCTION`, `CREATE PROCEDURE` and `DO` statement.
     pub fn functions(&self) -> &[PLpgSqlFunction] {
-        &self.protobuf.functions
+        &self.functions
     }
 
     pub fn into_functions(self) -> Vec<PLpgSqlFunction> {
-        self.protobuf.functions
+        self.functions
     }
 }
 
@@ -300,17 +307,20 @@ mod tests {
         let result = parse_plpgsql(
             "CREATE FUNCTION foo() RETURNS void AS $$ BEGIN NULL; END; $$ LANGUAGE plpgsql;
             DO $$ BEGIN PERFORM 1; END $$;
-            CREATE FUNCTION bar() RETURNS int AS 'select 1' LANGUAGE sql;",
+            CREATE FUNCTION bar() RETURNS int AS 'select 1' LANGUAGE sql;
+            CREATE FUNCTION baz() RETURNS int RETURN 1;",
         )
         .unwrap();
         assert!(result.function().is_none());
         let functions = result.functions();
-        assert_eq!(functions.len(), 3);
+        assert_eq!(functions.len(), 4);
         // libpg_query has no catalog to format the signature from.
         assert_eq!(functions[0].fn_signature, "plpgsql_function");
         assert_eq!(functions[1].fn_signature, "inline_code_block");
-        // A function in another language has no body.
+        // A function in another language has no body, nor has one with a SQL-standard body that
+        // names no language: like Postgres, libpg_query takes it as a SQL function.
         assert!(functions[2].action.is_none());
+        assert!(functions[3].action.is_none());
     }
 
     #[test]
