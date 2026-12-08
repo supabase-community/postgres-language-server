@@ -1,0 +1,68 @@
+name: Cargo Cache
+description: Keep a Cargo target directory and the crates it was built from on a Blacksmith sticky disk
+
+inputs:
+  name:
+    description: >-
+      The kind of build, e.g. `test` or `release`. Every kind gets a disk of its own: a job commits the whole disk, so
+      two kinds sharing one would keep only the last job's build.
+    required: true
+  path:
+    description: The target directory
+    default: target
+  commit:
+    description: Whether this job may commit the disk on main, e.g. only one job of a matrix that builds the same
+    default: "true"
+  max-gb:
+    description: >-
+      The most the disk may hold before a run on main starts it again from empty. Builds of older lockfiles stay on
+      the disk until then.
+    default: "30"
+
+runs:
+  using: composite
+  steps:
+    # Only runs on main commit the disk, so a pull request never writes what main builds from; every other job,
+    # pull requests included, mounts a clone of main's last one and throws it away. A disk per lockfile would make a
+    # new disk for every push of a pull request that changes dependencies (hellomateo #12715); the size limit below
+    # bounds what old lockfiles leave instead. A toolchain change starts a new disk, as nothing of the old one is reused.
+    - name: Decide whether to commit
+      id: disk
+      shell: bash
+      env:
+        COMMIT: ${{ inputs.commit == 'true' && github.ref == 'refs/heads/main' }}
+      run: echo "commit=$([ "$COMMIT" = true ] && echo on-change || echo false)" >> "$GITHUB_OUTPUT"
+
+    # The number after `cargo` is the disks' generation: raise it to start every target directory from empty, e.g.
+    # after a tool wrote files Cargo can't overwrite. Blacksmith evicts the old disks 7 days after their last mount.
+    - name: Mount the target directory
+      uses: useblacksmith/stickydisk@v1.8.0
+      with:
+        key: ${{ github.repository }}-cargo-2-${{ inputs.name }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
+        path: ${{ inputs.path }}
+        commit: ${{ steps.disk.outputs.commit }}
+
+    # The registry's index, archives and unpacked sources on the same disk, so Cargo neither downloads nor unpacks
+    # the crates a warm build needs.
+    - name: Keep the registry on the disk
+      shell: bash
+      env:
+        TARGET: ${{ inputs.path }}
+        COMMIT: ${{ steps.disk.outputs.commit }}
+        MAX_GB: ${{ inputs.max-gb }}
+      run: |
+        used_gb=$(( $(df --block-size=1 --output=used "$TARGET" | tail -n 1) / 1024 / 1024 / 1024 ))
+        if [ "$COMMIT" != false ] && [ "$used_gb" -gt "$MAX_GB" ]; then
+          echo "::notice::The $TARGET disk holds ${used_gb} GB, over its limit of ${MAX_GB} GB: building from empty"
+          find "$TARGET" -mindepth 1 -maxdepth 1 ! -name lost+found -exec rm -rf {} +
+        fi
+        mkdir -p "$TARGET/.cargo-home/registry" "$TARGET/.cargo-home/git" ~/.cargo
+        rm -rf ~/.cargo/registry ~/.cargo/git
+        ln -s "$(realpath "$TARGET")/.cargo-home/registry" ~/.cargo/registry
+        ln -s "$(realpath "$TARGET")/.cargo-home/git" ~/.cargo/git
+        df -h "$TARGET"
+
+    - name: Restore the source mtimes
+      uses: ./.github/actions/source-mtimes
+      with:
+        manifest: ${{ inputs.path }}/.source-blobs
