@@ -315,15 +315,12 @@ impl LanguageServer for LSPServer {
             .uri
             .clone();
         let url = uri.clone();
-        self.run_document_request(
-            &uri,
-            move |session, doc| handlers::goto_definition::pull_definition(session, doc, params),
-            |session, doc, result| {
-                Ok(handlers::goto_definition::definition(
-                    session, doc, url, result,
-                ))
-            },
-        )
+        self.run_document_request(&uri, move |session, doc| {
+            let result = handlers::goto_definition::pull_definition(session, doc, params)?;
+            Ok(handlers::goto_definition::definition(
+                session, doc, url, result,
+            ))
+        })
         .await
     }
 
@@ -331,11 +328,10 @@ impl LanguageServer for LSPServer {
     async fn references(&self, params: ReferenceParams) -> LspResult<Option<Vec<Location>>> {
         let uri = params.text_document_position.text_document.uri.clone();
         let url = uri.clone();
-        self.run_document_request(
-            &uri,
-            move |session, doc| handlers::references::pull_references(session, doc, params),
-            |session, doc, result| Ok(handlers::references::references(session, doc, url, result)),
-        )
+        self.run_document_request(&uri, move |session, doc| {
+            let result = handlers::references::pull_references(session, doc, params)?;
+            Ok(handlers::references::references(session, doc, url, result))
+        })
         .await
     }
 
