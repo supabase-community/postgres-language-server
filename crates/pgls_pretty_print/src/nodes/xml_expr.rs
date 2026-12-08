@@ -187,9 +187,9 @@ pub(super) fn emit_xml_expr(e: &mut EventEmitter, n: &XmlExpr) {
             close_call_arguments(e);
         }
         8 => {
-            // IS DOCUMENT - expr IS DOCUMENT
+            // `a_expr IS DOCUMENT`, with the precedence of `IS`.
             if let Some(first) = n.args.first() {
-                emit_node(e, first);
+                emit_operand_with_parens(e, first, Some(OperatorInfo::IS), OperandSide::Left);
             }
             e.line(LineType::SoftOrSpace);
             e.token(TokenKind::IS_KW);
