@@ -5449,6 +5449,7 @@ end $$;
         let offset = content.find(needle).expect("needle in content");
         let blocks = workspace
             .on_hover(OnHoverParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position: u32::try_from(offset).unwrap().into(),
@@ -5474,6 +5475,7 @@ end $$;
 
     let tokens = workspace
         .pull_semantic_tokens(PullSemanticTokensParams {
+            generation: None,
             project_key,
             path: path.clone(),
             range: None,
