@@ -384,12 +384,14 @@ fn write_builtin_types(
     Ok(())
 }
 
-/// The arrays of Bison's parse tables in `gram.c` that `LrParser` runs, and the type of their
-/// elements in Rust.
+/// The arrays of Bison's parse tables in `gram.c` that `LrParser` runs, and of the rules it
+/// derives sentences from, and the type of their elements in Rust.
 const GRAMMAR_ARRAYS: &[(&str, &str)] = &[
     ("yytranslate", "u16"),
     ("yyr1", "u16"),
     ("yyr2", "u8"),
+    ("yyprhs", "u16"),
+    ("yyrhs", "i16"),
     ("yydefact", "u16"),
     ("yydefgoto", "i16"),
     ("yypact", "i32"),
@@ -402,6 +404,7 @@ const GRAMMAR_ARRAYS: &[(&str, &str)] = &[
 const GRAMMAR_DEFINES: &[&str] = &[
     "YYFINAL",
     "YYNTOKENS",
+    "YYNRULES",
     "YYUNDEFTOK",
     "YYMAXUTOK",
     "YYPACT_NINF",
@@ -411,7 +414,8 @@ const GRAMMAR_DEFINES: &[&str] = &[
 
 /// Writes the parse tables of Postgres' grammar from the `gram.c` of the libpg_query submodule,
 /// for `LrParser` behind the `testing` feature. Bison 2.3 writes each array as `static const
-/// <type> <name>[] = { 1, 2, ... };` and each constant as `#define NAME value`.
+/// <type> <name>[] = { 1, 2, ... };`, each constant as `#define NAME value`, and the names of the
+/// symbols as `static const char *const yytname[] = { "$end", "','", ..., 0 };`.
 fn write_grammar_tables(
     manifest_dir: &Path,
     out_dir: &Path,
@@ -461,6 +465,26 @@ fn write_grammar_tables(
             values.join(",")
         ));
     }
+    let start = gram
+        .find(" yytname[] =\n")
+        .ok_or("no array yytname in gram.c")?;
+    let body = gram[start..]
+        .split_once('{')
+        .and_then(|(_, rest)| rest.split_once("};"))
+        .map(|(body, _)| body)
+        .ok_or("the array yytname in gram.c has no body")?;
+    // The names are C strings, some with a `,` in them, like `"','"`, and none with a `"`.
+    let names = body
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .map(|name| format!("{name:?}"))
+        .collect::<Vec<_>>();
+    out.push_str(&format!(
+        "pub(super) static YYTNAME: [&str; {}] = [{}];\n",
+        names.len(),
+        names.join(",")
+    ));
     std::fs::write(out_dir.join("grammar_tables.rs"), out)?;
     Ok(())
 }
