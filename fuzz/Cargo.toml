@@ -76,6 +76,13 @@ test  = false
 [[bin]]
 bench = false
 doc   = false
+name  = "lsp_steps"
+path  = "fuzz_targets/lsp_steps.rs"
+test  = false
+
+[[bin]]
+bench = false
+doc   = false
 name  = "plpgsql_parse"
 path  = "fuzz_targets/plpgsql_parse.rs"
 test  = false
