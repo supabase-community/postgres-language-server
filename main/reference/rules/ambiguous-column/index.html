@@ -1367,6 +1367,10 @@
 <h2 id="description">Description<a class="headerlink" href="#description" title="Permanent link">&para;</a></h2>
 <p>An unqualified column name matches columns of more than one relation in scope.</p>
 <p>Qualify the column with the name or alias of the relation it belongs to.</p>
+<p>In a PL/pgSQL function, a name that is both a variable and a column is ambiguous too, unless
+the body starts with <code>#variable_conflict use_variable</code> or <code>#variable_conflict use_column</code>.
+Without such a line, the database's <code>plpgsql.variable_conflict</code> setting decides, which is
+<code>error</code> by default and when there is no database connection.</p>
 <p>Postgres raises <code>42702 ambiguous_column</code> for these statements.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
