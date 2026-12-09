@@ -4,8 +4,9 @@
 //! The sources are listed in `tests/corpus.toml`, each pinned to a commit, and fetched into
 //! `target/tmp/corpus` on the first run, which needs network access. The CLI runs `check` over each
 //! source with every rule and without a database, and `format` without `--write`. The summary holds
-//! the number of diagnostics per category, the files `format` would change and the crashes, so a
-//! change to a rule, the parser or the formatter shows up as a changed snapshot.
+//! the number of diagnostics per category, the files `format` would change, the statements it
+//! refuses to format per kind of error and the crashes, so a change to a rule, the parser or the
+//! formatter shows up as a changed snapshot.
 //!
 //! Next to the CLI, the test checks every file with the fuzzers' oracles, which live in their crates
 //! behind the `testing` features, and counts where they fail: `format_statement` doesn't refuse a
@@ -65,6 +66,36 @@ const REFORMATTED_LISTED_MAX: usize = 20;
 /// How many of the places where an oracle fails the summary lists. The count covers the rest.
 const FINDINGS_LISTED_MAX: usize = 5;
 
+/// How many of the statements with one kind of `format` error the summary lists. The count covers
+/// the rest.
+const FORMAT_ERRORS_LISTED_MAX: usize = 20;
+
+/// The end of the message of a `format` diagnostic for a statement or file it would change. The
+/// report has the category `format` for these and for the errors alike.
+const FORMAT_DIFF_MESSAGE: &str = "could be formatted using `--write`";
+
+/// The kinds of `format` errors, by a part of their message: the report has no other field that
+/// tells them apart. An error that matches none is listed by its message.
+const FORMAT_ERROR_KINDS: [(&str, &str); 8] = [
+    ("comment(s) could not be placed", "unplaceable comment"),
+    (
+        "comment layout did not stabilize",
+        "comment layout doesn't stabilize",
+    ),
+    (
+        "Named parameters could not be restored",
+        "named parameters not restored",
+    ),
+    (
+        "Placeholders could not be restored",
+        "placeholders not restored",
+    ),
+    ("Failed to parse formatted output", "output doesn't parse"),
+    ("Failed to render", "rendering failed"),
+    ("Formatter (beta)", "output changes the AST"),
+    ("doesn't keep an empty string", "empty string lost"),
+];
+
 /// The first line the CLI's panic hook writes to stderr.
 const PANIC_LINE: &str = "Encountered an unexpected error";
 
@@ -99,6 +130,7 @@ struct ReportSummary {
 
 #[derive(Deserialize)]
 struct ReportDiagnostic {
+    message: String,
     category: Option<String>,
     location: Option<ReportLocation>,
 }
@@ -106,20 +138,30 @@ struct ReportDiagnostic {
 #[derive(Deserialize)]
 struct ReportLocation {
     path: String,
+    start: ReportPosition,
+}
+
+#[derive(Deserialize)]
+struct ReportPosition {
+    line: usize,
 }
 
 /// The snapshot of one source. Counts and paths only: messages and lines would make every
-/// unrelated change to a message or a fixture show up.
+/// unrelated change to a message or a fixture show up. The few statements `format` refuses are
+/// listed with their line, so that each new one shows.
 #[derive(Default)]
 struct Summary {
     files: usize,
     skipped: usize,
     /// Diagnostics per category of `check`.
     check: BTreeMap<String, usize>,
-    /// Diagnostics per category of `format`.
+    /// Diagnostics per category of `format`, with the diffs as `would reformat` and the errors
+    /// in `format_errors`.
     format: BTreeMap<String, usize>,
     /// The files `format` would change.
     reformatted: BTreeSet<String>,
+    /// The statements `format` refuses, as path and line, per kind of error.
+    format_errors: BTreeMap<String, BTreeSet<(String, usize)>>,
     /// Runs that exited abnormally, panicked or reported an `internalError/*`.
     crashes: BTreeSet<String>,
     oracles: Oracles,
@@ -426,10 +468,14 @@ impl Summary {
             .max(report.summary.changed + report.summary.unchanged);
         self.skipped = self.skipped.max(report.summary.skipped);
         for diagnostic in report.diagnostics {
-            let category = diagnostic.category.unwrap_or_default();
-            let path = diagnostic
+            let mut category = diagnostic.category.clone().unwrap_or_default();
+            let (path, line) = diagnostic
                 .location
-                .map(|location| location.path.trim_start_matches("./").to_string())
+                .as_ref()
+                .map(|location| {
+                    let path = location.path.trim_start_matches("./").to_string();
+                    (path, location.start.line)
+                })
                 .unwrap_or_default();
             if category.starts_with("internalError") {
                 self.crashes
@@ -437,7 +483,16 @@ impl Summary {
                 continue;
             }
             if command == "format" && category == "format" {
-                self.reformatted.insert(path);
+                if diagnostic.message.ends_with(FORMAT_DIFF_MESSAGE) {
+                    self.reformatted.insert(path);
+                    category = "would reformat".to_string();
+                } else {
+                    self.format_errors
+                        .entry(diagnostic.format_error_kind())
+                        .or_default()
+                        .insert((path, line));
+                    continue;
+                }
             }
             let counts = match command {
                 "check" => &mut self.check,
@@ -445,6 +500,16 @@ impl Summary {
             };
             *counts.entry(category).or_default() += 1;
         }
+    }
+}
+
+impl ReportDiagnostic {
+    /// The kind of a `format` error, see [`FORMAT_ERROR_KINDS`].
+    fn format_error_kind(&self) -> String {
+        FORMAT_ERROR_KINDS
+            .iter()
+            .find(|(part, _)| self.message.contains(part))
+            .map_or_else(|| self.message.clone(), |(_, kind)| kind.to_string())
     }
 }
 
@@ -457,8 +522,21 @@ impl fmt::Display for Summary {
                 writeln!(f, "  {category}: {count}")?;
             }
         }
+        let format_errors = self
+            .format_errors
+            .values()
+            .map(BTreeSet::len)
+            .sum::<usize>();
+        writeln!(f, "format errors: {format_errors}")?;
+        for (kind, statements) in &self.format_errors {
+            let statements = statements
+                .iter()
+                .map(|(path, line)| format!("{path}:{line}"));
+            Summary::write_listed(f, "  ", kind, statements, FORMAT_ERRORS_LISTED_MAX)?;
+        }
         Summary::write_listed(
             f,
+            "",
             "reformatted files",
             &self.reformatted,
             REFORMATTED_LISTED_MAX,
@@ -472,7 +550,7 @@ impl fmt::Display for Summary {
             ("splitter vs parser", &self.oracles.split),
             ("lexer vs scanner", &self.oracles.lex),
         ] {
-            Summary::write_listed(f, oracle, findings, FINDINGS_LISTED_MAX)?;
+            Summary::write_listed(f, "", oracle, findings, FINDINGS_LISTED_MAX)?;
         }
         writeln!(
             f,
@@ -481,6 +559,7 @@ impl fmt::Display for Summary {
         )?;
         Summary::write_listed(
             f,
+            "",
             "plpgsql failed",
             &self.oracles.plpgsql_failed,
             FINDINGS_LISTED_MAX,
@@ -490,21 +569,22 @@ impl fmt::Display for Summary {
 }
 
 impl Summary {
-    /// Writes the count of `items` and the first `listed_max` of them.
-    fn write_listed<'a>(
+    /// Writes the count of `items` and the first `listed_max` of them, indented by `indent`.
+    fn write_listed(
         f: &mut fmt::Formatter<'_>,
+        indent: &str,
         title: &str,
-        items: impl IntoIterator<Item = &'a String, IntoIter: ExactSizeIterator>,
+        items: impl IntoIterator<Item: fmt::Display, IntoIter: ExactSizeIterator>,
         listed_max: usize,
     ) -> fmt::Result {
         let items = items.into_iter();
         let count = items.len();
-        writeln!(f, "{title}: {count}")?;
+        writeln!(f, "{indent}{title}: {count}")?;
         for item in items.take(listed_max) {
-            writeln!(f, "  {item}")?;
+            writeln!(f, "{indent}  {item}")?;
         }
         if count > listed_max {
-            writeln!(f, "  and {} more", count - listed_max)?;
+            writeln!(f, "{indent}  and {} more", count - listed_max)?;
         }
         Ok(())
     }
