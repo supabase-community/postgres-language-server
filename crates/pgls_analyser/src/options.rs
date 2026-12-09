@@ -125,6 +125,12 @@ pub type NoQueryInExpression =
 pub type NoRefcursorName =
     <lint::style::no_refcursor_name::NoRefcursorName as crate::LinterRule>::Options;
 pub type NoReraiseOutsideHandler = < lint :: correctness :: no_reraise_outside_handler :: NoReraiseOutsideHandler as crate :: LinterRule > :: Options ;
+pub type NoReservedKeywordNames =
+    <lint::style::no_reserved_keyword_names::NoReservedKeywordNames as crate::LinterRule>::Options;
+pub type NoShadowedParameters =
+    <lint::style::no_shadowed_parameters::NoShadowedParameters as crate::LinterRule>::Options;
+pub type NoShadowedVariables =
+    <lint::style::no_shadowed_variables::NoShadowedVariables as crate::LinterRule>::Options;
 pub type NoStackedDiagnosticsOutsideHandler = < lint :: correctness :: no_stacked_diagnostics_outside_handler :: NoStackedDiagnosticsOutsideHandler as crate :: LinterRule > :: Options ;
 pub type NoTransactionControlInFunction = < lint :: correctness :: no_transaction_control_in_function :: NoTransactionControlInFunction as crate :: LinterRule > :: Options ;
 pub type NoUnreachableCode =

@@ -22,6 +22,7 @@ check:
   lint/noCopyClientInFunction: 2
   lint/noMultiColumnExpression: 1
   lint/noQueryInExpression: 5
+  lint/noShadowedVariables: 3
   lint/noTransactionControlInFunction: 7
   lint/noUnreachableCode: 13
   lint/preferAssignment: 2

@@ -214,6 +214,20 @@ impl PlPgSqlCheckIssue {
             "control reached end of function without RETURN" => {
                 Some(category!("lint/requireReturn"))
             }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L182
+            _ if message.starts_with("parameter \"") && message.ends_with("\" is shadowed") => {
+                Some(category!("lint/noShadowedParameters"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L209
+            _ if message.ends_with("\" shadows a previously defined variable") => {
+                Some(category!("lint/noShadowedVariables"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_function.c#L801
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L160
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1679
+            _ if message.starts_with("name of ") && message.ends_with("\" is reserved keyword") => {
+                Some(category!("lint/noReservedKeywordNames"))
+            }
             _ => None,
         }
     }
@@ -680,6 +694,9 @@ mod tests {
                 issue("unused variable \"x\""),
                 issue("query \"a, b\" returned 2 columns"),
                 issue("assignment source returned 0 columns"),
+                issue("parameter \"a\" is shadowed"),
+                issue("auto variable \"i\" shadows a previously defined variable"),
+                issue("name of label \"outer\" is reserved keyword"),
             ],
         };
         let sql = "create function f() returns int language plpgsql as $$begin\n return 1;\n return 2;\nend$$";
@@ -697,7 +714,10 @@ mod tests {
                 "lint/requireReturn",
                 "plpgsql_check",
                 "lint/noMultiColumnExpression",
-                "plpgsql_check"
+                "plpgsql_check",
+                "lint/noShadowedParameters",
+                "lint/noShadowedVariables",
+                "lint/noReservedKeywordNames",
             ]
         );
     }

@@ -2,7 +2,10 @@ use std::cell::OnceCell;
 
 use pgls_analyse::{GroupCategory, RuleCategory, RuleGroup, RuleMetadata};
 use pgls_catalog::{Catalog, Session};
-use pgls_resolve::{Finding, FunctionContext, QueryOutput, Resolution, SearchPathLookup};
+use pgls_resolve::{
+    Finding, FunctionContext, PlpgsqlNames, PlpgsqlScopes, QueryOutput, Resolution,
+    SearchPathLookup,
+};
 
 use pgls_query::protobuf::{
     PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, RangeVar, ScanToken, SelectStmt, Token,
@@ -216,7 +219,7 @@ impl<'a> StatementContext<'a> {
             locations: OnceCell::new(),
             flow: OnceCell::new(),
             queries: OnceCell::new(),
-            expressions: OnceCell::new(),
+            scopes: OnceCell::new(),
             selects: OnceCell::new(),
         });
         self
@@ -277,7 +280,7 @@ pub struct PlpgsqlFunctionContext<'a> {
     locations: OnceCell<Option<PlpgsqlLocations<'a>>>,
     flow: OnceCell<PlpgsqlFlow>,
     queries: OnceCell<Vec<Option<pgls_query::NodeEnum>>>,
-    expressions: OnceCell<Vec<(&'a PLpgSqlExpr, FunctionContext)>>,
+    scopes: OnceCell<Option<PlpgsqlScopes<'a>>>,
     selects: OnceCell<Vec<Option<SelectStmt>>>,
 }
 
@@ -385,8 +388,22 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     ///
     /// Cost: one walk over the statements and a scan of the body, once.
     pub fn expressions(&self) -> &[(&'a PLpgSqlExpr, FunctionContext)] {
-        self.expressions.get_or_init(|| {
-            FunctionContext::plpgsql(&self.stmt.root, self.function, &[]).unwrap_or_default()
-        })
+        self.scopes()
+            .map(|scopes| scopes.expressions.as_slice())
+            .unwrap_or_default()
+    }
+
+    /// The names that the function declares: its variables in their blocks, see
+    /// [`PlpgsqlNames::declared_variables`]. `None` if a parameter of the function can't be read.
+    ///
+    /// Cost: shared with [`Self::expressions`].
+    pub fn names(&self) -> Option<&PlpgsqlNames> {
+        self.scopes().map(|scopes| scopes.names.as_ref())
+    }
+
+    fn scopes(&self) -> Option<&PlpgsqlScopes<'a>> {
+        self.scopes
+            .get_or_init(|| PlpgsqlNames::of(&self.stmt.root, self.function, &[]))
+            .as_ref()
     }
 }

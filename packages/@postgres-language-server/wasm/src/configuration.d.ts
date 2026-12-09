@@ -798,6 +798,18 @@ export interface LinterRules {
    */
   noReraiseOutsideHandler?: RuleConfiguration_for_Null;
   /**
+   * A parameter, variable or label of a PL/pgSQL function or DO block whose name is a reserved keyword of SQL.
+   */
+  noReservedKeywordNames?: RuleConfiguration_for_Null;
+  /**
+   * A variable of a PL/pgSQL function that has the name of a parameter of the function.
+   */
+  noShadowedParameters?: RuleConfiguration_for_Null;
+  /**
+   * A variable of a PL/pgSQL function or DO block that has the name of a variable of an enclosing block.
+   */
+  noShadowedVariables?: RuleConfiguration_for_Null;
+  /**
    * GET STACKED DIAGNOSTICS outside an exception handler.
    */
   noStackedDiagnosticsOutsideHandler?: RuleConfiguration_for_Null;

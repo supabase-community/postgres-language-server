@@ -505,6 +505,24 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
         severity: Severity::Error,
     },
     LinterRuleMetadata {
+        group: "style",
+        name: "noReservedKeywordNames",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "style",
+        name: "noShadowedParameters",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "style",
+        name: "noShadowedVariables",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
         group: "correctness",
         name: "noStackedDiagnosticsOutsideHandler",
         recommended: true,
@@ -1056,6 +1074,18 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_reraise_outside_handler:
         Option<RuleConfiguration<pgls_analyser::options::NoReraiseOutsideHandler>>,
+    #[doc = "A parameter, variable or label of a PL/pgSQL function or DO block whose name is a reserved keyword of SQL."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_reserved_keyword_names:
+        Option<RuleConfiguration<pgls_analyser::options::NoReservedKeywordNames>>,
+    #[doc = "A variable of a PL/pgSQL function that has the name of a parameter of the function."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_shadowed_parameters:
+        Option<RuleConfiguration<pgls_analyser::options::NoShadowedParameters>>,
+    #[doc = "A variable of a PL/pgSQL function or DO block that has the name of a variable of an enclosing block."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_shadowed_variables:
+        Option<RuleConfiguration<pgls_analyser::options::NoShadowedVariables>>,
     #[doc = "GET STACKED DIAGNOSTICS outside an exception handler."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_stacked_diagnostics_outside_handler:
@@ -1477,6 +1507,18 @@ impl Rules {
                 .map(RuleConfiguration::level),
             "noReraiseOutsideHandler" => self
                 .no_reraise_outside_handler
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noReservedKeywordNames" => self
+                .no_reserved_keyword_names
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noShadowedParameters" => self
+                .no_shadowed_parameters
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noShadowedVariables" => self
+                .no_shadowed_variables
                 .as_ref()
                 .map(RuleConfiguration::level),
             "noStackedDiagnosticsOutsideHandler" => self
@@ -1931,6 +1973,18 @@ impl Rules {
                 .and_then(RuleConfiguration::get_options),
             "noReraiseOutsideHandler" => self
                 .no_reraise_outside_handler
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noReservedKeywordNames" => self
+                .no_reserved_keyword_names
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noShadowedParameters" => self
+                .no_shadowed_parameters
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noShadowedVariables" => self
+                .no_shadowed_variables
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "noStackedDiagnosticsOutsideHandler" => self
