@@ -709,6 +709,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
+        group: "security",
+        name: "requireFunctionSearchPath",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
         group: "safety",
         name: "requireIdleInTransactionTimeout",
         recommended: false,
@@ -809,6 +815,7 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
 pub const LINTER_GROUPS: &[&str] = &[
     "correctness",
     "safety",
+    "security",
     "destructive",
     "performance",
     "style",
@@ -1237,6 +1244,10 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub require_function_schema:
         Option<RuleConfiguration<pgls_analyser::options::RequireFunctionSchema>>,
+    #[doc = "A SQL or PL/pgSQL function or procedure without a safe search_path of its own."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_function_search_path:
+        Option<RuleConfiguration<pgls_analyser::options::RequireFunctionSearchPath>>,
     #[doc = "Dangerous lock statements should be preceded by SET idle_in_transaction_session_timeout."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub require_idle_in_transaction_timeout:
@@ -1691,6 +1702,10 @@ impl Rules {
                 .map(RuleConfiguration::level),
             "requireFunctionSchema" => self
                 .require_function_schema
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "requireFunctionSearchPath" => self
+                .require_function_search_path
                 .as_ref()
                 .map(RuleConfiguration::level),
             "requireIdleInTransactionTimeout" => self
@@ -2203,6 +2218,10 @@ impl Rules {
                 .and_then(RuleConfiguration::get_options),
             "requireFunctionSchema" => self
                 .require_function_schema
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "requireFunctionSearchPath" => self
+                .require_function_search_path
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "requireIdleInTransactionTimeout" => self
@@ -2968,6 +2987,9 @@ pub struct Groups {
     #[doc = "Valid code that may be dangerous against a live database: locks, rewrites, or blocking."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub safety: Option<RulePlainConfiguration>,
+    #[doc = "Code that can be exploited or that depends on an attacker-controlled search path. Not enabled by the recommended preset."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security: Option<RulePlainConfiguration>,
     #[doc = "Code that loses data or breaks existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destructive: Option<RulePlainConfiguration>,
@@ -2990,6 +3012,7 @@ impl Groups {
         match group {
             "correctness" => self.correctness,
             "safety" => self.safety,
+            "security" => self.security,
             "destructive" => self.destructive,
             "performance" => self.performance,
             "style" => self.style,

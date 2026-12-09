@@ -178,6 +178,7 @@ pub type RequireConcurrentReindex = < lint :: safety :: require_concurrent_reind
 pub type RequireEnumValueOrdering = < lint :: style :: require_enum_value_ordering :: RequireEnumValueOrdering as crate :: LinterRule > :: Options ;
 pub type RequireFunctionSchema =
     <lint::style::require_function_schema::RequireFunctionSchema as crate::LinterRule>::Options;
+pub type RequireFunctionSearchPath = < lint :: security :: require_function_search_path :: RequireFunctionSearchPath as crate :: LinterRule > :: Options ;
 pub type RequireIdleInTransactionTimeout = < lint :: safety :: require_idle_in_transaction_timeout :: RequireIdleInTransactionTimeout as crate :: LinterRule > :: Options ;
 pub type RequireOperatorSchema =
     <lint::style::require_operator_schema::RequireOperatorSchema as crate::LinterRule>::Options;

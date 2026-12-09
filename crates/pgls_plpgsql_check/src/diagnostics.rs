@@ -258,6 +258,14 @@ impl PlPgSqlCheckIssue {
             _ if self.message_is("auto variable \"%s\" should not be modified by user") => {
                 Some(category!("lint/noAutomaticVariableAssignment"))
             }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_function.c#L217
+            "The function has not assigned SEARCH_PATH configuration variable"
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_function.c#L306
+            | "The \"pg_catalog\" is not at first position in the SEARCH_PATH."
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_function.c#L315
+            | "The \"pg_temp\" is not included in the SEARCH_PATH." => {
+                Some(category!("lint/requireFunctionSearchPath"))
+            }
             _ => None,
         }
     }
@@ -832,5 +840,46 @@ mod tests {
         );
         let start = TextSize::try_from(function.sql.find("10 x").unwrap()).unwrap();
         assert!(sites.contains(TextRange::at(start, TextSize::of("10 x"))));
+    }
+
+    /// The search path issues, which have no line, are the rule's. The schema that PUBLIC can
+    /// create in isn't: the rule doesn't report it, and a finding of the rule on the same
+    /// function would drop it.
+    #[test]
+    fn search_path_issues_are_relabelled() {
+        let issue = |message: &str| PlPgSqlCheckIssue {
+            level: "security extra".to_string(),
+            message: message.to_string(),
+            detail: None,
+            hint: None,
+            statement: None,
+            query: None,
+            sql_state: Some("00000".to_string()),
+        };
+        let result = PlPgSqlCheckResult {
+            issues: vec![
+                issue("The function has not assigned SEARCH_PATH configuration variable"),
+                issue("The \"pg_catalog\" is not at first position in the SEARCH_PATH."),
+                issue("The \"pg_temp\" is not included in the SEARCH_PATH."),
+                issue("There is a schema \"public\" in SEARCH_PATH, where PUBLIC can create."),
+            ],
+        };
+        let sql = "create function f() returns int language plpgsql as $$begin\n return 1;\nend$$";
+        let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let body = PlpgsqlBody::of(&ast, sql).unwrap();
+        let categories: Vec<_> = result
+            .diagnostics(&body, None)
+            .iter()
+            .map(|diagnostic| diagnostic.category.name())
+            .collect();
+        assert_eq!(
+            categories,
+            [
+                "lint/requireFunctionSearchPath",
+                "lint/requireFunctionSearchPath",
+                "lint/requireFunctionSearchPath",
+                "plpgsql_check"
+            ]
+        );
     }
 }

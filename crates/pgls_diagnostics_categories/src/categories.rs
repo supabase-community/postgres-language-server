@@ -128,6 +128,7 @@ define_categories! {
     "lint/requireConcurrentReindex": "https://pg-language-server.com/latest/reference/rules/require-concurrent-reindex/",
     "lint/requireEnumValueOrdering": "https://pg-language-server.com/latest/reference/rules/require-enum-value-ordering/",
     "lint/requireFunctionSchema": "https://pg-language-server.com/latest/reference/rules/require-function-schema/",
+    "lint/requireFunctionSearchPath": "https://pg-language-server.com/latest/reference/rules/require-function-search-path/",
     "lint/requireIdleInTransactionTimeout": "https://pg-language-server.com/latest/reference/rules/require-idle-in-transaction-timeout/",
     "lint/requireOperatorSchema": "https://pg-language-server.com/latest/reference/rules/require-operator-schema/",
     "lint/requireRelationSchema": "https://pg-language-server.com/latest/reference/rules/require-relation-schema/",
