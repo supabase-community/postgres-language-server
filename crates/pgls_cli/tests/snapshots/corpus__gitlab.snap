@@ -14,14 +14,14 @@ check:
   lint/preferRobustStmts: 1472
   lint/preferTextField: 113
   lint/preferTimestamptz: 272
-  lint/requireColumnQualifier: 39
-  lint/requireFunctionSchema: 3703
+  lint/requireColumnQualifier: 382
+  lint/requireFunctionSchema: 3784
   lint/requireIdleInTransactionTimeout: 372
-  lint/requireOperatorSchema: 3432
-  lint/requireRelationSchema: 70
+  lint/requireOperatorSchema: 3843
+  lint/requireRelationSchema: 405
   lint/requireStatementTimeout: 372
   lint/requireTableSchema: 11506
-  lint/requireTypeSchema: 5188
+  lint/requireTypeSchema: 5210
   lint/runningStatementWhileHoldingAccessExclusive: 3993
 format:
   would reformat: 15621

@@ -4780,8 +4780,9 @@ fn test_concurrently_in_a_function_body() {
 }
 
 #[test]
-fn statements_of_a_plpgsql_body_are_not_linted() {
+fn statements_of_a_plpgsql_body_get_no_migration_rules() {
     // A SQL body with the same statement is linted, see `test_concurrently_in_a_function_body`.
+    // The body of a PL/pgSQL function runs when it is called, not with the migration.
     let diagnostics = migration_diagnostics(
         MigrationTool::Dbmate,
         None,
@@ -4790,21 +4791,34 @@ fn statements_of_a_plpgsql_body_are_not_linted() {
     assert_eq!(diagnostics, Vec::<String>::new());
 }
 
-/// The statements of a PL/pgSQL body refer to the function's variables, which nothing
-/// resolves yet, so they aren't typechecked.
+/// The statements and expressions of a PL/pgSQL body are typechecked with the function's
+/// variables in scope.
 #[pgls_test_utils::db_test]
-async fn statements_of_a_plpgsql_body_are_not_typechecked(test_db: PgPool) {
+async fn statements_of_a_plpgsql_body_are_typechecked(test_db: PgPool) {
     let content = "create table plpgsql_typecheck_t (a int);
 create function plpgsql_typecheck_f(n int) returns int language plpgsql as $$
 declare
   total int;
 begin
   select count(*) into total from plpgsql_typecheck_t where a = n;
+  if total > 0 then
+    total := total + n;
+  end if;
   return total;
 end $$;
 ";
     let diagnostics = typecheck_diagnostics(&test_db, content);
     assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+
+    let content = content.replace("where a = n", "where missing = n");
+    let diagnostics = typecheck_diagnostics(&test_db, &content);
+    let unknown_column: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.category().map(|c| c.name()) == Some("lint/unknownColumn"))
+        .collect();
+    assert_eq!(unknown_column.len(), 1, "{diagnostics:#?}");
+    let span = unknown_column[0].location().span.expect("a span");
+    assert_eq!(&content[span], "missing");
 }
 
 #[test]
@@ -5126,6 +5140,76 @@ async fn test_semantic_tokens(test_db: PgPool) {
             ("'up'", SemanticTokenKind::EnumMember),
         ]
     );
+}
+
+/// The walk gives the editor features the statements and expressions of PL/pgSQL bodies, with
+/// the function's parameters and variables in scope.
+#[pgls_test_utils::db_test]
+async fn semantic_tokens_of_a_plpgsql_body(test_db: PgPool) {
+    test_db
+        .execute("create table plpgsql_items (id int, label text);")
+        .await
+        .expect("Failed to setup test database");
+
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+
+    let path = PgLSPath::new("test.sql");
+    let content = "create function label_of(item_id int) returns text language plpgsql as $$
+declare
+  found_label text;
+begin
+  select label into found_label from public.plpgsql_items where id = item_id;
+  if found_label is null then
+    found_label := 'none';
+  end if;
+  return found_label;
+end $$;
+";
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+
+    let tokens: Vec<_> = workspace
+        .pull_semantic_tokens(PullSemanticTokensParams {
+            generation: None,
+            project_key,
+            path: path.clone(),
+            range: None,
+        })
+        .expect("Unable to pull semantic tokens")
+        .tokens
+        .into_iter()
+        .map(|token| (&content[token.range], token.kind))
+        .collect();
+    for expected in [
+        ("label", SemanticTokenKind::Property),
+        ("public", SemanticTokenKind::Namespace),
+        ("plpgsql_items", SemanticTokenKind::Class),
+        ("item_id", SemanticTokenKind::Parameter),
+        ("found_label", SemanticTokenKind::Variable),
+    ] {
+        assert!(tokens.contains(&expected), "{expected:?} in {tokens:#?}");
+    }
 }
 
 #[pgls_test_utils::db_test]

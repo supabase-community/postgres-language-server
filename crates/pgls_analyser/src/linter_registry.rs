@@ -65,6 +65,8 @@ pub struct RegistryLinterRule {
     pub reads_lookups: bool,
     /// See [`LinterRule::REPORTS_DATABASE_ERROR`].
     pub reports_database_error: bool,
+    /// See [`LinterRule::IN_PLPGSQL_BODIES`].
+    pub in_plpgsql_bodies: bool,
 }
 
 impl LinterRuleRegistry {
@@ -128,6 +130,7 @@ impl RegistryLinterRule {
             name: R::METADATA.name,
             reads_lookups: R::READS_LOOKUPS,
             reports_database_error: R::REPORTS_DATABASE_ERROR,
+            in_plpgsql_bodies: R::IN_PLPGSQL_BODIES,
         }
     }
 }

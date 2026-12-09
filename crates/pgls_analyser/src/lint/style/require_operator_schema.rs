@@ -53,6 +53,8 @@ declare_lint_rule! {
 
 impl LinterRule for RequireOperatorSchema {
     type Options = ();
+
+    const IN_PLPGSQL_BODIES: bool = true;
     const READS_LOOKUPS: bool = true;
 
     fn run(ctx: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic> {

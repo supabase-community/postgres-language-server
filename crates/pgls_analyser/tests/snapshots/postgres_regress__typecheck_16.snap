@@ -2,7 +2,7 @@
 source: crates/pgls_analyser/tests/postgres_regress.rs
 expression: "report(&version, &analysed, &rejected, &artefacts, &known_false_positives)"
 ---
-REL_16_15: 43812 statements and 405 in SQL function bodies, 1731 findings on statements Postgres rejected
+REL_16_15: 43812 statements and 1870 in function bodies, 1731 findings on statements Postgres rejected
 
 ambiguousColumn 42702: 6
 ambiguousColumn 42712: 2
@@ -34,12 +34,28 @@ unknownType 42704: 88
 unknownType 42P01: 2
 
 Known artefacts
+plpgsql.sql:2221:1 (body)
+  `excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in exception handlers, which Postgres checks when they run
+plpgsql.sql:2221:1 (body)
+  `excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in exception handlers, which Postgres checks when they run
+plpgsql.sql:2229:1 (body)
+  `excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in exception handlers, which Postgres checks when they run
+plpgsql.sql:2229:1 (body)
+  `excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in exception handlers, which Postgres checks when they run
 transactions.sql:108:1
   `DROP TABLE writetest` fails in a read-only session, so the table still exists
 transactions.sql:110:1
   `DROP TABLE writetest` fails in a read-only session, so the table still exists
 transactions.sql:111:1
   `DROP TABLE writetest` fails in a read-only session, so the table still exists
+triggers.sql:713:1 (body)
+  `ALTER TABLE main_table DROP COLUMN b` is rolled back, so the trigger function of `main_view` still finds `b`
+triggers.sql:713:1 (body)
+  `ALTER TABLE main_table DROP COLUMN b` is rolled back, so the trigger function of `main_view` still finds `b`
+triggers.sql:713:1 (body)
+  `ALTER TABLE main_table DROP COLUMN b` is rolled back, so the trigger function of `main_view` still finds `b`
+triggers.sql:713:1 (body)
+  `ALTER TABLE main_table DROP COLUMN b` is rolled back, so the trigger function of `main_view` still finds `b`
 
 Findings
 aggregates.sql:23:1 42P01 unknownRelation
