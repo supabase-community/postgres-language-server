@@ -40,29 +40,31 @@ pub(super) fn emit_create_event_trig_stmt(e: &mut EventEmitter, n: &CreateEventT
             }
             // Each when clause is a DefElem with defname=tag and arg=List of values
             if let Some(pgls_query::NodeEnum::DefElem(def_elem)) = when.node.as_ref() {
-                // The variable, `tag`, is a `ColId`.
-                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L6297
-                emit_keyword_or_quoted(e, &def_elem.defname, NamePosition::ColId);
-                e.space();
-                e.token(TokenKind::IN_KW);
-                e.space();
-                // Emit list of values, filling indented lines when they don't fit
-                if let Some(arg) = &def_elem.arg
-                    && let Some(pgls_query::NodeEnum::List(list)) = arg.node.as_ref()
-                {
-                    e.group_start();
-                    open_call_arguments(e);
-                    emit_fill_comma_separated_list(e, &list.items, |e, item| {
-                        if let Some(pgls_query::NodeEnum::String(s)) = item.node.as_ref() {
-                            emit_string_literal(e, s);
-                        }
-                    });
-                    close_call_arguments(e);
-                    e.group_end();
-                } else {
-                    e.token(TokenKind::L_PAREN);
-                    e.token(TokenKind::R_PAREN);
-                }
+                emit_with_comments_at(e, def_elem.location, |e| {
+                    // The variable, `tag`, is a `ColId`.
+                    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L6297
+                    emit_keyword_or_quoted(e, &def_elem.defname, NamePosition::ColId);
+                    e.space();
+                    e.token(TokenKind::IN_KW);
+                    e.space();
+                    // Emit list of values, filling indented lines when they don't fit
+                    if let Some(arg) = &def_elem.arg
+                        && let Some(pgls_query::NodeEnum::List(list)) = arg.node.as_ref()
+                    {
+                        e.group_start();
+                        open_call_arguments(e);
+                        emit_fill_comma_separated_list(e, &list.items, |e, item| {
+                            if let Some(pgls_query::NodeEnum::String(s)) = item.node.as_ref() {
+                                emit_string_literal(e, s);
+                            }
+                        });
+                        close_call_arguments(e);
+                        e.group_end();
+                    } else {
+                        e.token(TokenKind::L_PAREN);
+                        e.token(TokenKind::R_PAREN);
+                    }
+                });
             }
         }
     }
