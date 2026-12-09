@@ -2654,6 +2654,64 @@ async fn test_format_keeps_sql_function_body_intact() {
     );
 }
 
+#[tokio::test]
+async fn plpgsql_bodies_are_formatted() {
+    let content = "create function f(a int) returns int language plpgsql as $$\nbegin\nif a>0 then return a*2; end if;\nreturn 0;\nend $$;\ndo $$ begin perform f(1); end $$;\n";
+
+    assert_eq!(
+        format_content(content),
+        "create function f(a int)\nreturns int\nlanguage plpgsql\nas $$\nbegin\n  if a > 0 then\n    return a * 2;\n  end if;\n  return 0;\nend;\n$$;\ndo $$\nbegin\n  perform f(1);\nend;\n$$;\n"
+    );
+}
+
+#[tokio::test]
+async fn a_plpgsql_body_with_a_comment_is_left_as_written() {
+    let content = "create function f() returns int language plpgsql as $$\nbegin\n  -- the answer\n  return 42;\nend $$;\n";
+
+    assert!(
+        format_content(content).contains("$$\nbegin\n  -- the answer\n  return 42;\nend $$"),
+        "{}",
+        format_content(content)
+    );
+}
+
+#[tokio::test]
+async fn skip_fn_bodies_leaves_plpgsql_bodies_as_written() {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        format: Some(PartialFormatConfiguration {
+            enabled: Some(true),
+            skip_fn_bodies: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("test.sql");
+    let content = "do $$ begin perform f(1); end $$;\n";
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+
+    let formatted = workspace
+        .pull_file_formatting(PullFileFormattingParams {
+            project_key,
+            path,
+            range: None,
+            generation: None,
+        })
+        .expect("Unable to pull formatting")
+        .formatted;
+
+    assert_eq!(formatted, "do $$ begin perform f(1); end $$;\n");
+}
+
 fn format_content(content: &str) -> String {
     let mut conf = PartialConfiguration::init();
     conf.merge_with(PartialConfiguration {
@@ -2896,13 +2954,14 @@ async fn test_format_keeps_statements_on_one_line_apart() {
 }
 
 #[tokio::test]
-async fn test_format_keeps_plpgsql_body() {
+async fn test_format_formats_plpgsql_body() {
     let content = "CREATE FUNCTION f() RETURNS boolean LANGUAGE plpgsql AS $$\nBEGIN\n  RETURN true;\nEND\n$$;";
     let formatted = format_content(content);
     assert_eq!(
         formatted,
-        "create function f()\nreturns boolean\nlanguage plpgsql\nas $$\nBEGIN\n  RETURN true;\nEND\n$$;"
+        "create function f()\nreturns boolean\nlanguage plpgsql\nas $$\nbegin\n  return true;\nend;\n$$;"
     );
+    assert_eq!(format_content(&formatted), formatted);
 }
 
 #[tokio::test]

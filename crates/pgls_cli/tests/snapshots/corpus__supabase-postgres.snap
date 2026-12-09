@@ -51,9 +51,9 @@ check:
   lint/runningStatementWhileHoldingAccessExclusive: 25
   lint/transactionNesting: 116
 format:
-  would reformat: 1451
+  would reformat: 1490
 format errors: 0
-reformatted files: 213
+reformatted files: 219
   migrations/db/init-scripts/00000000000000-initial-schema.sql
   migrations/db/init-scripts/00000000000001-auth-schema.sql
   migrations/db/init-scripts/00000000000002-storage-schema.sql
@@ -74,7 +74,7 @@ reformatted files: 213
   migrations/db/migrations/20220613123923_pg_graphql-pg-dump-perms.sql
   migrations/db/migrations/20220713082019_pg_cron-pg_net-temp-perms-fix.sql
   migrations/db/migrations/20221028101028_set_authenticator_timeout.sql
-  and 193 more
+  and 199 more
 crashes: 0
 format round-trip: 0
 splitter vs parser: 0
