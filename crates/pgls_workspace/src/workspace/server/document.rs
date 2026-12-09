@@ -718,7 +718,8 @@ impl Document {
     }
 
     /// Where the variables of the PL/pgSQL function that the top-level statement `stmt` creates
-    /// are declared in the document, and where its `RETURN` statements name them, see
+    /// are declared in the document, and where the statements that keep their numbers name
+    /// them, like `RETURN x` and the targets of assignments and `INTO`, see
     /// [`PlpgsqlVariables`]. `None` if `stmt` doesn't create a PL/pgSQL function or its body
     /// doesn't compile.
     ///
@@ -749,15 +750,15 @@ impl Document {
                 name.map(|name| stmt.document_range(name))
             })
             .collect();
-        let returned = locations
+        let named = locations
             .statements
             .iter()
-            .filter_map(|location| body.returned_variable(location))
+            .flat_map(|location| body.named_variables(location, &function))
             .map(|(dno, range)| (stmt.document_range(range), dno))
             .collect();
         Some(PlpgsqlVariables {
             declarations,
-            returned,
+            named,
         })
     }
 
@@ -855,10 +856,10 @@ pub(crate) struct PlpgsqlVariables {
     /// in the signature, the variables that the body declares by their name in the body. `None`
     /// for one that isn't found, like `found`.
     pub(crate) declarations: Vec<Option<TextRange>>,
-    /// The variables that `RETURN` statements return by name, like `RETURN x`, where they name
-    /// them in the document and the index of the datum, in source order, see
-    /// [`PlpgsqlBody::returned_variable`].
-    pub(crate) returned: Vec<(TextRange, usize)>,
+    /// The variables that statements name without an expression for them, like `RETURN x`,
+    /// `x := ...` and `INTO x`, where they name them in the document and the index of the datum,
+    /// in source order, see [`PlpgsqlBody::named_variables`].
+    pub(crate) named: Vec<(TextRange, usize)>,
 }
 
 /// What the walk takes of a statement, see [`Document::walk_input`].

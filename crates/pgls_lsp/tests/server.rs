@@ -769,6 +769,7 @@ async fn definition_and_references_of_plpgsql_variables(test_db: PgPool) -> Resu
 declare
   total int := a;
 begin
+  total := total * 2;
   return total + 1;
 end $$;
 ";
@@ -792,24 +793,26 @@ end $$;
         )
     };
 
-    // On `total` in `return total + 1`.
-    let definition: Option<Option<lsp::GotoDefinitionResponse>> = server
-        .request(
-            "textDocument/definition",
-            "definition",
-            lsp::GotoDefinitionParams {
-                text_document_position_params: at(Position::new(4, 10)),
-                work_done_progress_params: WorkDoneProgressParams::default(),
-                partial_result_params: PartialResultParams::default(),
-            },
-        )
-        .await?;
-    assert_eq!(
-        definition,
-        Some(Some(lsp::GotoDefinitionResponse::Array(vec![location(
-            2, 2, 7
-        )])))
-    );
+    // On `total` in `return total + 1`, and on the target of `total := total * 2`.
+    for position in [Position::new(5, 10), Position::new(4, 3)] {
+        let definition: Option<Option<lsp::GotoDefinitionResponse>> = server
+            .request(
+                "textDocument/definition",
+                "definition",
+                lsp::GotoDefinitionParams {
+                    text_document_position_params: at(position),
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                },
+            )
+            .await?;
+        assert_eq!(
+            definition,
+            Some(Some(lsp::GotoDefinitionResponse::Array(vec![location(
+                2, 2, 7
+            )])))
+        );
+    }
 
     // On the declaration of `total`.
     let references: Option<Option<Vec<lsp::Location>>> = server
@@ -828,7 +831,12 @@ end $$;
         .await?;
     assert_eq!(
         references,
-        Some(Some(vec![location(2, 2, 7), location(4, 9, 14)]))
+        Some(Some(vec![
+            location(2, 2, 7),
+            location(4, 2, 7),
+            location(4, 11, 16),
+            location(5, 9, 14)
+        ]))
     );
 
     // `f` is no variable.

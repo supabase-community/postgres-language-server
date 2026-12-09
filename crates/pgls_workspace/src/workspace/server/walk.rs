@@ -422,10 +422,10 @@ impl WorkspaceServer {
         let function = doc.statements_at(position).next()?;
         let PlpgsqlVariables {
             declarations,
-            returned,
+            named,
         } = doc.plpgsql_variables(&function)?;
         // The uses of every variable of the function, by the index of its datum.
-        let mut uses = returned;
+        let mut uses = named;
         for statements in self.resolved_statements(request, doc, function.range()) {
             for resolved in statements.iter() {
                 let stmt = &resolved.stmt;

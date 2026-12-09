@@ -9507,6 +9507,55 @@ end $$;
     );
 }
 
+/// The targets of assignments, `INTO`, query loops and `GET DIAGNOSTICS` are references too.
+#[pgls_test_utils::db_test]
+async fn references_of_plpgsql_variables_include_writes(test_db: PgPool) {
+    let file = NavigationFile::open(
+        &test_db,
+        "create table items (id int, price int);
+create function f(n int) returns int language plpgsql as $$
+<<blk>>
+declare
+  total int := 0;
+  r record;
+  c int;
+begin
+  total := n;
+  blk.total = total + 1;
+  select sum(price) into total from items;
+  execute 'select 1' into strict total;
+  for r in select * from items loop
+    r.price := 1;
+  end loop;
+  get diagnostics c = row_count;
+  return total;
+end $$;
+",
+    );
+    assert_eq!(
+        file.references(file.at("total int", 0), true),
+        [
+            (4, "total"),
+            (8, "total"),
+            (9, "blk.total"),
+            (9, "total"),
+            (10, "total"),
+            (11, "total"),
+            (16, "total"),
+        ]
+    );
+    // From a write.
+    assert_eq!(file.definition(file.at("total :=", 0)), [(4, "total")]);
+    assert_eq!(file.definition(file.at("blk.total", 0)), [(4, "total")]);
+    assert_eq!(file.definition(file.at("total from", 0)), [(4, "total")]);
+    // A record as a loop variable, and its field as a target.
+    assert_eq!(
+        file.references(file.at("r in", 0), true),
+        [(5, "r"), (12, "r"), (13, "r")]
+    );
+    assert_eq!(file.definition(file.at("c =", 0)), [(6, "c")]);
+}
+
 /// A name that is a column, not a variable, has no definition or references.
 #[pgls_test_utils::db_test]
 async fn columns_in_plpgsql_functions_have_no_definition(test_db: PgPool) {
