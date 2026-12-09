@@ -49,7 +49,8 @@ check:
   lint/transactionNesting: 34
   syntax: 9
 format:
-  format: 564
+  would reformat: 564
+format errors: 0
 reformatted files: 60
   test/sql/deparse-depesz/12-explains.d/01-base.sql
   test/sql/deparse-depesz/12-explains.d/02-analyze.sql
