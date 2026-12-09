@@ -88,42 +88,44 @@ pub(super) fn emit_copy_stmt(e: &mut EventEmitter, n: &CopyStmt) {
 /// Emit COPY options with proper SQL syntax
 /// Boolean options like HEADER, FREEZE, etc. when true are emitted without a value
 fn emit_copy_option(e: &mut EventEmitter, n: &pgls_query::protobuf::DefElem) {
-    e.group_start();
+    emit_with_comments_at(e, n.location, |e| {
+        e.group_start();
 
-    // The name is a `ColLabel`, which keeps its quotes when it needs them, like `")"`.
-    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L3572
-    emit_keyword_or_quoted(e, &n.defname, NamePosition::ColLabel);
+        // The name is a `ColLabel`, which keeps its quotes when it needs them, like `")"`.
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L3572
+        emit_keyword_or_quoted(e, &n.defname, NamePosition::ColLabel);
 
-    // Handle the value based on its type
-    if let Some(ref arg) = n.arg
-        && let Some(node_enum) = &arg.node
-    {
-        match node_enum {
-            NodeEnum::Boolean(b) => {
-                // For boolean options like HEADER, FREEZE, etc.:
-                // - When true, emit just the option name (already done above)
-                // - When false, we still need to emit false explicitly
-                if !b.boolval {
-                    e.space();
-                    e.token(TokenKind::FALSE_KW);
+        // Handle the value based on its type
+        if let Some(ref arg) = n.arg
+            && let Some(node_enum) = &arg.node
+        {
+            match node_enum {
+                NodeEnum::Boolean(b) => {
+                    // For boolean options like HEADER, FREEZE, etc.:
+                    // - When true, emit just the option name (already done above)
+                    // - When false, we still need to emit false explicitly
+                    if !b.boolval {
+                        e.space();
+                        e.token(TokenKind::FALSE_KW);
+                    }
+                    // Note: when true, we don't emit any value - just the name is sufficient
                 }
-                // Note: when true, we don't emit any value - just the name is sufficient
-            }
-            NodeEnum::String(s) => {
-                e.space();
-                emit_string_literal(e, s);
-            }
-            NodeEnum::List(list) => {
-                // For options like FORCE_QUOTE (column_list)
-                e.space();
-                emit_parenthesized_list(e, &list.items, emit_node);
-            }
-            _ => {
-                e.space();
-                emit_node(e, arg);
+                NodeEnum::String(s) => {
+                    e.space();
+                    emit_string_literal(e, s);
+                }
+                NodeEnum::List(list) => {
+                    // For options like FORCE_QUOTE (column_list)
+                    e.space();
+                    emit_parenthesized_list(e, &list.items, emit_node);
+                }
+                _ => {
+                    e.space();
+                    emit_node(e, arg);
+                }
             }
         }
-    }
 
-    e.group_end();
+        e.group_end();
+    });
 }

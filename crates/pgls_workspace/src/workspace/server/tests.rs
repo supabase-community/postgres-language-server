@@ -1165,6 +1165,16 @@ async fn format_restores_psql_string_variables_and_defined_tests() {
     );
 }
 
+/// The owner of a database is a word or a string constant, and the identifier that stands in for
+/// psql's `:pguser` is printed as the word. Found in Supabase's `_supabase.sql` by the corpus.
+#[test]
+fn format_restores_a_psql_variable_as_the_owner_of_a_database() {
+    assert_eq!(
+        format_content("CREATE DATABASE _supabase WITH OWNER :pguser;\n"),
+        "create database _supabase with owner = :pguser;\n"
+    );
+}
+
 /// psql writes `:"status"` as a quoted identifier, which stands in for it, so a name of the same
 /// statement, like the column `status`, doesn't collide with it. Found in sqlfluff's
 /// `psql_variable_bare.sql` by the corpus.
