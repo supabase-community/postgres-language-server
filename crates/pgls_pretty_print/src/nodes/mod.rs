@@ -557,13 +557,35 @@ use utils::comments::emit_node_with;
 /// separate their children with `;`: `BEGIN ATOMIC` bodies and rules with several actions.
 ///
 /// The terminator goes in a group around the statement, so that `isolate_semicolon` puts it on
-/// its own line exactly when the statement breaks. A top-level statement without one, see
-/// [`crate::Terminator::Omitted`], is emitted with [`emit_node_enum`].
+/// its own line exactly when the statement breaks. A top-level statement is emitted with
+/// [`emit_top_level_statement`].
 pub(crate) fn emit_statement(e: &mut EventEmitter, stmt: &NodeEnum) {
     e.group_start();
     emit_node_enum(e, stmt);
     e.token(crate::TokenKind::SEMICOLON);
     e.group_end();
+}
+
+/// Emits a top-level statement like [`emit_statement`], with the comments after its last token
+/// that no node took right before its terminator, or at its end when the terminator is omitted.
+pub(crate) fn emit_top_level_statement(
+    e: &mut EventEmitter,
+    stmt: &NodeEnum,
+    terminator: crate::Terminator,
+) {
+    match terminator {
+        crate::Terminator::Semicolon => {
+            e.group_start();
+            emit_node_enum(e, stmt);
+            e.take_comments_ending_statement();
+            e.token(crate::TokenKind::SEMICOLON);
+            e.group_end();
+        }
+        crate::Terminator::Omitted => {
+            emit_node_enum(e, stmt);
+            e.take_comments_ending_statement();
+        }
+    }
 }
 
 pub(crate) fn emit_node(e: &mut EventEmitter, node: &Node) {
