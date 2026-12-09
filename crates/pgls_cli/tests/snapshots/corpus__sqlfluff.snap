@@ -84,12 +84,8 @@ check:
   syntax: 30
 format:
   syntax: 29
-  would reformat: 2310
-format errors: 2
-  empty string lost: 1
-    test/fixtures/dialects/postgres/create_foreign_table.sql:104
-  named parameters not restored: 1
-    test/fixtures/dialects/postgres/psql_variable_bare.sql:12
+  would reformat: 2312
+format errors: 0
 reformatted files: 226
   test/fixtures/dialects/postgres/alter_aggregate.sql
   test/fixtures/dialects/postgres/alter_collation.sql
