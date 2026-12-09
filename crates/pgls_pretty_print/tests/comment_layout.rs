@@ -843,3 +843,40 @@ fn comments_before_a_function_parameter_stay_before_it() {
         assert_eq!(format_idempotently(sql, &FormatConfig::default()), expected);
     }
 }
+
+/// A comment after the last token of a statement stays before its terminator, also when no node
+/// can hold it: the statement has no node with a location, like `drop table a`, or the printer
+/// writes its last node without taking that node's comments, like the value of `set a = a`.
+#[test]
+fn a_comment_after_the_last_token_stays_before_the_terminator() {
+    for (sql, expected) in [
+        ("drop table a -- x\n;", "drop table a -- x\n;"),
+        ("begin -- x\n;", "begin -- x\n;"),
+        ("END-- x", "commit -- x\n;"),
+        ("fetch a-- x", "fetch next from a -- x\n;"),
+        ("show a-- x", "show a -- x\n;"),
+        ("RESET a/* x */", "reset a /* x */ ;"),
+        ("CREATE ROLE a-- x", "create role a -- x\n;"),
+        ("show a\n-- x\n-- y\n;", "show a\n-- x\n-- y\n;"),
+        ("SET a=a-- x", "set a = a -- x\n;"),
+        (
+            "ALTER SEQUENCE a CYCLE-- x",
+            "alter sequence a cycle -- x\n;",
+        ),
+        (
+            "INSERT INTO a (a) VALUES (1) ON CONFLICT DO NOTHING-- x",
+            "insert into a (a) values (1) on conflict do nothing -- x\n;",
+        ),
+        (
+            "SELECT interval '3' day-- x",
+            "select cast('3' as interval day) -- x\n;",
+        ),
+        ("VACUUM (a)-- x", "vacuum (a) -- x\n;"),
+        (
+            "START TRANSACTION READ WRITE-- x",
+            "start transaction read write -- x\n;",
+        ),
+    ] {
+        assert_eq!(format_idempotently(sql, &FormatConfig::default()), expected);
+    }
+}
