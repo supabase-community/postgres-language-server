@@ -3,6 +3,16 @@ use pgls_query::protobuf::JsonObjectAgg;
 use super::prelude::*;
 
 pub(super) fn emit_json_object_agg(e: &mut EventEmitter, n: &JsonObjectAgg) {
+    // The call's location is its constructor's, which emit_node never reaches, so this is the
+    // only place that can emit the comments written next to the call.
+    let location = n
+        .constructor
+        .as_ref()
+        .map_or(-1, |constructor| constructor.location);
+    emit_with_comments_at(e, location, |e| emit_json_object_agg_call(e, n));
+}
+
+fn emit_json_object_agg_call(e: &mut EventEmitter, n: &JsonObjectAgg) {
     e.group_start();
 
     // Laid out like a function call: the arguments and clauses on one line when they fit,
