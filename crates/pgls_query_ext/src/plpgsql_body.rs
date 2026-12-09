@@ -129,6 +129,31 @@ pub struct VariableLocation<'f> {
     pub expressions: Vec<ExpressionLocation<'f>>,
 }
 
+/// The statement or expression at a cursor in a PL/pgSQL body that doesn't compile, and the
+/// variables declared before it, read from the pieces of the body, see
+/// [`PlpgsqlBody::uncompiled_at`].
+#[derive(Debug, Clone)]
+pub struct UncompiledStatement {
+    /// The statement, or a `SELECT` of the expression, like the expressions of a body that
+    /// compiles, see [`EmbeddedStatement::into_select`]. It ends at its last token, and is empty
+    /// if it has none yet, like after the `:=` of an assignment: the cursor can be after it.
+    pub statement: EmbeddedStatement,
+    /// The variables that the `DECLARE` sections of the blocks around the statement declare
+    /// before it, and those of the integer `FOR` loops around it, of the outermost block or loop
+    /// first, each in the order of the declarations.
+    pub blocks: Vec<Vec<DeclaredVariable>>,
+}
+
+/// A variable that a `DECLARE` section or an integer `FOR` loop declares, read from the text of
+/// the body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredVariable {
+    pub name: String,
+    /// The type as written, like `int[]` or `users%rowtype`, and `integer` for the variable of a
+    /// `FOR` loop. `None` for cursors.
+    pub type_name: Option<String>,
+}
+
 /// An expression found in the body.
 struct Found {
     /// Where the expression is in the body's value.
@@ -1140,6 +1165,140 @@ impl<'a> PlpgsqlBody<'a> {
     }
 }
 
+impl PlpgsqlBody<'_> {
+    /// Where the body's string constant is in the statement.
+    pub fn range(&self) -> TextRange {
+        self.range
+    }
+
+    /// The statement or expression at `offset` of the statement, in a body that libpg_query
+    /// doesn't compile, like while a statement is typed, and the variables declared before it,
+    /// read from the pieces of its split, see [`PlpgsqlSplit`]. The piece at `offset` is a query, read
+    /// as it is, or an expression, read as `SELECT <expression>`. The variables are those of
+    /// the blocks around it that their `DECLARE` sections declare before it, and the variables
+    /// of the integer `FOR` loops whose body it is in.
+    ///
+    /// `None` if `offset` isn't in the body, or is in a comment, in a keyword or in a piece
+    /// without SQL, like between statements or in a declaration without a default.
+    ///
+    /// Takes O(log tokens + blocks × declarations), the blocks around the statement: the body was
+    /// split once, by [`Self::of`].
+    pub fn uncompiled_at(&self, offset: TextSize) -> Option<UncompiledStatement> {
+        if !self.range.contains_inclusive(offset) {
+            return None;
+        }
+        let at = self.offsets.to_statement(offset - self.range.start());
+        let split = &self.split;
+        // In a comment. A `--` comment ends before its newline, so its end is in it too.
+        let index = split.tokens.partition_point(|token| token.range.end() < at);
+        if split.tokens.get(index).is_some_and(|token| {
+            token.is_comment()
+                && token.range.start() < at
+                && (at < token.range.end()
+                    || self
+                        .value
+                        .get(std::ops::Range::<usize>::from(token.range))
+                        .is_some_and(|text| text.starts_with("--")))
+        }) {
+            return None;
+        }
+
+        let index = split.piece_at(at)?;
+        let piece = split.pieces.get(index)?;
+        let is_expression = match piece.kind {
+            PlpgsqlPieceKind::Expression => true,
+            PlpgsqlPieceKind::Query => false,
+            _ => return None,
+        };
+        let query = self
+            .value
+            .get(std::ops::Range::<usize>::from(piece.range))?;
+        // An empty piece starts after the space after the token before it. Its statement starts
+        // at the end of that token, like a statement of the document ends before the space after
+        // it, so a cursor after the space is ready to write the next token for the completions.
+        let range = if piece.range.is_empty() {
+            let before = self
+                .value
+                .get(..usize::from(piece.range.start()))?
+                .trim_end();
+            TextRange::empty(TextSize::of(before))
+        } else {
+            piece.range
+        };
+        let found = Found {
+            range,
+            replaced: Vec::new(),
+        };
+        let statement = if is_expression {
+            self.embedded(query, found, EmbeddedKind::PlpgsqlExpression)
+                .into_select(query)
+        } else {
+            self.embedded(query, found, EmbeddedKind::PlpgsqlStatement)
+        };
+
+        // The blocks and loops around the piece, outermost last, each with the piece in it that
+        // the piece at `offset` is in.
+        let mut scopes = Vec::new();
+        let mut inner = index;
+        for outer in split.ancestors(index) {
+            match split.pieces.get(outer).map(|piece| piece.kind) {
+                Some(PlpgsqlPieceKind::Statement(PlpgsqlStatementKind::Block)) => {
+                    scopes.push(outer);
+                }
+                // The variable of a `FOR` loop is in scope in its body, not in its bounds.
+                Some(PlpgsqlPieceKind::Statement(PlpgsqlStatementKind::For))
+                    if split.pieces.get(inner).is_some_and(|piece| {
+                        matches!(piece.kind, PlpgsqlPieceKind::Statement(_))
+                    }) =>
+                {
+                    scopes.push(outer);
+                }
+                _ => {}
+            }
+            inner = outer;
+        }
+        let blocks = scopes
+            .into_iter()
+            .rev()
+            .map(|scope| {
+                split
+                    .declarations
+                    .iter()
+                    .filter(|declaration| {
+                        let declared_by = split.pieces.get(declaration.piece);
+                        match declaration.kind {
+                            PlpgsqlDeclarationKind::Variable | PlpgsqlDeclarationKind::Cursor => {
+                                declared_by.is_some_and(|declared_by| {
+                                    declared_by.parent == Some(scope)
+                                        && declared_by.range.end() <= piece.range.start()
+                                })
+                            }
+                            PlpgsqlDeclarationKind::LoopVariable => declaration.piece == scope,
+                            PlpgsqlDeclarationKind::Alias
+                            | PlpgsqlDeclarationKind::CursorArgument => false,
+                        }
+                    })
+                    .filter_map(|declaration| {
+                        let text = |range: TextRange| {
+                            self.value
+                                .get(std::ops::Range::<usize>::from(range))
+                                .map(str::to_owned)
+                        };
+                        Some(DeclaredVariable {
+                            name: Identifier::new(&text(declaration.name)?).name(),
+                            type_name: match declaration.kind {
+                                PlpgsqlDeclarationKind::LoopVariable => Some("integer".to_owned()),
+                                _ => declaration.data_type.and_then(text),
+                            },
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        Some(UncompiledStatement { statement, blocks })
+    }
+}
+
 #[cfg(feature = "testing")]
 impl PlpgsqlBody<'_> {
     /// The expressions of `locations` whose text in the body isn't their query, each with the
@@ -2002,5 +2161,216 @@ end $$";
             statements(sql),
             owned(&[("perform 1;", &["perform 1"]), ("-", &[])])
         );
+    }
+
+    /// The statement at the `|` in the body of `create function f(a int)` with the declarations
+    /// `declarations` and the statements `body`, which don't compile: its query, its text and the
+    /// names in scope in each block, as `name type`. `None` where there is none.
+    fn uncompiled(declarations: &str, body: &str) -> Option<(String, String, Vec<String>)> {
+        let sql = format!(
+            "create function f(a int) returns int language plpgsql as $$\ndeclare\n{declarations}\nbegin\n{body}\nend $$"
+        );
+        let at = sql.find('|').expect("a cursor");
+        let sql = sql.replace('|', "");
+        assert!(pgls_query::parse_plpgsql(&sql).is_err(), "{sql}");
+        let ast = pgls_query::parse(&sql).unwrap().into_root().unwrap();
+        let body = PlpgsqlBody::of(&ast, &sql).expect("a PL/pgSQL body");
+        let found = body.uncompiled_at(TextSize::try_from(at).unwrap())?;
+        assert!(found.statement.range.start() <= TextSize::try_from(at).unwrap());
+        let blocks = found
+            .blocks
+            .iter()
+            .map(|block| {
+                block
+                    .iter()
+                    .map(|variable| {
+                        format!(
+                            "{} {}",
+                            variable.name,
+                            variable.type_name.as_deref().unwrap_or("-")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .collect();
+        Some((
+            found.statement.sql,
+            sql[found.statement.range].to_owned(),
+            blocks,
+        ))
+    }
+
+    fn at(sql: &str, text: &str, blocks: &[&str]) -> Option<(String, String, Vec<String>)> {
+        Some((
+            sql.to_owned(),
+            text.to_owned(),
+            blocks.iter().map(|block| block.to_string()).collect(),
+        ))
+    }
+
+    #[test]
+    fn reads_the_statement_at_a_cursor_in_a_body_that_does_not_compile() {
+        let declarations = "  total int := 0;\n  name varchar(10);";
+        let scope = ["total int, name varchar(10)"];
+        // A SQL statement without anything after its `=`, which takes it up to the cursor.
+        assert_eq!(
+            uncompiled(declarations, "  select * from users where id = |;"),
+            at(
+                "select * from users where id =",
+                "select * from users where id =",
+                &scope
+            )
+        );
+        // Without its `;`, it ends before the next PL/pgSQL statement.
+        assert_eq!(
+            uncompiled(
+                declarations,
+                "  select * from users where id = |\n  return total;"
+            ),
+            at(
+                "select * from users where id =",
+                "select * from users where id =",
+                &scope
+            )
+        );
+        // The value of an assignment without its `;`, as a `SELECT`.
+        assert_eq!(
+            uncompiled(declarations, "  total := to|"),
+            at("SELECT to", "to", &scope)
+        );
+        assert_eq!(
+            uncompiled(declarations, "  total := |"),
+            at("SELECT ", "", &scope)
+        );
+        // An `IF`, a `RETURN` or an argument of `RAISE` with nothing typed after it yet.
+        for body in [
+            "  if | then",
+            "  if |; then",
+            "  return |;",
+            "  raise notice '%', |",
+        ] {
+            assert_eq!(
+                uncompiled(declarations, body),
+                at("SELECT ", "", &scope),
+                "{body}"
+            );
+        }
+        // The condition of an `IF` without its `THEN`, and a statement in one without `END IF`.
+        assert_eq!(
+            uncompiled(declarations, "  if total > |"),
+            at("SELECT total >", "total >", &scope)
+        );
+        assert_eq!(
+            uncompiled(
+                declarations,
+                "  if total > 0 then\n    perform 1 from users where |"
+            ),
+            at("SELECT 1 from users where", "1 from users where", &scope)
+        );
+        // The condition of `EXIT WHEN`, and the query of a `FOR` loop and of `RETURN QUERY`.
+        assert_eq!(
+            uncompiled(declarations, "  loop exit when total > |"),
+            at("SELECT total >", "total >", &scope)
+        );
+        assert_eq!(
+            uncompiled(
+                declarations,
+                "  for r in select | from users loop\n  end loop;"
+            ),
+            at("select  from users", "select  from users", &scope)
+        );
+        assert_eq!(
+            uncompiled(declarations, "  return query select |"),
+            at("select", "select", &scope)
+        );
+        // A SQL `CASE` doesn't end the statement at its `THEN`, `ELSE` or `END`.
+        assert_eq!(
+            uncompiled(
+                declarations,
+                "  total := case when a > 0 then 1 else 0 end + |\n  perform 1;"
+            ),
+            at(
+                "SELECT case when a > 0 then 1 else 0 end +",
+                "case when a > 0 then 1 else 0 end +",
+                &scope
+            )
+        );
+        // `;` and keywords in strings and comments don't end it.
+        assert_eq!(
+            uncompiled(
+                declarations,
+                "  select 'a; then' /* ; begin */ -- end;\n    from users where |"
+            ),
+            at(
+                "select 'a; then' /* ; begin */ -- end;\n    from users where",
+                "select 'a; then' /* ; begin */ -- end;\n    from users where",
+                &scope
+            )
+        );
+    }
+
+    #[test]
+    fn reads_the_declarations_in_scope_in_a_body_that_does_not_compile() {
+        // The default of a declaration sees the declarations before it.
+        assert_eq!(
+            uncompiled("  total int := 0;\n  other int := tot|", "  return 1;"),
+            at("SELECT tot", "tot", &["total int"])
+        );
+        // A declaration without a default yet has no SQL, and aliases aren't variables.
+        assert_eq!(
+            uncompiled("  total int := 0;\n  other int|", "  return 1;"),
+            None
+        );
+        assert_eq!(
+            uncompiled(
+                "  b alias for a;\n  c constant public.mood not null := 'x';\n  cur cursor for select 1;",
+                "  return |"
+            ),
+            at("SELECT ", "", &["c public.mood, cur -"])
+        );
+        // Nested blocks, which end at their `END` but not at `END IF` or `END LOOP`.
+        let declarations = "  outer_v int;";
+        assert_eq!(
+            uncompiled(
+                declarations,
+                "  declare inner_v text; begin\n    if true then null; end if;\n    loop null; end loop;\n    outer_v := |\n  end;"
+            ),
+            at("SELECT ", "", &["outer_v int", "inner_v text"])
+        );
+        assert_eq!(
+            uncompiled(
+                declarations,
+                "  declare inner_v text; begin null; end;\n  begin\n    outer_v := |\n  end;"
+            ),
+            at("SELECT ", "", &["outer_v int", ""])
+        );
+        // The variable of an integer `FOR` loop, in its body but not in its bounds.
+        assert_eq!(
+            uncompiled(declarations, "  for i in 1..10 loop\n    outer_v := |"),
+            at("SELECT ", "", &["outer_v int", "i integer"])
+        );
+        assert_eq!(
+            uncompiled(declarations, "  for i in 1..|"),
+            at("SELECT ", "", &["outer_v int"])
+        );
+        // An assignment without its `;` before the next one.
+        assert_eq!(
+            uncompiled(declarations, "  outer_v := 1\n  outer_v := outer_|"),
+            at("SELECT outer_", "outer_", &["outer_v int"])
+        );
+    }
+
+    #[test]
+    fn reads_nothing_between_statements_or_in_comments_and_keywords() {
+        let declarations = "  total int;";
+        for body in [
+            "  total := 1;\n  |\n  total := 2",
+            "  if total > 0 th|en",
+            "  -- total := |\n  total := 1",
+            "  if total > 0 then |",
+        ] {
+            assert_eq!(uncompiled(declarations, body), None, "{body}");
+        }
     }
 }

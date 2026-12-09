@@ -20,7 +20,7 @@ use pgls_query::protobuf::{
 use pgls_query::{CASE_VARIABLE_PREFIX, Identifier, NodeEnum, QualifiedName};
 use pgls_query_ext::{
     function_body::EmbeddedStatement,
-    plpgsql_body::{PlpgsqlBody, VariableLocation},
+    plpgsql_body::{DeclaredVariable, PlpgsqlBody, VariableLocation},
 };
 use pgls_statement_splitter::plpgsql::{PlpgsqlDeclarationKind, PlpgsqlPieceKind, PlpgsqlSplit};
 use pgls_text_size::TextRange;
@@ -67,13 +67,15 @@ impl VariableConflict {
 pub struct PlpgsqlVariable {
     pub name: String,
     /// The line of the declaration, counted from the line of the opening `$$`. `0` for the
-    /// variables PL/pgSQL declares itself, like `FOUND`, which are on no line of the body.
+    /// variables PL/pgSQL declares itself, like `FOUND`, which are on no line of the body, and
+    /// for those read from a body that doesn't compile, see [`FunctionContext::uncompiled_plpgsql`].
     pub lineno: i32,
     /// The index of the variable in [`PLpgSqlFunction::datums`].
     pub dno: usize,
     /// The variable's type in `pg_catalog`, like `int4` or `_text`, if it is certain. `None` for
     /// records, `NEW` and `OLD`, the `TG_` variables, `%TYPE` and `%ROWTYPE`, and any type outside
-    /// `pg_catalog`, which libpg_query reads as `record` because it has no catalog.
+    /// `pg_catalog`, which libpg_query reads as `record` because it has no catalog. In a body that
+    /// doesn't compile, the type as written.
     pub type_name: Option<String>,
     /// The type as the declaration writes it, like `int[]` or `users%rowtype`, see
     /// [`VariableLocation::declared_type`].
@@ -326,21 +328,7 @@ impl FunctionContext {
         body: Option<(&PlpgsqlSplit, &str)>,
         locations: &[VariableLocation<'_>],
     ) -> Option<Vec<(&'f PLpgSqlExpr, FunctionContext)>> {
-        let (function_name, params) = match stmt {
-            NodeEnum::CreateFunctionStmt(n) => {
-                let params = n
-                    .parameters
-                    .iter()
-                    .map(|param| match &param.node {
-                        Some(NodeEnum::FunctionParameter(param)) => FunctionParam::of(param),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                (Self::name_of(n)?, params)
-            }
-            NodeEnum::DoStmt(_) => (DO_BLOCK_LABEL.to_owned(), Vec::new()),
-            _ => return None,
-        };
+        let (function_name, params) = Self::plpgsql_signature(stmt)?;
         let (names, scopes) =
             PlpgsqlNamesBuilder::build(function, &function_name, params.len(), body, locations);
         let names = Arc::new(names);
@@ -394,6 +382,104 @@ impl FunctionContext {
             .into_iter()
             .map(|(expr, embedded)| (embedded, contexts.remove(&std::ptr::from_ref(expr))))
             .collect()
+    }
+
+    /// The PL/pgSQL function of `stmt`, whose body `body` doesn't compile, with the names in scope
+    /// at a statement of it that were read from its split, see [`PlpgsqlBody::uncompiled_at`]: its
+    /// parameters, `FOUND`, and the variables of `blocks`, the blocks around the statement,
+    /// outermost first, with the types as written. `None` if `stmt` isn't a `CREATE FUNCTION`,
+    /// `CREATE PROCEDURE` or `DO`, or a parameter can't be read.
+    ///
+    /// Only completions use it: the walk and the rules only see bodies that compile.
+    ///
+    /// Cost: O(variables + declarations of the body).
+    pub fn uncompiled_plpgsql(
+        stmt: &NodeEnum,
+        body: &PlpgsqlBody,
+        blocks: Vec<Vec<DeclaredVariable>>,
+    ) -> Option<FunctionContext> {
+        let (function_name, params) = Self::plpgsql_signature(stmt)?;
+        let mut variables = vec![PlpgsqlVariable {
+            name: "found".to_owned(),
+            lineno: 0,
+            dno: 0,
+            type_name: Some("bool".to_owned()),
+            declared_type: None,
+            record: false,
+            kind: PlpgsqlVariableKind::Special,
+            declaration: None,
+        }];
+        let mut scopes = vec![Block {
+            parent: None,
+            label: Some(function_name.clone()),
+            variables: vec![0],
+        }];
+        for block in blocks {
+            let parent = scopes.len() - 1;
+            let mut indices = Vec::with_capacity(block.len());
+            for DeclaredVariable { name, type_name } in block {
+                indices.push(variables.len());
+                // Cursors have no type as written.
+                let kind = if type_name.is_some() {
+                    PlpgsqlVariableKind::Variable
+                } else {
+                    PlpgsqlVariableKind::Cursor
+                };
+                variables.push(PlpgsqlVariable {
+                    name,
+                    lineno: 0,
+                    dno: variables.len(),
+                    declared_type: type_name.clone(),
+                    type_name,
+                    record: false,
+                    kind,
+                    declaration: None,
+                });
+            }
+            scopes.push(Block {
+                parent: Some(parent),
+                label: None,
+                variables: indices,
+            });
+        }
+        let block = scopes.len() - 1;
+        let names = PlpgsqlNames {
+            variables,
+            blocks: scopes,
+            aliases: Some(PlpgsqlNamesBuilder::aliases(body.split(), body.value())),
+            // Only completions read these names, and they don't depend on it.
+            variable_conflict: None,
+            dml_trigger: false,
+        };
+        Some(FunctionContext {
+            function_name,
+            params,
+            plpgsql: Some(PlpgsqlScope {
+                names: Arc::new(names),
+                block,
+                declared_before: usize::MAX,
+            }),
+        })
+    }
+
+    /// The name and the parameters of the PL/pgSQL function of `stmt`: its `CREATE FUNCTION`,
+    /// `CREATE PROCEDURE` or `DO`. `None` for other statements, or if a parameter can't be read.
+    fn plpgsql_signature(stmt: &NodeEnum) -> Option<(String, Vec<FunctionParam>)> {
+        match stmt {
+            NodeEnum::CreateFunctionStmt(n) => {
+                let params = n
+                    .parameters
+                    .iter()
+                    .map(|param| match &param.node {
+                        Some(NodeEnum::FunctionParameter(param)) => FunctionParam::of(param),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some((Self::name_of(n)?, params))
+            }
+            NodeEnum::DoStmt(_) => Some((DO_BLOCK_LABEL.to_owned(), Vec::new())),
+            _ => None,
+        }
     }
 
     fn name_of(n: &CreateFunctionStmt) -> Option<String> {

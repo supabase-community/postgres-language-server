@@ -7,7 +7,7 @@ use pgls_pretty_print::Terminator;
 use pgls_query_ext::{
     diagnostics::SyntaxDiagnostic,
     function_body::{EmbeddedKind, OffsetMap, function_body_location},
-    plpgsql_body::PlpgsqlBody,
+    plpgsql_body::{PlpgsqlBody, UncompiledStatement},
 };
 use pgls_statement_splitter::{SplitResult, TextChange};
 use pgls_suppressions::Suppressions;
@@ -660,27 +660,67 @@ impl Document {
             .filter(move |stmt| stmt.completes_at(position))
     }
 
-    /// Whether `position` is in the body of the PL/pgSQL function that the top-level statement
-    /// `stmt` creates, and the body compiles. Its statements and expressions are embedded
-    /// statements, and the rest of it is PL/pgSQL: keywords, labels and declarations.
+    /// The statement that a completion at `position` in `stmt` completes, with its tree: `stmt`,
+    /// unless `position` is in the body of the PL/pgSQL function that the top-level statement
+    /// `stmt` creates.
     ///
-    /// Cost: a scan of `stmt` to find its body.
-    pub(crate) fn in_plpgsql_body(&self, stmt: &DocumentStatement, position: TextSize) -> bool {
-        if stmt.is_embedded()
-            || !matches!(
-                self.cache.plpgsql_parse(&stmt.id, self.generation),
-                Some(Ok(Some(_)))
-            )
-        {
-            return false;
-        }
-        let parsed = self.parse(stmt);
-        let Ok(pgls_query::NodeEnum::CreateFunctionStmt(create_fn)) = parsed.as_ref().as_deref()
-        else {
-            return false;
+    /// If the body compiles, its statements and expressions are embedded statements, and the
+    /// rest of it is PL/pgSQL, where nothing is completed: keywords, labels and declarations. If
+    /// it doesn't, like while a statement is typed, the statement or expression at `position` is
+    /// read from the text of the body, with the variables declared before it, see
+    /// [`PlpgsqlBody::uncompiled_at`]. Only completions see it, and its tree isn't cached: its
+    /// text changes with every keystroke, and nothing removes it from the cache.
+    ///
+    /// Cost: a scan of `stmt` to find its body. If it doesn't compile, a split of the body and a
+    /// tree-sitter parse of the statement at `position`.
+    pub(crate) fn completion_statement(
+        &self,
+        stmt: DocumentStatement,
+        position: TextSize,
+    ) -> Option<(DocumentStatement, Arc<tree_sitter::Tree>)> {
+        let compiles = if stmt.is_embedded() {
+            None
+        } else {
+            match self.cache.plpgsql_parse(&stmt.id, self.generation) {
+                Some(Ok(Some(_))) => Some(true),
+                Some(Ok(None) | Err(_)) => Some(false),
+                None => None,
+            }
         };
-        function_body_location(create_fn, self.sql(stmt))
-            .is_some_and(|(body, _)| (body + stmt.range.start()).contains_inclusive(position))
+        let Some(compiles) = compiles else {
+            let tree = self.tree(&stmt);
+            return Some((stmt, tree));
+        };
+        let parsed = self.parse(&stmt);
+        let sql = self.sql(&stmt);
+        let in_body = |body: TextRange| (body + stmt.range.start()).contains_inclusive(position);
+        match parsed.as_ref().as_deref() {
+            Ok(pgls_query::NodeEnum::CreateFunctionStmt(create_fn)) if compiles => {
+                if function_body_location(create_fn, sql).is_some_and(|(body, _)| in_body(body)) {
+                    return None;
+                }
+            }
+            Ok(ast) => {
+                if let Some(body) = PlpgsqlBody::of(ast, sql).filter(|body| in_body(body.range())) {
+                    let UncompiledStatement { statement, blocks } =
+                        body.uncompiled_at(position - stmt.range.start())?;
+                    let function =
+                        pgls_resolve::FunctionContext::uncompiled_plpgsql(ast, &body, blocks);
+                    let uncompiled = DocumentStatement {
+                        id: stmt.id.create_child(&statement.sql),
+                        range: statement.range + stmt.range.start(),
+                        offsets: statement.offsets,
+                        kind: Some(statement.kind),
+                        function: function.map(Arc::new),
+                    };
+                    let tree = self.cache.uncached_tree(&uncompiled.id);
+                    return Some((uncompiled, tree));
+                }
+            }
+            Err(_) => {}
+        }
+        let tree = self.tree(&stmt);
+        Some((stmt, tree))
     }
 
     /// The first statement with the id `id`. Only the top-level statement that it is or that it
