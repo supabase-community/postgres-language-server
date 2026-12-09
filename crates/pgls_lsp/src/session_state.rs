@@ -152,6 +152,9 @@ pub(crate) enum Event {
         slot: u32,
         run: u64,
         diagnostics: Option<Vec<pgls_diagnostics::serde::Diagnostic>>,
+        /// Whether the run couldn't use the database of its settings, see
+        /// `PullDiagnosticsResult::without_database`.
+        without_database: bool,
     },
     /// The publish of the last [`Effect::Send`] was written to the client.
     Sent,
@@ -271,12 +274,13 @@ pub(crate) struct Analyse {
 impl Analyse {
     /// Analyses the document as `workspace` has it now. Its text is that of the run's start
     /// unless a step changed the document since, with a new generation, and then the step drops
-    /// the result.
+    /// the result. Returns the diagnostics, and whether the run couldn't use the database of its
+    /// settings.
     pub(crate) fn execute(
         &self,
         workspace: &dyn Workspace,
         project_key: ProjectKey,
-    ) -> Option<Vec<pgls_diagnostics::serde::Diagnostic>> {
+    ) -> (Option<Vec<pgls_diagnostics::serde::Diagnostic>>, bool) {
         let params = PullFileDiagnosticsParams {
             project_key,
             path: PgLSPath::new(document_path(&self.uri)),
@@ -293,13 +297,17 @@ impl Analyse {
                     "Failed to pull the diagnostics of {}: {err}",
                     self.uri.as_str()
                 );
-                return None;
+                return (None, false);
             }
         };
         // Stopped by a change of the document or of its settings. A stopped pull has no
         // diagnostics, which doesn't mean that the document has none: the step that stopped it
         // starts another run, or the refresh after the settings reload does.
-        (!result.stopped).then_some(result.diagnostics)
+        let without_database = result.without_database;
+        (
+            (!result.stopped).then_some(result.diagnostics),
+            without_database,
+        )
     }
 }
 
@@ -444,6 +452,7 @@ impl SessionState {
                 slot,
                 run,
                 diagnostics,
+                without_database,
             } => {
                 let Some(s) = self.slots.get_mut(slot as usize) else {
                     return;
@@ -485,8 +494,10 @@ impl SessionState {
                 let version = Some(s.doc.version);
                 self.publish(slot, (version, diagnostics), effects);
                 // A run skips the checks against a database it can't reach, and only an edit, a
-                // save or a refresh would run them again. A failed connection is backed off, so
-                // the probe finds the database unreachable whenever the run did.
+                // save or a refresh would run them again. The probe after it refreshes once it
+                // finds the database, also if the backoff that kept the run from it has ended
+                // when the probe runs.
+                self.checked_without_database |= without_database;
                 if let Some(s) = self.slots.get_mut(slot as usize) {
                     s.retries = 0;
                 }
@@ -712,7 +723,7 @@ impl SessionState {
 }
 
 /// What tells two states apart, for the exhaustive exploration of the simulation tests.
-#[cfg(all(test, feature = "testing"))]
+#[cfg(feature = "testing")]
 impl SessionState {
     /// Appends the run ids and generations that the documents refer to.
     pub(crate) fn ids(&self, runs: &mut Vec<u64>, generations: &mut Vec<u64>) {
@@ -861,6 +872,7 @@ mod tests {
                 slot,
                 run,
                 diagnostics: Some(Vec::new()),
+                without_database: false,
             },
         )
     }
@@ -1019,6 +1031,7 @@ mod tests {
             slot,
             run,
             diagnostics: None,
+            without_database: false,
         };
         assert!(sent(&step(&mut state, failed)).is_empty());
         assert_eq!(sent(&step(&mut state, Event::Sent)), [None]);
@@ -1076,12 +1089,13 @@ mod tests {
         let first = handle(&mut state, open("select 1;")).unwrap();
         handle(&mut state, Event::DidClose { uri: uri() });
         handle(&mut state, open("select 1;\n\nselect from;\n")).unwrap();
-        let diagnostics = first.execute(&workspace, project_key);
+        let (diagnostics, without_database) = first.execute(&workspace, project_key);
         assert!(diagnostics.as_ref().is_some_and(|found| !found.is_empty()));
         let analysed = Event::Analysed {
             slot: first.slot,
             run: first.run,
             diagnostics,
+            without_database,
         };
         assert!(step(&mut state, analysed).is_empty());
     }
@@ -1279,6 +1293,38 @@ mod tests {
             step(&mut session, unreachable(Some(backoff)));
         }
         assert_eq!(session.next_deadline(), None);
+    }
+
+    /// Seeds 19706 and 77553 of the seeded simulation with faults: a run without the database,
+    /// during its backoff, whose probe runs after the backoff ended, finds the database
+    /// reachable. The run says that it couldn't use the database, so the probe refreshes.
+    #[test]
+    fn a_run_without_the_database_is_checked_again_when_the_probe_finds_it() {
+        let mut state = state();
+        let (slot, run) = open(&mut state, 0);
+        let analysed = Event::Analysed {
+            slot,
+            run,
+            diagnostics: Some(Vec::new()),
+            without_database: true,
+        };
+        let probes = step(&mut state, analysed);
+        assert!(
+            probes
+                .iter()
+                .any(|effect| matches!(effect, Effect::Probe { .. }))
+        );
+        let back = step(
+            &mut state,
+            Event::Probed {
+                reachable: true,
+                retry_after: None,
+            },
+        );
+        assert!(matches!(
+            back.as_slice(),
+            [Effect::Analyse(_), Effect::RefreshEditorFeatures]
+        ));
     }
 
     /// A request that answered without the database after a probe found it back is probed, so
