@@ -1552,6 +1552,11 @@
 <td></td>
 </tr>
 <tr>
+<td><a href=".././rules/invalid-format-string/">invalidFormatString</a> ✅</td>
+<td>A <code>format()</code> call whose format string Postgres rejects.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/format-too-few-args</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/format-unterminated</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/format-bad-specifier</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/format-arg-zero</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/format-width-dollar</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/format-out-of-range</a></td>
+</tr>
+<tr>
 <td><a href=".././rules/no-copy-client-in-function/">noCopyClientInFunction</a> ✅</td>
 <td><code>COPY FROM STDIN</code> or <code>COPY TO STDOUT</code> in PL/pgSQL.</td>
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/copy-client</a></td>
@@ -1595,6 +1600,11 @@
 <td><a href=".././rules/no-unreachable-code/">noUnreachableCode</a> ✅</td>
 <td>Statements that control can never reach in a PL/pgSQL function or <code>DO</code> block.</td>
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/unreachable-code</a></td>
+</tr>
+<tr>
+<td><a href=".././rules/no-unused-format-arguments/">noUnusedFormatArguments</a></td>
+<td>A <code>format()</code> call passes an argument that its format string never reads.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/format-unused-args</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/no-write-in-stable-function/">noWriteInStableFunction</a> ✅</td>

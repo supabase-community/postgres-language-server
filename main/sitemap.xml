@@ -352,6 +352,9 @@
         <loc>https://pg-language-server.com/main/reference/rules/invalid-drop-type-signature/</loc>
       </url>
       <url>
+        <loc>https://pg-language-server.com/main/reference/rules/invalid-format-string/</loc>
+      </url>
+      <url>
         <loc>https://pg-language-server.com/main/reference/rules/invalid-merge/</loc>
       </url>
       <url>
@@ -398,6 +401,9 @@
       </url>
       <url>
         <loc>https://pg-language-server.com/main/reference/rules/no-unreachable-code/</loc>
+      </url>
+      <url>
+        <loc>https://pg-language-server.com/main/reference/rules/no-unused-format-arguments/</loc>
       </url>
       <url>
         <loc>https://pg-language-server.com/main/reference/rules/no-write-in-stable-function/</loc>
