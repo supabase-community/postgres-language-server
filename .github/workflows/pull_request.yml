@@ -457,25 +457,25 @@ jobs:
     strategy:
       # A failure on one platform or major doesn't cancel the others, so it shows where it fails.
       fail-fast: false
-      # `os` names the job, and branch protection requires "Test (ubuntu-22.04)", "Test (windows-2022)" and
-      # "Test (macos-15)" by name; `runner` is where it runs. Blacksmith has Windows Server 2025 only. Windows sets
-      # how long the run takes (~8 min), so Linux needs no more than 8 cores to finish before it. On 16 cores Windows
-      # takes ~6 min, but costs twice as much per minute.
+      # `os` names the job: branch protection requires "Test (ubuntu-24.04)", "Test (windows-2025)" and
+      # "Test (macos-15)" by name, so a new name needs the protection and "test-skipped" updated too. `runner` is where
+      # it runs. Windows sets how long the run takes (~8 min), so Linux needs no more than 8 cores to finish before it.
+      # On 16 cores Windows takes ~6 min, but costs twice as much per minute.
       matrix:
         include:
-          - os: windows-2022
+          - os: windows-2025
             runner: blacksmith-8vcpu-windows-2025
             postgres: 15
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
             runner: blacksmith-8vcpu-ubuntu-2404
             postgres: 15
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
             runner: blacksmith-8vcpu-ubuntu-2404
             postgres: 16
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
             runner: blacksmith-8vcpu-ubuntu-2404
             postgres: 17
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
             runner: blacksmith-8vcpu-ubuntu-2404
             postgres: 18
           - os: macos-15
@@ -555,6 +555,20 @@ jobs:
           cargo metadata --no-deps --format-version 1 \
             | jq -r '.packages[] | select(any(.targets[]; .doctest)) | "-p", .name' \
             | tr -d '\r' | xargs cargo test --doc
+
+  # A skipped matrix job reports one check under its unexpanded name, never "Test (ubuntu-24.04)" and the other names
+  # that branch protection requires. When "test" is skipped, this reports them as passed instead.
+  test-skipped:
+    name: Test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code != 'true'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    steps:
+      - run: echo "No code changed, so the tests don't run."
 
   # Tests the binary that "Build Release" built.
   test-js-bindings:
