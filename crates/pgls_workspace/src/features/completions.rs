@@ -364,6 +364,21 @@ mod tests {
     }
 
     #[test]
+    fn identifies_statements_of_plpgsql_bodies() {
+        let sql = format!(
+            "create function one() returns void language plpgsql as $$\nbegin\n  perform 1;\n  select {} from cool;\nend $$;",
+            QueryWithCursorPosition::cursor_marker()
+        );
+
+        let (doc, position) = get_doc_and_pos(&sql);
+
+        let (stmt, _) = get_statement_for_completions(&doc, position).expect("Expected Statement");
+
+        assert!(stmt.is_plpgsql());
+        assert_eq!(doc.sql(&stmt), "select  from cool");
+    }
+
+    #[test]
     fn does_not_consider_too_far_offset() {
         let sql = format!(
             "select * from  {}",

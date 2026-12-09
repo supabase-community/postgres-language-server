@@ -32,7 +32,7 @@ use pgls_query::protobuf::{
 use pgls_text_size::{TextRange, TextSize};
 
 use crate::function_body::{
-    EmbeddedStatement, Escape, Language, OffsetMap, StringBody, string_body, tokens,
+    EmbeddedKind, EmbeddedStatement, Escape, Language, OffsetMap, StringBody, string_body, tokens,
 };
 
 /// How many steps [`PlpgsqlBody::locate`] takes: about four per statement and one per
@@ -78,6 +78,27 @@ pub struct PlpgsqlLocations<'f> {
     pub statements: Vec<StatementLocation<'f>>,
     /// The variables of [`PLpgSqlFunction::datums`], in its order.
     pub variables: Vec<VariableLocation<'f>>,
+}
+
+impl PlpgsqlLocations<'_> {
+    /// The statements and expressions that were found, of the statements and of the variables'
+    /// defaults, in source order.
+    pub fn into_embedded(self) -> Vec<EmbeddedStatement> {
+        let statements = self
+            .statements
+            .into_iter()
+            .flat_map(|stmt| stmt.expressions);
+        let variables = self
+            .variables
+            .into_iter()
+            .flat_map(|variable| variable.expressions);
+        let mut embedded: Vec<EmbeddedStatement> = statements
+            .chain(variables)
+            .filter_map(|expression| expression.statement)
+            .collect();
+        embedded.sort_by_key(|stmt| (stmt.range.start(), stmt.range.end()));
+        embedded
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +175,17 @@ enum Step<'f> {
         index: usize,
         end: HeadEnd,
     },
+}
+
+impl EmbeddedKind {
+    /// The kind of the statement of `expr`, an expression of a PL/pgSQL body.
+    pub fn of(expr: &PLpgSqlExpr) -> Self {
+        if expr.is_statement() {
+            EmbeddedKind::PlpgsqlStatement
+        } else {
+            EmbeddedKind::PlpgsqlExpression
+        }
+    }
 }
 
 impl<'a> PlpgsqlBody<'a> {
@@ -243,11 +275,12 @@ impl<'a> PlpgsqlBody<'a> {
     }
 
     /// The expression whose query is `query`, on line `lineno` or after it, see [`Self::find`].
-    /// `None` if there is none, or the line is not in the body.
+    /// `None` if there is none, or the line is not in the body. Its kind is
+    /// [`EmbeddedKind::PlpgsqlExpression`]: a query alone doesn't tell whether it is a statement.
     pub fn find_expression(&self, query: &str, lineno: i32) -> Option<EmbeddedStatement> {
         let line = self.line(lineno)?;
         let found = self.find(query, line.start(), line.end())?;
-        Some(self.embedded(query, found))
+        Some(self.embedded(query, found, EmbeddedKind::PlpgsqlExpression))
     }
 
     /// Where in the statement libpg_query's PL/pgSQL parser rejects the body, see
@@ -390,7 +423,7 @@ impl<'a> PlpgsqlBody<'a> {
                         if let Some(start @ None) = starts.get_mut(index) {
                             *start = Some(found.range.start());
                         }
-                        self.embedded(&expr.query, found)
+                        self.embedded(&expr.query, found, EmbeddedKind::of(expr))
                     });
                     if let Some(location) = statements.get_mut(index) {
                         location
@@ -651,7 +684,7 @@ impl<'a> PlpgsqlBody<'a> {
                 statement: name
                     .zip(line)
                     .and_then(|(name, line)| self.find(&expr.query, name.end(), line.end()))
-                    .map(|found| self.embedded(&expr.query, found)),
+                    .map(|found| self.embedded(&expr.query, found, EmbeddedKind::of(expr))),
             })
             .collect();
         VariableLocation {
@@ -861,7 +894,7 @@ impl<'a> PlpgsqlBody<'a> {
     }
 
     /// The expression `found` in the statement.
-    fn embedded(&self, query: &str, found: Found) -> EmbeddedStatement {
+    fn embedded(&self, query: &str, found: Found, kind: EmbeddedKind) -> EmbeddedStatement {
         let offsets = self.offsets.slice_replaced(found.range, &found.replaced);
         let range = self.to_statement(found.range);
         debug_assert_eq!(
@@ -873,6 +906,7 @@ impl<'a> PlpgsqlBody<'a> {
             sql: query.to_owned(),
             range,
             offsets,
+            kind,
         }
     }
 }

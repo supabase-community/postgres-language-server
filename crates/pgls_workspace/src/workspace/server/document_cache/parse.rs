@@ -115,8 +115,12 @@ impl PgQueryStore {
     }
 
     /// The statements embedded in the top-level statement `statement`, in order: the statements
-    /// of the body of a SQL function. Empty if it doesn't parse. They are only cached if
-    /// `may_insert` returns `true`, see [`get_or_cache_ast`](Self::get_or_cache_ast).
+    /// of the body of a SQL function, or the statements and expressions of a PL/pgSQL body, see
+    /// [`PlpgsqlBody::locate`]. Empty if it doesn't parse. They are only cached if `may_insert`
+    /// returns `true`, see [`get_or_cache_ast`](Self::get_or_cache_ast).
+    ///
+    /// Cost: O(body) for a PL/pgSQL function, on top of parsing it, once per text of the
+    /// function.
     pub(super) fn get_or_cache_embedded(
         &self,
         statement: &StatementId,
@@ -126,9 +130,17 @@ impl PgQueryStore {
         if let Some(existing) = self.embedded_db.lock().get(statement) {
             return Arc::clone(existing);
         }
+        let sql = statement.content();
         let embedded: Arc<[EmbeddedStatement]> =
             match self.get_or_cache_ast(statement, &may_insert).as_ref() {
-                Ok(ast) => sql_function_body(ast, statement.content()).into(),
+                Ok(ast) => match self.get_or_cache_plpgsql_parse(statement, &may_insert) {
+                    Some(Ok(Some(function))) => PlpgsqlBody::of(ast, sql)
+                        .map(|body| body.locate(&function).into_embedded())
+                        .unwrap_or_default()
+                        .into(),
+                    Some(_) => Arc::default(),
+                    None => sql_function_body(ast, sql).into(),
+                },
                 Err(_) => Arc::default(),
             };
         let mut cache = self.embedded_db.lock();
