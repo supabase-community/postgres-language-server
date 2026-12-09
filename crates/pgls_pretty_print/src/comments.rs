@@ -88,6 +88,13 @@ pub(crate) fn attach_comments(source: &Source<'_>, ast: &NodeEnum) -> AttachedCo
             _ => None,
         })
         .collect();
+    let column_locations: HashSet<i32> = ast
+        .iter()
+        .filter_map(|node| match node {
+            NodeRef::ColumnRef(column) => Some(column.location),
+            _ => None,
+        })
+        .collect();
     let sql = source.sql;
     let keyword_after = keywords_after_comments(source, &locations, &case_locations);
     let end = source.statement_end();
@@ -137,10 +144,20 @@ pub(crate) fn attach_comments(source: &Source<'_>, ast: &NodeEnum) -> AttachedCo
             .get(&(line_start + line_prefix.trim_end().len()))
             .is_some_and(|start| previous.is_none_or(|location| (location as usize) < *start));
 
+        // A column named like a clause keyword, as `set` in `(set -- x\n::int)`, isn't one.
+        let last_word = line_prefix.trim_end();
+        let last_word_start = last_word
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_alphanumeric() || *c == '_'))
+            .map_or(0, |(offset, c)| offset + c.len_utf8());
+        let names_a_column = i32::try_from(line_start + last_word_start)
+            .is_ok_and(|start| column_locations.contains(&start));
+
         let leads = !source_comment.comment.after_separator
             && (!source_comment.comment.line_comment
                 || line_prefix.trim().is_empty()
-                || ends_with_clause_header(line_prefix)
+                || (ends_with_clause_header(line_prefix) && !names_a_column)
                 || (ends_with_structural_separator(line_prefix) && !ends_empty_brackets));
 
         let anchor = keyword_after.get(&source_comment.start);
