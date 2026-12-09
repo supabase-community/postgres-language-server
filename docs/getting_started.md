@@ -87,6 +87,10 @@ Run `postgres-language-server --help` for all options. The CLI options take prec
 
 The language server has extensions for VS Code, Cursor, Neovim, Emacs, Helix, Zed and Sublime Text. See [Use in your IDE](guides/ide_setup.md) to set one up.
 
+### Coding Agents
+
+A coding agent can set the Postgres Language Server up for you and check the SQL it writes. See [Use with Coding Agents](guides/coding_agents.md) for a prompt to paste.
+
 ### Continuous Integration
 
 Run `postgres-language-server check` in your CI pipeline to lint your schema changes and enforce code quality across your team. We provide a [GitHub Action](https://github.com/supabase-community/postgres-language-server-cli-action) to setup the Postgres Language Server in your runner.
