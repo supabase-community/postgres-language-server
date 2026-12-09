@@ -2750,6 +2750,7 @@ dependencies = [
  "pgls_postgres_regress",
  "pgls_query",
  "pgls_query_ext",
+ "pgls_statement_splitter",
  "pgls_text_size",
  "tracing",
 ]
@@ -2816,6 +2817,7 @@ name = "pgls_statement_splitter"
 version = "0.0.0"
 dependencies = [
  "criterion",
+ "insta",
  "ntest",
  "pgls_diagnostics",
  "pgls_lexer",

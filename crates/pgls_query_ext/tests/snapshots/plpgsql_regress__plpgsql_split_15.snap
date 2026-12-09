@@ -1,0 +1,5 @@
+---
+source: crates/pgls_query_ext/tests/plpgsql_regress.rs
+expression: snapshot
+---
+461 bodies, 6806 pieces, 362 declarations, 0 differences
