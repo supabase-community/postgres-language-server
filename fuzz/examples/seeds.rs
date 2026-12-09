@@ -12,8 +12,8 @@
 //! Also writes a libFuzzer dictionary per target to `fuzz/seeds/<target>.dict`, see
 //! [`Dictionary`], the seeds of `lsp_sessions` to `fuzz/seeds/lsp_sessions/`, see
 //! [`SessionSeeds`], those of `lsp_messages` to `fuzz/seeds/lsp_messages/`, see
-//! [`MessageSeeds`], and those of `plpgsql_parse` to `fuzz/seeds/plpgsql_parse/`, see
-//! [`PlpgsqlSeeds`].
+//! [`MessageSeeds`], those of `lsp_steps` to `fuzz/seeds/lsp_steps/`, see [`StepSeeds`], and those
+//! of `plpgsql_parse` to `fuzz/seeds/plpgsql_parse/`, see [`PlpgsqlSeeds`].
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -55,6 +55,7 @@ fn main() {
         dictionary.write(&seeds_dir);
     }
     SessionSeeds::write(&seeds_dir);
+    StepSeeds::write(&seeds_dir);
 
     let mut seeds = Seeds::default();
     let mut statements = BTreeSet::new();
@@ -172,6 +173,44 @@ impl SessionSeeds {
             fs::write(dir.join(format!("{index:03}")), input).expect("write a session seed");
         }
         println!("{} sessions in {}", Self::COUNT, dir.display());
+    }
+}
+
+/// The seeds of `lsp_steps`: long random inputs, new on every run. Every
+/// byte is a choice of the walk, so libFuzzer's inputs, which grow from the empty one a few bytes
+/// at a time, would stay too short to reach a settle after faults and edits without them.
+struct StepSeeds;
+
+impl StepSeeds {
+    const COUNT: usize = 64;
+    /// About 800 choices and two settles of the walk, half a second. Inputs of the whole limit of
+    /// `just fuzz` take five.
+    const LEN: usize = 1024;
+
+    /// Writes new seeds to `<dir>/lsp_steps/`, replacing the old ones, from the bytes of a
+    /// SplitMix64 generator seeded with the time.
+    fn write(dir: &Path) {
+        let dir = dir.join("lsp_steps");
+        if dir.exists() {
+            fs::remove_dir_all(&dir).expect("remove the old step seeds");
+        }
+        fs::create_dir_all(&dir).expect("create the step seed directory");
+        let mut state = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos() as u64);
+        for index in 0..Self::COUNT {
+            let input: Vec<u8> = (0..Self::LEN)
+                .map(|_| {
+                    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    let mut x = state;
+                    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    (x ^ (x >> 31)) as u8
+                })
+                .collect();
+            fs::write(dir.join(format!("{index:03}")), input).expect("write a step seed");
+        }
+        println!("{} walks in {}", Self::COUNT, dir.display());
     }
 }
 
