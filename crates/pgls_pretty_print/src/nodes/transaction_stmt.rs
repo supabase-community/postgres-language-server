@@ -112,7 +112,7 @@ fn emit_transaction_options(e: &mut EventEmitter, n: &TransactionStmt) {
 }
 
 fn emit_transaction_option(e: &mut EventEmitter, def: &DefElem) {
-    match def.defname.as_str() {
+    emit_with_comments_at(e, def.location, |e| match def.defname.as_str() {
         "transaction_isolation" => {
             e.token(TokenKind::ISOLATION_KW);
             e.space();
@@ -148,7 +148,7 @@ fn emit_transaction_option(e: &mut EventEmitter, def: &DefElem) {
         _ => {
             super::emit_def_elem(e, def);
         }
-    }
+    });
 }
 
 fn def_elem_string(def: &DefElem) -> Option<&str> {

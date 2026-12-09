@@ -547,6 +547,108 @@ fn assert_comment_tokens(sql: &str, expected: &[&str]) {
     }
 }
 
+/// An option is a `DefElem` that its statement prints itself, without `emit_node`, and so is a role
+/// in GRANTED BY or ALTER ROLE. The comments attached to it were never emitted, and the statement
+/// was refused.
+#[test]
+fn a_comment_next_to_an_option_stays_next_to_it() {
+    for (sql, expected) in [
+        (
+            "vacuum (verbose -- why\n) t",
+            &["verbose", "-- why", ")"][..],
+        ),
+        ("vacuum (\n-- why\nverbose) t", &["(", "-- why", "verbose"]),
+        (
+            "explain (analyze -- why\n) select 1",
+            &["analyze", "-- why", ")"],
+        ),
+        (
+            "reindex (verbose -- why\n) table t",
+            &["verbose", "-- why", ")"],
+        ),
+        ("cluster (verbose -- why\n) t", &["verbose", "-- why", ")"]),
+        (
+            "copy t to stdout (header /* why */)",
+            &["header", "/* why */", ")"],
+        ),
+        (
+            "create function f() returns int as $$ select 1 $$ -- why\nlanguage sql",
+            &["$$ select 1 $$", "-- why", ";"],
+        ),
+        (
+            "create function f() returns int language -- why\nsql as $$ select 1 $$",
+            &["sql", "-- why", "as"],
+        ),
+        (
+            "create or replace function f()\nreturns table (\n a int\n)\nstable\n-- why\n\
+             set search_path = ''\nas $$ select 1 $$ language sql",
+            &["stable", "-- why", "set"],
+        ),
+        (
+            "alter function f() -- why\nstable",
+            &[")", "-- why", "stable"],
+        ),
+        (
+            "create operator === (\n-- why\nleftarg = int, rightarg = int, function = f)",
+            &["(", "-- why", "leftarg"],
+        ),
+        (
+            "alter operator === (int, int) set (\n-- why\nrestrict = none)",
+            &["(", "-- why", "restrict"],
+        ),
+        (
+            "grant r to u with admin -- why\ntrue",
+            &["option", "-- why", ";"],
+        ),
+        ("create role r -- why\nlogin", &["r", "-- why", "login"]),
+        ("alter role r -- why\nlogin", &["r", "-- why", "login"]),
+        ("grant r to u granted by g -- why\n", &["g", "-- why", ";"]),
+        (
+            "revoke r from u granted by /* why */ g",
+            &["by", "/* why */", "g"],
+        ),
+        (
+            "create table t (a int generated always as identity (-- why\nincrement by 2))",
+            &["(", "-- why", "increment"],
+        ),
+        (
+            "create server s foreign data wrapper w options (host 'h' -- why\n)",
+            &["'h'", "-- why", ")"],
+        ),
+        (
+            "create foreign data wrapper w -- why\nhandler h",
+            &["w", "-- why", "handler"],
+        ),
+        (
+            "start transaction -- why\nread only",
+            &["transaction", "-- why", "read"],
+        ),
+        (
+            "do language plpgsql -- why\n$$ begin end $$",
+            &["plpgsql", "-- why", "$$ begin end $$"],
+        ),
+        (
+            "alter extension e update -- why\nto '2'",
+            &["update", "-- why", "to"],
+        ),
+        (
+            "alter default privileges -- why\nin schema s grant select on tables to u",
+            &["privileges", "-- why", "in"],
+        ),
+        (
+            "create event trigger e on ddl_command_start when -- why\ntag in ('x') \
+             execute function f()",
+            &["when", "-- why", "tag"],
+        ),
+        (
+            "drop database d with (-- why\nforce)",
+            &["(", "-- why", "force"],
+        ),
+    ] {
+        assert_comment_tokens(sql, expected);
+    }
+}
+
 #[test]
 fn consecutive_comments_stay_in_order_before_case_keywords() {
     for (comments, first, second) in [
@@ -685,6 +787,101 @@ fn a_carriage_return_ends_a_line_comment() {
         format_idempotently("select-\t--}\r--\np", &FormatConfig::default()),
         "select\n  -\n  --\n  p --}\n;"
     );
+}
+
+/// Comments before a command are attached to the command's first node, which it writes after its
+/// keywords, and came out after `add column`: one moved to the line before on the next pass, two
+/// never settled (#1583).
+#[test]
+fn comments_before_an_alter_table_command_stay_before_it() {
+    for (sql, expected) in [
+        (
+            "alter table t\n-- one\n-- two\nadd column a text,\nadd column b text;",
+            "alter table t\n  -- one\n  -- two\n  add column a text,\n  add column b text;",
+        ),
+        (
+            "alter table t\nadd column a text,\n-- one\n-- two\nadd column b text;",
+            "alter table t\n  add column a text,\n  -- one\n  -- two\n  add column b text;",
+        ),
+        (
+            "alter table t\n-- one\nadd column a text,\nadd column b text;",
+            "alter table t\n  -- one\n  add column a text,\n  add column b text;",
+        ),
+        (
+            "alter table t\n-- one\nalter column a type int,\n-- two\ndrop column b,\n\
+             -- three\nadd constraint c check (a > 0);",
+            "alter table t\n  -- one\n  alter column a type int,\n  -- two\n  drop column b,\n  \
+             -- three\n  add constraint c check (a > 0);",
+        ),
+        (
+            "alter table t /* c */ add column a text",
+            "alter table t\n  /* c */ add column a text;",
+        ),
+    ] {
+        assert_eq!(format_idempotently(sql, &FormatConfig::default()), expected);
+    }
+}
+
+/// The parameter list writes each parameter with a typed emitter, which never took the comments of
+/// the parameter's location, so a comment before a parameter couldn't be placed (#1583).
+#[test]
+fn comments_before_a_function_parameter_stay_before_it() {
+    for (sql, expected) in [
+        (
+            "create function f(\n  a int,\n  -- one\n  -- two\n  b int\n) returns int language sql as $$ select 1 $$;",
+            "create function\nf(\n  a int,\n  -- one\n  -- two\n  b int\n)\nreturns int\nlanguage sql\nas $$ select 1 $$;",
+        ),
+        (
+            "create function f(\n  a int,\n  -- one\n  b int\n) returns int language sql as $$ select 1 $$;",
+            "create function\nf(\n  a int,\n  -- one\n  b int\n)\nreturns int\nlanguage sql\nas $$ select 1 $$;",
+        ),
+        (
+            "create function f(\n  -- one\n  a int,\n  b int\n) returns int language sql as $$ select 1 $$;",
+            "create function\nf(\n  -- one\n  a int,\n  b int\n)\nreturns int\nlanguage sql\nas $$ select 1 $$;",
+        ),
+    ] {
+        assert_eq!(format_idempotently(sql, &FormatConfig::default()), expected);
+    }
+}
+
+/// A comment after the last token of a statement stays before its terminator, also when no node
+/// can hold it: the statement has no node with a location, like `drop table a`, or the printer
+/// writes its last node without taking that node's comments, like the value of `set a = a`.
+#[test]
+fn a_comment_after_the_last_token_stays_before_the_terminator() {
+    for (sql, expected) in [
+        ("drop table a -- x\n;", "drop table a -- x\n;"),
+        ("begin -- x\n;", "begin -- x\n;"),
+        ("END-- x", "commit -- x\n;"),
+        ("fetch a-- x", "fetch next from a -- x\n;"),
+        ("show a-- x", "show a -- x\n;"),
+        ("RESET a/* x */", "reset a /* x */ ;"),
+        ("CREATE ROLE a-- x", "create role a -- x\n;"),
+        ("show a\n-- x\n-- y\n;", "show a\n-- x\n-- y\n;"),
+        ("SET a=a-- x", "set a = a -- x\n;"),
+        // An option prints its own comments, so the comment stays with it like with any other
+        // node that holds one, as in `create table t (a int) -- x`.
+        (
+            "ALTER SEQUENCE a CYCLE-- x",
+            "alter sequence a\ncycle -- x\n;",
+        ),
+        (
+            "INSERT INTO a (a) VALUES (1) ON CONFLICT DO NOTHING-- x",
+            "insert into a (a) values (1) on conflict do nothing -- x\n;",
+        ),
+        (
+            "SELECT interval '3' day-- x",
+            "select cast('3' as interval day) -- x\n;",
+        ),
+        // Here too.
+        ("VACUUM (a)-- x", "vacuum (\n  a -- x\n);"),
+        (
+            "START TRANSACTION READ WRITE-- x",
+            "start transaction read write -- x\n;",
+        ),
+    ] {
+        assert_eq!(format_idempotently(sql, &FormatConfig::default()), expected);
+    }
 }
 
 /// CREATE PUBLICATION wrote its objects without their comments, so a comment next to a table or a
