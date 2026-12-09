@@ -64,7 +64,7 @@ pub fn parts_of_reference_query<'a>(
     let query = PARTS_OF_REFERENCE_QUERY.as_ref()?;
     let mut matches = cursor.matches(query, node, stmt.as_bytes());
 
-    match matches.next()?.captures {
+    match matches.next()?.captures() {
         [name] => Some((None, None, name.node)),
         [qualifier, name] => Some((None, Some(qualifier.node), name.node)),
         [schema, qualifier, name] => Some((Some(schema.node), Some(qualifier.node), name.node)),
