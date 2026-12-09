@@ -1,6 +1,6 @@
 #[derive(Debug)]
-pub(super) struct Scope {
-    pub ancestors: AncestorTracker,
+pub(super) struct Scope<'tree> {
+    pub ancestors: AncestorTracker<'tree>,
 }
 
 static SCOPE_BOUNDARIES: &[&str] = &[
@@ -14,16 +14,16 @@ static SCOPE_BOUNDARIES: &[&str] = &[
 ];
 
 #[derive(Debug)]
-pub(super) struct ScopeTracker {
+pub(super) struct ScopeTracker<'tree> {
     /// The scope of the `program` root node, which is never registered, so it exists from the
     /// start. Children of `program` that aren't scope boundaries, such as a stray `;`, belong
     /// to it.
-    root: Scope,
+    root: Scope<'tree>,
     /// The scopes opened since, innermost last.
-    nested: Vec<Scope>,
+    nested: Vec<Scope<'tree>>,
 }
 
-impl ScopeTracker {
+impl<'tree> ScopeTracker<'tree> {
     pub(super) fn new() -> Self {
         Self {
             root: Scope {
@@ -33,7 +33,7 @@ impl ScopeTracker {
         }
     }
 
-    pub(super) fn register<'a>(&mut self, node: tree_sitter::Node<'a>, position: usize) {
+    pub(super) fn register(&mut self, node: tree_sitter::Node<'tree>, position: usize) {
         if SCOPE_BOUNDARIES.contains(&node.kind()) {
             self.add_new_scope(node);
         }
@@ -51,24 +51,26 @@ impl ScopeTracker {
         })
     }
 
-    pub(super) fn current(&self) -> &Scope {
+    pub(super) fn current(&self) -> &Scope<'tree> {
         self.nested.last().unwrap_or(&self.root)
     }
 }
 
+/// A node on the path from the root to the cursor. Its kind and field names are borrowed from the
+/// tree's language, so they live as long as the tree.
 #[derive(Clone, Debug)]
-struct AncestorNode {
-    kind: &'static str,
-    field: Option<&'static str>,
+struct AncestorNode<'tree> {
+    kind: &'tree str,
+    field: Option<&'tree str>,
 }
 
 #[derive(Debug)]
-pub(crate) struct AncestorTracker {
-    ancestors: Vec<AncestorNode>,
-    next_field: Option<&'static str>,
+pub(crate) struct AncestorTracker<'tree> {
+    ancestors: Vec<AncestorNode<'tree>>,
+    next_field: Option<&'tree str>,
 }
 
-impl AncestorTracker {
+impl<'tree> AncestorTracker<'tree> {
     pub(super) fn new() -> Self {
         Self {
             ancestors: vec![],
@@ -76,7 +78,7 @@ impl AncestorTracker {
         }
     }
 
-    pub(super) fn register<'a>(&mut self, node: tree_sitter::Node<'a>, position: usize) {
+    pub(super) fn register(&mut self, node: tree_sitter::Node<'tree>, position: usize) {
         let ancestor_node = AncestorNode {
             kind: node.kind(),
             field: self.next_field.take(),
