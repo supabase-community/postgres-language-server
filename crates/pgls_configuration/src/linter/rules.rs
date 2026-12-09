@@ -536,8 +536,20 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     },
     LinterRuleMetadata {
         group: "correctness",
+        name: "noUnassignedOutParameters",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
         name: "noUnreachableCode",
         recommended: true,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noUnreadParameters",
+        recommended: false,
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
@@ -549,6 +561,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     LinterRuleMetadata {
         group: "correctness",
         name: "noUnusedFormatArguments",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noUnusedParameters",
         recommended: false,
         severity: Severity::Warning,
     },
@@ -1106,9 +1124,16 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_transaction_control_in_function:
         Option<RuleConfiguration<pgls_analyser::options::NoTransactionControlInFunction>>,
+    #[doc = "OUT parameters of a PL/pgSQL function or procedure that its body never assigns."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unassigned_out_parameters:
+        Option<RuleConfiguration<pgls_analyser::options::NoUnassignedOutParameters>>,
     #[doc = "Statements that control can never reach in a PL/pgSQL function or DO block."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unreachable_code: Option<RuleConfiguration<pgls_analyser::options::NoUnreachableCode>>,
+    #[doc = "Parameters of a PL/pgSQL function or procedure that its body assigns but never reads."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unread_parameters: Option<RuleConfiguration<pgls_analyser::options::NoUnreadParameters>>,
     #[doc = "Variables of a PL/pgSQL function or DO block that are assigned but never read."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unread_variables: Option<RuleConfiguration<pgls_analyser::options::NoUnreadVariables>>,
@@ -1116,6 +1141,9 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unused_format_arguments:
         Option<RuleConfiguration<pgls_analyser::options::NoUnusedFormatArguments>>,
+    #[doc = "Parameters of a PL/pgSQL function or procedure that its body never uses."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unused_parameters: Option<RuleConfiguration<pgls_analyser::options::NoUnusedParameters>>,
     #[doc = "Variables that a PL/pgSQL function or DO block declares but never uses."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unused_variables: Option<RuleConfiguration<pgls_analyser::options::NoUnusedVariables>>,
@@ -1547,8 +1575,16 @@ impl Rules {
                 .no_transaction_control_in_function
                 .as_ref()
                 .map(RuleConfiguration::level),
+            "noUnassignedOutParameters" => self
+                .no_unassigned_out_parameters
+                .as_ref()
+                .map(RuleConfiguration::level),
             "noUnreachableCode" => self
                 .no_unreachable_code
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noUnreadParameters" => self
+                .no_unread_parameters
                 .as_ref()
                 .map(RuleConfiguration::level),
             "noUnreadVariables" => self
@@ -1557,6 +1593,10 @@ impl Rules {
                 .map(RuleConfiguration::level),
             "noUnusedFormatArguments" => self
                 .no_unused_format_arguments
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noUnusedParameters" => self
+                .no_unused_parameters
                 .as_ref()
                 .map(RuleConfiguration::level),
             "noUnusedVariables" => self
@@ -2021,8 +2061,16 @@ impl Rules {
                 .no_transaction_control_in_function
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
+            "noUnassignedOutParameters" => self
+                .no_unassigned_out_parameters
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
             "noUnreachableCode" => self
                 .no_unreachable_code
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noUnreadParameters" => self
+                .no_unread_parameters
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "noUnreadVariables" => self
@@ -2031,6 +2079,10 @@ impl Rules {
                 .and_then(RuleConfiguration::get_options),
             "noUnusedFormatArguments" => self
                 .no_unused_format_arguments
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noUnusedParameters" => self
+                .no_unused_parameters
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "noUnusedVariables" => self

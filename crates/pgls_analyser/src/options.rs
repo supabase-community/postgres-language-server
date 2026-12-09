@@ -133,11 +133,16 @@ pub type NoShadowedVariables =
     <lint::style::no_shadowed_variables::NoShadowedVariables as crate::LinterRule>::Options;
 pub type NoStackedDiagnosticsOutsideHandler = < lint :: correctness :: no_stacked_diagnostics_outside_handler :: NoStackedDiagnosticsOutsideHandler as crate :: LinterRule > :: Options ;
 pub type NoTransactionControlInFunction = < lint :: correctness :: no_transaction_control_in_function :: NoTransactionControlInFunction as crate :: LinterRule > :: Options ;
+pub type NoUnassignedOutParameters = < lint :: correctness :: no_unassigned_out_parameters :: NoUnassignedOutParameters as crate :: LinterRule > :: Options ;
 pub type NoUnreachableCode =
     <lint::correctness::no_unreachable_code::NoUnreachableCode as crate::LinterRule>::Options;
+pub type NoUnreadParameters =
+    <lint::correctness::no_unread_parameters::NoUnreadParameters as crate::LinterRule>::Options;
 pub type NoUnreadVariables =
     <lint::correctness::no_unread_variables::NoUnreadVariables as crate::LinterRule>::Options;
 pub type NoUnusedFormatArguments = < lint :: correctness :: no_unused_format_arguments :: NoUnusedFormatArguments as crate :: LinterRule > :: Options ;
+pub type NoUnusedParameters =
+    <lint::correctness::no_unused_parameters::NoUnusedParameters as crate::LinterRule>::Options;
 pub type NoUnusedVariables =
     <lint::correctness::no_unused_variables::NoUnusedVariables as crate::LinterRule>::Options;
 pub type NoWriteInStableFunction = < lint :: correctness :: no_write_in_stable_function :: NoWriteInStableFunction as crate :: LinterRule > :: Options ;

@@ -100,6 +100,35 @@ impl PLpgSqlFunction {
         Some(first..=lineno)
     }
 
+    /// The variables of the parameters that the caller passes, `IN`, `INOUT` and `VARIADIC` ones,
+    /// as indices into [`Self::datums`].
+    pub fn input_parameters(&self) -> Vec<usize> {
+        self.fn_argvarnos
+            .iter()
+            .filter_map(|&dno| usize::try_from(dno).ok())
+            .collect()
+    }
+
+    /// The variables of the parameters that the function returns, `OUT`, `INOUT` and `TABLE`
+    /// ones, as indices into [`Self::datums`]. PL/pgSQL returns the row of them, or the variable
+    /// of the only one of a function ([`plpgsql_compile_callback`]).
+    ///
+    /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L370
+    pub fn output_parameters(&self) -> Vec<usize> {
+        let Some(dno) = usize::try_from(self.out_param_varno).ok() else {
+            return Vec::new();
+        };
+        match self.datums.get(dno) {
+            Some(
+                datum @ PLpgSqlDatum {
+                    node: Some(p_lpg_sql_datum::Node::Row(_)),
+                },
+            ) => datum.members(),
+            Some(_) => vec![dno],
+            None => Vec::new(),
+        }
+    }
+
     /// The variables and records that the body declares, as indices into [`Self::datums`]: those
     /// of its `DECLARE` sections, and the record of a `FOR` loop over a cursor. Not those that
     /// PL/pgSQL declares itself, which are on line 0 or have no name: the parameters, `FOUND`,
