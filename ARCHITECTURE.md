@@ -97,10 +97,6 @@ Integration with the `pglinter` Postgres extension for database-level linting.
 
 Runs Splinter rules against a live database connection to surface schema/security advisories.
 
-##### `crates/pgls_plpgsql_check`
-
-Integration with `plpgsql_check` to validate PL/pgSQL function bodies.
-
 ##### `crates/pgls_templating`
 
 SQL files that a host fills in before Postgres sees them: Go's `fmt.Sprintf` and Rust's `format!` templates, and goose's `ENVSUB`. The analysis reads `Preprocessed`, the text with each substitution replaced by a placeholder of the same length.
