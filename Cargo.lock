@@ -2777,6 +2777,7 @@ dependencies = [
  "pgls_test_utils",
  "pgls_text_size",
  "rustc-hash",
+ "serde_json",
  "sqlx",
  "tracing",
 ]

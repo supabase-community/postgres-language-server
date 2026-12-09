@@ -221,18 +221,26 @@ impl FunctionContext {
             if matches!(param.mode(), Mode::FuncParamOut | Mode::FuncParamTable) {
                 continue;
             }
-            let type_name = param.arg_type.as_ref()?;
-            let type_ = QualifiedName::of(&type_name.names)?;
-            params.push(FunctionParam {
-                name: (!param.name.is_empty()).then(|| param.name.clone()),
-                type_name: type_.name.to_owned(),
-                type_schema: type_.schema.map(str::to_owned),
-                is_array: !type_name.array_bounds.is_empty(),
-            });
+            params.push(FunctionParam::of(param)?);
         }
         Some(FunctionContext {
             function_name: QualifiedName::of(&n.funcname)?.name.to_owned(),
             params,
+            plpgsql: None,
+        })
+    }
+}
+
+impl FunctionParam {
+    /// The parameter `param` declares, with its type as written. `None` if it has no type name.
+    pub(crate) fn of(param: &FunctionParameter) -> Option<Self> {
+        let type_name = param.arg_type.as_ref()?;
+        let type_ = QualifiedName::of(&type_name.names)?;
+        Some(FunctionParam {
+            name: (!param.name.is_empty()).then(|| param.name.clone()),
+            type_name: type_.name.to_owned(),
+            type_schema: type_.schema.map(str::to_owned),
+            is_array: !type_name.array_bounds.is_empty(),
         })
     }
 }

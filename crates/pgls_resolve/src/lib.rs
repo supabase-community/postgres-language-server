@@ -24,6 +24,10 @@ mod lookup_tests;
 mod nodes;
 mod output;
 pub use output::{QueryOutput, Star, TargetOutput};
+mod plpgsql;
+pub use plpgsql::{PlpgsqlNames, PlpgsqlScope, PlpgsqlVariable, VariableConflict};
+#[cfg(test)]
+mod plpgsql_tests;
 #[cfg(test)]
 mod reference_tests;
 mod resolver;
@@ -46,7 +50,7 @@ use pgls_query::{NodeEnum, protobuf};
 use pgls_text_size::TextRange;
 use resolver::Resolver;
 
-/// A parameter of the SQL function whose body is being resolved.
+/// A parameter of the function whose body is being resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionParam {
     pub name: Option<String>,
@@ -70,11 +74,14 @@ impl FunctionParam {
     }
 }
 
-/// The SQL function whose body is being resolved. Its parameters are in scope.
+/// The function whose body is being resolved. Its parameters are in scope, and in a PL/pgSQL
+/// function its variables, see [`FunctionContext::plpgsql`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionContext {
     pub function_name: String,
     pub params: Vec<FunctionParam>,
+    /// The names in scope at an expression of a PL/pgSQL function, `None` in a SQL function.
+    pub plpgsql: Option<PlpgsqlScope>,
 }
 
 pub struct ResolveParams<'a> {
@@ -82,7 +89,7 @@ pub struct ResolveParams<'a> {
     pub catalog: &'a Catalog,
     /// The explicit search path of the session.
     pub search_path: &'a [String],
-    /// Set when the statement is the body of a SQL function.
+    /// Set when the statement is in the body of a SQL or PL/pgSQL function.
     pub function: Option<&'a FunctionContext>,
     /// The statement text, used to compute the spans of findings and references.
     pub sql: Option<&'a str>,
@@ -170,6 +177,16 @@ pub enum FindingKind {
     InvalidMerge(MergeError),
     /// An `INTO` on a select of a set operation other than the left-most one.
     IntoNotOnFirstSelect,
+    /// An unqualified name in a PL/pgSQL function is both a variable and a column, under
+    /// `#variable_conflict error`, the default. Postgres raises `42702 ambiguous_column`
+    /// ([`plpgsql_post_column_ref`]).
+    ///
+    /// [`plpgsql_post_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1183
+    VariableConflict {
+        name: String,
+        /// The relations with a column of this name.
+        relations: Vec<String>,
+    },
     /// The final statement of a SQL function doesn't return what the function is declared to
     /// return.
     FunctionReturnMismatch {
@@ -303,6 +320,16 @@ pub enum Reference {
         /// The index of the parameter in [`FunctionContext::params`].
         index: usize,
     },
+    /// A variable of the PL/pgSQL function whose body is resolved, by name (`total`) or
+    /// qualified by the label of its block (`outer.total`).
+    Variable {
+        /// The location of the variable reference in the statement.
+        location: i32,
+        /// The span of the whole variable reference, including the label.
+        span: Option<TextRange>,
+        /// The index of the variable in [`PlpgsqlNames::variables`].
+        index: usize,
+    },
     /// A string literal that is coerced to an enum type, like `'happy'` in `mood = 'happy'`, or
     /// to an array of it, like `'{happy,sad}'` in `mood = any('{happy,sad}')`. Only recorded
     /// where the enum type is certain: casts, operators whose other operand is the enum,
@@ -383,6 +410,7 @@ impl Reference {
             | Self::Relation { location, .. }
             | Self::Type { location, .. }
             | Self::Parameter { location, .. }
+            | Self::Variable { location, .. }
             | Self::EnumLiteral { location, .. }
             | Self::Cte { location, .. }
             | Self::Alias { location, .. }
@@ -399,6 +427,7 @@ impl Reference {
             | Self::Relation { span, .. }
             | Self::Type { span, .. }
             | Self::Parameter { span, .. }
+            | Self::Variable { span, .. }
             | Self::EnumLiteral { span, .. }
             | Self::Cte { span, .. }
             | Self::Alias { span, .. }
@@ -437,7 +466,8 @@ pub fn resolve(params: ResolveParams<'_>) -> Resolution {
         params.function,
         params.sql,
     )
-    .collecting(params.collect_references, params.collect_lookups);
+    .collecting(params.collect_references, params.collect_lookups)
+    .reporting_variable_conflicts(resolves_variables(params.stmt));
     let mut output = nodes::resolve_statement(&mut resolver, params.stmt);
     // Only the entries of a relation's columns need spans, and computing them scans the tokens
     // of the statement.
@@ -508,6 +538,22 @@ fn creates_relation(stmt: &NodeEnum) -> bool {
         NodeEnum::SelectStmt(select) => select.into_clause_of_query().is_some(),
         _ => false,
     }
+}
+
+/// Whether PL/pgSQL resolves its variables in `stmt` when it parses it with its hooks, before it
+/// runs. Utility statements such as `CREATE VIEW` are only parsed when they run, without the
+/// hooks ([`transformStmt`]).
+///
+/// [`transformStmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L355
+fn resolves_variables(stmt: &NodeEnum) -> bool {
+    matches!(
+        stmt,
+        NodeEnum::SelectStmt(_)
+            | NodeEnum::InsertStmt(_)
+            | NodeEnum::UpdateStmt(_)
+            | NodeEnum::DeleteStmt(_)
+            | NodeEnum::MergeStmt(_)
+    )
 }
 
 /// Whether the statement kind can be checked against the database with `EXPLAIN`.

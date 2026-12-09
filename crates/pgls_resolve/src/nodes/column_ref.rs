@@ -3,8 +3,9 @@ use pgls_query::protobuf::ColumnRef;
 
 use super::Resolver;
 use crate::{
-    FindingKind, Reference,
+    FindingKind, Reference, VariableConflict,
     lookups::LookupKind,
+    resolver::FunctionName,
     scope::{
         ColumnLookup, Item, find_column, find_column_item, find_item, find_qualified_item,
         has_opaque_items, may_be_output_name,
@@ -36,6 +37,10 @@ pub(super) fn resolve_column_ref(r: &mut Resolver, n: &ColumnRef) {
         [name] => resolve_unqualified_column(r, name, n.location),
         [qualifier, name] => resolve_qualified_column(r, qualifier, name, n.location),
         [schema, relation, name] => {
+            // `label.record.field` in PL/pgSQL.
+            if r.is_plpgsql_qualifier(schema) {
+                return;
+            }
             // `schema.table.column`, if `schema.table` is an unaliased item.
             let item = find_qualified_item(r.levels(), &[*schema, *relation]);
             let reference = column_reference(r, item, name, n.location);
@@ -55,12 +60,44 @@ pub(super) fn resolve_column_ref(r: &mut Resolver, n: &ColumnRef) {
     }
 }
 
+/// In PL/pgSQL, a name that is both a variable and a column resolves as `#variable_conflict`
+/// says ([`plpgsql_pre_column_ref`], [`plpgsql_post_column_ref`]).
+///
+/// [`plpgsql_pre_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1167
+/// [`plpgsql_post_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1183
 fn resolve_unqualified_column(r: &mut Resolver, name: &str, location: i32) {
+    let declared = r.function_name(name);
+    // `use_variable` resolves a variable before looking for columns.
+    if let Some(declared) = declared
+        && r.variable_conflict() == VariableConflict::UseVariable
+    {
+        r.record_function_name(declared, location);
+        return;
+    }
     let lookup = find_column(r.levels(), name);
     record_column_lookup(r, name, location, &lookup);
     match lookup {
         ColumnLookup::Output => {}
         ColumnLookup::Found => {
+            if let Some(declared) = declared
+                && r.variable_conflict() == VariableConflict::Error
+            {
+                // An alias may not be in scope.
+                if declared != FunctionName::Alias && r.reports_variable_conflicts() {
+                    let relations = find_column_item(r.levels(), name)
+                        .and_then(|item| item.name.clone())
+                        .into_iter()
+                        .collect();
+                    r.report(
+                        FindingKind::VariableConflict {
+                            name: name.to_owned(),
+                            relations,
+                        },
+                        location,
+                    );
+                }
+                return;
+            }
             let reference = column_reference(r, find_column_item(r.levels(), name), name, location);
             record(r, reference);
         }
@@ -80,13 +117,13 @@ fn resolve_unqualified_column(r: &mut Resolver, name: &str, location: i32) {
             );
         }
         ColumnLookup::NotFound => {
-            // A whole-row reference to a FROM item, or a parameter of the SQL function.
+            // A whole-row reference to a FROM item, or a parameter or variable of the function.
             let is_item = find_item(r.levels(), name).is_some();
             let opaque = has_opaque_items(r.levels());
-            if let Some(index) = r.function_param_index(name) {
-                // A column of an item with unknown columns would take precedence.
+            if let Some(declared) = declared {
+                // A column of an item with unknown columns would take precedence, or conflict.
                 if !is_item && !opaque {
-                    r.record_parameter(index, location);
+                    r.record_function_name(declared, location);
                 }
                 return;
             }
@@ -105,7 +142,17 @@ fn resolve_unqualified_column(r: &mut Resolver, name: &str, location: i32) {
 }
 
 fn resolve_qualified_column(r: &mut Resolver, qualifier: &str, name: &str, location: i32) {
+    // PL/pgSQL reads `label.variable` and `record.field` too, before or after columns.
+    let plpgsql_qualifier = r.is_plpgsql_qualifier(qualifier);
     if let Some(item) = find_item(r.levels(), qualifier) {
+        // A missing column makes PL/pgSQL look for a variable, and a column that is also one is
+        // ambiguous, unless columns take precedence.
+        if plpgsql_qualifier
+            && (r.variable_conflict() != VariableConflict::UseColumn
+                || item.has_column(name) != Some(true))
+        {
+            return;
+        }
         let reference = column_reference(r, Some(item), name, location);
         let missing = item.has_column(name) == Some(false);
         record(r, reference);
@@ -126,6 +173,22 @@ fn resolve_qualified_column(r: &mut Resolver, qualifier: &str, name: &str, locat
     if find_column(r.levels(), qualifier) != ColumnLookup::NotFound || has_opaque_items(r.levels())
     {
         return;
+    }
+
+    if let Some(scope) = r.plpgsql() {
+        // `label.variable`, also with the function's name as label.
+        if let Some(index) = scope.labelled_variable(qualifier, name) {
+            r.record_variable(index, location);
+            return;
+        }
+        // A field of a record variable, or a label other than the function's name, whose
+        // parameters are looked up below.
+        let function_name = r.function.map(|function| function.function_name.as_str());
+        if (scope.has_label(qualifier) && function_name != Some(qualifier))
+            || scope.lookup(qualifier).is_some()
+        {
+            return;
+        }
     }
 
     if let Some(function) = r.function {
@@ -210,7 +273,7 @@ fn record_column_lookup(r: &mut Resolver, name: &str, location: i32, lookup: &Co
         ColumnLookup::Output => false,
         ColumnLookup::Unknown | ColumnLookup::NotFound => {
             find_item(r.levels(), name).is_none()
-                && r.function_param_index(name).is_none()
+                && r.function_name(name).is_none()
                 && !may_be_output_name(r.levels(), name)
         }
     };

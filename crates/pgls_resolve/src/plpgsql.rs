@@ -1,0 +1,582 @@
+//! The names in scope in the SQL statements and expressions of a PL/pgSQL function: its
+//! variables, the labels of its blocks and loops, and how a name that is both a variable and a
+//! column resolves.
+//!
+//! PL/pgSQL compiles a function into a tree of statements whose SQL is kept as text, and each
+//! piece of SQL sees the names of the blocks it is in, declared before it ([`plpgsql_ns_lookup`]).
+//! Postgres parses the SQL when the statement first runs, with hooks that resolve column
+//! references to variables ([`resolve_column_ref`]).
+//!
+//! [`plpgsql_ns_lookup`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_funcs.c#L130
+//! [`resolve_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1253
+
+use std::sync::Arc;
+
+use pgls_query::protobuf::{
+    CreateFunctionStmt, KeywordKind, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlPromiseType,
+    PLpgSqlResolveOption, PLpgSqlStmt, PLpgSqlTrigtype, PLpgSqlTypeType, PLpgSqlVar, Token,
+    p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
+};
+use pgls_query::{Identifier, NodeEnum, QualifiedName};
+
+use crate::{FunctionContext, FunctionParam};
+
+/// The label of the names of a `DO` block, which Postgres names after
+/// [`plpgsql_compile_inline`].
+///
+/// [`plpgsql_compile_inline`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L841
+const DO_BLOCK_LABEL: &str = "inline_code_block";
+
+/// What a name that is both a variable and a column of the statement resolves to, set by
+/// `#variable_conflict` or the `plpgsql.variable_conflict` setting ([`plpgsql_post_column_ref`]).
+///
+/// [`plpgsql_post_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1183
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VariableConflict {
+    /// Postgres raises `42702 ambiguous_column`.
+    Error,
+    UseVariable,
+    UseColumn,
+}
+
+/// A variable of a PL/pgSQL function, other than a parameter: `FOUND`, `NEW`, `OLD` and the
+/// `TG_` variables of triggers, and those that the body declares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlpgsqlVariable {
+    pub name: String,
+    /// The line of the declaration, counted from the line of the opening `$$`. `0` for the
+    /// variables PL/pgSQL declares itself, like `FOUND`, which are on no line of the body.
+    pub lineno: i32,
+    /// The index of the variable in [`PLpgSqlFunction::datums`].
+    pub dno: usize,
+    /// The variable's type in `pg_catalog`, like `int4` or `_text`, if it is certain. `None` for
+    /// records, `NEW` and `OLD`, the `TG_` variables, `%TYPE` and `%ROWTYPE`, and any type outside
+    /// `pg_catalog`, which libpg_query reads as `record` because it has no catalog.
+    pub type_name: Option<String>,
+}
+
+impl PlpgsqlVariable {
+    /// The variable that `var` declares, with its type if libpg_query knows it with certainty.
+    fn of_var(dno: usize, var: &PLpgSqlVar) -> Self {
+        // A type libpg_query couldn't resolve has no OID, like `users%rowtype` or `x%type`.
+        let type_name = var.datatype.as_ref().and_then(|datatype| {
+            (var.promise() == PLpgSqlPromiseType::PlpgsqlPromiseNone
+                && datatype.typoid != 0
+                && datatype.ttype() == PLpgSqlTypeType::PlpgsqlTtypeScalar
+                && datatype.typtype != "p")
+                .then(|| datatype.typname.clone())
+        });
+        Self {
+            name: var.refname.clone(),
+            lineno: var.lineno,
+            dno,
+            type_name,
+        }
+    }
+}
+
+/// The names that a PL/pgSQL function declares, shared by the scopes of its expressions.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlpgsqlNames {
+    /// The variables of the function besides its parameters, in the order of their declaration.
+    pub variables: Vec<PlpgsqlVariable>,
+    /// The blocks of names: of the function, of each block, loop over a variable it declares,
+    /// exception section, and of the arguments of cursors. Each block's parent comes before it.
+    blocks: Vec<Block>,
+    /// The names that `ALIAS FOR` declarations give to variables, which libpg_query's tree
+    /// doesn't keep. `None` if the body couldn't be scanned, so that any name may be one.
+    aliases: Option<Vec<String>>,
+    pub variable_conflict: VariableConflict,
+    /// Whether the function is a trigger function for `INSERT`, `UPDATE` and `DELETE`.
+    pub dml_trigger: bool,
+}
+
+/// The names of a block, loop or exception section.
+#[derive(Debug, PartialEq, Eq)]
+struct Block {
+    parent: Option<usize>,
+    label: Option<String>,
+    /// Indices into [`PlpgsqlNames::variables`].
+    variables: Vec<usize>,
+}
+
+/// The names in scope at one expression of a PL/pgSQL function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlpgsqlScope {
+    pub names: Arc<PlpgsqlNames>,
+    /// The innermost block of names around the expression.
+    block: usize,
+    /// Only variables with a lower `dno` are declared before the expression: the default value
+    /// of a variable only sees the variables declared before it in its block.
+    declared_before: usize,
+}
+
+/// What a name in a PL/pgSQL expression can mean besides a column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlpgsqlName {
+    /// The variable at this index of [`PlpgsqlNames::variables`].
+    Variable(usize),
+    /// A name that an `ALIAS FOR` declaration may give to any variable.
+    Alias,
+}
+
+impl PlpgsqlScope {
+    /// The blocks around the expression, innermost first.
+    fn blocks(&self) -> impl Iterator<Item = &Block> {
+        let blocks = &self.names.blocks;
+        let mut next = Some(self.block);
+        std::iter::from_fn(move || {
+            let block = blocks.get(next?)?;
+            // Parents come before their children, so the walk ends.
+            debug_assert!(block.parent.is_none_or(|parent| Some(parent) < next));
+            next = block.parent;
+            Some(block)
+        })
+    }
+
+    /// The variable named `name` in `block`, if declared before the expression.
+    fn variable_in(&self, block: &Block, name: &str) -> Option<usize> {
+        block.variables.iter().copied().find(|&index| {
+            self.names.variables.get(index).is_some_and(|variable| {
+                variable.name == name && variable.dno < self.declared_before
+            })
+        })
+    }
+
+    /// What `name` means as an unqualified name: the innermost variable of that name, or else
+    /// an alias. Parameters are in the function's outermost block, so a variable shadows them;
+    /// the caller looks them up when this returns `None`.
+    pub(crate) fn lookup(&self, name: &str) -> Option<PlpgsqlName> {
+        self.blocks()
+            .find_map(|block| self.variable_in(block, name))
+            .map(PlpgsqlName::Variable)
+            .or_else(|| self.may_be_alias(name).then_some(PlpgsqlName::Alias))
+    }
+
+    /// The variable `name` of the block labelled `label`, as in `label.name`. `None` if no
+    /// enclosing block has the label, or it has no such variable.
+    pub(crate) fn labelled_variable(&self, label: &str, name: &str) -> Option<usize> {
+        let block = self
+            .blocks()
+            .find(|block| block.label.as_deref() == Some(label))?;
+        self.variable_in(block, name)
+    }
+
+    /// Whether an enclosing block or loop has the label `label`.
+    pub(crate) fn has_label(&self, label: &str) -> bool {
+        self.blocks()
+            .any(|block| block.label.as_deref() == Some(label))
+    }
+
+    fn may_be_alias(&self, name: &str) -> bool {
+        self.names
+            .aliases
+            .as_ref()
+            .is_none_or(|aliases| aliases.iter().any(|alias| alias == name))
+    }
+
+    pub(crate) fn variable(&self, index: usize) -> Option<&PlpgsqlVariable> {
+        self.names.variables.get(index)
+    }
+}
+
+impl FunctionContext {
+    /// The PL/pgSQL function `function`, compiled from `stmt` (its `CREATE FUNCTION`,
+    /// `CREATE PROCEDURE` or `DO`), with the names in scope at each of its expressions: one
+    /// context per expression of [`PLpgSqlFunction::expressions`], in that order. `None` if `stmt`
+    /// is none of these or a parameter can't be read.
+    ///
+    /// Every parameter is in scope, `OUT` and `TABLE` ones too, by name and as `$n`, counted over
+    /// all of them ([`plpgsql_compile_callback`]). So are the variables of the enclosing blocks
+    /// declared before the expression, the variable of an enclosing integer or cursor `FOR`
+    /// loop, `SQLSTATE` and `SQLERRM` in exception handlers, and the arguments of a cursor in its
+    /// query.
+    ///
+    /// Cost: one walk over the statements, and a scan of the body for `ALIAS FOR`; the contexts
+    /// share the names, so each costs a copy of the parameters.
+    ///
+    /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L262
+    pub fn plpgsql<'f>(
+        stmt: &NodeEnum,
+        function: &'f PLpgSqlFunction,
+    ) -> Option<Vec<(&'f PLpgSqlExpr, FunctionContext)>> {
+        let (function_name, params) = match stmt {
+            NodeEnum::CreateFunctionStmt(n) => {
+                let params = n
+                    .parameters
+                    .iter()
+                    .map(|param| match &param.node {
+                        Some(NodeEnum::FunctionParameter(param)) => FunctionParam::of(param),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                (Self::name_of(n)?, params)
+            }
+            NodeEnum::DoStmt(_) => (DO_BLOCK_LABEL.to_owned(), Vec::new()),
+            _ => return None,
+        };
+        let (names, scopes) =
+            PlpgsqlNamesBuilder::build(function, &function_name, params.len(), stmt.string_body());
+        let names = Arc::new(names);
+        Some(
+            scopes
+                .into_iter()
+                .map(|(expr, block, declared_before)| {
+                    let context = FunctionContext {
+                        function_name: function_name.clone(),
+                        params: params.clone(),
+                        plpgsql: Some(PlpgsqlScope {
+                            names: names.clone(),
+                            block,
+                            declared_before,
+                        }),
+                    };
+                    (expr, context)
+                })
+                .collect(),
+        )
+    }
+
+    fn name_of(n: &CreateFunctionStmt) -> Option<String> {
+        Some(QualifiedName::of(&n.funcname)?.name.to_owned())
+    }
+}
+
+/// Builds the [`PlpgsqlNames`] of a function and the scope of each of its expressions.
+struct PlpgsqlNamesBuilder<'f> {
+    function: &'f PLpgSqlFunction,
+    variables: Vec<PlpgsqlVariable>,
+    /// The index in `variables` of each datum that is a variable.
+    variable_of_dno: Vec<Option<usize>>,
+    blocks: Vec<Block>,
+    /// The block whose declarations declare each datum.
+    block_of_dno: Vec<Option<usize>>,
+}
+
+/// An expression, the innermost block of names around it, and the `dno` below which variables
+/// are declared before it.
+type ExprScope<'f> = (&'f PLpgSqlExpr, usize, usize);
+
+impl<'f> PlpgsqlNamesBuilder<'f> {
+    /// `label` is the label of the function's own names, its name. `params` is the number of
+    /// parameters, which are the first datums.
+    fn build(
+        function: &'f PLpgSqlFunction,
+        label: &str,
+        params: usize,
+        body: Option<&str>,
+    ) -> (PlpgsqlNames, Vec<ExprScope<'f>>) {
+        let mut variables = Vec::new();
+        let mut variable_of_dno = Vec::with_capacity(function.datums.len());
+        for (dno, datum) in function.datums.iter().enumerate() {
+            let variable = match &datum.node {
+                // Parameters are `FunctionContext::params`.
+                _ if dno < params => None,
+                Some(Datum::Var(var)) => Some(PlpgsqlVariable::of_var(dno, var)),
+                Some(Datum::Rec(rec)) => Some(PlpgsqlVariable {
+                    name: rec.refname.clone(),
+                    lineno: rec.lineno,
+                    dno,
+                    type_name: None,
+                }),
+                // Rows are the targets of `INTO` lists, of `OUT` parameters and the arguments
+                // of cursors, never in scope by name. Fields are reached through their record.
+                Some(Datum::Row(_) | Datum::Recfield(_)) | None => None,
+            };
+            variable_of_dno.push(variable.map(|variable| {
+                variables.push(variable);
+                variables.len() - 1
+            }));
+        }
+        let mut builder = Self {
+            function,
+            variables,
+            variable_of_dno,
+            blocks: Vec::new(),
+            block_of_dno: vec![None; function.datums.len()],
+        };
+        let scopes = builder.walk(label);
+        let names = PlpgsqlNames {
+            variables: builder.variables,
+            blocks: builder.blocks,
+            aliases: body.and_then(Self::aliases),
+            dml_trigger: function.fn_is_trigger() == PLpgSqlTrigtype::PlpgsqlDmlTrigger,
+            variable_conflict: match function.resolve_option() {
+                PLpgSqlResolveOption::PlpgsqlResolveVariable => VariableConflict::UseVariable,
+                PLpgSqlResolveOption::PlpgsqlResolveColumn => VariableConflict::UseColumn,
+                PLpgSqlResolveOption::PlpgsqlResolveError
+                | PLpgSqlResolveOption::PlpgsqlResolveOptionUndefined => VariableConflict::Error,
+            },
+        };
+        (names, scopes)
+    }
+
+    /// Adds a block of names with these datums, and returns its index.
+    fn push_block(
+        &mut self,
+        parent: Option<usize>,
+        label: &str,
+        dnos: impl IntoIterator<Item = usize>,
+    ) -> usize {
+        let index = self.blocks.len();
+        let variables = dnos
+            .into_iter()
+            .filter_map(|dno| {
+                if let Some(block) = self.block_of_dno.get_mut(dno) {
+                    *block = Some(index);
+                }
+                self.variable_of_dno.get(dno).copied().flatten()
+            })
+            .collect();
+        self.blocks.push(Block {
+            parent,
+            label: (!label.is_empty()).then(|| label.to_owned()),
+            variables,
+        });
+        index
+    }
+
+    fn dno(varno: i32) -> Option<usize> {
+        usize::try_from(varno).ok()
+    }
+
+    /// The datums of the arguments of each cursor variable, by the cursor's `dno`.
+    fn cursor_arguments(&self) -> Vec<(usize, Vec<usize>)> {
+        self.function
+            .datums
+            .iter()
+            .enumerate()
+            .filter_map(|(dno, datum)| {
+                let Some(Datum::Var(var)) = &datum.node else {
+                    return None;
+                };
+                var.cursor_explicit_expr.as_ref()?;
+                let row = self
+                    .function
+                    .datums
+                    .get(Self::dno(var.cursor_explicit_argrow)?)?;
+                let Some(Datum::Row(row)) = &row.node else {
+                    return None;
+                };
+                let arguments = row
+                    .fields
+                    .iter()
+                    .filter_map(|field| Self::dno(field.varno))
+                    .collect();
+                Some((dno, arguments))
+            })
+            .collect()
+    }
+
+    /// Walks the statements in the order of [`PLpgSQLFunction::statements`], and returns the
+    /// expressions in the order of [`PLpgSQLFunction::expressions`] with their scopes.
+    fn walk(&mut self, label: &str) -> Vec<ExprScope<'f>> {
+        let function = self.function;
+        // The function's own names: `FOUND`, and `NEW`, `OLD` and the `TG_` variables of
+        // triggers ([`plpgsql_compile_callback`]). Its parameters are looked up after them.
+        let mut own = vec![function.found_varno];
+        if function.fn_is_trigger() == PLpgSqlTrigtype::PlpgsqlDmlTrigger {
+            own.extend([function.new_varno, function.old_varno]);
+        }
+        let promises = function
+            .datums
+            .iter()
+            .enumerate()
+            .filter_map(|(dno, datum)| match &datum.node {
+                Some(Datum::Var(var))
+                    if var.promise() != PLpgSqlPromiseType::PlpgsqlPromiseNone
+                        && var.promise() != PLpgSqlPromiseType::PlpgsqlPromiseTypeUndefined =>
+                {
+                    i32::try_from(dno).ok()
+                }
+                _ => None,
+            });
+        own.extend(promises);
+        let root = self.push_block(None, label, own.into_iter().filter_map(Self::dno));
+
+        // Cursor arguments are declared in the block of the cursor, but only its query sees
+        // them.
+        let cursors = self.cursor_arguments();
+        let arguments: Vec<usize> = cursors
+            .iter()
+            .flat_map(|(_, arguments)| arguments.iter().copied())
+            .collect();
+
+        let mut statements = Vec::new();
+        let mut stack: Vec<(&'f PLpgSqlStmt, usize)> = Vec::new();
+        if let Some(action) = &function.action {
+            let (body, handlers) = self.push_block_of(root, action, &arguments);
+            self.push_children(
+                &mut stack,
+                action.body.iter(),
+                body,
+                action.exceptions.iter().flat_map(|block| &block.exc_list),
+                handlers,
+            );
+        }
+        while let Some((stmt, block)) = stack.pop() {
+            // A `CASE` with an expression compares it as the variable `__Case__Variable_<n>__`
+            // in its `WHEN` expressions ([`make_case`]).
+            //
+            // [`make_case`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L4041
+            let expr_block = match &stmt.node {
+                Some(Stmt::StmtCase(n)) if n.t_expr.is_some() => {
+                    self.push_block(Some(block), "", Self::dno(n.t_varno))
+                }
+                _ => block,
+            };
+            statements.extend(
+                stmt.expressions()
+                    .into_iter()
+                    .map(|expr| (expr, expr_block, usize::MAX)),
+            );
+            match &stmt.node {
+                Some(Stmt::StmtBlock(n)) => {
+                    let (body, handlers) = self.push_block_of(block, n, &arguments);
+                    self.push_children(
+                        &mut stack,
+                        n.body.iter(),
+                        body,
+                        n.exceptions.iter().flat_map(|block| &block.exc_list),
+                        handlers,
+                    );
+                }
+                // The loop variable of an integer or cursor `FOR` is declared by the loop.
+                Some(Stmt::StmtFori(n)) => {
+                    let loop_ = self.push_block(Some(block), &n.label, Self::dno(n.var_dno));
+                    self.push_children(&mut stack, n.body.iter(), loop_, [].iter(), loop_);
+                }
+                Some(Stmt::StmtForc(n)) => {
+                    let loop_ = self.push_block(Some(block), &n.label, Self::dno(n.var_dno));
+                    self.push_children(&mut stack, n.body.iter(), loop_, [].iter(), loop_);
+                }
+                Some(
+                    Stmt::StmtLoop(_)
+                    | Stmt::StmtWhile(_)
+                    | Stmt::StmtFors(_)
+                    | Stmt::StmtForeachA(_)
+                    | Stmt::StmtDynfors(_),
+                ) => {
+                    let loop_ = self.push_block(Some(block), stmt.label().unwrap_or_default(), []);
+                    let children = stmt.children();
+                    stack.extend(children.into_iter().rev().map(|child| (child, loop_)));
+                }
+                _ => {
+                    let children = stmt.children();
+                    stack.extend(children.into_iter().rev().map(|child| (child, block)));
+                }
+            }
+        }
+
+        // The defaults and cursor queries of variables, in the block that declares them.
+        let mut scopes = Vec::new();
+        for (dno, datum) in function.datums.iter().enumerate() {
+            let block = self
+                .block_of_dno
+                .get(dno)
+                .copied()
+                .flatten()
+                .unwrap_or(root);
+            let mut exprs = datum.expressions();
+            let cursor_query = match &datum.node {
+                Some(Datum::Var(var)) => var.cursor_explicit_expr.as_ref(),
+                _ => None,
+            };
+            if let Some(query) = cursor_query {
+                exprs.retain(|expr| !std::ptr::eq(*expr, query));
+            }
+            scopes.extend(exprs.into_iter().map(|expr| (expr, block, dno)));
+            if let Some(query) = cursor_query {
+                let label = match &datum.node {
+                    Some(Datum::Var(var)) => var.refname.as_str(),
+                    _ => "",
+                };
+                let arguments = cursors
+                    .iter()
+                    .find(|(cursor, _)| *cursor == dno)
+                    .map(|(_, arguments)| arguments.clone())
+                    .unwrap_or_default();
+                let cursor = self.push_block(Some(block), label, arguments);
+                scopes.push((query, cursor, dno));
+            }
+        }
+        // Statement expressions after those of the datums, like `PLpgSQLFunction::expressions`.
+        scopes.extend(statements);
+        scopes
+    }
+
+    /// Adds the block of names of `n` under `parent`, and that of its exception section, which
+    /// also has `SQLSTATE` and `SQLERRM`. Returns both.
+    fn push_block_of(
+        &mut self,
+        parent: usize,
+        n: &pgls_query::protobuf::PLpgSqlStmtBlock,
+        cursor_arguments: &[usize],
+    ) -> (usize, usize) {
+        let declared = n
+            .initvarnos
+            .iter()
+            .filter_map(|&dno| Self::dno(dno))
+            .filter(|dno| !cursor_arguments.contains(dno));
+        let body = self.push_block(Some(parent), &n.label, declared);
+        let handlers = match &n.exceptions {
+            Some(exceptions) => self.push_block(
+                Some(body),
+                "",
+                [exceptions.sqlstate_varno, exceptions.sqlerrm_varno]
+                    .into_iter()
+                    .filter_map(Self::dno),
+            ),
+            None => body,
+        };
+        (body, handlers)
+    }
+
+    /// Pushes the statements of a body and of its exception handlers onto the walk's stack, so
+    /// that they are popped in source order.
+    fn push_children(
+        &self,
+        stack: &mut Vec<(&'f PLpgSqlStmt, usize)>,
+        body: impl DoubleEndedIterator<Item = &'f PLpgSqlStmt>,
+        body_block: usize,
+        handlers: impl DoubleEndedIterator<Item = &'f pgls_query::protobuf::PLpgSqlException>,
+        handler_block: usize,
+    ) {
+        stack.extend(
+            handlers
+                .flat_map(|handler| &handler.action)
+                .rev()
+                .map(|stmt| (stmt, handler_block)),
+        );
+        stack.extend(body.rev().map(|stmt| (stmt, body_block)));
+    }
+
+    /// The names that `name ALIAS FOR ...` declarations in `body` declare. PL/pgSQL reads its
+    /// body with Postgres' scanner, so the declarations are these three tokens in a row
+    /// ([`decl_aliasitem`]). `None` if `body` doesn't scan.
+    ///
+    /// [`decl_aliasitem`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L618
+    fn aliases(body: &str) -> Option<Vec<String>> {
+        let tokens = pgls_query::scan(body).ok()?.tokens;
+        Some(
+            tokens
+                .windows(3)
+                .filter_map(|window| match window {
+                    // `ALIAS` is a keyword of PL/pgSQL, not of SQL.
+                    [name, alias, for_]
+                        if alias.token() == Token::Ident
+                            && alias
+                                .text(body)
+                                .is_some_and(|text| text.eq_ignore_ascii_case("alias"))
+                            && for_.token() == Token::For
+                            && (name.token() == Token::Ident
+                                || name.keyword_kind() != KeywordKind::NoKeyword) =>
+                    {
+                        Some(Identifier::new(name.text(body)?).name())
+                    }
+                    _ => None,
+                })
+                .collect(),
+        )
+    }
+}

@@ -113,10 +113,11 @@ fn may_be_field_access(r: &mut Resolver, n: &FuncCall) -> bool {
             .as_ref()
             .map(NameParts::as_slice)
         {
-            // A whole row, a function parameter, or a column that may be composite.
+            // A whole row, a parameter or variable of the function, or a column that may be
+            // composite.
             Some([name]) => {
                 find_item(r.levels(), name).is_some()
-                    || r.function_param(name).is_some()
+                    || r.function_name(name).is_some()
                     || may_be_composite(r, find_column_type(r.levels(), name))
             }
             Some([table, name]) => may_be_composite(
