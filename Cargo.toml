@@ -57,14 +57,13 @@ serde_json          = "1.0.114"
 similar             = "2.6.0"
 slotmap             = "1.0.7"
 strum               = { version = "0.27.1", features = ["derive"] }
-# this will use tokio if available, otherwise async-std
 camino                   = "1.1.9"
 convert_case             = "0.6.0"
 dir-test                 = "0.4.1"
 prost                    = "0.13.5"
 prost-reflect            = "0.15.3"
 protox                   = "0.8.0"
-sqlx                     = { version = "0.9.1", features = ["runtime-tokio", "runtime-async-std", "tls-rustls-ring", "postgres", "json"] }
+sqlx                     = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls-ring", "postgres", "json"] }
 syn                      = { version = "2.0.106", features = ["full"] }
 termcolor                = "1.4.1"
 thiserror                = "1.0.31"

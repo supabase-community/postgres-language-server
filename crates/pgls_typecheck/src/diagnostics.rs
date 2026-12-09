@@ -137,7 +137,7 @@ pub(crate) fn create_type_error(
     };
 
     TypecheckDiagnostic {
-        message: pg_err.to_string().into(),
+        message: pg_err.message().to_string().into(),
         severity,
         span: range,
         advices: TypecheckAdvices {
