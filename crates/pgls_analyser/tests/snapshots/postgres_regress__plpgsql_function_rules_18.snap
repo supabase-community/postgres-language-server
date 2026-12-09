@@ -18,6 +18,11 @@ plpgsql.sql:2932 noRefcursorName: c := 'c'
 plpgsql.sql:2933 noRefcursorName: c2 := 'c2'
 plpgsql.sql:2948 noRefcursorName: c2 := 'special_name'
 plpgsql.sql:2989 noRefcursorName: 'fooled_ya'
+plpgsql.sql:3347 noReraiseOutsideHandler: raise;
+plpgsql.sql:3410 noStackedDiagnosticsOutsideHandler: get stacked diagnostics
+        _message = message_text,
+        _detail = pg_exception_detail,
+        _hint = pg_exception_hint;
 polymorphism.sql:981 preferAssignment: select dfunc(a=>-- comment
       1) into r;
 stats.sql:855 preferAssignment: SELECT (pg_stat_get_tuples_hot_updated('brin_hot'::regclass::oid) > 0) INTO updated;

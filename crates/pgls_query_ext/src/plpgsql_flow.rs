@@ -1,5 +1,6 @@
 //! Where control can go in a PL/pgSQL function: which statements it can reach, which statements
-//! it can continue after, and whether it can reach the end of the body.
+//! it can continue after, whether it can reach the end of the body, and which statements run in
+//! an exception handler.
 //!
 //! The analysis only claims that control can't get somewhere when no path leads there, whatever
 //! the values of the conditions: an `IF` continues if any of its branches does, a `WHILE` or `FOR`
@@ -53,6 +54,12 @@ pub struct StatementFlow {
     /// The statement before it in the same list of statements, like the body of a loop, as an
     /// index into [`PlpgsqlFlow::statements`]. `None` for the first statement of a list.
     pub previous: Option<usize>,
+    /// Whether the statement is in the statements of an exception handler, at any depth: where
+    /// the error being handled is known to `RAISE` without parameters and to
+    /// `GET STACKED DIAGNOSTICS` ([`exec_stmt_block`] sets `cur_error` while a handler runs).
+    ///
+    /// [`exec_stmt_block`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L1919
+    pub in_handler: bool,
 }
 
 /// A compound statement whose lists of statements the walk of [`PlpgsqlFlow::of`] is in.
@@ -76,6 +83,11 @@ struct Frame<'f> {
     live: bool,
     /// Whether control can reach the compound statement from the start of the function.
     reachable: bool,
+    /// Whether the compound statement is in an exception handler, see
+    /// [`StatementFlow::in_handler`].
+    in_handler: bool,
+    /// Whether the lists after the first are exception handlers: those of a block.
+    has_handlers: bool,
     /// Whether control continues after the statement: from the end of a list or by an `EXIT`.
     continues: bool,
 }
@@ -89,7 +101,10 @@ impl<'f> Frame<'f> {
         let lists = std::iter::once(block.body.as_slice())
             .chain(handlers.map(|handler| handler.action.as_slice()))
             .collect();
-        Self::new(index, &block.label, false, true, lists, reachable)
+        Self {
+            has_handlers: true,
+            ..Self::new(index, &block.label, false, true, lists, reachable)
+        }
     }
 
     fn new(
@@ -111,8 +126,15 @@ impl<'f> Frame<'f> {
             previous: None,
             live: true,
             reachable,
+            in_handler: false,
+            has_handlers: false,
             continues: false,
         }
+    }
+
+    /// Whether the statements of the current list are in an exception handler.
+    fn list_in_handler(&self) -> bool {
+        self.in_handler || (self.has_handlers && self.list > 0)
     }
 
     /// The frame of the compound statement `stmt`, `None` if it has no statements nested in it.
@@ -210,13 +232,18 @@ impl PlpgsqlFlow {
             frame.position += 1;
             let index = statements.len();
             let reachable = frame.reachable && frame.live;
+            let in_handler = frame.list_in_handler();
             statements.push(StatementFlow {
                 reachable,
                 continues: true,
                 previous: frame.previous.replace(index),
+                in_handler,
             });
             if let Some(nested) = Frame::of(index, stmt, reachable) {
-                stack.push(nested);
+                stack.push(Frame {
+                    in_handler,
+                    ..nested
+                });
                 continue;
             }
             let continues = match &stmt.node {
@@ -265,8 +292,8 @@ impl PlpgsqlFlow {
         stack.len() - target
     }
 
-    /// The flow of `function` when it can't be followed: every statement may be reached and
-    /// continued after.
+    /// The flow of `function` when it can't be followed: every statement may be reached,
+    /// continued after and be in an exception handler.
     fn unknown(function: &PLpgSqlFunction) -> Self {
         let statements = function
             .statements()
@@ -274,6 +301,7 @@ impl PlpgsqlFlow {
                 reachable: true,
                 continues: true,
                 previous: None,
+                in_handler: true,
             })
             .collect();
         Self {
@@ -403,6 +431,51 @@ mod tests {
         // `INSERT` may raise `unique_violation`.
         let body = "begin\n begin\n  insert into t values (a);\n  raise division_by_zero;\n exception when unique_violation then\n  null;\n end;\n return 0;\nend";
         assert_eq!(unreachable(body), (vec![], false));
+    }
+
+    #[test]
+    fn statements_of_exception_handlers_are_in_a_handler() {
+        let (flow, lines) = flow_of(
+            "create function f() returns void language plpgsql as $$begin
+ raise notice 'a';
+ begin
+  raise notice 'b';
+ exception when others then
+  if true then
+   raise;
+  end if;
+ end;
+ raise notice 'c';
+exception when others then
+ begin
+  raise;
+ exception when others then
+  raise;
+ end;
+end
+$$",
+        );
+        let in_handler: Vec<(i32, bool)> = lines
+            .into_iter()
+            .zip(&flow.statements)
+            .filter(|(lineno, _)| *lineno > 0)
+            .map(|(lineno, flow)| (lineno, flow.in_handler))
+            .collect();
+        assert_eq!(
+            in_handler,
+            [
+                (1, false),
+                (2, false),
+                (3, false),
+                (4, false),
+                (6, true),
+                (7, true),
+                (10, false),
+                (12, true),
+                (13, true),
+                (15, true),
+            ]
+        );
     }
 
     #[test]

@@ -142,6 +142,14 @@ impl PlPgSqlCheckIssue {
         match message {
             // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1567
             "unreachable code" => Some(category!("lint/noUnreachableCode")),
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1189
+            "RAISE without parameters cannot be used outside an exception handler" => {
+                Some(category!("lint/noReraiseOutsideHandler"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1303
+            "GET STACKED DIAGNOSTICS cannot be used outside an exception handler" => {
+                Some(category!("lint/noStackedDiagnosticsOutsideHandler"))
+            }
             // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L762
             "the expression has a label" => Some(category!("lint/noLabeledExpression")),
             // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L1168

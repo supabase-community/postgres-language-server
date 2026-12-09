@@ -27,6 +27,8 @@ Code that fails at runtime for reasons other than names or types.
 | [noLabeledExpression](./rules/no-labeled-expression.md) ✅ | An expression of a PL/pgSQL function or `DO` block that ends in a word Postgres reads as a label. | [plpgsql_check/expression-label](https://github.com/okbob/plpgsql_check) |
 | [noMultiColumnExpression](./rules/no-multi-column-expression.md) ✅ | An expression of a PL/pgSQL function or `DO` block that returns several columns, like `x := 1, 2`. | [plpgsql_check/expr-column-count](https://github.com/okbob/plpgsql_check) |
 | [noQueryInExpression](./rules/no-query-in-expression.md) | An expression of a PL/pgSQL function or `DO` block that is a query, like `x := a from t`. | [plpgsql_check/impure-expression](https://github.com/okbob/plpgsql_check) |
+| [noReraiseOutsideHandler](./rules/no-reraise-outside-handler.md) ✅ | `RAISE` without parameters outside an exception handler. | [plpgsql_check/raise-outside-handler](https://github.com/okbob/plpgsql_check) |
+| [noStackedDiagnosticsOutsideHandler](./rules/no-stacked-diagnostics-outside-handler.md) ✅ | `GET STACKED DIAGNOSTICS` outside an exception handler. | [plpgsql_check/getdiag-outside-handler](https://github.com/okbob/plpgsql_check) |
 | [noUnreachableCode](./rules/no-unreachable-code.md) ✅ | Statements that control can never reach in a PL/pgSQL function or `DO` block. | [plpgsql_check/unreachable-code](https://github.com/okbob/plpgsql_check) |
 | [transactionNesting](./rules/transaction-nesting.md) | Detects problematic transaction nesting that could lead to unexpected behavior. | [squawk/transaction-nesting](https://squawkhq.com/docs/transaction-nesting) |
 

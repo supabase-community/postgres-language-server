@@ -155,6 +155,8 @@ export type Category =
   | "lint/noMultiColumnExpression"
   | "lint/noQueryInExpression"
   | "lint/noRefcursorName"
+  | "lint/noReraiseOutsideHandler"
+  | "lint/noStackedDiagnosticsOutsideHandler"
   | "lint/noUnreachableCode"
   | "lint/operatorTypeMismatch"
   | "lint/preferAssignment"
@@ -1491,6 +1493,14 @@ export interface LinterRules {
    * A cursor name given as a string in a PL/pgSQL function or DO block, like curs := 'mycursor'.
    */
   noRefcursorName?: RuleConfiguration_for_Null;
+  /**
+   * RAISE without parameters outside an exception handler.
+   */
+  noReraiseOutsideHandler?: RuleConfiguration_for_Null;
+  /**
+   * GET STACKED DIAGNOSTICS outside an exception handler.
+   */
+  noStackedDiagnosticsOutsideHandler?: RuleConfiguration_for_Null;
   /**
    * Statements that control can never reach in a PL/pgSQL function or DO block.
    */

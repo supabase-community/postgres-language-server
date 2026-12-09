@@ -447,6 +447,8 @@ fn truncate(sql: &str, max: usize) -> String {
 /// like unreachable code.
 const PLPGSQL_FUNCTION_RULES: &[RuleFilter<'static>] = &[
     RuleFilter::Rule("correctness", "noUnreachableCode"),
+    RuleFilter::Rule("correctness", "noReraiseOutsideHandler"),
+    RuleFilter::Rule("correctness", "noStackedDiagnosticsOutsideHandler"),
     RuleFilter::Rule("correctness", "noLabeledExpression"),
     RuleFilter::Rule("correctness", "noQueryInExpression"),
     RuleFilter::Rule("correctness", "noMultiColumnExpression"),

@@ -118,6 +118,8 @@ pub type NoQueryInExpression =
     <lint::correctness::no_query_in_expression::NoQueryInExpression as crate::LinterRule>::Options;
 pub type NoRefcursorName =
     <lint::style::no_refcursor_name::NoRefcursorName as crate::LinterRule>::Options;
+pub type NoReraiseOutsideHandler = < lint :: correctness :: no_reraise_outside_handler :: NoReraiseOutsideHandler as crate :: LinterRule > :: Options ;
+pub type NoStackedDiagnosticsOutsideHandler = < lint :: correctness :: no_stacked_diagnostics_outside_handler :: NoStackedDiagnosticsOutsideHandler as crate :: LinterRule > :: Options ;
 pub type NoUnreachableCode =
     <lint::correctness::no_unreachable_code::NoUnreachableCode as crate::LinterRule>::Options;
 pub type OperatorTypeMismatch =

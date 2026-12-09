@@ -89,6 +89,8 @@ define_categories! {
     "lint/noMultiColumnExpression": "https://pg-language-server.com/latest/reference/rules/no-multi-column-expression/",
     "lint/noQueryInExpression": "https://pg-language-server.com/latest/reference/rules/no-query-in-expression/",
     "lint/noRefcursorName": "https://pg-language-server.com/latest/reference/rules/no-refcursor-name/",
+    "lint/noReraiseOutsideHandler": "https://pg-language-server.com/latest/reference/rules/no-reraise-outside-handler/",
+    "lint/noStackedDiagnosticsOutsideHandler": "https://pg-language-server.com/latest/reference/rules/no-stacked-diagnostics-outside-handler/",
     "lint/noUnreachableCode": "https://pg-language-server.com/latest/reference/rules/no-unreachable-code/",
     "lint/operatorTypeMismatch": "https://pg-language-server.com/latest/reference/rules/operator-type-mismatch/",
     "lint/preferAssignment": "https://pg-language-server.com/latest/reference/rules/prefer-assignment/",
