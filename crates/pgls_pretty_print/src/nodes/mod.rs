@@ -307,7 +307,9 @@ use alter_seq_stmt::emit_alter_seq_stmt;
 use alter_stats_stmt::emit_alter_stats_stmt;
 use alter_subscription_stmt::emit_alter_subscription_stmt;
 use alter_system_stmt::emit_alter_system_stmt;
-use alter_table_cmd::{emit_alter_table_cmd, emit_alter_table_cmd_of};
+use alter_table_cmd::{
+    emit_alter_table_cmd, emit_alter_table_cmd_of, emit_comments_before_alter_table_cmd,
+};
 use alter_table_move_all_stmt::emit_alter_table_move_all_stmt;
 use alter_table_space_options_stmt::emit_alter_table_space_options_stmt;
 use alter_table_stmt::emit_alter_table_stmt;
