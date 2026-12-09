@@ -1,10 +1,8 @@
-use std::sync::Arc;
-
 use sqlx::{Executor, PgPool};
 
 use super::{ColumnSource, FunctionContext, FunctionParam, Reference, ResolveParams, resolve};
 use pgls_catalog::{
-    Catalog, CatalogBase, Snapshot,
+    Catalog, Snapshot,
     typing::{Type, format_type},
 };
 
@@ -37,7 +35,7 @@ async fn catalog(test_db: &PgPool) -> (Catalog, Vec<String>) {
     test_db.execute(SETUP).await.expect("valid setup");
     let snapshot = Snapshot::load(test_db).await.expect("snapshot");
     let search_path = snapshot.expand_search_path(&["public".to_owned()]);
-    let catalog = Catalog::new(Some(Arc::new(CatalogBase::new(Arc::new(snapshot)))));
+    let catalog = Catalog::from_snapshot(snapshot);
     (catalog, search_path)
 }
 
@@ -531,8 +529,26 @@ async fn cte_and_alias_references(test_db: PgPool) {
         names("delete from users /* gone */ u where u.id = 1"),
         ["u => alias u"]
     );
+    // A `U&"..."` alias with the escape character of its UESCAPE clause.
+    assert_eq!(
+        names(r#"select 1 from users U&"!0055" /* c */ UESCAPE '!'"#),
+        [r#"U&"!0055" => alias U"#]
+    );
     // Without collecting references, nothing is recorded.
     assert_eq!(names("select 1 from users"), [""; 0]);
+}
+
+#[pgls_test_utils::db_test]
+async fn schema_references(test_db: PgPool) {
+    let (catalog, search_path) = catalog(&test_db).await;
+    assert_eq!(
+        references(
+            &catalog,
+            &search_path,
+            r#"grant usage on schema U&"!0070ublic" UESCAPE '!' to public"#
+        ),
+        [r#"U&"!0070ublic" => schema public"#]
+    );
 }
 
 #[pgls_test_utils::db_test]
@@ -542,7 +558,7 @@ async fn returning_old_and_new_references(test_db: PgPool) {
     // `old` and `new` exist since Postgres 18, and the test database can be older.
     snapshot.version.version_num = Some(180000);
     let search_path = snapshot.expand_search_path(&["public".to_owned()]);
-    let catalog = Catalog::new(Some(Arc::new(CatalogBase::new(Arc::new(snapshot)))));
+    let catalog = Catalog::from_snapshot(snapshot);
 
     assert_eq!(
         references(

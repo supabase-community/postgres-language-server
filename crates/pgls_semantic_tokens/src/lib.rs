@@ -7,13 +7,10 @@
 //! match no object or several, and constructs the resolver doesn't model, get no token and keep
 //! the highlighting of the editor's grammar.
 
-// Semantic tokens read the client's SQL and the database's catalog, so a panic on unexpected
-// input takes down the server for every connected editor.
-#![warn(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
-
-use pgls_catalog::{CatalogView, identifier_name};
-use pgls_query::NodeEnum;
+use pgls_catalog::{Catalog, Schema};
+use pgls_line_index::{LineBreak, Lines};
 use pgls_query::protobuf::{KeywordKind, ScanToken, Token};
+use pgls_query::{Identifier, NodeEnum};
 use pgls_resolve::{ColumnSource, FunctionContext, Reference, ResolveParams, resolve};
 use pgls_text_size::{TextRange, TextSize};
 
@@ -21,7 +18,7 @@ pub struct SemanticTokensParams<'a> {
     pub stmt: &'a NodeEnum,
     /// The statement text. The AST's locations point into it.
     pub sql: &'a str,
-    pub catalog: &'a dyn CatalogView,
+    pub catalog: &'a Catalog,
     /// The explicit search path of the session.
     pub search_path: &'a [String],
     /// Set when the statement is the body of a SQL function.
@@ -92,7 +89,7 @@ pub fn semantic_tokens_of_references(references: &[Reference], sql: &str) -> Vec
                 tokens.push(SemanticToken {
                     range: *span,
                     kind: SemanticTokenKind::EnumMember,
-                    default_library: is_builtin_schema(&type_info.schema),
+                    default_library: Schema::is_builtin(&type_info.schema),
                 });
             }
             continue;
@@ -105,7 +102,7 @@ pub fn semantic_tokens_of_references(references: &[Reference], sql: &str) -> Vec
                 tokens.push(SemanticToken {
                     range: *range,
                     kind,
-                    default_library: schema.is_some_and(is_builtin_schema),
+                    default_library: schema.is_some_and(Schema::is_builtin),
                 });
             }
         };
@@ -147,10 +144,10 @@ pub fn semantic_tokens_of_references(references: &[Reference], sql: &str) -> Vec
                     .get(next..)
                     .unwrap_or_default()
                     .iter()
-                    .take_while(|token| token_range(token).is_some_and(|range| range.end() <= end))
+                    .take_while(|token| token.range().is_some_and(|range| range.end() <= end))
                 {
                     if token.keyword_kind() != KeywordKind::NoKeyword {
-                        push(token_range(token).as_ref(), SemanticTokenKind::Type, schema);
+                        push(token.range().as_ref(), SemanticTokenKind::Type, schema);
                     }
                 }
             }
@@ -169,7 +166,7 @@ pub fn semantic_tokens_of_references(references: &[Reference], sql: &str) -> Vec
                     // `table.column` or `cte.column`, and otherwise `alias.column`: the qualifier
                     // is the name of the FROM item the column comes from.
                     [qualifier, _] => {
-                        let qualifier_name = identifier_name(&sql[*qualifier]);
+                        let qualifier_name = Identifier::new(&sql[*qualifier]).name();
                         let is_own_name = match source {
                             ColumnSource::Relation { name, .. } | ColumnSource::Cte { name } => {
                                 qualifier_name == *name
@@ -223,19 +220,20 @@ pub fn semantic_tokens_of_references(references: &[Reference], sql: &str) -> Vec
 
 /// Splits a token that spans several lines, like a string constant continued on the next line
 /// (`'a'` newline `'b'`), into one token per line, since clients only support tokens on a single
-/// line by default. Each part leaves out the whitespace at the start and end of its line.
+/// line by default. A lone `\r` ends a line too, as in the LSP. Each part leaves out the
+/// whitespace at the start and end of its line.
 fn split_lines(sql: &str, token: SemanticToken) -> Vec<SemanticToken> {
     let Some(text) = sql.get(std::ops::Range::<usize>::from(token.range)) else {
         return vec![token];
     };
-    if !text.contains('\n') {
+    if !LineBreak::is_in(text) {
         return vec![token];
     }
     let mut parts = Vec::new();
-    let mut line_start = token.range.start();
-    for line in text.split('\n') {
+    for (line_start, line) in Lines::new(text) {
         let trimmed = line.trim_start();
-        let start = line_start + TextSize::of(&line[..line.len() - trimmed.len()]);
+        let start =
+            token.range.start() + line_start + TextSize::of(&line[..line.len() - trimmed.len()]);
         let trimmed = trimmed.trim_end();
         if !trimmed.is_empty() {
             parts.push(SemanticToken {
@@ -243,13 +241,8 @@ fn split_lines(sql: &str, token: SemanticToken) -> Vec<SemanticToken> {
                 ..token.clone()
             });
         }
-        line_start += TextSize::of(line) + TextSize::of('\n');
     }
     parts
-}
-
-fn is_builtin_schema(schema: &str) -> bool {
-    matches!(schema, "pg_catalog" | "information_schema")
 }
 
 /// The tokens of the statement, without comments.
@@ -269,7 +262,7 @@ fn scan(sql: &str) -> Option<Vec<ScanToken>> {
 fn name_parts(tokens: &[ScanToken], location: i32) -> Option<(Vec<TextRange>, usize)> {
     let mut index = tokens.partition_point(|token| token.start < location);
     let first = tokens.get(index).filter(|token| token.start == location)?;
-    let mut parts = vec![token_range(first)?];
+    let mut parts = vec![first.range()?];
     index += 1;
     // `$1` is never qualified.
     if first.token() == Token::Param {
@@ -282,7 +275,7 @@ fn name_parts(tokens: &[ScanToken], location: i32) -> Option<(Vec<TextRange>, us
         && dot.token() == Token::Ascii46
         && is_name(name)
     {
-        parts.push(token_range(name)?);
+        parts.push(name.range()?);
         index += 2;
     }
     Some((parts, index))
@@ -292,13 +285,6 @@ fn name_parts(tokens: &[ScanToken], location: i32) -> Option<(Vec<TextRange>, us
 fn is_name(token: &ScanToken) -> bool {
     matches!(token.token(), Token::Ident | Token::Uident)
         || token.keyword_kind() != KeywordKind::NoKeyword
-}
-
-fn token_range(token: &ScanToken) -> Option<TextRange> {
-    Some(TextRange::new(
-        TextSize::try_from(usize::try_from(token.start).ok()?).ok()?,
-        TextSize::try_from(usize::try_from(token.end).ok()?).ok()?,
-    ))
 }
 
 #[cfg(test)]
@@ -354,5 +340,6 @@ mod tests {
         assert_eq!(lines("'hap'  \r\n\n   'py'"), ["'hap'", "'py'"]);
         assert_eq!(lines("e'ä'\n\t'ö'"), ["e'ä'", "'ö'"]);
         assert_eq!(lines("$$a\n  b$$"), ["$$a", "b$$"]);
+        assert_eq!(lines("'hap'\r'p'\r\n'y'"), ["'hap'", "'p'", "'y'"]);
     }
 }

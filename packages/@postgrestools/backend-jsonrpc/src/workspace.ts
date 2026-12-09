@@ -1,14 +1,30 @@
 // Generated file, do not edit by hand, see `xtask/codegen`
 import type { Transport } from "./transport";
-export interface IsPathIgnoredParams {
-  pgls_path: PgLSPath;
-  project_key: ProjectKey;
-}
-export interface PgLSPath {
+export interface PullFileDiagnosticsParams {
+  categories: RuleCategories;
   /**
-   * Determines the kind of the file inside Postgres Language Server. Some files are considered as configuration files, others as manifest files, and others as files to handle
+   * Whether to check the statements against the database. Defaults to [`DatabaseChecks::Run`].
    */
-  kind: FileKind;
+  database_checks?: DatabaseChecks;
+  /**
+   * At most this many diagnostics are returned, the most severe first.
+   */
+  max_diagnostics: number;
+  only: RuleCode[];
+  path: PgLSPath;
+  project_key: ProjectKey;
+  skip: RuleCode[];
+}
+export type RuleCategories = RuleCategory[];
+/**
+ * Whether a diagnostics pull checks the statements against the database: EXPLAIN for the statements whose references all come unchanged from the database, and plpgsql_check for PL/pgSQL functions. The checks take a round trip per statement, seconds on long files, so the language server runs them when a file is opened or saved, and reuses their results while the user types.
+ */
+export type DatabaseChecks = "run" | "reuse";
+export type RuleCode = string;
+/**
+ * A path of a file of the workspace.
+ */
+export interface PgLSPath {
   path: string;
   /**
    * Whether this path (usually a file) was fixed as a result of a format/lint/check command with the `--write` filag.
@@ -22,39 +38,25 @@ export interface ProjectKey {
   idx: number;
   version: number;
 }
-export type FileKind = FileKind2[];
-/**
- * The priority of the file
- */
-export type FileKind2 = "Config" | "Ignore" | "Inspectable" | "Handleable";
-export interface RegisterProjectFolderParams {
-  /**
-   * The folder of the project. A project without a folder contains every path.
-   */
-  path?: string;
-  /**
-   * The folder with symlinks resolved, if that differs from `path`, e.g. for a folder opened through a symlink. The paths below it belong to the project too.
-   */
-  realPath?: string;
-}
-export interface GetFileContentParams {
-  path: PgLSPath;
-  project_key: ProjectKey;
-}
-export interface PullFileDiagnosticsParams {
-  categories: RuleCategories;
-  max_diagnostics: number;
-  only: RuleCode[];
-  path: PgLSPath;
-  project_key: ProjectKey;
-  skip: RuleCode[];
-}
-export type RuleCategories = RuleCategory[];
-export type RuleCode = string;
-export type RuleCategory = "Lint" | "Action" | "Transformation";
+export type RuleCategory = "Lint";
 export interface PullDiagnosticsResult {
   diagnostics: Diagnostic[];
+  /**
+   * How many diagnostics `max_diagnostics` left out.
+   */
   skipped_diagnostics: number;
+  /**
+   * Whether the pull stopped before it finished, because the request was cancelled or the document changed, e.g. by an edit or by a settings change. It has no diagnostics then, which doesn't mean that the document has none.
+   */
+  stopped: boolean;
+  /**
+   * The client's version of the document whose text the diagnostics are for. `None` if they don't depend on it: the path is ignored or no settings apply, or they are the database's.
+   */
+  version?: number;
+  /**
+   * Whether the settings use a database that the pull couldn't use, e.g. because it can't be reached: the diagnostics lack those that need its catalog.
+   */
+  without_database: boolean;
 }
 /**
  * Serializable representation for a [Diagnostic](super::Diagnostic).
@@ -91,8 +93,18 @@ export type Category =
   | "lint/avoidCreateTrigger"
   | "lint/avoidEnableDisableTrigger"
   | "lint/avoidWideLockWindow"
+  | "lint/banAlterDatabaseOptions"
   | "lint/banAlterDomainWithAddConstraint"
+  | "lint/banAlterExtension"
+  | "lint/banAlterFunctionOptions"
+  | "lint/banAlterGeneratedExpression"
   | "lint/banAlterIdentity"
+  | "lint/banAlterPolicyCondition"
+  | "lint/banAlterPolicyRoles"
+  | "lint/banAlterRoleOptions"
+  | "lint/banAlterRowLevelSecurity"
+  | "lint/banAlterSystemOptions"
+  | "lint/banAlterViewOptions"
   | "lint/banCharField"
   | "lint/banConcurrentIndexCreationInTransaction"
   | "lint/banCreateDomainWithConstraint"
@@ -106,6 +118,7 @@ export type Category =
   | "lint/banDropFunction"
   | "lint/banDropGeneratedExpression"
   | "lint/banDropNotNull"
+  | "lint/banDropPolicy"
   | "lint/banDropSchema"
   | "lint/banDropSequence"
   | "lint/banDropTable"
@@ -114,6 +127,8 @@ export type Category =
   | "lint/banDropView"
   | "lint/banDuplicateColumnAssignments"
   | "lint/banNonTransactionalStatementInTransaction"
+  | "lint/banReplaceViewFunction"
+  | "lint/banReplicaIdentity"
   | "lint/banSetSchema"
   | "lint/banTruncate"
   | "lint/banTruncateCascade"
@@ -132,6 +147,7 @@ export type Category =
   | "lint/invalidCast"
   | "lint/invalidDropTypeSignature"
   | "lint/invalidMerge"
+  | "lint/invalidSelectInto"
   | "lint/lockTimeoutWarning"
   | "lint/missingFromClauseEntry"
   | "lint/multipleAlterTable"
@@ -214,6 +230,7 @@ export type Category =
   | "splinter/security/unsupportedRegTypes"
   | "stdin"
   | "check"
+  | "dblint"
   | "format"
   | "configuration"
   | "database/connection"
@@ -226,6 +243,7 @@ export type Category =
   | "plpgsql_check"
   | "internalError/panic"
   | "syntax"
+  | "migrations/psqlSyntax"
   | "migrations/sectionMarkers"
   | "dummy"
   | "lint"
@@ -264,7 +282,7 @@ export type Advice =
 /**
  * Represents the resource a diagnostic is associated with.
  */
-export type Resource_for_String = "database" | "argv" | "memory" | { file: string };
+export type Resource_for_String = "argv" | "memory" | { file: string };
 export type TextRange = [TextSize, TextSize];
 export interface MarkupNodeBuf {
   content: string;
@@ -326,8 +344,61 @@ export interface BacktraceSymbol {
   lineno?: number;
   name?: string;
 }
+export interface PullFileFormattingParams {
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
+  path: PgLSPath;
+  project_key: ProjectKey;
+  /**
+   * Optional range to format. If None, format the entire file.
+   */
+  range?: TextRange;
+}
+export interface PullFormattingResult {
+  diagnostics: Diagnostic[];
+  formatted: string;
+  original: string;
+  statements: StatementFormatResult[];
+}
+export interface StatementFormatResult {
+  formatted: string;
+  original: string;
+  range: TextRange;
+}
+export interface PullDatabaseDiagnosticsParams {
+  categories: RuleCategories;
+  /**
+   * At most this many diagnostics are returned, the most severe first.
+   */
+  max_diagnostics: number;
+  only: RuleCode[];
+  project_key: ProjectKey;
+  skip: RuleCode[];
+}
+export interface CheckDatabaseConnectionParams {
+  /**
+   * The project whose databases are checked: the one of its root settings and of every nested configuration file.
+   */
+  project_key: ProjectKey;
+}
+export interface CheckDatabaseConnectionResult {
+  /**
+   * Why the configured databases cannot be used, one message per database that can't.
+   */
+  errors: string[];
+  /**
+   * In how many milliseconds the first of the databases that can't be used is tried again, if they are backed off. A check before then finds them unusable without connecting.
+   */
+  retry_after_ms?: number;
+}
 export interface CodeActionsParams {
   cursor_position: TextSize;
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   only: RuleCode[];
   path: PgLSPath;
   project_key: ProjectKey;
@@ -351,7 +422,7 @@ export interface EditAction {
   /**
    * Non-overlapping edits of the file, ordered by their position.
    */
-  edits: TextEdit[];
+  edits: RangeEdit[];
   /**
    * The category of the diagnostic the action fixes or suppresses, e.g. `lint/banDropTable`. `None` for refactors.
    */
@@ -374,6 +445,15 @@ export type ActionCategory =
   | { Refactor: RefactorKind }
   | { Source: SourceActionKind }
   | { Other: string };
+/**
+ * Replaces the text in `range` with `new_text`, e.g. an edit of a fix or a code action. Unlike `TextEdit`, which is a diff of a whole text, it only knows the range it replaces.
+
+The ranges come from rules and frontends, so every application checks them, in release builds too: an edit out of order, or one that doesn't lie on char boundaries, is rejected instead of panicking or changing the wrong text.
+ */
+export interface RangeEdit {
+  new_text: string;
+  range: TextRange;
+}
 export type CommandActionCategory = "InvalidateSchemaCache" | { ExecuteStatement: StatementId };
 /**
  * The sub-category of a refactor code action.
@@ -399,6 +479,10 @@ export type StatementId =
   | { Child: { content: string; parent_content: string } };
 export interface FixFileParams {
   fix_file_mode: FixFileMode;
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   only: RuleCode[];
   path: PgLSPath;
   project_key: ProjectKey;
@@ -423,6 +507,10 @@ export interface FixFileResult {
   skipped_suggested_fixes: number;
 }
 export interface GetCompletionsParams {
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   /**
    * The File for which a completion is requested.
    */
@@ -465,10 +553,108 @@ export type CompletionItemKind =
   | "table"
   | "function"
   | "column"
+  | "parameter"
   | "schema"
   | "policy"
   | "role"
   | "keyword";
+export interface OnHoverParams {
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
+  path: PgLSPath;
+  position: TextSize;
+  project_key: ProjectKey;
+}
+export interface OnHoverResult {
+  /**
+   * Can contain multiple blocks of markdown if the hovered-on item is ambiguous.
+   */
+  markdown_blocks: string[];
+}
+export interface PullInlayHintsParams {
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
+  path: PgLSPath;
+  project_key: ProjectKey;
+  /**
+   * The hints of the statements that overlap this range are returned.
+   */
+  range: TextRange;
+}
+export interface PullInlayHintsResult {
+  hints: InlayHint[];
+}
+export interface InlayHint {
+  kind: InlayHintKind;
+  label: string;
+  /**
+   * The offset in the file that the hint is shown before.
+   */
+  offset: TextSize;
+}
+export type InlayHintKind = "parameter";
+export interface PullSemanticTokensParams {
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
+  path: PgLSPath;
+  project_key: ProjectKey;
+  /**
+   * The tokens of the statements that overlap this range are returned. `None` for the whole file.
+   */
+  range?: TextRange;
+}
+export interface PullSemanticTokensResult {
+  /**
+   * The tokens, ordered by their start. Tokens don't overlap, and each is on a single line.
+   */
+  tokens: SemanticToken[];
+}
+export interface SemanticToken {
+  /**
+   * Whether the object is built into Postgres: it is in `pg_catalog` or `information_schema`.
+   */
+  defaultLibrary: boolean;
+  kind: SemanticTokenKind;
+  /**
+   * The range in the file.
+   */
+  range: TextRange;
+}
+/**
+ * What a token refers to.
+ */
+export type SemanticTokenKind =
+  | "function"
+  | "type"
+  | "namespace"
+  | "class"
+  | "property"
+  | "parameter"
+  | "enumMember"
+  | "variable";
+export interface RegisterProjectFolderParams {
+  /**
+   * The folder of the project. A project without a folder contains every path.
+   */
+  path?: string;
+  /**
+   * The folder with symlinks resolved, if that differs from `path`, e.g. for a folder opened through a symlink. The paths below it belong to the project too.
+   */
+  realPath?: string;
+}
+export interface FindProjectParams {
+  path: PgLSPath;
+}
+export type Nullable_ProjectKey = ProjectKey | null;
+export interface UnregisterProjectFolderParams {
+  path: PgLSPath;
+}
 export interface UpdateSettingsParams {
   configuration: PartialConfiguration;
   gitignore_matches: string[];
@@ -527,7 +713,7 @@ export interface PartialConfiguration {
    */
   pglinter?: PartialPglinterConfiguration;
   /**
-   * The configuration for type checking
+   * The configuration for plpgsql_check
    */
   plpgsqlCheck?: PartialPlPgSqlCheckConfiguration;
   /**
@@ -538,6 +724,10 @@ export interface PartialConfiguration {
    * The configuration for splinter
    */
   splinter?: PartialSplinterConfiguration;
+  /**
+   * The configuration of SQL files that are format strings of a host language
+   */
+  templating?: PartialTemplatingConfiguration;
   /**
    * The configuration for type checking
    */
@@ -602,7 +792,7 @@ export interface PartialFilesConfiguration {
    */
   include?: StringSet;
   /**
-   * The maximum allowed size for source code files in bytes. Files above this limit will be ignored for performance reasons. Defaults to 1 MiB
+   * The maximum allowed size for source code files in bytes. Files above this limit are not checked for performance reasons, and get a warning that says so. Defaults to 10 MiB
    */
   maxSize?: number;
 }
@@ -719,7 +909,7 @@ export interface PartialLinterConfiguration {
   rules?: LinterRules;
 }
 /**
- * The configuration of the filesystem
+ * The configuration of the migration files
  */
 export interface PartialMigrationsConfiguration {
   /**
@@ -745,7 +935,7 @@ export interface PartialMigrationsConfiguration {
 }
 export interface PartialPglinterConfiguration {
   /**
-   * if `false`, it disables the feature and the linter won't be executed. `true` by default
+   * if `false`, it disables the feature and the linter won't be executed. `false` by default
    */
   enabled?: boolean;
   /**
@@ -770,7 +960,7 @@ export interface PartialPlPgSqlCheckConfiguration {
    */
   constantTracing?: boolean;
   /**
-   * if `false`, it disables the feature and pglpgsql_check won't be executed. `true` by default
+   * if `false`, it disables the feature and plpgsql_check won't be executed. `true` by default
    */
   enabled?: boolean;
   /**
@@ -828,6 +1018,23 @@ export interface PartialSplinterConfiguration {
    * List of rules
    */
   rules?: SplinterRules;
+}
+/**
+ * The configuration of SQL files that are format strings of a host language.
+ */
+export interface PartialTemplatingConfiguration {
+  /**
+   * A list of Unix shell style patterns. The files that match them are no templates.
+   */
+  ignore?: StringSet;
+  /**
+   * A list of Unix shell style patterns. Only the files that match them are templates.
+   */
+  include?: StringSet;
+  /**
+   * The format strings that the files are: "go-printf" for Go's `fmt.Sprintf` (`%s`, `%d`, `%[1]v`, `%%`), "rust-fmt" for Rust's `format!` (`{}`, `{0}`, `{name}`, `{{`), or "none". The analysis reads the SQL around the placeholders. Default: "none".
+   */
+  syntax?: Template;
 }
 /**
  * The configuration for type checking.
@@ -992,13 +1199,53 @@ export interface LinterRules {
    */
   avoidWideLockWindow?: RuleConfiguration_for_Null;
   /**
+   * Changing the options or settings of a database may change behaviour for existing clients.
+   */
+  banAlterDatabaseOptions?: RuleConfiguration_for_Null;
+  /**
    * Adding a constraint to a domain has poor support for online migrations.
    */
   banAlterDomainWithAddConstraint?: RuleConfiguration_for_Null;
   /**
+   * Updating an extension or removing an object from it may break existing clients.
+   */
+  banAlterExtension?: RuleConfiguration_for_Null;
+  /**
+   * Changing the options of a function, procedure or routine may change behaviour for existing clients.
+   */
+  banAlterFunctionOptions?: RuleConfiguration_for_Null;
+  /**
+   * Adding a generated column or changing its expression may break existing clients.
+   */
+  banAlterGeneratedExpression?: RuleConfiguration_for_Null;
+  /**
    * Changing the identity of a column may break inserts from existing clients.
    */
   banAlterIdentity?: RuleConfiguration_for_Null;
+  /**
+   * Changing the condition of a policy may change access for existing clients.
+   */
+  banAlterPolicyCondition?: RuleConfiguration_for_Null;
+  /**
+   * Changing the roles of a policy may change access for existing clients.
+   */
+  banAlterPolicyRoles?: RuleConfiguration_for_Null;
+  /**
+   * Changing the options or settings of a role may change access or behaviour for existing clients.
+   */
+  banAlterRoleOptions?: RuleConfiguration_for_Null;
+  /**
+   * Changing row level security on a table may change access for existing clients.
+   */
+  banAlterRowLevelSecurity?: RuleConfiguration_for_Null;
+  /**
+   * Changing the server configuration may change behaviour for existing clients.
+   */
+  banAlterSystemOptions?: RuleConfiguration_for_Null;
+  /**
+   * Changing the options of a view may change behaviour for existing clients.
+   */
+  banAlterViewOptions?: RuleConfiguration_for_Null;
   /**
    * Using CHAR(n) or CHARACTER(n) types is discouraged.
    */
@@ -1052,6 +1299,10 @@ export interface LinterRules {
    */
   banDropNotNull?: RuleConfiguration_for_Null;
   /**
+   * Dropping a policy or rule may change behaviour for existing clients.
+   */
+  banDropPolicy?: RuleConfiguration_for_Null;
+  /**
    * Dropping a schema will remove all objects within it and may break existing clients.
    */
   banDropSchema?: RuleConfiguration_for_Null;
@@ -1083,6 +1334,14 @@ export interface LinterRules {
    * Statements that Postgres can't run inside a transaction block.
    */
   banNonTransactionalStatementInTransaction?: RuleConfiguration_for_Null;
+  /**
+   * Replacing a view, function, procedure, trigger, rule or aggregate may change behaviour for existing clients.
+   */
+  banReplaceViewFunction?: RuleConfiguration_for_Null;
+  /**
+   * Changing the replica identity of a table or a publication may break logical replication consumers.
+   */
+  banReplicaIdentity?: RuleConfiguration_for_Null;
   /**
    * Moving an object to another schema may break existing clients.
    */
@@ -1124,7 +1383,7 @@ export interface LinterRules {
    */
   disallowUniqueConstraint?: RuleConfiguration_for_Null;
   /**
-   * A function name and argument count exist, but its argument types do not select exactly one overload.
+   * A function name and argument count exist, but its argument types do not select exactly one overload, or CALL selects a function that isn't a procedure.
    */
   functionArgumentMismatch?: RuleConfiguration_for_Null;
   /**
@@ -1155,6 +1414,10 @@ export interface LinterRules {
    * A MERGE, or merge_action(), that Postgres rejects.
    */
   invalidMerge?: RuleConfiguration_for_Null;
+  /**
+   * A SELECT ... INTO that Postgres rejects.
+   */
+  invalidSelectInto?: RuleConfiguration_for_Null;
   /**
    * Taking a dangerous lock without setting a lock timeout can cause indefinite blocking.
    */
@@ -1314,29 +1577,33 @@ export type MigrationVersion = number | string;
 export type MigrationTool = "none" | "supabase" | "dbmate" | "goose";
 export interface PglinterRules {
   /**
-   * It enables ALL rules. The rules that belong to `nursery` won't be enabled.
+   * It enables all rules.
    */
   all?: boolean;
   base?: Base;
   cluster?: Cluster;
   /**
-   * It enables the lint rules recommended by Postgres Language Server. `true` by default.
+   * It enables the recommended rules. `true` by default.
    */
   recommended?: boolean;
   schema?: Schema;
 }
 export interface SplinterRules {
   /**
-   * It enables ALL rules. The rules that belong to `nursery` won't be enabled.
+   * It enables all rules.
    */
   all?: boolean;
   performance?: Performance;
   /**
-   * It enables the lint rules recommended by Postgres Language Server. `true` by default.
+   * It enables the recommended rules. `true` by default.
    */
   recommended?: boolean;
   security?: Security;
 }
+/**
+ * The format strings of a host language that the SQL files are.
+ */
+export type Template = "none" | "go-printf" | "rust-fmt";
 export type VcsClientKind = "git";
 export type RulePlainConfiguration = "warn" | "error" | "info" | "off";
 export type RuleConfiguration_for_Null = RulePlainConfiguration | RuleWithOptions_for_Null;
@@ -1691,17 +1958,38 @@ Each pattern should be in the format `schema.object_name`, for example: - `"publ
 	 */
   ignore?: string[];
 }
-export interface CheckDatabaseConnectionParams {
+export interface UpdateNestedSettingsParams {
   /**
-   * The project whose databases are checked: the one of its root settings and of every nested configuration file.
+   * Every configuration file below the root of the project. They replace the previous ones.
    */
-  project_key: ProjectKey;
+  nested: NestedSettingsParams[];
+  projectKey: ProjectKey;
 }
-export interface CheckDatabaseConnectionResult {
+/**
+ * The configuration file of a folder below the root of a project.
+ */
+export interface NestedSettingsParams {
+  configuration: PartialConfiguration;
   /**
-   * Why the configured databases cannot be used, one message per database that can't.
+   * The folder of the configuration file. Its settings apply to the files below it.
    */
-  errors: string[];
+  directory: string;
+  gitignoreMatches: string[];
+  vcsBasePath?: string;
+}
+export interface UpdateNestedSettingsResult {
+  /**
+   * The folders whose settings now apply. The others are ignored by the settings above them, or are not below the root of the project.
+   */
+  applied: string[];
+  /**
+   * The folders whose configuration could not be applied, with the reason. Their files use the default settings, never the ones of the configuration above them.
+   */
+  errors: NestedSettingsError[];
+}
+export interface NestedSettingsError {
+  directory: string;
+  message: string;
 }
 export interface OpenFileParams {
   content: string;
@@ -1709,47 +1997,158 @@ export interface OpenFileParams {
   project_key: ProjectKey;
   version: number;
 }
+/**
+ * What `open_file` did.
+ */
+export interface OpenFileResult {
+  /**
+   * The generation of the file's content, `None` if the workspace ignores the file. It is unique across all files and contents, and a change of the settings keeps it. The reads that take a `generation` then work on exactly this content.
+   */
+  generation?: number;
+}
+export interface CloseFileParams {
+  path: PgLSPath;
+  project_key: ProjectKey;
+}
 export interface ChangeFileParams {
   content: string;
   path: PgLSPath;
   project_key: ProjectKey;
   version: number;
 }
-export interface CloseFileParams {
+/**
+ * What `change_file` did.
+ */
+export interface ChangeFileResult {
+  /**
+   * The generation of the new content, see [`OpenFileResult::generation`].
+   */
+  generation?: number;
+}
+export interface GetFileContentParams {
+  /**
+   * The content to read, see [`OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   path: PgLSPath;
   project_key: ProjectKey;
 }
+export interface IsPathIgnoredParams {
+  pgls_path: PgLSPath;
+  project_key: ProjectKey;
+}
+export interface ExecuteStatementParams {
+  path: PgLSPath;
+  project_key: ProjectKey;
+  statement_id: StatementId;
+}
+/**
+ * The outcome of executing a statement.
+
+A statement that returns rows (`select`, `values`, `returning`, `show`, `explain`, ...) fills `columns` and `rows`. Any other statement sets `rows_affected` instead.
+ */
+export interface ExecuteStatementResult {
+  /**
+   * The names of the returned columns.
+   */
+  columns?: string[];
+  /**
+   * Why Postgres rejected the statement, if it did.
+   */
+  error?: ExecuteStatementError;
+  /**
+   * A short summary for the user.
+   */
+  message: string;
+  /**
+   * The notices and warnings Postgres sent, e.g. for `raise notice`, as `NOTICE: message`. `message` ends with them as well.
+   */
+  notices: string[];
+  /**
+   * The returned rows, at most [`EXECUTE_STATEMENT_MAX_ROWS`]. Each value is in its Postgres text representation, as `psql` shows it, and `null` for SQL `NULL`.
+   */
+  rows?: (string | null)[][];
+  /**
+   * The number of rows affected, for a statement that returns no rows.
+   */
+  rowsAffected?: number;
+  /**
+   * Whether the statement returned more rows than `rows` holds.
+   */
+  truncated?: boolean;
+  /**
+   * Whether a value in `rows` was cut to [`EXECUTE_STATEMENT_MAX_VALUE_SIZE`] bytes.
+   */
+  truncatedValues: boolean;
+}
+/**
+ * An error that Postgres raised while executing a statement.
+ */
+export interface ExecuteStatementError {
+  /**
+   * The SQLSTATE error code, e.g. `22012`.
+   */
+  code: string;
+  detail?: string;
+  hint?: string;
+  /**
+   * The primary error message, e.g. `division by zero`.
+   */
+  message: string;
+  /**
+   * The offset of the error in the document, if Postgres reported a position.
+   */
+  position?: TextSize;
+}
+export interface InvalidateSchemaCacheParams {
+  scope: SchemaCacheScope;
+}
+/**
+ * The schemas that `invalidate_schema_cache` clears.
+ */
+export type SchemaCacheScope = "connections" | "all";
 export type Configuration = PartialConfiguration;
 export interface Workspace {
-  isPathIgnored(params: IsPathIgnoredParams): Promise<boolean>;
-  registerProjectFolder(params: RegisterProjectFolderParams): Promise<ProjectKey>;
-  getFileContent(params: GetFileContentParams): Promise<string>;
   pullFileDiagnostics(params: PullFileDiagnosticsParams): Promise<PullDiagnosticsResult>;
-  pullCodeActions(params: CodeActionsParams): Promise<CodeActionsResult>;
-  fixFile(params: FixFileParams): Promise<FixFileResult>;
-  getCompletions(params: GetCompletionsParams): Promise<CompletionsResult>;
-  updateSettings(params: UpdateSettingsParams): Promise<void>;
+  pullFileFormatting(params: PullFileFormattingParams): Promise<PullFormattingResult>;
+  pullDbDiagnostics(params: PullDatabaseDiagnosticsParams): Promise<PullDiagnosticsResult>;
   checkDatabaseConnection(
     params: CheckDatabaseConnectionParams,
   ): Promise<CheckDatabaseConnectionResult>;
-  openFile(params: OpenFileParams): Promise<void>;
-  changeFile(params: ChangeFileParams): Promise<void>;
+  pullCodeActions(params: CodeActionsParams): Promise<CodeActionsResult>;
+  fixFile(params: FixFileParams): Promise<FixFileResult>;
+  getCompletions(params: GetCompletionsParams): Promise<CompletionsResult>;
+  onHover(params: OnHoverParams): Promise<OnHoverResult>;
+  pullInlayHints(params: PullInlayHintsParams): Promise<PullInlayHintsResult>;
+  pullSemanticTokens(params: PullSemanticTokensParams): Promise<PullSemanticTokensResult>;
+  registerProjectFolder(params: RegisterProjectFolderParams): Promise<ProjectKey>;
+  findProject(params: FindProjectParams): Promise<Nullable_ProjectKey>;
+  unregisterProjectFolder(params: UnregisterProjectFolderParams): Promise<void>;
+  updateSettings(params: UpdateSettingsParams): Promise<void>;
+  updateNestedSettings(params: UpdateNestedSettingsParams): Promise<UpdateNestedSettingsResult>;
+  openFile(params: OpenFileParams): Promise<OpenFileResult>;
   closeFile(params: CloseFileParams): Promise<void>;
+  changeFile(params: ChangeFileParams): Promise<ChangeFileResult>;
+  getFileContent(params: GetFileContentParams): Promise<string>;
+  isPathIgnored(params: IsPathIgnoredParams): Promise<boolean>;
+  executeStatement(params: ExecuteStatementParams): Promise<ExecuteStatementResult>;
+  cancelStatementExecution(params: ExecuteStatementParams): Promise<void>;
+  invalidateSchemaCache(params: InvalidateSchemaCacheParams): Promise<void>;
   destroy(): void;
 }
 export function createWorkspace(transport: Transport): Workspace {
   return {
-    isPathIgnored(params) {
-      return transport.request("pgls/is_path_ignored", params);
-    },
-    registerProjectFolder(params) {
-      return transport.request("pgls/register_project_folder", params);
-    },
-    getFileContent(params) {
-      return transport.request("pgls/get_file_content", params);
-    },
     pullFileDiagnostics(params) {
       return transport.request("pgls/pull_file_diagnostics", params);
+    },
+    pullFileFormatting(params) {
+      return transport.request("pgls/pull_file_formatting", params);
+    },
+    pullDbDiagnostics(params) {
+      return transport.request("pgls/pull_db_diagnostics", params);
+    },
+    checkDatabaseConnection(params) {
+      return transport.request("pgls/check_database_connection", params);
     },
     pullCodeActions(params) {
       return transport.request("pgls/pull_code_actions", params);
@@ -1760,20 +2159,53 @@ export function createWorkspace(transport: Transport): Workspace {
     getCompletions(params) {
       return transport.request("pgls/get_completions", params);
     },
+    onHover(params) {
+      return transport.request("pgls/on_hover", params);
+    },
+    pullInlayHints(params) {
+      return transport.request("pgls/pull_inlay_hints", params);
+    },
+    pullSemanticTokens(params) {
+      return transport.request("pgls/pull_semantic_tokens", params);
+    },
+    registerProjectFolder(params) {
+      return transport.request("pgls/register_project_folder", params);
+    },
+    findProject(params) {
+      return transport.request("pgls/find_project", params);
+    },
+    unregisterProjectFolder(params) {
+      return transport.request("pgls/unregister_project_folder", params);
+    },
     updateSettings(params) {
       return transport.request("pgls/update_settings", params);
     },
-    checkDatabaseConnection(params) {
-      return transport.request("pgls/check_database_connection", params);
+    updateNestedSettings(params) {
+      return transport.request("pgls/update_nested_settings", params);
     },
     openFile(params) {
       return transport.request("pgls/open_file", params);
     },
+    closeFile(params) {
+      return transport.request("pgls/close_file", params);
+    },
     changeFile(params) {
       return transport.request("pgls/change_file", params);
     },
-    closeFile(params) {
-      return transport.request("pgls/close_file", params);
+    getFileContent(params) {
+      return transport.request("pgls/get_file_content", params);
+    },
+    isPathIgnored(params) {
+      return transport.request("pgls/is_path_ignored", params);
+    },
+    executeStatement(params) {
+      return transport.request("pgls/execute_statement", params);
+    },
+    cancelStatementExecution(params) {
+      return transport.request("pgls/cancel_statement_execution", params);
+    },
+    invalidateSchemaCache(params) {
+      return transport.request("pgls/invalidate_schema_cache", params);
     },
     destroy() {
       transport.destroy();

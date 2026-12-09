@@ -1,24 +1,20 @@
-// The lexer splits the client's SQL on every change, so a panic on unexpected input takes down
-// the server for every connected editor.
-#![warn(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
-
 mod codegen;
 mod lexed;
 mod lexer;
 mod params;
+#[cfg(feature = "testing")]
+mod testing;
 
-pub use crate::codegen::syntax_kind::{KeywordCategory, SyntaxKind};
+pub use crate::codegen::syntax_kind::SyntaxKind;
 pub use crate::lexed::{LexDiagnostic, Lexed};
 pub use crate::lexer::Lexer;
 pub use crate::params::{
     NamedParameterConversion, convert_to_positional_params,
     convert_to_positional_params_with_metadata,
 };
-
-/// The category of the keyword `word`, compared case-insensitively. `None` if it's no keyword.
-pub fn keyword_category(word: &str) -> Option<KeywordCategory> {
-    SyntaxKind::from_keyword(word)?.keyword_category()
-}
+#[cfg(feature = "testing")]
+pub use crate::testing::Uncompared;
+pub use pgls_tokenizer::KeywordCategory;
 
 /// Lex the input string into tokens and diagnostics
 pub fn lex(input: &str) -> Lexed<'_> {
@@ -128,6 +124,19 @@ mod tests {
     }
 
     #[test]
+    fn descriptions_name_tokens_for_messages() {
+        for (kind, description) in [
+            (SyntaxKind::AS_KW, "\"AS\""),
+            (SyntaxKind::L_PAREN, "\"(\""),
+            (SyntaxKind::BACKSLASH, "\"\\\""),
+            (SyntaxKind::IDENT, "an identifier"),
+            (SyntaxKind::EOF, "the end of the input"),
+        ] {
+            assert_eq!(kind.description(), description, "{kind:?}");
+        }
+    }
+
+    #[test]
     fn test_empty_input() {
         let input = "";
         let lexed = lex(input);
@@ -159,6 +168,137 @@ mod tests {
         }
 
         assert_eq!(non_whitespace.len(), 2); // SELECT and id
+    }
+
+    /// The lexer cuts what the fuzz target `lexer_vs_scan` found into the tokens of Postgres'
+    /// scanner: non-ASCII characters in identifiers, string constants continued across a line
+    /// break, and `''` in bit and hex strings.
+    #[test]
+    fn tokens_are_the_scanners() {
+        for sql in [
+            "SELECT\u{6dd}1",
+            "ΑΣ",
+            "SELECT ΑΣ, aΑ1, $ΑΣ$x$ΑΣ$",
+            "'foo'\n'bar'",
+            "SELECT 'a' -- c\n\n  -- d\n\t'b'\r\n'c' AS x",
+            "E'a'\n'b', U&'a'\n'b', b'1'\n'0', x'a'\n'b'",
+            "'a' 'b', 'a'\n-- c",
+            "b''''",
+            "x'ab'''",
+            "'it''s'",
+            // operator runs
+            "SELECT a<=b, a<>b, a!=b, f(x=>1, y:=2), a||b, a->>'k', a#>>'{k}', a!~~*b, a<->b",
+            "SELECT 1=-1, 1*-1, a?-b, a@-b, 2+-+-3, -+1, @ -1, @@ x, a</**/>b, a*/*c*/b",
+            "SELECT a=--c\nb, a+/*c*/b, 2**/*c*/3",
+            // nested block comments
+            "/* /* */ */ SELECT /**/ 1 /*/**/*/ /* a /*/ b */ */",
+        ] {
+            assert_eq!(lex(sql).scanner_difference(), Ok(None), "{sql:?}");
+        }
+    }
+
+    /// The data rows after `COPY … FROM STDIN` are one token, up to a line that is exactly `\.`,
+    /// and aren't lexed as SQL. Without a `\.`, they stay SQL.
+    #[test]
+    fn copy_data() {
+        for (sql, data) in [
+            // pg_dump: tabs, `\N` and backslashes, and a row that looks like SQL
+            (
+                "COPY public.actor (actor_id, name) FROM stdin;\n1\tPENELOPE\t\\N\ta\\\\b\n2\tselect 1;\tx\n\\.\n\nSELECT 1;",
+                vec!["1\tPENELOPE\t\\N\ta\\\\b\n2\tselect 1;\tx\n\\."],
+            ),
+            // no `\.`, or one at the end of the text
+            ("copy t from STDIN;\n1\n'2\n", vec![]),
+            (
+                "copy t from stdin;\nselect 1;\ncopy u from stdin;\n1\n",
+                vec![],
+            ),
+            ("copy t from STDIN;\n1\n\\.", vec!["1\n\\."]),
+            // two blocks in a row, with options, and `\.` inside a row
+            (
+                "copy a from stdin;\n1\n\\.\ncopy b (x) from stdin with (format csv); -- c\n2 \\.\n\\.\r\nselect 1;",
+                vec!["1\n\\.", "2 \\.\n\\."],
+            ),
+            ("copy t from stdin;\r\n1\r\n\\.\r\n", vec!["1\r\n\\."]),
+            ("\\copy t (a) from stdin with csv\n1\n\\.\n", vec!["1\n\\."]),
+            ("copy t from stdin; select 1;\n1\n\\.\n", vec!["1\n\\."]),
+            ("copy t from stdin;\n", vec![]),
+            // no data
+            ("copy t to stdout;\n1\n", vec![]),
+            ("copy (select 1 from stdin) to stdout;\n1\n", vec![]),
+            ("copy t from 'f';\n1\n", vec![]),
+            ("copy \"t\" from \"stdin\";\n1\n", vec![]),
+            ("\\copy t from pstdin\n1\n", vec![]),
+            ("\\copyright\nselect 1 from stdin;\n1\n", vec![]),
+            ("select 1; copy t from stdin\n1\n", vec![]),
+        ] {
+            let lexed = lex(sql);
+            let found: Vec<_> = (0..lexed.len())
+                .filter(|&idx| lexed.kind(idx) == SyntaxKind::COPY_DATA)
+                .map(|idx| lexed.text(idx))
+                .collect();
+            assert_eq!(found, data, "{sql:?}");
+        }
+    }
+
+    /// The scanner reads meta-commands, psql variables and COPY data as SQL, so a text with them
+    /// isn't compared, and neither is a text the scanner rejects.
+    #[test]
+    fn psql_input_and_rejected_text_are_not_compared_with_the_scanner() {
+        for (sql, uncompared) in [
+            ("select 1 \\gset\n\\echo 'a'", Uncompared::MetaCommand),
+            ("select :a$b, :1.5, :'v'\n'w'", Uncompared::PsqlVariable),
+            ("copy t from stdin;\n1\t'a\n\\.\n", Uncompared::CopyData),
+            ("select 'a", Uncompared::Rejected),
+        ] {
+            assert_eq!(lex(sql).scanner_difference(), Err(uncompared), "{sql:?}");
+        }
+    }
+
+    /// The scanner reads a text up to its first NUL, so that is what's compared: what comes after
+    /// it doesn't make the text uncompared, and what comes before it still does.
+    #[test]
+    fn text_with_a_nul_is_compared_up_to_it() {
+        for sql in ["select 1\0 :a \\gset", "\0select", "select 'a', b\0'"] {
+            assert_eq!(lex(sql).scanner_difference(), Ok(None), "{sql:?}");
+        }
+        assert_eq!(
+            lex("select :a\0").scanner_difference(),
+            Err(Uncompared::PsqlVariable)
+        );
+    }
+
+    /// A name that runs into a quote or a `#` is a name and what follows, as in Postgres, not a
+    /// string with an unknown prefix: `bigint'1'` is the type `bigint` and the string `'1'`.
+    #[test]
+    fn name_before_a_quote_is_no_error() {
+        for sql in [
+            "select bigint'1', uuid'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', bool'true'",
+            "select xml'<a/>', e\"a\", U'a', ee'', x#y",
+        ] {
+            let lexed = lex(sql);
+            assert_eq!(lexed.errors(), vec![], "{sql:?}");
+            assert_eq!(lexed.scanner_difference(), Ok(None), "{sql:?}");
+        }
+    }
+
+    /// The `N` of a national character string `N'…'` is the keyword `NCHAR`, and the string is a
+    /// token of its own, as in Postgres' scanner, also after the prefix of a named parameter,
+    /// which the scanner reads as an operator. Found by `lexer_vs_scan` with `n'x'`.
+    #[test]
+    fn national_string_prefix_is_nchar() {
+        let lexed = lex("n'x'");
+        assert_eq!(lexed.kind(0), SyntaxKind::NCHAR_KW);
+        assert_eq!(lexed.text(0), "n");
+        assert_eq!(lexed.kind(1), SyntaxKind::STRING);
+        assert_eq!(lexed.text(1), "'x'");
+        for sql in [
+            "n'x'",
+            "select N'x', n'', n'a'\n'b', n 'x', nn'x', an'x', n",
+            "select $n'x', @n'x'",
+        ] {
+            assert_eq!(lex(sql).scanner_difference(), Ok(None), "{sql:?}");
+        }
     }
 
     #[test]

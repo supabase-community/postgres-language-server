@@ -1,30 +1,33 @@
 use crate::diagnostics::FormatDiffDiagnostic;
 use crate::execute::process_file::workspace_file::WorkspaceFile;
-use crate::execute::process_file::{FileResult, FileStatus, Message, SharedTraversalOptions};
+use crate::execute::process_file::{FileResult, FileStatus, Message};
+use crate::execute::walk::TraversalOptions;
 use pgls_workspace::features::format::PullFileFormattingParams;
-use std::io::Write;
 use std::path::Path;
 
-pub(crate) fn format_file<'ctx>(ctx: &SharedTraversalOptions<'ctx, '_>, path: &Path) -> FileResult {
+pub(crate) fn format_file(ctx: &TraversalOptions, path: &Path) -> FileResult {
     let mut workspace_file = WorkspaceFile::new(ctx, path)?;
     format_with_guard(ctx, &mut workspace_file)
 }
 
-fn format_with_guard<'ctx>(
-    ctx: &SharedTraversalOptions<'ctx, '_>,
-    workspace_file: &mut WorkspaceFile,
-) -> FileResult {
+fn format_with_guard(ctx: &TraversalOptions, workspace_file: &mut WorkspaceFile) -> FileResult {
     let path = workspace_file.path.clone();
     let pgls_path = pgls_fs::PgLSPath::new(&path);
 
     let guard = workspace_file.guard();
     let format_result = guard.pull_file_formatting(PullFileFormattingParams {
+        generation: None,
         project_key: guard.project_key(),
         path: pgls_path.clone(),
         range: None,
     });
 
     let format_result = format_result.map_err(Message::from)?;
+
+    // `--skip-errors` leaves a file with syntax errors as it is.
+    if ctx.config.skips(&format_result.diagnostics) {
+        return Ok(ctx.skip_file(&path));
+    }
 
     let mut diagnostics: Vec<pgls_diagnostics::Error> = format_result
         .diagnostics
@@ -40,18 +43,7 @@ fn format_with_guard<'ctx>(
         // A file with diagnostics can come back as written, e.g. with a syntax error.
         let changed = format_result.original != format_result.formatted;
         if changed {
-            let file_path = path.to_path_buf();
-            let mut file = std::fs::File::create(&file_path).map_err(|e| {
-                Message::from(pgls_workspace::WorkspaceError::runtime(&format!(
-                    "Could not write to file: {e}"
-                )))
-            })?;
-            file.write_all(format_result.formatted.as_bytes())
-                .map_err(|e| {
-                    Message::from(pgls_workspace::WorkspaceError::runtime(&format!(
-                        "Could not write to file: {e}"
-                    )))
-                })?;
+            workspace_file.write(&format_result.formatted)?;
         }
 
         if !diagnostics.is_empty() {
@@ -75,10 +67,9 @@ fn format_with_guard<'ctx>(
     for stmt in format_result.statements {
         let diff = pgls_text_edit::TextEdit::from_unicode_words(&stmt.original, &stmt.formatted);
         let start_byte: usize = stmt.range.start().into();
-        let start_line = format_result.original[..start_byte]
-            .chars()
-            .filter(|&c| c == '\n')
-            .count() as u32;
+        // Lines end at `\n`, `\r\n` and a lone `\r`, like in the diagnostics' line numbers.
+        let start_line =
+            pgls_line_index::Lines::new(&format_result.original[..start_byte]).count() as u32 - 1;
         diagnostics.push(pgls_diagnostics::Error::from(FormatDiffDiagnostic {
             file_name: path.display().to_string(),
             diff,

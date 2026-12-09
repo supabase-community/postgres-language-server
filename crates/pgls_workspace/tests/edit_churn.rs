@@ -6,6 +6,13 @@
 //! tree-sitter's, so the test runs on its own in this file. `CHURN_STATEMENTS` and `CHURN_EDITS`
 //! change the size of the workload.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
+)]
+
 mod common;
 
 use common::{count_native_allocations, current, mib};
@@ -16,8 +23,10 @@ use pgls_text_size::{TextRange, TextSize};
 use pgls_workspace::{
     Workspace,
     features::{
-        code_actions::CodeActionsParams, diagnostics::PullFileDiagnosticsParams,
-        inlay_hints::PullInlayHintsParams, on_hover::OnHoverParams,
+        code_actions::CodeActionsParams,
+        diagnostics::{DatabaseChecks, PullFileDiagnosticsParams},
+        inlay_hints::PullInlayHintsParams,
+        on_hover::OnHoverParams,
         semantic_tokens::PullSemanticTokensParams,
     },
     workspace::{
@@ -206,10 +215,12 @@ fn diagnostics_and_code_actions(
             max_diagnostics: u32::MAX,
             only: vec![],
             skip: vec![],
+            database_checks: DatabaseChecks::Run,
         })
         .unwrap();
     workspace
         .pull_code_actions(CodeActionsParams {
+            generation: None,
             project_key: *project_key,
             path: path.clone(),
             cursor_position: at,
@@ -229,6 +240,7 @@ fn hover_and_inlay_hints(
     let at = TextSize::try_from(offset + 9).unwrap();
     workspace
         .on_hover(OnHoverParams {
+            generation: None,
             project_key: *project_key,
             path: path.clone(),
             position: at,
@@ -237,6 +249,7 @@ fn hover_and_inlay_hints(
     let end = TextSize::try_from((offset + 2_000).min(sql.len())).unwrap();
     workspace
         .pull_inlay_hints(PullInlayHintsParams {
+            generation: None,
             project_key: *project_key,
             path: path.clone(),
             range: TextRange::new(TextSize::try_from(offset).unwrap(), end),
@@ -248,6 +261,7 @@ fn hover_and_inlay_hints(
 fn all_tokens((workspace, project_key): &(WorkspaceServer, ProjectKey), path: &PgLSPath) {
     workspace
         .pull_semantic_tokens(PullSemanticTokensParams {
+            generation: None,
             project_key: *project_key,
             path: path.clone(),
             range: None,
@@ -337,10 +351,12 @@ async fn caches_follow_the_document_through_many_edits(test_db: PgPool) {
         mib(after_edits)
     );
 
-    // Every statement of the document, including the function bodies, has a parse result, a
-    // tree, and its references, and nothing else is cached.
+    // Every statement of the document, including the function bodies, has a parse result and
+    // its references, and nothing else is cached. Tree-sitter trees are built for the
+    // statements that need one, like those the database checks check, so there are at most as
+    // many as statements.
     assert_eq!(stats.parse_results, stats.statements, "{stats:?}");
-    assert_eq!(stats.trees, stats.statements, "{stats:?}");
+    assert!(stats.trees <= stats.statements, "{stats:?}");
     assert_eq!(stats.resolved_statements, stats.statements, "{stats:?}");
     assert!(stats.analysis);
     // The document stays within 10% of its length, so the memory doesn't grow with the edits.

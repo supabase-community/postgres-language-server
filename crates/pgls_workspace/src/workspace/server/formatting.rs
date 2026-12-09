@@ -1,18 +1,20 @@
 //! Formatting of a document. Each statement is printed on its own, and the text between the
 //! statements is kept, since the parser drops comments.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use pgls_analyser::STOP_CHECK_INTERVAL;
 use pgls_diagnostics::{DiagnosticExt, serde::Diagnostic as SDiagnostic};
-use pgls_pretty_print::FormatConfig;
-use pgls_text_size::TextRange;
+use pgls_pretty_print::{FormatConfig, FormatStatementParams};
+use pgls_text_size::{TextRange, TextSize};
 
-use super::{
-    StatementId,
-    document::{Document, FormatStatementMapper},
-    sql_function,
-};
+use pgls_query_ext::diagnostics::SyntaxDiagnostic;
+use pgls_templating::Template;
+
+use super::{StatementId, document::Document, sql_function};
 use crate::{
     WorkspaceError,
     features::format::{PullFormattingResult, StatementFormatResult},
@@ -67,11 +69,12 @@ pub(super) fn format_document(
     let mut formatted_output = String::new();
 
     let mut format_candidates = Vec::new();
-    for candidate in doc.iter(FormatStatementMapper) {
+    for stmt in doc.statements() {
         if stops() {
             return None;
         }
-        format_candidates.push(candidate);
+        let ast_result = doc.parse(&stmt);
+        format_candidates.push((stmt, ast_result));
     }
     let mut formatted_sql_fn_bodies = HashMap::new();
 
@@ -79,36 +82,40 @@ pub(super) fn format_document(
     // statements is left as written.
     if !settings.skip_fn_bodies {
         let mut statements_per_body: HashMap<StatementId, usize> = HashMap::new();
-        for (id, ..) in &format_candidates {
-            if let Some(parent_id) = id.parent() {
+        for (stmt, _) in &format_candidates {
+            if let Some(parent_id) = stmt.id().parent() {
                 *statements_per_body.entry(parent_id).or_default() += 1;
             }
         }
-        for (id, _stmt_range, text, ast_result) in &format_candidates {
-            if !id.is_child() {
-                continue;
-            }
-
-            let Some(parent_id) = id.parent() else {
+        for (stmt, ast_result) in &format_candidates {
+            let Some(parent_id) = stmt.id().parent() else {
                 continue;
             };
 
-            if statements_per_body.get(&parent_id) != Some(&1) {
+            // A body with placeholders is kept as written, so that the strings with them stay
+            // the same.
+            if statements_per_body.get(&parent_id) != Some(&1)
+                || doc.touches_placeholder(stmt.range())
+            {
                 continue;
             }
             if stops() {
                 return None;
             }
 
-            let Ok(ast) = ast_result else {
+            let Ok(ast) = &**ast_result else {
                 continue;
             };
 
-            let Ok(result) = pgls_pretty_print::format_statement(ast, text, &config) else {
+            let text = doc.sql(stmt);
+            let Ok(result) =
+                pgls_pretty_print::format_statement(FormatStatementParams::new(ast, text, &config))
+            else {
                 continue;
             };
 
-            let Some(formatted) = restore_named_parameters(text, &result.formatted, ast) else {
+            let Some(formatted) = restore_named_parameters(text, &result.formatted, ast, None)
+            else {
                 continue;
             };
 
@@ -126,10 +133,11 @@ pub(super) fn format_document(
     // Formatting a range leaves everything outside its statements as written.
     let collapses_blank_lines = range.is_none();
 
-    for (id, stmt_range, text, ast_result) in format_candidates {
-        if id.is_child() {
+    for (stmt, ast_result) in &format_candidates {
+        if stmt.is_embedded() {
             continue;
         }
+        let (stmt_range, text) = (stmt.range(), doc.sql(stmt));
         if stops() {
             return None;
         }
@@ -151,20 +159,74 @@ pub(super) fn format_document(
             formatted_output.push_str(gap);
         }
         last_end = stmt_end;
+        // The statement as written in the file, without the placeholders of the host.
+        let written = &source[stmt_start..stmt_end];
 
-        // Leave statements outside the requested range untouched, and those with `ENVSUB`
-        // expansions, whose text holds placeholders.
-        if range.is_some_and(|filter_range| stmt_range.intersect(filter_range).is_none())
-            || doc.touches_placeholder(stmt_range)
-        {
-            formatted_output.push_str(&source[stmt_start..stmt_end]);
+        // Leave statements outside the requested range untouched.
+        if range.is_some_and(|filter_range| stmt_range.intersect(filter_range).is_none()) {
+            formatted_output.push_str(written);
+            continue;
+        }
+        let unrestorable = |message: &str| {
+            SDiagnostic::new(
+                pgls_diagnostics::Error::from(WorkspaceError::format_error(format!(
+                    "{message} could not be restored after formatting, the statement was left \
+                     untouched"
+                )))
+                .with_file_path(path)
+                .with_file_span(stmt_range),
+            )
+        };
+
+        // A template placeholder that can't be read where it is, like an alias without `AS`, may
+        // parse as something else, like `four $1` as a cast: the statement stays as written.
+        if let Some(ambiguity) = doc.ambiguity_in(stmt_range) {
+            diagnostics.push(SDiagnostic::new(
+                pgls_diagnostics::Error::from(SyntaxDiagnostic::new(
+                    ambiguity.message(source),
+                    Some(ambiguity.placeholder),
+                ))
+                .with_file_path(path),
+            ));
+            formatted_output.push_str(written);
             continue;
         }
 
-        match ast_result {
+        match &**ast_result {
             Ok(ast) => {
-                let mut ast = ast;
-                if let Some(formatted_sql_fn_body) = formatted_sql_fn_bodies.get(&id) {
+                // A statement that the splitter ended at the next one stays as written, see
+                // `Document::terminator`.
+                let Some(terminator) = doc.terminator(stmt_range) else {
+                    formatted_output.push_str(written);
+                    continue;
+                };
+                // A statement with placeholders of the host, like a goose `ENVSUB` expansion or
+                // a template directive, is printed with a tag for each placeholder, see
+                // [`pgls_templating::Tagged`].
+                let tagged = if doc.touches_placeholder(stmt_range) {
+                    match doc
+                        .preprocessed()
+                        .and_then(|preprocessed| preprocessed.tag(source, stmt_range))
+                        .and_then(|tagged| {
+                            let converted = pgls_lexer::convert_to_positional_params(&tagged.text);
+                            let ast = pgls_query::parse(&converted).ok()?.into_root()?;
+                            Some((tagged, Arc::new(ast)))
+                        }) {
+                        Some(tagged) => Some(tagged),
+                        None => {
+                            diagnostics.push(unrestorable("Placeholders"));
+                            formatted_output.push_str(written);
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let (mut ast, text) = match &tagged {
+                    Some((tagged, ast)) => (Arc::clone(ast), tagged.text.as_str()),
+                    None => (Arc::clone(ast), text),
+                };
+                if let Some(formatted_sql_fn_body) = formatted_sql_fn_bodies.get(stmt.id()) {
                     // Copies the tree only for the functions whose body is replaced.
                     sql_function::set_formatted_sql_fn_body(
                         Arc::make_mut(&mut ast),
@@ -172,12 +234,25 @@ pub(super) fn format_document(
                     );
                 }
 
-                match pgls_pretty_print::format_statement(&ast, &text, &config) {
-                    Ok(result) => match restore_named_parameters(&text, &result.formatted, &ast) {
+                match pgls_pretty_print::format_statement(FormatStatementParams {
+                    terminator,
+                    ..FormatStatementParams::new(&ast, text, &config)
+                }) {
+                    // The printer may write the directive of a template, like the `% c` of
+                    // `timest % cast(...)` for `timest%amptz '...'`, also in a statement without
+                    // one, which would change what the host writes.
+                    Ok(result) => match restore_named_parameters(
+                        text,
+                        &result.formatted,
+                        &ast,
+                        tagged.as_ref().map(|(tagged, _)| tagged),
+                    )
+                    .filter(|formatted| doc.template().keeps_directives(written, formatted))
+                    {
                         Some(formatted) => {
-                            if text != formatted {
+                            if written != formatted {
                                 statements.push(StatementFormatResult {
-                                    original: text.clone(),
+                                    original: written.to_owned(),
                                     formatted: formatted.clone(),
                                     range: stmt_range,
                                 });
@@ -185,17 +260,14 @@ pub(super) fn format_document(
                             formatted_output.push_str(&formatted);
                         }
                         None => {
-                            diagnostics.push(SDiagnostic::new(
-                                pgls_diagnostics::Error::from(WorkspaceError::format_error(
-                                    "Named parameters could not be restored after \
-                                             formatting, the statement was left untouched"
-                                        .to_string(),
-                                ))
-                                .with_file_path(path)
-                                .with_file_span(stmt_range),
+                            diagnostics.push(unrestorable(
+                                if tagged.is_some() || doc.template() != Template::None {
+                                    "Placeholders"
+                                } else {
+                                    "Named parameters"
+                                },
                             ));
-
-                            formatted_output.push_str(&text);
+                            formatted_output.push_str(written);
                         }
                     },
                     Err(err) => {
@@ -207,16 +279,17 @@ pub(super) fn format_document(
                             .with_file_span(stmt_range),
                         ));
 
-                        formatted_output.push_str(&text);
+                        formatted_output.push_str(written);
                     }
                 }
             }
             Err(syntax_err) => {
                 diagnostics.push(SDiagnostic::new(
-                    pgls_diagnostics::Error::from(syntax_err).with_file_path(path),
+                    pgls_diagnostics::Error::from(syntax_err.clone().span(stmt_range))
+                        .with_file_path(path),
                 ));
 
-                formatted_output.push_str(&text);
+                formatted_output.push_str(written);
             }
         }
     }
@@ -247,12 +320,35 @@ pub(super) fn format_document(
     })
 }
 
-/// Keeps at most one blank line in `text`, which only holds whitespace and comments.
+/// Keeps at most one blank line in `text`, which only holds whitespace and comments. `\n` only:
+/// the formatter writes its output with `\n`. The lines of a block comment stay as written, also
+/// one that runs to the end of the text.
 fn collapse_blank_lines(text: &str) -> String {
+    let lexed = pgls_lexer::lex(text);
+    let block_comments: Vec<TextRange> = lexed
+        .tokens()
+        .enumerate()
+        .filter(|(idx, kind)| {
+            *kind == pgls_lexer::SyntaxKind::COMMENT && lexed.text(*idx).starts_with("/*")
+        })
+        .map(|(idx, _)| lexed.range(idx))
+        .collect();
     let mut result = String::with_capacity(text.len());
     // Line breaks since the last text that is not whitespace. Two make a blank line.
     let mut line_breaks = 0;
+    let mut start = TextSize::from(0);
     for line in text.split_inclusive('\n') {
+        let line_start = start;
+        start += TextSize::of(line);
+        let first = block_comments.partition_point(|comment| comment.end() <= line_start);
+        if block_comments
+            .get(first)
+            .is_some_and(|comment| comment.start() < line_start)
+        {
+            result.push_str(line);
+            line_breaks = usize::from(line.ends_with('\n'));
+            continue;
+        }
         let is_blank = line.trim().is_empty();
         let ends_line = line.ends_with('\n');
         if is_blank && ends_line {
@@ -271,27 +367,46 @@ fn collapse_blank_lines(text: &str) -> String {
     result
 }
 
-/// Put psql named parameters back where the formatter printed their placeholders.
+/// Put psql named parameters back where the formatter printed their placeholders, and then the
+/// text of the file in place of the placeholders of `tagged`, see [`pgls_templating::Tagged`].
 ///
-/// The parser only ever sees placeholders, so the printed statement carries `$1` or a bare
-/// identifier instead of `:'agen_code'` or `:raw_data`. Substitution happens on the token stream
-/// so that a `$1` inside a string literal is left alone, and the result is proven by converting it
-/// back and comparing the normalized ASTs: a statement that does not survive that round trip is
-/// reported as unrestorable and kept as it was written.
+/// The parser only ever sees placeholders, so the printed statement carries `$1`, `':fname'` or a
+/// bare identifier instead of `:id`, `:'fname'` or `:raw_data`. Substitution happens on the token
+/// stream so that a `$1` inside a string literal is left alone, and the result is proven by
+/// converting it back and comparing the normalized ASTs and the string placeholders, and the ASTs
+/// of the text as written when that parses too: a statement that does not survive that round
+/// trip is reported as unrestorable and kept as it was written.
 fn restore_named_parameters(
     original: &str,
     formatted: &str,
     original_ast: &pgls_query::NodeEnum,
+    tagged: Option<&pgls_templating::Tagged>,
 ) -> Option<String> {
     use pgls_lexer::{SyntaxKind, lex};
 
     let conversion = pgls_lexer::convert_to_positional_params_with_metadata(original);
 
-    if conversion.identifier_replacements.is_empty() && conversion.value_replacements.is_empty() {
-        return Some(formatted.to_string());
+    if conversion.identifier_replacements.is_empty()
+        && conversion.value_replacements.is_empty()
+        && conversion.string_replacements.is_empty()
+    {
+        return match tagged {
+            Some(tagged) => tagged.restore(formatted),
+            None => Some(formatted.to_string()),
+        };
     }
 
     if !conversion.restorable {
+        return None;
+    }
+
+    // libpg_query reads a named parameter after a type name, like psql's `at :x`, as the typed
+    // literal `at $1`, which the printer writes as `cast(:x as at)`. psql writes the value of the
+    // variable there, like the alias of `at foo`, which the cast would read differently.
+    if original_ast
+        .literal_parameters()
+        .any(|param| conversion.replaces_value(param.number))
+    {
         return None;
     }
 
@@ -307,6 +422,9 @@ fn restore_named_parameters(
 
         let replacement = match kind {
             SyntaxKind::IDENT => conversion.identifier_replacements.get(text),
+            SyntaxKind::STRING | SyntaxKind::DOLLAR_QUOTED_STRING => {
+                conversion.string_replacement(kind, text)
+            }
             SyntaxKind::POSITIONAL_PARAM => text
                 .trim_start_matches('$')
                 .parse::<usize>()
@@ -321,15 +439,101 @@ fn restore_named_parameters(
         }
     }
 
-    let reparsed = pgls_query::parse(&pgls_lexer::convert_to_positional_params(&restored)).ok()?;
+    // A string placeholder that the printer joined with the strings that continue it isn't
+    // restored, but parses the same, so the placeholders are compared as well. So are the
+    // parameters as written: one that ran into the name before it, like psql's `:f` in `T:f`,
+    // converted to the name `T$1`, which the printer writes as `"t$1"`, or a `$2` of the text in
+    // `$2 - $u`, where `$u` is converted to `$2` too and put back in its place. They are compared
+    // by their text, in any order, since the printer may move a clause.
+    let reconverted = pgls_lexer::convert_to_positional_params_with_metadata(&restored);
+    // An `@name` that the conversion reads as the operator `@`, like in `a @b`, isn't one.
+    let converted: HashSet<&str> = conversion
+        .value_replacements
+        .values()
+        .chain(conversion.identifier_replacements.values())
+        .map(String::as_str)
+        .collect();
+    let parameters = |text: &str| {
+        let lexed = lex(text);
+        let mut parameters: Vec<String> = lexed
+            .tokens()
+            .enumerate()
+            .filter(|(idx, kind)| match kind {
+                SyntaxKind::POSITIONAL_PARAM => true,
+                SyntaxKind::NAMED_PARAM => converted.contains(lexed.text(*idx)),
+                _ => false,
+            })
+            .map(|(idx, _)| lexed.text(idx).to_string())
+            .collect();
+        parameters.sort_unstable();
+        parameters
+    };
+    if reconverted.string_replacements != conversion.string_replacements
+        || parameters(&restored) != parameters(original)
+    {
+        return None;
+    }
+    let reparsed = pgls_query::parse(&reconverted.sql).ok()?;
     let mut restored_ast = reparsed.into_root()?;
     let mut expected_ast = original_ast.clone();
     pgls_pretty_print::normalize_ast(&mut restored_ast);
     pgls_pretty_print::normalize_ast(&mut expected_ast);
+    if restored_ast != expected_ast {
+        return None;
+    }
 
-    if restored_ast == expected_ast {
-        Some(restored)
-    } else {
-        None
+    // Postgres may also read the statement as written, with an `@name` as the prefix operator
+    // `@` applied to `name`: `@a::int` is `@(a::int)`, so `cast(@a as int)` would mean something
+    // else. The restored statement has to parse the same under that reading as well. The tags of
+    // a host are plain names there, since `$pgls_t0` doesn't parse as written.
+    //
+    // With the tags as names, a placeholder is a name, like the host's value: libpg_query reads
+    // `at $1` as the typed literal `at '...'`, but `at U%d` is the column `at` with an alias. A
+    // statement that only parses with its other named parameters converted, like `$P`, is read
+    // that way.
+    let readable = |text: &str| match tagged {
+        Some(_) => pgls_templating::Tagged::readable(text),
+        None => text.to_string(),
+    };
+    let written = pgls_query::parse(&readable(original))
+        .ok()
+        .and_then(|p| p.into_root())
+        .map(|ast| (ast, false))
+        .or_else(|| {
+            tagged?;
+            let converted = pgls_lexer::convert_to_positional_params(&readable(original));
+            Some((pgls_query::parse(&converted).ok()?.into_root()?, true))
+        });
+    if let Some((mut written_ast, converted)) = written {
+        let restored_text = readable(&restored);
+        let restored_text = if converted {
+            pgls_lexer::convert_to_positional_params(&restored_text)
+        } else {
+            restored_text
+        };
+        let mut restored_ast = pgls_query::parse(&restored_text).ok()?.into_root()?;
+        // The formatted body of a SQL function, which `original_ast` has, see
+        // `sql_function::set_formatted_sql_fn_body`.
+        if let (
+            pgls_query::NodeEnum::CreateFunctionStmt(written),
+            pgls_query::NodeEnum::CreateFunctionStmt(formatted),
+        ) = (&mut written_ast, original_ast)
+            && let (Some(body), Some(formatted_body)) =
+                (written.option_value_mut("as"), formatted.option_value("as"))
+        {
+            *body = formatted_body.to_string();
+        }
+        pgls_pretty_print::normalize_ast(&mut written_ast);
+        pgls_pretty_print::normalize_ast(&mut restored_ast);
+        if restored_ast != written_ast {
+            return None;
+        }
+    }
+
+    // The text of the file in place of the placeholders of a host, after the checks above, which
+    // compare the statement with its tags.
+    match tagged {
+        Some(tagged) => tagged.restore(&restored),
+        None => Some(restored),
     }
 }

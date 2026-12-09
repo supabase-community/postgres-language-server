@@ -10,6 +10,9 @@
 //! - [`MigrationTool::read`]: what the text says, like its up and down sections, and what the
 //!   tool replaces in it before it runs it, like goose's `ENVSUB`.
 //!
+//! For the diagnostics of a migration, it also asks [`MigrationTool::psql_diagnostics`]: the psql
+//! syntax that the tool can't run.
+//!
 //! `init` asks every tool for its projects with [`detect::find_projects`].
 //!
 //! The tools:
@@ -22,6 +25,7 @@ mod dbmate;
 pub mod detect;
 mod goose;
 mod markers;
+mod psql;
 mod supabase;
 
 use std::path::Path;
@@ -33,6 +37,8 @@ use serde::{Deserialize, Serialize};
 
 pub use detect::{Detected, LocalDatabase, Root};
 pub use markers::{Direction, SectionMarkerDiagnostic, Unit};
+pub use pgls_templating::Preprocessed;
+pub use psql::PsqlSyntaxDiagnostic;
 
 // The value of `migrations.tool`: the doc comments are the documentation of the setting.
 /// The migration tool that runs the migration files.
@@ -152,6 +158,36 @@ impl MigrationTool {
             Self::Goose => goose::read(text),
         }
     }
+
+    /// `text` as the tool would run it, with a sample value for each part that it replaces, like
+    /// an expansion of goose's `ENVSUB`, see [`pgls_templating::Expansion::render`].
+    #[cfg(feature = "testing")]
+    pub fn render(self, text: &str) -> String {
+        match self {
+            Self::Goose => {
+                pgls_templating::Expansion::render(text, &goose::envsub_expansions(text))
+            }
+            Self::Plain | Self::Supabase | Self::Dbmate => text.to_string(),
+        }
+    }
+
+    /// The psql meta-commands and variables in the text of a migration, if the tool runs it
+    /// without psql. Postgres receives them as written and rejects them.
+    pub fn psql_diagnostics(self, text: &str) -> Vec<PsqlSyntaxDiagnostic> {
+        match self {
+            // Plain SQL files are run by hand, often with psql.
+            Self::Plain => Vec::new(),
+            // The Supabase CLI sends the statements one by one:
+            // https://github.com/supabase/cli/blob/4917b23eca3248faa5bda108a7f7c71093a9b5c9/apps/cli/src/command-internal/migration-apply.ts#L431-L436
+            // dbmate sends each section as one query:
+            // https://github.com/amacneil/dbmate/blob/744050a0e7b3c10f3831c3039e18a9c8d1a2c00d/pkg/dbmate/db.go#L438-L440
+            // goose sends the statements one by one:
+            // https://github.com/pressly/goose/blob/e1ba75a648286c2b1224f3b3d1e0b15280e4c45d/migration_sql.go#L37-L39
+            Self::Supabase | Self::Dbmate | Self::Goose => {
+                PsqlSyntaxDiagnostic::all_in(text, self.name())
+            }
+        }
+    }
 }
 
 /// What a migration tool keeps in the database it migrates.
@@ -234,46 +270,6 @@ impl Script {
     }
 }
 
-/// The text that the analysis reads instead of the file as written, with placeholders where the
-/// migration tool replaces parts of it, like goose's `ENVSUB`. It has the length of the file, so
-/// that the offsets of diagnostics, fixes and editor positions are the same in both.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Preprocessed {
-    pub text: String,
-    /// The ranges that the tool replaces when it runs the file, in file order. The text holds a
-    /// placeholder there, or the file as written where a placeholder wouldn't parse, like in a
-    /// string literal.
-    pub placeholders: Vec<TextRange>,
-    /// The placeholders that stay as written in a value, like in a string literal, in file
-    /// order. The text holds what is written there, not the value that the tool puts there.
-    pub unknown_values: Vec<TextRange>,
-}
-
-impl Preprocessed {
-    /// Whether `range` overlaps a placeholder. An empty range touches it if it's inside it.
-    pub fn touches_placeholder(&self, range: TextRange) -> bool {
-        self.placeholders
-            .iter()
-            .any(|placeholder| overlaps(*placeholder, range))
-    }
-
-    /// Whether `range` overlaps a placeholder that stays as written in a value.
-    pub fn touches_unknown_value(&self, range: TextRange) -> bool {
-        self.unknown_values
-            .iter()
-            .any(|placeholder| overlaps(*placeholder, range))
-    }
-}
-
-/// Whether `range` overlaps `placeholder`. An empty range overlaps it if it's inside it.
-fn overlaps(placeholder: TextRange, range: TextRange) -> bool {
-    if range.is_empty() {
-        placeholder.start() < range.start() && range.start() < placeholder.end()
-    } else {
-        placeholder.start() < range.end() && range.start() < placeholder.end()
-    }
-}
-
 /// A file in the migrations folder is a migration. Its version is the number that starts its
 /// name, `<version>_<name>.sql`, or the name of its folder, `<version>_<name>/up.sql`.
 fn numbered(
@@ -303,12 +299,9 @@ fn numbered(
     }
 }
 
-/// A number with leading zeros, like `000201` or `20240101120000`.
+/// A number with leading zeros, like `000201`, `0000` or `20240101120000`.
 fn number(text: &str) -> Option<Version> {
-    text.trim_start_matches('0')
-        .parse()
-        .ok()
-        .map(Version::Number)
+    text.parse().ok().map(Version::Number)
 }
 
 /// Whether the path is inside the migrations directory.
@@ -333,6 +326,24 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    #[test]
+    fn psql_syntax_is_reported_for_the_tools_that_run_migrations_without_psql() {
+        let text = "\\set ON_ERROR_STOP on\ncreate table t (a int[]);\nselect a[1:n], :'v', '\\' from t;\n";
+        for tool in [
+            MigrationTool::Supabase,
+            MigrationTool::Dbmate,
+            MigrationTool::Goose,
+        ] {
+            let spans: Vec<&str> = tool
+                .psql_diagnostics(text)
+                .iter()
+                .map(|diagnostic| &text[diagnostic.span])
+                .collect();
+            assert_eq!(spans, ["\\set ON_ERROR_STOP on", ":'v'"], "{}", tool.name());
+        }
+        assert!(MigrationTool::Plain.psql_diagnostics(text).is_empty());
+    }
 
     pub(crate) fn sections(text: &str, tool: MigrationTool) -> Vec<(&str, Direction, bool)> {
         tool.read(text)
@@ -408,6 +419,16 @@ mod tests {
             version_of(&path, &migrations_dir),
             Some(Version::Number(201))
         );
+    }
+
+    #[test]
+    fn test_get_migration_prefix_zero() {
+        let temp_dir = setup();
+        let migrations_dir = temp_dir.path().to_path_buf();
+        let path = migrations_dir.join("0000_init.sql");
+        fs::write(&path, "").unwrap();
+
+        assert_eq!(version_of(&path, &migrations_dir), Some(Version::Number(0)));
     }
 
     #[test]

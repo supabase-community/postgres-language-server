@@ -2,7 +2,7 @@ use convert_case::{Case, Casing};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
-use crate::keywords::{KeywordKinds, keyword_kinds};
+use pgls_tokenizer::Keyword;
 
 const STRUCTURAL_PUNCT: &[(&str, &str)] = &[
     (";", "SEMICOLON"), // Statement terminator - structural
@@ -56,31 +56,7 @@ const VARIANT_DATA: &[(&str, &str)] = &[
     ("WORD", "String"),                   // usage, maintain (rendered with the keyword case)
 ];
 
-pub fn token_kind_mod() -> proc_macro2::TokenStream {
-    let keywords = keyword_kinds().expect("Failed to get keyword kinds");
-
-    let KeywordKinds {
-        all_keywords,
-        categories,
-    } = keywords;
-
-    let category_match_arms: Vec<TokenStream> = categories
-        .iter()
-        .map(|(name, category)| {
-            let variant = format_ident!(
-                "{}",
-                match category.as_str() {
-                    "UNRESERVED_KEYWORD" => "Unreserved",
-                    "COL_NAME_KEYWORD" => "ColName",
-                    "TYPE_FUNC_NAME_KEYWORD" => "TypeFuncName",
-                    "RESERVED_KEYWORD" => "Reserved",
-                    other => panic!("unknown keyword category {other}"),
-                }
-            );
-            quote! { #name => Some(KeywordCategory::#variant) }
-        })
-        .collect();
-
+pub(crate) fn token_kind_mod() -> proc_macro2::TokenStream {
     let mut enum_variants: Vec<TokenStream> = Vec::new();
     let mut from_kw_match_arms: Vec<TokenStream> = Vec::new();
     let mut render_kw_match_arms: Vec<TokenStream> = Vec::new();
@@ -99,11 +75,8 @@ pub fn token_kind_mod() -> proc_macro2::TokenStream {
     };
 
     // collect keywords
-    for kw in &all_keywords {
-        if kw.to_uppercase().contains("WHITESPACE") {
-            continue; // Skip whitespace as it is handled separately
-        }
-
+    for keyword in Keyword::ALL {
+        let kw = keyword.name;
         let kind_ident = format_ident!("{}_KW", kw.to_case(Case::UpperSnake));
 
         enum_variants.push(quote! { #kind_ident });
@@ -146,28 +119,6 @@ pub fn token_kind_mod() -> proc_macro2::TokenStream {
             #(#enum_variants),*,
         }
 
-        /// The grammar category of a keyword, which decides where it can be used as a name.
-        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-        pub enum KeywordCategory {
-            /// Usable as any name.
-            Unreserved,
-            /// Usable as a column or table name, but not as a function or type name.
-            ColName,
-            /// Usable as a function or type name, but not as a column or table name.
-            TypeFuncName,
-            /// Only usable as a column label (after `AS`) or when quoted.
-            Reserved,
-        }
-
-        /// Returns the category of `ident` when it is a keyword. `ident` must be lowercase, the
-        /// way the parser stores an unquoted name.
-        pub fn keyword_category(ident: &str) -> Option<KeywordCategory> {
-            match ident {
-                #(#category_match_arms),*,
-                _ => None
-            }
-        }
-
         impl TokenKind {
             pub(crate) fn from_keyword(ident: &str) -> Option<TokenKind> {
                 let lower_ident = ident.to_ascii_lowercase();
@@ -191,13 +142,16 @@ pub fn token_kind_mod() -> proc_macro2::TokenStream {
                     TokenKind::DOUBLE_COLON => "::".to_string(),
                     TokenKind::DOLLAR => "$".to_string(),
                     TokenKind::IDENT(ident) => ident.clone(),
+                    // Only ASCII letters: Postgres folds no others in a name, so `Ѻ` or `ß`
+                    // in another case would be another name.
+                    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scansup.c#L46
                     TokenKind::TYPE_IDENT(type_name) => match config.type_case {
-                        crate::config::KeywordCase::Upper => type_name.to_uppercase(),
-                        crate::config::KeywordCase::Lower => type_name.to_lowercase(),
+                        crate::config::KeywordCase::Upper => type_name.to_ascii_uppercase(),
+                        crate::config::KeywordCase::Lower => type_name.to_ascii_lowercase(),
                     },
                     TokenKind::WORD(word) => match config.keyword_case {
-                        crate::config::KeywordCase::Upper => word.to_uppercase(),
-                        crate::config::KeywordCase::Lower => word.to_lowercase(),
+                        crate::config::KeywordCase::Upper => word.to_ascii_uppercase(),
+                        crate::config::KeywordCase::Lower => word.to_ascii_lowercase(),
                     },
                     TokenKind::STRING(s) => s.clone(),
                     TokenKind::ESC_STRING(s) => s.clone(),

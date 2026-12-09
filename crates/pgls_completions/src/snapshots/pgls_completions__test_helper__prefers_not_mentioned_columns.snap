@@ -76,10 +76,10 @@ select o.id, a| from public.one o join public.two on o.id = t.id;
 
 Results:
 o.a - public.one.a (Column)
-abbrev - pg_catalog.pg_timezone_abbrevs.abbrev (Column)
-action_condition - information_schema.triggers.action_condition (Column)
-action_order - information_schema.triggers.action_order (Column)
-action_orientation - information_schema.triggers.action_orientation (Column)
+array - array (Keyword)
+auth - auth (Schema)
+information_schema - information_schema (Schema)
+pg_catalog - pg_catalog (Schema)
 
 --------------
 
@@ -99,10 +99,7 @@ select o.id, a, b| from public.one o join public.two on o.id = t.id;
 
 Results:
 o.b - public.one.b (Column)
-backend_start - pg_catalog.pg_stat_activity.backend_start (Column)
-backend_type - pg_catalog.pg_stat_activity.backend_type (Column)
-backend_xid - pg_catalog.pg_stat_activity.backend_xid (Column)
-backend_xmin - pg_catalog.pg_stat_activity.backend_xmin (Column)
+public - public (Schema)
 
 --------------
 
@@ -121,10 +118,10 @@ select o.id, a, b, c| from public.one o join public.two on o.id = t.id;
 
 Results:
 c - public.two.c (Column)
-cache_size - pg_catalog.pg_sequences.cache_size (Column)
-calls - pg_catalog.pg_stat_user_functions.calls (Column)
 cast - cast (Keyword)
-castcontext - pg_catalog.pg_cast.castcontext (Column)
+public - public (Schema)
+pg_catalog - pg_catalog (Schema)
+information_schema - information_schema (Schema)
 
 --------------
 
@@ -144,9 +141,7 @@ select o.id, a, b, c, d| from public.one o join public.two on o.id = t.id;
 Results:
 d - public.two.d (Column)
 id - public.two.id (Column)
-data - pg_catalog.pg_largeobject.data (Column)
-data_type - pg_catalog.pg_sequences.data_type (Column)
-database - pg_catalog.pg_hba_file_rules.database (Column)
+o.id - public.one.id (Column)
 
 --------------
 
@@ -165,10 +160,9 @@ select o.id, a, b, c, d, e| from public.one o join public.two on o.id = t.id;
 
 Results:
 e - public.two.e (Column)
-elem_count_histogram - pg_catalog.pg_stats.elem_count_histogram (Column)
-encoding - pg_catalog.pg_database.encoding (Column)
-encrypted - pg_catalog.pg_stat_gssapi.encrypted (Column)
-enforced - information_schema.table_constraints.enforced (Column)
+exists - exists (Keyword)
+one - public.one (Table)
+information_schema - information_schema (Schema)
 
 --------------
 
@@ -213,10 +207,10 @@ select i| from public.one o join public.two on o.id = t.id;
 
 Results:
 id - public.two.id (Column)
-ident - pg_catalog.pg_backend_memory_contexts.ident (Column)
-identity_cycle - information_schema.columns.identity_cycle (Column)
-identity_generation - information_schema.columns.identity_generation (Column)
-identity_increment - information_schema.columns.identity_increment (Column)
+o.id - public.one.id (Column)
+interval - interval (Keyword)
+information_schema - information_schema (Schema)
+public - public (Schema)
 
 --------------
 
@@ -235,10 +229,10 @@ select id, a| from public.one o join public.two on o.id = t.id;
 
 Results:
 o.a - public.one.a (Column)
-abbrev - pg_catalog.pg_timezone_abbrevs.abbrev (Column)
-action_condition - information_schema.triggers.action_condition (Column)
-action_order - information_schema.triggers.action_order (Column)
-action_orientation - information_schema.triggers.action_orientation (Column)
+array - array (Keyword)
+auth - auth (Schema)
+information_schema - information_schema (Schema)
+pg_catalog - pg_catalog (Schema)
 
 --------------
 
@@ -257,10 +251,7 @@ select id, a, b| from public.one o join public.two on o.id = t.id;
 
 Results:
 o.b - public.one.b (Column)
-backend_start - pg_catalog.pg_stat_activity.backend_start (Column)
-backend_type - pg_catalog.pg_stat_activity.backend_type (Column)
-backend_xid - pg_catalog.pg_stat_activity.backend_xid (Column)
-backend_xmin - pg_catalog.pg_stat_activity.backend_xmin (Column)
+public - public (Schema)
 
 --------------
 
@@ -279,10 +270,10 @@ select id, a, b, c| from public.one o join public.two on o.id = t.id;
 
 Results:
 c - public.two.c (Column)
-cache_size - pg_catalog.pg_sequences.cache_size (Column)
-calls - pg_catalog.pg_stat_user_functions.calls (Column)
 cast - cast (Keyword)
-castcontext - pg_catalog.pg_cast.castcontext (Column)
+public - public (Schema)
+pg_catalog - pg_catalog (Schema)
+information_schema - information_schema (Schema)
 
 --------------
 
@@ -302,9 +293,7 @@ select id, a, b, c, d| from public.one o join public.two on o.id = t.id;
 Results:
 d - public.two.d (Column)
 id - public.two.id (Column)
-data - pg_catalog.pg_largeobject.data (Column)
-data_type - pg_catalog.pg_sequences.data_type (Column)
-database - pg_catalog.pg_hba_file_rules.database (Column)
+o.id - public.one.id (Column)
 
 --------------
 
@@ -323,10 +312,9 @@ select id, a, b, c, d, e| from public.one o join public.two on o.id = t.id;
 
 Results:
 e - public.two.e (Column)
-elem_count_histogram - pg_catalog.pg_stats.elem_count_histogram (Column)
-encoding - pg_catalog.pg_database.encoding (Column)
-encrypted - pg_catalog.pg_stat_gssapi.encrypted (Column)
-enforced - information_schema.table_constraints.enforced (Column)
+exists - exists (Keyword)
+one - public.one (Table)
+information_schema - information_schema (Schema)
 
 --------------
 

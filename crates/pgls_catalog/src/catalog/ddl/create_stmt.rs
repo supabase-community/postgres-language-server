@@ -1,11 +1,11 @@
+use pgls_query::QualifiedName;
 use pgls_query::{
     NodeEnum,
     protobuf::{CreateStmt, TableLikeOption},
 };
-use pgls_query_ext::utils::type_name;
 
 use crate::catalog::{Catalog, key, overlay::column_info};
-use crate::lookup::{CatalogView, ColumnInfo, Origin, RelationInfo, RelationKind};
+use crate::lookup::{ColumnInfo, Origin, RelationInfo, RelationKind};
 use crate::{Generated, Identity};
 
 /// The bit of `INCLUDING GENERATED` in `TableLikeClause.options`. The protobuf enum numbers the
@@ -68,7 +68,7 @@ pub(super) fn create_table(
 
     // Typed tables (`OF type`) take the attributes of the type.
     if let Some(of_type) = &n.of_typename {
-        let attributes = type_name(of_type).and_then(|name| {
+        let attributes = QualifiedName::of_type_name(of_type).and_then(|name| {
             c.type_(name.schema, name.name, search_path)
                 .found()
                 .and_then(|type_info| type_info.attributes)
@@ -134,7 +134,7 @@ pub(super) fn create_table(
         c.children_with_own_columns.insert(new_key.clone());
     }
     for parent in parents {
-        c.children.entry(parent).or_default().push(new_key.clone());
+        c.children.push(parent, new_key.clone());
     }
 
     let kind = if n.partspec.is_some() {

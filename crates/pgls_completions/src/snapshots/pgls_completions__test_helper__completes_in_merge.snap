@@ -48,9 +48,6 @@ merge into u|
 Results:
 users - public.users (Table)
 public - public (Schema)
-information_schema.udt_privileges - information_schema.udt_privileges (Table)
-information_schema.usage_privileges - information_schema.usage_privileges (Table)
-information_schema.user_defined_types - information_schema.user_defined_types (Table)
 
 --------------
 
@@ -93,7 +90,6 @@ public - public (Schema)
 posts - public.posts (Table)
 pg_catalog - pg_catalog (Schema)
 pg_toast - pg_toast (Schema)
-information_schema.parameters - information_schema.parameters (Table)
 
 --------------
 
@@ -210,7 +206,8 @@ matched - matched (Keyword)
 merge into users u using posts p on p.post_id = u.id when matched |
 
 Results:
-by - by (Keyword)
+and - and (Keyword)
+then - then (Keyword)
 
 --------------
 
@@ -228,7 +225,7 @@ u.id - public.users.id (Column)
 u.name - public.users.name (Column)
 p.post_id - public.posts.post_id (Column)
 p.title - public.posts.title (Column)
-abbrev - pg_catalog.pg_timezone_abbrevs.abbrev (Column)
+checksum - public._sqlx_migrations.checksum (Column)
 
 --------------
 
@@ -264,7 +261,7 @@ u.id - public.users.id (Column)
 u.name - public.users.name (Column)
 p.post_id - public.posts.post_id (Column)
 p.title - public.posts.title (Column)
-abbrev - pg_catalog.pg_timezone_abbrevs.abbrev (Column)
+checksum - public._sqlx_migrations.checksum (Column)
 
 --------------
 
@@ -335,9 +332,9 @@ merge into users u using posts p on p.post_id = u.id when matched and p.title <>
 Results:
 id - public.users.id (Column)
 name - public.users.name (Column)
-abbrev - pg_catalog.pg_timezone_abbrevs.abbrev (Column)
-action_condition - information_schema.triggers.action_condition (Column)
-action_order - information_schema.triggers.action_order (Column)
+checksum - public._sqlx_migrations.checksum (Column)
+description - public._sqlx_migrations.description (Column)
+execution_time - public._sqlx_migrations.execution_time (Column)
 
 --------------
 
@@ -345,10 +342,10 @@ merge into users u using posts p on p.post_id = u.id when matched and p.title <>
 
 Results:
 name - public.users.name (Column)
-n_dead_tup - pg_catalog.pg_stat_all_tables.n_dead_tup (Column)
-n_distinct - pg_catalog.pg_stats.n_distinct (Column)
-n_ins_since_vacuum - pg_catalog.pg_stat_all_tables.n_ins_since_vacuum (Column)
-n_live_tup - pg_catalog.pg_stat_all_tables.n_live_tup (Column)
+description - public._sqlx_migrations.description (Column)
+execution_time - public._sqlx_migrations.execution_time (Column)
+installed_on - public._sqlx_migrations.installed_on (Column)
+version - public._sqlx_migrations.version (Column)
 
 --------------
 
@@ -360,7 +357,7 @@ u.id - public.users.id (Column)
 u.name - public.users.name (Column)
 p.post_id - public.posts.post_id (Column)
 p.title - public.posts.title (Column)
-abbrev - pg_catalog.pg_timezone_abbrevs.abbrev (Column)
+default - default (Keyword)
 
 --------------
 
@@ -426,7 +423,9 @@ matched - matched (Keyword)
 merge into users u using posts p on p.post_id = u.id when matched and p.title <> u.name then update set name = p.title when not matched |
 
 Results:
+and - and (Keyword)
 by - by (Keyword)
+then - then (Keyword)
 
 --------------
 
@@ -467,9 +466,9 @@ merge into users u using posts p on p.post_id = u.id when matched and p.title <>
 Results:
 id - public.users.id (Column)
 name - public.users.name (Column)
-abbrev - pg_catalog.pg_timezone_abbrevs.abbrev (Column)
-action_condition - information_schema.triggers.action_condition (Column)
-action_order - information_schema.triggers.action_order (Column)
+checksum - public._sqlx_migrations.checksum (Column)
+description - public._sqlx_migrations.description (Column)
+execution_time - public._sqlx_migrations.execution_time (Column)
 
 --------------
 
@@ -478,9 +477,9 @@ merge into users u using posts p on p.post_id = u.id when matched and p.title <>
 Results:
 id - public.users.id (Column)
 name - public.users.name (Column)
-abbrev - pg_catalog.pg_timezone_abbrevs.abbrev (Column)
-action_condition - information_schema.triggers.action_condition (Column)
-action_order - information_schema.triggers.action_order (Column)
+checksum - public._sqlx_migrations.checksum (Column)
+description - public._sqlx_migrations.description (Column)
+execution_time - public._sqlx_migrations.execution_time (Column)
 
 --------------
 
@@ -488,10 +487,10 @@ merge into users u using posts p on p.post_id = u.id when matched and p.title <>
 
 Results:
 id - public.users.id (Column)
-ident - pg_catalog.pg_backend_memory_contexts.ident (Column)
-identity_cycle - information_schema.columns.identity_cycle (Column)
-identity_generation - information_schema.columns.identity_generation (Column)
-identity_increment - information_schema.columns.identity_increment (Column)
+installed_on - public._sqlx_migrations.installed_on (Column)
+description - public._sqlx_migrations.description (Column)
+execution_time - public._sqlx_migrations.execution_time (Column)
+version - public._sqlx_migrations.version (Column)
 
 --------------
 
@@ -500,9 +499,9 @@ merge into users u using posts p on p.post_id = u.id when matched and p.title <>
 Results:
 id - public.users.id (Column)
 name - public.users.name (Column)
-abbrev - pg_catalog.pg_timezone_abbrevs.abbrev (Column)
-action_condition - information_schema.triggers.action_condition (Column)
-action_order - information_schema.triggers.action_order (Column)
+checksum - public._sqlx_migrations.checksum (Column)
+description - public._sqlx_migrations.description (Column)
+execution_time - public._sqlx_migrations.execution_time (Column)
 
 --------------
 
@@ -510,10 +509,10 @@ merge into users u using posts p on p.post_id = u.id when matched and p.title <>
 
 Results:
 name - public.users.name (Column)
-n_dead_tup - pg_catalog.pg_stat_all_tables.n_dead_tup (Column)
-n_distinct - pg_catalog.pg_stats.n_distinct (Column)
-n_ins_since_vacuum - pg_catalog.pg_stat_all_tables.n_ins_since_vacuum (Column)
-n_live_tup - pg_catalog.pg_stat_all_tables.n_live_tup (Column)
+description - public._sqlx_migrations.description (Column)
+execution_time - public._sqlx_migrations.execution_time (Column)
+installed_on - public._sqlx_migrations.installed_on (Column)
+version - public._sqlx_migrations.version (Column)
 
 --------------
 
@@ -539,9 +538,9 @@ merge into users u using posts p on p.post_id = u.id when matched and p.title <>
 Results:
 p.post_id - public.posts.post_id (Column)
 p.title - public.posts.title (Column)
-abbrev - pg_catalog.pg_timezone_abbrevs.abbrev (Column)
-action_condition - information_schema.triggers.action_condition (Column)
-action_order - information_schema.triggers.action_order (Column)
+default - default (Keyword)
+checksum - public._sqlx_migrations.checksum (Column)
+description - public._sqlx_migrations.description (Column)
 
 --------------
 
@@ -565,9 +564,9 @@ merge into users u using posts p on p.post_id = u.id when matched and p.title <>
 Results:
 p.post_id - public.posts.post_id (Column)
 p.title - public.posts.title (Column)
-abbrev - pg_catalog.pg_timezone_abbrevs.abbrev (Column)
-action_condition - information_schema.triggers.action_condition (Column)
-action_order - information_schema.triggers.action_order (Column)
+default - default (Keyword)
+checksum - public._sqlx_migrations.checksum (Column)
+description - public._sqlx_migrations.description (Column)
 
 --------------
 
@@ -591,9 +590,9 @@ merge into users u using posts p on p.post_id = u.id when matched and p.title <>
 
 Results:
 alter - alter (Keyword)
+call - call (Keyword)
 copy - copy (Keyword)
 create - create (Keyword)
 delete - delete (Keyword)
-drop - drop (Keyword)
 
 --------------

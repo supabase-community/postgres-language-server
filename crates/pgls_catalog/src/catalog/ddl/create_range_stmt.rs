@@ -1,6 +1,5 @@
-use pgls_query::protobuf::CreateRangeStmt;
-use pgls_query_ext::options::find_def_elem;
-use pgls_query_ext::utils::qualified_name;
+use pgls_query::QualifiedName;
+use pgls_query::protobuf::{CreateRangeStmt, DefElem};
 
 use crate::catalog::{Catalog, overlay::function_info};
 use crate::lookup::FunctionKind;
@@ -14,10 +13,10 @@ pub(super) fn apply_create_range_stmt(
     n: &CreateRangeStmt,
     search_path: &[String],
 ) {
-    let Some(name) = qualified_name(&n.type_name) else {
+    let Some(name) = QualifiedName::of(&n.type_name) else {
         return;
     };
-    if find_def_elem(&n.params, "multirange_type_name").is_some() {
+    if DefElem::find(&n.params, "multirange_type_name").is_some() {
         c.tainted = true;
         return;
     }

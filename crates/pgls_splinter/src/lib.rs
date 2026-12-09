@@ -138,11 +138,21 @@ pub async fn run_splinter(
     let mut diagnostics: Vec<SplinterDiagnostic> = results.into_iter().map(Into::into).collect();
 
     if let Some(config) = params.config {
+        // The workspace reports invalid patterns when it loads the configuration.
+        let invalid_pattern = |err: pgls_configuration::ConfigurationDiagnostic| {
+            sqlx::Error::Configuration(pgls_diagnostics::PrintDescription(&err).to_string().into())
+        };
+
         // Build global ignore matcher if patterns exist
-        let global_ignore_matcher = config.get_global_ignore_matcher();
+        let global_ignore_matcher = config
+            .get_global_ignore_matcher()
+            .map_err(invalid_pattern)?;
 
         // Get per-rule ignore matchers
-        let rule_matchers = config.rules.get_ignore_matchers();
+        let rule_matchers = config
+            .rules
+            .get_ignore_matchers()
+            .map_err(invalid_pattern)?;
 
         // Filter diagnostics based on global and per-rule ignore patterns
         if global_ignore_matcher.is_some() || !rule_matchers.is_empty() {
@@ -169,6 +179,14 @@ pub async fn run_splinter(
 
                 true
             });
+        }
+
+        // A configured level, e.g. `"unusedIndex": "error"`, replaces the level that the query
+        // reports. Without one, it is the rule's own level, which is the query's.
+        for diagnostic in &mut diagnostics {
+            if let Some(severity) = config.rules.get_severity_from_code(diagnostic.category) {
+                diagnostic.severity = severity;
+            }
         }
     }
 

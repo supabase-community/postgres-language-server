@@ -40,7 +40,7 @@ export interface PartialConfiguration {
    */
   pglinter?: PartialPglinterConfiguration;
   /**
-   * The configuration for type checking
+   * The configuration for plpgsql_check
    */
   plpgsqlCheck?: PartialPlPgSqlCheckConfiguration;
   /**
@@ -51,6 +51,10 @@ export interface PartialConfiguration {
    * The configuration for splinter
    */
   splinter?: PartialSplinterConfiguration;
+  /**
+   * The configuration of SQL files that are format strings of a host language
+   */
+  templating?: PartialTemplatingConfiguration;
   /**
    * The configuration for type checking
    */
@@ -115,7 +119,7 @@ export interface PartialFilesConfiguration {
    */
   include?: StringSet;
   /**
-   * The maximum allowed size for source code files in bytes. Files above this limit will be ignored for performance reasons. Defaults to 1 MiB
+   * The maximum allowed size for source code files in bytes. Files above this limit are not checked for performance reasons, and get a warning that says so. Defaults to 10 MiB
    */
   maxSize?: number;
 }
@@ -232,7 +236,7 @@ export interface PartialLinterConfiguration {
   rules?: LinterRules;
 }
 /**
- * The configuration of the filesystem
+ * The configuration of the migration files
  */
 export interface PartialMigrationsConfiguration {
   /**
@@ -258,7 +262,7 @@ export interface PartialMigrationsConfiguration {
 }
 export interface PartialPglinterConfiguration {
   /**
-   * if `false`, it disables the feature and the linter won't be executed. `true` by default
+   * if `false`, it disables the feature and the linter won't be executed. `false` by default
    */
   enabled?: boolean;
   /**
@@ -283,7 +287,7 @@ export interface PartialPlPgSqlCheckConfiguration {
    */
   constantTracing?: boolean;
   /**
-   * if `false`, it disables the feature and pglpgsql_check won't be executed. `true` by default
+   * if `false`, it disables the feature and plpgsql_check won't be executed. `true` by default
    */
   enabled?: boolean;
   /**
@@ -341,6 +345,23 @@ export interface PartialSplinterConfiguration {
    * List of rules
    */
   rules?: SplinterRules;
+}
+/**
+ * The configuration of SQL files that are format strings of a host language.
+ */
+export interface PartialTemplatingConfiguration {
+  /**
+   * A list of Unix shell style patterns. The files that match them are no templates.
+   */
+  ignore?: StringSet;
+  /**
+   * A list of Unix shell style patterns. Only the files that match them are templates.
+   */
+  include?: StringSet;
+  /**
+   * The format strings that the files are: "go-printf" for Go's `fmt.Sprintf` (`%s`, `%d`, `%[1]v`, `%%`), "rust-fmt" for Rust's `format!` (`{}`, `{0}`, `{name}`, `{{`), or "none". The analysis reads the SQL around the placeholders. Default: "none".
+   */
+  syntax?: Template;
 }
 /**
  * The configuration for type checking.
@@ -505,13 +526,53 @@ export interface LinterRules {
    */
   avoidWideLockWindow?: RuleConfiguration_for_Null;
   /**
+   * Changing the options or settings of a database may change behaviour for existing clients.
+   */
+  banAlterDatabaseOptions?: RuleConfiguration_for_Null;
+  /**
    * Adding a constraint to a domain has poor support for online migrations.
    */
   banAlterDomainWithAddConstraint?: RuleConfiguration_for_Null;
   /**
+   * Updating an extension or removing an object from it may break existing clients.
+   */
+  banAlterExtension?: RuleConfiguration_for_Null;
+  /**
+   * Changing the options of a function, procedure or routine may change behaviour for existing clients.
+   */
+  banAlterFunctionOptions?: RuleConfiguration_for_Null;
+  /**
+   * Adding a generated column or changing its expression may break existing clients.
+   */
+  banAlterGeneratedExpression?: RuleConfiguration_for_Null;
+  /**
    * Changing the identity of a column may break inserts from existing clients.
    */
   banAlterIdentity?: RuleConfiguration_for_Null;
+  /**
+   * Changing the condition of a policy may change access for existing clients.
+   */
+  banAlterPolicyCondition?: RuleConfiguration_for_Null;
+  /**
+   * Changing the roles of a policy may change access for existing clients.
+   */
+  banAlterPolicyRoles?: RuleConfiguration_for_Null;
+  /**
+   * Changing the options or settings of a role may change access or behaviour for existing clients.
+   */
+  banAlterRoleOptions?: RuleConfiguration_for_Null;
+  /**
+   * Changing row level security on a table may change access for existing clients.
+   */
+  banAlterRowLevelSecurity?: RuleConfiguration_for_Null;
+  /**
+   * Changing the server configuration may change behaviour for existing clients.
+   */
+  banAlterSystemOptions?: RuleConfiguration_for_Null;
+  /**
+   * Changing the options of a view may change behaviour for existing clients.
+   */
+  banAlterViewOptions?: RuleConfiguration_for_Null;
   /**
    * Using CHAR(n) or CHARACTER(n) types is discouraged.
    */
@@ -565,6 +626,10 @@ export interface LinterRules {
    */
   banDropNotNull?: RuleConfiguration_for_Null;
   /**
+   * Dropping a policy or rule may change behaviour for existing clients.
+   */
+  banDropPolicy?: RuleConfiguration_for_Null;
+  /**
    * Dropping a schema will remove all objects within it and may break existing clients.
    */
   banDropSchema?: RuleConfiguration_for_Null;
@@ -596,6 +661,14 @@ export interface LinterRules {
    * Statements that Postgres can't run inside a transaction block.
    */
   banNonTransactionalStatementInTransaction?: RuleConfiguration_for_Null;
+  /**
+   * Replacing a view, function, procedure, trigger, rule or aggregate may change behaviour for existing clients.
+   */
+  banReplaceViewFunction?: RuleConfiguration_for_Null;
+  /**
+   * Changing the replica identity of a table or a publication may break logical replication consumers.
+   */
+  banReplicaIdentity?: RuleConfiguration_for_Null;
   /**
    * Moving an object to another schema may break existing clients.
    */
@@ -637,7 +710,7 @@ export interface LinterRules {
    */
   disallowUniqueConstraint?: RuleConfiguration_for_Null;
   /**
-   * A function name and argument count exist, but its argument types do not select exactly one overload.
+   * A function name and argument count exist, but its argument types do not select exactly one overload, or CALL selects a function that isn't a procedure.
    */
   functionArgumentMismatch?: RuleConfiguration_for_Null;
   /**
@@ -668,6 +741,10 @@ export interface LinterRules {
    * A MERGE, or merge_action(), that Postgres rejects.
    */
   invalidMerge?: RuleConfiguration_for_Null;
+  /**
+   * A SELECT ... INTO that Postgres rejects.
+   */
+  invalidSelectInto?: RuleConfiguration_for_Null;
   /**
    * Taking a dangerous lock without setting a lock timeout can cause indefinite blocking.
    */
@@ -827,29 +904,33 @@ export type MigrationVersion = number | string;
 export type MigrationTool = "none" | "supabase" | "dbmate" | "goose";
 export interface PglinterRules {
   /**
-   * It enables ALL rules. The rules that belong to `nursery` won't be enabled.
+   * It enables all rules.
    */
   all?: boolean;
   base?: Base;
   cluster?: Cluster;
   /**
-   * It enables the lint rules recommended by Postgres Language Server. `true` by default.
+   * It enables the recommended rules. `true` by default.
    */
   recommended?: boolean;
   schema?: Schema;
 }
 export interface SplinterRules {
   /**
-   * It enables ALL rules. The rules that belong to `nursery` won't be enabled.
+   * It enables all rules.
    */
   all?: boolean;
   performance?: Performance;
   /**
-   * It enables the lint rules recommended by Postgres Language Server. `true` by default.
+   * It enables the recommended rules. `true` by default.
    */
   recommended?: boolean;
   security?: Security;
 }
+/**
+ * The format strings of a host language that the SQL files are.
+ */
+export type Template = "none" | "go-printf" | "rust-fmt";
 export type VcsClientKind = "git";
 export type RulePlainConfiguration = "warn" | "error" | "info" | "off";
 export type RuleConfiguration_for_Null = RulePlainConfiguration | RuleWithOptions_for_Null;

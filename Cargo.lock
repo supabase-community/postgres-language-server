@@ -108,6 +108,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f0e0fee31ef5ed1ba1316088939cea399010ed7731dba877ed44aeb407a75ea"
 
 [[package]]
+name = "arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
+
+[[package]]
 name = "assert_cmd"
 version = "2.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -334,7 +340,7 @@ dependencies = [
  "quote",
  "regex",
  "rustc-hash",
- "shlex",
+ "shlex 1.3.0",
  "syn 2.0.114",
 ]
 
@@ -446,12 +452,12 @@ checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
 
 [[package]]
 name = "cc"
-version = "1.2.55"
+version = "1.2.63"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47b26a0954ae34af09b50f0de26458fa95369a0d478d8236d3f93082b219bd29"
+checksum = "556e016178bb5662a08681bbe0f00f8e17631781a4dfc8c45e466e4b185ec27f"
 dependencies = [
  "find-msvc-tools",
- "shlex",
+ "shlex 2.0.1",
 ]
 
 [[package]]
@@ -468,6 +474,17 @@ name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
+
+[[package]]
+name = "chacha20"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "rand_core 0.10.1",
+]
 
 [[package]]
 name = "chrono"
@@ -599,10 +616,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "core_detect"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "cpufeatures"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
 dependencies = [
  "libc",
 ]
@@ -881,7 +913,6 @@ dependencies = [
  "pulldown-cmark",
  "regex",
  "schemars",
- "serde",
  "serde_json",
 ]
 
@@ -948,27 +979,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.114",
-]
-
-[[package]]
-name = "env_filter"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bf3c259d255ca70051b30e2e95b5446cdb8949ac4cd22c0d7fd634d89f568e2"
-dependencies = [
- "log",
-]
-
-[[package]]
-name = "env_logger"
-version = "0.11.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13c863f0904021b108aa8b2f55046443e6b1ebde8fd4a15c399893aae4fa069f"
-dependencies = [
- "anstream",
- "anstyle",
- "env_filter",
- "log",
 ]
 
 [[package]]
@@ -1042,9 +1052,9 @@ checksum = "37909eebbb50d72f9059c3b6d82c0463f2ff062c9e95845c43a6c9c0355411be"
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.9"
+version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
+checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
 name = "fixedbitset"
@@ -1312,6 +1322,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi",
+ "rand_core 0.10.1",
  "wasip2",
  "wasip3",
 ]
@@ -1339,17 +1350,6 @@ dependencies = [
  "log",
  "regex-automata",
  "regex-syntax",
-]
-
-[[package]]
-name = "globwalk"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bf760ebf69878d9fd8f110c89703d90ce35095324d1f1edcb595c63945ee757"
-dependencies = [
- "bitflags 2.10.0",
- "ignore",
- "walkdir",
 ]
 
 [[package]]
@@ -1411,16 +1411,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7382cf6263419f2d8df38c55d7da83da5c18aef87fc7a7fc1fb1e344edfe14c1"
 dependencies = [
  "hashbrown 0.15.5",
-]
-
-[[package]]
-name = "hdrhistogram"
-version = "7.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "765c9198f173dd59ce26ff9f95ef0aafd0a0fe01fb9d72841bc5066a4c06511d"
-dependencies = [
- "byteorder",
- "num-traits",
 ]
 
 [[package]]
@@ -2087,7 +2077,7 @@ dependencies = [
  "num-integer",
  "num-iter",
  "num-traits",
- "rand",
+ "rand 0.8.6",
  "smallvec",
  "zeroize",
 ]
@@ -2273,34 +2263,33 @@ name = "pgls_analyse"
 version = "0.0.0"
 dependencies = [
  "enumflags2",
- "pgls_catalog",
  "pgls_console",
  "pgls_diagnostics",
- "pgls_query",
- "pgls_text_size",
- "rustc-hash",
  "schemars",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "pgls_analyser"
 version = "0.0.0"
 dependencies = [
+ "dir-test",
  "insta",
  "pgls_analyse",
  "pgls_catalog",
  "pgls_console",
  "pgls_diagnostics",
  "pgls_lexer",
+ "pgls_line_index",
  "pgls_migrations",
  "pgls_postgres_regress",
  "pgls_query",
  "pgls_query_ext",
  "pgls_resolve",
  "pgls_statement_splitter",
- "pgls_test_macros",
  "pgls_test_utils",
+ "pgls_text_edit",
  "pgls_text_size",
  "pgls_walk",
  "rayon",
@@ -2320,12 +2309,8 @@ dependencies = [
  "futures-util",
  "globset",
  "insta",
- "pgls_lexer",
- "pgls_postgres_regress",
  "pgls_query",
- "pgls_query_ext",
  "pgls_test_utils",
- "pgls_text_size",
  "rustc-hash",
  "schemars",
  "serde",
@@ -2344,7 +2329,6 @@ dependencies = [
  "bpaf",
  "crossbeam",
  "dashmap 5.5.3",
- "hdrhistogram",
  "insta",
  "libc",
  "mimalloc",
@@ -2357,22 +2341,28 @@ dependencies = [
  "pgls_env",
  "pgls_fs",
  "pgls_lexer",
+ "pgls_line_index",
  "pgls_lsp",
  "pgls_migrations",
+ "pgls_postgres_regress",
+ "pgls_pretty_print",
  "pgls_query",
+ "pgls_statement_splitter",
+ "pgls_templating",
  "pgls_test_utils",
  "pgls_text_edit",
+ "pgls_text_size",
  "pgls_workspace",
  "prost",
  "quick-junit",
  "rayon",
- "rustc-hash",
  "serde",
  "serde_json",
  "sqlx",
  "tempfile",
  "tikv-jemallocator",
  "tokio",
+ "toml",
  "tracing",
  "tracing-appender",
  "tracing-bunyan-formatter",
@@ -2389,10 +2379,15 @@ dependencies = [
  "insta",
  "pgls_catalog",
  "pgls_migrations",
+ "pgls_postgres_regress",
+ "pgls_query",
+ "pgls_resolve",
  "pgls_test_utils",
  "pgls_text_size",
+ "pgls_tokenizer",
  "pgls_treesitter",
  "pgls_treesitter_grammar",
+ "pgls_walk",
  "regex",
  "schemars",
  "serde",
@@ -2416,9 +2411,11 @@ dependencies = [
  "pgls_console",
  "pgls_diagnostics",
  "pgls_env",
+ "pgls_line_index",
  "pgls_matcher",
  "pgls_migrations",
  "pgls_pretty_print",
+ "pgls_templating",
  "pgls_text_size",
  "rustc-hash",
  "schemars",
@@ -2430,10 +2427,10 @@ dependencies = [
 name = "pgls_configuration_macros"
 version = "0.0.0"
 dependencies = [
- "proc-macro-error",
+ "proc-macro-error3",
  "proc-macro2",
  "quote",
- "syn 1.0.109",
+ "syn 2.0.114",
 ]
 
 [[package]]
@@ -2475,7 +2472,6 @@ dependencies = [
 name = "pgls_diagnostics_categories"
 version = "0.0.0"
 dependencies = [
- "pgls_env",
  "quote",
  "schemars",
  "serde",
@@ -2485,26 +2481,21 @@ dependencies = [
 name = "pgls_diagnostics_macros"
 version = "0.0.0"
 dependencies = [
- "proc-macro-error",
+ "proc-macro-error3",
  "proc-macro2",
  "quote",
- "syn 1.0.109",
+ "syn 2.0.114",
 ]
 
 [[package]]
 name = "pgls_env"
 version = "0.0.0"
-dependencies = [
- "pgls_console",
-]
 
 [[package]]
 name = "pgls_fs"
 version = "0.0.0"
 dependencies = [
- "crossbeam",
  "directories",
- "enumflags2",
  "ignore",
  "oxc_resolver",
  "parking_lot",
@@ -2513,7 +2504,6 @@ dependencies = [
  "rustc-hash",
  "schemars",
  "serde",
- "smallvec",
  "tempfile",
  "tracing",
 ]
@@ -2531,9 +2521,6 @@ dependencies = [
  "pgls_text_size",
  "pgls_treesitter",
  "pgls_treesitter_grammar",
- "schemars",
- "serde",
- "serde_json",
  "sqlx",
  "tracing",
  "tree-sitter",
@@ -2555,9 +2542,11 @@ dependencies = [
 name = "pgls_lexer"
 version = "0.0.0"
 dependencies = [
- "insta",
  "pgls_diagnostics",
+ "pgls_lexer",
  "pgls_lexer_codegen",
+ "pgls_query",
+ "pgls_test_utils",
  "pgls_text_size",
  "pgls_tokenizer",
 ]
@@ -2566,21 +2555,19 @@ dependencies = [
 name = "pgls_lexer_codegen"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "convert_case",
+ "pgls_tokenizer",
  "proc-macro2",
- "prost-reflect",
- "protox",
  "quote",
- "ureq",
 ]
 
 [[package]]
 name = "pgls_line_index"
 version = "0.0.0"
 dependencies = [
+ "memchr",
  "pgls_text_size",
- "rustc-hash",
+ "proptest",
 ]
 
 [[package]]
@@ -2588,25 +2575,30 @@ name = "pgls_lsp"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "arbitrary",
+ "flate2",
  "futures",
  "parking_lot",
  "pgls_analyse",
  "pgls_completions",
  "pgls_configuration",
  "pgls_diagnostics",
+ "pgls_env",
  "pgls_fs",
  "pgls_line_index",
+ "pgls_lsp",
+ "pgls_statement_splitter",
  "pgls_test_utils",
  "pgls_text_edit",
  "pgls_text_size",
  "pgls_workspace",
+ "proptest",
  "rustc-hash",
  "serde",
  "serde_json",
  "sqlx",
  "strum",
  "tempfile",
- "test-log",
  "tokio",
  "tower",
  "tower-lsp-server",
@@ -2617,7 +2609,7 @@ dependencies = [
 name = "pgls_markup"
 version = "0.0.0"
 dependencies = [
- "proc-macro-error",
+ "proc-macro-error3",
  "proc-macro2",
  "quote",
 ]
@@ -2628,7 +2620,6 @@ version = "0.0.0"
 dependencies = [
  "pgls_console",
  "pgls_diagnostics",
- "rustc-hash",
 ]
 
 [[package]]
@@ -2639,6 +2630,7 @@ dependencies = [
  "pgls_fs",
  "pgls_lexer",
  "pgls_statement_splitter",
+ "pgls_templating",
  "pgls_text_size",
  "schemars",
  "serde",
@@ -2655,13 +2647,10 @@ dependencies = [
  "pgls_catalog",
  "pgls_console",
  "pgls_diagnostics",
- "pgls_diagnostics_categories",
  "pgls_test_utils",
  "rustc-hash",
  "serde",
- "serde_json",
  "sqlx",
- "ureq",
 ]
 
 [[package]]
@@ -2676,11 +2665,11 @@ dependencies = [
  "pgls_query_ext",
  "pgls_test_utils",
  "pgls_text_size",
- "regex",
+ "pgls_tokenizer",
  "serde",
  "serde_json",
  "sqlx",
- "tree-sitter",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -2690,8 +2679,12 @@ dependencies = [
  "flate2",
  "insta",
  "pgls_catalog",
+ "pgls_lexer",
+ "pgls_pretty_print",
  "pgls_query",
  "pgls_statement_splitter",
+ "pgls_templating",
+ "pgls_test_utils",
  "pgls_text_size",
  "serde_json",
  "sqlx",
@@ -2705,10 +2698,15 @@ dependencies = [
  "camino",
  "dir-test",
  "insta",
+ "pgls_lexer",
  "pgls_postgres_regress",
+ "pgls_pretty_print",
  "pgls_pretty_print_codegen",
  "pgls_query",
  "pgls_statement_splitter",
+ "pgls_tokenizer",
+ "prost-reflect",
+ "protox",
  "rayon",
  "regex",
  "thiserror 1.0.69",
@@ -2718,13 +2716,12 @@ dependencies = [
 name = "pgls_pretty_print_codegen"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "convert_case",
+ "pgls_tokenizer",
  "proc-macro2",
  "prost-reflect",
  "protox",
  "quote",
- "ureq",
 ]
 
 [[package]]
@@ -2736,9 +2733,12 @@ dependencies = [
  "easy-parallel",
  "glob",
  "pgls_query_macros",
+ "pgls_text_size",
  "prost",
  "prost-build",
+ "regex",
  "thiserror 1.0.69",
+ "tracing",
 ]
 
 [[package]]
@@ -2759,7 +2759,6 @@ dependencies = [
  "prost-reflect",
  "protox",
  "quote",
- "ureq",
 ]
 
 [[package]]
@@ -2783,6 +2782,7 @@ name = "pgls_semantic_tokens"
 version = "0.0.0"
 dependencies = [
  "pgls_catalog",
+ "pgls_line_index",
  "pgls_query",
  "pgls_resolve",
  "pgls_test_utils",
@@ -2800,12 +2800,9 @@ dependencies = [
  "pgls_configuration",
  "pgls_console",
  "pgls_diagnostics",
- "pgls_matcher",
  "pgls_test_utils",
- "serde",
  "serde_json",
  "sqlx",
- "ureq",
 ]
 
 [[package]]
@@ -2816,9 +2813,11 @@ dependencies = [
  "ntest",
  "pgls_diagnostics",
  "pgls_lexer",
+ "pgls_pretty_print",
  "pgls_query",
+ "pgls_statement_splitter",
  "pgls_text_size",
- "regex",
+ "tracing",
 ]
 
 [[package]]
@@ -2830,6 +2829,20 @@ dependencies = [
  "pgls_diagnostics",
  "pgls_line_index",
  "pgls_text_size",
+]
+
+[[package]]
+name = "pgls_templating"
+version = "0.0.0"
+dependencies = [
+ "dir-test",
+ "insta",
+ "pgls_lexer",
+ "pgls_migrations",
+ "pgls_statement_splitter",
+ "pgls_text_size",
+ "schemars",
+ "serde",
  "tracing",
 ]
 
@@ -2837,26 +2850,23 @@ dependencies = [
 name = "pgls_test_macros"
 version = "0.0.0"
 dependencies = [
- "globwalk",
- "proc-macro-error",
  "proc-macro2",
  "quote",
- "syn 1.0.109",
+ "syn 2.0.114",
 ]
 
 [[package]]
 name = "pgls_test_utils"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "clap",
  "dotenv",
+ "libc",
  "pgls_test_macros",
  "pgls_treesitter_grammar",
  "sqlx",
  "tokio",
  "tree-sitter",
- "uuid",
 ]
 
 [[package]]
@@ -2884,14 +2894,14 @@ name = "pgls_tokenizer"
 version = "0.0.0"
 dependencies = [
  "insta",
+ "pgls_query",
 ]
 
 [[package]]
 name = "pgls_treesitter"
 version = "0.0.0"
 dependencies = [
- "clap",
- "pgls_catalog",
+ "pgls_query",
  "pgls_test_utils",
  "pgls_text_size",
  "pgls_treesitter_grammar",
@@ -2915,24 +2925,19 @@ dependencies = [
 name = "pgls_typecheck"
 version = "0.0.0"
 dependencies = [
- "criterion",
  "insta",
  "itertools 0.14.0",
- "once_cell",
- "pgls_catalog",
  "pgls_console",
  "pgls_diagnostics",
  "pgls_line_index",
  "pgls_query",
  "pgls_test_utils",
  "pgls_text_size",
- "pgls_treesitter",
+ "pgls_tokenizer",
  "pgls_treesitter_grammar",
- "regex",
  "sqlx",
  "tokio",
  "tree-sitter",
- "uuid",
 ]
 
 [[package]]
@@ -2956,28 +2961,28 @@ version = "0.0.0"
 dependencies = [
  "lsp-types",
  "pgls_analyse",
- "pgls_catalog",
  "pgls_completions",
  "pgls_configuration",
  "pgls_diagnostics",
+ "pgls_env",
  "pgls_fs",
  "pgls_line_index",
  "pgls_query",
  "pgls_text_size",
- "pgls_treesitter_grammar",
  "pgls_workspace",
  "serde",
  "serde_json",
- "tree-sitter",
 ]
 
 [[package]]
 name = "pgls_workspace"
 version = "0.0.0"
 dependencies = [
+ "dir-test",
  "futures",
  "globset",
  "ignore",
+ "insta",
  "json-strip-comments 3.1.0",
  "parking_lot",
  "pgls_analyse",
@@ -3005,6 +3010,7 @@ dependencies = [
  "pgls_splinter",
  "pgls_statement_splitter",
  "pgls_suppressions",
+ "pgls_templating",
  "pgls_test_utils",
  "pgls_text_edit",
  "pgls_text_size",
@@ -3012,8 +3018,9 @@ dependencies = [
  "pgls_treesitter_grammar",
  "pgls_typecheck",
  "pgls_walk",
+ "pgls_workspace",
  "pgls_workspace_macros",
- "regex",
+ "proptest",
  "rustc-hash",
  "schemars",
  "serde",
@@ -3032,9 +3039,8 @@ dependencies = [
 name = "pgls_workspace_macros"
 version = "0.0.0"
 dependencies = [
- "proc-macro2",
  "quote",
- "syn 1.0.109",
+ "syn 2.0.114",
 ]
 
 [[package]]
@@ -3216,27 +3222,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "proc-macro-error"
-version = "1.0.4"
+name = "proc-macro-error-attr3"
+version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da25490ff9892aab3fcf7c36f08cfb902dd3e71ca0f9f9517bea02a73a5ce38c"
+checksum = "9e564d14133360e1ae169ffde5da25881b5fa47261665b8e5713c212c27799da"
 dependencies = [
- "proc-macro-error-attr",
  "proc-macro2",
  "quote",
- "syn 1.0.109",
- "version_check",
 ]
 
 [[package]]
-name = "proc-macro-error-attr"
-version = "1.0.4"
+name = "proc-macro-error3"
+version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1be40180e52ecc98ad80b184934baf3d0d29f979574e439af5a55274b35f869"
+checksum = "8f0d4471b3436c22106b21913b1dda531558918ae9b7ec55d58aa84b43552233"
 dependencies = [
+ "proc-macro-error-attr3",
  "proc-macro2",
  "quote",
- "version_check",
 ]
 
 [[package]]
@@ -3246,6 +3249,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8fd00f0bb2e90d81d1044c2b32617f68fcb9fa3bb7640c23e9c748e53fb30934"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "proptest"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8530004ccb15eae51c7e40009fbe317f341f804db54dc033eec1c50be28cfa0"
+dependencies = [
+ "bitflags 2.10.0",
+ "chacha20",
+ "core_detect",
+ "num-traits",
+ "rand 0.10.4",
+ "rand_xorshift",
+ "regex-syntax",
+ "unarray",
 ]
 
 [[package]]
@@ -3405,7 +3424,17 @@ checksum = "5ca0ecfa931c29007047d1bc58e623ab12e5590e8c7cc53200d5202b69266d8a"
 dependencies = [
  "libc",
  "rand_chacha",
- "rand_core",
+ "rand_core 0.6.4",
+]
+
+[[package]]
+name = "rand"
+version = "0.10.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
+dependencies = [
+ "getrandom 0.4.1",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -3415,7 +3444,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6c10a63a0fa32252be49d21e7709d4d4baf8d231c2dbce1eaa8141b9b127d88"
 dependencies = [
  "ppv-lite86",
- "rand_core",
+ "rand_core 0.6.4",
 ]
 
 [[package]]
@@ -3425,6 +3454,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
 dependencies = [
  "getrandom 0.2.17",
+]
+
+[[package]]
+name = "rand_core"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+
+[[package]]
+name = "rand_xorshift"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
+dependencies = [
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -3552,7 +3596,7 @@ dependencies = [
  "num-traits",
  "pkcs1",
  "pkcs8",
- "rand_core",
+ "rand_core 0.6.4",
  "signature",
  "spki",
  "subtle",
@@ -3626,11 +3670,10 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.36"
+version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c665f33d38cea657d9614f766881e4d510e0eda4239891eea56b4cadcf01801b"
+checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
- "log",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -3650,9 +3693,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.13"
+version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61c429a8649f110dddef65e2a5ad240f747e85f7758a6bccc7e5777bd33f756e"
+checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
  "ring",
  "rustls-pki-types",
@@ -3762,9 +3805,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.150"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
 dependencies = [
  "indexmap 2.13.0",
  "itoa",
@@ -3822,7 +3865,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3bf829a2d51ab4a5ddf1352d8470c140cadc8301b2ae1789db023f01cedd6ba"
 dependencies = [
  "cfg-if",
- "cpufeatures",
+ "cpufeatures 0.2.17",
  "digest",
 ]
 
@@ -3833,7 +3876,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
 dependencies = [
  "cfg-if",
- "cpufeatures",
+ "cpufeatures 0.2.17",
  "digest",
 ]
 
@@ -3853,6 +3896,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 
 [[package]]
+name = "shlex"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
 name = "signal-hook-registry"
 version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3869,7 +3918,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
 dependencies = [
  "digest",
- "rand_core",
+ "rand_core 0.6.4",
 ]
 
 [[package]]
@@ -4077,7 +4126,7 @@ dependencies = [
  "memchr",
  "once_cell",
  "percent-encoding",
- "rand",
+ "rand 0.8.6",
  "rsa",
  "serde",
  "sha1",
@@ -4115,7 +4164,7 @@ dependencies = [
  "md-5",
  "memchr",
  "once_cell",
- "rand",
+ "rand 0.8.6",
  "serde",
  "serde_json",
  "sha2",
@@ -4314,28 +4363,6 @@ name = "termtree"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f50febec83f5ee1df3015341d8bd429f2d1cc62bcba7ea2076759d315084683"
-
-[[package]]
-name = "test-log"
-version = "0.2.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37d53ac171c92a39e4769491c4b4dde7022c60042254b5fc044ae409d34a24d4"
-dependencies = [
- "env_logger",
- "test-log-macros",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "test-log-macros"
-version = "0.2.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be35209fd0781c5401458ab66e4f98accf63553e8fae7425503e92fdd319783b"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.114",
-]
 
 [[package]]
 name = "thiserror"
@@ -4755,13 +4782,12 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter"
-version = "0.25.10"
+version = "0.27.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78f873475d258561b06f1c595d93308a7ed124d9977cb26b148c2084a4a3cc87"
+checksum = "37b2bed8f39a73439f3b0b7ed8f452be5d2911b5e9da69d352ef113bb7448fb8"
 dependencies = [
  "cc",
  "regex",
- "regex-syntax",
  "serde_json",
  "streaming-iterator",
  "tree-sitter-language",
@@ -4769,9 +4795,9 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-language"
-version = "0.1.7"
+version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "009994f150cc0cd50ff54917d5bc8bffe8cad10ca10d81c34da2ec421ae61782"
+checksum = "d0af592be68c579aa78a16846bd19422978c3c52e438523d45ff5d1bff1f9d4a"
 
 [[package]]
 name = "trybuild"
@@ -4793,6 +4819,12 @@ name = "typenum"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "562d481066bde0658276a35467c4af00bdc6ee726305698a55b86e61d7ad82bb"
+
+[[package]]
+name = "unarray"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
 name = "unicase"
@@ -4864,24 +4896,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
-name = "ureq"
-version = "2.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02d1a66277ed75f640d608235660df48c8e3c19f3b4edb6a263315626cc3c01d"
-dependencies = [
- "base64",
- "flate2",
- "log",
- "once_cell",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "url",
- "webpki-roots 0.26.11",
-]
-
-[[package]]
 name = "url"
 version = "2.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4911,7 +4925,6 @@ version = "1.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee48d38b119b0cd71fe4141b30f5ba9c7c5d9f4e7a3a8b4a674e4b6ef789976f"
 dependencies = [
- "getrandom 0.3.4",
  "js-sys",
  "wasm-bindgen",
 ]

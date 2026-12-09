@@ -15,35 +15,31 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
-pub struct ReportConfig {
+pub(crate) struct ReportConfig {
     pub mode: ReportMode,
     pub verbose: bool,
     pub diagnostic_level: Severity,
-    pub error_on_warnings: bool,
-    pub no_errors_on_unmatched: bool,
 }
 
 impl ReportConfig {
-    pub fn from_cli_options(cli_options: &CliOptions) -> Self {
+    pub(crate) fn from_cli_options(cli_options: &CliOptions) -> Self {
         Self {
             mode: cli_options.reporter.clone().into(),
             verbose: cli_options.verbose,
             diagnostic_level: cli_options.diagnostic_level,
-            error_on_warnings: cli_options.error_on_warnings,
-            no_errors_on_unmatched: cli_options.no_errors_on_unmatched,
         }
     }
 
     /// Whether a reporter prints the diagnostic: it must reach `--diagnostic-level`, and
     /// diagnostics tagged as verbose only print with `--verbose`.
-    pub fn should_emit(&self, diagnostic: &Error) -> bool {
+    pub(crate) fn should_emit(&self, diagnostic: &Error) -> bool {
         diagnostic.severity() >= self.diagnostic_level
             && (self.verbose || !diagnostic.tags().is_verbose())
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReportMode {
+pub(crate) enum ReportMode {
     Terminal,
     GitHub,
     GitLab,
@@ -68,11 +64,10 @@ impl From<CliReporter> for ReportMode {
 }
 
 #[derive(Debug)]
-pub struct TraversalData {
+pub(crate) struct TraversalData {
     pub evaluated_paths: BTreeSet<PgLSPath>,
     pub changed: usize,
     pub unchanged: usize,
-    pub matches: usize,
     pub skipped: usize,
     /// The unsafe fixes that `--fix` didn't apply.
     pub suggested_fixes_skipped: u32,
@@ -80,50 +75,53 @@ pub struct TraversalData {
     pub fixable_diagnostics: u32,
     /// Whether the command writes files, e.g. with `--fix`.
     pub writes: bool,
-    pub diagnostics_not_printed: u32,
     pub workspace_root: Option<PathBuf>,
     /// Whether the files came from git, with `--staged` or `--changed`.
     pub vcs_targeted: bool,
 }
 
 #[derive(Debug)]
-pub struct Report {
+pub(crate) struct Report {
     pub diagnostics: Vec<Error>,
     pub duration: Duration,
     pub errors: u32,
     pub warnings: u32,
+    /// Information and hint diagnostics.
+    pub infos: u32,
     pub skipped_diagnostics: u32,
     pub traversal: Option<TraversalData>,
 }
 
 impl Report {
-    pub fn new(
+    pub(crate) fn new(
         diagnostics: Vec<Error>,
         duration: Duration,
         skipped_diagnostics: u32,
         traversal: Option<TraversalData>,
     ) -> Self {
-        let (errors, warnings) = count_levels(&diagnostics);
+        let (errors, warnings, infos) = count_levels(&diagnostics);
         Self {
             diagnostics,
             duration,
             errors,
             warnings,
+            infos,
             skipped_diagnostics,
             traversal,
         }
     }
 
     /// Adds a diagnostic that does not belong to a single file, ahead of the file diagnostics.
-    pub fn prepend_diagnostic(&mut self, diagnostic: Error) {
-        let (errors, warnings) = count_levels(std::slice::from_ref(&diagnostic));
+    pub(crate) fn prepend_diagnostic(&mut self, diagnostic: Error) {
+        let (errors, warnings, infos) = count_levels(std::slice::from_ref(&diagnostic));
         self.errors += errors;
         self.warnings += warnings;
+        self.infos += infos;
         self.diagnostics.insert(0, diagnostic);
     }
 }
 
-pub trait ReportWriter {
+pub(crate) trait ReportWriter {
     fn write(
         &mut self,
         console: &mut dyn Console,
@@ -133,22 +131,18 @@ pub trait ReportWriter {
     ) -> Result<(), CliDiagnostic>;
 }
 
-pub struct Reporter {
+pub(crate) struct Reporter {
     config: ReportConfig,
 }
 
 impl Reporter {
-    pub fn from_cli_options(cli_options: &CliOptions) -> Self {
+    pub(crate) fn from_cli_options(cli_options: &CliOptions) -> Self {
         Self {
             config: ReportConfig::from_cli_options(cli_options),
         }
     }
 
-    pub fn new(config: ReportConfig) -> Self {
-        Self { config }
-    }
-
-    pub fn report(
+    pub(crate) fn report(
         &mut self,
         console: &mut dyn Console,
         command_name: &str,
@@ -168,17 +162,18 @@ impl Reporter {
     }
 }
 
-fn count_levels(diagnostics: &[Error]) -> (u32, u32) {
+fn count_levels(diagnostics: &[Error]) -> (u32, u32, u32) {
     let mut errors = 0u32;
     let mut warnings = 0u32;
+    let mut infos = 0u32;
     for diag in diagnostics {
         match diag.severity() {
             Severity::Error | Severity::Fatal => errors += 1,
             Severity::Warning => warnings += 1,
-            _ => {}
+            Severity::Information | Severity::Hint => infos += 1,
         }
     }
-    (errors, warnings)
+    (errors, warnings, infos)
 }
 
 #[cfg(test)]
@@ -209,13 +204,13 @@ mod tests {
             0,
             None,
         );
-        let mut reporter = Reporter::new(ReportConfig {
-            mode,
-            verbose,
-            diagnostic_level: Severity::Hint,
-            error_on_warnings: false,
-            no_errors_on_unmatched: false,
-        });
+        let mut reporter = Reporter {
+            config: ReportConfig {
+                mode,
+                verbose,
+                diagnostic_level: Severity::Hint,
+            },
+        };
         let mut console = BufferConsole::default();
         reporter.report(&mut console, "check", &report).unwrap();
 

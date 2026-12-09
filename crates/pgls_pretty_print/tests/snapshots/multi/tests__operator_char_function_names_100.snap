@@ -1,0 +1,84 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/multi/operator_char_function_names.sql
+---
+drop function "+"(int), s."<"(), "+".f(text);
+
+drop procedure "+"(int);
+
+drop routine "+"(int);
+
+drop aggregate "+"(*), "-"(int);
+
+drop operator + (int, int), "+".- (none, int);
+
+comment on function "+"(int) is 'x';
+
+comment on procedure "+"(int) is 'x';
+
+comment on routine "+"(int) is 'x';
+
+comment on aggregate "+"(*) is 'x';
+
+comment on operator "+".+ (int, int) is 'x';
+
+security label on function "+"(int) is 'x';
+
+security label on aggregate "+"(*) is 'x';
+
+alter function "+"(int) immutable;
+
+alter procedure "+"(int) security definer;
+
+alter routine "+"(int) stable;
+
+alter function "+"(int) rename to f;
+
+alter aggregate "+"(*) rename to a;
+
+alter function "+"(int) owner to r;
+
+alter aggregate "+"(*) owner to r;
+
+alter operator "+".+ (int, int) owner to r;
+
+alter function "+"(int) set schema s;
+
+alter aggregate "+"(*) set schema s;
+
+alter operator "+".+ (int, int) set schema s;
+
+alter operator "+".+ (int, int) set (restrict = eqsel);
+
+alter function "+"(int) depends on extension e;
+
+alter procedure "+"(int) no depends on extension e;
+
+grant execute on function "+"(int), "-"() to r;
+
+revoke execute on procedure "+"(int) from r;
+
+grant execute on routine "+"(int) to r;
+
+alter extension e add function "+"(int);
+
+alter extension e drop procedure "+"(int);
+
+alter extension e add routine "+"(int);
+
+alter extension e add aggregate "+"(*);
+
+alter extension e drop operator "+".+ (int, int);
+
+create cast (int as t) with function "+"(int);
+
+create transform for int language l
+(
+  from sql with function "+"(internal),
+  to sql with function "-"(internal)
+);
+
+create operator class oc for type int using btree as operator 1 "+".<, function 1 "+"(int, int);
+
+alter operator family of using btree
+  add operator 1 "+".< (int, int), function 1 (int, int) "+"(int, int);

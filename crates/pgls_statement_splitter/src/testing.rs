@@ -1,0 +1,271 @@
+//! The splitter compared with Postgres' parser and grammar, for the corpus check, the fuzz target
+//! `splitter_vs_parser` and the sweeps over the regression statements.
+
+use pgls_lexer::KeywordCategory;
+use pgls_pretty_print::normalize_ast;
+use pgls_query::protobuf::Token;
+use pgls_query::{LrParser, NodeEnum};
+use pgls_text_size::TextSize;
+
+use crate::SplitResult;
+
+/// The keywords at which the splitter starts a statement without a `;`, see `STATEMENT_STARTS`.
+const STATEMENT_START_TOKENS: [Token; 7] = [
+    Token::With,
+    Token::Select,
+    Token::Insert,
+    Token::Update,
+    Token::DeleteP,
+    Token::Create,
+    Token::Alter,
+];
+
+/// The most readings [`SplitResult::certain_cuts`] follows at once. A reading starts at a cut, and
+/// readings that reach the same parser state merge, so there are about as many as statement
+/// keywords in a row that could each start a statement; a text has a handful.
+const READINGS_MAX: usize = 64;
+
+impl SplitResult {
+    /// Where the statements, each parsed on its own, first differ from the statements the parser
+    /// reads from the whole of `sql`, or `None` if they agree or `sql` doesn't parse. A statement
+    /// that doesn't parse on its own differs at its start, and statements of `sql` left over after
+    /// the last one at the end of `sql`.
+    pub fn parser_difference(&self, sql: &str) -> Option<TextSize> {
+        // The statements of a text that parses, without locations.
+        let statements = |sql: &str| -> Option<Vec<NodeEnum>> {
+            let parsed = pgls_query::parse(sql).ok()?;
+            Some(
+                parsed
+                    .protobuf
+                    .stmts
+                    .into_iter()
+                    .filter_map(|raw| raw.stmt?.node)
+                    .map(|mut node| {
+                        normalize_ast(&mut node);
+                        node
+                    })
+                    .collect(),
+            )
+        };
+        let whole = statements(sql)?;
+        let mut whole = whole.iter();
+        for &range in &self.ranges {
+            let Some(pieces) = sql
+                .get(std::ops::Range::<usize>::from(range))
+                .and_then(statements)
+            else {
+                return Some(range.start());
+            };
+            if !pieces.iter().all(|piece| whole.next() == Some(piece)) {
+                return Some(range.start());
+            }
+        }
+        whole.next().map(|_| TextSize::of(sql))
+    }
+
+    /// Whether the splitter cut `sql` without a `;` where a complete statement is followed by one
+    /// starting with a keyword: the missing-semicolon recovery that is by design, even where
+    /// Postgres reads the keyword as a bare column label, like in `select 1 select;` or `select x
+    /// abort`. [`SplitResult::parser_difference`] reports such a cut.
+    pub fn has_bare_label_cut(&self, sql: &str) -> bool {
+        self.bare_label_cuts(sql).next().is_some()
+    }
+
+    /// The starts of the statements after the cuts of [`SplitResult::has_bare_label_cut`].
+    fn bare_label_cuts<'a>(&'a self, sql: &'a str) -> impl Iterator<Item = TextSize> + 'a {
+        self.ranges.windows(2).filter_map(|pair| {
+            let [before, after] = pair else {
+                return None;
+            };
+            let before_text = sql.get(std::ops::Range::<usize>::from(*before))?;
+            let after_text = sql.get(std::ops::Range::<usize>::from(*after))?;
+            let word = after_text
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or_default();
+            (!before_text.ends_with(';')
+                && KeywordCategory::of(&word.to_ascii_lowercase()).is_some()
+                && pgls_query::parse(before_text).is_ok())
+            .then_some(after.start())
+        })
+    }
+
+    /// The start of a statement that Postgres' grammar forces and the splitter misses: a
+    /// statement keyword before which every reading of `sql` as complete statements cuts, see
+    /// [`SplitResult::certain_cuts`], but no statement of the splitter starts. `None` if there's
+    /// none, and for text with COPY data, which Postgres doesn't scan.
+    ///
+    /// This is exact: a statement keyword where every reading cuts can only continue a statement
+    /// that doesn't parse. It says nothing about text with no such reading, e.g. a half-written
+    /// statement, or one that only an action of `gram.y` rejects, where where to cut is recovery
+    /// policy. Its counterpart for text that parses as a whole, which has a reading without any
+    /// cut, is [`SplitResult::parser_difference`].
+    ///
+    /// The splitter cuts before a statement keyword after a complete statement by design, even
+    /// where Postgres reads it as a bare column label, see [`SplitResult::has_bare_label_cut`]. So
+    /// the readings are those of the text between such cuts, e.g. of `SELECT,I ALL SELECT` in
+    /// `SELECT g SELECT,I ALL SELECT`, which has none, rather than `SELECT g AS select, i AS all`
+    /// and `SELECT`.
+    pub fn missed_cut(&self, sql: &str) -> Option<TextSize> {
+        if !self.copy_data.is_empty() {
+            return None;
+        }
+        let mut from = TextSize::from(0);
+        self.bare_label_cuts(sql)
+            .chain(std::iter::once(TextSize::of(sql)))
+            .flat_map(|to| {
+                let part = sql
+                    .get(usize::from(from)..usize::from(to))
+                    .unwrap_or_default();
+                let offset = from;
+                from = to;
+                Self::certain_cuts(part)
+                    .into_iter()
+                    .map(move |start| start + offset)
+            })
+            .find(|&start| {
+                self.ranges
+                    .binary_search_by_key(&start, |range| range.start())
+                    .is_err()
+            })
+    }
+
+    /// The statement keywords of `sql` at which every reading of it as complete statements cuts,
+    /// by their start, or none if there's no such reading. A reading cuts `sql` into statements
+    /// that each parse, at a `;` or before one of [`STATEMENT_START_TOKENS`], like the splitter
+    /// does where a `;` is missing.
+    ///
+    /// The readings are followed together, token by token, with [`LrParser`]: a reading whose
+    /// statement so far parses can cut before a statement keyword, which starts another reading,
+    /// and a reading that hits a syntax error ends. Readings in the same parser state go on
+    /// alike, so they merge, keeping the cuts they share. Cost: O(tokens × readings), at most
+    /// [`READINGS_MAX`] readings.
+    ///
+    /// [`LrParser`] doesn't run the actions of `gram.y`, so it accepts statements that one of them
+    /// rejects, like the role option `_` in `ALTER USER u _`. The cuts are certain only if
+    /// Postgres' parser accepts the statements of one of the readings, actions included; then
+    /// every reading it accepts is among the readings and has the cuts.
+    fn certain_cuts(sql: &str) -> Vec<TextSize> {
+        let Some(tokens) = LrParser::tokens(sql) else {
+            return Vec::new();
+        };
+        // The readings, each with the cuts that all of its ways to its state share, and the cuts
+        // of one of these ways, by token.
+        let mut readings: Vec<(LrParser, Vec<usize>, Vec<usize>)> =
+            vec![(LrParser::new(), Vec::new(), Vec::new())];
+        let mut previous = None;
+        for (index, &(token, _)) in tokens.iter().enumerate() {
+            let mut cut: Option<(Vec<usize>, Vec<usize>)> = None;
+            if previous.is_some_and(|previous| previous != Token::Ascii59)
+                && STATEMENT_START_TOKENS.contains(&token)
+            {
+                for (parser, cuts, way) in &readings {
+                    if parser.can_end() {
+                        let (shared, _) = cut.get_or_insert_with(|| (cuts.clone(), way.clone()));
+                        shared.retain(|cut| cuts.binary_search(cut).is_ok());
+                    }
+                }
+            }
+            previous = Some(token);
+            readings.retain_mut(|(parser, _, _)| parser.push(token));
+            if let Some((mut cuts, mut way)) = cut {
+                let mut parser = LrParser::new();
+                if parser.push(token) {
+                    cuts.push(index);
+                    way.push(index);
+                    readings.push((parser, cuts, way));
+                }
+            }
+            let mut merged: Vec<(LrParser, Vec<usize>, Vec<usize>)> =
+                Vec::with_capacity(readings.len());
+            for (parser, cuts, way) in readings {
+                match merged.iter_mut().find(|(other, _, _)| *other == parser) {
+                    Some((_, shared, _)) => shared.retain(|cut| cuts.binary_search(cut).is_ok()),
+                    None => merged.push((parser, cuts, way)),
+                }
+            }
+            readings = merged;
+            if readings.len() > READINGS_MAX {
+                tracing::warn!(
+                    "certain_cuts: more than {READINGS_MAX} readings at once, no cut is certain"
+                );
+                return Vec::new();
+            }
+        }
+        let start = |index: usize| Some(tokens.get(index)?.1.start());
+        // Whether Postgres' parser accepts the statements of a way that cuts before the tokens
+        // `way`.
+        let accepted = |way: &[usize]| {
+            let mut from = TextSize::from(0);
+            way.iter()
+                .filter_map(|&index| start(index))
+                .chain(std::iter::once(TextSize::of(sql)))
+                .all(|to| {
+                    let statements = sql.get(usize::from(from)..usize::from(to));
+                    from = to;
+                    statements.is_some_and(|statements| pgls_query::parse(statements).is_ok())
+                })
+        };
+        let mut certain: Option<Vec<usize>> = None;
+        let mut parsed = false;
+        for (parser, cuts, way) in &readings {
+            if parser.can_end() {
+                let shared = certain.get_or_insert_with(|| cuts.clone());
+                shared.retain(|cut| cuts.binary_search(cut).is_ok());
+                parsed = parsed || accepted(way);
+            }
+        }
+        if !parsed {
+            return Vec::new();
+        }
+        certain
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(start)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pgls_text_size::{TextRange, TextSize};
+
+    use crate::{SplitResult, split};
+
+    /// `ALTER USER u _` only fails in an action of `gram.y`, which rejects the role option `_`,
+    /// so no reading of `SELECT ALTER USER u _` parses and no cut is certain. With a role option
+    /// Postgres knows, the cut before `ALTER` is. Found by the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn no_certain_cut_before_a_statement_an_action_rejects() {
+        assert_eq!(
+            SplitResult::certain_cuts("SELECT ALTER USER u LOGIN"),
+            [TextSize::from(7)]
+        );
+        assert_eq!(SplitResult::certain_cuts("SELECT ALTER USER u _"), []);
+        let sql = "SELECT ALTER USER E _";
+        assert_eq!(split(sql).missed_cut(sql), None);
+    }
+
+    /// The splitter cuts before the second `SELECT` by design, though Postgres reads it as a bare
+    /// column label, so it reads `SELECT,I ALL SELECT` on its own, which has no reading and no
+    /// cut that is certain. Postgres' reading, `SELECT g AS select, i AS all` and `SELECT`, would
+    /// cut before the last `SELECT`. Found by the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn readings_after_a_bare_label_cut() {
+        for sql in [
+            "SELECT g\nSELECT,I ALL\nSELECT",
+            "SELECT-S SELECT,d ALL SELECT",
+        ] {
+            assert_eq!(SplitResult::certain_cuts(sql).len(), 1, "{sql:?}");
+            assert_eq!(split(sql).missed_cut(sql), None, "{sql:?}");
+        }
+        // A cut that is certain in the text after such a cut is still reported.
+        let sql = "SELECT g SELECT x FROM t SELECT";
+        let mut result = split(sql);
+        result.ranges = vec![
+            TextRange::new(0.into(), 8.into()),
+            TextRange::new(9.into(), TextSize::of(sql)),
+        ];
+        assert_eq!(result.missed_cut(sql), Some(TextSize::from(25)));
+    }
+}

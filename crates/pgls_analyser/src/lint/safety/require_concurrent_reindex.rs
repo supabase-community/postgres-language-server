@@ -1,9 +1,9 @@
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, RuleFix, fix};
 use pgls_analyse::{FixKind, RuleSource, declare_lint_rule};
-use pgls_catalog::{CatalogView, Lookup};
+use pgls_catalog::Lookup;
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
-use pgls_query_ext::options::{find_def_elem, is_reindex_concurrent};
+use pgls_query::protobuf::DefElem;
 
 declare_lint_rule! {
     /// `REINDEX` without `CONCURRENTLY` acquires an `ACCESS EXCLUSIVE` lock on the table.
@@ -49,7 +49,7 @@ impl LinterRule for RequireConcurrentReindex {
         let mut diagnostics = vec![];
 
         if let pgls_query::NodeEnum::ReindexStmt(stmt) = &ctx.stmt()
-            && !is_reindex_concurrent(stmt)
+            && !stmt.is_concurrent()
         {
             diagnostics.push(
                     LinterDiagnostic::new(
@@ -79,7 +79,7 @@ fn add_concurrently(
 ) -> Option<RuleFix> {
     use pgls_query::protobuf::Token;
 
-    if find_def_elem(&stmt.params, "concurrently").is_some() || is_system_catalog(ctx, stmt) {
+    if DefElem::find(&stmt.params, "concurrently").is_some() || is_system_catalog(ctx, stmt) {
         return None;
     }
     fix::add_concurrently(

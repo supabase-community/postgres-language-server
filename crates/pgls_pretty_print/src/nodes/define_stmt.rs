@@ -1,4 +1,4 @@
-use pgls_query::protobuf::{DefElem, DefineStmt, List, ObjectType};
+use pgls_query::protobuf::{DefElem, DefineStmt, ObjectType};
 
 use super::prelude::*;
 
@@ -143,33 +143,14 @@ pub(super) fn emit_define_stmt(e: &mut EventEmitter, n: &DefineStmt) {
 }
 
 fn emit_operator_def_elem(e: &mut EventEmitter, def: &DefElem) {
-    emit_keyword(e, &def.defname);
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L6529
+    emit_keyword_or_quoted(e, &def.defname, NamePosition::ColLabel);
 
     if let Some(ref arg) = def.arg {
         e.space();
         e.token(TokenKind::IDENT("=".to_string()));
         e.space();
-        emit_operator_def_arg(e, arg);
-    }
-}
-
-fn emit_operator_def_arg(e: &mut EventEmitter, arg: &Node) {
-    match arg.node.as_ref() {
-        Some(NodeEnum::List(list)) => emit_operator_list(e, list),
-        _ => emit_node(e, arg),
-    }
-}
-
-fn emit_operator_list(e: &mut EventEmitter, list: &List) {
-    for (idx, item) in list.items.iter().enumerate() {
-        if idx > 0 {
-            e.token(TokenKind::DOT);
-        }
-
-        match item.node.as_ref() {
-            Some(NodeEnum::String(s)) => e.token(TokenKind::IDENT(s.sval.clone())),
-            _ => emit_node(e, item),
-        }
+        emit_def_arg(e, arg);
     }
 }
 
@@ -182,9 +163,7 @@ fn emit_aggregate_args(e: &mut EventEmitter, args: &[Node]) {
     let mut first = true;
     let mut i = 0;
 
-    while i < args.len() {
-        let arg = &args[i];
-
+    while let Some(arg) = args.get(i) {
         match arg.node.as_ref() {
             Some(NodeEnum::TypeName(type_name)) => {
                 if !first {

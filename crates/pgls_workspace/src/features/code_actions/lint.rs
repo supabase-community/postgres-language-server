@@ -3,16 +3,19 @@
 
 use std::borrow::Cow;
 
-use pgls_analyse::{ActionCategory, Applicability, SUPPRESSION_ACTION_CATEGORY};
+use pgls_analyse::Applicability;
 use pgls_analyser::{LinterDiagnostic, RuleFix};
 use pgls_configuration::RuleSelector;
 use pgls_diagnostics::Diagnostic;
 use pgls_fs::PgLSPath;
+use pgls_line_index::{LineBreak, Lines};
 use pgls_text_size::{TextRange, TextSize};
 use tracing::warn;
 
-use super::{CodeAction, CodeActionKind, EditAction, TextEdit};
-use crate::workspace::Document;
+use super::{
+    ActionCategory, CodeAction, CodeActionKind, EditAction, RangeEdit, SUPPRESSION_ACTION_CATEGORY,
+};
+use crate::workspace::{Document, DocumentSettings, Generations};
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -22,6 +25,11 @@ pub struct FixFileParams {
     pub fix_file_mode: FixFileMode,
     pub only: Vec<RuleSelector>,
     pub skip: Vec<RuleSelector>,
+    /// The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has
+    /// another one, the request fails with `DocumentChanged`. `None` reads the content the file
+    /// has.
+    #[serde(default)]
+    pub generation: Option<u64>,
 }
 
 /// Which fixes `fix_file` applies.
@@ -63,11 +71,13 @@ pub(crate) fn lint_actions<'a>(
         let category = diagnostic.get_category_name();
         let rule = category.strip_prefix("lint/").unwrap_or(category);
 
-        // A fix must not write the placeholder of an `ENVSUB` expansion into the file.
+        // A fix must not write the placeholder of an `ENVSUB` expansion into the file, and must
+        // keep the SQL valid.
         if let Some(fix) = diagnostic.get_fix().filter(|fix| {
-            !fix.edits
+            !fix.edits()
                 .iter()
                 .any(|edit| doc.touches_placeholder(edit.range))
+                && fix.keeps_sql_valid(doc.text(), doc.statement_ranges())
         }) {
             actions.push(CodeAction {
                 title: fix.message.clone(),
@@ -75,14 +85,7 @@ pub(crate) fn lint_actions<'a>(
                     rule: Some(category.to_string()),
                     category: ActionCategory::QuickFix(Cow::Owned(rule.to_string())),
                     applicability: fix.applicability,
-                    edits: fix
-                        .edits
-                        .iter()
-                        .map(|edit| TextEdit {
-                            range: edit.range,
-                            new_text: edit.replacement.clone(),
-                        })
-                        .collect(),
+                    edits: fix.edits().to_vec(),
                 }),
                 disabled_reason: None,
             });
@@ -104,12 +107,15 @@ pub(crate) fn lint_actions<'a>(
 
 /// Applies the fixes of the lint diagnostics to `code`, the content of the file at `path`, until
 /// no fix is left. `open` is the open document of the file, whose migration tool the
-/// intermediate documents keep. `lint` returns the lint diagnostics of a document that are not
+/// intermediate document keeps. `lint` returns the lint diagnostics of a document that are not
 /// suppressed.
+///
+/// Cost: a split and a parse of every statement for the first pass. Each further pass applies
+/// its fixes to the same document, which splits and parses only the statements around them.
 pub(crate) fn fix_file(
     path: &PgLSPath,
     open: &Document,
-    mut code: String,
+    code: String,
     mode: FixFileMode,
     mut lint: impl FnMut(&Document) -> Vec<LinterDiagnostic>,
 ) -> FixFileResult {
@@ -120,14 +126,22 @@ pub(crate) fn fix_file(
     let mut fixes_applied = 0;
     let mut skipped_suggested_fixes = 0;
     let mut converged = false;
-    for _ in 0..MAX_PASSES {
-        let doc = Document::open(
-            open.project_key(),
-            open.settings_version(),
-            open.migration_tool(),
-            code.clone(),
-            0,
-        );
+    // Not the open document itself: it shares its cache with its clones, and the passes would
+    // drop what the cache keeps for the open content.
+    let mut generations = Generations::default();
+    let mut doc = Document::open(
+        DocumentSettings {
+            project_key: open.project_key(),
+            settings_version: open.settings_version(),
+            migration_tool: open.migration_tool(),
+            template: open.template(),
+            max_size: open.max_size(),
+        },
+        code,
+        0,
+        &mut generations,
+    );
+    for pass in 1..=MAX_PASSES {
         let diagnostics = lint(&doc);
 
         skipped_suggested_fixes = 0;
@@ -136,9 +150,10 @@ pub(crate) fn fix_file(
             .iter()
             .filter_map(LinterDiagnostic::get_fix)
             .filter(|fix| {
-                !fix.edits
+                !fix.edits()
                     .iter()
                     .any(|edit| doc.touches_placeholder(edit.range))
+                    && fix.keeps_sql_valid(doc.text(), doc.statement_ranges())
             })
         {
             if fix.applicability == Applicability::Always || mode == FixFileMode::SafeAndUnsafeFixes
@@ -151,27 +166,37 @@ pub(crate) fn fix_file(
         fixes.sort_by_key(|fix| fix.range().map(TextRange::start));
 
         // Applies the fixes that don't touch the text of an earlier fix in this pass.
-        let mut combined = RuleFix::new("");
+        let mut edits: Vec<RangeEdit> = Vec::new();
         let mut applied = 0;
         for fix in fixes {
             let Some(range) = fix.range() else {
                 continue;
             };
-            if combined
-                .range()
-                .is_some_and(|previous| range.start() <= previous.end())
+            if edits
+                .last()
+                .is_some_and(|previous| range.start() <= previous.range.end())
             {
                 continue;
             }
-            combined.edits.extend(fix.edits.iter().cloned());
+            edits.extend_from_slice(fix.edits());
             applied += 1;
         }
         if applied == 0 {
             converged = true;
             break;
         }
-        code = combined.apply(&code);
+        let Some(code) = RangeEdit::apply_all(doc.get_document_content(), 0.into(), &edits) else {
+            warn!(
+                ?path,
+                "The edits of the fixes don't fit the file, none applied"
+            );
+            break;
+        };
         fixes_applied += applied;
+        // `pass` is at most `MAX_PASSES`.
+        let version = i32::try_from(pass).unwrap_or(i32::MAX);
+        doc.update_content(code, version, &mut generations)
+            .drop_in_background();
     }
     if !converged {
         warn!(
@@ -181,7 +206,7 @@ pub(crate) fn fix_file(
     }
 
     FixFileResult {
-        code,
+        code: doc.get_document_content().to_owned(),
         fixes_applied,
         skipped_suggested_fixes,
     }
@@ -190,27 +215,25 @@ pub(crate) fn fix_file(
 /// The edit that adds `-- pgls-ignore <rule>` on its own line above the statement at `offset`,
 /// with the statement's indentation and the file's line ending. Above the statement, the comment
 /// suppresses the rule for all of the statement, including the bodies of its functions.
-fn suppression_edit(doc: &Document, offset: TextSize, rule: &str) -> TextEdit {
+fn suppression_edit(doc: &Document, offset: TextSize, rule: &str) -> RangeEdit {
     let content = doc.get_document_content();
     let start = doc
         .statement_ranges()
         .iter()
         .find(|statement| statement.contains_inclusive(offset))
         .map_or(offset, |statement| statement.start());
-    let line_ending = match content.find('\n') {
-        Some(newline) if content[..newline].ends_with('\r') => "\r\n",
-        _ => "\n",
-    };
+    let line_ending = LineBreak::first_in(content)
+        .unwrap_or(LineBreak::Lf)
+        .as_str();
 
-    let before_start = &content[..usize::from(start)];
-    let line_start = before_start.rfind('\n').map_or(0, |newline| newline + 1);
-    let before = &before_start[line_start..];
+    let line_start = Lines::new(content).line_at(start).start();
+    let before = &content[usize::from(line_start)..usize::from(start)];
     let indentation: String = before
         .chars()
         .take_while(|c| *c == ' ' || *c == '\t')
         .collect();
     if before.trim().is_empty() {
-        TextEdit {
+        RangeEdit {
             range: TextRange::empty(start - TextSize::of(before)),
             new_text: format!("{indentation}-- pgls-ignore {rule}{line_ending}"),
         }
@@ -218,7 +241,7 @@ fn suppression_edit(doc: &Document, offset: TextSize, rule: &str) -> TextEdit {
         // The statement starts after another one on the same line, so it moves to a line of its
         // own.
         let previous_end = start - (TextSize::of(before) - TextSize::of(before.trim_end()));
-        TextEdit {
+        RangeEdit {
             range: TextRange::new(previous_end, start),
             new_text: format!(
                 "{line_ending}{indentation}-- pgls-ignore {rule}{line_ending}{indentation}"

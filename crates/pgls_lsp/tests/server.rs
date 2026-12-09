@@ -1,14 +1,19 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
+)]
+
 use anyhow::Context;
 use anyhow::Error;
 use anyhow::Result;
 use anyhow::bail;
-use futures::FutureExt;
 use futures::Sink;
 use futures::SinkExt;
 use futures::Stream;
 use futures::StreamExt;
 use futures::channel::mpsc::{Receiver, Sender, channel};
-use futures::future::BoxFuture;
 use pgls_configuration::Merge;
 use pgls_configuration::PartialConfiguration;
 use pgls_configuration::StringSet;
@@ -17,26 +22,23 @@ use pgls_configuration::migrations::{MigrationTool, PartialMigrationsConfigurati
 use pgls_configuration::plpgsql_check::PartialPlPgSqlCheckConfiguration;
 use pgls_configuration::{PartialLinterConfiguration, PartialTypecheckConfiguration};
 use pgls_fs::{ConfigName, MemoryFileSystem, OsFileSystem};
-use pgls_lsp::LSPServer;
+use pgls_lsp::DebounceDurations;
 use pgls_lsp::ServerFactory;
+use pgls_lsp::testing::{Client, Server, ServerNotification};
 use pgls_workspace::DynRef;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
+use pgls_workspace::workspace::ServerInfo;
+use pgls_workspace::workspace::server::{BackoffDurations, WorkspaceServer};
+use pgls_workspace::{Workspace, WorkspaceError};
 use serde_json::Value;
-use serde_json::{from_value, json, to_value};
+use serde_json::json;
 use sqlx::Executor;
 use sqlx::PgPool;
-use std::any::type_name;
-use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tower::timeout::Timeout;
-use tower::{Service, ServiceExt};
-use tower_lsp_server::LspService;
 use tower_lsp_server::jsonrpc;
 use tower_lsp_server::jsonrpc::Response;
 use tower_lsp_server::ls_types as lsp;
@@ -53,476 +55,11 @@ use tower_lsp_server::ls_types::TextDocumentPositionParams;
 use tower_lsp_server::ls_types::WorkDoneProgressParams;
 use tower_lsp_server::ls_types::WorkspaceFolder;
 use tower_lsp_server::ls_types::{
-    ClientCapabilities, DidChangeConfigurationParams, DidChangeTextDocumentParams,
-    DidChangeWatchedFilesParams, DidChangeWorkspaceFoldersParams, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, FileChangeType, FileEvent, InitializeResult, InitializedParams,
-    PublishDiagnosticsParams, ShowMessageParams, TextDocumentContentChangeEvent,
-    TextDocumentIdentifier, TextDocumentItem, Uri, VersionedTextDocumentIdentifier,
+    ClientCapabilities, DidChangeConfigurationParams, DidChangeWatchedFilesParams,
+    DidChangeWorkspaceFoldersParams, DidCloseTextDocumentParams, FileChangeType, FileEvent,
+    PublishDiagnosticsParams, TextDocumentContentChangeEvent, TextDocumentIdentifier, Uri,
     WorkspaceFoldersChangeEvent,
 };
-use tower_lsp_server::{jsonrpc::Request, ls_types::InitializeParams};
-
-/// Statically build an [Uri] instance that points to the file at `$path`
-/// within the workspace. The filesystem path contained in the return URI is
-/// guaranteed to be a valid path for the underlying operating system, but
-/// doesn't have to refer to an existing file on the host machine.
-macro_rules! url {
-    ($path:literal) => {
-        if cfg!(windows) {
-            lsp::Uri::from_str(concat!("file:///z%3A/workspace/", $path)).unwrap()
-        } else {
-            lsp::Uri::from_str(concat!("file:///workspace/", $path)).unwrap()
-        }
-    };
-}
-
-struct Server {
-    service: Timeout<LspService<LSPServer>>,
-}
-
-impl Server {
-    fn new(service: LspService<LSPServer>) -> Self {
-        Self {
-            // The handlers run their work on the blocking thread pool, so the timeout measures
-            // wall time, including diagnostics against the database while the other tests run.
-            service: Timeout::new(service, Duration::from_secs(30)),
-        }
-    }
-
-    async fn notify<P>(&mut self, method: &'static str, params: P) -> Result<()>
-    where
-        P: Serialize,
-    {
-        self.service
-            .ready()
-            .await
-            .map_err(Error::msg)
-            .context("ready() returned an error")?
-            .call(
-                Request::build(method)
-                    .params(to_value(&params).context("failed to serialize params")?)
-                    .finish(),
-            )
-            .await
-            .map_err(Error::msg)
-            .context("call() returned an error")
-            .and_then(|res| match res {
-                Some(res) => {
-                    bail!("shutdown returned {res:?}")
-                }
-                _ => Ok(()),
-            })
-    }
-
-    async fn request<P, R>(
-        &mut self,
-        method: &'static str,
-        id: &'static str,
-        params: P,
-    ) -> Result<Option<R>>
-    where
-        P: Serialize,
-        R: DeserializeOwned,
-    {
-        self.send_request(method, id, params)
-            .await?
-            .await?
-            .map(|res| {
-                let (_, body) = res.into_parts();
-
-                let body =
-                    body.with_context(|| format!("response to {method:?} contained an error"))?;
-
-                from_value(body.clone()).with_context(|| {
-                    format!(
-                        "failed to deserialize type {} from response {body:?}",
-                        type_name::<R>()
-                    )
-                })
-            })
-            .transpose()
-    }
-
-    /// Sends a request and returns its response as a future, so that the client can send other
-    /// messages, like `$/cancelRequest`, before it awaits the response.
-    async fn send_request<P>(
-        &mut self,
-        method: &'static str,
-        id: &'static str,
-        params: P,
-    ) -> Result<BoxFuture<'static, Result<Option<Response>>>>
-    where
-        P: Serialize,
-    {
-        let response = self
-            .service
-            .ready()
-            .await
-            .map_err(Error::msg)
-            .context("ready() returned an error")?
-            .call(
-                Request::build(method)
-                    .id(id)
-                    .params(to_value(&params).context("failed to serialize params")?)
-                    .finish(),
-            );
-        Ok(async move {
-            response
-                .await
-                .map_err(Error::msg)
-                .context("call() returned an error")
-        }
-        .boxed())
-    }
-
-    /// Asks the server to cancel the request `id`.
-    async fn cancel_request(&mut self, id: &'static str) -> Result<()> {
-        self.notify("$/cancelRequest", json!({ "id": id })).await
-    }
-
-    /// Basic implementation of the `initialize` request for tests
-    async fn initialize(&mut self) -> Result<()> {
-        self.initialize_with_root(url!("")).await
-    }
-
-    /// Like [Server::initialize], with the given client capabilities
-    async fn initialize_with_capabilities(
-        &mut self,
-        capabilities: ClientCapabilities,
-    ) -> Result<()> {
-        self.initialize_with_options(Some(url!("")), None, capabilities)
-            .await
-    }
-
-    /// Like [Server::initialize], with the workspace root at `root_uri`
-    async fn initialize_with_root(&mut self, root_uri: Uri) -> Result<()> {
-        self.initialize_with_folders(root_uri, None).await
-    }
-
-    /// Like [Server::initialize], with the workspace root at `root_uri` and the given workspace
-    /// folders
-    async fn initialize_with_folders(
-        &mut self,
-        root_uri: Uri,
-        workspace_folders: Option<Vec<WorkspaceFolder>>,
-    ) -> Result<()> {
-        self.initialize_with_options(
-            Some(root_uri),
-            workspace_folders,
-            ClientCapabilities::default(),
-        )
-        .await
-    }
-
-    /// Like [Server::initialize], with the workspace root at `root_uri`, the given workspace
-    /// folders and the given client capabilities
-    // The `root_path` field is deprecated, but we still need to specify it
-    #[allow(deprecated)]
-    async fn initialize_with_options(
-        &mut self,
-        root_uri: Option<Uri>,
-        workspace_folders: Option<Vec<WorkspaceFolder>>,
-        capabilities: ClientCapabilities,
-    ) -> Result<()> {
-        let _res: InitializeResult = self
-            .request(
-                "initialize",
-                "_init",
-                InitializeParams {
-                    process_id: None,
-                    root_path: None,
-                    root_uri,
-                    initialization_options: None,
-                    capabilities,
-                    trace: None,
-                    workspace_folders,
-                    client_info: None,
-                    locale: None,
-                    work_done_progress_params: Default::default(),
-                },
-            )
-            .await?
-            .context("initialize returned None")?;
-
-        Ok(())
-    }
-
-    /// It creates two workspaces, one at folder `test_one` and the other in `test_two`.
-    ///
-    /// Hence, the two roots will be `/workspace/test_one` and `/workspace/test_two`
-    #[allow(deprecated)]
-    async fn initialize_workspaces(&mut self) -> Result<()> {
-        let _res: InitializeResult = self
-            .request(
-                "initialize",
-                "_init",
-                InitializeParams {
-                    process_id: None,
-                    root_path: None,
-                    root_uri: Some(url!("/")),
-                    initialization_options: None,
-                    capabilities: ClientCapabilities::default(),
-                    trace: None,
-                    workspace_folders: Some(vec![
-                        WorkspaceFolder {
-                            name: "test_one".to_string(),
-                            uri: url!("test_one"),
-                        },
-                        WorkspaceFolder {
-                            name: "test_two".to_string(),
-                            uri: url!("test_two"),
-                        },
-                    ]),
-                    client_info: None,
-                    locale: None,
-                    work_done_progress_params: Default::default(),
-                },
-            )
-            .await?
-            .context("initialize returned None")?;
-
-        Ok(())
-    }
-
-    /// Basic implementation of the `initialized` notification for tests
-    async fn initialized(&mut self) -> Result<()> {
-        self.notify("initialized", InitializedParams {}).await
-    }
-
-    /// Basic implementation of the `shutdown` notification for tests
-    async fn shutdown(&mut self) -> Result<()> {
-        self.service
-            .ready()
-            .await
-            .map_err(Error::msg)
-            .context("ready() returned an error")?
-            .call(Request::build("shutdown").finish())
-            .await
-            .map_err(Error::msg)
-            .context("call() returned an error")
-            .and_then(|res| match res {
-                Some(res) => {
-                    bail!("shutdown returned {res:?}")
-                }
-                _ => Ok(()),
-            })
-    }
-
-    async fn open_document(&mut self, text: impl Display) -> Result<()> {
-        self.notify(
-            "textDocument/didOpen",
-            DidOpenTextDocumentParams {
-                text_document: TextDocumentItem {
-                    uri: url!("document.sql"),
-                    language_id: String::from("sql"),
-                    version: 0,
-                    text: text.to_string(),
-                },
-            },
-        )
-        .await
-    }
-
-    /// Opens a document with given contents and given name. The name must contain the extension too
-    async fn open_named_document(
-        &mut self,
-        text: impl Display,
-        document_name: Uri,
-        language: impl Display,
-    ) -> Result<()> {
-        self.notify(
-            "textDocument/didOpen",
-            DidOpenTextDocumentParams {
-                text_document: TextDocumentItem {
-                    uri: document_name,
-                    language_id: language.to_string(),
-                    version: 0,
-                    text: text.to_string(),
-                },
-            },
-        )
-        .await
-    }
-
-    /// When calling this function, remember to insert the file inside the memory file system
-    async fn load_configuration(&mut self) -> Result<()> {
-        self.notify(
-            "workspace/didChangeConfiguration",
-            DidChangeConfigurationParams {
-                settings: to_value(()).unwrap(),
-            },
-        )
-        .await
-    }
-
-    async fn change_named_document(
-        &mut self,
-        uri: Uri,
-        version: i32,
-        content_changes: Vec<TextDocumentContentChangeEvent>,
-    ) -> Result<()> {
-        self.notify(
-            "textDocument/didChange",
-            DidChangeTextDocumentParams {
-                text_document: VersionedTextDocumentIdentifier { uri, version },
-                content_changes,
-            },
-        )
-        .await
-    }
-
-    async fn change_document(
-        &mut self,
-        version: i32,
-        content_changes: Vec<TextDocumentContentChangeEvent>,
-    ) -> Result<()> {
-        self.change_named_document(url!("document.sql"), version, content_changes)
-            .await
-    }
-
-    #[allow(unused)]
-    async fn close_document(&mut self) -> Result<()> {
-        self.notify(
-            "textDocument/didClose",
-            DidCloseTextDocumentParams {
-                text_document: TextDocumentIdentifier {
-                    uri: url!("document.sql"),
-                },
-            },
-        )
-        .await
-    }
-
-    async fn get_completion(
-        &mut self,
-        params: tower_lsp_server::ls_types::CompletionParams,
-    ) -> Result<Option<CompletionResponse>> {
-        self.request::<tower_lsp_server::ls_types::CompletionParams, CompletionResponse>(
-            "textDocument/completion",
-            "_get_completion",
-            params,
-        )
-        .await
-    }
-
-    /// Basic implementation of the `pgls/shutdown` request for tests
-    async fn pgls_shutdown(&mut self) -> Result<()> {
-        self.request::<_, ()>("pgls/shutdown", "_pgls_shutdown", ())
-            .await?
-            .context("pgls/shutdown returned None")?;
-        Ok(())
-    }
-
-    /// Sets or clears the sticky client configuration overrides
-    async fn set_configuration_overrides(&mut self, params: Value) -> Result<()> {
-        self.request::<_, ()>(
-            "pgls/set_configuration_overrides",
-            "_set_configuration_overrides",
-            params,
-        )
-        .await?
-        .context("pgls/set_configuration_overrides returned None")?;
-        Ok(())
-    }
-
-    /// Tells the server that the configuration file on disk changed, which triggers a configuration
-    /// reload that carries no client configuration at all
-    async fn change_watched_configuration_file(&mut self) -> Result<()> {
-        self.notify(
-            "workspace/didChangeWatchedFiles",
-            DidChangeWatchedFilesParams {
-                changes: vec![FileEvent {
-                    uri: url!("postgres-language-server.jsonc"),
-                    typ: FileChangeType::CHANGED,
-                }],
-            },
-        )
-        .await
-    }
-
-    /// Replaces the whole content of `document.sql`, which schedules a fresh diagnostics run
-    async fn replace_document(&mut self, version: i32, text: impl Display) -> Result<()> {
-        self.change_document(
-            version,
-            vec![TextDocumentContentChangeEvent {
-                range: None,
-                range_length: None,
-                text: text.to_string(),
-            }],
-        )
-        .await
-    }
-}
-
-/// Number of notifications buffered by the server-to-client channel before it starts blocking the current task
-const CHANNEL_BUFFER_SIZE: usize = 8;
-
-#[derive(Debug, PartialEq, Eq)]
-enum ServerNotification {
-    PublishDiagnostics(PublishDiagnosticsParams),
-    ShowMessage(ShowMessageParams),
-    /// A `workspace/*/refresh` request, by its method.
-    Refresh(String),
-}
-
-/// Basic handler for requests and notifications coming from the server for tests
-async fn client_handler<I, O>(
-    mut stream: I,
-    mut sink: O,
-    mut notify: Sender<ServerNotification>,
-) -> Result<()>
-where
-    // This function has to be generic as `RequestStream` and `ResponseSink`
-    // are not exported from `tower_lsp_server` and cannot be named in the signature
-    I: Stream<Item = Request> + Unpin,
-    O: Sink<Response> + Unpin,
-{
-    while let Some(req) = stream.next().await {
-        if req.method() == "textDocument/publishDiagnostics" {
-            let params = req.params().expect("invalid request");
-            let diagnostics = from_value(params.clone()).expect("invalid params");
-            let notification = ServerNotification::PublishDiagnostics(diagnostics);
-            match notify.send(notification).await {
-                Ok(_) => continue,
-                Err(_) => break,
-            }
-        }
-
-        if req.method() == "window/showMessage" {
-            let params = req.params().expect("invalid request");
-            let message = from_value(params.clone()).expect("invalid params");
-            match notify.send(ServerNotification::ShowMessage(message)).await {
-                Ok(_) => continue,
-                Err(_) => break,
-            }
-        }
-
-        let id = match req.id() {
-            Some(id) => id,
-            None => continue,
-        };
-
-        if matches!(
-            req.method(),
-            "workspace/inlayHint/refresh" | "workspace/semanticTokens/refresh"
-        ) {
-            sink.send(Response::from_ok(id.clone(), Value::Null))
-                .await
-                .ok();
-            let notification = ServerNotification::Refresh(req.method().to_string());
-            match notify.send(notification).await {
-                Ok(_) => continue,
-                Err(_) => break,
-            }
-        }
-
-        let res = Response::from_error(id.clone(), jsonrpc::Error::method_not_found());
-
-        sink.send(res).await.ok();
-    }
-
-    Ok(())
-}
 
 #[tokio::test]
 async fn basic_lifecycle() -> Result<()> {
@@ -531,8 +68,8 @@ async fn basic_lifecycle() -> Result<()> {
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -577,6 +114,88 @@ async fn client_disconnecting_mid_request_does_not_panic() -> Result<()> {
     Ok(())
 }
 
+/// The `pgls/*` methods that write files don't write the file of a document that the client has
+/// open, which only the session's steps write, and write it again once the document is closed.
+#[tokio::test]
+async fn workspace_methods_dont_write_open_documents() -> Result<()> {
+    use pgls_fs::PgLSPath;
+    use pgls_workspace::workspace::{
+        ChangeFileParams, CloseFileParams, GetFileContentParams, OpenFileParams, OpenFileResult,
+        ProjectKey,
+    };
+
+    let factory = ServerFactory::default();
+    let (service, client) = factory
+        .create_with_fs(None, DynRef::Owned(Box::new(MemoryFileSystem::default())))
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    server.initialize().await?;
+    server.initialized().await?;
+    server.open_document("select 1;").await?;
+
+    let project_key = ProjectKey::default();
+    let path = PgLSPath::new(Server::uri("document.sql").to_file_path().unwrap());
+    let open = OpenFileParams {
+        project_key,
+        path: path.clone(),
+        content: "select 2;".into(),
+        version: 7,
+    };
+    let change = ChangeFileParams {
+        project_key,
+        path: path.clone(),
+        version: 7,
+        content: "select 2;".into(),
+    };
+    let close = CloseFileParams {
+        project_key,
+        path: path.clone(),
+    };
+    let content = GetFileContentParams {
+        project_key,
+        path: path.clone(),
+        generation: None,
+    };
+    let refused = |response: Option<Response>| {
+        let error = response.and_then(|response| response.into_parts().1.err());
+        error.is_some_and(|error| error.message.contains("is protected"))
+    };
+
+    let opened = server.send_request("pgls/open_file", "open", &open).await?;
+    assert!(refused(opened.await?));
+    let changed = server
+        .send_request("pgls/change_file", "change", &change)
+        .await?;
+    assert!(refused(changed.await?));
+    let closed = server
+        .send_request("pgls/close_file", "close", &close)
+        .await?;
+    assert!(refused(closed.await?));
+    let text: Option<String> = server
+        .request("pgls/get_file_content", "content", &content)
+        .await?;
+    assert_eq!(text.as_deref(), Some("select 1;"));
+
+    server.close_document().await?;
+    server
+        .request::<_, OpenFileResult>("pgls/open_file", "reopen", &open)
+        .await?;
+    let text: Option<String> = server
+        .request("pgls/get_file_content", "reopened", &content)
+        .await?;
+    assert_eq!(text.as_deref(), Some("select 2;"));
+    server
+        .request::<_, ()>("pgls/close_file", "reclose", &close)
+        .await?;
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
 #[pgls_test_utils::db_test]
 async fn test_database_connection(test_db: PgPool) -> Result<()> {
     let factory = ServerFactory::default();
@@ -609,7 +228,7 @@ async fn test_database_connection(test_db: PgPool) -> Result<()> {
         ..Default::default()
     });
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -623,8 +242,8 @@ async fn test_database_connection(test_db: PgPool) -> Result<()> {
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, mut receiver) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -659,6 +278,86 @@ async fn test_database_connection(test_db: PgPool) -> Result<()> {
     reader.abort();
 
     Ok(())
+}
+
+/// Two changes within the debounce publish the diagnostics of the second change only. The test
+/// waits until the server is idle on the real clock, then reads every diagnostics it published.
+#[tokio::test]
+async fn diagnostics_are_debounced() -> Result<()> {
+    // Long enough that the second change comes within the debounce of the first.
+    let debounce = Duration::from_secs(1);
+    let factory = ServerFactory::default().with_debounce(DebounceDurations {
+        diagnostics: debounce,
+        ..DebounceDurations::default()
+    });
+    let mut fs = MemoryFileSystem::default();
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            disable_connection: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    fs.insert(
+        Server::uri("postgres-language-server.jsonc")
+            .to_file_path()
+            .unwrap()
+            .into_owned(),
+        serde_json::to_string_pretty(&conf).unwrap(),
+    );
+
+    let (service, client) = factory
+        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+
+    server.initialize().await?;
+    server.initialized().await?;
+    server.load_configuration().await?;
+    server.open_document("select 1;\n").await?;
+    let opened = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    receive_diagnostics(&mut receiver, opened.diagnostics_published).await?;
+
+    let start = Instant::now();
+    server.replace_document(1, "select 2;\n").await?;
+    server.replace_document(2, "select 3;\n").await?;
+    let changed = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    let published = receive_diagnostics(
+        &mut receiver,
+        changed.diagnostics_published - opened.diagnostics_published,
+    )
+    .await?;
+    let versions: Vec<_> = published.iter().map(|params| params.version).collect();
+    assert_eq!(versions, [Some(2)]);
+    assert!(start.elapsed() >= debounce);
+
+    server.shutdown().await?;
+    reader.abort();
+
+    Ok(())
+}
+
+/// How long a test waits for the server to become idle.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Receives the next `count` diagnostics, skipping the other notifications.
+async fn receive_diagnostics(
+    receiver: &mut Receiver<ServerNotification>,
+    count: u64,
+) -> Result<Vec<PublishDiagnosticsParams>> {
+    let mut published = Vec::new();
+    while (published.len() as u64) < count {
+        match tokio::time::timeout(IDLE_TIMEOUT, receiver.next()).await? {
+            Some(ServerNotification::PublishDiagnostics(params)) => published.push(params),
+            Some(_) => {}
+            None => bail!("the server closed the connection"),
+        }
+    }
+    Ok(published)
 }
 
 /// The type check error below can only be produced with a database connection and the schema of the
@@ -708,7 +407,7 @@ async fn client_configuration_overrides_are_sticky_and_clearable(test_db: PgPool
     let factory = ServerFactory::default();
     let mut fs = MemoryFileSystem::default();
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -734,8 +433,8 @@ async fn client_configuration_overrides_are_sticky_and_clearable(test_db: PgPool
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, mut receiver) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -824,8 +523,8 @@ async fn server_shutdown() -> Result<()> {
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -875,7 +574,7 @@ async fn test_completions(test_db: PgPool) -> Result<()> {
         ..Default::default()
     });
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -889,8 +588,8 @@ async fn test_completions(test_db: PgPool) -> Result<()> {
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -928,7 +627,7 @@ async fn test_completions(test_db: PgPool) -> Result<()> {
             context: None,
             text_document_position: TextDocumentPositionParams {
                 text_document: TextDocumentIdentifier {
-                    uri: url!("document.sql"),
+                    uri: Server::uri("document.sql"),
                 },
                 position: Position {
                     line: 0,
@@ -966,7 +665,7 @@ async fn server_with_database(
         ..Default::default()
     });
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -980,8 +679,8 @@ async fn server_with_database(
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -1000,7 +699,7 @@ async fn hover_text(server: &mut Server, position: Position) -> Result<String> {
             lsp::HoverParams {
                 text_document_position_params: TextDocumentPositionParams {
                     text_document: TextDocumentIdentifier {
-                        uri: url!("document.sql"),
+                        uri: Server::uri("document.sql"),
                     },
                     position,
                 },
@@ -1085,7 +784,7 @@ async fn test_inlay_hints(test_db: PgPool) -> Result<()> {
         ..Default::default()
     });
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -1099,8 +798,8 @@ async fn test_inlay_hints(test_db: PgPool) -> Result<()> {
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -1118,7 +817,7 @@ async fn test_inlay_hints(test_db: PgPool) -> Result<()> {
             lsp::InlayHintParams {
                 work_done_progress_params: WorkDoneProgressParams::default(),
                 text_document: TextDocumentIdentifier {
-                    uri: url!("document.sql"),
+                    uri: Server::uri("document.sql"),
                 },
                 range: Range {
                     start: Position::new(0, 0),
@@ -1165,7 +864,7 @@ async fn test_semantic_tokens(test_db: PgPool) -> Result<()> {
         ..Default::default()
     });
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -1179,8 +878,8 @@ async fn test_semantic_tokens(test_db: PgPool) -> Result<()> {
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -1199,7 +898,7 @@ async fn test_semantic_tokens(test_db: PgPool) -> Result<()> {
                 work_done_progress_params: WorkDoneProgressParams::default(),
                 partial_result_params: lsp::PartialResultParams::default(),
                 text_document: TextDocumentIdentifier {
-                    uri: url!("document.sql"),
+                    uri: Server::uri("document.sql"),
                 },
             },
         )
@@ -1238,7 +937,7 @@ async fn test_semantic_tokens(test_db: PgPool) -> Result<()> {
                 work_done_progress_params: WorkDoneProgressParams::default(),
                 partial_result_params: lsp::PartialResultParams::default(),
                 text_document: TextDocumentIdentifier {
-                    uri: url!("document.sql"),
+                    uri: Server::uri("document.sql"),
                 },
                 range: Range {
                     start: Position::new(0, 0),
@@ -1251,6 +950,125 @@ async fn test_semantic_tokens(test_db: PgPool) -> Result<()> {
         bail!("expected semantic tokens, got {in_range:?}");
     };
     assert_eq!(in_range.data, tokens.data);
+
+    server.shutdown().await?;
+    reader.abort();
+
+    Ok(())
+}
+
+/// The checks against the database run when a document is opened or saved, on the statements
+/// whose result can have changed since. A change reuses what they found for the statements it
+/// didn't touch, without querying the database.
+#[cfg(target_os = "linux")]
+#[pgls_test_utils::db_test]
+async fn database_checks_run_on_open_and_save(test_db: PgPool) -> Result<()> {
+    const FUNCTION: &str = "create function public.f1() returns int language plpgsql as $$
+begin
+    return missing_var;
+end;
+$$;
+";
+    let is_plpgsql_check = |diagnostic: &lsp::Diagnostic| {
+        matches!(
+            &diagnostic.code,
+            Some(lsp::NumberOrString::String(code)) if code == "plpgsql_check"
+        )
+    };
+
+    test_db
+        .execute("create extension if not exists plpgsql_check;")
+        .await
+        .expect("Failed to setup test database");
+
+    let factory = ServerFactory::default();
+    let mut fs = MemoryFileSystem::default();
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    fs.insert(
+        Server::uri("postgres-language-server.jsonc")
+            .to_file_path()
+            .unwrap()
+            .into_owned(),
+        serde_json::to_string_pretty(&conf).unwrap(),
+    );
+
+    let (service, client) = factory
+        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+
+    server.initialize().await?;
+    server.initialized().await?;
+    server.load_configuration().await?;
+
+    server.open_document(FUNCTION).await?;
+    assert!(
+        wait_for_diagnostics(&mut receiver, 0)
+            .await?
+            .diagnostics
+            .iter()
+            .any(is_plpgsql_check),
+        "opening the document checks it against the database"
+    );
+
+    drain_notifications(&mut receiver);
+    server
+        .replace_document(1, format!("select 1;\n{FUNCTION}"))
+        .await?;
+    let changed = wait_for_diagnostics(&mut receiver, 1).await?;
+    let reused: Vec<_> = changed
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| is_plpgsql_check(diagnostic))
+        .collect();
+    assert_eq!(reused.len(), 1, "a change reuses the result: {changed:?}");
+    // The statement moved down by a line.
+    assert_eq!(reused[0].range.start.line, 3, "{reused:?}");
+
+    // The edited function has no result until the document is saved.
+    drain_notifications(&mut receiver);
+    server
+        .replace_document(
+            2,
+            format!(
+                "select 1;\n{}",
+                FUNCTION.replace("missing_var", "other_var")
+            ),
+        )
+        .await?;
+    let edited = wait_for_diagnostics(&mut receiver, 2).await?;
+    assert!(
+        !edited.diagnostics.iter().any(is_plpgsql_check),
+        "an edited function has no result until the next check: {edited:?}"
+    );
+
+    drain_notifications(&mut receiver);
+    server.save_document().await?;
+    let saved = wait_for_diagnostics(&mut receiver, 2).await?;
+    assert!(
+        saved
+            .diagnostics
+            .iter()
+            .any(|diagnostic| is_plpgsql_check(diagnostic)
+                && diagnostic.message.contains("other_var")),
+        "saving the document checks the edited function against the database: {saved:?}"
+    );
 
     server.shutdown().await?;
     reader.abort();
@@ -1299,7 +1117,7 @@ async fn cancelled_requests_answer_request_cancelled(test_db: PgPool) -> Result<
         ..Default::default()
     });
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -1313,8 +1131,8 @@ async fn cancelled_requests_answer_request_cancelled(test_db: PgPool) -> Result<
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -1330,7 +1148,7 @@ async fn cancelled_requests_answer_request_cancelled(test_db: PgPool) -> Result<
         work_done_progress_params: WorkDoneProgressParams::default(),
         partial_result_params: lsp::PartialResultParams::default(),
         text_document: TextDocumentIdentifier {
-            uri: url!("document.sql"),
+            uri: Server::uri("document.sql"),
         },
     };
 
@@ -1425,7 +1243,7 @@ async fn test_completions_is_incomplete_when_truncated(test_db: PgPool) -> Resul
         ..Default::default()
     });
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -1439,8 +1257,8 @@ async fn test_completions_is_incomplete_when_truncated(test_db: PgPool) -> Resul
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -1455,7 +1273,7 @@ async fn test_completions_is_incomplete_when_truncated(test_db: PgPool) -> Resul
             context: None,
             text_document_position: TextDocumentPositionParams {
                 text_document: TextDocumentIdentifier {
-                    uri: url!("document.sql"),
+                    uri: Server::uri("document.sql"),
                 },
                 position: Position {
                     line: 0,
@@ -1501,7 +1319,7 @@ async fn test_completions_is_complete_when_no_db_configured() -> Result<()> {
         ..Default::default()
     });
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -1515,8 +1333,8 @@ async fn test_completions_is_complete_when_no_db_configured() -> Result<()> {
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -1531,7 +1349,7 @@ async fn test_completions_is_complete_when_no_db_configured() -> Result<()> {
             context: None,
             text_document_position: TextDocumentPositionParams {
                 text_document: TextDocumentIdentifier {
-                    uri: url!("document.sql"),
+                    uri: Server::uri("document.sql"),
                 },
                 position: Position {
                     line: 0,
@@ -1594,7 +1412,7 @@ async fn test_issue_271(test_db: PgPool) -> Result<()> {
         ..Default::default()
     });
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -1608,8 +1426,8 @@ async fn test_issue_271(test_db: PgPool) -> Result<()> {
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -1748,7 +1566,7 @@ async fn test_issue_271(test_db: PgPool) -> Result<()> {
             context: None,
             text_document_position: TextDocumentPositionParams {
                 text_document: TextDocumentIdentifier {
-                    uri: url!("document.sql"),
+                    uri: Server::uri("document.sql"),
                 },
                 position: Position {
                     line: 13,
@@ -1773,7 +1591,7 @@ async fn invalid_connection_string_warns_instead_of_crashing() -> Result<()> {
     let factory = ServerFactory::default();
     let mut fs = MemoryFileSystem::default();
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -1787,8 +1605,8 @@ async fn invalid_connection_string_warns_instead_of_crashing() -> Result<()> {
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, mut receiver) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -1874,7 +1692,7 @@ fn statement_execution_server(test_db: &PgPool) -> Server {
     });
 
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -1888,8 +1706,8 @@ fn statement_execution_server(test_db: &PgPool) -> Server {
     let (stream, sink) = client.split();
     let server = Server::new(service);
 
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
-    tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    tokio::spawn(Client::run(stream, sink, sender));
 
     server
 }
@@ -2000,7 +1818,7 @@ async fn test_execute_statement(test_db: PgPool) -> Result<()> {
         );
     "#;
 
-    let doc_url = url!("test.sql");
+    let doc_url = Server::uri("test.sql");
 
     server
         .open_named_document(doc_content.to_string(), doc_url.clone(), "sql")
@@ -2040,7 +1858,7 @@ async fn execute_statement_returns_the_postgres_error_at_its_position(
     server.initialized().await?;
     server.load_configuration().await?;
 
-    let doc_url = url!("test.sql");
+    let doc_url = Server::uri("test.sql");
     server
         .open_named_document(
             "select 1;\nselect 'ä' as a, missing_column from pg_class;\n",
@@ -2102,7 +1920,7 @@ async fn test_lint_fix_code_actions(test_db: PgPool) -> Result<()> {
     });
 
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -2116,8 +1934,8 @@ async fn test_lint_fix_code_actions(test_db: PgPool) -> Result<()> {
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -2145,7 +1963,7 @@ async fn test_lint_fix_code_actions(test_db: PgPool) -> Result<()> {
     );
 
     let doc_content = "reindex index my_index;";
-    let doc_url = url!("test.sql");
+    let doc_url = Server::uri("test.sql");
     server
         .open_named_document(doc_content.to_string(), doc_url.clone(), "sql")
         .await?;
@@ -2276,7 +2094,7 @@ async fn test_expand_star_code_action(test_db: PgPool) -> Result<()> {
     });
 
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -2290,8 +2108,8 @@ async fn test_expand_star_code_action(test_db: PgPool) -> Result<()> {
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -2299,7 +2117,7 @@ async fn test_expand_star_code_action(test_db: PgPool) -> Result<()> {
     server.load_configuration().await?;
 
     let doc_content = "select * from star_users;";
-    let doc_url = url!("test.sql");
+    let doc_url = Server::uri("test.sql");
     server
         .open_named_document(doc_content.to_string(), doc_url.clone(), "sql")
         .await?;
@@ -2365,7 +2183,7 @@ async fn cancel_request_cancels_the_executed_statement(test_db: PgPool) -> Resul
     server.initialized().await?;
     server.load_configuration().await?;
 
-    let doc_url = url!("test.sql");
+    let doc_url = Server::uri("test.sql");
     server
         .open_named_document("select pg_sleep(30);", doc_url.clone(), "sql")
         .await?;
@@ -2383,12 +2201,9 @@ async fn cancel_request_cancels_the_executed_statement(test_db: PgPool) -> Resul
     // The executed statement runs on a blocking thread, so the server handles the cancel
     // request while it waits for the database.
     let execution = tokio::spawn(
-        server.service.ready().await.map_err(Error::msg)?.call(
-            Request::build("workspace/executeCommand")
-                .id("exec")
-                .params(to_value(params)?)
-                .finish(),
-        ),
+        server
+            .send_request("workspace/executeCommand", "exec", params)
+            .await?,
     );
     tokio::time::timeout(Duration::from_secs(5), async {
         while sleeping().await == 0 {
@@ -2407,7 +2222,7 @@ async fn cancel_request_cancels_the_executed_statement(test_db: PgPool) -> Resul
         )
         .await?;
 
-    let response = execution.await?.map_err(Error::msg)?.unwrap();
+    let response = execution.await??.unwrap();
     assert_eq!(
         response.error().map(|error| error.code),
         Some(tower_lsp_server::jsonrpc::ErrorCode::RequestCancelled)
@@ -2462,7 +2277,7 @@ async fn test_invalidate_schema_cache(test_db: PgPool) -> Result<()> {
     });
 
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -2476,8 +2291,8 @@ async fn test_invalidate_schema_cache(test_db: PgPool) -> Result<()> {
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, _receiver) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -2496,7 +2311,7 @@ async fn test_invalidate_schema_cache(test_db: PgPool) -> Result<()> {
             context: None,
             text_document_position: TextDocumentPositionParams {
                 text_document: TextDocumentIdentifier {
-                    uri: url!("document.sql"),
+                    uri: Server::uri("document.sql"),
                 },
                 position: Position {
                     line: 0,
@@ -2537,9 +2352,13 @@ async fn test_invalidate_schema_cache(test_db: PgPool) -> Result<()> {
         .await
         .expect("Failed to add column to table");
 
-    // Invalidate the schema cache (all = false for current connection only)
+    // Invalidate the schemas loaded from database connections
     server
-        .request::<bool, ()>("pgls/invalidate_schema_cache", "_invalidate_cache", false)
+        .request::<_, ()>(
+            "pgls/invalidate_schema_cache",
+            "_invalidate_cache",
+            serde_json::json!({ "scope": "connections" }),
+        )
         .await?;
 
     // Get completions after invalidating cache - 'name' should NOW be present
@@ -2550,7 +2369,7 @@ async fn test_invalidate_schema_cache(test_db: PgPool) -> Result<()> {
             context: None,
             text_document_position: TextDocumentPositionParams {
                 text_document: TextDocumentIdentifier {
-                    uri: url!("document.sql"),
+                    uri: Server::uri("document.sql"),
                 },
                 position: Position {
                     line: 0,
@@ -2579,6 +2398,130 @@ async fn test_invalidate_schema_cache(test_db: PgPool) -> Result<()> {
         has_name_after,
         "Column 'name' should be in completions after schema cache invalidation"
     );
+
+    server.shutdown().await?;
+    reader.abort();
+
+    Ok(())
+}
+
+/// The edit of a completion contains the cursor, also when it follows the closing quote of a
+/// quoted name: the edit replaces the closing quote too. Positions are UTF-16, so the multibyte
+/// `ä` moves the bytes but not the characters.
+#[pgls_test_utils::db_test]
+async fn test_completion_edit_contains_cursor_after_closing_quote(test_db: PgPool) -> Result<()> {
+    let factory = ServerFactory::default();
+    let mut fs = MemoryFileSystem::default();
+
+    let database = test_db
+        .connect_options()
+        .get_database()
+        .unwrap()
+        .to_string();
+    let host = test_db.connect_options().get_host().to_string();
+
+    test_db
+        .execute("create table public.users (name bool);")
+        .await
+        .expect("Failed to setup test database");
+
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(database),
+            host: Some(host),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    fs.insert(
+        Server::uri("postgres-language-server.jsonc")
+            .to_file_path()
+            .unwrap()
+            .into_owned(),
+        serde_json::to_string_pretty(&conf).unwrap(),
+    );
+
+    let (service, client) = factory
+        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+        .into_inner();
+
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+
+    let (sender, _receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+
+    server.initialize().await?;
+    server.initialized().await?;
+
+    server.load_configuration().await?;
+
+    for (uri, literal) in [
+        (Server::uri("ascii.sql"), "'e'"),
+        (Server::uri("multibyte.sql"), "'ä'"),
+    ] {
+        let text = format!(r#"select {literal}, "na" from users"#);
+        server
+            .open_named_document(text.as_str(), uri.clone(), "sql")
+            .await?;
+
+        // The cursor follows `"na"`.
+        let cursor = text.find(" from").unwrap();
+        let character = u32::try_from(text[..cursor].encode_utf16().count()).unwrap();
+        let position = Position { line: 0, character };
+
+        let completions = server
+            .get_completion(CompletionParams {
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+                context: None,
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    position,
+                },
+            })
+            .await?
+            .context("no completions")?;
+        let items = match completions {
+            CompletionResponse::Array(items) => items,
+            CompletionResponse::List(list) => list.items,
+        };
+
+        let item = items
+            .iter()
+            .find(|item| item.label == "name")
+            .with_context(|| format!("no completion for `name` in {text}"))?;
+        let Some(lsp::CompletionTextEdit::Edit(edit)) = &item.text_edit else {
+            bail!("no edit for `name` in {text}: {item:?}");
+        };
+
+        assert!(
+            edit.range.start <= position && position <= edit.range.end,
+            "{text}: the edit {:?} doesn't contain the cursor {position:?}",
+            edit.range
+        );
+
+        // Apply the edit to the line, by UTF-16 positions.
+        let byte = |character: u32| {
+            let mut units = 0;
+            text.char_indices()
+                .find(|(_, c)| {
+                    let before = units;
+                    units += c.len_utf16() as u32;
+                    before >= character
+                })
+                .map_or(text.len(), |(byte, _)| byte)
+        };
+        let edited = format!(
+            "{}{}{}",
+            &text[..byte(edit.range.start.character)],
+            edit.new_text,
+            &text[byte(edit.range.end.character)..]
+        );
+        assert_eq!(edited, format!(r#"select {literal}, "name" from users"#));
+    }
 
     server.shutdown().await?;
     reader.abort();
@@ -2618,7 +2561,7 @@ async fn test_issue_281(test_db: PgPool) -> Result<()> {
         ..Default::default()
     });
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -2632,8 +2575,8 @@ async fn test_issue_281(test_db: PgPool) -> Result<()> {
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -2704,7 +2647,7 @@ async fn test_issue_303(test_db: PgPool) -> Result<()> {
         ..Default::default()
     });
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -2718,8 +2661,8 @@ async fn test_issue_303(test_db: PgPool) -> Result<()> {
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -2839,7 +2782,7 @@ async fn multiple_projects(test_db: PgPool) -> Result<()> {
         ..Default::default()
     });
     fs.insert(
-        url!("test_one/postgres-language-server.jsonc")
+        Server::uri("test_one/postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -2856,7 +2799,7 @@ async fn multiple_projects(test_db: PgPool) -> Result<()> {
         ..Default::default()
     });
     fs.insert(
-        url!("test_two/postgres-language-server.jsonc")
+        Server::uri("test_two/postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -2870,8 +2813,8 @@ async fn multiple_projects(test_db: PgPool) -> Result<()> {
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize_workspaces().await?;
     server.initialized().await?;
@@ -2883,14 +2826,14 @@ async fn multiple_projects(test_db: PgPool) -> Result<()> {
     server
         .open_named_document(
             "select  from public.users;\n",
-            url!("test_one/document.sql"),
+            Server::uri("test_one/document.sql"),
             "sql",
         )
         .await?;
 
     server
         .change_named_document(
-            url!("test_one/document.sql"),
+            Server::uri("test_one/document.sql"),
             3,
             vec![TextDocumentContentChangeEvent {
                 range: Some(Range {
@@ -2916,7 +2859,7 @@ async fn multiple_projects(test_db: PgPool) -> Result<()> {
             context: None,
             text_document_position: TextDocumentPositionParams {
                 text_document: TextDocumentIdentifier {
-                    uri: url!("test_one/document.sql"),
+                    uri: Server::uri("test_one/document.sql"),
                 },
                 position: Position {
                     line: 0,
@@ -2930,14 +2873,14 @@ async fn multiple_projects(test_db: PgPool) -> Result<()> {
     server
         .open_named_document(
             "select  from public.users;\n",
-            url!("test_two/document.sql"),
+            Server::uri("test_two/document.sql"),
             "sql",
         )
         .await?;
 
     server
         .change_named_document(
-            url!("test_two/document.sql"),
+            Server::uri("test_two/document.sql"),
             3,
             vec![TextDocumentContentChangeEvent {
                 range: Some(Range {
@@ -2963,7 +2906,7 @@ async fn multiple_projects(test_db: PgPool) -> Result<()> {
             context: None,
             text_document_position: TextDocumentPositionParams {
                 text_document: TextDocumentIdentifier {
-                    uri: url!("test_two/document.sql"),
+                    uri: Server::uri("test_two/document.sql"),
                 },
                 position: Position {
                     line: 0,
@@ -3010,7 +2953,7 @@ async fn extends_config(test_db: PgPool) -> Result<()> {
     // shared config with default db connection
     let conf_with_db = PartialConfiguration::init();
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -3041,7 +2984,7 @@ async fn extends_config(test_db: PgPool) -> Result<()> {
     });
 
     fs.insert(
-        url!("test_one/postgres-language-server.jsonc")
+        Server::uri("test_one/postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -3055,7 +2998,7 @@ async fn extends_config(test_db: PgPool) -> Result<()> {
         ..Default::default()
     });
     fs.insert(
-        url!("test_two/postgres-language-server.jsonc")
+        Server::uri("test_two/postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -3069,8 +3012,8 @@ async fn extends_config(test_db: PgPool) -> Result<()> {
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize_workspaces().await?;
     server.initialized().await?;
@@ -3080,14 +3023,14 @@ async fn extends_config(test_db: PgPool) -> Result<()> {
     server
         .open_named_document(
             "select  from public.extends_config_test;\n",
-            url!("test_one/document.sql"),
+            Server::uri("test_one/document.sql"),
             "sql",
         )
         .await?;
 
     server
         .change_named_document(
-            url!("test_one/document.sql"),
+            Server::uri("test_one/document.sql"),
             3,
             vec![TextDocumentContentChangeEvent {
                 range: Some(Range {
@@ -3113,7 +3056,7 @@ async fn extends_config(test_db: PgPool) -> Result<()> {
             context: None,
             text_document_position: TextDocumentPositionParams {
                 text_document: TextDocumentIdentifier {
-                    uri: url!("test_one/document.sql"),
+                    uri: Server::uri("test_one/document.sql"),
                 },
                 position: Position {
                     line: 0,
@@ -3127,14 +3070,14 @@ async fn extends_config(test_db: PgPool) -> Result<()> {
     server
         .open_named_document(
             "select  from public.users;\n",
-            url!("test_two/document.sql"),
+            Server::uri("test_two/document.sql"),
             "sql",
         )
         .await?;
 
     server
         .change_named_document(
-            url!("test_two/document.sql"),
+            Server::uri("test_two/document.sql"),
             3,
             vec![TextDocumentContentChangeEvent {
                 range: Some(Range {
@@ -3160,7 +3103,7 @@ async fn extends_config(test_db: PgPool) -> Result<()> {
             context: None,
             text_document_position: TextDocumentPositionParams {
                 text_document: TextDocumentIdentifier {
-                    uri: url!("test_two/document.sql"),
+                    uri: Server::uri("test_two/document.sql"),
                 },
                 position: Position {
                     line: 0,
@@ -3247,7 +3190,7 @@ async fn test_multiple_content_changes_single_request(test_db: PgPool) -> Result
         ..Default::default()
     });
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -3261,8 +3204,8 @@ async fn test_multiple_content_changes_single_request(test_db: PgPool) -> Result
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, mut receiver) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -3375,7 +3318,7 @@ async fn test_plpgsql(test_db: PgPool) -> Result<()> {
         ..Default::default()
     });
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -3389,8 +3332,8 @@ async fn test_plpgsql(test_db: PgPool) -> Result<()> {
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, mut receiver) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -3460,8 +3403,8 @@ async fn test_crash_on_delete_character() -> Result<()> {
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -3975,7 +3918,7 @@ async fn inlay_hint_count(server: &mut Server) -> Result<usize> {
             lsp::InlayHintParams {
                 work_done_progress_params: WorkDoneProgressParams::default(),
                 text_document: TextDocumentIdentifier {
-                    uri: url!("document.sql"),
+                    uri: Server::uri("document.sql"),
                 },
                 range: Range {
                     start: Position::new(0, 0),
@@ -3997,7 +3940,7 @@ async fn semantic_token_count(server: &mut Server) -> Result<usize> {
                 work_done_progress_params: WorkDoneProgressParams::default(),
                 partial_result_params: lsp::PartialResultParams::default(),
                 text_document: TextDocumentIdentifier {
-                    uri: url!("document.sql"),
+                    uri: Server::uri("document.sql"),
                 },
             },
         )
@@ -4038,7 +3981,7 @@ async fn test_editor_features_refresh_and_settings(test_db: PgPool) -> Result<()
         ..Default::default()
     });
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -4050,8 +3993,8 @@ async fn test_editor_features_refresh_and_settings(test_db: PgPool) -> Result<()
         .into_inner();
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
-    let (sender, mut receiver) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server
         .initialize_with_capabilities(ClientCapabilities {
@@ -4241,7 +4184,7 @@ async fn test_editor_features_refresh_when_the_database_becomes_reachable(
         ..Default::default()
     });
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -4253,8 +4196,8 @@ async fn test_editor_features_refresh_when_the_database_becomes_reachable(
         .into_inner();
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
-    let (sender, mut receiver) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server
         .initialize_with_capabilities(ClientCapabilities {
@@ -4333,6 +4276,207 @@ async fn test_editor_features_refresh_when_the_database_becomes_reachable(
     Ok(())
 }
 
+/// A workspace server that stops the next diagnostics pull once `stop_next_pull` is set, as a
+/// change of the settings or of the document does while a pull runs.
+#[derive(Default)]
+struct StoppingWorkspace {
+    inner: WorkspaceServer,
+    stop_next_pull: AtomicBool,
+}
+
+/// Implements the methods of [Workspace] on [StoppingWorkspace] by calling its inner server, except
+/// `pull_file_diagnostics`, which stops the pull if `stop_next_pull` is set.
+macro_rules! stopping_workspace_methods {
+    () => {};
+    ($(#[$attr:meta])* fn pull_file_diagnostics($params:ty) -> $result:ty; $($rest:tt)*) => {
+        fn pull_file_diagnostics(&self, params: $params) -> Result<$result, WorkspaceError> {
+            let stop = self.stop_next_pull.swap(false, Ordering::AcqRel);
+            pgls_workspace::cancellation::with_cancellation(Arc::new(AtomicBool::new(stop)), || {
+                self.inner.pull_file_diagnostics(params)
+            })
+        }
+        stopping_workspace_methods!($($rest)*);
+    };
+    ($(#[$attr:meta])* fn $name:ident($params:ty) -> $result:ty; $($rest:tt)*) => {
+        fn $name(&self, params: $params) -> Result<$result, WorkspaceError> {
+            self.inner.$name(params)
+        }
+        stopping_workspace_methods!($($rest)*);
+    };
+}
+
+impl Workspace for StoppingWorkspace {
+    pgls_workspace::for_each_workspace_method!(stopping_workspace_methods);
+
+    fn server_info(&self) -> Option<&ServerInfo> {
+        self.inner.server_info()
+    }
+}
+
+/// A diagnostics pull that the workspace stops has no diagnostics, which doesn't mean that the
+/// document has none, so the server doesn't publish them. The workspace stops the pull of the
+/// settings reload here as a settings change that comes while it runs does: the document keeps
+/// its version, so only the result tells that the pull stopped.
+#[tokio::test]
+async fn a_stopped_diagnostics_pull_publishes_nothing() -> Result<()> {
+    let workspace = Arc::new(StoppingWorkspace::default());
+    let factory = ServerFactory::default().with_workspace(workspace.clone());
+    let mut fs = MemoryFileSystem::default();
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            disable_connection: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    fs.insert(
+        Server::uri("postgres-language-server.jsonc")
+            .to_file_path()
+            .unwrap()
+            .into_owned(),
+        serde_json::to_string_pretty(&conf).unwrap(),
+    );
+
+    let (service, client) = factory
+        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+
+    server.initialize().await?;
+    server.initialized().await?;
+    server.load_configuration().await?;
+    server
+        .open_document("alter table items drop column name;\n".repeat(200))
+        .await?;
+    let opened = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    let published = receive_diagnostics(&mut receiver, opened.diagnostics_published).await?;
+    assert!(
+        published
+            .last()
+            .is_some_and(|params| !params.diagnostics.is_empty()),
+        "{published:#?}"
+    );
+
+    // The settings reload pulls the diagnostics of the open document again, and the pull stops.
+    workspace.stop_next_pull.store(true, Ordering::Release);
+    server.load_configuration().await?;
+    let reloaded = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    assert!(!workspace.stop_next_pull.load(Ordering::Acquire));
+    let published = receive_diagnostics(
+        &mut receiver,
+        reloaded.diagnostics_published - opened.diagnostics_published,
+    )
+    .await?;
+    assert!(
+        published
+            .iter()
+            .all(|params| !params.diagnostics.is_empty()),
+        "{published:#?}"
+    );
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// The diagnostics of a document checked while the database could not be reached miss the checks
+/// against it. Once a diagnostics run finds the database reachable, they are checked again without
+/// an edit of the document.
+#[pgls_test_utils::db_test]
+async fn test_diagnostics_are_checked_again_when_the_database_becomes_reachable(
+    test_db: PgPool,
+) -> Result<()> {
+    // Without a backoff, every run tries to connect, so the first one after the database comes up
+    // gets through.
+    let factory = ServerFactory::default().with_workspace(Arc::new(WorkspaceServer::with_backoff(
+        BackoffDurations {
+            initial: Duration::ZERO,
+            max: Duration::ZERO,
+        },
+    )));
+    let mut fs = MemoryFileSystem::default();
+
+    test_db
+        .execute("create table public.users (id int, name text);")
+        .await
+        .expect("Failed to setup test database");
+
+    let proxy = DatabaseProxy::start(&test_db)?;
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            host: Some("127.0.0.1".to_string()),
+            port: Some(proxy.port),
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    fs.insert(
+        Server::uri("postgres-language-server.jsonc")
+            .to_file_path()
+            .unwrap()
+            .into_owned(),
+        serde_json::to_string_pretty(&conf).unwrap(),
+    );
+
+    let (service, client) = factory
+        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+
+    server.initialize().await?;
+    server.initialized().await?;
+    server.load_configuration().await?;
+
+    let users = Server::uri("users.sql");
+    server
+        .open_named_document("select unknown from public.users;\n", users.clone(), "sql")
+        .await?;
+    let opened = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    let published = receive_diagnostics(&mut receiver, opened.diagnostics_published).await?;
+    assert!(
+        !published
+            .iter()
+            .any(|params| params.diagnostics.iter().any(is_database_backed)),
+        "{published:#?}"
+    );
+
+    // Opening another document runs its diagnostics, which find the database reachable.
+    proxy.forward();
+    server
+        .open_named_document("select 1;\n", Server::uri("other.sql"), "sql")
+        .await?;
+    let reachable = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    let published = receive_diagnostics(
+        &mut receiver,
+        reachable.diagnostics_published - opened.diagnostics_published,
+    )
+    .await?;
+    let checked_again = published
+        .iter()
+        .rfind(|params| params.uri == users)
+        .is_some_and(|params| params.diagnostics.iter().any(is_database_backed));
+    assert!(checked_again, "{published:#?}");
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
 /// A document of another scheme with the path of an open file, like the `git:` side of a diff in
 /// VS Code, has a workspace document of its own. Closing it used to close the document of the
 /// file, and the next edit of the file was never analysed.
@@ -4342,13 +4486,13 @@ async fn closing_a_document_of_another_scheme_keeps_the_file() -> Result<()> {
     let (service, client) = factory.create(None).into_inner();
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
-    let (sender, mut receiver) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
 
-    let file = url!("a.sql");
+    let file = Server::uri("a.sql");
     let git = if cfg!(windows) {
         Uri::from_str("git:/z%3A/workspace/a.sql?%7B%22ref%22%3A%22HEAD%22%7D").unwrap()
     } else {
@@ -4399,8 +4543,8 @@ async fn execute_statement_without_arguments_is_invalid() -> Result<()> {
     let (service, client) = factory.create(None).into_inner();
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -4459,7 +4603,7 @@ async fn test_inlay_hints_utf16_and_out_of_range(test_db: PgPool) -> Result<()> 
         ..Default::default()
     });
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -4471,8 +4615,8 @@ async fn test_inlay_hints_utf16_and_out_of_range(test_db: PgPool) -> Result<()> 
         .into_inner();
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server.initialize().await?;
     server.initialized().await?;
@@ -4495,7 +4639,7 @@ async fn test_inlay_hints_utf16_and_out_of_range(test_db: PgPool) -> Result<()> 
                 lsp::InlayHintParams {
                     work_done_progress_params: WorkDoneProgressParams::default(),
                     text_document: TextDocumentIdentifier {
-                        uri: url!("document.sql"),
+                        uri: Server::uri("document.sql"),
                     },
                     range: Range {
                         start: Position::new(0, 0),
@@ -4547,7 +4691,7 @@ async fn test_fix_all_code_action(test_db: PgPool) -> Result<()> {
         ..Default::default()
     });
     fs.insert(
-        url!("postgres-language-server.jsonc")
+        Server::uri("postgres-language-server.jsonc")
             .to_file_path()
             .unwrap()
             .into_owned(),
@@ -4559,8 +4703,8 @@ async fn test_fix_all_code_action(test_db: PgPool) -> Result<()> {
         .into_inner();
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     // The client supports versioned edits.
     server
@@ -4579,7 +4723,7 @@ async fn test_fix_all_code_action(test_db: PgPool) -> Result<()> {
     server.load_configuration().await?;
 
     // The section runs outside a transaction, so adding `CONCURRENTLY` is a safe fix.
-    let doc_url = url!("test.sql");
+    let doc_url = Server::uri("test.sql");
     server
         .open_named_document(
             "-- migrate:up transaction:false\nreindex index my_index;\n",
@@ -4747,8 +4891,8 @@ async fn nested_configuration_files_apply_to_their_directories() -> Result<()> {
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, mut receiver) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server
         .initialize_with_root(Uri::from_file_path(root.path()).unwrap())
@@ -4879,8 +5023,8 @@ async fn workspace_folders_can_be_added_and_removed() -> Result<()> {
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, mut receiver) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server
         .initialize_with_folders(folder("one").uri, Some(vec![folder("one")]))
@@ -4950,8 +5094,8 @@ async fn configuration_changes_are_coalesced() -> Result<()> {
         .into_inner();
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
-    let (sender, mut receiver) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server
         .initialize_with_root(Uri::from_file_path(root.path()).unwrap())
@@ -5040,8 +5184,8 @@ async fn files_never_get_the_settings_of_another_workspace_folder() -> Result<()
         .into_inner();
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
-    let (sender, mut receiver) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server
         .initialize_with_folders(folder("one").uri, Some(vec![folder("one"), folder("two")]))
@@ -5167,7 +5311,7 @@ async fn the_configuration_files_of_every_workspace_folder_are_watched() -> Resu
             .into_inner();
         let (stream, sink) = client.split();
         let mut server = Server::new(service);
-        let (sender, mut registrations) = channel(CHANNEL_BUFFER_SIZE);
+        let (sender, mut registrations) = channel(Client::CHANNEL_BUFFER_SIZE);
         let reader = tokio::spawn(registration_capturing_client_handler(stream, sink, sender));
 
         let capabilities = ClientCapabilities {
@@ -5256,8 +5400,8 @@ async fn a_change_of_an_extended_file_reloads_the_configuration() -> Result<()> 
         .into_inner();
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
-    let (sender, mut receiver) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server
         .initialize_with_root(Uri::from_file_path(&workspace).unwrap())
@@ -5303,7 +5447,7 @@ async fn the_user_configuration_and_extended_files_are_watched() -> Result<()> {
     };
     let mut fs = MemoryFileSystem::default();
     fs.set_user_config_directories(vec![user_config_directory.clone()]);
-    let workspace = url!("").to_file_path().unwrap().into_owned();
+    let workspace = Server::uri("").to_file_path().unwrap().into_owned();
     fs.insert(
         workspace.join(ConfigName::pgls_jsonc()),
         r#"{ "extends": ["../shared/base.jsonc"] }"#.to_string(),
@@ -5321,7 +5465,7 @@ async fn the_user_configuration_and_extended_files_are_watched() -> Result<()> {
         .into_inner();
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
-    let (sender, mut registrations) = channel(CHANNEL_BUFFER_SIZE);
+    let (sender, mut registrations) = channel(Client::CHANNEL_BUFFER_SIZE);
     let reader = tokio::spawn(registration_capturing_client_handler(stream, sink, sender));
 
     server.initialize().await?;
@@ -5365,8 +5509,8 @@ async fn relative_paths_of_the_root_configuration_are_relative_to_its_folder() -
         .into_inner();
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
-    let (sender, mut receiver) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server
         .initialize_with_root(Uri::from_file_path(root.path()).unwrap())
@@ -5424,8 +5568,8 @@ async fn a_section_removed_from_the_configuration_goes_back_to_its_defaults() ->
         .into_inner();
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
-    let (sender, mut receiver) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server
         .initialize_with_root(Uri::from_file_path(root.path()).unwrap())
@@ -5494,8 +5638,8 @@ async fn files_opened_by_their_real_path_belong_to_a_symlinked_folder() -> Resul
         .into_inner();
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
-    let (sender, mut receiver) = channel(CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
 
     server
         .initialize_with_folders(folder.uri.clone(), Some(vec![folder]))

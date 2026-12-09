@@ -1,3 +1,10 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "a benchmark stops at a setup error; clippy exempts tests, but not benches"
+)]
+
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use pgls_catalog::Snapshot;
 use pgls_completions::{CompletionParams, benchmark_sanitization};
@@ -28,8 +35,11 @@ fn to_params<'a>(
     CompletionParams {
         position: TextSize::new(pos),
         schema: cache,
+        catalog: None,
+        search_path: &[],
         text,
         tree,
+        function: None,
     }
 }
 

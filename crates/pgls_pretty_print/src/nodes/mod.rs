@@ -523,8 +523,8 @@ use target_entry::emit_target_entry;
 use transaction_stmt::emit_transaction_stmt;
 use trigger_transition::emit_trigger_transition;
 use truncate_stmt::emit_truncate_stmt;
-use type_cast::{CastSpelling, emit_type_cast, emit_type_cast_as};
-use type_name::emit_type_name;
+use type_cast::{CastSpelling, emit_constant, emit_type_cast, emit_type_cast_as};
+use type_name::{emit_type_name, emit_typed_literal};
 use unlisten_stmt::emit_unlisten_stmt;
 use update_stmt::emit_update_stmt;
 use vacuum_relation::emit_vacuum_relation;
@@ -555,7 +555,8 @@ use utils::comments::emit_node_with;
 /// separate their children with `;`: `BEGIN ATOMIC` bodies and rules with several actions.
 ///
 /// The terminator goes in a group around the statement, so that `isolate_semicolon` puts it on
-/// its own line exactly when the statement breaks.
+/// its own line exactly when the statement breaks. A top-level statement without one, see
+/// [`crate::Terminator::Omitted`], is emitted with [`emit_node_enum`].
 pub(crate) fn emit_statement(e: &mut EventEmitter, stmt: &NodeEnum) {
     e.group_start();
     emit_node_enum(e, stmt);
@@ -856,6 +857,7 @@ pub(crate) fn emit_node_enum(e: &mut EventEmitter, node: &NodeEnum) {
 mod tests {
     use crate::comments::attach_comments;
     use crate::emitter::{EventEmitter, LayoutEvent};
+    use crate::source::Source;
 
     #[test]
     fn a_comment_attached_to_a_node_is_emitted_before_it() {
@@ -865,7 +867,7 @@ mod tests {
             .into_root()
             .expect("root");
 
-        let attached = attach_comments(sql, &ast);
+        let attached = attach_comments(&Source::scan(sql), &ast);
         let mut e = EventEmitter::with_comments(
             Default::default(),
             attached.leading_by_location,

@@ -1,17 +1,36 @@
-use pgls_query::protobuf::ObjectWithArgs;
+use pgls_query::protobuf::{ObjectType, ObjectWithArgs};
 
 use super::prelude::*;
 
-/// How the arguments of an object follow its name.
+/// What an object with arguments is, and how its arguments follow its name. `ObjectWithArgs`
+/// doesn't say whether it names a function or an operator, so the statement around it does.
 #[derive(Clone, Copy)]
 pub(super) enum ObjectArguments {
-    /// `(type, ...)`, and `()` for a function without arguments.
+    /// A function, procedure or routine: its name is quoted if it needs quotes, like `"+"`, and
+    /// followed by `(type, ...)`, or `()` without arguments.
     Signature,
     /// Like `Signature`, except that an aggregate without arguments is written `(*)`, which means
     /// any arguments.
     AggregateSignature,
-    /// No arguments, such as the operator of an operator class item.
+    /// An operator: `schema.+`, written as is, and `(left, right)`.
+    Operator,
+    /// An operator without arguments, such as the operator of an operator class item.
     Omitted,
+}
+
+impl ObjectArguments {
+    /// The arguments of an object of `object_type`, as DROP, COMMENT ON, ... name it.
+    pub(super) fn of(object_type: ObjectType) -> Self {
+        match object_type {
+            ObjectType::ObjectAggregate => Self::AggregateSignature,
+            ObjectType::ObjectOperator => Self::Operator,
+            _ => Self::Signature,
+        }
+    }
+
+    fn is_operator(self) -> bool {
+        matches!(self, Self::Operator | Self::Omitted)
+    }
 }
 
 pub(super) fn emit_object_with_args(e: &mut EventEmitter, n: &ObjectWithArgs) {
@@ -25,13 +44,14 @@ pub(super) fn emit_object_with_args_as(
 ) {
     e.group_start();
 
-    // Object name (qualified name)
-    if !n.objname.is_empty() {
-        emit_object_name(e, &n.objname);
+    if arguments.is_operator() {
+        emit_operator_name(e, &n.objname);
+    } else {
+        emit_dot_separated_list(e, &n.objname);
     }
 
     if !matches!(arguments, ObjectArguments::Omitted) {
-        let space_before_paren = needs_space_before_paren(n);
+        let space_before_paren = arguments.is_operator();
         // A function signature keeps its parameters as written, with their names and modes.
         // `objargs` only holds their types, and is all an operator has.
         let args = if n.objfuncargs.is_empty() {
@@ -81,34 +101,4 @@ fn emit_objarg_or_none(e: &mut EventEmitter, node: &pgls_query::Node) {
         // Used for unary operators
         e.token(TokenKind::NONE_KW);
     }
-}
-
-fn needs_space_before_paren(n: &ObjectWithArgs) -> bool {
-    n.objname
-        .last()
-        .and_then(|node| match node.node.as_ref() {
-            Some(NodeEnum::String(s)) => Some(&s.sval),
-            _ => None,
-        })
-        .map(|name| is_operator_symbol(name))
-        .unwrap_or(false)
-}
-
-fn emit_object_name(e: &mut EventEmitter, items: &[Node]) {
-    for (idx, node) in items.iter().enumerate() {
-        if idx > 0 {
-            e.token(TokenKind::DOT);
-        }
-
-        match node.node.as_ref() {
-            Some(NodeEnum::String(s)) if is_operator_symbol(&s.sval) => {
-                e.token(TokenKind::IDENT(s.sval.clone()));
-            }
-            _ => emit_node(e, node),
-        }
-    }
-}
-
-fn is_operator_symbol(name: &str) -> bool {
-    !name.is_empty() && name.chars().all(|c| !c.is_ascii_alphanumeric() && c != '_')
 }

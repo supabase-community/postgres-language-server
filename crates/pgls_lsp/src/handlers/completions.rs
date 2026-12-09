@@ -1,52 +1,60 @@
 use crate::{
     adapters::{self, get_cursor_position},
     diagnostics::LspError,
+    documents::Document,
     session::Session,
 };
 use anyhow::Result;
-use pgls_workspace::{WorkspaceError, features::completions::GetCompletionsParams};
+use pgls_workspace::{
+    WorkspaceError,
+    features::completions::{CompletionsResult, GetCompletionsParams},
+};
 use tower_lsp_server::ls_types::{
     self, CompletionItem, CompletionItemLabelDetails, InsertTextFormat, TextEdit,
 };
 use tracing::warn;
 
-#[tracing::instrument(level = "debug", skip(session), err)]
-pub fn get_completions(
+/// The completions at the position of `params`, `None` if the database can't be reached.
+#[tracing::instrument(level = "debug", skip(session, doc))]
+pub(crate) fn pull_completions(
     session: &Session,
+    doc: &Document,
     params: ls_types::CompletionParams,
-) -> Result<ls_types::CompletionResponse, LspError> {
+) -> Result<Option<CompletionsResult>, LspError> {
     let url = params.text_document_position.text_document.uri;
     let path = session.file_path(&url)?;
     let project_key = session.project_key(&path);
 
-    let doc = session.document(&url)?;
-    let encoding = session.position_encoding();
+    let position = get_cursor_position(session, doc, params.text_document_position.position)?;
 
-    let position = get_cursor_position(session, &url, params.text_document_position.position)?;
-
-    let completion_result = match session.workspace.get_completions(GetCompletionsParams {
+    match session.workspace.get_completions(GetCompletionsParams {
         project_key,
         path,
         position,
+        generation: doc.generation,
     }) {
-        Ok(result) => result,
-        Err(e) => match e {
-            WorkspaceError::DatabaseConnectionError(_) => {
-                // The list is empty only because the DB is unreachable.
-                // Mark it incomplete so the client re-requests on the next
-                // keystroke and picks up real completions once the connection recovers.
-                return Ok(ls_types::CompletionResponse::List(
-                    ls_types::CompletionList {
-                        is_incomplete: true,
-                        items: vec![],
-                    },
-                ));
-            }
-            _ => {
-                return Err(e.into());
-            }
-        },
+        Ok(result) => Ok(Some(result)),
+        Err(WorkspaceError::DatabaseConnectionError(_)) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The items of [`pull_completions`], with their edits placed in the document.
+pub(crate) fn get_completions(
+    session: &Session,
+    doc: &Document,
+    result: Option<CompletionsResult>,
+) -> ls_types::CompletionResponse {
+    let Some(completion_result) = result else {
+        // The list is empty only because the DB is unreachable.
+        // Mark it incomplete so the client re-requests on the next
+        // keystroke and picks up real completions once the connection recovers.
+        return ls_types::CompletionResponse::List(ls_types::CompletionList {
+            is_incomplete: true,
+            items: vec![],
+        });
     };
+    let encoding = session.position_encoding();
 
     let items: Vec<CompletionItem> = completion_result
         .into_iter()
@@ -90,12 +98,10 @@ pub fn get_completions(
         })
         .collect();
 
-    Ok(ls_types::CompletionResponse::List(
-        ls_types::CompletionList {
-            is_incomplete: items.len() == pgls_completions::LIMIT,
-            items,
-        },
-    ))
+    ls_types::CompletionResponse::List(ls_types::CompletionList {
+        is_incomplete: items.len() == pgls_completions::LIMIT,
+        items,
+    })
 }
 
 fn to_lsp_types_completion_item_kind(
@@ -105,6 +111,7 @@ fn to_lsp_types_completion_item_kind(
         pgls_completions::CompletionItemKind::Function => ls_types::CompletionItemKind::FUNCTION,
         pgls_completions::CompletionItemKind::Table => ls_types::CompletionItemKind::CLASS,
         pgls_completions::CompletionItemKind::Column => ls_types::CompletionItemKind::FIELD,
+        pgls_completions::CompletionItemKind::Parameter => ls_types::CompletionItemKind::VARIABLE,
         pgls_completions::CompletionItemKind::Schema => ls_types::CompletionItemKind::CLASS,
         pgls_completions::CompletionItemKind::Policy => ls_types::CompletionItemKind::CONSTANT,
         pgls_completions::CompletionItemKind::Role => ls_types::CompletionItemKind::CONSTANT,

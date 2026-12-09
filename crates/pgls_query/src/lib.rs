@@ -1,8 +1,13 @@
+mod ast_impl;
 mod deparse;
 mod error;
 mod fingerprint;
+#[cfg(feature = "testing")]
+mod grammar;
+mod identifier;
 mod iter_mut;
 mod iter_ref;
+mod names;
 mod node_enum;
 mod node_mut;
 mod node_ref;
@@ -13,11 +18,16 @@ mod plpgsql;
 mod scan;
 mod split;
 
+pub use ast_impl::{AlterDomainKind, ConstraintSite};
 pub use deparse::*;
 pub use error::*;
 pub use fingerprint::*;
+#[cfg(feature = "testing")]
+pub use grammar::{LrParser, RuleCoverage, RuleSentence};
+pub use identifier::Identifier;
 pub use iter_mut::*;
 pub use iter_ref::*;
+pub use names::{NameParts, QualifiedName};
 pub use node_enum::*;
 pub use node_mut::*;
 pub use node_ref::*;
@@ -30,18 +40,27 @@ pub use split::*;
 pub use protobuf::Node;
 
 // Include the generated bindings with 2024 edition compatibility
-#[allow(non_upper_case_globals)]
-#[allow(non_camel_case_types)]
-#[allow(non_snake_case)]
-#[allow(dead_code)]
-#[allow(improper_ctypes)]
-#[allow(unsafe_op_in_unsafe_fn)]
+#[allow(
+    non_upper_case_globals,
+    non_camel_case_types,
+    non_snake_case,
+    dead_code,
+    improper_ctypes,
+    unsafe_op_in_unsafe_fn,
+    unreachable_pub,
+    clippy::indexing_slicing,
+    clippy::allow_attributes_without_reason,
+    reason = "bindgen's output for libpg_query's C header follows C's names and layout"
+)]
 mod bindings {
     include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
 
 // Include the generated protobuf code
-#[allow(clippy::all)]
+#[allow(
+    clippy::all,
+    reason = "prost's output for libpg_query's protobuf definitions"
+)]
 pub mod protobuf {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/protobuf.rs"));
 }

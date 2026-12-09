@@ -32,9 +32,8 @@ pub(super) fn emit_alter_extension_contents_stmt(
     emit_keywords(e, object_type_keywords(n.objtype()).unwrap_or("OBJECT"));
     e.space();
 
-    // Object name
     if let Some(ref object) = n.object {
-        emit_node(e, object);
+        emit_object_name(e, n.objtype(), object);
     }
 
     e.group_end();

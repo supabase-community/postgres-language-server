@@ -100,7 +100,7 @@
       ]
     },
     "plpgsqlCheck": {
-      "description": "The configuration for type checking",
+      "description": "The configuration for plpgsql_check",
       "anyOf": [
         {
           "$ref": "#/definitions/PlPgSqlCheckConfiguration"
@@ -126,6 +126,17 @@
       "anyOf": [
         {
           "$ref": "#/definitions/SplinterConfiguration"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "templating": {
+      "description": "The configuration of SQL files that are format strings of a host language",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/TemplatingConfiguration"
         },
         {
           "type": "null"
@@ -496,7 +507,7 @@
           ]
         },
         "maxSize": {
-          "description": "The maximum allowed size for source code files in bytes. Files above this limit will be ignored for performance reasons. Defaults to 1 MiB",
+          "description": "The maximum allowed size for source code files in bytes. Files above this limit are not checked for performance reasons, and get a warning that says so. Defaults to 10 MiB",
           "type": [
             "integer",
             "null"
@@ -1062,6 +1073,17 @@
             }
           ]
         },
+        "banAlterDatabaseOptions": {
+          "description": "Changing the options or settings of a database may change behaviour for existing clients.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "banAlterDomainWithAddConstraint": {
           "description": "Adding a constraint to a domain has poor support for online migrations.",
           "anyOf": [
@@ -1073,8 +1095,107 @@
             }
           ]
         },
+        "banAlterExtension": {
+          "description": "Updating an extension or removing an object from it may break existing clients.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "banAlterFunctionOptions": {
+          "description": "Changing the options of a function, procedure or routine may change behaviour for existing clients.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "banAlterGeneratedExpression": {
+          "description": "Adding a generated column or changing its expression may break existing clients.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "banAlterIdentity": {
           "description": "Changing the identity of a column may break inserts from existing clients.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "banAlterPolicyCondition": {
+          "description": "Changing the condition of a policy may change access for existing clients.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "banAlterPolicyRoles": {
+          "description": "Changing the roles of a policy may change access for existing clients.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "banAlterRoleOptions": {
+          "description": "Changing the options or settings of a role may change access or behaviour for existing clients.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "banAlterRowLevelSecurity": {
+          "description": "Changing row level security on a table may change access for existing clients.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "banAlterSystemOptions": {
+          "description": "Changing the server configuration may change behaviour for existing clients.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "banAlterViewOptions": {
+          "description": "Changing the options of a view may change behaviour for existing clients.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
@@ -1227,6 +1348,17 @@
             }
           ]
         },
+        "banDropPolicy": {
+          "description": "Dropping a policy or rule may change behaviour for existing clients.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "banDropSchema": {
           "description": "Dropping a schema will remove all objects within it and may break existing clients.",
           "anyOf": [
@@ -1306,6 +1438,28 @@
         },
         "banNonTransactionalStatementInTransaction": {
           "description": "Statements that Postgres can't run inside a transaction block.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "banReplaceViewFunction": {
+          "description": "Replacing a view, function, procedure, trigger, rule or aggregate may change behaviour for existing clients.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "banReplicaIdentity": {
+          "description": "Changing the replica identity of a table or a publication may break logical replication consumers.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
@@ -1426,7 +1580,7 @@
           ]
         },
         "functionArgumentMismatch": {
-          "description": "A function name and argument count exist, but its argument types do not select exactly one overload.",
+          "description": "A function name and argument count exist, but its argument types do not select exactly one overload, or CALL selects a function that isn't a procedure.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
@@ -1504,6 +1658,17 @@
         },
         "invalidMerge": {
           "description": "A MERGE, or merge_action(), that Postgres rejects.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "invalidSelectInto": {
+          "description": "A SELECT ... INTO that Postgres rejects.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
@@ -1975,7 +2140,7 @@
       ]
     },
     "MigrationsConfiguration": {
-      "description": "The configuration of the filesystem",
+      "description": "The configuration of the migration files",
       "type": "object",
       "properties": {
         "after": {
@@ -2156,7 +2321,7 @@
       "type": "object",
       "properties": {
         "enabled": {
-          "description": "if `false`, it disables the feature and the linter won't be executed. `true` by default",
+          "description": "if `false`, it disables the feature and the linter won't be executed. `false` by default",
           "type": [
             "boolean",
             "null"
@@ -2180,7 +2345,7 @@
       "type": "object",
       "properties": {
         "all": {
-          "description": "It enables ALL rules. The rules that belong to `nursery` won't be enabled.",
+          "description": "It enables all rules.",
           "type": [
             "boolean",
             "null"
@@ -2207,7 +2372,7 @@
           ]
         },
         "recommended": {
-          "description": "It enables the lint rules recommended by Postgres Language Server. `true` by default.",
+          "description": "It enables the recommended rules. `true` by default.",
           "type": [
             "boolean",
             "null"
@@ -2252,7 +2417,7 @@
           ]
         },
         "enabled": {
-          "description": "if `false`, it disables the feature and pglpgsql_check won't be executed. `true` by default",
+          "description": "if `false`, it disables the feature and plpgsql_check won't be executed. `true` by default",
           "type": [
             "boolean",
             "null"
@@ -3318,7 +3483,7 @@
       "type": "object",
       "properties": {
         "all": {
-          "description": "It enables ALL rules. The rules that belong to `nursery` won't be enabled.",
+          "description": "It enables all rules.",
           "type": [
             "boolean",
             "null"
@@ -3335,7 +3500,7 @@
           ]
         },
         "recommended": {
-          "description": "It enables the lint rules recommended by Postgres Language Server. `true` by default.",
+          "description": "It enables the recommended rules. `true` by default.",
           "type": [
             "boolean",
             "null"
@@ -3360,6 +3525,72 @@
         "type": "string"
       },
       "uniqueItems": true
+    },
+    "Template": {
+      "description": "The format strings of a host language that the SQL files are.",
+      "oneOf": [
+        {
+          "description": "The files are SQL as written (default).",
+          "type": "string",
+          "enum": [
+            "none"
+          ]
+        },
+        {
+          "description": "Go's `fmt.Sprintf`: `%s`, `%d`, `%[1]v`, `%5.2f`, and `%%` for `%`.",
+          "type": "string",
+          "enum": [
+            "go-printf"
+          ]
+        },
+        {
+          "description": "Rust's `format!`: `{}`, `{0}`, `{name}`, `{name:>8}`, and `{{` and `}}` for `{` and `}`.",
+          "type": "string",
+          "enum": [
+            "rust-fmt"
+          ]
+        }
+      ]
+    },
+    "TemplatingConfiguration": {
+      "description": "The configuration of SQL files that are format strings of a host language.",
+      "type": "object",
+      "properties": {
+        "ignore": {
+          "description": "A list of Unix shell style patterns. The files that match them are no templates.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StringSet"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "include": {
+          "description": "A list of Unix shell style patterns. Only the files that match them are templates.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StringSet"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "syntax": {
+          "description": "The format strings that the files are: \"go-printf\" for Go's `fmt.Sprintf` (`%s`, `%d`, `%[1]v`, `%%`), \"rust-fmt\" for Rust's `format!` (`{}`, `{0}`, `{name}`, `{{`), or \"none\". The analysis reads the SQL around the placeholders. Default: \"none\".",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Template"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "TypecheckConfiguration": {
       "description": "The configuration for type checking.",

@@ -7,7 +7,6 @@ use pgls_query::protobuf::{
     AlterTableStmt, AlterTableType, CreateTableAsStmt, Node, RangeVar, ResTarget, Token,
 };
 use pgls_query::{NodeEnum, NodeRef};
-use pgls_query_ext::utils::{alter_table_cmds, cmd_def};
 use pgls_resolve::{QueryOutput, Star};
 use pgls_text_size::TextRange;
 
@@ -59,6 +58,8 @@ declare_lint_rule! {
 
 impl LinterRule for BanDuplicateColumnAssignments {
     type Options = ();
+    // Postgres' rewriter raises `multiple assignments to same column`, without a position.
+    const REPORTS_DATABASE_ERROR: bool = true;
 
     fn run(ctx: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic> {
         let tokens = ctx.tokens();
@@ -349,11 +350,11 @@ fn column_definitions(elements: &[Node], tokens: Option<StatementTokens>) -> Vec
 /// that an earlier command added, so only the other ones count as duplicates.
 fn added_columns(stmt: &AlterTableStmt, tokens: Option<StatementTokens>) -> Vec<Column> {
     let mut columns = Vec::new();
-    for cmd in alter_table_cmds(stmt) {
+    for cmd in stmt.commands() {
         if cmd.subtype() != AlterTableType::AtAddColumn {
             continue;
         }
-        let Some(NodeEnum::ColumnDef(column)) = cmd_def(cmd) else {
+        let Some(NodeEnum::ColumnDef(column)) = cmd.definition() else {
             continue;
         };
         let added = columns
@@ -429,7 +430,7 @@ fn column_list(
         .filter_map(|(index, name)| match &name.node {
             Some(NodeEnum::String(name)) => Some(Column {
                 name: name.sval.clone(),
-                span: spans.as_ref().map(|spans| spans[index]),
+                span: spans.as_ref().and_then(|spans| spans.get(index).copied()),
             }),
             _ => None,
         })

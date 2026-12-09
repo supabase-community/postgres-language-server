@@ -19,9 +19,6 @@ pgls_resolve                      = { workspace = true }
 pgls_text_size.workspace          = true
 pgls_treesitter.workspace         = true
 pgls_treesitter_grammar.workspace = true
-schemars                          = { workspace = true, optional = true }
-serde                             = { workspace = true, features = ["derive"] }
-serde_json                        = { workspace = true }
 tracing                           = { workspace = true }
 tree-sitter.workspace             = true
 
@@ -33,9 +30,6 @@ sqlx.workspace            = true
 
 [lib]
 doctest = false
-
-[features]
-schema = ["dep:schemars"]
 
 [lints]
 workspace = true

@@ -31,30 +31,26 @@ pub(super) fn emit_alter_object_schema_stmt(e: &mut EventEmitter, n: &AlterObjec
     if let Some(ref relation) = n.relation {
         super::emit_range_var(e, relation);
     } else if let Some(ref object) = n.object {
-        match n.object_type() {
+        match object_type {
             ObjectType::ObjectOpclass | ObjectType::ObjectOpfamily => {
                 match operator_class_parts(object) {
                     Some((method, name)) => emit_operator_class_name(e, method, name),
                     None => emit_node(e, object),
                 }
             }
-            ObjectType::ObjectAggregate => {
-                // Aggregate needs (*) for "any argument types"
+            ObjectType::ObjectAggregate | ObjectType::ObjectOperator => {
+                // Aggregate needs (*) for "any argument types", an operator is written as is
                 if let Some(NodeEnum::ObjectWithArgs(owa)) = object.node.as_ref() {
                     super::emit_object_with_args_as(
                         e,
                         owa,
-                        super::ObjectArguments::AggregateSignature,
+                        super::ObjectArguments::of(object_type),
                     );
                 } else {
                     emit_node(e, object);
                 }
             }
-            _ => match &object.node {
-                // Qualified names (`any_name`) arrive as a list of strings
-                Some(NodeEnum::List(list)) => emit_dot_separated_list(e, &list.items),
-                _ => emit_node(e, object),
-            },
+            _ => emit_any_name(e, object),
         }
     }
 

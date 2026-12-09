@@ -8,9 +8,8 @@ use crate::{
     helper, parts_of_reference_query,
     queries::{self, QueryResult, TreeSitterQueriesExecutor},
 };
-use pgls_catalog::identifier_name;
+use pgls_query::Identifier;
 use pgls_text_size::TextSize;
-use tree_sitter::Language;
 
 mod ancestors;
 
@@ -50,9 +49,11 @@ pub enum WrappingClause<'a> {
     AlterPolicy,
     DropPolicy,
     CheckOrUsingClause,
+    /// `CALL p(...)`.
+    Call,
 }
 
-/// A column of the statement. Both are names, see [`identifier_name`].
+/// A column of the statement. Both are names, see [`Identifier::name`].
 #[derive(PartialEq, Eq, Hash, Debug, Clone)]
 pub struct MentionedColumn {
     pub column: String,
@@ -68,6 +69,8 @@ struct TableAlias {
     table: String,
     /// The alias as written, like `"U"`.
     text: String,
+    /// Where the alias starts in the statement.
+    start: usize,
 }
 
 /// `old` or `new` in a RETURNING list, or the name that `RETURNING WITH (...)` gives them. Since
@@ -81,7 +84,7 @@ struct ReturningRowAlias {
     explicit: bool,
 }
 
-/// The name of a table, see [`identifier_name`].
+/// The name of a table, see [`Identifier::name`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RelationName {
     schema: Option<String>,
@@ -151,6 +154,9 @@ pub struct TreesitterContext<'a> {
     pub tree: &'a tree_sitter::Tree,
     pub text: &'a str,
     pub position: usize,
+    /// The byte offset of the cursor as requested. `position` is moved onto the node before the
+    /// cursor when the cursor is between nodes or at the end of the text.
+    cursor: usize,
     /// See [`TreeSitterContextParams::server_version_num`].
     server_version_num: Option<i64>,
 
@@ -172,7 +178,8 @@ pub struct TreesitterContext<'a> {
     pub is_invocation: bool,
     pub wrapping_statement_range: Option<tree_sitter::Range>,
 
-    pub possible_keywords_at_position: Vec<&'static str>,
+    /// The keywords the grammar accepts at the cursor, without their `keyword_` prefix.
+    pub possible_keywords_at_position: Vec<String>,
     pub previous_clause: Option<tree_sitter::Node<'a>>,
     pub current_clause: Option<tree_sitter::Node<'a>>,
 
@@ -188,7 +195,7 @@ pub struct TreesitterContext<'a> {
     hidden_merge_relation: Option<RelationName>,
     mentioned_columns: HashMap<Option<WrappingClause<'a>>, HashSet<MentionedColumn>>,
 
-    scope_tracker: ScopeTracker,
+    scope_tracker: ScopeTracker<'a>,
 }
 
 impl<'a> TreesitterContext<'a> {
@@ -197,6 +204,7 @@ impl<'a> TreesitterContext<'a> {
             tree: params.tree,
             text: params.text,
             position: usize::from(params.position),
+            cursor: usize::from(params.position),
             server_version_num: params.server_version_num,
             node_under_cursor: params.tree.root_node(),
             identifier_qualifiers: (None, None),
@@ -244,8 +252,11 @@ impl<'a> TreesitterContext<'a> {
         for relation_match in executor.get_iter(stmt_range) {
             match relation_match {
                 QueryResult::Relation(r) => {
-                    let schema_name = r.get_schema(sql).as_deref().map(identifier_name);
-                    let table_name = identifier_name(&r.get_table(sql));
+                    let schema_name = r
+                        .get_schema(sql)
+                        .as_deref()
+                        .map(|name| Identifier::new(name).name());
+                    let table_name = Identifier::new(&r.get_table(sql)).name();
 
                     self.mentioned_relations
                         .entry(schema_name)
@@ -258,14 +269,15 @@ impl<'a> TreesitterContext<'a> {
                 QueryResult::TableAliases(table_alias_match) => {
                     let text = table_alias_match.get_alias(sql);
                     self.mentioned_table_aliases.insert(
-                        identifier_name(&text),
+                        Identifier::new(&text).name(),
                         TableAlias {
                             schema: table_alias_match
                                 .get_schema(sql)
                                 .as_deref()
-                                .map(identifier_name),
-                            table: identifier_name(&table_alias_match.get_table(sql)),
+                                .map(|name| Identifier::new(name).name()),
+                            table: Identifier::new(&table_alias_match.get_table(sql)).name(),
                             text,
+                            start: table_alias_match.alias.start_byte(),
                         },
                     );
                 }
@@ -279,10 +291,10 @@ impl<'a> TreesitterContext<'a> {
                             .contains(&self.position) =>
                 {
                     if let Some(table) = m.get_table(sql) {
-                        let table = identifier_name(&table);
+                        let table = Identifier::new(&table).name();
                         for alias in m.get_aliases(sql) {
                             returning_aliases.insert(
-                                identifier_name(&alias.text),
+                                Identifier::new(&alias.text).name(),
                                 ReturningRowAlias {
                                     table: table.clone(),
                                     explicit: alias.explicit,
@@ -294,8 +306,11 @@ impl<'a> TreesitterContext<'a> {
 
                 QueryResult::SelectClauseColumns(c) => {
                     let mentioned = MentionedColumn {
-                        column: identifier_name(&c.get_column(sql)),
-                        alias: c.get_alias(sql).as_deref().map(identifier_name),
+                        column: Identifier::new(&c.get_column(sql)).name(),
+                        alias: c
+                            .get_alias(sql)
+                            .as_deref()
+                            .map(|name| Identifier::new(name).name()),
                     };
 
                     self.mentioned_columns
@@ -308,8 +323,11 @@ impl<'a> TreesitterContext<'a> {
 
                 QueryResult::WhereClauseColumns(c) => {
                     let mentioned = MentionedColumn {
-                        column: identifier_name(&c.get_column(sql)),
-                        alias: c.get_alias(sql).as_deref().map(identifier_name),
+                        column: Identifier::new(&c.get_column(sql)).name(),
+                        alias: c
+                            .get_alias(sql)
+                            .as_deref()
+                            .map(|name| Identifier::new(name).name()),
                     };
 
                     self.mentioned_columns
@@ -322,7 +340,7 @@ impl<'a> TreesitterContext<'a> {
 
                 QueryResult::InsertClauseColumns(c) => {
                     let mentioned = MentionedColumn {
-                        column: identifier_name(&c.get_column(sql)),
+                        column: Identifier::new(&c.get_column(sql)).name(),
                         alias: None,
                     };
 
@@ -348,6 +366,16 @@ impl<'a> TreesitterContext<'a> {
             .map(|txt| txt.into())
     }
 
+    /// Whether the node under the cursor is a closed quoted identifier and the cursor follows its
+    /// closing quote, as in `select "na"| from t`.
+    pub fn cursor_after_closing_quote(&self) -> bool {
+        self.cursor >= self.node_under_cursor.end_byte()
+            && self
+                .node_under_cursor
+                .utf8_text(self.text.as_bytes())
+                .is_ok_and(|text| text.len() > 1 && text.starts_with('"') && text.ends_with('"'))
+    }
+
     pub fn get_node_under_cursor_content(&self) -> Option<String> {
         self.get_ts_node_content(&self.node_under_cursor)
     }
@@ -362,18 +390,20 @@ impl<'a> TreesitterContext<'a> {
          * If there is no node under the users position, however, the cursor won't enter the next level – it
          * will stay on the Program node.
          *
-         * This might lead to an unexpected context or infinite recursion.
+         * This might lead to an unexpected context or an endless loop.
          *
          * We'll therefore adjust the cursor position such that it meets the last node of the AST.
          * `select * from use           {}` becomes `select * from use{}`.
          */
         let current_node = cursor.node();
 
-        let mut chars = self.text.chars();
-
-        if chars
-            .nth(self.position)
-            .is_some_and(|c| c.is_ascii_whitespace() || [';', ')', ',', '('].contains(&c))
+        // The position is a byte offset. The characters we look for are ASCII, and no byte of a
+        // multibyte character is ASCII, so comparing the byte is enough.
+        if self
+            .text
+            .as_bytes()
+            .get(self.position)
+            .is_some_and(|b| b.is_ascii_whitespace() || b";),(".contains(b))
         {
             self.position = cmp::min(
                 self.position.saturating_sub(1),
@@ -388,90 +418,104 @@ impl<'a> TreesitterContext<'a> {
         self.gather_context_from_node(cursor, current_node);
     }
 
+    /// Walks down from `cursor`'s node to the node under the cursor, one tree level per iteration.
+    /// A loop, since tree-sitter doesn't bound the depth of its trees: `a + a + ... + a` nests one
+    /// level per operator.
     fn gather_context_from_node(
         &mut self,
         mut cursor: tree_sitter::TreeCursor<'a>,
-        parent_node: tree_sitter::Node<'a>,
+        mut parent_node: tree_sitter::Node<'a>,
     ) {
-        let current_node = cursor.node();
+        loop {
+            let current_node = cursor.node();
 
-        let parent_node_kind = parent_node.kind();
-        let current_node_kind = current_node.kind();
+            let parent_node_kind = parent_node.kind();
+            let current_node_kind = current_node.kind();
 
-        if ["comment", "marginalia"].contains(&current_node_kind) {
-            return;
-        }
-
-        self.scope_tracker.register(current_node, self.position);
-
-        // prevent infinite recursion – this can happen with ERROR nodes
-        if current_node_kind == parent_node_kind && ["ERROR", "program"].contains(&parent_node_kind)
-        {
-            self.node_under_cursor = current_node;
-            return;
-        }
-
-        match current_node_kind {
-            "statement" | "subquery" => {
-                self.wrapping_statement_range = Some(current_node.range());
+            if ["comment", "marginalia"].contains(&current_node_kind) {
+                return;
             }
 
-            "object_reference" | "column_reference" => {
-                if let Some((head, middle, _)) = parts_of_reference_query(current_node, self.text) {
-                    self.identifier_qualifiers = (
-                        head.and_then(|h| self.get_ts_node_content(&h)),
-                        middle.and_then(|m| self.get_ts_node_content(&m)),
-                    );
+            self.scope_tracker.register(current_node, self.position);
+
+            // prevent an endless loop – this can happen with ERROR nodes
+            if current_node_kind == parent_node_kind
+                && ["ERROR", "program"].contains(&parent_node_kind)
+            {
+                self.node_under_cursor = current_node;
+                return;
+            }
+
+            match current_node_kind {
+                "statement" | "subquery" => {
+                    self.wrapping_statement_range = Some(current_node.range());
                 }
-            }
 
-            "table_reference" | "type_reference" | "function_reference" => {
-                if let Some((_, middle, _)) = parts_of_reference_query(current_node, self.text) {
-                    self.identifier_qualifiers =
-                        (None, middle.and_then(|m| self.get_ts_node_content(&m)));
+                "object_reference" | "column_reference" => {
+                    if let Some((head, middle, _)) =
+                        parts_of_reference_query(current_node, self.text)
+                    {
+                        self.identifier_qualifiers = (
+                            head.and_then(|h| self.get_ts_node_content(&h)),
+                            middle.and_then(|m| self.get_ts_node_content(&m)),
+                        );
+                    }
                 }
-            }
 
-            "relation" | "binary_expression" | "assignment" => {
-                self.wrapping_node_kind = current_node_kind.try_into().ok();
-            }
+                "table_reference" | "type_reference" | "function_reference" => {
+                    if let Some((_, middle, _)) = parts_of_reference_query(current_node, self.text)
+                    {
+                        self.identifier_qualifiers =
+                            (None, middle.and_then(|m| self.get_ts_node_content(&m)));
+                    }
+                }
 
-            "list" => {
-                if current_node
-                    .prev_sibling()
-                    .is_none_or(|n| n.kind() != "keyword_values")
-                {
+                "relation" | "binary_expression" | "assignment" => {
                     self.wrapping_node_kind = current_node_kind.try_into().ok();
                 }
-            }
 
-            "insert_columns" => {
-                self.wrapping_node_kind = Some(WrappingNode::List);
-            }
+                "list" => {
+                    if current_node
+                        .prev_sibling()
+                        .is_none_or(|n| n.kind() != "keyword_values")
+                    {
+                        self.wrapping_node_kind = current_node_kind.try_into().ok();
+                    }
+                }
 
-            "invocation" => self.is_invocation = true,
+                "insert_columns" => {
+                    self.wrapping_node_kind = Some(WrappingNode::List);
+                }
 
-            _ => {
-                if let Some(clause_type) =
-                    self.get_wrapping_clause_from_current_node(current_node, &mut cursor)
-                {
-                    self.wrapping_clause_type = Some(clause_type);
+                "invocation" => self.is_invocation = true,
+
+                _ => {
+                    if let Some(clause_type) =
+                        self.get_wrapping_clause_from_current_node(current_node, &mut cursor)
+                    {
+                        self.wrapping_clause_type = Some(clause_type);
+                    }
                 }
             }
-        }
 
-        // We have arrived at the leaf node. That's also the case if no child contains the
-        // cursor, like the word that tree-sitter skipped in the `ERROR` of `analyze (word)`.
-        if current_node
-            .first_child_for_byte(self.position)
-            .is_none_or(|child| child.start_byte() > self.position)
-        {
-            self.node_under_cursor = current_node;
-            return;
-        }
+            // We have arrived at the leaf node. That's also the case if no child contains the
+            // cursor, like the word that tree-sitter skipped in the `ERROR` of `analyze (word)`.
+            if current_node
+                .first_child_for_byte(self.position)
+                .is_none_or(|child| child.start_byte() > self.position)
+            {
+                self.node_under_cursor = current_node;
+                return;
+            }
 
-        cursor.goto_first_child_for_byte(self.position);
-        self.gather_context_from_node(cursor, current_node);
+            // The check above found that child, so the cursor goes one level down, and the loop
+            // ends at the latest at a leaf.
+            if cursor.goto_first_child_for_byte(self.position).is_none() {
+                self.node_under_cursor = current_node;
+                return;
+            }
+            parent_node = current_node;
+        }
     }
 
     fn get_wrapping_clause_from_current_node(
@@ -506,6 +550,7 @@ impl<'a> TreesitterContext<'a> {
             "drop_policy" => Some(WrappingClause::DropPolicy),
             "check_or_using_clause" => Some(WrappingClause::CheckOrUsingClause),
             "insert" => Some(WrappingClause::Insert),
+            "call_statement" => Some(WrappingClause::Call),
             "join" => {
                 // sadly, we need to manually iterate over the children –
                 // `node.child_by_field_id(..)` does not work as expected
@@ -533,21 +578,18 @@ impl<'a> TreesitterContext<'a> {
     }
 
     fn gather_possible_keywords_at_position(&mut self) {
-        let parse_state = if self.node_under_cursor.kind() == "ERROR" {
-            if self.node_under_cursor.child_count() > 0 {
-                self.node_under_cursor.child(0).unwrap().parse_state()
-            } else {
-                self.node_under_cursor.parse_state()
-            }
-        } else {
-            self.node_under_cursor.parse_state()
+        let parse_state = match self.node_under_cursor.child(0) {
+            Some(first) if self.node_under_cursor.kind() == "ERROR" => first.parse_state(),
+            _ => self.node_under_cursor.parse_state(),
         };
 
-        let language: Language = pgls_treesitter_grammar::LANGUAGE.into();
-        if let Some(mut lookahead_iterator) = language.lookahead_iterator(parse_state) {
+        // The tree's own language: its names are owned here, since the lookahead iterator lends
+        // them only while it lives.
+        if let Some(mut lookahead_iterator) = self.tree.language().lookahead_iterator(parse_state) {
             self.possible_keywords_at_position = lookahead_iterator
                 .iter_names()
                 .filter_map(|kw| kw.strip_prefix("keyword_"))
+                .map(str::to_owned)
                 .collect();
         }
     }
@@ -556,8 +598,10 @@ impl<'a> TreesitterContext<'a> {
         let mut current = self.node_under_cursor;
 
         // move up to the parent until we're at top OR we have a prev sibling
-        while current.prev_sibling().is_none() && current.parent().is_some() {
-            current = current.parent().unwrap();
+        while current.prev_sibling().is_none()
+            && let Some(parent) = current.parent()
+        {
+            current = parent;
         }
 
         current
@@ -621,8 +665,8 @@ impl<'a> TreesitterContext<'a> {
             Some(RelationName {
                 schema: schema
                     .and_then(|schema| self.get_ts_node_content(&schema))
-                    .map(|schema| identifier_name(&schema)),
-                name: identifier_name(&self.get_ts_node_content(&name)?),
+                    .map(|schema| Identifier::new(&schema).name()),
+                name: Identifier::new(&self.get_ts_node_content(&name)?).name(),
             })
         };
         let target = relation_after("keyword_into");
@@ -649,7 +693,7 @@ impl<'a> TreesitterContext<'a> {
     }
 
     /// Whether the cursor is in a `WHEN` clause of MERGE that can't see the columns of the table
-    /// `schema.table`. Both are names, see [`identifier_name`].
+    /// `schema.table`. Both are names, see [`Identifier::name`].
     pub fn is_hidden_merge_relation(&self, schema: &str, table: &str) -> bool {
         self.hidden_merge_relation.as_ref().is_some_and(|hidden| {
             hidden.name == table && hidden.schema.as_deref().is_none_or(|s| s == schema)
@@ -669,16 +713,17 @@ impl<'a> TreesitterContext<'a> {
     }
 
     /// An alias of the table `schema_name.table_name`, as written. An alias of a table that
-    /// names the same schema comes first, then one of a table without a schema.
+    /// names the same schema comes first, then one of a table without a schema. Of several, like
+    /// in a self-join, the first in the statement.
     pub fn get_used_alias_for_table(&self, schema_name: &str, table_name: &str) -> Option<String> {
-        let aliases = || {
+        let first = |schema: Option<&str>| {
             self.mentioned_table_aliases
                 .values()
-                .filter(|alias| alias.table == table_name)
+                .filter(|alias| alias.table == table_name && alias.schema.as_deref() == schema)
+                .min_by_key(|alias| alias.start)
         };
-        aliases()
-            .find(|alias| alias.schema.as_deref() == Some(schema_name))
-            .or_else(|| aliases().find(|alias| alias.schema.is_none()))
+        first(Some(schema_name))
+            .or_else(|| first(None))
             .map(|alias| alias.text.clone())
     }
 
@@ -701,18 +746,24 @@ impl<'a> TreesitterContext<'a> {
         !self.mentioned_columns.is_empty()
     }
 
-    /// Returns the name of the head qualifier (leftmost), see [`identifier_name`].
+    /// Returns the name of the head qualifier (leftmost), see [`Identifier::name`].
     /// For `schema.table.<column>`: returns `Some("schema")`
     /// For `table.<column>`: returns `None`
     pub fn head_qualifier_sanitized(&self) -> Option<String> {
-        self.identifier_qualifiers.0.as_deref().map(identifier_name)
+        self.identifier_qualifiers
+            .0
+            .as_deref()
+            .map(|name| Identifier::new(name).name())
     }
 
-    /// Returns the name of the tail qualifier (rightmost), see [`identifier_name`].
+    /// Returns the name of the tail qualifier (rightmost), see [`Identifier::name`].
     /// For `schema.table.<column>`: returns `Some("table")`
     /// For `table.<column>`: returns `Some("table")`
     pub fn tail_qualifier_sanitized(&self) -> Option<String> {
-        self.identifier_qualifiers.1.as_deref().map(identifier_name)
+        self.identifier_qualifiers
+            .1
+            .as_deref()
+            .map(|name| Identifier::new(name).name())
     }
 
     /// Returns true if there is at least one qualifier present
@@ -740,6 +791,23 @@ mod tests {
             .expect("Couldn't set language");
 
         parser.parse(input, None).expect("Unable to parse tree")
+    }
+
+    #[test]
+    fn possible_keywords_are_owned_and_have_no_prefix() {
+        let sql = "select * ";
+        let tree = get_tree(sql);
+        let keywords = TreesitterContext::new(TreeSitterContextParams {
+            position: u32::try_from(sql.len()).expect("short").into(),
+            text: sql,
+            tree: &tree,
+            server_version_num: None,
+        })
+        .possible_keywords_at_position;
+        // The names outlive the lookahead iterator and the tree they came from.
+        drop(tree);
+        assert!(keywords.iter().any(|kw| kw == "from"), "{keywords:?}");
+        assert!(keywords.iter().all(|kw| !kw.starts_with("keyword_")));
     }
 
     #[test]
@@ -859,6 +927,26 @@ mod tests {
                 ctx.get_mentioned_table_for_alias(alias).map(String::as_str),
                 Some(expected_table),
                 "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn uses_the_first_alias_of_a_table() {
+        let query = "select 1 from emp e1 join emp e2 on true join emp e3 on e2.id = e3.id;";
+        let tree = get_tree(query);
+        // The aliases are kept in a hash map, so that a choice by its order would differ between
+        // contexts.
+        for _ in 0..16 {
+            let ctx = TreesitterContext::new(TreeSitterContextParams {
+                position: 0.into(),
+                text: query,
+                tree: &tree,
+                server_version_num: None,
+            });
+            assert_eq!(
+                ctx.get_used_alias_for_table("public", "emp").as_deref(),
+                Some("e1")
             );
         }
     }
@@ -1200,5 +1288,39 @@ mod tests {
                 ctx.position, case.context_position
             );
         }
+    }
+
+    #[test]
+    fn walks_a_deep_tree_on_a_small_stack() {
+        // `a + a + ... + a` nests one level per operator, and the last `a` is the deepest node.
+        let operands_max = 10_000;
+        let query = format!("select {}a from t;", "a + ".repeat(operands_max));
+        let last_operand = query.len() - " from t;".len() - 1;
+
+        // Far less stack than a walk with one frame per tree level needs.
+        let stack_bytes = 256 * 1024;
+        let kind = std::thread::Builder::new()
+            .stack_size(stack_bytes)
+            .spawn(move || {
+                let tree = get_tree(&query);
+                let params = TreeSitterContextParams {
+                    position: u32::try_from(last_operand)
+                        .expect("the query is short")
+                        .into(),
+                    text: &query,
+                    tree: &tree,
+                    server_version_num: None,
+                };
+
+                TreesitterContext::new(params)
+                    .node_under_cursor
+                    .kind()
+                    .to_owned()
+            })
+            .expect("spawns the test thread")
+            .join()
+            .expect("walks the tree without overflowing the stack");
+
+        assert_eq!(kind, "any_identifier");
     }
 }

@@ -1,0 +1,80 @@
+name: Record README demos
+
+# Re-records docs/images/cli-demo.gif and docs/images/lsp-demo.gif. Run it after a release.
+# Dispatched on main, it opens a pull request with the new GIFs; on another branch, it commits them
+# onto that branch.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag to record (default: the latest release)"
+        required: false
+      build:
+        description: "Build the CLI from the dispatched branch instead of downloading a release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  record:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: ${{ inputs.build }}
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Build the CLI
+        if: inputs.build
+        run: |
+          nix develop --command cargo build --release -p pgls_cli
+          echo "VERSION=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "PGLS_BIN=$PWD/target/release/postgres-language-server" >> "$GITHUB_ENV"
+
+      - name: Download the release binary
+        if: ${{ !inputs.build }}
+        run: |
+          if [ -z "$VERSION" ]; then
+            VERSION=$(gh release view --json tagName --jq .tagName)
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          gh release download "$VERSION" --pattern postgres-language-server_x86_64-unknown-linux-gnu --dir /tmp/pgls
+          chmod +x /tmp/pgls/postgres-language-server_x86_64-unknown-linux-gnu
+          echo "PGLS_BIN=/tmp/pgls/postgres-language-server_x86_64-unknown-linux-gnu" >> "$GITHUB_ENV"
+
+      - name: Record
+        run: nix shell --inputs-from . nixpkgs#vhs nixpkgs#neovim -c docs/demos/record.sh "$PGLS_BIN"
+
+      - name: Commit the demos
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if git diff --quiet docs/images; then
+            echo "The demos did not change."
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          message="docs: re-record the README demos with $VERSION"
+          if [ "$REF_NAME" != main ]; then
+            git add docs/images/cli-demo.gif docs/images/lsp-demo.gif
+            git commit -m "$message"
+            git push origin "HEAD:$REF_NAME"
+            exit 0
+          fi
+          branch="docs/demos-$VERSION"
+          git switch -c "$branch"
+          git add docs/images/cli-demo.gif docs/images/lsp-demo.gif
+          git commit -m "$message"
+          git push origin "$branch"
+          gh pr create --base main --head "$branch" --title "$message" \
+            --body "Recorded by the \`Record README demos\` workflow with \`postgres-language-server\` $VERSION."

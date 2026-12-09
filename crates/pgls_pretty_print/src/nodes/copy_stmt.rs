@@ -46,7 +46,8 @@ pub(super) fn emit_copy_stmt(e: &mut EventEmitter, n: &CopyStmt) {
         e.space();
     }
 
-    if !n.filename.is_empty() {
+    // `PROGRAM` takes a command, which may be `''`.
+    if n.is_program || !n.filename.is_empty() {
         emit_single_quoted_str(e, &n.filename);
     } else {
         emit_keyword(e, "STDOUT");
@@ -89,7 +90,9 @@ pub(super) fn emit_copy_stmt(e: &mut EventEmitter, n: &CopyStmt) {
 fn emit_copy_option(e: &mut EventEmitter, n: &pgls_query::protobuf::DefElem) {
     e.group_start();
 
-    emit_keyword(e, &n.defname);
+    // The name is a `ColLabel`, which keeps its quotes when it needs them, like `")"`.
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L3572
+    emit_keyword_or_quoted(e, &n.defname, NamePosition::ColLabel);
 
     // Handle the value based on its type
     if let Some(ref arg) = n.arg

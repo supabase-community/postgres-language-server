@@ -1,5 +1,6 @@
 //! Helpers to compute the edits of rule fixes from the tokens of a statement.
 
+use pgls_line_index::LineBreak;
 use pgls_query::protobuf::{KeywordKind, ScanToken, Token};
 use pgls_text_size::{TextRange, TextSize};
 
@@ -25,11 +26,13 @@ impl<'a> StatementTokens<'a> {
 
     /// The range of the token at `index`.
     pub fn range(&self, index: usize) -> TextRange {
-        let token = &self.tokens[index];
-        TextRange::new(
-            TextSize::from(token.start as u32),
-            TextSize::from(token.end as u32),
-        )
+        let Some(range) = self.tokens.get(index).and_then(ScanToken::range) else {
+            // Callers pass indices of tokens they found. An empty range at the end keeps a fix
+            // from touching the statement, and the fix is checked before it's offered.
+            debug_assert!(false, "token {index} of {}", self.tokens.len());
+            return TextRange::empty(TextSize::of(self.sql));
+        };
+        range
     }
 
     /// The text of the token at `index`.
@@ -131,28 +134,19 @@ impl<'a> StatementTokens<'a> {
         Some(elements)
     }
 
-    /// The words of the type name that starts at the token `start`, e.g. `pg_catalog.varchar`
-    /// or `character varying`: the index of the last token before the type modifiers, array
-    /// bounds, or whatever follows the type.
+    /// The words of the type name that starts at the token `start`, e.g. `pg_catalog.varchar`,
+    /// `character varying` or `national character`: the index of the last token before the
+    /// type modifiers, the time zone of `timestamp`, or whatever follows the type. The words are
+    /// the ones the spans of diagnostics end at, see [`pgls_resolve::Tokens::type_words_end`].
     pub fn type_name_end(&self, start: usize) -> usize {
-        let mut last = start;
-        let mut index = start + 1;
-        while let Some(kind) = self.kind(index) {
-            let is_word =
-                kind == Token::Ident || self.tokens[index].keyword_kind() != KeywordKind::NoKeyword;
-            let continues = match kind {
-                Token::Ascii46 => true,
-                // Only the keywords that can be part of a multi-word type name.
-                Token::Varying | Token::Precision => true,
-                _ => is_word && self.kind(last) == Some(Token::Ascii46),
-            };
-            if !continues {
-                break;
-            }
-            last = index;
-            index += 1;
-        }
-        last
+        let start_offset = usize::from(self.range(start).start());
+        pgls_resolve::Tokens::from_scan(self.sql, self.tokens)
+            .type_words_end(start_offset)
+            .and_then(|end| {
+                (start..self.tokens.len())
+                    .find(|&index| usize::from(self.range(index).end()) == end)
+            })
+            .unwrap_or(start)
     }
 
     /// The type modifiers right after the token `index`, e.g. `(255)`: the indexes of the
@@ -186,7 +180,11 @@ impl<'a> StatementTokens<'a> {
     /// A fix that inserts the keywords ` <text>` after the token at `index`, in the case of that
     /// token if it is a keyword, or else of the statement's first keyword.
     pub fn insert_after(&self, index: usize, message: &str, text: &str) -> RuleFix {
-        let is_keyword = |index: usize| self.tokens[index].keyword_kind() != KeywordKind::NoKeyword;
+        let is_keyword = |index: usize| {
+            self.tokens
+                .get(index)
+                .is_some_and(|token| token.keyword_kind() != KeywordKind::NoKeyword)
+        };
         let like = Some(index)
             .filter(|index| is_keyword(*index))
             .or_else(|| (0..self.tokens.len()).find(|index| is_keyword(*index)))
@@ -222,33 +220,21 @@ impl<'a> StatementTokens<'a> {
     pub fn replace_keeping_comments(&self, fix: RuleFix, range: TextRange, text: &str) -> RuleFix {
         let mut replacement = text.to_string();
         for comment in self.comments {
-            let comment_range = TextRange::new(
-                TextSize::from(comment.start as u32),
-                TextSize::from(comment.end as u32),
-            );
+            let Some(comment_range) = comment.range() else {
+                continue;
+            };
             if range.contains_range(comment_range) {
                 replacement.push(' ');
                 replacement.push_str(self.sql[comment_range].trim_end());
                 if comment.token() == Token::SqlComment {
-                    replacement.push_str(line_break_after(
-                        &self.sql[usize::from(comment_range.end())..],
-                    ));
+                    // `\n` if the comment ends the input.
+                    let line_break =
+                        LineBreak::at_start_of(&self.sql[usize::from(comment_range.end())..]);
+                    replacement.push_str(line_break.unwrap_or(LineBreak::Lf).as_str());
                 }
             }
         }
         fix.replace(range, replacement)
-    }
-}
-
-/// The line break that ends a `--` comment followed by `text`: `\r\n`, `\r` or `\n`. `\n` at the
-/// end of the input.
-fn line_break_after(text: &str) -> &'static str {
-    if text.starts_with("\r\n") {
-        "\r\n"
-    } else if text.starts_with('\r') {
-        "\r"
-    } else {
-        "\n"
     }
 }
 
@@ -305,6 +291,7 @@ mod tests {
         tokens
             .replace_keeping_comments(RuleFix::new(""), range, "text")
             .apply(sql)
+            .unwrap()
     }
 
     #[test]

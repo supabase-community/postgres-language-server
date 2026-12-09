@@ -83,6 +83,10 @@ fn emit_aexpr_op(e: &mut EventEmitter, n: &AExpr) {
                 emit_operand_with_parens(e, rexpr, parent_info, OperandSide::Right);
             }
         }
+        // A comment on its own line before the operand keeps its line. Behind the operator, it
+        // would trail the expression on the next pass, and swallow a `-`: `---` lexes as one
+        // comment, scan.l's longest match:
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L213
         (None, Some(rexpr)) => {
             if let Some(op) = extract_simple_operator(&n.name) {
                 if op.eq_ignore_ascii_case("not") {
@@ -92,7 +96,9 @@ fn emit_aexpr_op(e: &mut EventEmitter, n: &AExpr) {
                     } else {
                         e.space();
                     }
-                    emit_operand_with_parens(e, rexpr, parent_info, OperandSide::Unary);
+                    e.with_leading_comment_line_break(|e| {
+                        emit_operand_with_parens(e, rexpr, parent_info, OperandSide::Unary)
+                    });
                 } else {
                     emit_simple_operator(e, op);
                     if operator_needs_space(op) {
@@ -107,13 +113,17 @@ fn emit_aexpr_op(e: &mut EventEmitter, n: &AExpr) {
                             parent: parent_info,
                             side: OperandSide::Unary,
                         },
-                    ) && starts_with_operator_char(rexpr)
+                    ) && (starts_with_operator_char(rexpr) || op.ends_with('@'))
                     {
                         // Without a space the two operators would lex as one token, or as the
-                        // start of a comment when both are minus signs.
+                        // start of a comment when both are minus signs. An `@` right before a
+                        // name would read as an `@name` parameter in a file with named
+                        // parameters (`pgls_lexer::convert_to_positional_params`).
                         e.space();
                     }
-                    emit_operand_with_parens(e, rexpr, parent_info, OperandSide::Unary);
+                    e.with_leading_comment_line_break(|e| {
+                        emit_operand_with_parens(e, rexpr, parent_info, OperandSide::Unary)
+                    });
                 }
             } else {
                 emit_operator(e, &n.name);
@@ -122,7 +132,9 @@ fn emit_aexpr_op(e: &mut EventEmitter, n: &AExpr) {
                 } else {
                     e.space();
                 }
-                emit_operand_with_parens(e, rexpr, parent_info, OperandSide::Unary);
+                e.with_leading_comment_line_break(|e| {
+                    emit_operand_with_parens(e, rexpr, parent_info, OperandSide::Unary)
+                });
             }
         }
         (Some(lexpr), None) => {
@@ -152,7 +164,7 @@ fn emit_aexpr_op(e: &mut EventEmitter, n: &AExpr) {
 // expr op ANY (subquery)
 fn emit_aexpr_op_any(e: &mut EventEmitter, n: &AExpr) {
     if let Some(ref lexpr) = n.lexpr {
-        emit_node(e, lexpr);
+        emit_operand_with_parens(e, lexpr, OperatorInfo::of_aexpr(n), OperandSide::Left);
         e.space();
     }
 
@@ -179,7 +191,7 @@ fn emit_aexpr_op_any(e: &mut EventEmitter, n: &AExpr) {
 // expr op ALL (subquery)
 fn emit_aexpr_op_all(e: &mut EventEmitter, n: &AExpr) {
     if let Some(ref lexpr) = n.lexpr {
-        emit_node(e, lexpr);
+        emit_operand_with_parens(e, lexpr, OperatorInfo::of_aexpr(n), OperandSide::Left);
         e.space();
     }
 
@@ -205,11 +217,7 @@ fn emit_aexpr_op_all(e: &mut EventEmitter, n: &AExpr) {
 
 // expr IS DISTINCT FROM expr2
 fn emit_aexpr_distinct(e: &mut EventEmitter, n: &AExpr) {
-    // IS DISTINCT FROM has PREC_IS (40) precedence
-    let parent_info = Some(OperatorInfo {
-        precedence: PREC_IS,
-        associativity: OperatorAssociativity::Left,
-    });
+    let parent_info = OperatorInfo::of_aexpr(n);
 
     if let Some(ref lexpr) = n.lexpr {
         emit_operand_with_parens(e, lexpr, parent_info, OperandSide::Left);
@@ -231,11 +239,7 @@ fn emit_aexpr_distinct(e: &mut EventEmitter, n: &AExpr) {
 
 // expr IS NOT DISTINCT FROM expr2
 fn emit_aexpr_not_distinct(e: &mut EventEmitter, n: &AExpr) {
-    // IS NOT DISTINCT FROM has PREC_IS (40) precedence
-    let parent_info = Some(OperatorInfo {
-        precedence: PREC_IS,
-        associativity: OperatorAssociativity::Left,
-    });
+    let parent_info = OperatorInfo::of_aexpr(n);
 
     if let Some(ref lexpr) = n.lexpr {
         emit_operand_with_parens(e, lexpr, parent_info, OperandSide::Left);
@@ -266,7 +270,7 @@ fn emit_aexpr_nullif(e: &mut EventEmitter, n: &AExpr) {
         emit_node(e, lexpr);
     }
 
-    e.token(TokenKind::COMMA);
+    emit_argument_comma(e, n.rexpr.as_deref());
     e.space();
 
     if let Some(ref rexpr) = n.rexpr {
@@ -279,7 +283,7 @@ fn emit_aexpr_nullif(e: &mut EventEmitter, n: &AExpr) {
 // expr IN (values)
 fn emit_aexpr_in(e: &mut EventEmitter, n: &AExpr) {
     if let Some(ref lexpr) = n.lexpr {
-        emit_node(e, lexpr);
+        emit_operand_with_parens(e, lexpr, OperatorInfo::of_aexpr(n), OperandSide::Left);
         e.line(LineType::SoftOrSpace);
     }
 
@@ -327,7 +331,7 @@ fn emit_aexpr_in(e: &mut EventEmitter, n: &AExpr) {
 // expr LIKE pattern [ESCAPE escape]
 fn emit_aexpr_like(e: &mut EventEmitter, n: &AExpr) {
     if let Some(ref lexpr) = n.lexpr {
-        emit_node(e, lexpr);
+        emit_operand_with_parens(e, lexpr, OperatorInfo::of_aexpr(n), OperandSide::Left);
         e.space();
     }
 
@@ -345,14 +349,14 @@ fn emit_aexpr_like(e: &mut EventEmitter, n: &AExpr) {
     e.line(LineType::SoftOrSpace);
 
     if let Some(ref rexpr) = n.rexpr {
-        emit_node(e, rexpr);
+        emit_operand_with_parens(e, rexpr, OperatorInfo::of_aexpr(n), OperandSide::Right);
     }
 }
 
 // expr ILIKE pattern [ESCAPE escape]
 fn emit_aexpr_ilike(e: &mut EventEmitter, n: &AExpr) {
     if let Some(ref lexpr) = n.lexpr {
-        emit_node(e, lexpr);
+        emit_operand_with_parens(e, lexpr, OperatorInfo::of_aexpr(n), OperandSide::Left);
         e.space();
     }
 
@@ -370,14 +374,14 @@ fn emit_aexpr_ilike(e: &mut EventEmitter, n: &AExpr) {
     e.line(LineType::SoftOrSpace);
 
     if let Some(ref rexpr) = n.rexpr {
-        emit_node(e, rexpr);
+        emit_operand_with_parens(e, rexpr, OperatorInfo::of_aexpr(n), OperandSide::Right);
     }
 }
 
 // expr SIMILAR TO pattern [ESCAPE escape]
 fn emit_aexpr_similar(e: &mut EventEmitter, n: &AExpr) {
     if let Some(ref lexpr) = n.lexpr {
-        emit_node(e, lexpr);
+        emit_operand_with_parens(e, lexpr, OperatorInfo::of_aexpr(n), OperandSide::Left);
         e.space();
     }
 
@@ -404,27 +408,27 @@ fn emit_aexpr_similar(e: &mut EventEmitter, n: &AExpr) {
                 matches!(n.node.as_ref(), Some(pgls_query::NodeEnum::String(s)) if s.sval == "similar_to_escape")
             }) {
                 // Emit just the pattern (first argument)
-                if !func.args.is_empty() {
-                    emit_node(e, &func.args[0]);
+                if let Some(pattern) = func.args.first() {
+                    emit_operand_with_parens(e, pattern, OperatorInfo::of_aexpr(n), OperandSide::Right);
                 }
                 // If there's a second argument, it's the ESCAPE character
-                if func.args.len() >= 2 {
+                if let Some(escape) = func.args.get(1) {
                     e.space();
                     e.token(TokenKind::ESCAPE_KW);
                     e.space();
-                    emit_node(e, &func.args[1]);
+                    emit_operand_with_parens(e, escape, OperatorInfo::of_aexpr(n), OperandSide::Right);
                 }
                 return;
             }
         // Fallback for other patterns
-        emit_node(e, rexpr);
+        emit_operand_with_parens(e, rexpr, OperatorInfo::of_aexpr(n), OperandSide::Right);
     }
 }
 
 // expr BETWEEN expr2 AND expr3
 fn emit_aexpr_between(e: &mut EventEmitter, n: &AExpr) {
     if let Some(ref lexpr) = n.lexpr {
-        emit_node(e, lexpr);
+        emit_operand_with_parens(e, lexpr, OperatorInfo::of_aexpr(n), OperandSide::Left);
         e.line(LineType::SoftOrSpace);
     }
 
@@ -434,15 +438,7 @@ fn emit_aexpr_between(e: &mut EventEmitter, n: &AExpr) {
     // rexpr is a List node with two elements, but we need "expr AND expr" not "expr, expr"
     if let Some(ref rexpr) = n.rexpr {
         if let Some(pgls_query::NodeEnum::List(list)) = rexpr.node.as_ref() {
-            if !list.items.is_empty() {
-                emit_node(e, &list.items[0]);
-            }
-            if list.items.len() >= 2 {
-                e.line(LineType::SoftOrSpace);
-                e.token(TokenKind::AND_KW);
-                e.space();
-                emit_node(e, &list.items[1]);
-            }
+            emit_between_bounds(e, n, &list.items);
         } else {
             emit_node(e, rexpr);
         }
@@ -452,7 +448,7 @@ fn emit_aexpr_between(e: &mut EventEmitter, n: &AExpr) {
 // expr NOT BETWEEN expr2 AND expr3
 fn emit_aexpr_not_between(e: &mut EventEmitter, n: &AExpr) {
     if let Some(ref lexpr) = n.lexpr {
-        emit_node(e, lexpr);
+        emit_operand_with_parens(e, lexpr, OperatorInfo::of_aexpr(n), OperandSide::Left);
         e.line(LineType::SoftOrSpace);
     }
 
@@ -464,15 +460,7 @@ fn emit_aexpr_not_between(e: &mut EventEmitter, n: &AExpr) {
     // rexpr is a List node with two elements, but we need "expr AND expr" not "expr, expr"
     if let Some(ref rexpr) = n.rexpr {
         if let Some(pgls_query::NodeEnum::List(list)) = rexpr.node.as_ref() {
-            if !list.items.is_empty() {
-                emit_node(e, &list.items[0]);
-            }
-            if list.items.len() >= 2 {
-                e.line(LineType::SoftOrSpace);
-                e.token(TokenKind::AND_KW);
-                e.space();
-                emit_node(e, &list.items[1]);
-            }
+            emit_between_bounds(e, n, &list.items);
         } else {
             emit_node(e, rexpr);
         }
@@ -482,7 +470,7 @@ fn emit_aexpr_not_between(e: &mut EventEmitter, n: &AExpr) {
 // expr BETWEEN SYMMETRIC expr2 AND expr3
 fn emit_aexpr_between_sym(e: &mut EventEmitter, n: &AExpr) {
     if let Some(ref lexpr) = n.lexpr {
-        emit_node(e, lexpr);
+        emit_operand_with_parens(e, lexpr, OperatorInfo::of_aexpr(n), OperandSide::Left);
         e.line(LineType::SoftOrSpace);
     }
 
@@ -494,15 +482,7 @@ fn emit_aexpr_between_sym(e: &mut EventEmitter, n: &AExpr) {
     // rexpr is a List node with two elements, but we need "expr AND expr" not "expr, expr"
     if let Some(ref rexpr) = n.rexpr {
         if let Some(pgls_query::NodeEnum::List(list)) = rexpr.node.as_ref() {
-            if !list.items.is_empty() {
-                emit_node(e, &list.items[0]);
-            }
-            if list.items.len() >= 2 {
-                e.line(LineType::SoftOrSpace);
-                e.token(TokenKind::AND_KW);
-                e.space();
-                emit_node(e, &list.items[1]);
-            }
+            emit_between_bounds(e, n, &list.items);
         } else {
             emit_node(e, rexpr);
         }
@@ -512,7 +492,7 @@ fn emit_aexpr_between_sym(e: &mut EventEmitter, n: &AExpr) {
 // expr NOT BETWEEN SYMMETRIC expr2 AND expr3
 fn emit_aexpr_not_between_sym(e: &mut EventEmitter, n: &AExpr) {
     if let Some(ref lexpr) = n.lexpr {
-        emit_node(e, lexpr);
+        emit_operand_with_parens(e, lexpr, OperatorInfo::of_aexpr(n), OperandSide::Left);
         e.line(LineType::SoftOrSpace);
     }
 
@@ -526,18 +506,37 @@ fn emit_aexpr_not_between_sym(e: &mut EventEmitter, n: &AExpr) {
     // rexpr is a List node with two elements, but we need "expr AND expr" not "expr, expr"
     if let Some(ref rexpr) = n.rexpr {
         if let Some(pgls_query::NodeEnum::List(list)) = rexpr.node.as_ref() {
-            if !list.items.is_empty() {
-                emit_node(e, &list.items[0]);
-            }
-            if list.items.len() >= 2 {
-                e.line(LineType::SoftOrSpace);
-                e.token(TokenKind::AND_KW);
-                e.space();
-                emit_node(e, &list.items[1]);
-            }
+            emit_between_bounds(e, n, &list.items);
         } else {
             emit_node(e, rexpr);
         }
+    }
+}
+
+/// The lower bound is a `b_expr`, which has no keyword operators such as `AND` or `LIKE ANY`, and
+/// the upper bound ends at an operator that binds less tightly than `BETWEEN`, so both are operands
+/// on the right.
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L15241
+fn emit_between_bounds(e: &mut EventEmitter, n: &AExpr, bounds: &[Node]) {
+    let parent_info = OperatorInfo::of_aexpr(n);
+    if let Some(lower) = bounds.first() {
+        let position = Position::Operand {
+            parent: parent_info,
+            side: OperandSide::Right,
+        };
+        if needs_parentheses(lower, position) || needs_parentheses(lower, Position::BExpr) {
+            e.token(TokenKind::L_PAREN);
+            emit_node(e, lower);
+            e.token(TokenKind::R_PAREN);
+        } else {
+            emit_node(e, lower);
+        }
+    }
+    if let Some(upper) = bounds.get(1) {
+        e.line(LineType::SoftOrSpace);
+        e.token(TokenKind::AND_KW);
+        e.space();
+        emit_operand_with_parens(e, upper, parent_info, OperandSide::Right);
     }
 }
 
@@ -546,31 +545,53 @@ fn emit_simple_operator(e: &mut EventEmitter, op: &str) {
 }
 
 fn extract_simple_operator(name: &[Node]) -> Option<&str> {
-    if name.len() != 1 {
+    let [name] = name else {
         return None;
-    }
-
-    match name[0].node.as_ref() {
-        Some(NodeEnum::String(s)) => Some(&s.sval),
-        _ => None,
-    }
+    };
+    name.string_value()
 }
 
 /// Whether the emitted operand begins with an operator character: a prefix operator, or a numeric
-/// constant carrying its own minus sign.
+/// constant carrying its own minus sign, possibly as the leftmost operand of an operator without
+/// parentheses, like `-j` in `-j - s`.
+///
+/// The loop follows left operands only, so the parser bounds its length like the depth of the AST.
 fn starts_with_operator_char(node: &Node) -> bool {
-    match node.node.as_ref() {
-        Some(NodeEnum::AExpr(expr)) => {
-            matches!(expr.kind(), AExprKind::AexprOp)
-                && expr.lexpr.is_none()
-                && extract_simple_operator(&expr.name).is_some_and(|op| !operator_needs_space(op))
+    let mut node = node;
+    loop {
+        match node.node.as_ref() {
+            Some(NodeEnum::AExpr(expr)) => match expr.lexpr.as_deref() {
+                // A prefix operator. NOT and other keyword operators are followed by a space.
+                None => {
+                    return matches!(expr.kind(), AExprKind::AexprOp)
+                        && extract_simple_operator(&expr.name)
+                            .is_some_and(|op| !operator_needs_space(op));
+                }
+                Some(lexpr) => {
+                    let parent = OperatorInfo::of_aexpr(expr);
+                    if matches!(expr.kind(), AExprKind::AexprNullif)
+                        || needs_parentheses(
+                            lexpr,
+                            Position::Operand {
+                                parent,
+                                side: OperandSide::Left,
+                            },
+                        )
+                    {
+                        return false;
+                    }
+                    node = lexpr;
+                }
+            },
+            Some(NodeEnum::AConst(c)) => {
+                return match c.val.as_ref() {
+                    Some(pgls_query::protobuf::a_const::Val::Ival(i)) => i.ival < 0,
+                    Some(pgls_query::protobuf::a_const::Val::Fval(f)) => f.fval.starts_with('-'),
+                    _ => false,
+                };
+            }
+            _ => return false,
         }
-        Some(NodeEnum::AConst(c)) => match c.val.as_ref() {
-            Some(pgls_query::protobuf::a_const::Val::Ival(i)) => i.ival < 0,
-            Some(pgls_query::protobuf::a_const::Val::Fval(f)) => f.fval.starts_with('-'),
-            _ => false,
-        },
-        _ => false,
     }
 }
 
@@ -606,20 +627,5 @@ fn operator_prefers_line_break(name: &[Node]) -> bool {
         // For any other operator, still allow line breaks - they're likely user-defined
         // and we want consistent formatting behavior
         _ => true,
-    }
-}
-
-fn emit_operand_with_parens(
-    e: &mut EventEmitter,
-    node: &Node,
-    parent: Option<OperatorInfo>,
-    side: OperandSide,
-) {
-    if needs_parentheses(node, Position::Operand { parent, side }) {
-        e.token(TokenKind::L_PAREN);
-        emit_node(e, node);
-        e.token(TokenKind::R_PAREN);
-    } else {
-        emit_node(e, node);
     }
 }

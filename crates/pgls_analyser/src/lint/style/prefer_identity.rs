@@ -1,8 +1,8 @@
-use crate::utils::{column_defs, dotted_name};
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext};
 use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
+use pgls_query::QualifiedName;
 
 declare_lint_rule! {
     /// Prefer using IDENTITY columns over serial columns.
@@ -59,7 +59,7 @@ impl LinterRule for PreferIdentity {
 
     fn run(ctx: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic> {
         let mut diagnostics = Vec::new();
-        for col_def in column_defs(ctx.stmt()) {
+        for col_def in ctx.stmt().column_defs() {
             check_column_def(&mut diagnostics, col_def);
         }
         diagnostics
@@ -77,7 +77,9 @@ fn check_column_def(
     if pgls_catalog::serial_type(type_name).is_none() {
         return;
     }
-    let name = dotted_name(&type_name.names);
+    let name = QualifiedName::of_type_name(type_name)
+        .map(|name| name.to_string())
+        .unwrap_or_default();
 
     diagnostics.push(
         LinterDiagnostic::new(

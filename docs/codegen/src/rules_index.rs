@@ -34,7 +34,7 @@ pub fn generate_rules_index(docs_dir: &Path) -> anyhow::Result<()> {
 
     let file_content = fs::read_to_string(&index_file)?;
 
-    let new_content = utils::replace_section(&file_content, "RULES_INDEX", &new_content);
+    let new_content = utils::replace_section(&file_content, "RULES_INDEX", &new_content)?;
 
     fs::write(index_file, new_content)?;
 
@@ -55,8 +55,8 @@ fn generate_group(
         writeln!(content)?;
         writeln!(content)?;
     }
-    writeln!(content, "| Rule | Description |")?;
-    writeln!(content, "| --- | --- |")?;
+    writeln!(content, "| Rule | Description | Source |")?;
+    writeln!(content, "| --- | --- | --- |")?;
 
     for (rule_name, rule_metadata) in rules {
         let dashed_rule = rule_name.to_case(Case::Kebab);
@@ -77,9 +77,22 @@ fn generate_group(
 
         let summary = generate_rule_summary(rule_metadata.docs)?;
 
+        let sources = rule_metadata
+            .sources
+            .iter()
+            .map(|source| {
+                format!(
+                    "[{}]({})",
+                    source.to_namespaced_rule_name(),
+                    source.to_rule_url()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+
         write!(
             content,
-            "| [{rule_name}](./rules/{dashed_rule}.md){markers} | {summary} |"
+            "| [{rule_name}](./rules/{dashed_rule}.md){markers} | {summary} | {sources} |"
         )?;
 
         writeln!(content)?;
@@ -204,7 +217,7 @@ pub fn generate_splinter_rules_index(docs_dir: &Path) -> anyhow::Result<()> {
 
     let file_content = fs::read_to_string(&index_file)?;
 
-    let new_content = utils::replace_section(&file_content, "SPLINTER_RULES_INDEX", &new_content);
+    let new_content = utils::replace_section(&file_content, "SPLINTER_RULES_INDEX", &new_content)?;
 
     fs::write(index_file, new_content)?;
 

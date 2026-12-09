@@ -1,8 +1,3 @@
-// The workspace handles data from the client, the database, the file system and config files, so
-// a panic on unexpected input fails the request, or takes down the server for every connected
-// editor.
-#![warn(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
-
 use std::ops::{Deref, DerefMut};
 
 use pgls_console::Console;
@@ -11,9 +6,10 @@ use pgls_fs::{FileSystem, OsFileSystem};
 pub mod cancellation;
 pub mod configuration;
 pub mod diagnostics;
-pub mod dome;
 pub mod features;
 pub mod settings;
+#[cfg(feature = "testing")]
+pub mod testing;
 pub mod workspace;
 
 #[cfg(feature = "schema")]
@@ -80,8 +76,10 @@ pub enum WorkspaceRef<'app> {
 impl<'app> Deref for WorkspaceRef<'app> {
     type Target = dyn Workspace + 'app;
 
-    // False positive
-    #[allow(clippy::explicit_auto_deref)]
+    #[allow(
+        clippy::explicit_auto_deref,
+        reason = "false positive: `&**inner` turns the box into the trait object"
+    )]
     fn deref(&self) -> &Self::Target {
         match self {
             WorkspaceRef::Owned(inner) => &**inner,

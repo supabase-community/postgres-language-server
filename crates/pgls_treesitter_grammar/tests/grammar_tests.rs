@@ -1,3 +1,10 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
+)]
+
 use std::fmt::Write;
 
 use insta::assert_snapshot;
@@ -200,6 +207,13 @@ fn unfinished_option_lists() {
 }
 
 #[test]
+fn call_statement() {
+    valid_snapshot("call_procedure", "call app.my_proc(1, 'a');");
+    // While the arguments aren't typed yet.
+    valid_snapshot("unfinished_call", "call app.my_proc");
+}
+
+#[test]
 fn delete_target_alias_and_using() {
     valid_snapshot(
         "delete_alias_and_using",
@@ -217,10 +231,34 @@ fn delete_target_alias_and_using() {
 }
 
 #[test]
+fn rejects_what_postgres_rejects() {
+    let mut parser = tree_sitter::Parser::new();
+    let _ = parser.set_language(&pgls_treesitter_grammar::LANGUAGE.into());
+    for sql in [
+        // A table is `ONLY t`, or `t` and `t *`, not both.
+        "delete from only users * where id = 1;",
+        "update only users * set id = 1;",
+        "vacuum only users *;",
+        "table only users *;",
+        // DELETE has no ORDER BY, LIMIT or OFFSET.
+        "delete from users order by id;",
+        "delete from users limit 1;",
+        "delete from users offset 1;",
+    ] {
+        let tree = parser.parse(sql, None).expect("Unable to parse!");
+        assert!(
+            tree.root_node().has_error(),
+            "{sql}:\n{}",
+            printed_tree(sql)
+        );
+    }
+}
+
+#[test]
 fn vacuum_options() {
     valid_snapshot(
         "vacuum_options",
-        "vacuum (full, freeze false, index_cleanup auto, parallel 4, buffer_usage_limit '256kB') only users *, posts (id);",
+        "vacuum (full, freeze false, index_cleanup auto, parallel 4, buffer_usage_limit '256kB') only users, posts * (id);",
     );
     valid_snapshot(
         "vacuum_legacy_options",

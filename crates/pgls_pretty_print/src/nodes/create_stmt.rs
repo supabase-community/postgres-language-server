@@ -157,6 +157,12 @@ pub(super) fn emit_create_stmt(e: &mut EventEmitter, n: &CreateStmt) {
             e.line(LineType::Soft);
             e.token(TokenKind::R_PAREN);
         }
+
+        if let Some(ref partspec) = n.partspec {
+            emit_comments_before_clause(e, partspec.location);
+            e.line(LineType::SoftOrSpace);
+            super::emit_partition_spec(e, partspec);
+        }
     } else {
         // Regular table with columns and constraints
         let has_content = !n.table_elts.is_empty() || !n.constraints.is_empty();
@@ -233,7 +239,8 @@ pub(super) fn emit_create_stmt(e: &mut EventEmitter, n: &CreateStmt) {
     }
 
     // Add WITH options if specified - use SoftOrSpace to break if needed
-    if !n.options.is_empty() {
+    if let Some(first) = n.options.first() {
+        emit_comments_before_keyword(e, "with", first);
         e.line(LineType::SoftOrSpace);
         e.token(TokenKind::WITH_KW);
         e.space();

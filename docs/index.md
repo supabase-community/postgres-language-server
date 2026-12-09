@@ -6,11 +6,11 @@ A collection of language tools and a Language Server Protocol (LSP) implementati
 
 ---
 
-**Source Code**: <a href="https://github.com/supabase-community/postgres-language-server" target="_blank">https://github.com/supabase-community/postgres-language-server</a>
+**Source Code**: [github.com/supabase-community/postgres-language-server](https://github.com/supabase-community/postgres-language-server)
 
 ---
 
-The language server is built on Postgres' own parser `libpg_query` to ensure 100% syntax compatibility. It uses a Server-Client architecture and is a transport-agnostic. This means all features can be accessed through the Language Server Protocol as well as a CLI.
+The language server is built on Postgres' own parser `libpg_query` to ensure 100% syntax compatibility. It uses a Server-Client architecture and is transport-agnostic. This means all features can be accessed through the Language Server Protocol as well as a CLI.
 
 The following features are available today:
 

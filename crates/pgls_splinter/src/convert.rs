@@ -1,4 +1,4 @@
-use pgls_diagnostics::{DatabaseObjectOwned, Severity};
+use pgls_diagnostics::Severity;
 use serde_json::Value;
 
 use crate::{SplinterAdvices, SplinterDiagnostic, SplinterQueryResult, registry};
@@ -23,15 +23,14 @@ impl From<SplinterQueryResult> for SplinterDiagnostic {
             pgls_diagnostics::category!("splinter")
         });
 
+        // Splinter's queries write the backticks around names as `\``, which Postgres keeps
+        // as written, so the message would show the backslashes.
+        let message = result.detail.replace("\\`", "`");
+
         SplinterDiagnostic {
             category,
-            message: result.detail.into(),
+            message: message.into(),
             severity,
-            db_object: object_name.as_ref().map(|name| DatabaseObjectOwned {
-                schema: schema.clone(),
-                name: name.clone(),
-                object_type: object_type.clone(),
-            }),
             advices: SplinterAdvices {
                 description: result.description,
                 schema,

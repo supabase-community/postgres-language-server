@@ -1,0 +1,12 @@
+---
+source: crates/pgls_completions/tests/harness.rs
+expression: harness.summary.report()
+---
+requests: 3167
+items: 14311
+failures: 6
+
+not a viable prefix: Keyword: 6
+  matview.sql:296:1 `CREATE MATERIALIZED VIEW matview_ine_tab AS S` + `TABLES`
+  create_view.sql:805:1 `v as with cte as materialized (select pg_get_keywords() k) s` + `tables`
+  foreign_key.sql:1838:1 `ble fk_part_1_1 (a int, constraint my_fkey foreign key (a) r` + `deferrable`

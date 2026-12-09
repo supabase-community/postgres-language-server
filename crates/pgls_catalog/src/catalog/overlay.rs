@@ -4,16 +4,14 @@
 use std::sync::Arc;
 
 use crate::{FunctionSignature, Generated, Identity};
+use pgls_query::QualifiedName;
 use pgls_query::{Node, NodeEnum, protobuf};
-use pgls_query_ext::utils::{
-    QualifiedName, qualified_name, range_var_name, string_values, type_name,
-};
 use rustc_hash::FxHashSet;
 
 use super::{Catalog, Entry, Key, explicit_schemas, key};
 use crate::lookup::{
-    CatalogView, ColumnInfo, FunctionInfo, FunctionKind, IndexInfo, Lookup, Origin, RelationInfo,
-    RelationKind, TypeInfo,
+    ColumnInfo, FunctionInfo, FunctionKind, IndexInfo, Lookup, Origin, RelationInfo, RelationKind,
+    TypeInfo,
 };
 
 impl Catalog {
@@ -31,7 +29,7 @@ impl Catalog {
     }
 
     /// Where a new object with `name` is created. A catalog name is ignored, like in
-    /// [`qualified_name`].
+    /// [`QualifiedName::of`].
     pub(super) fn creation_key(&self, name: QualifiedName, search_path: &[String]) -> Key {
         (
             self.creation_schema(name.schema, search_path),
@@ -50,7 +48,7 @@ impl Catalog {
         range_var: &protobuf::RangeVar,
         search_path: &[String],
     ) -> Option<Key> {
-        let name = range_var_name(range_var);
+        let name = QualifiedName::of_range_var(range_var);
         if range_var.relpersistence == "t" {
             return Some(key("pg_temp", name.name));
         }
@@ -168,13 +166,13 @@ impl Catalog {
         self.server_version_num().map(|version| version >= 170_000)
     }
 
-    /// Changes the columns of a relation and of its inheritance children and partitions. The
-    /// second argument of `change` is whether the relation is a child or partition of
-    /// `relation`.
+    /// Changes the columns of a relation and of its inheritance children and partitions.
+    /// `change` gets the catalog to look types up in, the columns, and whether the relation is a
+    /// child or partition of `relation`.
     pub(super) fn change_columns(
         &mut self,
         relation: &RelationInfo,
-        change: impl Fn(&mut Option<Vec<ColumnInfo>>, bool),
+        change: impl Fn(&Catalog, &mut Option<Vec<ColumnInfo>>, bool),
     ) {
         // Column changes of a database table also change its children in the database.
         if self.is_database_relation(relation) {
@@ -186,7 +184,7 @@ impl Catalog {
             let Some(mut relation) = self.relation_in(&key.0, &key.1).found() else {
                 continue;
             };
-            change(&mut relation.columns, key != root);
+            change(self, &mut relation.columns, key != root);
             relation.origin = Origin::File;
             self.define_relation(relation);
         }
@@ -227,10 +225,8 @@ impl Catalog {
     /// Removes the inheritance edges of a dropped relation, so that a relation that reuses its
     /// name doesn't inherit them.
     pub(super) fn forget_inheritance(&mut self, relation: &Key) {
-        self.children.remove(relation);
-        for children in self.children.values_mut() {
-            children.retain(|child| child != relation);
-        }
+        self.children.remove_list(relation);
+        self.children.remove_everywhere(relation);
         self.children_with_own_columns.remove(relation);
     }
 
@@ -288,14 +284,8 @@ impl Catalog {
         }
         // The inheritance follows the relation.
         let new_key = key(&relation.schema, &relation.name);
-        if let Some(children) = self.children.remove(&old_key) {
-            self.children.insert(new_key.clone(), children);
-        }
-        for children in self.children.values_mut() {
-            for child in children.iter_mut().filter(|child| **child == old_key) {
-                *child = new_key.clone();
-            }
-        }
+        self.children.move_list(&old_key, new_key.clone());
+        self.children.rename_everywhere(&old_key, &new_key);
         if self.children_with_own_columns.remove(&old_key) {
             self.children_with_own_columns.insert(new_key);
         }
@@ -494,7 +484,7 @@ impl Catalog {
         new_name: &str,
         search_path: &[String],
     ) {
-        let name = range_var_name(range_var);
+        let name = QualifiedName::of_range_var(range_var);
         let index = match self.index(name.schema, name.name, search_path) {
             Lookup::Found(index) => index,
             Lookup::Missing => return,
@@ -693,9 +683,10 @@ impl Catalog {
                         existing.as_ref() == Some(&types)
                     })
                 });
-                match replaced {
-                    Some(position) => overloads[position] = function,
-                    None => overloads.push(function),
+                if let Some(slot) = replaced.and_then(|position| overloads.get_mut(position)) {
+                    *slot = function;
+                } else {
+                    overloads.push(function);
                 }
                 Entry::defined(overloads)
             }
@@ -712,7 +703,7 @@ impl Catalog {
         object: &protobuf::ObjectWithArgs,
         search_path: &[String],
     ) -> Option<FunctionInfo> {
-        let name = qualified_name(&object.objname)?;
+        let name = QualifiedName::of(&object.objname)?;
         let key = self.function_key(name.schema, name.name, search_path)?;
         let Lookup::Found(mut overloads) = self.functions_in(&key.0, &key.1) else {
             return None;
@@ -806,7 +797,7 @@ impl Catalog {
                 self.add_function(function);
             }
             None => {
-                let Some(name) = qualified_name(&object.objname) else {
+                let Some(name) = QualifiedName::of(&object.objname) else {
                     return;
                 };
                 let schema = new_schema
@@ -836,7 +827,7 @@ pub(super) fn column_info(
                 )
             }
             None => (
-                type_name(name).map(|name| name.name.to_owned()),
+                QualifiedName::of_type_name(name).map(|name| name.name.to_owned()),
                 crate::typing::normalize_type_name(catalog, name, search_path).0,
             ),
         },
@@ -921,7 +912,7 @@ pub fn rename<T>(
         return columns;
     }
     let mut columns = columns?;
-    let names = string_values(names)?;
+    let names = Node::string_values(names)?;
     if names.len() > columns.len() {
         return None;
     }

@@ -1,7 +1,6 @@
 //! The names Postgres gives to unnamed select list entries.
 
-use pgls_query::{NodeEnum, protobuf};
-use pgls_query_ext::utils::{is_star, string_value};
+use pgls_query::{Node, NodeEnum, protobuf};
 
 const UNNAMED: &str = "?column?";
 
@@ -32,7 +31,7 @@ fn figure_column_name_with(
     value: &NodeEnum,
     subquery_column: SubqueryColumn<'_>,
 ) -> Option<String> {
-    if is_star(value) {
+    if value.is_star() {
         return None;
     }
     figure_column_name_with_strength(value, subquery_column).map(|(name, _)| name)
@@ -43,7 +42,7 @@ pub(super) type SubqueryColumn<'a> = &'a dyn Fn(&protobuf::SubLink) -> Option<St
 
 /// The last field name of a column reference or indirection, ignoring `*` and subscripts.
 fn last_field_name(fields: &[pgls_query::protobuf::Node]) -> Option<&str> {
-    fields.iter().rev().find_map(string_value)
+    fields.iter().rev().find_map(Node::string_value)
 }
 
 /// How deeply [`figure_column_name_with`] follows casts, `COLLATE`, the `ELSE` of `CASE`, field
@@ -51,11 +50,6 @@ fn last_field_name(fields: &[pgls_query::protobuf::Node]) -> Option<&str> {
 /// them recursively, until its stack depth limit; real queries nest a handful. Ten thousand
 /// levels take well under a millisecond.
 const COLUMN_NAME_DEPTH_MAX: usize = 10_000;
-
-/// How many arms of a chain of set operations, like `select 1 union select 2 union ...`, are
-/// followed to the left-most select. Postgres transforms the chain recursively, and fails with
-/// its stack depth limit long before a hundred thousand arms.
-const SET_OPERATION_ARMS_MAX: usize = 100_000;
 
 /// The column name together with how strong that choice is. A type cast uses the name of its
 /// argument only if that name is strong (2), and its type name otherwise. A CASE likewise uses the
@@ -118,7 +112,7 @@ impl Wrapper<'_> {
             Wrapper::Cast(_) | Wrapper::Case if inner.1 > 1 => Some(inner),
             Wrapper::Cast(cast) => {
                 let type_name = cast.type_name.as_ref()?;
-                Some((string_value(type_name.names.last()?)?.to_owned(), 1))
+                Some((type_name.names.last()?.string_value()?.to_owned(), 1))
             }
             Wrapper::Case => Some(("case".into(), 1)),
             Wrapper::Subquery => Some((inner.0, 2)),
@@ -144,7 +138,7 @@ fn step<'a>(value: &'a NodeEnum, subquery_column: SubqueryColumn<'_>) -> Step<'a
             Some(name) => named(name),
             None => into(indirection.arg.as_deref(), Wrapper::Same),
         },
-        NodeEnum::FuncCall(call) => match call.funcname.last().and_then(string_value) {
+        NodeEnum::FuncCall(call) => match call.funcname.last().and_then(Node::string_value) {
             Some(name) => named(name),
             None => Step::Named(None),
         },
@@ -252,7 +246,7 @@ fn step<'a>(value: &'a NodeEnum, subquery_column: SubqueryColumn<'_>) -> Step<'a
 /// [`transformSetOperationStmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L1751
 /// [`addRangeTableEntryForValues`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_relation.c#L2183
 fn first_column<'a>(select: &'a protobuf::SelectStmt, wrapper: Wrapper<'a>) -> Step<'a> {
-    let Some(select) = leftmost_select(select) else {
+    let Some(select) = select.leftmost() else {
         return Step::Named(None);
     };
     if !select.values_lists.is_empty() {
@@ -269,7 +263,7 @@ fn first_column<'a>(select: &'a protobuf::SelectStmt, wrapper: Wrapper<'a>) -> S
         return Step::Named(Some((target.name.clone(), 2)));
     }
     match target.val.as_deref().and_then(|value| value.node.as_ref()) {
-        Some(value) if !is_star(value) => Step::Into(value, wrapper),
+        Some(value) if !value.is_star() => Step::Into(value, wrapper),
         _ => Step::Named(None),
     }
 }
@@ -280,22 +274,6 @@ fn first_column<'a>(select: &'a protobuf::SelectStmt, wrapper: Wrapper<'a>) -> S
 /// [`addRangeTableEntryForValues`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_relation.c#L2183
 pub(super) fn values_column_name(index: usize) -> String {
     format!("column{}", index + 1)
-}
-
-/// The left-most select of a chain of set operations, whose columns name those of the chain, or
-/// the select itself. `None` after [`SET_OPERATION_ARMS_MAX`] arms.
-pub(crate) fn leftmost_select(select: &protobuf::SelectStmt) -> Option<&protobuf::SelectStmt> {
-    let mut select = select;
-    for _ in 0..SET_OPERATION_ARMS_MAX {
-        if select.op() == protobuf::SetOperation::SetopNone {
-            return Some(select);
-        }
-        select = select.larg.as_deref()?;
-    }
-    tracing::warn!(
-        "stopped looking for the left-most select after {SET_OPERATION_ARMS_MAX} set operations"
-    );
-    None
 }
 
 #[cfg(test)]

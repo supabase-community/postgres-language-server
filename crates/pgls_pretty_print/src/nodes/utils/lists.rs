@@ -77,6 +77,20 @@ pub(crate) fn emit_list_comma_before(
     }
 }
 
+/// Emits the comma between two arguments of a construct that fixes their number and order, such
+/// as `nullif(a, b)` or `xmlelement(name a, b)`. It doesn't separate list items, so it is always a
+/// trailing comma, whatever `commaStyle` says, and the caller writes the break after it. A comment
+/// written before the comma, `nullif(a /* c */, b)`, stays before it, as in a list.
+pub(crate) fn emit_argument_comma(e: &mut EventEmitter, next: Option<&Node>) {
+    if let Some(location) = next
+        .and_then(|node| node.node.as_ref())
+        .and_then(|node| crate::comments::first_node_location(node.to_ref()))
+    {
+        e.take_comments_before_keyword_at(location, ",");
+    }
+    e.token(TokenKind::COMMA);
+}
+
 /// Emit a comma-separated list with configurable spacing behavior
 pub(crate) fn emit_comma_separated_list_with_spacing<F>(
     e: &mut EventEmitter,
@@ -146,6 +160,15 @@ pub(crate) fn emit_dot_separated_list(e: &mut EventEmitter, nodes: &[Node]) {
     emit_dot_separated_list_with(e, nodes, emit_node);
 }
 
+/// Emits a possibly qualified name (`any_name`), which the parser stores as a `List` of its parts:
+/// `schema.name`. Any other node prints as itself.
+pub(crate) fn emit_any_name(e: &mut EventEmitter, node: &Node) {
+    match node.node.as_ref() {
+        Some(NodeEnum::List(list)) => emit_dot_separated_list(e, &list.items),
+        _ => emit_node(e, node),
+    }
+}
+
 pub(crate) fn emit_dot_separated_list_with<F>(e: &mut EventEmitter, nodes: &[Node], render: F)
 where
     F: Fn(&mut EventEmitter, &Node),
@@ -190,15 +213,18 @@ pub(crate) fn emit_args_as_sequence(e: &mut EventEmitter, args: &[Node], opno: u
         return;
     }
 
-    if args.len() == 1 {
+    if let [first] = args {
         e.token(TokenKind::IDENT(format!("op#{opno}")));
         e.space();
-        emit_node(e, &args[0]);
+        emit_node(e, first);
         return;
     }
 
-    emit_node(e, &args[0]);
-    for arg in &args[1..] {
+    let [first, rest @ ..] = args else {
+        return;
+    };
+    emit_node(e, first);
+    for arg in rest {
         e.space();
         e.token(TokenKind::IDENT(format!("op#{opno}")));
         e.space();

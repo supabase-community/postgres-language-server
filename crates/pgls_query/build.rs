@@ -93,7 +93,11 @@ fn run_bindgen(
     out_bindings: &Path,
 ) -> Result<(), String> {
     let mut b = bindgen::Builder::default()
-        .header(header.to_str().unwrap())
+        .header(
+            header
+                .to_str()
+                .ok_or_else(|| format!("header path {} is not UTF-8", header.display()))?,
+        )
         // Allowlist only the functions we need
         .allowlist_function("pg_query_parse_protobuf")
         .allowlist_function("pg_query_scan")
@@ -170,7 +174,11 @@ fn run_bindgen(
         .map_err(|e| e.to_string())
 }
 
-fn maybe_generate_prost(proto_candidates: &[PathBuf], out_dir_src: &Path, out_dir_real: &Path) {
+fn maybe_generate_prost(
+    proto_candidates: &[PathBuf],
+    out_dir_src: &Path,
+    out_dir_real: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
     let protoc_ok = Command::new("protoc")
         .arg("--version")
         .status()
@@ -179,7 +187,7 @@ fn maybe_generate_prost(proto_candidates: &[PathBuf], out_dir_src: &Path, out_di
         .unwrap_or(false);
     if !protoc_ok {
         println!("skipping protobuf generation (no protoc)");
-        return;
+        return Ok(());
     }
     let proto = proto_candidates.iter().find(|p| p.exists());
     if let Some(p) = proto {
@@ -187,8 +195,10 @@ fn maybe_generate_prost(proto_candidates: &[PathBuf], out_dir_src: &Path, out_di
         unsafe {
             env::set_var("OUT_DIR", out_dir_src);
         }
-        let inc = p.parent().unwrap();
-        prost_build::compile_protos(&[p], &[inc]).expect("prost_build failed");
+        let inc = p
+            .parent()
+            .ok_or("the .proto file has no parent directory")?;
+        prost_build::compile_protos(&[p], &[inc])?;
         std::fs::rename(
             out_dir_src.join("pg_query.rs"),
             out_dir_src.join("protobuf.rs"),
@@ -200,11 +210,16 @@ fn maybe_generate_prost(proto_candidates: &[PathBuf], out_dir_src: &Path, out_di
     } else {
         println!("skipping protobuf generation (no .proto found)");
     }
+    Ok(())
 }
 
-fn compile_c_if_needed(layout: &Layout, is_emscripten: bool, target: &str) {
+fn compile_c_if_needed(
+    layout: &Layout,
+    is_emscripten: bool,
+    target: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     if layout.lib_dir.is_some() {
-        return;
+        return Ok(());
     } // System lib, nothing to compile.
 
     let mut cc = cc::Build::new();
@@ -214,7 +229,10 @@ fn compile_c_if_needed(layout: &Layout, is_emscripten: bool, target: &str) {
 
     for root in &layout.c_src_roots {
         let pattern = root.join("*.c");
-        for p in glob(pattern.to_str().unwrap()).unwrap().flatten() {
+        let pattern = pattern
+            .to_str()
+            .ok_or_else(|| format!("source path {} is not UTF-8", pattern.display()))?;
+        for p in glob(pattern)?.flatten() {
             cc.file(p);
         }
     }
@@ -252,13 +270,14 @@ fn compile_c_if_needed(layout: &Layout, is_emscripten: bool, target: &str) {
 
     println!("cargo:rustc-link-lib=static={LIB_NAME}");
     cc.compile(LIB_NAME);
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let src_dir = manifest_dir.join("src");
-    let target = env::var("TARGET").unwrap();
+    let target = env::var("TARGET")?;
     let is_emscripten = target.contains("emscripten");
 
     println!("cargo:rerun-if-changed=build.rs");
@@ -279,7 +298,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("cargo:rustc-link-lib={LIB_NAME}");
     }
 
-    compile_c_if_needed(&layout, is_emscripten, &target);
+    compile_c_if_needed(&layout, is_emscripten, &target)?;
 
     let mut include_dirs = vec![layout.include_dir.clone()];
     include_dirs.extend(layout.extra_includes.clone());
@@ -321,7 +340,116 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Protobuf generation (optional, uses pre-generated file as fallback)
     let candidates = layout.proto.into_iter().collect::<Vec<_>>();
-    maybe_generate_prost(&candidates, &src_dir, &out_dir);
+    maybe_generate_prost(&candidates, &src_dir, &out_dir)?;
 
+    if env::var_os("CARGO_FEATURE_TESTING").is_some() {
+        write_grammar_tables(&manifest_dir, &out_dir)?;
+    }
+
+    Ok(())
+}
+
+/// The arrays of Bison's parse tables in `gram.c` that `LrParser` runs, and of the rules it
+/// derives sentences from, and the type of their elements in Rust.
+const GRAMMAR_ARRAYS: &[(&str, &str)] = &[
+    ("yytranslate", "u16"),
+    ("yyr1", "u16"),
+    ("yyr2", "u8"),
+    ("yyprhs", "u16"),
+    ("yyrhs", "i16"),
+    ("yydefact", "u16"),
+    ("yydefgoto", "i16"),
+    ("yypact", "i32"),
+    ("yypgoto", "i16"),
+    ("yytable", "i16"),
+    ("yycheck", "i16"),
+];
+
+/// The constants of `gram.c` that `LrParser` needs besides the arrays.
+const GRAMMAR_DEFINES: &[&str] = &[
+    "YYFINAL",
+    "YYNTOKENS",
+    "YYNRULES",
+    "YYUNDEFTOK",
+    "YYMAXUTOK",
+    "YYPACT_NINF",
+    "YYTABLE_NINF",
+    "YYMAXDEPTH",
+];
+
+/// Writes the parse tables of Postgres' grammar from the `gram.c` of the libpg_query submodule,
+/// for `LrParser` behind the `testing` feature. Bison 2.3 writes each array as `static const
+/// <type> <name>[] = { 1, 2, ... };`, each constant as `#define NAME value`, and the names of the
+/// symbols as `static const char *const yytname[] = { "$end", "','", ..., 0 };`.
+fn write_grammar_tables(
+    manifest_dir: &Path,
+    out_dir: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let gram_path = manifest_dir
+        .join("vendor/libpg_query/src/postgres/src_backend_parser_gram.c")
+        .canonicalize()
+        .map_err(|error| {
+            format!("gram.c not found ({error}). Run: git submodule update --init --recursive")
+        })?;
+    println!("cargo:rerun-if-changed={}", gram_path.display());
+    // A Windows checkout may have `\r\n` line ends, which the searches below don't expect.
+    let gram = std::fs::read_to_string(&gram_path)?.replace("\r\n", "\n");
+
+    let mut out = String::from("// The parse tables of `gram.c`, written by `build.rs`.\n");
+    for name in GRAMMAR_DEFINES {
+        let value = gram
+            .lines()
+            .find_map(|line| {
+                let mut words = line.trim_start_matches(['#', ' ']).split_whitespace();
+                (words.next() == Some("define") && words.next() == Some(*name))
+                    .then(|| words.next())
+                    .flatten()
+            })
+            .ok_or_else(|| format!("no `#define {name}` in gram.c"))?;
+        let value: i32 = value.parse()?;
+        out.push_str(&format!("pub(super) const {name}: i32 = {value};\n"));
+    }
+    for (name, rust_type) in GRAMMAR_ARRAYS {
+        let start = gram
+            .find(&format!(" {name}[] =\n"))
+            .ok_or_else(|| format!("no array {name} in gram.c"))?;
+        let body = gram[start..]
+            .split_once('{')
+            .and_then(|(_, rest)| rest.split_once("};"))
+            .map(|(body, _)| body)
+            .ok_or_else(|| format!("the array {name} in gram.c has no body"))?;
+        let values = body
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>();
+        out.push_str(&format!(
+            "pub(super) static {}: [{rust_type}; {}] = [{}];\n",
+            name.to_uppercase(),
+            values.len(),
+            values.join(",")
+        ));
+    }
+    let start = gram
+        .find(" yytname[] =\n")
+        .ok_or("no array yytname in gram.c")?;
+    let body = gram[start..]
+        .split_once('{')
+        .and_then(|(_, rest)| rest.split_once("};"))
+        .map(|(body, _)| body)
+        .ok_or("the array yytname in gram.c has no body")?;
+    // The names are C strings, some with a `,` in them, like `"','"`, and none with a `"`.
+    let names = body
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .map(|name| format!("{name:?}"))
+        .collect::<Vec<_>>();
+    out.push_str(&format!(
+        "pub(super) static YYTNAME: [&str; {}] = [{}];\n",
+        names.len(),
+        names.join(",")
+    ));
+    std::fs::write(out_dir.join("grammar_tables.rs"), out)?;
     Ok(())
 }

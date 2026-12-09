@@ -397,7 +397,7 @@ impl File for MemoryFile {
     }
 }
 
-pub struct MemoryTraversalScope<'scope> {
+pub(super) struct MemoryTraversalScope<'scope> {
     fs: &'scope MemoryFileSystem,
 }
 
@@ -673,9 +673,8 @@ mod tests {
             }
         }
 
-        let (interner, _) = PathInterner::new();
         let mut ctx = TestContext {
-            interner,
+            interner: PathInterner::default(),
             visited: Mutex::default(),
         };
 

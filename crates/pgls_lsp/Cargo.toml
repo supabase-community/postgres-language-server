@@ -13,32 +13,45 @@ version              = "0.0.0"
 
 [dependencies]
 anyhow                   = { workspace = true }
+arbitrary                = { workspace = true, optional = true }
+flate2                   = { workspace = true, optional = true }
 futures                  = "0.3.31"
 parking_lot              = "0.12.3"
 pgls_analyse             = { workspace = true }
 pgls_completions         = { workspace = true }
 pgls_configuration       = { workspace = true }
 pgls_diagnostics         = { workspace = true }
+pgls_env                 = { workspace = true }
 pgls_fs                  = { workspace = true }
 pgls_line_index          = { workspace = true }
 pgls_text_edit           = { workspace = true }
 pgls_text_size.workspace = true
 pgls_workspace           = { workspace = true }
+proptest                 = { workspace = true, optional = true }
 rustc-hash               = { workspace = true }
 serde                    = { workspace = true, features = ["derive"] }
 serde_json               = { workspace = true }
+sqlx                     = { workspace = true, optional = true }
 strum                    = { workspace = true }
 tokio                    = { workspace = true, features = ["rt", "io-std", "sync"] }
+tower                    = { version = "0.5.3", features = ["timeout", "util"], optional = true }
 tower-lsp-server         = { version = "0.23.0" }
 tracing                  = { workspace = true, features = ["attributes"] }
 
 [dev-dependencies]
-pgls_test_utils = { workspace = true }
-sqlx            = { workspace = true }
-tempfile        = "3.15.0"
-test-log        = { workspace = true }
-tokio           = { workspace = true, features = ["macros"] }
-tower           = { version = "0.5.3", features = ["timeout", "util"] }
+pgls_lsp                = { workspace = true, features = ["testing"] }
+pgls_statement_splitter = { workspace = true }
+pgls_test_utils         = { workspace = true }
+sqlx                    = { workspace = true }
+tempfile                = "3.15.0"
+tokio                   = { workspace = true, features = ["macros"] }
+
+[features]
+# Counts what the server is doing, so that a test can wait until it's idle (see `Activity`), and
+# the client of `pgls_lsp::testing`, for tests that talk to the server in the same process, and
+# the simulated editor sessions of the simulation test and the `lsp_sessions` fuzz target, and the
+# seeded simulation with the simulated databases of `pgls_workspace`.
+testing = ["dep:arbitrary", "dep:flate2", "dep:proptest", "dep:sqlx", "dep:tower", "pgls_workspace/testing"]
 
 [lib]
 doctest = false

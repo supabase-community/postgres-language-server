@@ -19,7 +19,7 @@ pub(super) fn emit_createdb_stmt(e: &mut EventEmitter, n: &CreatedbStmt) {
         e.space();
         e.token(TokenKind::WITH_KW);
         e.space();
-        emit_space_separated_list(e, &n.options, emit_node);
+        emit_space_separated_list(e, &n.options, emit_createdb_option);
     }
 
     e.group_end();

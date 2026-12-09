@@ -6,6 +6,7 @@ mod identifiers;
 mod nodes;
 mod normalize;
 mod renderer;
+mod source;
 
 use std::collections::HashSet;
 
@@ -20,6 +21,7 @@ pub use crate::config::{
     LogicalOperatorPlacement,
 };
 pub use crate::normalize::normalize_ast;
+use crate::source::Source;
 
 /// Error type for formatting operations.
 #[derive(Debug, Error)]
@@ -50,6 +52,11 @@ pub enum FormatError {
         "Formatter: comment layout did not stabilize after {passes} passes, the statement was left as written"
     )]
     NonIdempotentCommentLayout { passes: usize },
+
+    /// The output has fewer `''` than the statement. The AST has `""` for both `''` and a string
+    /// that isn't written, so the output can parse to the same AST and still mean something else.
+    #[error("Formatter: the AST doesn't keep an empty string, the statement was left as written")]
+    LostEmptyString,
 }
 
 /// Result of formatting a SQL statement.
@@ -57,6 +64,125 @@ pub enum FormatError {
 pub struct FormatResult {
     /// The formatted SQL string.
     pub formatted: String,
+}
+
+/// What the formatter writes after a statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Terminator {
+    /// `;`.
+    Semicolon,
+    /// Nothing, for a statement that a psql meta-command like `\gexec` ends: psql would run it
+    /// at a `;` and again at the command.
+    Omitted,
+}
+
+/// The inputs of [`format_statement`].
+#[derive(Debug, Clone, Copy)]
+pub struct FormatStatementParams<'a> {
+    /// The parsed AST of the statement.
+    pub ast: &'a NodeEnum,
+    /// The source text of the statement, for its comments and identifiers as written.
+    pub sql: &'a str,
+    /// What follows the statement.
+    pub terminator: Terminator,
+    /// The user's style.
+    pub config: &'a FormatConfig,
+}
+
+impl<'a> FormatStatementParams<'a> {
+    /// The inputs for a statement that ends with `;`.
+    pub fn new(ast: &'a NodeEnum, sql: &'a str, config: &'a FormatConfig) -> Self {
+        Self {
+            ast,
+            sql,
+            terminator: Terminator::Semicolon,
+            config,
+        }
+    }
+}
+
+#[cfg(feature = "testing")]
+impl FormatResult {
+    /// Whether the output formats to itself: [`format_statement`] of the output, which checks the
+    /// round trip again, returns it unchanged.
+    pub fn formats_to_itself(&self, config: &FormatConfig) -> bool {
+        pgls_query::parse(&self.formatted)
+            .ok()
+            .and_then(|parsed| parsed.into_root())
+            .is_some_and(|ast| {
+                format_statement(FormatStatementParams::new(&ast, &self.formatted, config))
+                    .is_ok_and(|again| again.formatted == self.formatted)
+            })
+    }
+}
+
+#[cfg(feature = "testing")]
+impl FormatConfig {
+    /// Why formatting `sql` fails the round trip, if it parses as one statement and does:
+    /// [`format_statement`] refuses it because its output doesn't parse back to the same
+    /// statement, or its output doesn't format to itself, see [`FormatResult::formats_to_itself`].
+    /// Any other refusal is returned as the error: the statement stays as written, so nothing is
+    /// checked. The oracle of the corpus test, the fuzz target `formatter_roundtrip` and the sweep
+    /// over the grammar positions of the regression statements.
+    pub fn round_trip_failure(&self, sql: &str) -> Result<Option<String>, FormatError> {
+        let Some(ast) = pgls_query::parse(sql)
+            .ok()
+            .and_then(|parsed| parsed.into_root())
+        else {
+            return Ok(None);
+        };
+        match format_statement(FormatStatementParams::new(&ast, sql, self)) {
+            Ok(result) if !result.formats_to_itself(self) => Ok(Some(format!(
+                "formatting isn't idempotent\n{sql}\n---\n{}",
+                result.formatted
+            ))),
+            Ok(_) => Ok(None),
+            Err(e @ (FormatError::ParseError { .. } | FormatError::BetaUnsupported { .. })) => {
+                Ok(Some(format!("the output doesn't round-trip: {e}\n{sql}")))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The statements of a text as the round trip of the formatter compares them: normalized, see
+/// [`normalize_ast`], and with the body of a function that parses as SQL in its deparsed form,
+/// since the formatter reformats SQL function bodies. Two texts with the same statements are the
+/// same program to Postgres, which tests of a file's formatting check.
+#[cfg(feature = "testing")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct NormalizedStatements(Vec<NodeEnum>);
+
+#[cfg(feature = "testing")]
+impl NormalizedStatements {
+    /// The statements of `sql`, if it parses.
+    pub fn of(sql: &str) -> Option<Self> {
+        let parsed = pgls_query::parse(sql).ok()?;
+        Some(Self(
+            parsed
+                .stmts()
+                .into_iter()
+                .map(|statement| {
+                    let mut statement = statement.clone();
+                    // A body with named parameters, like `select $name` or `select :a`, parses
+                    // with them converted, like the formatter reads it.
+                    if let NodeEnum::CreateFunctionStmt(function) = &mut statement
+                        && let Some(body) = function.option_value_mut("as")
+                        && let Some(deparsed) = pgls_query::parse(body)
+                            .or_else(|_| {
+                                pgls_query::parse(&pgls_lexer::convert_to_positional_params(body))
+                            })
+                            .ok()
+                            .and_then(|parsed| parsed.deparse().ok())
+                    {
+                        *body = deparsed;
+                    }
+                    normalize_ast(&mut statement);
+                    statement
+                })
+                .collect(),
+        ))
+    }
 }
 
 /// Format a single SQL statement from its AST.
@@ -68,40 +194,40 @@ pub struct FormatResult {
 /// comparing normalized ASTs. If the formatted output would have
 /// different semantics, it returns a `BetaUnsupported` error.
 ///
-/// # Arguments
-///
-/// * `ast` - The parsed AST of the SQL statement
-/// * `config` - Formatting configuration options
-///
 /// # Returns
 ///
 /// * `Ok(FormatResult)` - The formatted SQL
 /// * `Err(FormatError)` - If formatting fails or beta safety check fails
-pub fn format_statement(
-    ast: &NodeEnum,
-    sql: &str,
-    config: &FormatConfig,
-) -> Result<FormatResult, FormatError> {
+pub fn format_statement(params: FormatStatementParams<'_>) -> Result<FormatResult, FormatError> {
     const MAX_COMMENT_FORMAT_PASSES: usize = 6;
 
-    let attached = comments::attach_comments(sql, ast);
+    let FormatStatementParams {
+        ast,
+        sql,
+        terminator,
+        config,
+    } = params;
+
+    let source = Source::scan(sql);
+    let attached = comments::attach_comments(&source, ast);
     let has_comments = !attached.leading_by_location.is_empty()
         || !attached.trailing_by_location.is_empty()
         || !attached.before_case_end_by_location.is_empty()
         || !attached.unattached.is_empty();
 
     if !has_comments {
-        return format_statement_once(ast, sql, config, attached);
+        return format_statement_once(ast, &source, terminator, config, attached);
     }
 
-    let mut current_sql = sql.to_string();
+    let mut source = source;
+    let mut current_sql: String;
     let mut current_ast = ast.clone();
     let mut attached = attached;
-    let mut seen_layouts = HashSet::from([current_sql.clone()]);
+    let mut seen_layouts = HashSet::from([sql.to_string()]);
 
     for pass in 1..=MAX_COMMENT_FORMAT_PASSES {
-        let result = format_statement_once(&current_ast, &current_sql, config, attached)?;
-        if result.formatted == current_sql {
+        let result = format_statement_once(&current_ast, &source, terminator, config, attached)?;
+        if result.formatted == source.sql {
             return Ok(result);
         }
 
@@ -110,6 +236,7 @@ pub fn format_statement(
         }
 
         current_sql = result.formatted;
+        source = Source::scan(&current_sql);
         current_ast = pgls_query::parse(&current_sql)
             .map_err(|e| FormatError::ParseError {
                 message: format!("Formatted SQL failed to parse: {e}"),
@@ -118,7 +245,7 @@ pub fn format_statement(
             .ok_or_else(|| FormatError::ParseError {
                 message: "No root node in parsed output (expected single statement)".to_string(),
             })?;
-        attached = comments::attach_comments(&current_sql, &current_ast);
+        attached = comments::attach_comments(&source, &current_ast);
     }
 
     Err(FormatError::NonIdempotentCommentLayout {
@@ -129,7 +256,8 @@ pub fn format_statement(
 /// Formats a statement exactly once, including semantic verification.
 fn format_statement_once(
     ast: &NodeEnum,
-    sql: &str,
+    source: &Source<'_>,
+    terminator: Terminator,
     config: &FormatConfig,
     attached: AttachedComments,
 ) -> Result<FormatResult, FormatError> {
@@ -143,10 +271,18 @@ fn format_statement_once(
 
     let output = render(
         ast,
+        terminator,
         config,
         attached,
-        identifiers::truncated_identifiers(sql),
+        identifiers::truncated_identifiers(source),
     )?;
+
+    // The AST has `""` for both `''` and a string that isn't written, like the file of `COPY t TO ''`
+    // and of `COPY t TO STDOUT`, so an output that lost an `''` can parse to the same AST.
+    let empty_strings = source.empty_string_count();
+    if empty_strings > 0 && Source::scan(&output).empty_string_count() < empty_strings {
+        return Err(FormatError::LostEmptyString);
+    }
 
     // BETA: Verify formatted output parses to semantically equivalent AST
     let parsed_output = pgls_query::parse(&output).map_err(|e| FormatError::ParseError {
@@ -180,12 +316,19 @@ pub fn format_statement_unchecked(
     ast: &NodeEnum,
     config: &FormatConfig,
 ) -> Result<String, FormatError> {
-    render(ast, config, AttachedComments::default(), Default::default())
+    render(
+        ast,
+        Terminator::Semicolon,
+        config,
+        AttachedComments::default(),
+        Default::default(),
+    )
 }
 
 /// Emits the layout events of a statement and renders them.
 fn render(
     ast: &NodeEnum,
+    terminator: Terminator,
     config: &FormatConfig,
     attached: AttachedComments,
     truncated_identifiers: std::collections::HashMap<String, String>,
@@ -198,7 +341,10 @@ fn render(
     emitter.set_comments_before_case_end(attached.before_case_end_by_location);
     emitter.set_node_locations(attached.node_locations);
     emitter.set_truncated_identifiers(truncated_identifiers);
-    nodes::emit_statement(&mut emitter, ast);
+    match terminator {
+        Terminator::Semicolon => nodes::emit_statement(&mut emitter, ast),
+        Terminator::Omitted => nodes::emit_node_enum(&mut emitter, ast),
+    }
     let pending = emitter.pending_comments();
     if pending > 0 {
         return Err(FormatError::UnplaceableComment { count: pending });
@@ -224,11 +370,29 @@ mod tests {
         let ast = parsed.into_root().unwrap();
 
         let config = FormatConfig::default();
-        let result = format_statement(&ast, sql, &config).unwrap();
+        let result = format_statement(FormatStatementParams::new(&ast, sql, &config)).unwrap();
 
         assert!(!result.formatted.is_empty());
         // Default keyword_case is Lower, so check for lowercase
         assert!(result.formatted.contains("select"));
+    }
+
+    #[test]
+    fn a_statement_with_an_omitted_terminator_has_no_semicolon() {
+        let sql = "SELECT a, b FROM t ORDER BY 1";
+        let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let config = FormatConfig {
+            isolate_semicolon: true,
+            ..FormatConfig::default()
+        };
+
+        let result = format_statement(FormatStatementParams {
+            terminator: Terminator::Omitted,
+            ..FormatStatementParams::new(&ast, sql, &config)
+        })
+        .unwrap();
+
+        assert_eq!(result.formatted, "select a, b from t order by 1");
     }
 
     #[test]
@@ -244,7 +408,12 @@ mod tests {
         let sql = "SELECT\n-- pick the magic value\n1 FROM s.t";
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
 
-        let result = format_statement(&ast, sql, &FormatConfig::default()).expect("formatted");
+        let result = format_statement(FormatStatementParams::new(
+            &ast,
+            sql,
+            &FormatConfig::default(),
+        ))
+        .expect("formatted");
 
         assert!(result.formatted.contains("-- pick the magic value"));
         assert!(result.formatted.contains("select"));
@@ -255,8 +424,12 @@ mod tests {
         let sql = "SELECT 1 FROM s.t; -- trailing";
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
 
-        let error = format_statement(&ast, sql, &FormatConfig::default())
-            .expect_err("the comment belongs to the next statement");
+        let error = format_statement(FormatStatementParams::new(
+            &ast,
+            sql,
+            &FormatConfig::default(),
+        ))
+        .expect_err("the comment belongs to the next statement");
 
         assert!(matches!(error, FormatError::UnplaceableComment { .. }));
     }
@@ -267,11 +440,11 @@ mod tests {
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let config = FormatConfig::default();
 
-        let first = format_statement(&ast, sql, &config)
+        let first = format_statement(FormatStatementParams::new(&ast, sql, &config))
             .expect("first pass")
             .formatted;
         let reparsed = pgls_query::parse(&first).unwrap().into_root().unwrap();
-        let second = format_statement(&reparsed, &first, &config)
+        let second = format_statement(FormatStatementParams::new(&reparsed, &first, &config))
             .expect("second pass")
             .formatted;
 
@@ -285,11 +458,11 @@ mod tests {
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let config = FormatConfig::default();
 
-        let first = format_statement(&ast, sql, &config)
+        let first = format_statement(FormatStatementParams::new(&ast, sql, &config))
             .expect("first pass")
             .formatted;
         let reparsed = pgls_query::parse(&first).unwrap().into_root().unwrap();
-        let second = format_statement(&reparsed, &first, &config)
+        let second = format_statement(FormatStatementParams::new(&reparsed, &first, &config))
             .expect("second pass")
             .formatted;
 
@@ -303,11 +476,11 @@ mod tests {
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let config = FormatConfig::default();
 
-        let first = format_statement(&ast, sql, &config)
+        let first = format_statement(FormatStatementParams::new(&ast, sql, &config))
             .expect("first pass")
             .formatted;
         let reparsed = pgls_query::parse(&first).unwrap().into_root().unwrap();
-        let second = format_statement(&reparsed, &first, &config)
+        let second = format_statement(FormatStatementParams::new(&reparsed, &first, &config))
             .expect("second pass")
             .formatted;
 
@@ -321,11 +494,11 @@ mod tests {
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let config = FormatConfig::default();
 
-        let first = format_statement(&ast, sql, &config)
+        let first = format_statement(FormatStatementParams::new(&ast, sql, &config))
             .expect("first pass")
             .formatted;
         let reparsed = pgls_query::parse(&first).unwrap().into_root().unwrap();
-        let second = format_statement(&reparsed, &first, &config)
+        let second = format_statement(FormatStatementParams::new(&reparsed, &first, &config))
             .expect("second pass")
             .formatted;
 
@@ -344,11 +517,11 @@ mod tests {
             ..Default::default()
         };
 
-        let first = format_statement(&ast, sql, &config)
+        let first = format_statement(FormatStatementParams::new(&ast, sql, &config))
             .expect("first pass")
             .formatted;
         let reparsed = pgls_query::parse(&first).unwrap().into_root().unwrap();
-        let second = format_statement(&reparsed, &first, &config)
+        let second = format_statement(FormatStatementParams::new(&reparsed, &first, &config))
             .expect("second pass")
             .formatted;
 
@@ -361,7 +534,12 @@ mod tests {
         let sql = "UPDATE s.t AS x -- remove the strays\nSET a = 1";
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
 
-        let result = format_statement(&ast, sql, &FormatConfig::default()).expect("formatted");
+        let result = format_statement(FormatStatementParams::new(
+            &ast,
+            sql,
+            &FormatConfig::default(),
+        ))
+        .expect("formatted");
 
         assert!(result.formatted.contains("-- remove the strays\nset a = 1"));
     }
@@ -371,7 +549,12 @@ mod tests {
         let sql = "DELETE FROM s.t -- only the strays\nWHERE a = 1";
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
 
-        let result = format_statement(&ast, sql, &FormatConfig::default()).expect("formatted");
+        let result = format_statement(FormatStatementParams::new(
+            &ast,
+            sql,
+            &FormatConfig::default(),
+        ))
+        .expect("formatted");
 
         assert!(result.formatted.contains("-- only the strays\nwhere"));
     }
@@ -382,11 +565,11 @@ mod tests {
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let config = FormatConfig::default();
 
-        let first = format_statement(&ast, sql, &config)
+        let first = format_statement(FormatStatementParams::new(&ast, sql, &config))
             .expect("first pass")
             .formatted;
         let reparsed = pgls_query::parse(&first).unwrap().into_root().unwrap();
-        let second = format_statement(&reparsed, &first, &config)
+        let second = format_statement(FormatStatementParams::new(&reparsed, &first, &config))
             .expect("second pass")
             .formatted;
 
@@ -398,7 +581,12 @@ mod tests {
         let sql = "INSERT INTO s.t\n(\n  a\n, b -- the management type\n, c\n)\nVALUES (1, 2, 3)";
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
 
-        let result = format_statement(&ast, sql, &FormatConfig::default()).expect("formatted");
+        let result = format_statement(FormatStatementParams::new(
+            &ast,
+            sql,
+            &FormatConfig::default(),
+        ))
+        .expect("formatted");
 
         assert!(result.formatted.contains("-- the management type"));
     }
@@ -409,11 +597,11 @@ mod tests {
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let config = FormatConfig::default();
 
-        let first = format_statement(&ast, sql, &config)
+        let first = format_statement(FormatStatementParams::new(&ast, sql, &config))
             .expect("first pass")
             .formatted;
         let reparsed = pgls_query::parse(&first).unwrap().into_root().unwrap();
-        let second = format_statement(&reparsed, &first, &config)
+        let second = format_statement(FormatStatementParams::new(&reparsed, &first, &config))
             .expect("second pass")
             .formatted;
 
@@ -425,7 +613,12 @@ mod tests {
         let sql = "CREATE TABLE s.t (\n\ta int -- the magic column\n\t, b int\n)";
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
 
-        let result = format_statement(&ast, sql, &FormatConfig::default()).expect("formatted");
+        let result = format_statement(FormatStatementParams::new(
+            &ast,
+            sql,
+            &FormatConfig::default(),
+        ))
+        .expect("formatted");
 
         assert!(result.formatted.contains("-- the magic column"));
     }
@@ -436,11 +629,11 @@ mod tests {
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let config = FormatConfig::default();
 
-        let first = format_statement(&ast, sql, &config)
+        let first = format_statement(FormatStatementParams::new(&ast, sql, &config))
             .expect("first pass")
             .formatted;
         let reparsed = pgls_query::parse(&first).unwrap().into_root().unwrap();
-        let second = format_statement(&reparsed, &first, &config)
+        let second = format_statement(FormatStatementParams::new(&reparsed, &first, &config))
             .expect("second pass")
             .formatted;
 
@@ -452,7 +645,12 @@ mod tests {
         let sql = "SELECT 1 FROM s.t -- trailing";
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
 
-        let result = format_statement(&ast, sql, &FormatConfig::default()).expect("formatted");
+        let result = format_statement(FormatStatementParams::new(
+            &ast,
+            sql,
+            &FormatConfig::default(),
+        ))
+        .expect("formatted");
 
         assert!(result.formatted.contains("-- trailing"));
     }
@@ -462,7 +660,12 @@ mod tests {
         let sql = "CREATE TABLE s.t (\n\tid uuid,\n\tkind text,\n\tmigration jsonb\n--\t\"createdAt\" timestamp,\n--\t\"updatedAt\" timestamp\n)";
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
 
-        let result = format_statement(&ast, sql, &FormatConfig::default()).expect("formatted");
+        let result = format_statement(FormatStatementParams::new(
+            &ast,
+            sql,
+            &FormatConfig::default(),
+        ))
+        .expect("formatted");
 
         assert!(result.formatted.contains("\"createdAt\" timestamp"));
         assert!(!result.formatted.contains("migration jsonb --"));
@@ -474,11 +677,11 @@ mod tests {
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let config = FormatConfig::default();
 
-        let first = format_statement(&ast, sql, &config)
+        let first = format_statement(FormatStatementParams::new(&ast, sql, &config))
             .expect("first pass")
             .formatted;
         let reparsed = pgls_query::parse(&first).unwrap().into_root().unwrap();
-        let second = format_statement(&reparsed, &first, &config)
+        let second = format_statement(FormatStatementParams::new(&reparsed, &first, &config))
             .expect("second pass")
             .formatted;
 
@@ -492,7 +695,12 @@ mod tests {
             "UPDATE s.t SET\n-- the reason is deducted from the WHERE below\na = 1 WHERE b = 2";
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
 
-        let result = format_statement(&ast, sql, &FormatConfig::default()).expect("formatted");
+        let result = format_statement(FormatStatementParams::new(
+            &ast,
+            sql,
+            &FormatConfig::default(),
+        ))
+        .expect("formatted");
 
         assert!(
             result
@@ -508,11 +716,11 @@ mod tests {
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let config = FormatConfig::default();
 
-        let first = format_statement(&ast, sql, &config)
+        let first = format_statement(FormatStatementParams::new(&ast, sql, &config))
             .expect("first pass")
             .formatted;
         let reparsed = pgls_query::parse(&first).unwrap().into_root().unwrap();
-        let second = format_statement(&reparsed, &first, &config)
+        let second = format_statement(FormatStatementParams::new(&reparsed, &first, &config))
             .expect("second pass")
             .formatted;
 
@@ -524,7 +732,12 @@ mod tests {
         let sql = "SELECT bool_or(a <> b) -- has_decimal\nOVER (PARTITION BY c) FROM s.t";
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
 
-        let result = format_statement(&ast, sql, &FormatConfig::default()).expect("formatted");
+        let result = format_statement(FormatStatementParams::new(
+            &ast,
+            sql,
+            &FormatConfig::default(),
+        ))
+        .expect("formatted");
 
         assert!(result.formatted.contains("-- has_decimal"));
     }
@@ -535,11 +748,11 @@ mod tests {
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let config = FormatConfig::default();
 
-        let first = format_statement(&ast, sql, &config)
+        let first = format_statement(FormatStatementParams::new(&ast, sql, &config))
             .expect("first pass")
             .formatted;
         let reparsed = pgls_query::parse(&first).unwrap().into_root().unwrap();
-        let second = format_statement(&reparsed, &first, &config)
+        let second = format_statement(FormatStatementParams::new(&reparsed, &first, &config))
             .expect("second pass")
             .formatted;
 
@@ -552,7 +765,12 @@ mod tests {
             "INSERT INTO s.u\n-- how this table is fed\nWITH c AS (SELECT 1 AS a)\nSELECT a FROM c";
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
 
-        let result = format_statement(&ast, sql, &FormatConfig::default()).expect("formatted");
+        let result = format_statement(FormatStatementParams::new(
+            &ast,
+            sql,
+            &FormatConfig::default(),
+        ))
+        .expect("formatted");
 
         assert!(result.formatted.contains("-- how this table is fed"));
     }
@@ -564,11 +782,11 @@ mod tests {
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let config = FormatConfig::default();
 
-        let first = format_statement(&ast, sql, &config)
+        let first = format_statement(FormatStatementParams::new(&ast, sql, &config))
             .expect("first pass")
             .formatted;
         let reparsed = pgls_query::parse(&first).unwrap().into_root().unwrap();
-        let second = format_statement(&reparsed, &first, &config)
+        let second = format_statement(FormatStatementParams::new(&reparsed, &first, &config))
             .expect("second pass")
             .formatted;
 
@@ -583,11 +801,11 @@ mod tests {
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let config = FormatConfig::default();
 
-        let first = format_statement(&ast, sql, &config)
+        let first = format_statement(FormatStatementParams::new(&ast, sql, &config))
             .expect("first pass")
             .formatted;
         let reparsed = pgls_query::parse(&first).unwrap().into_root().unwrap();
-        let second = format_statement(&reparsed, &first, &config)
+        let second = format_statement(FormatStatementParams::new(&reparsed, &first, &config))
             .expect("second pass")
             .formatted;
 
@@ -604,11 +822,11 @@ mod tests {
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let config = FormatConfig::default();
 
-        let first = format_statement(&ast, sql, &config)
+        let first = format_statement(FormatStatementParams::new(&ast, sql, &config))
             .expect("first pass")
             .formatted;
         let reparsed = pgls_query::parse(&first).unwrap().into_root().unwrap();
-        let second = format_statement(&reparsed, &first, &config)
+        let second = format_statement(FormatStatementParams::new(&reparsed, &first, &config))
             .expect("second pass")
             .formatted;
 
@@ -631,11 +849,11 @@ mod tests {
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let config = FormatConfig::default();
 
-        let first = format_statement(&ast, sql, &config)
+        let first = format_statement(FormatStatementParams::new(&ast, sql, &config))
             .expect("first pass")
             .formatted;
         let reparsed = pgls_query::parse(&first).unwrap().into_root().unwrap();
-        let second = format_statement(&reparsed, &first, &config)
+        let second = format_statement(FormatStatementParams::new(&reparsed, &first, &config))
             .expect("second pass")
             .formatted;
 
@@ -679,11 +897,11 @@ WHERE
         let config = FormatConfig::default();
 
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
-        let first = format_statement(&ast, sql, &config)
+        let first = format_statement(FormatStatementParams::new(&ast, sql, &config))
             .expect("first pass")
             .formatted;
         let reparsed = pgls_query::parse(&first).unwrap().into_root().unwrap();
-        let second = format_statement(&reparsed, &first, &config)
+        let second = format_statement(FormatStatementParams::new(&reparsed, &first, &config))
             .expect("second pass")
             .formatted;
 
@@ -709,7 +927,7 @@ WHERE
             line_width: 80,
             ..FormatConfig::default()
         };
-        let result = format_statement(&ast, sql, &config).unwrap();
+        let result = format_statement(FormatStatementParams::new(&ast, sql, &config)).unwrap();
 
         assert_eq!(
             result.formatted,
@@ -745,7 +963,7 @@ WHERE
             comma_style: CommaStyle::Leading,
             ..FormatConfig::default()
         };
-        let result = format_statement(&ast, sql, &config).unwrap();
+        let result = format_statement(FormatStatementParams::new(&ast, sql, &config)).unwrap();
 
         assert_eq!(
             result.formatted,
@@ -780,7 +998,7 @@ WHERE
             layout: Layout::Expanded,
             ..FormatConfig::default()
         };
-        let result = format_statement(&ast, sql, &config).unwrap();
+        let result = format_statement(FormatStatementParams::new(&ast, sql, &config)).unwrap();
 
         assert!(
             result
@@ -815,11 +1033,11 @@ WHERE
             ..Default::default()
         };
 
-        let first = format_statement(&ast, sql, &config)
+        let first = format_statement(FormatStatementParams::new(&ast, sql, &config))
             .expect("first pass")
             .formatted;
         let reparsed = pgls_query::parse(&first).unwrap().into_root().unwrap();
-        let second = format_statement(&reparsed, &first, &config)
+        let second = format_statement(FormatStatementParams::new(&reparsed, &first, &config))
             .expect("second pass")
             .formatted;
 
@@ -842,11 +1060,11 @@ WHERE
             ..Default::default()
         };
 
-        let first = format_statement(&ast, sql, &config)
+        let first = format_statement(FormatStatementParams::new(&ast, sql, &config))
             .expect("first pass")
             .formatted;
         let reparsed = pgls_query::parse(&first).unwrap().into_root().unwrap();
-        let second = format_statement(&reparsed, &first, &config)
+        let second = format_statement(FormatStatementParams::new(&reparsed, &first, &config))
             .expect("second pass")
             .formatted;
 
@@ -867,7 +1085,7 @@ WHERE
             ..Default::default()
         };
 
-        let formatted = format_statement(&ast, sql, &config)
+        let formatted = format_statement(FormatStatementParams::new(&ast, sql, &config))
             .expect("formatted")
             .formatted;
 

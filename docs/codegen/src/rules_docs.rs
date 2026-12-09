@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use convert_case::{Case, Casing};
 use pgls_analyse::{AnalysisFilter, AppliesTo, FixKind, RuleFilter, RuleMetadata};
 use pgls_analyser::{AnalysableStatement, Analyser, AnalyserConfig, LinterOptions};
@@ -14,6 +14,7 @@ use std::{
     path::Path,
     slice,
     str::{self, FromStr},
+    sync::Arc,
 };
 
 /// Generates the documentation page for each lint rule.
@@ -32,9 +33,18 @@ pub fn generate_rules_docs(docs_dir: &Path) -> anyhow::Result<()> {
 
     let crate::utils::LintRulesVisitor { groups } = visitor;
 
+    // The examples of typecheck rules run against the catalog of a fresh database on the latest
+    // Postgres version with regression fixtures.
+    let version = pgls_postgres_regress::versions()
+        .pop()
+        .context("regression fixtures for at least one version")?;
+    let snapshot: pgls_catalog::Snapshot =
+        serde_json::from_str(&version.catalog_json()).context("parse the built-in catalog")?;
+    let catalog = Arc::new(pgls_catalog::CatalogBase::new(Arc::new(snapshot)));
+
     for (group, rules) in groups {
         for (rule, metadata) in rules {
-            let content = generate_rule_doc(group, rule, metadata)?;
+            let content = generate_rule_doc(group, rule, metadata, &catalog)?;
             let dashed_rule = rule.to_case(Case::Kebab);
             fs::write(rules_dir.join(format!("{dashed_rule}.md")), content)?;
         }
@@ -47,6 +57,7 @@ fn generate_rule_doc(
     group: &'static str,
     rule: &'static str,
     meta: RuleMetadata,
+    catalog: &Arc<pgls_catalog::CatalogBase>,
 ) -> Result<String> {
     let mut content = Vec::new();
 
@@ -116,7 +127,7 @@ fn generate_rule_doc(
         writeln!(content)?;
     }
 
-    write_documentation(group, rule, meta.docs, &mut content)?;
+    write_documentation(group, rule, meta.docs, catalog, &mut content)?;
 
     write_how_to_configure(rule, &mut content)?;
 
@@ -187,6 +198,7 @@ fn write_documentation(
     group: &'static str,
     rule: &'static str,
     docs: &'static str,
+    catalog: &Arc<pgls_catalog::CatalogBase>,
     content: &mut Vec<u8>,
 ) -> Result<()> {
     writeln!(content, "## Description")?;
@@ -226,7 +238,7 @@ fn write_documentation(
                         writeln!(content, "```sh")?;
                     }
 
-                    print_diagnostics(group, rule, &test, &block, content)?;
+                    print_diagnostics(group, rule, &test, &block, catalog, content)?;
 
                     if test.expect_diagnostic {
                         writeln!(content, "```")?;
@@ -456,19 +468,21 @@ impl FromStr for CodeBlockTest {
 /// * `rule`: The rule name.
 /// * `test`: The code block test.
 /// * `code`: The code block content.
+/// * `catalog`: The catalog that the examples of typecheck rules run against.
 /// * `content`: The buffer to write the documentation to.
 fn print_diagnostics(
     group: &'static str,
     rule: &'static str,
     test: &CodeBlockTest,
     code: &str,
+    catalog: &Arc<pgls_catalog::CatalogBase>,
     content: &mut Vec<u8>,
 ) -> Result<()> {
     let file_path = format!("code-block.{}", test.tag);
 
     let mut write_diagnostic = |_: &str, diag: pgls_diagnostics::Error| -> Result<()> {
         let printer = PrintDiagnostic::simple(&diag);
-        writeln!(content, "{}", StdDisplay(printer)).unwrap();
+        writeln!(content, "{}", StdDisplay(printer))?;
 
         Ok(())
     };
@@ -511,20 +525,22 @@ fn print_diagnostics(
     // Typecheck rules need a database. Examples run against the built-in catalog of a fresh
     // database on the latest supported Postgres, and create everything else themselves.
     let is_typecheck = group == pgls_analyser::TYPECHECK_GROUP;
-    let diagnostics = analyser.run(pgls_analyser::AnalyserParams {
-        stmts,
-        catalog_base: is_typecheck.then(builtin_catalog),
-        search_path: vec!["public".into()],
-        typecheck: is_typecheck,
-        ..Default::default()
-    });
+    let diagnostics = analyser
+        .analyse(pgls_analyser::AnalyserParams {
+            stmts,
+            catalog_base: is_typecheck.then(|| Arc::clone(catalog)),
+            search_path: vec!["public".into()],
+            typecheck: is_typecheck,
+            ..Default::default()
+        })
+        .diagnostics;
     for rule_diag in diagnostics {
         let diag = pgls_diagnostics::serde::Diagnostic::new(rule_diag);
 
-        let category = diag.category().expect("linter diagnostic has no code");
-        let severity = settings
-            .get_severity_from_rule_code(category)
-            .expect("If you see this error, it means you need to run cargo codegen-configuration");
+        let category = diag.category().context("linter diagnostic has no code")?;
+        let severity = settings.get_severity_from_rule_code(category).context(
+            "If you see this error, it means you need to run cargo codegen-configuration",
+        )?;
 
         let error = diag
             .with_severity(severity)
@@ -535,22 +551,4 @@ fn print_diagnostics(
     }
 
     Ok(())
-}
-
-/// The catalog of a fresh database on the latest Postgres version with regression fixtures.
-fn builtin_catalog() -> std::sync::Arc<pgls_catalog::CatalogBase> {
-    static CATALOG: std::sync::OnceLock<std::sync::Arc<pgls_catalog::CatalogBase>> =
-        std::sync::OnceLock::new();
-    CATALOG
-        .get_or_init(|| {
-            let version = pgls_postgres_regress::versions()
-                .pop()
-                .expect("regression fixtures for at least one version");
-            let snapshot: pgls_catalog::Snapshot =
-                serde_json::from_str(&version.catalog_json()).expect("parse the built-in catalog");
-            std::sync::Arc::new(pgls_catalog::CatalogBase::new(std::sync::Arc::new(
-                snapshot,
-            )))
-        })
-        .clone()
 }

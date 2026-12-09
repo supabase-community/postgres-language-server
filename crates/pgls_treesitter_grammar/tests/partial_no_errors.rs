@@ -1,3 +1,10 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
+)]
+
 use std::sync::LazyLock;
 
 use pgls_lexer::{SyntaxKind, lex};
@@ -60,6 +67,7 @@ static PG_REGRESSION_FILES: LazyLock<Vec<&'static str>> = std::sync::LazyLock::n
         include_str!("../tests/partial-sqls/create_table.sql"),
         include_str!("../tests/partial-sqls/alter_table.sql"),
         include_str!("../tests/partial-sqls/expressions.sql"),
+        include_str!("../tests/partial-sqls/call.sql"),
     ]
 });
 

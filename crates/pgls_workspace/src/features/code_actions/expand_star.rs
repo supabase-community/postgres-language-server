@@ -1,12 +1,15 @@
 //! The refactor that replaces a `*` in a select list with the columns it expands to.
 
-use pgls_analyse::{ActionCategory, Applicability, RefactorKind};
-use pgls_catalog::{NamePosition, quote_identifier};
+use pgls_analyse::Applicability;
+use pgls_line_index::Lines;
 use pgls_query::protobuf::{KeywordKind, ScanToken, Token};
 use pgls_resolve::{Reference, StarColumn};
 use pgls_text_size::TextSize;
+use pgls_tokenizer::NamePosition;
 
-use crate::features::code_actions::{CodeAction, CodeActionKind, EditAction, TextEdit};
+use crate::features::code_actions::{
+    ActionCategory, CodeAction, CodeActionKind, EditAction, RangeEdit, RefactorKind,
+};
 
 /// The action that replaces the `*` or `t.*` of `reference` with its columns. `content` is the
 /// text of the file, and the statement of the reference starts at `stmt_start`. `None` if a
@@ -36,7 +39,7 @@ pub(crate) fn expand_star_action(
             rule: None,
             category: ActionCategory::Refactor(RefactorKind::Rewrite),
             applicability: Applicability::Always,
-            edits: vec![TextEdit { range, new_text }],
+            edits: vec![RangeEdit { range, new_text }],
         }),
         disabled_reason: None,
     })
@@ -47,12 +50,9 @@ pub(crate) fn expand_star_action(
 /// and strings, `count(*)`, and multiplications don't count. If the line doesn't scan, like
 /// a line inside a multi-line string, any `*` on it counts.
 pub(crate) fn is_at_star(content: &str, position: TextSize) -> bool {
-    let offset = usize::from(position).min(content.len());
-    let line_start = content[..offset].rfind('\n').map_or(0, |i| i + 1);
-    let line_end = content[offset..]
-        .find('\n')
-        .map_or(content.len(), |i| offset + i);
-    is_at_star_in(&content[line_start..line_end], offset - line_start)
+    let line = Lines::new(content).line_at(position);
+    let cursor = position.clamp(line.start(), line.end()) - line.start();
+    is_at_star_in(&content[line], usize::from(cursor))
 }
 
 /// Whether `cursor` is on a `*` of a select list in `text`, a line or a string constant on it.
@@ -68,18 +68,18 @@ fn is_at_star_in(text: &str, cursor: usize) -> bool {
         [as_, string]
             if as_.token() == Token::As
                 && string.token() == Token::Sconst
-                && usize::try_from(string.start).is_ok_and(|start| start < cursor)
-                && usize::try_from(string.end).is_ok_and(|end| cursor < end) =>
+                && string.range().is_some_and(|range| {
+                    usize::from(range.start()) < cursor && cursor < usize::from(range.end())
+                }) =>
         {
             Some(string)
         }
         _ => None,
     }) {
-        let (Ok(start), Ok(end)) = (usize::try_from(string.start), usize::try_from(string.end))
-        else {
+        let (Some(range), Some(constant)) = (string.range(), string.text(text)) else {
             return true;
         };
-        let constant = &text[start..end];
+        let start = usize::from(range.start());
         let quote = if constant.starts_with('\'') {
             1
         } else if let Some(after_dollar) = constant.strip_prefix('$') {
@@ -125,9 +125,9 @@ fn is_at_star_in(text: &str, cursor: usize) -> bool {
             });
         let start = tokens
             .get(before.len())
-            .and_then(|first| usize::try_from(first.start).ok())
-            .unwrap_or(usize::MAX);
-        let end = usize::try_from(star.end).unwrap_or(0);
+            .and_then(|first| first.range())
+            .map_or(usize::MAX, |range| range.start().into());
+        let end = star.range().map_or(0, |range| range.end().into());
         star_like && (start..=end).contains(&cursor)
     })
 }
@@ -157,7 +157,7 @@ fn column_list(columns: &[StarColumn]) -> Option<String> {
                         } else {
                             NamePosition::ColLabel
                         };
-                        quote_identifier(name, position)
+                        position.quote(name)
                     })
                     .collect::<Vec<_>>()
                     .join("."),
@@ -187,6 +187,8 @@ mod tests {
         assert!(at("select public.us|ers.* from users"));
         assert!(at("insert into t values (1) returning |*"));
         assert!(at("  |*\n"));
+        // A lone `\r` ends the line before, as in the LSP.
+        assert!(at("select 1;\r  |*\r"));
         assert!(!at("select * |from users"));
         assert!(!at("select count(|*) from users"));
         assert!(!at("select a |* b from t"));

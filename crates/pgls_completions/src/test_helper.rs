@@ -1,5 +1,5 @@
 use insta::assert_snapshot;
-use pgls_catalog::Snapshot;
+use pgls_catalog::{Catalog, Schema, Snapshot};
 use pgls_test_utils::QueryWithCursorPosition;
 use pgls_text_size::TextRange;
 use regex::Regex;
@@ -37,7 +37,7 @@ pub(crate) async fn get_test_deps(
 
 /// Careful: This will connect against the passed database.
 /// Use this only to debug issues. Do not commit to version control.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "for debugging; no committed test calls it")]
 pub(crate) async fn test_against_connection_string(
     conn_str: &str,
     input: QueryWithCursorPosition,
@@ -70,8 +70,11 @@ pub(crate) fn get_test_params<'a>(
     CompletionParams {
         position: (position as u32).into(),
         schema: snapshot,
+        catalog: None,
+        search_path: &[],
         tree,
         text,
+        function: None,
     }
 }
 
@@ -79,10 +82,12 @@ pub(crate) fn get_test_params<'a>(
 pub(crate) enum CompletionAssertion {
     Label(String),
     LabelAndKind(String, CompletionItemKind),
-    #[allow(unused)]
+    #[allow(
+        dead_code,
+        reason = "an assertion of the test API that no test uses yet"
+    )]
     LabelAndDesc(String, String),
     LabelNotExists(String),
-    #[allow(unused)]
     KindNotExists(CompletionItemKind),
     CompletionTextAndRange(String, TextRange),
 }
@@ -167,7 +172,12 @@ pub(crate) async fn assert_complete_results(
     pool: &PgPool,
 ) {
     let (tree, cache) = get_test_deps(setup, query.into(), pool).await;
-    let params = get_test_params(&tree, &cache, query.into());
+    let catalog = Catalog::from_snapshot(cache.clone());
+    let params = CompletionParams {
+        catalog: Some(&catalog),
+        search_path: &["public".to_owned()],
+        ..get_test_params(&tree, &cache, query.into())
+    };
     let items = complete(params);
 
     let (not_existing, existing): (Vec<CompletionAssertion>, Vec<CompletionAssertion>) =
@@ -203,7 +213,12 @@ pub(crate) async fn assert_complete_results(
 
 pub(crate) async fn assert_no_complete_results(query: &str, setup: Option<&str>, pool: &PgPool) {
     let (tree, cache) = get_test_deps(setup, query.into(), pool).await;
-    let params = get_test_params(&tree, &cache, query.into());
+    let catalog = Catalog::from_snapshot(cache.clone());
+    let params = CompletionParams {
+        catalog: Some(&catalog),
+        search_path: &["public".to_owned()],
+        ..get_test_params(&tree, &cache, query.into())
+    };
     let items = complete(params);
 
     assert_eq!(items.len(), 0)
@@ -211,7 +226,10 @@ pub(crate) async fn assert_no_complete_results(query: &str, setup: Option<&str>,
 
 enum ChunkToType {
     WithCompletions(String),
-    #[allow(unused)]
+    #[allow(
+        dead_code,
+        reason = "only `type_without_completions` builds it, which no test uses yet"
+    )]
     WithoutCompletions(String),
 }
 
@@ -250,7 +268,7 @@ impl TestCompletionsCase {
         self
     }
 
-    #[allow(unused)]
+    #[allow(dead_code, reason = "a step of the test API that no test uses yet")]
     pub(crate) fn type_without_completions(mut self, it: &str) -> Self {
         self.tokens_to_type
             .push(ChunkToType::WithoutCompletions(it.trim().to_string()));
@@ -513,11 +531,15 @@ impl TestCompletionsCase {
 
         let tree = parser.parse(&sql, None).expect("Invalid TS Tree!");
 
+        let catalog = Catalog::from_snapshot(schema.clone());
         let params = CompletionParams {
             text: sql.clone(),
             position: (pos as u32).into(),
             schema,
+            catalog: Some(&catalog),
+            search_path: &["public".to_owned()],
             tree: &tree,
+            function: None,
         };
 
         let items = complete(params);
@@ -613,9 +635,15 @@ impl<'a> TestCompletionsSuite<'a> {
             writeln!(final_snapshot).unwrap();
         }
 
-        let cache = Snapshot::load(self.pool)
+        let mut cache = Snapshot::load(self.pool)
             .await
             .expect("Problem loading Snapshot");
+        // The built-in objects change with the Postgres major, the snapshots must not.
+        cache.tables.retain(|t| !Schema::is_builtin(&t.schema));
+        cache
+            .columns
+            .retain(|c| !Schema::is_builtin(&c.schema_name));
+        cache.functions.retain(|f| !Schema::is_builtin(&f.schema));
 
         let mut parser = tree_sitter::Parser::new();
         parser

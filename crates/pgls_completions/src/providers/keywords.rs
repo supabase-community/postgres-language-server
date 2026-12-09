@@ -8,7 +8,7 @@ use crate::{
 };
 
 #[derive(Debug, Clone, Copy)]
-pub struct SqlKeyword {
+pub(crate) struct SqlKeyword {
     pub name: &'static str,
     pub require_prefix: bool,
     pub starts_statement: bool,
@@ -34,7 +34,7 @@ impl SqlKeyword {
     }
 }
 
-pub static ALL_KEYWORDS: &[SqlKeyword] = &[
+pub(crate) static ALL_KEYWORDS: &[SqlKeyword] = &[
     SqlKeyword::new("action"),
     SqlKeyword::new("add"),
     SqlKeyword::new("admin"),
@@ -69,13 +69,13 @@ pub static ALL_KEYWORDS: &[SqlKeyword] = &[
     SqlKeyword::new("by"),
     SqlKeyword::new("bytea"),
     SqlKeyword::new("cache"),
+    SqlKeyword::new("call").starts_statement(),
     SqlKeyword::new("called"),
     SqlKeyword::new("cascade"),
     SqlKeyword::new("cascaded"),
     SqlKeyword::new("case"),
     SqlKeyword::new("cast").require_prefix(),
     SqlKeyword::new("char"),
-    SqlKeyword::new("character"),
     SqlKeyword::new("characteristics"),
     SqlKeyword::new("check"),
     SqlKeyword::new("collate"),
@@ -391,7 +391,7 @@ pub static ALL_KEYWORDS: &[SqlKeyword] = &[
     SqlKeyword::new("zone"),
 ];
 
-pub fn complete_keywords<'a>(
+pub(crate) fn complete_keywords<'a>(
     ctx: &TreesitterContext<'a>,
     builder: &mut CompletionBuilder<'a>,
     use_upper_case: bool,
@@ -405,7 +405,11 @@ pub fn complete_keywords<'a>(
     }
 
     let keywords_to_try = ALL_KEYWORDS.iter().filter(|kw| {
-        ctx.tree.root_node().has_error() || ctx.possible_keywords_at_position.contains(&kw.name)
+        ctx.tree.root_node().has_error()
+            || ctx
+                .possible_keywords_at_position
+                .iter()
+                .any(|possible| possible == kw.name)
     });
 
     for kw in keywords_to_try {
@@ -539,6 +543,10 @@ mod tests {
             vec![
                 CompletionAssertion::LabelAndKind(
                     "alter".into(),
+                    crate::CompletionItemKind::Keyword,
+                ),
+                CompletionAssertion::LabelAndKind(
+                    "call".into(),
                     crate::CompletionItemKind::Keyword,
                 ),
                 CompletionAssertion::LabelAndKind(
@@ -1297,7 +1305,7 @@ mod tests {
             ),
             (
                 "create table t (id int) {}",
-                &["default", "inherits", "partition", "with"],
+                &["inherits", "partition", "with"],
             ),
             ("alter table t alter column a {}", &["drop", "set", "type"]),
             (
@@ -1310,6 +1318,24 @@ mod tests {
         for (sql, expected) in cases {
             let query = sql.replace("{}", &cursor.to_string());
             assert_eq!(keywords_at(&query, &pool).await, expected, "{sql}");
+        }
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn completes_merge_when_clause(pool: PgPool) {
+        let cursor = QueryWithCursorPosition::cursor_marker();
+        let merge = "merge into t using s on t.a = s.a";
+
+        let cases: &[(&str, &[&str])] = &[
+            ("when matched {}", &["and", "then"]),
+            ("when not matched {}", &["and", "by", "then"]),
+            ("when not matched by source {}", &["and", "then"]),
+            ("when not matched by target {}", &["and", "then"]),
+        ];
+
+        for (clause, expected) in cases {
+            let query = format!("{merge} {}", clause.replace("{}", &cursor.to_string()));
+            assert_eq!(keywords_at(&query, &pool).await, *expected, "{clause}");
         }
     }
 

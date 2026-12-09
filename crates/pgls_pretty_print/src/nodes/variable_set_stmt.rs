@@ -11,34 +11,16 @@ fn emit_set_arg(e: &mut EventEmitter, node: &Node) {
         // In SET statements, simple identifiers like schema names are stored as string constants
         // but should be emitted without quotes. A value that an unquoted word cannot spell keeps
         // its quotes: unquoted, `SET datestyle = German` would set `german`.
-        let val = &s.sval;
-        if !needs_quoting(val) {
-            e.group_start();
-            e.token(TokenKind::IDENT(val.clone()));
-            e.group_end();
-            return;
-        }
+        e.group_start();
+        emit_word_or_string(e, &s.sval);
+        e.group_end();
+        return;
     }
 
-    // For all other cases (numbers, actual string literals with special chars, etc.),
-    // use the normal emission
-    emit_node(e, node);
-}
-
-/// Emit a dot-separated variable name, quoting parts that need it
-fn emit_variable_name(e: &mut EventEmitter, name: &str) {
-    let parts: Vec<&str> = name.split('.').collect();
-    for (i, part) in parts.iter().enumerate() {
-        if i > 0 {
-            e.token(TokenKind::DOT);
-        }
-        if !needs_quoting(part) {
-            e.token(TokenKind::IDENT(part.to_string()));
-        } else {
-            // Quote the identifier
-            e.token(TokenKind::IDENT(format!("\"{part}\"")));
-        }
-    }
+    // For all other cases (numbers, typed constants, etc.),
+    // use the normal emission. The value is a constant, so an interval is `interval '1' hour`.
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L1848
+    super::emit_constant(e, node);
 }
 
 pub(super) fn emit_variable_set_stmt(e: &mut EventEmitter, n: &VariableSetStmt) {
@@ -81,10 +63,15 @@ fn emit_variable_set_stmt_inner(e: &mut EventEmitter, n: &VariableSetStmt) {
 
     e.space();
 
+    // `SET TIME ZONE` takes a single value and no keyword such as `zone`, so it is only kept where
+    // it was written. The grammar sets `jumble_args` for that spelling, not for `SET timezone = ...`.
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L1709
+    let time_zone = n.jumble_args && n.name.eq_ignore_ascii_case("timezone");
+
     if n.kind == 1 {
         // Handle special PostgreSQL SET variants
         match n.name.to_lowercase().as_str() {
-            "timezone" => {
+            "timezone" if time_zone => {
                 e.token(TokenKind::TIME_KW);
                 e.space();
                 e.token(TokenKind::ZONE_KW);
@@ -138,10 +125,7 @@ fn emit_variable_set_stmt_inner(e: &mut EventEmitter, n: &VariableSetStmt) {
                     | "search_path"
             );
 
-            let no_connector = matches!(
-                n.name.to_lowercase().as_str(),
-                "session_authorization" | "timezone"
-            );
+            let no_connector = time_zone || n.name.eq_ignore_ascii_case("session_authorization");
 
             e.space();
             if !no_connector {
@@ -223,8 +207,8 @@ fn emit_variable_set_stmt_inner(e: &mut EventEmitter, n: &VariableSetStmt) {
             emit_keyword(e, "snapshot");
             e.space();
             // The snapshot id is in args as a string
-            if !n.args.is_empty() {
-                emit_node(e, &n.args[0]);
+            if let Some(first) = n.args.first() {
+                emit_node(e, first);
             }
         } else {
             // SET TRANSACTION

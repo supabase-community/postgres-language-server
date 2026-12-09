@@ -1,10 +1,9 @@
-use crate::utils::{alter_table_cmds, altered_relation, cmd_def, column_constraints};
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext};
 use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
-use pgls_query::protobuf::{AlterTableCmd, AlterTableType, ColumnDef, ConstrType};
-use pgls_query_ext::utils::string_value;
+use pgls_query::protobuf::Constraint;
+use pgls_query::protobuf::{AlterTableCmd, AlterTableType, ColumnDef, ConstrType, Node};
 
 declare_lint_rule! {
     /// Adding a new column that is NOT NULL and has no default value to an existing table effectively makes it required.
@@ -36,17 +35,21 @@ impl LinterRule for AddingRequiredField {
 
     fn run(ctx: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic> {
         // No other transaction has written to a table created earlier in the transaction.
-        if altered_relation(ctx.stmt()).is_some_and(|relation| ctx.is_new_relation(relation)) {
+        if ctx
+            .stmt()
+            .altered_relation()
+            .is_some_and(|relation| ctx.is_new_relation(relation))
+        {
             return vec![];
         }
-        let commands: Vec<&AlterTableCmd> = alter_table_cmds(ctx.stmt()).collect();
+        let commands: Vec<&AlterTableCmd> = ctx.stmt().alter_table_commands().collect();
 
         // Columns made NOT NULL by `ADD CONSTRAINT ... NOT NULL column` (Postgres 18) in the
         // same statement.
         let not_null_columns: Vec<&str> = commands
             .iter()
             .filter(|command| command.subtype() == AlterTableType::AtAddConstraint)
-            .filter_map(|command| match cmd_def(command)? {
+            .filter_map(|command| match command.definition()? {
                 pgls_query::NodeEnum::Constraint(constraint)
                     if constraint.contype() == ConstrType::ConstrNotnull =>
                 {
@@ -55,13 +58,13 @@ impl LinterRule for AddingRequiredField {
                 _ => None,
             })
             .flat_map(|constraint| &constraint.keys)
-            .filter_map(string_value)
+            .filter_map(Node::string_value)
             .collect();
 
         commands
             .iter()
             .filter(|command| command.subtype() == AlterTableType::AtAddColumn)
-            .filter_map(|command| match cmd_def(command)? {
+            .filter_map(|command| match command.definition()? {
                 pgls_query::NodeEnum::ColumnDef(column) => Some(column),
                 _ => None,
             })
@@ -86,7 +89,7 @@ impl LinterRule for AddingRequiredField {
 /// Whether a new column is NOT NULL and gets no value from Postgres: no default, not generated,
 /// not an identity column, and not `serial`.
 fn is_required(column: &ColumnDef, not_null_columns: &[&str]) -> bool {
-    let constraint_types: Vec<ConstrType> = column_constraints(column)
+    let constraint_types: Vec<ConstrType> = Constraint::in_list(&column.constraints)
         .map(|constraint| constraint.contype())
         .collect();
     let is_not_null = constraint_types.contains(&ConstrType::ConstrNotnull)

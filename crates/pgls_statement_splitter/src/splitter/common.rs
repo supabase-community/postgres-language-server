@@ -1,40 +1,33 @@
-use std::error::Error;
-
 use super::TRIVIA_TOKENS;
 use pgls_lexer::SyntaxKind;
 
 use super::{
     Splitter,
-    data::at_statement_start,
     ddl::{alter, create},
-    dml::{cte, delete, explain, insert, select, update},
-    is_col_id,
+    dml::{cte, explain, query},
 };
 
 #[derive(Debug)]
-pub struct ReachedEOFException;
-
-impl std::fmt::Display for ReachedEOFException {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ReachedEOFException")
-    }
-}
-
-impl Error for ReachedEOFException {}
+pub(crate) struct ReachedEOFException;
 
 pub(crate) type SplitterResult = std::result::Result<(), ReachedEOFException>;
 
-pub fn source(p: &mut Splitter) -> SplitterResult {
+pub(crate) fn source(p: &mut Splitter) -> SplitterResult {
     loop {
-        match p.current() {
+        match p.kind(p.current_pos) {
             SyntaxKind::EOF => {
                 break;
+            }
+            SyntaxKind::META_COMMAND | SyntaxKind::COPY_DATA => {
+                p.skip_psql_input();
             }
             kind if TRIVIA_TOKENS.contains(&kind) || kind == SyntaxKind::LINE_ENDING => {
                 p.advance()?;
             }
-            SyntaxKind::BACKSLASH => {
-                plpgsql_command(p)?;
+            // An empty statement, e.g. the second `;` of `select 1;;`, which Postgres discards.
+            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L1116
+            SyntaxKind::SEMICOLON => {
+                p.advance()?;
             }
             _ => {
                 statement(p)?;
@@ -53,14 +46,14 @@ pub(crate) fn statement(p: &mut Splitter) -> SplitterResult {
     // We might want to handle other kinds of errors differently in the future.
     let _ = match p.current() {
         SyntaxKind::WITH_KW => cte(p),
-        SyntaxKind::SELECT_KW => select(p),
-        SyntaxKind::INSERT_KW => insert(p),
-        SyntaxKind::UPDATE_KW => update(p),
-        SyntaxKind::DELETE_KW => delete(p),
+        SyntaxKind::SELECT_KW
+        | SyntaxKind::INSERT_KW
+        | SyntaxKind::UPDATE_KW
+        | SyntaxKind::DELETE_KW => query(p),
         SyntaxKind::CREATE_KW => create(p),
         SyntaxKind::ALTER_KW => alter(p),
         SyntaxKind::EXPLAIN_KW => explain(p),
-        _ => unknown(p, &[]),
+        kind => p.unknown(kind),
     };
 
     p.close_stmt();
@@ -68,394 +61,281 @@ pub(crate) fn statement(p: &mut Splitter) -> SplitterResult {
     Ok(())
 }
 
-/// Skips a `BEGIN ... END` block, e.g. the `BEGIN ATOMIC` body of a function.
-///
-/// `CASE` also ends with `END`, so it opens a level just like `BEGIN`, which is how psql finds
-/// the end of the statement:
-/// https://github.com/postgres/postgres/blob/REL_18_6/src/fe_utils/psqlscan.l#L1080
-///
-/// The statements of a `BEGIN ATOMIC` body hold no blocks, so a `begin` there is a column name,
-/// as `begin` is an unreserved keyword.
-///
-/// The depth is a counter, so nesting costs neither stack nor memory, and every iteration moves
-/// by one token.
-pub(crate) fn begin_end(p: &mut Splitter) -> SplitterResult {
-    let atomic = p.look_ahead(true) == SyntaxKind::ATOMIC_KW;
-    p.expect(SyntaxKind::BEGIN_KW)?;
+impl Splitter<'_> {
+    /// The keywords that open and close the blocks that [`Splitter::block`] skips. Like the
+    /// statement keywords, Postgres reads them as names in places, e.g. `end` as a column label
+    /// without `AS`.
+    #[cfg(feature = "testing")]
+    pub(crate) const BLOCK_KEYWORDS: [SyntaxKind; 3] = [
+        SyntaxKind::BEGIN_KW,
+        SyntaxKind::CASE_KW,
+        SyntaxKind::END_KW,
+    ];
 
-    let mut depth: usize = 1;
+    /// Skips the `BEGIN ATOMIC ... END` body of a function, or a `CASE ... END` expression,
+    /// including the `CASE` expressions nested in it.
+    ///
+    /// `CASE` also ends with `END`, so it opens a level just like `BEGIN`, which is how psql finds
+    /// the end of the statement:
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/fe_utils/psqlscan.l#L1080
+    ///
+    /// A statement of a `BEGIN ATOMIC` body can be a function with a body of its own, which opens
+    /// another level. An expression holds no body, so the `CASE`s are the innermost levels, and a
+    /// `begin` in one is a column name, as `begin` is an unreserved keyword. Each statement of a
+    /// body ends with a `;`, so outside a `CASE` its `END` follows a `;` or `ATOMIC`: after
+    /// anything else, `end` is a column label without `AS`, e.g. `SELECT t end;`.
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8859
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8874
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17259
+    ///
+    /// The depths are counters, so nesting costs neither stack nor memory, and every iteration
+    /// moves by one token.
+    fn block(&mut self) -> SplitterResult {
+        let atomic = self.current() == SyntaxKind::BEGIN_KW;
+        self.advance()?;
 
-    loop {
-        match p.current() {
-            SyntaxKind::BEGIN_KW if !atomic && !at_label(p) => {
-                p.advance()?;
-                depth += 1;
-            }
-            SyntaxKind::CASE_KW if !at_label(p) => {
-                p.advance()?;
-                depth += 1;
-            }
-            SyntaxKind::END_KW if !at_label(p) => {
-                p.advance()?;
-                // `END CASE` closes a PL/pgSQL `CASE` statement, the `CASE` does not open
-                // another level.
-                p.eat(SyntaxKind::CASE_KW)?;
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            _ => {
-                p.advance()?;
-            }
-        }
-    }
+        let (mut atomic_depth, mut case_depth): (usize, usize) =
+            if atomic { (1, 0) } else { (0, 1) };
 
-    Ok(())
-}
-
-/// Whether the current keyword is a column label rather than a keyword: Postgres accepts any
-/// keyword, even a reserved one like `end` or `case`, after `AS` and after a `.`, e.g.
-/// `SELECT t.end AS case FROM t`.
-///
-/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17655
-fn at_label(p: &Splitter) -> bool {
-    matches!(p.look_back(true), Some(SyntaxKind::AS_KW | SyntaxKind::DOT))
-}
-
-pub(crate) fn parenthesis(p: &mut Splitter) -> SplitterResult {
-    // Without the `(`, e.g. in half-written SQL, there's no `)` to look for: the next one could
-    // be statements away.
-    if p.current() != SyntaxKind::L_PAREN {
-        return p.expect(SyntaxKind::L_PAREN);
-    }
-    p.advance()?;
-
-    let mut depth = 1;
-
-    loop {
-        match p.current() {
-            SyntaxKind::L_PAREN => {
-                p.advance()?;
-                depth += 1;
-            }
-            SyntaxKind::R_PAREN => {
-                if p.current() == SyntaxKind::R_PAREN {
-                    p.advance()?;
-                }
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            _ => {
-                p.advance()?;
-            }
-        }
-    }
-
-    Ok(())
-}
-
-pub(crate) fn plpgsql_command(p: &mut Splitter) -> SplitterResult {
-    p.expect(SyntaxKind::BACKSLASH)?;
-
-    loop {
-        match p.current() {
-            SyntaxKind::LINE_ENDING => {
-                p.advance()?;
-                break;
-            }
-            _ => {
-                // advance the splitter to the next token without ignoring irrelevant tokens
-                // we would skip a newline with `advance()`
-                p.step()?;
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Skips a `CASE ... END` expression, including the `CASE` expressions nested in it. The depth
-/// is a counter, so nesting costs neither stack nor memory, and every iteration moves by one
-/// token.
-pub(crate) fn case(p: &mut Splitter) -> SplitterResult {
-    p.expect(SyntaxKind::CASE_KW)?;
-
-    let mut depth: usize = 1;
-
-    loop {
-        match p.current() {
-            SyntaxKind::CASE_KW if !at_label(p) => {
-                p.advance()?;
-                depth += 1;
-            }
-            SyntaxKind::END_KW if !at_label(p) => {
-                p.advance()?;
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            _ => {
-                p.advance()?;
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Whether the `WITH` at the current token starts common table expressions, rather than being
-/// part of a clause like `COPY ... WITH (...)`, `DECLARE ... WITH HOLD` or `WITH NO DATA`. A CTE
-/// is `WITH RECURSIVE`, `WITH name (` or `WITH name AS [NOT] MATERIALIZED (`. The end of the text
-/// counts as a match, so a half-written CTE still starts a statement. Looks at most three tokens
-/// ahead.
-///
-/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L13040
-pub(crate) fn at_cte(p: &Splitter) -> bool {
-    match p.nth(1) {
-        SyntaxKind::RECURSIVE_KW | SyntaxKind::EOF => true,
-        name if is_col_id(name) => match p.nth(2) {
-            SyntaxKind::L_PAREN | SyntaxKind::EOF => true,
-            SyntaxKind::AS_KW => matches!(
-                p.nth(3),
-                SyntaxKind::L_PAREN
-                    | SyntaxKind::NOT_KW
-                    | SyntaxKind::MATERIALIZED_KW
-                    | SyntaxKind::EOF
-            ),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-pub(crate) fn unknown(p: &mut Splitter, exclude: &[SyntaxKind]) -> SplitterResult {
-    // Set by CTEs in a statement that takes a query, e.g. `PREPARE p AS WITH ...`: the statement
-    // after the CTEs is that query.
-    let mut cte_query = false;
-    // Set by an `INSERT INTO` in a statement that takes one, e.g. `PREPARE p AS INSERT INTO ...`:
-    // a `SELECT` or `WITH` after it is its query, like in `insert`.
-    let mut insert_query = false;
-
-    loop {
-        match p.current() {
-            SyntaxKind::SEMICOLON => {
-                // A semicolon definitively terminates the current statement.
-                // Move by one raw token so callers cannot mistake the first
-                // keyword of the next statement for a clause of this one.
-                p.step()?;
-                break;
-            }
-            SyntaxKind::LINE_ENDING => {
-                if p.look_back(true).is_some_and(|t| t == SyntaxKind::COMMA) {
-                    p.advance()?;
-                } else {
-                    break;
-                }
-            }
-            SyntaxKind::CASE_KW if !at_label(p) => {
-                case(p)?;
-            }
-            SyntaxKind::BACKSLASH => {
-                // pgsql commands
-                // we want to check if the previous token non-trivia token is a LINE_ENDING
-                // we cannot use the is_trivia() method because that would exclude LINE_ENDINGs
-                // with count > 1
-                if (0..p.current_pos)
-                    .rev()
-                    .find_map(|idx| {
-                        let kind = p.kind(idx);
-                        if !TRIVIA_TOKENS.contains(&kind) {
-                            Some(kind)
-                        } else {
-                            None
-                        }
-                    })
-                    .is_some_and(|t| t == SyntaxKind::LINE_ENDING)
+        loop {
+            match self.current() {
+                SyntaxKind::CASE_KW if self.opens_case() => case_depth += 1,
+                SyntaxKind::BEGIN_KW
+                    if case_depth == 0
+                        && !self.at_label()
+                        && self.look_ahead() == SyntaxKind::ATOMIC_KW =>
                 {
-                    break;
+                    atomic_depth += 1
                 }
-                p.advance()?;
+                SyntaxKind::END_KW
+                    if !self.at_label()
+                        && (case_depth > 0
+                            || matches!(
+                                self.look_back(),
+                                Some(SyntaxKind::SEMICOLON | SyntaxKind::ATOMIC_KW)
+                            )) =>
+                {
+                    self.advance()?;
+                    // A `case` after the `END` of a `CASE` expression is its column label without
+                    // `AS`, e.g. `SELECT CASE WHEN a THEN b END case;`, and does not open another
+                    // level.
+                    if atomic {
+                        self.eat(SyntaxKind::CASE_KW)?;
+                    }
+                    if case_depth > 0 {
+                        case_depth -= 1;
+                    } else {
+                        atomic_depth -= 1;
+                    }
+                    if atomic_depth == 0 && case_depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                _ => {}
             }
-            SyntaxKind::L_PAREN => {
-                parenthesis(p)?;
-            }
-            SyntaxKind::BEGIN_KW => match p.look_ahead(true) {
-                SyntaxKind::SEMICOLON => {
-                    p.advance()?;
+            self.advance()?;
+        }
+
+        Ok(())
+    }
+
+    /// Whether the current keyword is a column label rather than a keyword: Postgres accepts any
+    /// keyword, even a reserved one like `end` or `case`, after `AS` and after a `.`, e.g.
+    /// `SELECT t.end AS case FROM t`.
+    ///
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17655
+    pub(super) fn at_label(&self) -> bool {
+        matches!(self.look_back(), Some(SyntaxKind::AS_KW | SyntaxKind::DOT))
+    }
+
+    /// Whether the current `CASE` opens a `CASE` expression rather than being a column label:
+    /// after `AS` or a `.`, see [`Splitter::at_label`], and without `AS` after an operand, e.g.
+    /// `select x case`, as no expression follows an operand.
+    ///
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17259
+    fn opens_case(&self) -> bool {
+        !self.at_label()
+            && !self
+                .prev_non_trivia(self.current_pos)
+                .is_some_and(|prev| self.ends_operand(prev))
+    }
+
+    /// Whether the `(` at the current token opens a query in parentheses rather than a list of
+    /// names, e.g. the columns of `INSERT INTO t (...)` or the options of `EXPLAIN (...)`:
+    /// `SELECT` and `WITH` are reserved, a `(` can't start a name, and a name `values` isn't
+    /// followed by `(`. Looks at most two tokens ahead.
+    ///
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12827
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11986
+    pub(crate) fn at_parenthesised_query(&self) -> bool {
+        match self.look_ahead() {
+            SyntaxKind::SELECT_KW | SyntaxKind::WITH_KW | SyntaxKind::L_PAREN => true,
+            SyntaxKind::VALUES_KW => self.nth(2) == SyntaxKind::L_PAREN,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn parenthesis(&mut self) -> SplitterResult {
+        // Without the `(`, e.g. in half-written SQL, there's no `)` to look for: the next one
+        // could be statements away.
+        if self.current() != SyntaxKind::L_PAREN {
+            return self.expect(SyntaxKind::L_PAREN);
+        }
+        self.advance()?;
+
+        let mut depth = 1;
+
+        loop {
+            match self.current() {
+                SyntaxKind::L_PAREN => {
+                    self.advance()?;
+                    depth += 1;
                 }
-                SyntaxKind::ATOMIC_KW => {
-                    begin_end(p)?;
-                }
-                SyntaxKind::TRANSACTION_KW
-                | SyntaxKind::WORK_KW
-                | SyntaxKind::ISOLATION_KW
-                | SyntaxKind::READ_KW
-                | SyntaxKind::WRITE_KW
-                | SyntaxKind::ONLY_KW
-                | SyntaxKind::DEFERRABLE_KW
-                | SyntaxKind::NOT_KW => {
-                    p.advance()?;
+                SyntaxKind::R_PAREN => {
+                    self.advance()?;
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
                 }
                 _ => {
-                    begin_end(p)?;
+                    self.advance()?;
                 }
-            },
-            t => match at_statement_start(t, exclude).filter(|_| {
-                !(insert_query && matches!(t, SyntaxKind::WITH_KW | SyntaxKind::SELECT_KW))
-            }) {
-                Some(SyntaxKind::SELECT_KW) => {
-                    let prev = p.look_back(true);
-                    if [
-                        // for policies, with for select
-                        SyntaxKind::FOR_KW,
-                        // for create view / table as
-                        SyntaxKind::AS_KW,
-                        // for create rule
-                        SyntaxKind::ON_KW,
-                        // for create rule
-                        SyntaxKind::ALSO_KW,
-                        // for create rule
-                        SyntaxKind::INSTEAD_KW,
-                        // for UNION
-                        SyntaxKind::UNION_KW,
-                        // for UNION ALL
-                        SyntaxKind::ALL_KW,
-                        // for UNION ... EXCEPT
-                        SyntaxKind::EXCEPT_KW,
-                        // for INTERSECT and UNION DISTINCT
-                        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12935
-                        SyntaxKind::INTERSECT_KW,
-                        SyntaxKind::DISTINCT_KW,
-                        // for grant
-                        SyntaxKind::GRANT_KW,
-                        // for revoke
-                        SyntaxKind::REVOKE_KW,
-                        SyntaxKind::COMMA,
-                        // for BEGIN ATOMIC
-                        SyntaxKind::ATOMIC_KW,
-                    ]
-                    .iter()
-                    .all(|x| Some(x) != prev.as_ref())
-                        && !cte_query
-                    {
-                        break;
-                    }
+            }
+        }
 
-                    cte_query = false;
-                    p.advance()?;
-                }
-                // DELETE is also an unreserved keyword used by hstore's delete() function, and
-                // in `ON COMMIT DELETE ROWS`. A DELETE statement must be followed by FROM, so
-                // neither `delete(` nor `DELETE ROWS` can start one.
-                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L4674
-                Some(SyntaxKind::DELETE_KW)
-                    if matches!(
-                        p.look_ahead(true),
-                        SyntaxKind::L_PAREN | SyntaxKind::ROWS_KW
-                    ) =>
-                {
-                    p.advance()?;
-                }
-                Some(SyntaxKind::INSERT_KW)
-                | Some(SyntaxKind::UPDATE_KW)
-                | Some(SyntaxKind::DELETE_KW) => {
-                    let prev = p.look_back(true);
-                    if [
-                        // for create trigger
-                        SyntaxKind::BEFORE_KW,
-                        SyntaxKind::AFTER_KW,
-                        // for policies, e.g. for insert
-                        SyntaxKind::FOR_KW,
-                        // e.g. on insert or delete
-                        SyntaxKind::OR_KW,
-                        // e.g. INSTEAD OF INSERT
-                        SyntaxKind::OF_KW,
-                        // for create rule
-                        SyntaxKind::ON_KW,
-                        // for create rule
-                        SyntaxKind::ALSO_KW,
-                        // for create rule
-                        SyntaxKind::INSTEAD_KW,
-                        // for grant
-                        SyntaxKind::GRANT_KW,
-                        // for revoke
-                        SyntaxKind::REVOKE_KW,
-                        SyntaxKind::COMMA,
-                        // Do update in INSERT stmt
-                        SyntaxKind::DO_KW,
-                        // FOR NO KEY UPDATE
-                        SyntaxKind::KEY_KW,
-                        // WHEN MATCHED THEN
-                        SyntaxKind::THEN_KW,
-                        // PREPARE p AS INSERT
-                        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12107
-                        SyntaxKind::AS_KW,
-                        // LOCK t IN SHARE UPDATE EXCLUSIVE MODE
-                        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12469
-                        SyntaxKind::SHARE_KW,
-                    ]
-                    .iter()
-                    .all(|x| Some(x) != prev.as_ref())
-                        && !cte_query
-                    {
-                        break;
-                    }
-                    cte_query = false;
-                    insert_query |=
-                        t == SyntaxKind::INSERT_KW && p.look_ahead(true) == SyntaxKind::INTO_KW;
-                    p.advance()?;
-                }
-                // Part of a clause, e.g. `WITH ORDINALITY`, `WITH CHECK` or `WITH TIME ZONE`.
-                Some(SyntaxKind::WITH_KW) if !at_cte(p) => {
-                    p.advance()?;
-                }
-                Some(SyntaxKind::WITH_KW) => {
-                    // The query of a statement that takes one: `CREATE VIEW v AS`, `PREPARE p
-                    // AS`, `DECLARE c CURSOR FOR` and the actions of a rule.
-                    if !matches!(
-                        p.look_back(true),
-                        Some(
-                            SyntaxKind::AS_KW
-                                | SyntaxKind::FOR_KW
-                                | SyntaxKind::DO_KW
-                                | SyntaxKind::INSTEAD_KW
-                                | SyntaxKind::ALSO_KW
-                        )
-                    ) {
-                        break;
-                    }
-                    cte_query = true;
-                    p.advance()?;
-                }
-                Some(SyntaxKind::CREATE_KW) => {
-                    let prev = p.look_back(true);
-                    if [
-                        // for grant
-                        SyntaxKind::GRANT_KW,
-                        // for revoke
-                        SyntaxKind::REVOKE_KW,
-                        SyntaxKind::COMMA,
-                    ]
-                    .iter()
-                    .all(|x| Some(x) != prev.as_ref())
-                    {
-                        break;
-                    }
+        Ok(())
+    }
 
-                    p.advance()?;
-                }
-                Some(_) => {
+    /// Skips the rest of a statement up to its `;` or the next statement start, see
+    /// [`Splitter::statement_start`]. `statement` is the keyword the statement starts with, or
+    /// `SCHEMA` for `CREATE SCHEMA`.
+    pub(crate) fn unknown(&mut self, statement: SyntaxKind) -> SplitterResult {
+        // The statements the rest is in: `statement`, and `INSERT` once an `INSERT INTO` is
+        // skipped, e.g. in `PREPARE p AS INSERT INTO ...`, whose query may follow.
+        let mut within = [statement; 2];
+        // Set by CTEs in a statement that takes a query, e.g. `PREPARE p AS WITH ...`: the
+        // statement after the CTEs is that query.
+        let mut cte_query = false;
+
+        loop {
+            match self.current() {
+                SyntaxKind::SEMICOLON => {
+                    // A semicolon definitively terminates the current statement.
+                    // Move by one raw token so callers cannot mistake the first
+                    // keyword of the next statement for a clause of this one.
+                    self.step()?;
                     break;
                 }
-                None => {
-                    p.advance()?;
+                SyntaxKind::LINE_ENDING => {
+                    if self.look_back() == Some(SyntaxKind::COMMA) {
+                        self.advance()?;
+                    } else {
+                        break;
+                    }
                 }
-            },
+                SyntaxKind::CASE_KW if self.opens_case() => {
+                    self.block()?;
+                }
+                SyntaxKind::L_PAREN => {
+                    // The query of `INSERT INTO t (SELECT ...)` in parentheses, rather than the
+                    // column list.
+                    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12269
+                    let query =
+                        within.contains(&SyntaxKind::INSERT_KW) && self.at_parenthesised_query();
+                    self.parenthesis()?;
+                    if query {
+                        within = within.map(Self::insert_query);
+                    }
+                }
+                // Only `BEGIN ATOMIC` opens a block in SQL. Elsewhere `BEGIN` starts a
+                // transaction, or is a name, as `begin` is an unreserved keyword, e.g. the column
+                // in `SELECT begin i`.
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8859
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11211
+                SyntaxKind::BEGIN_KW if self.look_ahead() == SyntaxKind::ATOMIC_KW => {
+                    self.block()?;
+                }
+                kind => {
+                    if let Some(start) = self.statement_start(&within) {
+                        let prev = self.look_back();
+                        let continues = start.continues_after(prev, cte_query);
+                        // A keyword of the `after` lists can also be a name that ends a finished
+                        // statement, like the cursor in `MOVE also`, the column in `... ORDER BY
+                        // after` or the setting's value in `SET geqo = on`, so the keyword after
+                        // it starts a statement. A `,` or the `)` of CTEs never ends one.
+                        if continues && self.after_name_keyword() && self.after_finished_statement()
+                        {
+                            break;
+                        }
+                        if !continues {
+                            // Noted either way: [`crate::split`] decides with Postgres' parser
+                            // whether it starts a statement after all. A keyword that needs an
+                            // operand can also be a name that ends a finished statement, like the
+                            // column label `when` in `select d when`.
+                            if self.at_operand() {
+                                if self.after_name_keyword() && self.after_finished_statement() {
+                                    self.unfinished_keywords.push(self.current_pos);
+                                } else {
+                                    self.operand_keywords.push(self.current_pos);
+                                }
+                            } else if self.after_unfinished_statement() {
+                                self.unfinished_keywords.push(self.current_pos);
+                            } else {
+                                break;
+                            }
+                            if !self.hold_back_statement_starts {
+                                break;
+                            }
+                            // Held back, it's a name, so it doesn't start the query of an
+                            // `INSERT INTO` or after CTEs: in `select - insert into t select`,
+                            // the second `select` starts a statement.
+                            self.advance()?;
+                            continue;
+                        }
+                        if kind == SyntaxKind::WITH_KW {
+                            cte_query = true;
+                        } else if start.query {
+                            cte_query = false;
+                        }
+                        if kind == SyntaxKind::INSERT_KW && self.look_ahead() == SyntaxKind::INTO_KW
+                        {
+                            within[1] = SyntaxKind::INSERT_KW;
+                        }
+                    }
+                    // The query of `INSERT INTO` starts at its first `SELECT`, `WITH`, `VALUES` or
+                    // `DEFAULT VALUES`. The rest is in that query, where a statement keyword after
+                    // a finished statement starts one.
+                    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12269
+                    if within.contains(&SyntaxKind::INSERT_KW)
+                        && matches!(
+                            kind,
+                            SyntaxKind::SELECT_KW
+                                | SyntaxKind::WITH_KW
+                                | SyntaxKind::VALUES_KW
+                                | SyntaxKind::DEFAULT_KW
+                        )
+                    {
+                        within = within.map(Self::insert_query);
+                        if kind == SyntaxKind::WITH_KW {
+                            cte_query = true;
+                        }
+                    }
+                    self.advance()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The statement the rest is in once the query of an `INSERT INTO` starts, for each of the
+    /// statements of [`Splitter::unknown`]: a `SELECT` rather than the `INSERT`.
+    fn insert_query(statement: SyntaxKind) -> SyntaxKind {
+        if statement == SyntaxKind::INSERT_KW {
+            SyntaxKind::SELECT_KW
+        } else {
+            statement
         }
     }
-    Ok(())
 }

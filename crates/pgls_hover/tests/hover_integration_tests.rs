@@ -1,6 +1,13 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
+)]
+
 use std::sync::Arc;
 
-use pgls_catalog::{Catalog, CatalogBase, Snapshot};
+use pgls_catalog::{Catalog, Snapshot};
 use pgls_hover::{OnHoverParams, on_hover};
 use pgls_resolve::{ResolveParams, resolve};
 use pgls_test_utils::QueryWithCursorPosition;
@@ -51,7 +58,7 @@ async fn test_hover_at_cursor_on(
     let references = ast
         .as_ref()
         .map(|stmt| {
-            let catalog = Catalog::new(Some(Arc::new(CatalogBase::new(Arc::clone(&snapshot)))));
+            let catalog = Catalog::from_snapshot(Arc::clone(&snapshot));
             resolve(ResolveParams {
                 stmt,
                 catalog: &catalog,
@@ -136,13 +143,13 @@ async fn test_function_hover_builtin_now(test_db: PgPool) {
 }
 
 #[pgls_test_utils::db_test]
-async fn test_function_hover_builtin_max(test_db: PgPool) {
+async fn test_function_hover_builtin_sum(test_db: PgPool) {
     let query = format!(
-        "select m{}ax(id) from users",
+        "select s{}um(id) from users",
         QueryWithCursorPosition::cursor_marker()
     );
 
-    test_hover_at_cursor("builtin_max", query, None, &test_db).await;
+    test_hover_at_cursor("builtin_sum", query, None, &test_db).await;
 }
 
 #[pgls_test_utils::db_test]

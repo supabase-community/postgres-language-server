@@ -2,14 +2,16 @@ use convert_case::{Case, Casing};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
-use crate::keywords::{KeywordKinds, keyword_kinds};
+use pgls_tokenizer::Keyword;
 
-const WHITESPACE: &[&str] = &[
-    "SPACE",        // " "
-    "TAB",          // "\t"
-    "VERTICAL_TAB", // "\x0B"
-    "FORM_FEED",    // "\x0C"
-    "LINE_ENDING",  // "\n" or "\r" in any combination
+/// The whitespace kinds and how a message names them.
+const WHITESPACE: &[(&str, &str)] = &[
+    ("SPACE", "a space"),
+    ("TAB", "a tab"),
+    ("VERTICAL_TAB", "a vertical tab"),
+    ("FORM_FEED", "a form feed"),
+    // "\n" or "\r" in any combination
+    ("LINE_ENDING", "a line break"),
 ];
 
 const PUNCT: &[(&str, &str)] = &[
@@ -36,55 +38,56 @@ const PUNCT: &[(&str, &str)] = &[
     ("%", "PERCENT"),
     ("_", "UNDERSCORE"),
     (".", "DOT"),
+    ("..", "DOT_DOT"),
     (":", "COLON"),
     ("::", "DOUBLE_COLON"),
+    (":=", "COLON_EQUALS"),
     ("=", "EQ"),
     ("!", "BANG"),
     ("-", "MINUS"),
     ("`", "BACKTICK"),
 ];
 
-const EXTRA: &[&str] = &["POSITIONAL_PARAM", "NAMED_PARAM", "ERROR", "COMMENT", "EOF"];
-
-const LITERALS: &[&str] = &[
-    "BIT_STRING",
-    "BYTE_STRING",
-    "DOLLAR_QUOTED_STRING",
-    "ESC_STRING",
-    "FLOAT_NUMBER",
-    "INT_NUMBER",
-    "NULL",
-    "STRING",
-    "IDENT",
+/// The other kinds of tokens and how a message names them.
+const EXTRA: &[(&str, &str)] = &[
+    ("POSITIONAL_PARAM", "a positional parameter"),
+    ("NAMED_PARAM", "a named parameter"),
+    ("OPERATOR", "an operator"),
+    ("META_COMMAND", "a psql meta-command"),
+    ("COPY_DATA", "COPY data"),
+    ("ERROR", "an invalid token"),
+    ("COMMENT", "a comment"),
+    ("EOF", "the end of the input"),
 ];
 
-pub fn syntax_kind_mod() -> proc_macro2::TokenStream {
-    let keywords = keyword_kinds().expect("Failed to get keyword kinds");
+/// The literal kinds and how a message names them.
+const LITERALS: &[(&str, &str)] = &[
+    ("BIT_STRING", "a bit string"),
+    ("BYTE_STRING", "a hexadecimal string"),
+    ("DOLLAR_QUOTED_STRING", "a dollar-quoted string"),
+    ("ESC_STRING", "an escape string"),
+    ("FLOAT_NUMBER", "a number"),
+    ("INT_NUMBER", "an integer"),
+    ("NULL", "\"NULL\""),
+    ("STRING", "a string"),
+    ("IDENT", "an identifier"),
+];
 
-    let KeywordKinds { all_keywords, .. } = keywords;
-
+pub(crate) fn syntax_kind_mod() -> proc_macro2::TokenStream {
     let mut enum_variants: Vec<TokenStream> = Vec::new();
     let mut from_kw_match_arms: Vec<TokenStream> = Vec::new();
     let mut is_kw_match_arms: Vec<TokenStream> = Vec::new();
     let mut keyword_category_match_arms: Vec<TokenStream> = Vec::new();
+    let mut bare_label_match_arms: Vec<TokenStream> = Vec::new();
 
     let mut is_trivia_match_arms: Vec<TokenStream> = Vec::new();
+    let mut description_match_arms: Vec<TokenStream> = Vec::new();
 
     // collect keywords
-    for kw in &all_keywords {
-        let name = &kw.name;
-        if name.to_uppercase().contains("WHITESPACE") {
-            continue; // Skip whitespace as it is handled separately
-        }
-
+    for keyword in Keyword::ALL {
+        let name = keyword.name;
         let kind_ident = format_ident!("{}_KW", name.to_case(Case::UpperSnake));
-        let category = match kw.category.as_str() {
-            "UNRESERVED_KEYWORD" => format_ident!("Unreserved"),
-            "COL_NAME_KEYWORD" => format_ident!("ColName"),
-            "TYPE_FUNC_NAME_KEYWORD" => format_ident!("TypeFuncName"),
-            "RESERVED_KEYWORD" => format_ident!("Reserved"),
-            other => panic!("Unknown keyword category {other} for keyword {name}"),
-        };
+        let category = format_ident!("{}", format!("{:?}", keyword.category));
 
         enum_variants.push(quote! { #kind_ident });
         from_kw_match_arms.push(quote! {
@@ -94,14 +97,26 @@ pub fn syntax_kind_mod() -> proc_macro2::TokenStream {
             SyntaxKind::#kind_ident => true
         });
         keyword_category_match_arms.push(quote! {
-            SyntaxKind::#kind_ident => Some(KeywordCategory::#category)
+            SyntaxKind::#kind_ident => Some(pgls_tokenizer::KeywordCategory::#category)
+        });
+        if keyword.bare_label {
+            bare_label_match_arms.push(quote! {
+                SyntaxKind::#kind_ident => true
+            });
+        }
+        let description = format!("\"{}\"", name.to_uppercase());
+        description_match_arms.push(quote! {
+            SyntaxKind::#kind_ident => #description
         });
     }
 
     // collect extra keywords
-    EXTRA.iter().for_each(|&name| {
+    EXTRA.iter().for_each(|&(name, description)| {
         let variant_name = format_ident!("{}", name);
         enum_variants.push(quote! { #variant_name });
+        description_match_arms.push(quote! {
+            SyntaxKind::#variant_name => #description
+        });
 
         if name == "COMMENT" {
             is_trivia_match_arms.push(quote! {
@@ -111,24 +126,34 @@ pub fn syntax_kind_mod() -> proc_macro2::TokenStream {
     });
 
     // collect whitespace variants
-    WHITESPACE.iter().for_each(|&name| {
+    WHITESPACE.iter().for_each(|&(name, description)| {
         let variant_name = format_ident!("{}", name);
         enum_variants.push(quote! { #variant_name });
+        description_match_arms.push(quote! {
+            SyntaxKind::#variant_name => #description
+        });
         is_trivia_match_arms.push(quote! {
             SyntaxKind::#variant_name => true
         });
     });
 
     // collect punctuations
-    PUNCT.iter().for_each(|&(_ascii_name, variant)| {
+    PUNCT.iter().for_each(|&(ascii_name, variant)| {
         let variant_name = format_ident!("{}", variant);
         enum_variants.push(quote! { #variant_name });
+        let description = format!("\"{ascii_name}\"");
+        description_match_arms.push(quote! {
+            SyntaxKind::#variant_name => #description
+        });
     });
 
     // collect literals
-    LITERALS.iter().for_each(|&name| {
+    LITERALS.iter().for_each(|&(name, description)| {
         let variant_name = format_ident!("{}", name);
         enum_variants.push(quote! { #variant_name });
+        description_match_arms.push(quote! {
+            SyntaxKind::#variant_name => #description
+        });
     });
 
     quote! {
@@ -136,22 +161,6 @@ pub fn syntax_kind_mod() -> proc_macro2::TokenStream {
         #[repr(u16)]
         pub enum SyntaxKind {
             #(#enum_variants),*,
-        }
-
-        /// How reserved a keyword is, i.e. where Postgres accepts it as a name.
-        ///
-        /// See the categories in https://github.com/postgres/postgres/blob/REL_18_6/src/include/parser/kwlist.h
-        /// and the name classification hierarchy in https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17619
-        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-        pub enum KeywordCategory {
-            /// Available for use as any kind of name.
-            Unreserved,
-            /// Can be a column or table name, but not a function or type name.
-            ColName,
-            /// Can be a function or type name, but not a column or table name.
-            TypeFuncName,
-            /// Can only be a column label after `AS`.
-            Reserved,
         }
 
         impl SyntaxKind {
@@ -171,10 +180,19 @@ pub fn syntax_kind_mod() -> proc_macro2::TokenStream {
             }
 
             /// The category of a keyword, `None` for any other token.
-            pub fn keyword_category(&self) -> Option<KeywordCategory> {
+            pub fn keyword_category(&self) -> Option<pgls_tokenizer::KeywordCategory> {
                 match self {
                     #(#keyword_category_match_arms),*,
                     _ => None
+                }
+            }
+
+            /// Whether the token is a keyword that's a column label without `AS`, see
+            /// [`pgls_tokenizer::Keyword::bare_label`].
+            pub fn is_bare_label(&self) -> bool {
+                match self {
+                    #(#bare_label_match_arms),*,
+                    _ => false
                 }
             }
 
@@ -182,6 +200,14 @@ pub fn syntax_kind_mod() -> proc_macro2::TokenStream {
                 match self {
                     #(#is_trivia_match_arms),*,
                     _ => false
+                }
+            }
+
+            /// How a message names the token: a keyword or punctuation mark in quotes, like
+            /// `"AS"` or `"("`, or what any other token is, like `an identifier`.
+            pub fn description(&self) -> &'static str {
+                match self {
+                    #(#description_match_arms),*
                 }
             }
         }

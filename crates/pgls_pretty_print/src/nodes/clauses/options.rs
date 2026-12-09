@@ -1,5 +1,5 @@
 //! Options written as a list of `DefElem`s: `WITH (...)` storage parameters, `OPTIONS (...)` of
-//! foreign data wrappers, and the options of sequences and roles.
+//! foreign data wrappers, and the options of databases, sequences and roles.
 
 use pgls_query::protobuf::{DefElem, DefElemAction};
 
@@ -10,6 +10,102 @@ pub(crate) fn emit_with_options(e: &mut EventEmitter, options: &[Node]) {
     e.token(TokenKind::WITH_KW);
     e.space();
     emit_parenthesized_list(e, options, emit_node);
+}
+
+/// Emits an option of `CREATE DATABASE` or `ALTER DATABASE`: `name value`, or `name = DEFAULT`,
+/// which has no value (`createdb_opt_name opt_equal DEFAULT`).
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11414
+pub(crate) fn emit_createdb_option(e: &mut EventEmitter, n: &Node) {
+    emit_node(e, n);
+    if let Some(NodeEnum::DefElem(def)) = n.node.as_ref()
+        && def.arg.is_none()
+    {
+        e.space();
+        e.token(TokenKind::IDENT("=".to_string()));
+        e.space();
+        e.token(TokenKind::DEFAULT_KW);
+    }
+}
+
+/// Emits an option of `EXPLAIN (...)`, `VACUUM (...)`, `CLUSTER (...)` or `REINDEX (...)`:
+/// `name [value]`. The parser makes a word, a keyword (`true`, `on`) or a string constant all a
+/// string (`utility_option_arg`), so a string prints as a word where it can.
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11992
+pub(crate) fn emit_utility_option(e: &mut EventEmitter, n: &Node) {
+    let Some(NodeEnum::DefElem(def)) = n.node.as_ref() else {
+        emit_node(e, n);
+        return;
+    };
+    // The name is a `NonReservedWord` or `ANALYZE`, which the parser spells `analyze`. Any other
+    // name was quoted, and keeps its quotes and its case.
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11986
+    if def.defname != "analyze" && NamePosition::NonReservedWord.needs_quotes(&def.defname) {
+        emit_identifier(e, &def.defname);
+    } else {
+        emit_keyword(e, &def.defname);
+    }
+    if let Some(ref arg) = def.arg {
+        e.space();
+        match arg.node.as_ref() {
+            Some(NodeEnum::Boolean(b)) if b.boolval => e.token(TokenKind::TRUE_KW),
+            Some(NodeEnum::Boolean(_)) => e.token(TokenKind::FALSE_KW),
+            Some(NodeEnum::String(s)) => emit_word_or_string(e, &s.sval),
+            _ => emit_node(e, arg),
+        }
+    }
+}
+
+/// Emits the value of a definition option, `name = value` in CREATE OPERATOR, CREATE AGGREGATE,
+/// CREATE TYPE, a text search dictionary, ... (`def_arg`). The parser makes a reserved keyword and
+/// a string constant both a string, which prints as a string constant: quoted as an identifier, it
+/// would be a type name. An operator (`qual_all_Op`) is a list and prints as an operator, not as a
+/// list of identifiers.
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L6540
+pub(crate) fn emit_def_arg(e: &mut EventEmitter, arg: &Node) {
+    match arg.node.as_ref() {
+        Some(NodeEnum::List(list)) => emit_operator(e, &list.items),
+        Some(NodeEnum::String(s)) => emit_string_literal(e, s),
+        _ => emit_node(e, arg),
+    }
+}
+
+/// Emits the `HANDLER` and `VALIDATOR` functions of CREATE or ALTER FOREIGN DATA WRAPPER
+/// (`fdw_option`), each on a line of its own when the statement breaks. A function is a qualified
+/// name (`handler_name`), not a list.
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L5461
+pub(crate) fn emit_fdw_functions(e: &mut EventEmitter, functions: &[Node]) {
+    if functions.is_empty() {
+        return;
+    }
+    e.indent_start();
+    for function in functions {
+        e.line(LineType::SoftOrSpace);
+        let Some(NodeEnum::DefElem(def)) = function.node.as_ref() else {
+            emit_node(e, function);
+            continue;
+        };
+        let keyword = match def.defname.as_str() {
+            "handler" => TokenKind::HANDLER_KW,
+            "validator" => TokenKind::VALIDATOR_KW,
+            _ => {
+                emit_node(e, function);
+                continue;
+            }
+        };
+        match def.arg {
+            Some(ref name) => {
+                e.token(keyword);
+                e.space();
+                emit_any_name(e, name);
+            }
+            None => {
+                e.token(TokenKind::NO_KW);
+                e.space();
+                e.token(keyword);
+            }
+        }
+    }
+    e.indent_end();
 }
 
 /// Emits `OPTIONS (option 'value', ...)` of a foreign data wrapper, server, table or user mapping.
@@ -107,8 +203,9 @@ pub(crate) fn emit_grant_role_option(e: &mut EventEmitter, n: &DefElem) {
         }
     });
 
-    // Emit the option name
-    emit_keyword(e, defname);
+    // `grant_role_opt: ColLabel grant_role_opt_value`
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8071
+    emit_keyword_or_quoted(e, defname, NamePosition::ColLabel);
 
     // Emit TRUE or FALSE
     if let Some(val) = is_true {
@@ -379,12 +476,17 @@ pub(crate) fn emit_sequence_option(e: &mut EventEmitter, n: &DefElem) {
             e.token(TokenKind::BY_KW);
             if let Some(ref arg) = n.arg {
                 e.space();
-                // The arg is a list of identifiers that should be dot-separated (table.column)
-                if let Some(pgls_query::NodeEnum::List(list)) = arg.node.as_ref() {
-                    emit_dot_separated_list(e, &list.items);
-                } else {
-                    emit_node(e, arg);
-                }
+                // `table.column`
+                emit_any_name(e, arg);
+            }
+        }
+        "sequence_name" => {
+            e.token(TokenKind::SEQUENCE_KW);
+            e.space();
+            e.token(TokenKind::NAME_KW);
+            if let Some(ref arg) = n.arg {
+                e.space();
+                emit_any_name(e, arg);
             }
         }
         "as" => {

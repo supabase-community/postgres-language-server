@@ -1,6 +1,13 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
+)]
+
 use pgls_pretty_print::{
-    CommaStyle, FormatConfig, IndentStyle, KeywordCase, Layout, LogicalOperatorPlacement,
-    format_statement,
+    CommaStyle, FormatConfig, FormatStatementParams, IndentStyle, KeywordCase, Layout,
+    LogicalOperatorPlacement, format_statement,
 };
 
 fn expanded_config() -> FormatConfig {
@@ -18,10 +25,14 @@ fn expanded_config() -> FormatConfig {
 
 fn format_idempotently(sql: &str, config: &FormatConfig) -> String {
     let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
-    let first = format_statement(&ast, sql, config).unwrap().formatted;
+    let first = format_statement(FormatStatementParams::new(&ast, sql, config))
+        .unwrap()
+        .formatted;
 
     let ast = pgls_query::parse(&first).unwrap().into_root().unwrap();
-    let second = format_statement(&ast, &first, config).unwrap().formatted;
+    let second = format_statement(FormatStatementParams::new(&ast, &first, config))
+        .unwrap()
+        .formatted;
     assert_eq!(second, first);
     first
 }
@@ -61,6 +72,25 @@ fn standalone_comment_stays_before_a_parenthesized_operand() {
         &expanded_config(),
     );
     assert!(output.contains("-- grouped alternatives\n\tAND ("));
+}
+
+#[test]
+fn a_comment_before_the_operand_of_a_prefix_operator_keeps_its_line() {
+    // Behind `-`, `--` would lex as one comment; behind `**`, the comments would move after `t`.
+    for (sql, expected) in [
+        ("SELECT-\n--\n_", "select\n  -\n  --\n  _;"),
+        (
+            "SELECT **\n-- a\n-- b\nt",
+            "select\n  **\n  -- a\n  -- b\n  t;",
+        ),
+        ("SELECT 1 - -\n-- a\nt", "select\n  1 -\n  -\n  -- a\n  t;"),
+    ] {
+        assert_eq!(
+            format_idempotently(sql, &FormatConfig::default()),
+            expected,
+            "{sql}"
+        );
+    }
 }
 
 #[test]
@@ -380,6 +410,36 @@ fn a_comment_before_a_comma_stays_before_the_comma_in_every_list() {
 }
 
 #[test]
+fn a_comment_before_an_argument_comma_stays_before_the_comma() {
+    for config in [FormatConfig::default(), leading_comma_config()] {
+        for (sql, expected) in [
+            (
+                "select nullif(a /* c */, b);",
+                "select nullif(a /* c */, b);",
+            ),
+            (
+                "select xmlelement(name e /* c */, xmlattributes(a), b);",
+                "select xmlelement(name e /* c */, xmlattributes(a), b);",
+            ),
+            (
+                "select xmlelement(name e /* c */, b);",
+                "select xmlelement(name e /* c */, b);",
+            ),
+            (
+                "select xmlpi(name p /* c */, b);",
+                "select xmlpi(name p /* c */, b);",
+            ),
+            (
+                "select json_query(a /* c */, '$.b');",
+                "select json_query(a /* c */, '$.b');",
+            ),
+        ] {
+            assert_eq!(format_idempotently(sql, &config), expected);
+        }
+    }
+}
+
+#[test]
 fn lists_that_wrote_their_own_commas_follow_the_comma_style() {
     assert_eq!(
         format_idempotently(
@@ -423,6 +483,10 @@ fn a_comment_before_a_dml_keyword_stays_before_the_keyword() {
              when not matched by target then insert values (1);",
         ),
         (
+            "merge into t using u on t.id = u.id when matched /* c */ then update set a = 1",
+            "merge into t using u on t.id = u.id when matched /* c */ then update set a = 1;",
+        ),
+        (
             "merge into t using u on t.id = u.id when matched and t.a > 0 /* c */ \
              then update set a = 1",
             "merge into t using u on t.id = u.id when matched and t.a > 0 /* c */ then update set a = 1;",
@@ -448,6 +512,10 @@ fn a_comment_before_a_ddl_keyword_stays_before_the_keyword() {
             "create table t2 /* c */ as select 1;",
         ),
         (
+            "create table t (a int) /* c */ with (fillfactor = 10)",
+            "create table t (a int) /* c */ with (fillfactor = 10);",
+        ),
+        (
             "create table t (a int) /* c */ partition by range (a)",
             "create table t (a int) /* c */\npartition by range(a);",
         ),
@@ -468,7 +536,7 @@ fn assert_comment_tokens(sql: &str, expected: &[&str]) {
         let tokens: Vec<_> = scan
             .tokens
             .iter()
-            .map(|token| output[token.start as usize..token.end as usize].trim_end())
+            .map(|token| token.text(&output).unwrap().trim_end())
             .collect();
         assert!(
             tokens
@@ -606,4 +674,15 @@ fn comments_between_rows_stay_in_place_with_leading_commas() {
         };
         format_idempotently(sql, &config);
     }
+}
+
+/// A `\r` ends a line comment for Postgres, so the comment after it, `--}\r--`, starts a line of
+/// its own. Read as one line, it trailed `select -` and was printed where it changed what the
+/// statement parses to. Found by the `formatter_roundtrip` fuzz target.
+#[test]
+fn a_carriage_return_ends_a_line_comment() {
+    assert_eq!(
+        format_idempotently("select-\t--}\r--\np", &FormatConfig::default()),
+        "select\n  -\n  --\n  p --}\n;"
+    );
 }

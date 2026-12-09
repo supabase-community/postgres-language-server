@@ -63,28 +63,28 @@ pub(crate) fn format_function_option(e: &mut EventEmitter, d: &pgls_query::proto
                 // AS can have a list (for C functions with library and symbol)
                 // or a single string (for SQL/plpgsql functions)
                 if let Some(pgls_query::NodeEnum::List(list)) = &arg.node {
-                    if list.items.len() == 1 {
+                    if let [first] = list.items.as_slice() {
                         // Single item: either library name (C) or SQL body (SQL/plpgsql)
-                        if let Some(pgls_query::NodeEnum::String(s)) = &list.items[0].node {
+                        if let Some(pgls_query::NodeEnum::String(s)) = &first.node {
                             // Use dollar quotes for function bodies (they handle embedded quotes better)
                             emit_body_literal(e, &s.sval);
                         } else {
-                            emit_node(e, &list.items[0]);
+                            emit_node(e, first);
                         }
-                    } else if list.items.len() == 2 {
+                    } else if let [first, second] = list.items.as_slice() {
                         // Two items: library and symbol for C functions
                         // C functions use regular string literals for library paths
-                        if let Some(pgls_query::NodeEnum::String(s)) = &list.items[0].node {
+                        if let Some(pgls_query::NodeEnum::String(s)) = &first.node {
                             emit_string_literal(e, s);
                         } else {
-                            emit_node(e, &list.items[0]);
+                            emit_node(e, first);
                         }
                         e.token(TokenKind::COMMA);
                         e.space();
-                        if let Some(pgls_query::NodeEnum::String(s)) = &list.items[1].node {
+                        if let Some(pgls_query::NodeEnum::String(s)) = &second.node {
                             emit_string_literal(e, s);
                         } else {
-                            emit_node(e, &list.items[1]);
+                            emit_node(e, second);
                         }
                     } else {
                         // Fallback: emit the list as-is
@@ -100,8 +100,7 @@ pub(crate) fn format_function_option(e: &mut EventEmitter, d: &pgls_query::proto
             e.space();
             if let Some(ref arg) = d.arg {
                 if let Some(pgls_query::NodeEnum::String(s)) = &arg.node {
-                    // Language names like 'sql', 'plpgsql', 'c' don't need quotes
-                    emit_identifier_maybe_quoted(e, &s.sval);
+                    emit_word_or_string(e, &s.sval);
                 } else {
                     emit_node(e, arg);
                 }
@@ -179,8 +178,10 @@ pub(crate) fn format_function_option(e: &mut EventEmitter, d: &pgls_query::proto
             e.token(TokenKind::PARALLEL_KW);
             e.space();
             if let Some(ref arg) = d.arg {
+                // `PARALLEL ColId`.
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8793
                 if let Some(pgls_query::NodeEnum::String(s)) = &arg.node {
-                    emit_keyword(e, &s.sval);
+                    emit_keyword_or_quoted(e, &s.sval, NamePosition::ColId);
                 } else {
                     emit_node(e, arg);
                 }
@@ -203,8 +204,10 @@ pub(crate) fn format_function_option(e: &mut EventEmitter, d: &pgls_query::proto
         "support" => {
             e.token(TokenKind::IDENT("support".to_string()));
             e.space();
+            // The list of the parts of the function's name, `schema.name`.
+            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8784
             if let Some(ref arg) = d.arg {
-                emit_node(e, arg);
+                emit_any_name(e, arg);
             }
         }
         "set" => {

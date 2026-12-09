@@ -1,22 +1,21 @@
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 use pgls_lexer::convert_to_positional_params;
 use pgls_query_ext::{
     diagnostics::*,
-    function_body::{EmbeddedStatement, function_body_location, sql_function_body},
+    function_body::{EmbeddedStatement, Language, function_body_location, sql_function_body},
 };
-use regex::Regex;
 use rustc_hash::FxHashMap;
 
 use crate::workspace::StatementId;
 
 /// The tree of a statement, or why it doesn't parse.
-pub type ParseResult = Result<Arc<pgls_query::NodeEnum>, SyntaxDiagnostic>;
+pub(crate) type ParseResult = Result<Arc<pgls_query::NodeEnum>, SyntaxDiagnostic>;
 
 /// The parse results of the statements of a document. They are kept until the statement is
 /// no longer in the document, see [`PgQueryStore::remove`].
-pub struct PgQueryStore {
+pub(super) struct PgQueryStore {
     /// The tree is in an `Arc` of its own, so that the analyser can share it.
     ast_db: Mutex<FxHashMap<StatementId, Arc<ParseResult>>>,
     plpgsql_db: Mutex<FxHashMap<StatementId, Result<(), SyntaxDiagnostic>>>,
@@ -24,8 +23,22 @@ pub struct PgQueryStore {
     embedded_db: Mutex<FxHashMap<StatementId, Arc<[EmbeddedStatement]>>>,
 }
 
+/// The results that [`PgQueryStore::take`] took out of a store, for the caller to drop.
+#[derive(Default)]
+pub(super) struct ParseEntries {
+    ast_db: FxHashMap<StatementId, Arc<ParseResult>>,
+    plpgsql_db: FxHashMap<StatementId, Result<(), SyntaxDiagnostic>>,
+    embedded_db: FxHashMap<StatementId, Arc<[EmbeddedStatement]>>,
+}
+
+impl ParseEntries {
+    pub(super) fn is_empty(&self) -> bool {
+        self.ast_db.is_empty() && self.plpgsql_db.is_empty() && self.embedded_db.is_empty()
+    }
+}
+
 impl PgQueryStore {
-    pub fn new() -> PgQueryStore {
+    pub(super) fn new() -> PgQueryStore {
         PgQueryStore {
             ast_db: Mutex::default(),
             plpgsql_db: Mutex::default(),
@@ -34,7 +47,7 @@ impl PgQueryStore {
     }
 
     /// The number of statements embedded in `statement`, if they are cached.
-    pub fn cached_embedded_len(&self, statement: &StatementId) -> Option<usize> {
+    pub(super) fn cached_embedded_len(&self, statement: &StatementId) -> Option<usize> {
         self.embedded_db
             .lock()
             .get(statement)
@@ -42,21 +55,23 @@ impl PgQueryStore {
     }
 
     /// The number of statements with a cached parse result.
-    pub fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.ast_db.lock().len()
     }
 
-    /// Drops every cached result, and the memory of the maps.
-    pub fn clear(&self) {
-        drop(std::mem::take(&mut *self.ast_db.lock()));
-        drop(std::mem::take(&mut *self.plpgsql_db.lock()));
-        drop(std::mem::take(&mut *self.embedded_db.lock()));
+    /// Takes every cached result out, with the memory of the maps, for the caller to drop.
+    pub(super) fn take(&self) -> ParseEntries {
+        ParseEntries {
+            ast_db: std::mem::take(&mut *self.ast_db.lock()),
+            plpgsql_db: std::mem::take(&mut *self.plpgsql_db.lock()),
+            embedded_db: std::mem::take(&mut *self.embedded_db.lock()),
+        }
     }
 
     /// Drops the results of the top-level statement `statement` and of its embedded statements.
     /// Returns the ids of the embedded statements, which are cached only if those of
     /// `statement` are.
-    pub fn remove(&self, statement: &StatementId) -> Vec<StatementId> {
+    pub(super) fn remove(&self, statement: &StatementId) -> Vec<StatementId> {
         debug_assert!(statement.is_root());
         let embedded: Vec<StatementId> = self
             .embedded_db
@@ -76,7 +91,7 @@ impl PgQueryStore {
     }
 
     /// Shrinks the maps that are less than a quarter full, see [`shrink`].
-    pub fn shrink(&self) {
+    pub(super) fn shrink(&self) {
         shrink(&mut self.ast_db.lock());
         shrink(&mut self.plpgsql_db.lock());
         shrink(&mut self.embedded_db.lock());
@@ -84,7 +99,7 @@ impl PgQueryStore {
 
     /// The number of entries that the maps have room for.
     #[cfg(test)]
-    pub fn capacity(&self) -> usize {
+    pub(super) fn capacity(&self) -> usize {
         self.ast_db.lock().capacity()
             + self.plpgsql_db.lock().capacity()
             + self.embedded_db.lock().capacity()
@@ -93,7 +108,7 @@ impl PgQueryStore {
     /// The statements embedded in the top-level statement `statement`, in order: the statements
     /// of the body of a SQL function. Empty if it doesn't parse. They are only cached if
     /// `may_insert` returns `true`, see [`get_or_cache_ast`](Self::get_or_cache_ast).
-    pub fn get_or_cache_embedded(
+    pub(super) fn get_or_cache_embedded(
         &self,
         statement: &StatementId,
         may_insert: impl Fn() -> bool,
@@ -117,7 +132,7 @@ impl PgQueryStore {
     /// The tree of `statement`, or why it doesn't parse. It is only cached if `may_insert`
     /// returns `true`, which is checked while the cache is locked, so that it can't be inserted
     /// after [`Self::remove`] ran for an edit that `may_insert` doesn't know of yet.
-    pub fn get_or_cache_ast(
+    pub(super) fn get_or_cache_ast(
         &self,
         statement: &StatementId,
         may_insert: impl Fn() -> bool,
@@ -143,7 +158,7 @@ impl PgQueryStore {
         r
     }
 
-    pub fn get_or_cache_plpgsql_parse(
+    pub(super) fn get_or_cache_plpgsql_parse(
         &self,
         statement: &StatementId,
         may_insert: impl Fn() -> bool,
@@ -155,9 +170,7 @@ impl PgQueryStore {
             _ => return None,
         };
 
-        let language = pgls_query_ext::utils::find_option_value(create_fn, "language")?;
-
-        if language != "plpgsql" {
+        if Language::of(create_fn) != Some(Language::PlPgSql) {
             return None;
         }
 
@@ -172,11 +185,12 @@ impl PgQueryStore {
         let range = function_body_location(create_fn, statement.content()).map(|(range, _)| range);
 
         let r = pgls_query::parse_plpgsql(statement.content())
-            .or_else(|e| match &e {
-                // ignore `is not a known variable` for composite types because libpg_query reports a false positive.
-                // https://github.com/pganalyze/libpg_query/issues/159
-                pgls_query::Error::Parse(err) if is_composite_type_error(err) => Ok(()),
-                _ => Err(e),
+            .or_else(|e| {
+                if e.is_false_positive_without_catalog() {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
             })
             .map_err(|e| SyntaxDiagnostic::new(e.to_string(), range));
 
@@ -188,23 +202,12 @@ impl PgQueryStore {
     }
 }
 
-#[expect(
-    clippy::unwrap_used,
-    reason = "the pattern is a constant, which `recognises_composite_type_errors` compiles"
-)]
-static COMPOSITE_TYPE_ERROR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"\\?"([^"\\]+\.[^"\\]+)\\?" is not a known variable"#).unwrap());
-
 /// Shrinks `map` if it is less than a quarter full, so that a document that got much shorter
 /// doesn't keep the memory of the statements it had.
 pub(super) fn shrink<V>(map: &mut FxHashMap<StatementId, V>) {
     if map.capacity() > 4 * map.len().max(16) {
         map.shrink_to_fit();
     }
-}
-
-fn is_composite_type_error(err: &str) -> bool {
-    COMPOSITE_TYPE_ERROR_RE.is_match(err)
 }
 
 #[cfg(test)]
@@ -237,7 +240,7 @@ mod tests {
         assert!(store.capacity() < 3 * 64, "{}", store.capacity());
 
         fill();
-        store.clear();
+        assert!(!store.take().is_empty());
         assert_eq!(store.capacity(), 0);
     }
 
@@ -469,13 +472,11 @@ $$;
     }
 
     #[test]
-    fn recognises_composite_type_errors() {
-        assert!(is_composite_type_error(
-            r#""v_row.id" is not a known variable"#
-        ));
-        assert!(!is_composite_type_error(
-            r#""v_id" is not a known variable"#
-        ));
+    fn ignores_plpgsql_errors_libpg_query_makes_up_without_a_catalog() {
+        let input = "create function f() returns void language plpgsql as $$ declare u auth.users; begin end $$";
+        let store = PgQueryStore::new();
+        let res = store.get_or_cache_plpgsql_parse(&StatementId::new(input), || true);
+        assert!(matches!(res, Some(Ok(()))), "{res:?}");
     }
 
     #[test]

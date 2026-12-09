@@ -1,0 +1,245 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/multi/fuzz_seeds.sql
+---
+select a from t union select b from u order by 1 offset 1 rows fetch first 2 rows with ties;
+
+alter database regression refresh collation version;
+
+alter domain d drop constraint if exists c cascade;
+
+alter operator + (int, int)
+set (restrict = none, "join" = eqjoinsel, hashes, merges = 'false', commutator = +);
+
+alter operator family of using btree drop operator 1 (int, int), function 1 (int, int);
+
+alter routine f(int) immutable cost 1 rows 5 support s;
+
+alter subscription s refresh publication with (copy_data = 'false');
+
+alter table t
+  enable always rule r;
+
+alter table t
+  enable replica trigger trg;
+
+alter table t
+  enable trigger all;
+
+alter table t
+  enable trigger user;
+
+alter table t
+  options (add a 'b', set c 'd', drop e);
+
+alter text search dictionary d (stopwords = 'english', accent);
+
+create aggregate agg (a int, variadic b "any") (sfunc = f, stype = int);
+
+create event trigger et
+on ddl_command_start
+when tag in ('CREATE TABLE', 'DROP TABLE') and tag in ('x')
+execute function f();
+
+create extension if not exists e with schema s version '1.0' cascade;
+
+create function f()
+returns int
+language plpgsql
+transform for type int, for type text
+volatile
+strict
+parallel restricted
+as $$begin return 1; end$$;
+
+create function
+f(
+  a int,
+  out b int,
+  inout c int default 1,
+  variadic d int[],
+  e t.c%type,
+  f int default 2
+)
+returns setof record
+language sql
+immutable
+leakproof
+strict
+security definer
+parallel safe
+cost 10
+rows 100
+support supp
+set search_path from current
+set work_mem = '1MB'
+reset all
+as $$ SELECT 1 $$;
+
+create function f(int)
+returns int
+language c
+window
+stable
+not leakproof
+called on null input
+security invoker
+as 'obj', 'sym';
+
+create operator class oc default
+  for type int
+  using btree
+  family of
+  as operator 1 <,
+  operator 2 <= (int, int),
+  operator 3 =,
+  operator 4 <-> (int, int) for order by int_ops,
+  function 1 f(int, int),
+  function 2 (int, int) g(int, int),
+  storage int;
+
+create or replace trusted language l handler h inline i validator v;
+
+create server if not exists s type 't' version '1' foreign data wrapper w options (host 'x');
+
+create table t of typ (a with options not null, b with options default 1, primary key (a));
+
+create temporary table n (x, y) using heap with (fillfactor = 70)
+on commit preserve rows
+tablespace ts
+as
+  select 1, 2;
+
+create trigger tr
+after insert or delete or update of a,
+b or truncate
+on t
+referencing new table as nt
+old table as ot
+for each statement
+when (true)
+execute function f(a,
+'1',
+'2.5');
+
+create trigger tr
+before update
+on t
+referencing old row as o
+new row as n
+for each row
+execute function f();
+
+grant a, b to c, d with admin option, inherit true, set false granted by current_role;
+
+import foreign schema s limit to (a, b) from server srv into t options (x 'y');
+
+lock table t, u in access share mode nowait;
+
+merge into t
+using s
+on t.a = s.a
+when matched and s.b > 0 then update set b = s.b
+when not matched by source then delete
+when not matched by target then insert (a, b) overriding system value values (s.a, default)
+when matched then do nothing
+returning merge_action(),
+  t.*;
+
+reindex (verbose, concurrently, tablespace ts) system ;
+
+security label on aggregate agg(int) is 'x';
+
+select
+  *
+from
+  json_table(
+    js,
+    '$[*]' as p
+    passing 1 as x,
+    2 as y
+    columns (
+      id for ordinality,
+      a int path '$.a' default 1 on empty error on error,
+      b jsonb format json path '$.b' with conditional wrapper omit quotes,
+      c text exists path '$.c' false on error,
+      nested path '$.d[*]' as q columns (d int path '$')
+    )
+    error on error
+  ) as jt;
+
+select
+  *
+from
+  xmltable(
+    xmlnamespaces('http://x' as x, default 'http://d'),
+    '/r'
+    passing doc
+    columns
+      id for ordinality,
+      a int path 'a' default 1 not null,
+      b text
+  )
+  as xt (i, j, k);
+
+select * from t for key share of t skip locked;
+
+select * from t limit 1 offset 5;
+
+select 1 union all select 2 intersect select 3 except all select 4 intersect all select 5
+except
+select 6
+union
+select 7;
+
+select
+  array(select 1),
+  x = any (select 1),
+  x < all (select 1),
+  x operator(pg_catalog.=) any (select 1),
+  (a, b) = (select 1, 2),
+  (a, b) in (select 1, 2),
+  exists (select 1)
+from
+  t;
+
+select
+  sum(a) over (order by b range between 1 preceding and 1 following exclude current row),
+  sum(a) over (order by b groups between unbounded preceding and current row exclude group),
+  sum(a) over (rows 2 preceding exclude ties),
+  sum(a) over (range unbounded preceding),
+  sum(a) over (rows between current row and unbounded following)
+from
+  t;
+
+select x between symmetric 1 and 2, x not between symmetric 1 and 2, x not between 1 and 2;
+
+select
+  x operator(pg_catalog.=) any (array[1, 2]),
+  x operator(pg_catalog.<) all (array[1, 2])
+from
+  t;
+
+set local time zone interval '-08:00' hour to minute;
+
+set session characteristics as transaction isolation level serializable read only deferrable;
+
+truncate only t, u restart identity cascade;
+
+update t
+set (a, b) = (select 1, 2),
+(c, d) = row(3, 4),
+(e) = row(5),
+f = default,
+(g, h) = (default, 1)
+where
+  current of cur;
+
+with a as materialized (select 1),
+b as not materialized (select 2),
+c as (insert into t values (1) returning *),
+d as (update t set a = 1 returning *),
+e as (delete from t returning *),
+f as (merge into t using s on true when matched then delete returning *)
+select
+  1;

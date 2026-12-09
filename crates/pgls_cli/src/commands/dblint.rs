@@ -10,7 +10,7 @@ use pgls_diagnostics::Error;
 use pgls_diagnostics::category;
 use pgls_workspace::features::diagnostics::{PullDatabaseDiagnosticsParams, PullDiagnosticsResult};
 
-pub fn dblint(
+pub(crate) fn dblint(
     mut session: CliSession,
     cli_options: &CliOptions,
     cli_configuration: Option<PartialConfiguration>,
@@ -37,6 +37,7 @@ pub fn dblint(
     let PullDiagnosticsResult {
         diagnostics,
         skipped_diagnostics,
+        ..
     } = workspace.pull_db_diagnostics(params)?;
 
     let report = Report::new(
@@ -46,7 +47,7 @@ pub fn dblint(
         None,
     );
 
-    let exit_result = enforce_exit_codes(cli_options, &report, category!("check"));
+    let exit_result = enforce_exit_codes(cli_options, &report, category!("dblint"));
     session.report("dblint", cli_options, &report)?;
     exit_result
 }

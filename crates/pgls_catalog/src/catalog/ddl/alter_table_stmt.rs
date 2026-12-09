@@ -1,9 +1,8 @@
+use pgls_query::QualifiedName;
 use pgls_query::{
     NodeEnum,
-    protobuf::{AlterTableCmd, AlterTableStmt, AlterTableType, DropBehavior, ObjectType},
+    protobuf::{AlterTableCmd, AlterTableStmt, AlterTableType, DefElem, DropBehavior, ObjectType},
 };
-use pgls_query_ext::options::find_def_elem;
-use pgls_query_ext::utils::{alter_table_cmds, cmd_def, range_var_name, type_name};
 
 use crate::catalog::{Catalog, Key, key, overlay::column_info};
 use crate::lookup::{ColumnInfo, Origin, RelationInfo, RelationKind};
@@ -22,16 +21,26 @@ pub(super) fn apply_alter_table_stmt(c: &mut Catalog, n: &AlterTableStmt, search
     let Some(range_var) = &n.relation else {
         return;
     };
-    let commands: Vec<&AlterTableCmd> = alter_table_cmds(n).collect();
+    let commands: Vec<&AlterTableCmd> = n.commands().collect();
 
     if n.objtype() == ObjectType::ObjectType {
-        c.change_type(range_var_name(range_var), search_path, |c, type_info| {
-            if let Some(attributes) = type_info.attributes.as_mut() {
-                for command in &commands {
-                    apply_column_change(c, attributes, command, search_path, IdentityChange::Apply);
+        c.change_type(
+            QualifiedName::of_range_var(range_var),
+            search_path,
+            |c, type_info| {
+                if let Some(attributes) = type_info.attributes.as_mut() {
+                    for command in &commands {
+                        apply_column_change(
+                            c,
+                            attributes,
+                            command,
+                            search_path,
+                            IdentityChange::Apply,
+                        );
+                    }
                 }
-            }
-        });
+            },
+        );
         return;
     }
 
@@ -82,7 +91,7 @@ fn apply_column_changes(
         )
     });
     if changes_inherited && c.is_inheritance_child(relation) {
-        c.change_columns(relation, |columns, _| *columns = None);
+        c.change_columns(relation, |_, columns, _| *columns = None);
         return;
     }
     // `ADD/SET/DROP IDENTITY` recurse to the partitions of a partitioned table on Postgres 17+
@@ -105,8 +114,7 @@ fn apply_column_changes(
     } else {
         IdentityChange::Keep
     };
-    let catalog = c.clone();
-    c.change_columns(relation, |columns, is_descendant| {
+    c.change_columns(relation, |catalog, columns, is_descendant| {
         if let Some(columns) = columns.as_mut() {
             let identity = if is_descendant {
                 descendant_identity
@@ -114,7 +122,7 @@ fn apply_column_changes(
                 IdentityChange::Apply
             };
             for command in commands {
-                apply_column_change(&catalog, columns, command, search_path, identity);
+                apply_column_change(catalog, columns, command, search_path, identity);
             }
         }
     });
@@ -154,7 +162,7 @@ fn apply_inheritance_changes(
 ) {
     let relation_key = key(&relation.schema, &relation.name);
     for command in commands {
-        let def = command.def.as_deref().and_then(|def| def.node.as_ref());
+        let def = command.definition();
         let (other, relation_is_parent, attach) = match (command.subtype(), def) {
             (AlterTableType::AtAttachPartition, Some(NodeEnum::PartitionCmd(partition))) => {
                 (partition.name.as_ref(), true, true)
@@ -184,18 +192,28 @@ fn apply_inheritance_changes(
         if attach && c.with_descendants(child.clone()).contains(&parent) {
             continue;
         }
+        // The table as the column changes of the statement left it.
+        if attach
+            && !relation_is_parent
+            && c.relation_in(&child.0, &child.1)
+                .found()
+                .is_some_and(|child| child.rejects_parent(&other))
+        {
+            continue;
+        }
         // The columns of a table that becomes an inheritance child stay its own. A partition's
         // columns become inherited only.
         if attach && !relation_is_parent {
             c.children_with_own_columns.insert(child.clone());
         }
-        let children = c.children.entry(parent.clone()).or_default();
-        if attach {
-            if !children.contains(&child) {
-                children.push(child.clone());
-            }
-        } else {
-            children.retain(|existing| *existing != child);
+        if !attach {
+            c.children.remove(&parent, &child);
+        } else if !c
+            .children
+            .get(&parent)
+            .is_some_and(|children| children.contains(&child))
+        {
+            c.children.push(parent.clone(), child.clone());
         }
         if relation_is_parent {
             if attach {
@@ -266,7 +284,7 @@ fn detach_partition_identity(c: &mut Catalog, partition: &Key) {
     if dropped.as_ref().is_some_and(Vec::is_empty) {
         return;
     }
-    c.change_columns(&info, |columns, _| {
+    c.change_columns(&info, |_, columns, _| {
         for column in columns.iter_mut().flatten() {
             if dropped
                 .as_ref()
@@ -313,9 +331,7 @@ fn apply_index_changes(
     for command in commands {
         match command.subtype() {
             AlterTableType::AtAddConstraint => {
-                let Some(NodeEnum::Constraint(constraint)) =
-                    command.def.as_deref().and_then(|def| def.node.as_ref())
-                else {
+                let Some(NodeEnum::Constraint(constraint)) = command.definition() else {
                     continue;
                 };
                 if constraint.indexname.is_empty() || constraint.conname.is_empty() {
@@ -387,7 +403,7 @@ fn apply_column_change(
     };
     match command.subtype() {
         AlterTableType::AtAddColumn => {
-            if let Some(NodeEnum::ColumnDef(column)) = cmd_def(command)
+            if let Some(NodeEnum::ColumnDef(column)) = command.definition()
                 && !columns.iter().any(|c| c.name == column.colname)
             {
                 let mut column = column_info(c, column, search_path);
@@ -399,16 +415,14 @@ fn apply_column_change(
         }
         AlterTableType::AtDropColumn => columns.retain(|column| column.name != command.name),
         AlterTableType::AtAddIdentity => {
-            if let Some(NodeEnum::Constraint(constraint)) =
-                command.def.as_deref().and_then(|def| def.node.as_ref())
-            {
+            if let Some(NodeEnum::Constraint(constraint)) = command.definition() {
                 set_identity(columns, Identity::from_code(&constraint.generated_when));
             }
         }
         // `SET GENERATED { ALWAYS | BY DEFAULT }` among the sequence options.
         AlterTableType::AtSetIdentity => {
-            let generated = match command.def.as_deref().and_then(|def| def.node.as_ref()) {
-                Some(NodeEnum::List(options)) => find_def_elem(&options.items, "generated")
+            let generated = match command.definition() {
+                Some(NodeEnum::List(options)) => DefElem::find(&options.items, "generated")
                     .and_then(|option| match option.arg.as_deref()?.node.as_ref()? {
                         NodeEnum::Integer(value) => u8::try_from(value.ival).ok(),
                         _ => None,
@@ -433,7 +447,7 @@ fn apply_column_change(
         }
         AlterTableType::AtAlterColumnType => {
             if let (Some(NodeEnum::ColumnDef(definition)), Some(column)) = (
-                cmd_def(command),
+                command.definition(),
                 columns
                     .iter_mut()
                     .find(|column| column.name == command.name),
@@ -441,7 +455,7 @@ fn apply_column_change(
                 column.type_name = definition
                     .type_name
                     .as_ref()
-                    .and_then(type_name)
+                    .and_then(QualifiedName::of_type_name)
                     .map(|name| name.name.to_owned());
                 column.ty = definition
                     .type_name

@@ -10,19 +10,27 @@
 //!
 //! Every case runs twice: with the setup in the database snapshot, and with the setup applied
 //! as statements of the file on top of the snapshot.
+//!
+//! Besides the hand-written cases, [`Calls`] generates a call of every operator and function of
+//! `pg_catalog` per kind of argument, also without the arguments with defaults and by name, and
+//! Postgres decides whether it accepts it. The rejections we don't report are only counted.
 
 use std::sync::Arc;
 
 use pgls_query::protobuf;
-use sqlx::{Column, Executor, PgPool};
+use sqlx::{Column, Executor, PgPool, Statement};
 
 use super::{FindingKind, ResolveParams, query_columns, resolve};
-use pgls_catalog::typing::{Type, TypeId};
-use pgls_catalog::{Catalog, CatalogBase, Snapshot};
+use pgls_catalog::typing::{Decision, Type, TypeId};
+use pgls_catalog::{
+    Catalog, CatalogBase, Function, FunctionArgumentMode, OperatorKind, PostgresOperator,
+    PostgresType, ProcKind, Snapshot, TypeKind, base_type,
+};
 
 const SETUP: &str = "
 create type mood as enum ('happy', 'sad');
 create domain posint as int check (value > 0);
+create domain int_list as int[];
 create type pair as (a int, b text);
 create table items (
     id int8 primary key, name text not null, price numeric, qty int4, tags text[],
@@ -35,6 +43,8 @@ create function greet(name text, greeting text default 'hello') returns text lan
 create function total(variadic nums int[]) returns int language sql
     as 'select sum(n)::int from unnest(nums) n';
 create function pick(a anyelement, b anyelement) returns anyelement language sql as 'select a';
+create procedure note_item(id int8, note text) language sql as 'select 1';
+create procedure note_item(id numeric, note text) language sql as 'select 1';
 create view item_names as select id, name from items;
 create table totals (price int, qty int, total int generated always as (price * qty) stored);
 create table child_totals (note text) inherits (totals);
@@ -64,9 +74,11 @@ enum Expect {
     Detect(&'static str, Kind),
     /// Postgres rejects it with this SQLSTATE, but we don't detect it yet.
     Miss(&'static str),
+    /// A generated statement: Postgres decides whether it accepts it.
+    Postgres,
 }
 
-use Expect::{Accept, Detect, Miss};
+use Expect::{Accept, Detect, Miss, Postgres};
 
 const CASES: &[(&str, Expect)] = &[
     // Operators
@@ -286,6 +298,15 @@ const CASES: &[(&str, Expect)] = &[
     ),
     // Functional notation for fields of a composite column
     ("select a(p), b(items.p) from items", Accept),
+    (
+        "select a(coalesce(p)), name(coalesce(i)) from items i",
+        Accept,
+    ),
+    // A domain over an array is no `anynonarray`.
+    (
+        "select array_agg(null::int_list), null || null::int_list",
+        Accept,
+    ),
     ("select length(1)", Detect("42883", Kind::Function)),
     ("select upper(1)", Detect("42883", Kind::Function)),
     (
@@ -293,6 +314,13 @@ const CASES: &[(&str, Expect)] = &[
         Detect("42883", Kind::Function),
     ),
     ("select add_one(now())", Detect("42883", Kind::Function)),
+    ("call note_item(1::int8, 'x')", Accept),
+    ("call note_item(1, 'x')", Detect("42725", Kind::Function)),
+    (
+        "call note_item(now(), 'x')",
+        Detect("42883", Kind::Function),
+    ),
+    ("call add_one(1)", Detect("42809", Kind::Function)),
     ("select make_interval(nope => 1)", Miss("42883")),
     // Casts
     (
@@ -621,8 +649,9 @@ async fn postgres(pool: &PgPool, sql: &str) -> Result<Vec<Option<u32>>, String> 
         transaction.rollback().await.unwrap();
         return result;
     }
-    let describe = pool.describe(sql).await.map_err(code)?;
-    Ok(describe
+    // Parse and Describe only: `describe` also plans the statement, which folds constants.
+    let statement = pool.prepare(sql).await.map_err(code)?;
+    Ok(statement
         .columns()
         .iter()
         .map(|column| column.type_info().oid().map(|oid| oid.0))
@@ -646,7 +675,7 @@ fn analyse(catalog: &Catalog, sql: &str) -> (Vec<FindingKind>, Option<Vec<Option
         collect_lookups: false,
     });
     let node = protobuf::Node { node: Some(root) };
-    let types = query_columns(&node, catalog, &search_path)
+    let types = query_columns(&node, catalog, &search_path, None)
         .map(|columns| columns.into_iter().map(|column| column.ty).collect());
     let findings = resolution.findings.into_iter().map(|f| f.kind).collect();
     (findings, types)
@@ -655,7 +684,9 @@ fn analyse(catalog: &Catalog, sql: &str) -> (Vec<FindingKind>, Option<Vec<Option
 fn kind(finding: &FindingKind) -> Option<Kind> {
     match finding {
         FindingKind::OperatorMismatch { .. } => Some(Kind::Operator),
-        FindingKind::FunctionArgumentMismatch { .. } => Some(Kind::Function),
+        FindingKind::FunctionArgumentMismatch { .. } | FindingKind::NotAProcedure { .. } => {
+            Some(Kind::Function)
+        }
         FindingKind::InvalidCast { .. } => Some(Kind::Cast),
         FindingKind::AssignmentMismatch { .. } => Some(Kind::Assignment),
         FindingKind::FunctionReturnMismatch { .. } => Some(Kind::Return),
@@ -840,7 +871,7 @@ const MERGE_CASES: &[(&str, i32, Expect)] = &[
 
 #[pgls_test_utils::db_test]
 async fn agrees_with_postgres(pool: PgPool) {
-    check_cases(&pool, CASES).await;
+    check_cases(&pool, "", CASES).await;
 }
 
 #[pgls_test_utils::db_test]
@@ -855,32 +886,65 @@ async fn merge_agrees_with_postgres(pool: PgPool) {
         .filter(|(_, since, _)| *since <= version)
         .map(|(sql, _, expect)| (*sql, *expect))
         .collect();
-    check_cases(&pool, &cases).await;
+    check_cases(&pool, "", &cases).await;
 }
 
-/// Checks each case against Postgres and against the static analysis.
-async fn check_cases(pool: &PgPool, cases: &[(&str, Expect)]) {
+/// Every how many signatures the pull requests call: about 1,000 statements, a few seconds. All
+/// of them take minutes.
+const GENERATED_SAMPLE_EVERY: usize = 25;
+
+#[pgls_test_utils::db_test]
+async fn generated_calls_agree_with_postgres(pool: PgPool) {
+    check_generated(&pool, GENERATED_SAMPLE_EVERY).await;
+}
+
+/// Calls every signature, which takes minutes.
+#[ignore]
+#[pgls_test_utils::db_test]
+async fn all_generated_calls_agree_with_postgres(pool: PgPool) {
+    check_generated(&pool, 1).await;
+}
+
+async fn check_generated(pool: &PgPool, every: usize) {
+    let snapshot = Snapshot::load(pool).await.unwrap();
+    let calls = Calls::new(&snapshot);
+    let cases: Vec<String> = calls.generate(every);
+    let cases: Vec<(&str, Expect)> = cases.iter().map(|sql| (sql.as_str(), Postgres)).collect();
+    check_cases(pool, &calls.setup(), &cases).await;
+}
+
+/// The SQLSTATEs of the type errors the analysis reports.
+const TYPE_ERRORS: &[&str] = &[
+    "42883", "42725", "42804", "42846", "42809", "42P13", "428C9",
+];
+
+/// Checks each case against Postgres and against the static analysis, after `SETUP` and then
+/// `setup`.
+async fn check_cases(pool: &PgPool, setup: &str, cases: &[(&str, Expect)]) {
     let before = Arc::new(CatalogBase::new(Arc::new(
         Snapshot::load(pool).await.unwrap(),
     )));
-    pool.execute(SETUP).await.unwrap();
+    let setup = format!("{SETUP}{setup}");
+    pool.execute(setup.as_str()).await.unwrap();
     let after = Arc::new(CatalogBase::new(Arc::new(
         Snapshot::load(pool).await.unwrap(),
     )));
 
     let search_path = vec!["public".to_owned()];
-    let in_snapshot = Catalog::new(Some(after));
-    let mut in_file = Catalog::new(Some(before));
-    for stmt in pgls_query::parse(SETUP).unwrap().stmts() {
+    let in_snapshot = Catalog::from_base(after);
+    let mut in_file = Catalog::from_base(before);
+    for stmt in pgls_query::parse(&setup).unwrap().stmts() {
         crate::apply_resolved(&mut in_file, stmt, &search_path);
     }
 
     let mut failures = Vec::new();
     let (mut typed, mut columns) = (0, 0);
+    // Type errors of Postgres we don't report.
+    let mut missed = Vec::new();
     for (sql, expect) in cases {
         let outcome = postgres(pool, sql).await;
         match (expect, &outcome) {
-            (Accept, Ok(_)) => {}
+            (Accept, Ok(_)) | (Postgres, _) => {}
             (Detect(code, _) | Miss(code), Err(actual)) if code == actual => {}
             _ => {
                 failures.push(format!(
@@ -892,7 +956,7 @@ async fn check_cases(pool: &PgPool, cases: &[(&str, Expect)]) {
         for (mode, catalog) in [("snapshot", &in_snapshot), ("file", &in_file)] {
             let (findings, types) = analyse(catalog, sql);
             match (expect, &outcome) {
-                (Accept, Ok(described)) => {
+                (Accept | Postgres, Ok(described)) => {
                     if !findings.is_empty() {
                         failures.push(format!("{sql}\n    [{mode}] false positive: {findings:?}"));
                     }
@@ -914,11 +978,17 @@ async fn check_cases(pool: &PgPool, cases: &[(&str, Expect)]) {
                         let matches = match (ty, oid) {
                             // Postgres describes a top-level unknown literal as text.
                             (Type::UnknownLiteral, Some(25)) => true,
-                            (Type::Named(TypeId::Snapshot(id)), Some(oid)) => {
-                                *id == i64::from(*oid)
-                            }
-                            // File-created types have no oid to compare with.
-                            (Type::Named(TypeId::File(_)), _) => true,
+                            // And an anonymous row as `record`.
+                            (Type::Record(_), Some(2249)) => true,
+                            // And a domain by its base type ([`SendRowDescriptionMessage`]).
+                            //
+                            // [`SendRowDescriptionMessage`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/common/printtup.c#L208
+                            (Type::Named(id), Some(oid)) => match base_type(catalog, id) {
+                                Decision::Known(TypeId::Snapshot(base)) => base == i64::from(*oid),
+                                // File-created types have no oid to compare with.
+                                Decision::Known(TypeId::File(_)) | Decision::Unknown => true,
+                            },
+                            (Type::Named(TypeId::File(_)), None) => true,
                             _ => false,
                         };
                         if !matches {
@@ -936,10 +1006,375 @@ async fn check_cases(pool: &PgPool, cases: &[(&str, Expect)]) {
                 (Miss(_), _) if findings.iter().any(|f| kind(f).is_some()) => {
                     failures.push(format!("{sql}\n    [{mode}] now detected: {findings:?}"));
                 }
+                (Postgres, Err(code))
+                    if mode == "snapshot"
+                        && TYPE_ERRORS.contains(&code.as_str())
+                        && !findings.iter().any(|f| kind(f).is_some()) =>
+                {
+                    missed.push(format!("{sql} ({code})"));
+                }
                 _ => {}
             }
         }
     }
-    eprintln!("typed {typed} of {columns} output columns");
-    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    eprintln!(
+        "typed {typed} of {columns} output columns, missed {} type errors",
+        missed.len()
+    );
+    assert!(
+        failures.is_empty(),
+        "\n{}\n\nmissed type errors:\n{}",
+        failures.join("\n"),
+        missed.join("\n")
+    );
+}
+
+/// Generates calls of the operators and functions of `pg_catalog`, and the table `t` they read.
+struct Calls<'a> {
+    snapshot: &'a Snapshot,
+    types: rustc_hash::FxHashMap<i64, &'a PostgresType>,
+    /// The types that get a column `c<oid>` and a domain column `d<oid>` in `t`.
+    columns: Vec<&'a PostgresType>,
+    /// The concrete types a polymorphic argument takes, alternating by position: integers, then
+    /// numerics, which `anycompatible` arguments resolve to a common type and `anyelement` ones
+    /// reject.
+    elements: [i64; 2],
+    arrays: [i64; 2],
+    ranges: [i64; 2],
+    multiranges: [i64; 2],
+    /// The types an `Other` argument takes, in turn.
+    others: Vec<i64>,
+}
+
+/// The type of an argument a call passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Concrete {
+    /// A type of `pg_catalog`, by oid, with the columns `c<oid>` and `d<oid>` in `t`.
+    Catalog(i64),
+    /// The enum `mood` of `SETUP`, for `anyenum`, with the columns `cmood` and `dmood`.
+    Enum,
+    /// The composite type `pair` of `SETUP`, for `record`, with the columns `cpair` and `dpair`.
+    Row,
+}
+
+/// How a call passes each argument, alternating by position.
+#[derive(Debug, Clone, Copy)]
+enum Argument {
+    /// A column of `t` of the argument type.
+    Column,
+    /// `null::T`.
+    Typed,
+    /// `'1'`.
+    Unknown,
+    /// `null`.
+    Null,
+    /// A column of a domain over the argument type.
+    Domain,
+    /// `array[..]` of a column of the element type, or of the argument type if it isn't an array.
+    Array,
+    /// A column of another type.
+    Other,
+}
+
+impl Argument {
+    const ALL: [Argument; 7] = [
+        Argument::Column,
+        Argument::Typed,
+        Argument::Unknown,
+        Argument::Null,
+        Argument::Domain,
+        Argument::Array,
+        Argument::Other,
+    ];
+}
+
+/// An operator or function to call.
+struct Signature {
+    /// The name, schema-qualified for a function.
+    name: String,
+    /// The kind of an operator, `None` for a function.
+    kind: Option<OperatorKind>,
+    /// The argument types.
+    arguments: Vec<i64>,
+    /// The parameter names of a function that isn't variadic, empty for an unnamed one.
+    names: Vec<String>,
+    /// The number of trailing arguments with defaults.
+    defaults: usize,
+}
+
+impl Signature {
+    /// How the calls pass the arguments: how many, and from which position on by name. All of
+    /// them by position; without the ones with defaults; and each of those by name from the last
+    /// unnamed parameter on, if that leaves any.
+    fn shapes(&self) -> Vec<(usize, usize)> {
+        let mut counts = vec![self.arguments.len()];
+        if self.defaults > 0 {
+            counts.push(self.arguments.len().saturating_sub(self.defaults));
+        }
+        let mut shapes = Vec::new();
+        for passed in counts {
+            shapes.push((passed, passed));
+            let named_from = (0..passed)
+                .rev()
+                .find(|&i| self.names.get(i).is_none_or(|name| name.is_empty()))
+                .map_or(0, |i| i + 1);
+            if named_from < passed {
+                shapes.push((passed, named_from));
+            }
+        }
+        shapes
+    }
+
+    /// The call with the `passed` arguments, by name from `named_from` on, in reverse order.
+    fn call(&self, passed: &[String], named_from: usize) -> String {
+        match (self.kind, passed) {
+            (Some(OperatorKind::Prefix), [right]) => format!("{} {right}", self.name),
+            (Some(OperatorKind::Infix), [left, right]) => format!("{left} {} {right}", self.name),
+            _ => {
+                let (positional, named) = passed.split_at(named_from.min(passed.len()));
+                let named = named
+                    .iter()
+                    .zip(self.names.get(named_from..).unwrap_or_default())
+                    .rev()
+                    .map(|(value, name)| format!("\"{name}\" => {value}"));
+                let arguments: Vec<String> = positional.iter().cloned().chain(named).collect();
+                format!("{}({})", self.name, arguments.join(", "))
+            }
+        }
+    }
+}
+
+impl<'a> Calls<'a> {
+    fn new(snapshot: &'a Snapshot) -> Self {
+        let types: rustc_hash::FxHashMap<i64, &PostgresType> = snapshot
+            .types
+            .iter()
+            .filter(|ty| ty.schema == "pg_catalog")
+            .map(|ty| (ty.id, ty))
+            .collect();
+        let plain = |ty: &PostgresType| {
+            matches!(
+                ty.typtype.get(),
+                Some(TypeKind::Base | TypeKind::Range | TypeKind::Multirange)
+            )
+        };
+        // Not arrays of the row types of the catalog tables, which have `anyarray` columns.
+        let mut columns: Vec<&PostgresType> = types
+            .values()
+            .copied()
+            .filter(|ty| {
+                plain(ty) && (ty.typelem == 0 || types.get(&ty.typelem).is_some_and(|e| plain(e)))
+            })
+            .collect();
+        columns.sort_by_key(|ty| ty.id);
+        let oid = |name: &str| {
+            snapshot
+                .find_type(name, Some("pg_catalog"))
+                .unwrap_or_else(|| panic!("no type {name}"))
+                .id
+        };
+        Self {
+            snapshot,
+            columns,
+            elements: [oid("int4"), oid("numeric")],
+            arrays: [oid("_int4"), oid("_numeric")],
+            ranges: [oid("int4range"), oid("numrange")],
+            multiranges: [oid("int4multirange"), oid("nummultirange")],
+            others: [
+                "int4",
+                "text",
+                "bool",
+                "timestamptz",
+                "numeric",
+                "jsonb",
+                "_int4",
+            ]
+            .map(oid)
+            .to_vec(),
+            types,
+        }
+    }
+
+    /// Creates the domains and the table `t`.
+    fn setup(&self) -> String {
+        let mut sql = String::new();
+        let mut columns = Vec::new();
+        for ty in &self.columns {
+            sql.push_str(&format!("create domain dom{} as {};\n", ty.id, ty.format));
+            columns.push(format!("c{} {}", ty.id, ty.format));
+            columns.push(format!("d{} dom{}", ty.id, ty.id));
+        }
+        for ty in ["mood", "pair"] {
+            sql.push_str(&format!("create domain dom{ty} as {ty};\n"));
+            columns.push(format!("c{ty} {ty}"));
+            columns.push(format!("d{ty} dom{ty}"));
+        }
+        sql.push_str(&format!("create table t ({});\n", columns.join(", ")));
+        sql
+    }
+
+    /// The concrete type of an argument of type `ty` at `position`, `None` if we don't call it.
+    fn concrete(&self, ty: i64, position: usize) -> Option<Concrete> {
+        let ty = self.types.get(&ty)?;
+        if ty.typtype.get() != Some(TypeKind::Pseudo) {
+            return self.column(ty.id).then_some(Concrete::Catalog(ty.id));
+        }
+        let alternate = position % 2;
+        let oid = match ty.name.as_str() {
+            "anyelement" | "anynonarray" | "anycompatible" | "anycompatiblenonarray" | "any" => {
+                self.elements[alternate]
+            }
+            "anyarray" | "anycompatiblearray" => self.arrays[alternate],
+            "anyrange" | "anycompatiblerange" => self.ranges[alternate],
+            "anymultirange" | "anycompatiblemultirange" => self.multiranges[alternate],
+            "anyenum" => return Some(Concrete::Enum),
+            "record" => return Some(Concrete::Row),
+            _ => return None,
+        };
+        Some(Concrete::Catalog(oid))
+    }
+
+    fn column(&self, ty: i64) -> bool {
+        self.columns.binary_search_by_key(&ty, |ty| ty.id).is_ok()
+    }
+
+    /// An argument of the concrete type `ty`, passed as `how`.
+    fn argument(&self, ty: Concrete, how: Argument, call: usize) -> String {
+        let (key, format) = match ty {
+            Concrete::Catalog(oid) => (oid.to_string(), self.types[&oid].format.as_str()),
+            Concrete::Enum => ("mood".to_owned(), "mood"),
+            Concrete::Row => ("pair".to_owned(), "pair"),
+        };
+        match how {
+            Argument::Column => format!("c{key}"),
+            Argument::Typed => format!("null::{format}"),
+            Argument::Unknown => "'1'".to_owned(),
+            Argument::Null => "null".to_owned(),
+            Argument::Domain => format!("d{key}"),
+            Argument::Array => match ty {
+                Concrete::Catalog(oid)
+                    if self.types[&oid].is_array && self.column(self.types[&oid].typelem) =>
+                {
+                    format!("array[c{}]", self.types[&oid].typelem)
+                }
+                _ => format!("array[c{key}]"),
+            },
+            Argument::Other => {
+                let other = self
+                    .others
+                    .iter()
+                    .cycle()
+                    .skip(call % self.others.len())
+                    .find(|other| Concrete::Catalog(**other) != ty)
+                    .unwrap();
+                format!("c{other}")
+            }
+        }
+    }
+
+    /// The statements calling every `every`th signature, each in one call per argument kind and
+    /// [`Signature::shapes`].
+    fn generate(&self, every: usize) -> Vec<String> {
+        let mut signatures: Vec<Signature> = Vec::new();
+        let mut operators: Vec<&PostgresOperator> = self
+            .snapshot
+            .operators
+            .iter()
+            .filter(|o| o.schema == "pg_catalog")
+            .collect();
+        operators.sort_by_key(|o| o.oid);
+        for operator in operators {
+            let kind = operator.kind.get();
+            let arguments = match kind {
+                Some(OperatorKind::Infix) => vec![operator.left, operator.right],
+                Some(OperatorKind::Prefix) => vec![operator.right],
+                None => continue,
+            };
+            signatures.push(Signature {
+                name: operator.name.clone(),
+                kind,
+                arguments,
+                names: Vec::new(),
+                defaults: 0,
+            });
+        }
+        let mut functions: Vec<&Function> = self
+            .snapshot
+            .functions
+            .iter()
+            .filter(|f| f.schema == "pg_catalog" && f.kind != ProcKind::Procedure)
+            .collect();
+        functions.sort_by_key(|f| f.id);
+        for function in functions {
+            let arguments = function
+                .call_arguments()
+                .map(|arg| {
+                    if arg.mode() == Some(FunctionArgumentMode::Variadic) {
+                        function.variadic_type_id
+                    } else {
+                        arg.type_id
+                    }
+                })
+                .collect();
+            // A variadic argument passes its element type, which its name can't.
+            let names = if function.variadic_type_id == 0 {
+                function
+                    .call_arguments()
+                    .map(|arg| arg.name.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let name = if function
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            {
+                function.name.clone()
+            } else {
+                format!("\"{}\"", function.name)
+            };
+            signatures.push(Signature {
+                name: format!("pg_catalog.{name}"),
+                kind: None,
+                arguments,
+                names,
+                defaults: usize::try_from(function.input_defaults).unwrap_or(0),
+            });
+        }
+
+        let mut statements = Vec::new();
+        for (index, signature) in signatures.iter().enumerate().step_by(every) {
+            let Some(arguments): Option<Vec<Concrete>> = signature
+                .arguments
+                .iter()
+                .enumerate()
+                .map(|(position, ty)| self.concrete(*ty, position))
+                .collect()
+            else {
+                continue;
+            };
+            for (passed, named_from) in signature.shapes() {
+                for call in 0..Argument::ALL.len() {
+                    let values: Vec<String> = arguments[..passed]
+                        .iter()
+                        .enumerate()
+                        .map(|(position, ty)| {
+                            let how = Argument::ALL[(call + position) % Argument::ALL.len()];
+                            self.argument(*ty, how, index + call)
+                        })
+                        .collect();
+                    statements.push(format!(
+                        "select {} from t",
+                        signature.call(&values, named_from)
+                    ));
+                    // A call without arguments is the same whatever the kind.
+                    if passed == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        statements
+    }
 }

@@ -4,10 +4,11 @@ use crate::{
     builder::{CompletionBuilder, PossibleCompletionItem},
     relevance::{CompletionRelevanceData, filtering::CompletionFilter, scoring::CompletionScore},
 };
-use pgls_catalog::{NamePosition, Snapshot};
+use pgls_catalog::Snapshot;
+use pgls_tokenizer::NamePosition;
 use pgls_treesitter::TreesitterContext;
 
-pub fn complete_schemas<'a>(
+pub(crate) fn complete_schemas<'a>(
     ctx: &'a TreesitterContext,
     snapshot: &'a Snapshot,
     builder: &mut CompletionBuilder<'a>,

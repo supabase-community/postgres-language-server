@@ -4,26 +4,19 @@ use pgls_diagnostics::{Error, category};
 use crate::execute::config::ExecutionMode;
 use crate::execute::diagnostics::ResultExt;
 use crate::execute::process_file::workspace_file::WorkspaceFile;
-use crate::execute::process_file::{FileResult, FileStatus, Message, SharedTraversalOptions};
+use crate::execute::process_file::{FileResult, FileStatus, Message};
+use crate::execute::walk::TraversalOptions;
 use pgls_fs::PgLSPath;
-use pgls_workspace::WorkspaceError;
 use pgls_workspace::features::code_actions::FixFileParams;
 use std::path::Path;
-use std::sync::atomic::Ordering;
 
 /// Lints a single file and returns a [FileResult]
-pub(crate) fn check_file<'ctx>(
-    ctx: &'ctx SharedTraversalOptions<'ctx, '_>,
-    path: &Path,
-) -> FileResult {
+pub(crate) fn check_file(ctx: &TraversalOptions, path: &Path) -> FileResult {
     let mut workspace_file = WorkspaceFile::new(ctx, path)?;
     check_with_guard(ctx, &mut workspace_file)
 }
 
-pub(crate) fn check_with_guard<'ctx>(
-    ctx: &'ctx SharedTraversalOptions<'ctx, '_>,
-    workspace_file: &mut WorkspaceFile,
-) -> FileResult {
+fn check_with_guard(ctx: &TraversalOptions, workspace_file: &mut WorkspaceFile) -> FileResult {
     tracing::info_span!("Processes check", path =? workspace_file.path.display()).in_scope(
         move || {
             let mut input = workspace_file.input()?;
@@ -36,10 +29,31 @@ pub(crate) fn check_with_guard<'ctx>(
                 return Ok(FileStatus::Unchanged);
             };
 
+            // Don't write fixes to a file that `--skip-errors` skips.
+            if ctx.config.skip_errors && fix.is_some() {
+                let diagnostics = workspace_file
+                    .guard()
+                    .pull_file_diagnostics(
+                        RuleCategoriesBuilder::default().all().build(),
+                        u32::MAX,
+                        only.clone(),
+                        skip.clone(),
+                    )
+                    .with_file_path_and_code(
+                        workspace_file.path.display().to_string(),
+                        category!("check"),
+                    )?
+                    .diagnostics;
+                if ctx.config.skips(&diagnostics) {
+                    return Ok(ctx.skip_file(&workspace_file.path));
+                }
+            }
+
             if let Some(fix_file_mode) = *fix {
                 let fixed = ctx
                     .workspace
                     .fix_file(FixFileParams {
+                        generation: None,
                         project_key: ctx.project_key,
                         path: PgLSPath::new(&workspace_file.path),
                         fix_file_mode,
@@ -52,11 +66,7 @@ pub(crate) fn check_with_guard<'ctx>(
                     )?;
 
                 if fixed.fixes_applied > 0 && fixed.code != input {
-                    std::fs::write(&workspace_file.path, &fixed.code).map_err(|e| {
-                        Message::from(WorkspaceError::runtime(&format!(
-                            "Could not write to file: {e}"
-                        )))
-                    })?;
+                    workspace_file.write(&fixed.code)?;
                     workspace_file
                         .guard()
                         .change_file(1, fixed.code.clone())
@@ -74,13 +84,13 @@ pub(crate) fn check_with_guard<'ctx>(
                 }
             }
 
-            let max_diagnostics = ctx.remaining_diagnostics.load(Ordering::Relaxed);
-
+            // Every diagnostic counts towards the errors, warnings and fixes of the summary and the
+            // exit code. The printer stops printing them at `--max-diagnostics`.
             let pull_diagnostics_result = workspace_file
                 .guard()
                 .pull_file_diagnostics(
                     RuleCategoriesBuilder::default().all().build(),
-                    max_diagnostics,
+                    u32::MAX,
                     only.clone(),
                     skip.clone(),
                 )
@@ -88,6 +98,10 @@ pub(crate) fn check_with_guard<'ctx>(
                     workspace_file.path.display().to_string(),
                     category!("check"),
                 )?;
+
+            if ctx.config.skips(&pull_diagnostics_result.diagnostics) {
+                return Ok(ctx.skip_file(&workspace_file.path));
+            }
 
             let no_diagnostics = pull_diagnostics_result.diagnostics.is_empty()
                 && pull_diagnostics_result.skipped_diagnostics == 0;

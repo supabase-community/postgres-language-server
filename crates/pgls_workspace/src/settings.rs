@@ -6,18 +6,18 @@ use std::str::FromStr;
 use std::{
     borrow::Cow,
     num::NonZeroU64,
+    ops::Deref,
     path::{Path, PathBuf},
     time::Duration,
 };
 use tracing::{trace, warn};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use pgls_configuration::{
     ConfigurationDiagnostic, LinterConfiguration, PartialConfiguration, TypecheckConfiguration,
     database::PartialDatabaseConfiguration,
     diagnostics::InvalidIgnorePattern,
-    files::FilesConfiguration,
+    files::{DEFAULT_FILE_SIZE_LIMIT, FilesConfiguration},
     format::{
         CastStyle, ClauseBodyStyle, CommaStyle, FormatConfiguration, IndentStyle, KeywordCase,
         Layout, LogicalOperatorPlacement,
@@ -30,6 +30,7 @@ use pgls_configuration::{
     plpgsql_check::PlPgSqlCheckConfiguration,
     semantic_tokens::SemanticTokensConfiguration,
     splinter::SplinterConfiguration,
+    templating::{Template, TemplatingConfiguration},
 };
 use pgls_fs::{PgLSPath, normalize_path};
 use pgls_matcher::Matcher;
@@ -41,7 +42,7 @@ use crate::{
     workspace::{ProjectKey, WorkspaceData},
 };
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 /// The information tracked for each project
 pub struct ProjectData {
     /// The root path of the project. This path should be **absolute**.
@@ -84,16 +85,47 @@ impl ProjectData {
 
     /// The settings that apply to `path`, see [ProjectData::resolve]: those of the deepest nested
     /// configuration file that contains it, or else the root settings.
-    fn settings_for(&self, path: &Path) -> &Settings {
+    fn settings_for(&self, path: &Path) -> PathSettings<'_> {
         let path = self.resolve(path);
-        self.nested
+        let settings = self
+            .nested
             .iter()
             .find(|(directory, _)| path.starts_with(directory))
-            .map_or(&self.settings, |(_, settings)| settings)
+            .map_or(&self.settings, |(_, settings)| settings);
+        PathSettings { settings, path }
     }
 }
 
-#[derive(Debug, Default)]
+/// The settings that apply to a file, with its path as [ProjectData::resolve] resolves it: the
+/// path that their `include` and `ignore` globs match, since a relative glob only matches below
+/// the folder of its configuration file.
+#[derive(Debug)]
+pub struct PathSettings<'a> {
+    settings: &'a Settings,
+    path: PathBuf,
+}
+
+impl<'a> PathSettings<'a> {
+    /// The settings, borrowed for as long as the settings are rather than as long as this value.
+    pub fn settings(&self) -> &'a Settings {
+        self.settings
+    }
+
+    /// The path of the file, below the root of the project if it is in the project.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Deref for PathSettings<'_> {
+    type Target = Settings;
+
+    fn deref(&self) -> &Settings {
+        self.settings
+    }
+}
+
+#[derive(Debug, Default, Clone)]
 /// Type that manages different projects inside the workspace.
 pub struct WorkspaceSettings {
     /// The data of the projects
@@ -164,7 +196,7 @@ impl WorkspaceSettings {
 
     /// The settings of a project that apply to `path`, so that a file uses the nearest
     /// configuration file.
-    pub fn get_settings_for_path(&self, key: ProjectKey, path: &Path) -> Option<&Settings> {
+    pub fn get_settings_for_path(&self, key: ProjectKey, path: &Path) -> Option<PathSettings<'_>> {
         self.data.get(key).map(|project| project.settings_for(path))
     }
 
@@ -202,55 +234,8 @@ impl WorkspaceSettings {
     }
 }
 
-#[derive(Debug)]
-pub struct WorkspaceSettingsHandle<'a> {
-    inner: RwLockReadGuard<'a, WorkspaceSettings>,
-}
-
-impl<'a> WorkspaceSettingsHandle<'a> {
-    pub(crate) fn new(settings: &'a RwLock<WorkspaceSettings>) -> Self {
-        Self {
-            inner: settings.read(),
-        }
-    }
-
-    /// The root settings of a project.
-    pub(crate) fn settings(&self, key: ProjectKey) -> Option<&Settings> {
-        self.inner.get_settings(key)
-    }
-
-    /// The settings of a project that apply to the file at `path`.
-    pub(crate) fn settings_for(&self, key: ProjectKey, path: &Path) -> Option<&Settings> {
-        self.inner.get_settings_for_path(key, path)
-    }
-}
-
-impl AsRef<WorkspaceSettings> for WorkspaceSettingsHandle<'_> {
-    fn as_ref(&self) -> &WorkspaceSettings {
-        &self.inner
-    }
-}
-
-pub struct WorkspaceSettingsHandleMut<'a> {
-    inner: RwLockWriteGuard<'a, WorkspaceSettings>,
-}
-
-impl<'a> WorkspaceSettingsHandleMut<'a> {
-    pub(crate) fn new(settings: &'a RwLock<WorkspaceSettings>) -> Self {
-        Self {
-            inner: settings.write(),
-        }
-    }
-}
-
-impl AsMut<WorkspaceSettings> for WorkspaceSettingsHandleMut<'_> {
-    fn as_mut(&mut self) -> &mut WorkspaceSettings {
-        &mut self.inner
-    }
-}
-
 /// Global settings for the entire workspace
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Settings {
     /// Filesystem settings for the workspace
     pub files: FilesSettings,
@@ -278,6 +263,9 @@ pub struct Settings {
 
     /// Migrations settings
     pub migrations: Option<MigrationSettings>,
+
+    /// The files that are format strings of a host language
+    pub templating: TemplatingSettings,
 
     /// Inlay hint settings for the workspace
     pub inlay_hints: InlayHintsSettings,
@@ -319,7 +307,7 @@ impl Settings {
 
         // splinter part
         if let Some(splinter) = configuration.splinter {
-            self.splinter = to_splinter_settings(SplinterConfiguration::from(splinter));
+            self.splinter = SplinterSettings::try_from(SplinterConfiguration::from(splinter))?;
         }
 
         // formatter part
@@ -360,6 +348,14 @@ impl Settings {
             self.semantic_tokens = SemanticTokensSettings {
                 enabled: SemanticTokensConfiguration::from(semantic_tokens).enabled,
             };
+        }
+
+        // templating part
+        if let Some(templating) = configuration.templating {
+            self.templating = TemplatingSettings::new(
+                working_directory.clone(),
+                TemplatingConfiguration::from(templating),
+            )?;
         }
 
         // Migrations settings
@@ -418,16 +414,24 @@ fn to_linter_settings(
         enabled: conf.enabled,
         rules: Some(conf.rules),
         groups: conf.groups,
-        ignored_files: to_matcher(working_directory.clone(), Some(&conf.ignore))?,
-        included_files: to_matcher(working_directory.clone(), Some(&conf.include))?,
+        paths: PathFilter::new(working_directory, &conf.include, &conf.ignore)?,
     })
 }
 
-fn to_splinter_settings(conf: SplinterConfiguration) -> SplinterSettings {
-    SplinterSettings {
-        enabled: conf.enabled,
-        ignore: conf.ignore,
-        rules: Some(conf.rules),
+impl TryFrom<SplinterConfiguration> for SplinterSettings {
+    type Error = WorkspaceError;
+
+    /// ## Errors
+    ///
+    /// An ignore pattern that isn't a valid glob.
+    fn try_from(conf: SplinterConfiguration) -> Result<Self, Self::Error> {
+        conf.get_global_ignore_matcher()?;
+        conf.rules.get_ignore_matchers()?;
+        Ok(Self {
+            enabled: conf.enabled,
+            ignore: conf.ignore,
+            rules: Some(conf.rules),
+        })
     }
 }
 
@@ -452,8 +456,7 @@ fn to_formatter_settings(
         isolate_semicolon: conf.isolate_semicolon,
         function_argument_groups: conf.function_argument_groups,
         skip_fn_bodies: conf.skip_fn_bodies,
-        ignored_files: to_matcher(working_directory.clone(), Some(&conf.ignore))?,
-        included_files: to_matcher(working_directory.clone(), Some(&conf.include))?,
+        paths: PathFilter::new(working_directory, &conf.include, &conf.ignore)?,
     })
 }
 
@@ -513,8 +516,7 @@ fn to_file_settings(
         Some(config) => Some(FilesSettings {
             max_size: config.max_size,
             git_ignore,
-            ignored_files: to_matcher(working_directory.clone(), Some(&config.ignore))?,
-            included_files: to_matcher(working_directory, Some(&config.include))?,
+            paths: PathFilter::new(working_directory, &config.include, &config.ignore)?,
         }),
         _ => None,
     })
@@ -553,7 +555,7 @@ pub fn to_matcher(
 ) -> Result<Matcher, WorkspaceError> {
     let mut matcher = Matcher::empty();
     if let Some(working_directory) = working_directory {
-        matcher.set_root(working_directory)
+        matcher.set_root(normalize_path(&working_directory))
     }
     if let Some(string_set) = string_set {
         for pattern in string_set.iter() {
@@ -569,7 +571,7 @@ pub fn to_matcher(
 }
 
 /// Linter settings for the entire workspace
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LinterSettings {
     /// Enabled by default
     pub enabled: bool,
@@ -580,11 +582,15 @@ pub struct LinterSettings {
     /// The level of all rules of a group
     pub groups: pgls_configuration::linter::Groups,
 
-    /// List of ignored paths/files to match
-    pub ignored_files: Matcher,
+    /// The files that are linted: `linter.include` and `linter.ignore`.
+    pub paths: PathFilter,
+}
 
-    /// List of included paths/files to match
-    pub included_files: Matcher,
+impl LinterSettings {
+    /// Whether the lint rules run on the file at `path`.
+    pub fn is_linted(&self, path: &Path) -> bool {
+        self.enabled && self.paths.contains(path)
+    }
 }
 
 impl Default for LinterSettings {
@@ -593,14 +599,13 @@ impl Default for LinterSettings {
             enabled: true,
             rules: Some(pgls_configuration::linter::Rules::default()),
             groups: Default::default(),
-            ignored_files: Matcher::empty(),
-            included_files: Matcher::empty(),
+            paths: PathFilter::default(),
         }
     }
 }
 
 /// Splinter (database linter) settings for the entire workspace
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SplinterSettings {
     /// Enabled by default
     pub enabled: bool,
@@ -634,7 +639,7 @@ impl SplinterSettings {
 }
 
 /// Formatter settings for the entire workspace
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FormatterSettings {
     /// Disabled by default (beta)
     pub enabled: bool,
@@ -685,11 +690,47 @@ pub struct FormatterSettings {
     /// If true, skip formatting of SQL function bodies (keep them verbatim). Default: false.
     pub skip_fn_bodies: bool,
 
-    /// List of ignored paths/files to match
-    pub ignored_files: Matcher,
+    /// The files that are formatted: `format.include` and `format.ignore`.
+    pub paths: PathFilter,
+}
 
-    /// List of included paths/files to match
-    pub included_files: Matcher,
+/// The files that are format strings of a host language.
+#[derive(Debug, Default, Clone)]
+pub struct TemplatingSettings {
+    /// `templating.syntax`.
+    pub syntax: Template,
+
+    /// The files that are templates: `templating.include` and `templating.ignore`.
+    pub paths: PathFilter,
+}
+
+impl TemplatingSettings {
+    /// The settings of `templating`, with globs relative to `working_directory`.
+    pub fn new(
+        working_directory: Option<PathBuf>,
+        conf: TemplatingConfiguration,
+    ) -> Result<Self, WorkspaceError> {
+        Ok(Self {
+            syntax: conf.syntax,
+            paths: PathFilter::new(working_directory, &conf.include, &conf.ignore)?,
+        })
+    }
+
+    /// The template syntax of the file at `path`.
+    pub fn template_of(&self, path: &Path) -> Template {
+        if self.paths.contains(path) {
+            self.syntax
+        } else {
+            Template::None
+        }
+    }
+}
+
+impl FormatterSettings {
+    /// Whether the file at `path` is formatted.
+    pub fn is_formatted(&self, path: &Path) -> bool {
+        self.enabled && self.paths.contains(path)
+    }
 }
 
 impl Default for FormatterSettings {
@@ -711,14 +752,13 @@ impl Default for FormatterSettings {
             isolate_semicolon: false,
             function_argument_groups: Default::default(),
             skip_fn_bodies: false,
-            ignored_files: Matcher::empty(),
-            included_files: Matcher::empty(),
+            paths: PathFilter::default(),
         }
     }
 }
 
 /// Pglinter (database linter via pglinter extension) settings for the entire workspace
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PglinterSettings {
     /// Disabled by default (pglinter extension might not be installed)
     pub enabled: bool,
@@ -765,7 +805,7 @@ impl Default for SemanticTokensSettings {
 }
 
 /// plpgsql_check settings for the entire workspace
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlPgSqlCheckSettings {
     pub enabled: bool,
     pub fatal_errors: bool,
@@ -801,7 +841,7 @@ impl Default for PlPgSqlCheckSettings {
 }
 
 /// Type checking settings for the entire workspace
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TypecheckSettings {
     /// Enabled by default
     pub enabled: bool,
@@ -927,6 +967,13 @@ impl Default for DatabaseSettings {
 }
 
 impl From<PartialDatabaseConfiguration> for DatabaseSettings {
+    #[cfg_attr(
+        not(feature = "db"),
+        allow(
+            unused_mut,
+            reason = "only the `db` feature reads the connection string"
+        )
+    )]
     fn from(value: PartialDatabaseConfiguration) -> Self {
         let d = DatabaseSettings::default();
 
@@ -940,20 +987,15 @@ impl From<PartialDatabaseConfiguration> for DatabaseSettings {
         });
 
         let has_host = value.host.is_some();
-        #[cfg_attr(not(feature = "db"), allow(unused_mut))]
         let mut database = value.database.unwrap_or(d.database);
-        #[cfg_attr(not(feature = "db"), allow(unused_mut))]
         let mut host = value.host.unwrap_or(d.host);
-        #[cfg_attr(not(feature = "db"), allow(unused_mut))]
         let mut port = value.port.unwrap_or(d.port);
-        #[cfg_attr(not(feature = "db"), allow(unused_mut))]
         let mut username = value.username.unwrap_or(d.username);
 
         let disable_connection = value.disable_connection.is_some_and(|disabled| disabled);
 
         // Parse connection string to extract host/port/username/database (DB mode only). An
         // invalid one disables the connection instead of failing the whole configuration.
-        #[cfg_attr(not(feature = "db"), allow(unused_mut))]
         let mut connection_string_error: Option<String> = None;
         #[cfg(feature = "db")]
         if let Some(uri) = connection_string.as_ref() {
@@ -1078,23 +1120,20 @@ pub fn connection_string_error(configuration: &PartialDatabaseConfiguration) -> 
 }
 
 /// Filesystem settings for the entire workspace
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FilesSettings {
     /// File size limit in bytes
     pub max_size: NonZeroU64,
 
-    /// List of paths/files to matcher
-    pub ignored_files: Matcher,
-
-    /// List of paths/files to matcher
-    pub included_files: Matcher,
+    /// `files.include` and `files.ignore`.
+    pub paths: PathFilter,
 
     /// gitignore file patterns
     pub git_ignore: Option<Gitignore>,
 }
 
 /// Migration settings
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MigrationSettings {
     pub path: Option<PathBuf>,
     pub after: Option<MigrationVersion>,
@@ -1162,11 +1201,6 @@ fn to_migration_settings(
     }
 }
 
-/// Limit the size of files to 1.0 MiB by default
-pub(crate) const DEFAULT_FILE_SIZE_LIMIT: NonZeroU64 =
-    // SAFETY: This constant is initialized with a non-zero value
-    NonZeroU64::new(1024 * 1024).unwrap();
-
 impl FilesSettings {
     /// The files settings of a configuration, without applying the rest of it.
     pub fn from_configuration(
@@ -1186,11 +1220,7 @@ impl FilesSettings {
 
     /// Whether a file is ignored by `files.ignore`/`files.include` or the VCS ignore file.
     pub fn is_ignored(&self, path: &Path) -> bool {
-        let is_included = self.included_files.is_empty()
-            || is_dir(path)
-            || self.included_files.matches_path(path);
-        !is_included
-            || self.ignored_files.matches_path(path)
+        !self.paths.contains(path)
             || self.git_ignore.as_ref().is_some_and(|ignore| {
                 // `matched_path_or_any_parents` panics if `source` is not under the gitignore root.
                 // This checks excludes absolute paths that are not a prefix of the base root.
@@ -1211,12 +1241,43 @@ fn is_dir(path: &Path) -> bool {
     path.is_dir() || (path.is_symlink() && std::fs::read_link(path).is_ok_and(|path| path.is_dir()))
 }
 
+/// The files that a section of the configuration applies to, from its `include` and `ignore`
+/// globs.
+#[derive(Debug, Default, Clone)]
+pub struct PathFilter {
+    /// The globs of `include`. Without any, every path is included.
+    pub included: Matcher,
+    /// The globs of `ignore`.
+    pub ignored: Matcher,
+}
+
+impl PathFilter {
+    /// The globs of `include` and `ignore`, relative to `working_directory`.
+    pub fn new(
+        working_directory: Option<PathBuf>,
+        include: &StringSet,
+        ignore: &StringSet,
+    ) -> Result<Self, WorkspaceError> {
+        Ok(Self {
+            included: to_matcher(working_directory.clone(), Some(include))?,
+            ignored: to_matcher(working_directory, Some(ignore))?,
+        })
+    }
+
+    /// Whether the section applies to `path`: it is included and not ignored. A directory always
+    /// counts as included, so that the files below it are matched on their own.
+    pub fn contains(&self, path: &Path) -> bool {
+        let is_included =
+            self.included.is_empty() || is_dir(path) || self.included.matches_path(path);
+        is_included && !self.ignored.matches_path(path)
+    }
+}
+
 impl Default for FilesSettings {
     fn default() -> Self {
         Self {
             max_size: DEFAULT_FILE_SIZE_LIMIT,
-            ignored_files: Matcher::empty(),
-            included_files: Matcher::empty(),
+            paths: PathFilter::default(),
             git_ignore: None,
         }
     }
@@ -1229,8 +1290,34 @@ mod tests {
     use pgls_configuration::StringSet;
     use pgls_configuration::database::PartialDatabaseConfiguration;
 
-    use super::{DatabaseSettings, Settings, WorkspaceSettings, migrations_problems};
+    use super::{
+        DatabaseSettings, Settings, SplinterSettings, WorkspaceSettings, migrations_problems,
+    };
     use crate::workspace::ProjectKey;
+
+    /// An invalid splinter ignore pattern is a configuration error, globally and per rule. It
+    /// used to be dropped without a message.
+    #[test]
+    fn reports_an_invalid_splinter_ignore_pattern() {
+        let settings = |json: &str| {
+            let partial: pgls_configuration::splinter::PartialSplinterConfiguration =
+                serde_json::from_str(json).unwrap();
+            SplinterSettings::try_from(pgls_configuration::splinter::SplinterConfiguration::from(
+                partial,
+            ))
+        };
+
+        assert!(settings(r#"{ "ignore": ["public.my_table", "audit.*"] }"#).is_ok());
+        assert!(settings(r#"{ "ignore": ["public.[a"] }"#).is_err());
+        assert!(
+            settings(
+                r#"{ "rules": { "performance": { "noPrimaryKey": {
+                    "level": "warn", "options": { "ignore": ["public.***"] }
+                } } } }"#
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn reports_an_after_that_is_not_a_version_of_the_tool() {

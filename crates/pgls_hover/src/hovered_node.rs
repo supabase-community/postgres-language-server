@@ -1,4 +1,4 @@
-use pgls_catalog::identifier_name;
+use pgls_query::Identifier;
 use pgls_treesitter::WrappingClause;
 
 #[derive(Debug)]
@@ -10,7 +10,7 @@ pub(crate) enum HoveredNode {
     Role(String),
     PostgresType((Option<String>, String)),
 
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "policies aren't found under the cursor yet")]
     Policy((Option<String>, String)),
 }
 
@@ -23,7 +23,7 @@ impl HoveredNode {
         }
 
         // The catalog holds names, not identifiers as written.
-        let name = identifier_name(&node_content);
+        let name = Identifier::new(&node_content).name();
 
         let under_cursor = &ctx.node_under_cursor;
 

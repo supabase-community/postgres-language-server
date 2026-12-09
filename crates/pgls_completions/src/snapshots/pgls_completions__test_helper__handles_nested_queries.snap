@@ -56,9 +56,9 @@ on u.id = subquery.id;
 Results:
 id - private.audio_books.id (Column)
 narrator_id - private.audio_books.narrator_id (Column)
-id - public.audio_books.id (Column)
-name - public.users.name (Column)
-narrator - public.audio_books.narrator (Column)
+audio_books - public.audio_books (Table)
+users - public.users (Table)
+private - private (Schema)
 
 --------------
 
@@ -71,9 +71,9 @@ on u.id = subquery.id;
 Results:
 id - private.audio_books.id (Column)
 narrator_id - private.audio_books.narrator_id (Column)
-id - public.audio_books.id (Column)
-ident - pg_catalog.pg_backend_memory_contexts.ident (Column)
-identity_cycle - information_schema.columns.identity_cycle (Column)
+interval - interval (Keyword)
+audio_books - public.audio_books (Table)
+private.audio_books - private.audio_books (Table)
 
 --------------
 
@@ -87,9 +87,9 @@ on u.id = subquery.id;
 Results:
 narrator_id - private.audio_books.narrator_id (Column)
 id - private.audio_books.id (Column)
-name - public.users.name (Column)
-narrator - public.audio_books.narrator (Column)
-id - public.audio_books.id (Column)
+audio_books - public.audio_books (Table)
+users - public.users (Table)
+private - private (Schema)
 
 --------------
 
@@ -102,10 +102,9 @@ on u.id = subquery.id;
 
 Results:
 narrator_id - private.audio_books.narrator_id (Column)
-name - public.users.name (Column)
-narrator - public.audio_books.narrator (Column)
-n_dead_tup - pg_catalog.pg_stat_all_tables.n_dead_tup (Column)
-n_distinct - pg_catalog.pg_stats.n_distinct (Column)
+null - null (Keyword)
+information_schema - information_schema (Schema)
+_sqlx_migrations - public._sqlx_migrations (Table)
 
 --------------
 

@@ -5,13 +5,9 @@
 //! resolution. Calls with unknown argument types, or that match no function or more than one,
 //! get none.
 
-// Inlay hints read the client's SQL and the database's catalog, so a panic on unexpected input
-// takes down the server for every connected editor.
-#![warn(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
-
-use pgls_catalog::{CatalogView, identifier_name};
-use pgls_query::NodeEnum;
+use pgls_catalog::Catalog;
 use pgls_query::protobuf::{ScanToken, Token};
+use pgls_query::{Identifier, NodeEnum};
 use pgls_resolve::{FunctionContext, Reference, ResolveParams, resolve};
 use pgls_text_size::TextSize;
 
@@ -19,7 +15,7 @@ pub struct InlayHintsParams<'a> {
     pub stmt: &'a NodeEnum,
     /// The statement text. The AST's locations point into it.
     pub sql: &'a str,
-    pub catalog: &'a dyn CatalogView,
+    pub catalog: &'a Catalog,
     /// The explicit search path of the session.
     pub search_path: &'a [String],
     /// Set when the statement is the body of a SQL function.
@@ -145,11 +141,11 @@ pub fn inlay_hints_of_references(
             {
                 continue;
             }
-            let Some(Ok(offset)) = tokens.first().map(|token| u32::try_from(token.start)) else {
+            let Some(range) = tokens.first().and_then(|token| token.range()) else {
                 continue;
             };
             hints.push(InlayHint {
-                offset: TextSize::new(offset),
+                offset: range.start(),
                 label: format!("{name}:"),
                 kind: InlayHintKind::Parameter,
             });
@@ -229,11 +225,7 @@ fn is_reference_to(sql: &str, tokens: &[ScanToken], name: &str) -> bool {
         [first, rest @ ..] if first.token() == Token::Variadic => rest,
         _ => tokens,
     };
-    let text = |token: &ScanToken| {
-        let start = usize::try_from(token.start).ok()?;
-        let end = usize::try_from(token.end).ok()?;
-        sql.get(start..end)
-    };
+    let text = |token: &ScanToken| token.text(sql);
     let well_formed = tokens.len() % 2 == 1
         && tokens.iter().enumerate().all(|(i, token)| {
             let is_dot = token.token() == Token::Ascii46;
@@ -247,7 +239,7 @@ fn is_reference_to(sql: &str, tokens: &[ScanToken], name: &str) -> bool {
         && tokens
             .last()
             .and_then(text)
-            .is_some_and(|last| identifier_name(last) == name)
+            .is_some_and(|last| Identifier::new(last).name() == name)
 }
 
 /// Postgres treats every non-ASCII character as a letter in identifiers.

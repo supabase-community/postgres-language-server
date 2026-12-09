@@ -48,11 +48,13 @@ new-lintrule group rulename severity="error":
 # Format Rust, JS and TOML files
 format:
 	cargo fmt
+	cargo fmt --manifest-path fuzz/Cargo.toml
 	taplo format
 	bun oxfmt packages/
 
 format-ci:
 	cargo fmt --all --check
+	cargo fmt --manifest-path fuzz/Cargo.toml --check
 	taplo format --check
 	bun oxfmt --check packages/
 
@@ -94,6 +96,24 @@ test-crate name:
 test-doc:
 	cargo test --doc
 
+# Runs the CLI and the fuzzers' oracles over the real-world SQL in crates/pgls_cli/tests/corpus.toml and compares a summary per source with its snapshot. Fetches the sources on the first run.
+corpus:
+	cargo test -p pgls_cli --release --test corpus -- --ignored
+
+# Fuzzes a target of fuzz/ (splitter_vs_parser, formatter_roundtrip, lexer_vs_scan, lsp_messages, lsp_sessions, lsp_steps) for the given seconds, with debug assertions, e.g. just fuzz splitter_vs_parser 600.
+# With CC=$PWD/fuzz/asan-cc RUSTFLAGS="-Clinker=clang -Clink-arg=-fsanitize=address", libpg_query and the tree-sitter grammar run under AddressSanitizer.
+# Seeded from the regression SQL and the corpus test's sources if fetched (target/tmp/corpus), with a dictionary of Postgres' keywords and the target's tokens if the seeds generator writes one (fuzz/seeds/<target>.dict); extra arguments go to libFuzzer. A crash is saved in fuzz/artifacts/<target>/ and reruns with
+# cargo fuzz run --fuzz-dir fuzz -s none -a <target> <file>. The target is the host's: a prebuilt cargo-fuzz builds for its own (musl) otherwise.
+# lsp_sessions reads an editor session from its input, not SQL, and runs a few sessions a second, so it starts from its own corpus and new random sessions (fuzz/seeds/lsp_sessions), with inputs of any length.
+# Its coverage is the edges only: how often the server's threads run a piece of code depends on the timing, so the hit counts would keep adding inputs to its corpus.
+# lsp_messages runs a few hundred inputs a second, so it starts from a sample of the SQL seeds (fuzz/seeds/lsp_messages): all of them took its whole nightly time to replay.
+# lsp_steps reads the choices of the seeded simulation's walk from its input, one or two bytes each, so it also starts from random inputs (fuzz/seeds/lsp_steps). Its walk ends after 256 choices, about 700 bytes, so its inputs are at most 1024 bytes.
+fuzz target seconds="300" *args:
+	cp Cargo.lock fuzz/Cargo.lock
+	env -u CC -u RUSTFLAGS cargo run --manifest-path fuzz/Cargo.toml --example seeds -- target/tmp/corpus
+	mkdir -p fuzz/corpus/{{target}}
+	cargo fuzz run --fuzz-dir fuzz -s none -a --target "$(rustc -vV | sed -n 's/^host: //p')" {{target}} fuzz/corpus/{{target}} {{ if target == "lsp_sessions" { "fuzz/seeds/lsp_sessions -- -len_control=0 -use_counters=0" } else if target == "lsp_steps" { "fuzz/seeds/lsp_steps --" } else if target == "lsp_messages" { "fuzz/seeds/lsp_messages --" } else { "fuzz/seeds/inputs crates/pgls_statement_splitter/tests/data --" } }} $(test -f fuzz/seeds/{{target}}.dict && echo -dict=fuzz/seeds/{{target}}.dict) -max_len={{ if target == "lsp_steps" { "1024" } else { "4096" } }} -timeout=30 -max_total_time={{seconds}} {{args}}
+
 # Alias for `cargo clippy`, it runs clippy on the whole codebase
 lint:
   cargo clippy
@@ -104,7 +124,14 @@ lint:
 check:
   just format-ci
   cargo clippy --workspace --all-targets -- -D warnings
+  just lint-features
   just check-codegen
+
+# Lints the feature sets that `cargo clippy --workspace` misses, like CI's "Lint Project" job. It unifies features,
+# so `db` is always on, which `pgls_wasm` builds without, and the recorder of the regression fixtures always off
+lint-features:
+  cargo clippy -p pgls_workspace -p pgls_catalog --no-default-features --all-targets -- -D warnings
+  cargo clippy -p pgls_postgres_regress --features record --all-targets -- -D warnings
 
 # Compares a snapshot of the working tree (tracked and untracked files) before and after, so it also works with uncommitted changes.
 # Fails if `just gen-lint` changes any file, like CI's "Check Codegen" job
@@ -148,13 +175,25 @@ lint-ci-versions:
 
 lint-ci:
   cargo sqlx prepare --check --workspace
-  cargo clippy --fix
+  cargo clippy --workspace --all-targets -- -D warnings
   cargo run -p rules_check
   bun oxlint --fix packages/
 
 serve-docs:
     uv sync
     uv run zensical serve
+
+# Records the README demos (docs/images/cli-demo.gif, docs/images/lsp-demo.gif) with VHS against a
+# throwaway Postgres on port 54329. Pass a binary to record it instead of a release build.
+demos bin="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bin="{{bin}}"
+    if [ -z "$bin" ]; then
+      cargo build --release -p pgls_cli
+      bin=target/release/postgres-language-server
+    fi
+    nix shell --inputs-from . nixpkgs#vhs nixpkgs#neovim -c docs/demos/record.sh "$bin"
 
 # When you finished coding, run this command. Note that you should have already committed your changes.
 # If you haven't run `sqlx prepare` at least once, you need to run `docker compose up`

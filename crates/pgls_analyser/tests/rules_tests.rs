@@ -1,3 +1,10 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
+)]
+
 use core::slice;
 use std::{
     collections::{HashMap, HashSet},
@@ -7,6 +14,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+use dir_test::{Fixture, dir_test};
 use pgls_analyse::{AnalysisFilter, Applicability, RuleFilter};
 use pgls_analyser::{
     AnalysableStatement, Analyser, AnalyserConfig, AnalyserParams, LinterDiagnostic, LinterOptions,
@@ -15,6 +23,7 @@ use pgls_analyser::{
 use pgls_console::StdDisplay;
 use pgls_diagnostics::PrintDiagnostic;
 use pgls_migrations::{Direction, Unit};
+use pgls_text_edit::RangeEdit;
 use pgls_text_size::{TextRange, TextSize};
 
 static TYPECHECK_CATALOG: OnceLock<Arc<pgls_catalog::CatalogBase>> = OnceLock::new();
@@ -22,7 +31,7 @@ static TYPECHECK_CATALOG: OnceLock<Arc<pgls_catalog::CatalogBase>> = OnceLock::n
 fn typecheck_catalog() -> Arc<pgls_catalog::CatalogBase> {
     TYPECHECK_CATALOG
         .get_or_init(|| {
-            let database_url = pgls_test_utils::db::database_url();
+            let database_url = pgls_test_utils::db::database_url().unwrap_or_else(|error| panic!("{error}"));
             let runtime = tokio::runtime::Runtime::new().expect("failed to create test database runtime");
             let snapshot = runtime.block_on(async {
                 let pool = sqlx::postgres::PgPoolOptions::new()
@@ -45,7 +54,7 @@ fn typecheck_catalog() -> Arc<pgls_catalog::CatalogBase> {
 }
 
 fn builtin_snapshot(mut snapshot: pgls_catalog::Snapshot) -> pgls_catalog::Snapshot {
-    let is_builtin = |schema: &str| matches!(schema, "pg_catalog" | "information_schema");
+    let is_builtin = pgls_catalog::Schema::is_builtin;
 
     snapshot.schemas.retain(|schema| is_builtin(&schema.name));
     snapshot.schemas.push(pgls_catalog::Schema {
@@ -89,12 +98,14 @@ fn builtin_snapshot(mut snapshot: pgls_catalog::Snapshot) -> pgls_catalog::Snaps
     snapshot
 }
 
-pgls_test_macros::gen_tests! {
-  "tests/specs/**/*.sql",
-  crate::rule_test
-}
-
-fn rule_test(full_path: &'static str, _: &str, _: &str) {
+#[dir_test(
+    dir: "$CARGO_MANIFEST_DIR/tests/specs",
+    glob: "**/*.sql",
+    loader: read_to_string,
+)]
+#[dir_test_attr(#[allow(non_snake_case, reason = "test names come from camelCase rule directories")])]
+fn rule_test(fixture: Fixture<std::io::Result<String>>) {
+    let full_path = fixture.path();
     let input_file = Path::new(full_path);
 
     let (group, rule, fname) = parse_test_path(input_file);
@@ -105,8 +116,11 @@ fn rule_test(full_path: &'static str, _: &str, _: &str) {
         ..Default::default()
     };
 
-    let query =
-        read_to_string(full_path).unwrap_or_else(|_| panic!("Failed to read file: {full_path} "));
+    let query = fixture
+        .content()
+        .as_ref()
+        .unwrap_or_else(|_| panic!("Failed to read file: {full_path} "))
+        .clone();
 
     let options = LinterOptions::default();
     let analyser = Analyser::new(AnalyserConfig {
@@ -203,7 +217,8 @@ fn analyse(
                 stmts.push(
                     AnalysableStatement::new(root, *r)
                         .with_sql(text)
-                        .with_identifier_parameters(conversion.has_identifier_parameters),
+                        .with_identifier_parameters(conversion.has_identifier_parameters)
+                        .with_unknown_values(!conversion.string_replacements.is_empty()),
                 );
                 stmts.extend(body);
             }
@@ -214,16 +229,27 @@ fn analyse(
         }
     }
 
-    analyser.run(AnalyserParams {
-        stmts,
-        unparsable,
-        catalog_base: catalog,
-        search_path: vec!["public".into()],
-        typecheck: is_typecheck,
-        sections: migration_sections(query),
-        source: Some(query.to_owned()),
-        ..Default::default()
-    })
+    // Like the workspace, the fixes that don't keep the SQL valid are not used.
+    analyser
+        .analyse(AnalyserParams {
+            stmts,
+            unparsable,
+            catalog_base: catalog,
+            search_path: vec!["public".into()],
+            typecheck: is_typecheck,
+            sections: migration_sections(query),
+            ..Default::default()
+        })
+        .diagnostics
+        .into_iter()
+        .map(|diagnostic| {
+            let fix = diagnostic
+                .get_fix()
+                .filter(|fix| fix.keeps_sql_valid(query, &split.ranges))
+                .cloned();
+            diagnostic.maybe_fix(fix)
+        })
+        .collect()
 }
 
 /// Applies all fixes, safe and unsafe, until none is left, like `check --fix --unsafe`. That must
@@ -242,20 +268,21 @@ fn assert_fixes_converge(
             .filter_map(LinterDiagnostic::get_fix)
             .collect();
         fixes.sort_by_key(|fix| fix.range().map(TextRange::start));
-        let mut combined = RuleFix::new("");
+        let mut edits: Vec<RangeEdit> = Vec::new();
         for fix in fixes {
-            let overlaps = combined
-                .range()
+            let overlaps = edits
+                .last()
                 .zip(fix.range())
-                .is_some_and(|(previous, range)| range.start() <= previous.end());
+                .is_some_and(|(previous, range)| range.start() <= previous.range.end());
             if !overlaps {
-                combined.edits.extend(fix.edits.iter().cloned());
+                edits.extend_from_slice(fix.edits());
             }
         }
-        if combined.edits.is_empty() {
+        if edits.is_empty() {
             return;
         }
-        code = combined.apply(&code);
+        code = RangeEdit::apply_all(&code, TextSize::from(0), &edits)
+            .expect("the fixes don't fit the text");
     }
     panic!("the fixes still change the input after 10 passes:\n{code}");
 }
@@ -371,7 +398,9 @@ fn write_fix(snapshot: &mut String, query: &str, fix: &RuleFix) {
         Applicability::Always => "safe",
         Applicability::MaybeIncorrect => "unsafe",
     };
-    let fixed = fix.apply(query);
+    let fixed = fix
+        .apply(query)
+        .expect("the edits of the fix don't fit the input");
     let parses =
         |sql: &str| pgls_query::parse(&pgls_lexer::convert_to_positional_params(sql)).is_ok();
     if parses(query) {

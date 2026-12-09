@@ -2,16 +2,22 @@
 //!
 //! These tests configure pglinter thresholds to 0% so rules fire deterministically.
 //!
-//! Note: These tests require the pglinter extension to be installed, which is only
-//! available on Linux (via Docker) and macOS. Windows CI does not have pglinter.
+//! Note: These tests require the pglinter extension, which only the Linux test database (the
+//! Docker image) has.
 
-#![cfg(not(target_os = "windows"))]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
+)]
+#![cfg(target_os = "linux")]
 
 use pgls_analyse::AnalysisFilter;
 use pgls_catalog::Snapshot;
 use pgls_console::fmt::{Formatter, HTML};
 use pgls_diagnostics::{Diagnostic, LogCategory, Visit};
-use pgls_pglinter::{PglinterCache, PglinterParams, run_pglinter};
+use pgls_pglinter::{PglinterParams, run_pglinter};
 use sqlx::PgPool;
 use std::fmt::Write;
 use std::io;
@@ -113,10 +119,6 @@ impl TestSetup<'_> {
             .await
             .expect("Failed to load snapshot");
 
-        let cache = PglinterCache::load(self.test_db, &snapshot)
-            .await
-            .expect("Failed to load pglinter cache");
-
         let filter = AnalysisFilter::default();
         let diagnostics = run_pglinter(
             PglinterParams {
@@ -124,7 +126,6 @@ impl TestSetup<'_> {
                 snapshot: &snapshot,
             },
             &filter,
-            Some(&cache),
         )
         .await
         .expect("Failed to run pglinter checks");

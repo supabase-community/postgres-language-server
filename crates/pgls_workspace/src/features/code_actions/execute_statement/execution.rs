@@ -20,6 +20,13 @@ use crate::workspace::server::DatabasePools;
 /// holds.
 const CURSOR: &str = "pgls_statement";
 
+/// How long a cancelled statement may keep running before it is cancelled again.
+const CANCEL_RETRY_PERIOD: Duration = Duration::from_millis(100);
+
+/// The most cancels sent for one execution. Each takes a connection of the pool, and a
+/// statement that ignores this many doesn't react to cancels.
+const CANCEL_ATTEMPTS_MAX: usize = 50;
+
 /// How to execute a statement.
 pub(crate) struct ExecuteOptions {
     /// Whether the statement is a query that a cursor can run: a `select` or `values` without
@@ -35,7 +42,7 @@ pub(crate) fn is_query(ast: &NodeEnum) -> bool {
     let NodeEnum::SelectStmt(select) = ast else {
         return false;
     };
-    select.into_clause.is_none()
+    select.into_clause_of_query().is_none()
         && select.with_clause.as_ref().is_none_or(|with| {
             with.ctes.iter().all(|cte| match &cte.node {
                 Some(NodeEnum::CommonTableExpr(cte)) => matches!(
@@ -72,7 +79,7 @@ pub(crate) fn refusal(ast: &NodeEnum) -> Option<String> {
 /// Whether executing `ast` may change the schema, i.e. it does more than reading or writing rows.
 pub(crate) fn may_change_schema(ast: &NodeEnum) -> bool {
     match ast {
-        NodeEnum::SelectStmt(select) => select.into_clause.is_some(),
+        NodeEnum::SelectStmt(select) => select.into_clause_of_query().is_some(),
         NodeEnum::InsertStmt(_)
         | NodeEnum::UpdateStmt(_)
         | NodeEnum::DeleteStmt(_)
@@ -124,19 +131,33 @@ async fn execute_on_own_connection(
     let backend_pid = prepare_session(conn, options.timeout).await?;
 
     // Boxing the future pins down the lifetime of the borrowed connection, which the `Send`
-    // check of `run_async` can't infer otherwise.
+    // check of `WorkspaceRuntime::run` can't infer otherwise.
     let result = match future::select(run(conn, sql, options.is_query).boxed(), cancel).await {
         future::Either::Left((result, _)) => result,
-        future::Either::Right((cancelled, run)) => {
+        future::Either::Right((cancelled, mut run)) => 'cancelled: {
             if cancelled.is_ok() {
-                // A connection can't cancel its own statement while it waits for the result.
-                if let Err(err) = sqlx::query("select pg_cancel_backend($1)")
-                    .bind(backend_pid)
-                    .execute(&pools.pool)
-                    .await
-                {
-                    tracing::warn!("Could not cancel the executed statement: {err}");
+                // Postgres ignores a cancel that reaches the backend before it read the
+                // statement, e.g. when the statement was cancelled while it waited for a
+                // connection, so repeat the cancel until the statement ends.
+                for _ in 0..CANCEL_ATTEMPTS_MAX {
+                    // A connection can't cancel its own statement while it waits for the result.
+                    if let Err(err) = sqlx::query("select pg_cancel_backend($1)")
+                        .bind(backend_pid)
+                        .execute(&pools.pool)
+                        .await
+                    {
+                        tracing::warn!("Could not cancel the executed statement: {err}");
+                        break 'cancelled run.await;
+                    }
+                    let retry = Box::pin(tokio::time::sleep(CANCEL_RETRY_PERIOD));
+                    match future::select(run, retry).await {
+                        future::Either::Left((result, _)) => break 'cancelled result,
+                        future::Either::Right((_, pending)) => run = pending,
+                    }
                 }
+                tracing::warn!(
+                    "The executed statement still runs after {CANCEL_ATTEMPTS_MAX} cancels, waiting for it to end."
+                );
             }
             run.await
         }
@@ -362,4 +383,20 @@ fn row_values(row: &PgRow, truncated_values: &mut bool) -> Vec<Option<String>> {
             Some(value)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_query, may_change_schema};
+
+    #[test]
+    fn select_into_of_a_set_operation_creates_a_table() {
+        // Postgres takes the `INTO` from the left-most select of the set operation.
+        let ast = pgls_query::parse("select 1 as a into t union select 2")
+            .unwrap()
+            .into_root()
+            .unwrap();
+        assert!(!is_query(&ast));
+        assert!(may_change_schema(&ast));
+    }
 }

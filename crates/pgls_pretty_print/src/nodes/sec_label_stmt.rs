@@ -14,7 +14,7 @@ pub(super) fn emit_sec_label_stmt(e: &mut EventEmitter, n: &SecLabelStmt) {
         e.space();
         e.token(TokenKind::FOR_KW);
         e.space();
-        emit_identifier_maybe_quoted(e, &n.provider);
+        emit_word_or_string(e, &n.provider);
     }
 
     // Emit ON object_type object
@@ -42,7 +42,8 @@ pub(super) fn emit_sec_label_stmt(e: &mut EventEmitter, n: &SecLabelStmt) {
                 emit_node(e, object);
             }
         } else {
-            emit_node(e, object);
+            // A qualified name, such as the `table.column` of a column
+            emit_any_name(e, object);
         }
     }
 

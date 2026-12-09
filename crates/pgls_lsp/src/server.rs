@@ -1,13 +1,15 @@
 use crate::capabilities::server_capabilities;
+use crate::documents::Document;
 use crate::handlers;
-use crate::session::{Session, SessionHandle, SessionKey};
+use crate::session::{CoreMessage, DebounceDurations, Session, SessionHandle, SessionKey};
+use crate::session_state::Event;
 use crate::utils::{into_lsp_error, panic_to_lsp_error};
 use futures::FutureExt;
 use futures::future::ready;
 use parking_lot::Mutex;
 use pgls_configuration::database::PartialDatabaseConfiguration;
 use pgls_fs::{FileSystem, OsFileSystem};
-use pgls_workspace::{DynRef, Workspace, workspace};
+use pgls_workspace::{DynRef, Workspace, WorkspaceError, workspace};
 use rustc_hash::FxHashMap;
 use std::panic::RefUnwindSafe;
 use std::path::PathBuf;
@@ -15,7 +17,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
-use tokio::task::spawn_blocking;
 use tower_lsp_server::jsonrpc::{self, Result as LspResult};
 use tower_lsp_server::{ClientSocket, ls_types::*};
 use tower_lsp_server::{LanguageServer, LspService, Server};
@@ -36,16 +37,24 @@ pub struct LSPServer {
 impl RefUnwindSafe for LSPServer {}
 
 impl LSPServer {
-    /// Runs a request handler that works on a document on the blocking thread pool, so that it
-    /// doesn't hold up the runtime that applies the edits. If the document changed meanwhile,
-    /// the request fails with `ContentModified`, which tells the client to ask again.
+    /// Runs a request on the state of a document after the messages the client sent before, on
+    /// the blocking thread pool, so that it doesn't hold up the runtime that applies the edits.
     ///
-    /// When the client cancels the request, tower-lsp drops this future, which tells the
-    /// handler to stop through [`pgls_workspace::cancellation`].
+    /// `request` reads the workspace with the document's generation, so the workspace reads
+    /// exactly the text that the document's line index is of, and converts what it read with
+    /// that index. If the session changed or closed the document since, the workspace answers
+    /// `DocumentChanged` instead, and the request fails with `ContentModified`, which tells the
+    /// client to ask again. That is a race with the client's edits, not an error, so it is logged
+    /// at debug level; `into_lsp_error` logs the other errors at error level.
+    ///
+    /// When the client cancels the request, tower-lsp drops this future, which tells `request` to
+    /// stop through [`pgls_workspace::cancellation`].
     async fn run_document_request<T: Send + 'static>(
         &self,
         uri: &Uri,
-        handler: impl FnOnce(&Session) -> Result<T, crate::diagnostics::LspError> + Send + 'static,
+        request: impl FnOnce(&Session, &Document) -> Result<T, crate::diagnostics::LspError>
+        + Send
+        + 'static,
     ) -> LspResult<T> {
         /// Cancels the handler when the request is dropped, whether it finished or not.
         struct CancelOnDrop(Arc<AtomicBool>);
@@ -56,34 +65,49 @@ impl LSPServer {
             }
         }
 
-        let doc = self.session.document(uri).ok();
-        let session = Arc::clone(&self.session);
-        let span = tracing::Span::current();
+        let Some(doc) = self.session.snapshot(uri).await else {
+            return Err(into_lsp_error(WorkspaceError::not_found()));
+        };
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
-        let result = spawn_blocking(move || {
-            let _guard = span.entered();
-            pgls_workspace::cancellation::with_cancellation(cancelled, || handler(&session))
+        self.spawn_handler(move |session| {
+            pgls_workspace::cancellation::with_cancellation(cancelled, || request(session, &doc))
         })
-        .await;
-        let result = match result {
-            Ok(Ok(result)) => result,
-            Ok(Err(err)) => return Err(into_lsp_error(err)),
-            Err(err) => {
-                return Err(match err.try_into_panic() {
-                    Ok(err) => panic_to_lsp_error(err),
-                    Err(err) => into_lsp_error(err),
-                });
+        .await?
+        .map_err(|err| {
+            if err.is_document_changed() {
+                tracing::debug!("{} changed while a request ran on it", uri.as_str());
+                jsonrpc::Error::content_modified()
+            } else {
+                into_lsp_error(err)
             }
-        };
-        let unchanged = match &doc {
-            Some(doc) => self.session.is_current_document(uri, doc),
-            None => self.session.document(uri).is_err(),
-        };
-        if !unchanged {
-            return Err(jsonrpc::Error::content_modified());
-        }
-        Ok(result)
+        })
+    }
+
+    /// Runs `work` on the blocking thread pool, in the span of the request. A panic fails the
+    /// request.
+    async fn spawn_handler<R: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Session) -> R + Send + 'static,
+    ) -> LspResult<R> {
+        let session = Arc::clone(&self.session);
+        let span = tracing::Span::current();
+        self.session
+            .spawn_blocking(move || {
+                let _guard = span.entered();
+                work(&session)
+            })
+            .await
+            .map_err(|err| match err.try_into_panic() {
+                Ok(err) => panic_to_lsp_error(err),
+                Err(err) => into_lsp_error(err),
+            })
+    }
+
+    /// What the server is still doing, which a test waits for.
+    #[cfg(feature = "testing")]
+    pub(crate) fn activity(&self) -> &crate::Activity {
+        &self.session.activity
     }
 
     fn new(
@@ -102,7 +126,10 @@ impl LSPServer {
 }
 
 impl LanguageServer for LSPServer {
-    #[allow(deprecated)]
+    #[allow(
+        deprecated,
+        reason = "reads `root_uri` of clients that send no workspace folders"
+    )]
     #[tracing::instrument(
         level = "info",
         skip_all,
@@ -130,7 +157,7 @@ impl LanguageServer for LSPServer {
             capabilities: server_capabilities,
             server_info: Some(ServerInfo {
                 name: String::from(env!("CARGO_PKG_NAME")),
-                version: Some(pgls_configuration::VERSION.to_string()),
+                version: Some(pgls_env::VERSION.to_string()),
             }),
             offset_encoding: None,
         };
@@ -140,6 +167,7 @@ impl LanguageServer for LSPServer {
 
     #[tracing::instrument(level = "info", skip_all)]
     async fn initialized(&self, params: InitializedParams) {
+        let _handled = self.session.activity.notification();
         let _ = params;
 
         info!("Attempting to load the configuration",);
@@ -155,7 +183,7 @@ impl LanguageServer for LSPServer {
         self.session.setup_capabilities().await;
 
         // Diagnostics are disabled by default, so update them after fetching workspace config
-        self.session.update_all_diagnostics().await;
+        self.session.send(Event::Refresh.into()).await;
     }
 
     #[tracing::instrument(level = "info", skip_all)]
@@ -165,12 +193,14 @@ impl LanguageServer for LSPServer {
 
     #[tracing::instrument(level = "info", skip_all)]
     async fn did_change_configuration(&self, params: DidChangeConfigurationParams) {
+        let _handled = self.session.activity.notification();
         handlers::configuration::did_change_configuration(&self.session, params).await;
         self.session.setup_capabilities().await;
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
+        let _handled = self.session.activity.notification();
         let is_configuration_change =
             params
                 .changes
@@ -192,26 +222,45 @@ impl LanguageServer for LSPServer {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
-        handlers::text_document::did_open(&self.session, params)
-            .await
-            .ok();
+        let _handled = self.session.activity.notification();
+        let TextDocumentItem {
+            uri, version, text, ..
+        } = params.text_document;
+        let event = Event::DidOpen { uri, version, text };
+        self.session.send(event.into()).await;
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
-        if let Err(e) = handlers::text_document::did_change(&self.session, params).await {
-            error!("{}", e);
+        let _handled = self.session.activity.notification();
+        let message = CoreMessage::Change {
+            uri: params.text_document.uri,
+            version: params.text_document.version,
+            changes: params.content_changes,
         };
+        self.session.send(message).await;
+    }
+
+    #[tracing::instrument(level = "trace", skip_all)]
+    async fn did_save(&self, params: DidSaveTextDocumentParams) {
+        let _handled = self.session.activity.notification();
+        let event = Event::DidSave {
+            uri: params.text_document.uri,
+        };
+        self.session.send(event.into()).await;
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
-        handlers::text_document::did_close(&self.session, params)
-            .await
-            .ok();
+        let _handled = self.session.activity.notification();
+        let event = Event::DidClose {
+            uri: params.text_document.uri,
+        };
+        self.session.send(event.into()).await;
     }
 
     async fn did_change_workspace_folders(&self, params: DidChangeWorkspaceFoldersParams) {
+        let _handled = self.session.activity.notification();
         let paths = |folders: &[WorkspaceFolder]| -> Vec<PathBuf> {
             folders
                 .iter()
@@ -234,7 +283,7 @@ impl LanguageServer for LSPServer {
         // ones of the removed folders.
         self.session.reload_workspace_settings().await;
         self.session.setup_capabilities().await;
-        self.session.update_all_diagnostics().await;
+        self.session.send(Event::Refresh.into()).await;
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
@@ -245,8 +294,8 @@ impl LanguageServer for LSPServer {
             .uri
             .clone();
         let result = self
-            .run_document_request(&uri, move |session| {
-                handlers::hover::on_hover(session, params)
+            .run_document_request(&uri, move |session, doc| {
+                handlers::hover::on_hover(session, doc, params)
             })
             .await?;
         Ok(result.map(|contents| Hover {
@@ -258,8 +307,9 @@ impl LanguageServer for LSPServer {
     #[tracing::instrument(level = "trace", skip_all)]
     async fn inlay_hint(&self, params: InlayHintParams) -> LspResult<Option<Vec<InlayHint>>> {
         let uri = params.text_document.uri.clone();
-        self.run_document_request(&uri, move |session| {
-            handlers::inlay_hints::inlay_hints(session, params)
+        self.run_document_request(&uri, move |session, doc| {
+            let hints = handlers::inlay_hints::pull_inlay_hints(session, doc, params)?;
+            Ok(handlers::inlay_hints::inlay_hints(session, doc, hints))
         })
         .await
     }
@@ -269,9 +319,14 @@ impl LanguageServer for LSPServer {
         &self,
         params: SemanticTokensParams,
     ) -> LspResult<Option<SemanticTokensResult>> {
-        let uri = params.text_document.uri.clone();
-        self.run_document_request(&uri, move |session| {
-            handlers::semantic_tokens::semantic_tokens_full(session, params)
+        let uri = params.text_document.uri;
+        let url = uri.clone();
+        self.run_document_request(&uri, move |session, doc| {
+            let tokens = handlers::semantic_tokens::pull_semantic_tokens(session, doc, &url, None)?;
+            Ok(
+                handlers::semantic_tokens::semantic_tokens(session, doc, tokens)
+                    .map(SemanticTokensResult::Tokens),
+            )
         })
         .await
     }
@@ -281,9 +336,16 @@ impl LanguageServer for LSPServer {
         &self,
         params: SemanticTokensRangeParams,
     ) -> LspResult<Option<SemanticTokensRangeResult>> {
-        let uri = params.text_document.uri.clone();
-        self.run_document_request(&uri, move |session| {
-            handlers::semantic_tokens::semantic_tokens_range(session, params)
+        let uri = params.text_document.uri;
+        let url = uri.clone();
+        self.run_document_request(&uri, move |session, doc| {
+            let range = Some(params.range);
+            let tokens =
+                handlers::semantic_tokens::pull_semantic_tokens(session, doc, &url, range)?;
+            Ok(
+                handlers::semantic_tokens::semantic_tokens(session, doc, tokens)
+                    .map(SemanticTokensRangeResult::Tokens),
+            )
         })
         .await
     }
@@ -291,8 +353,13 @@ impl LanguageServer for LSPServer {
     #[tracing::instrument(level = "trace", skip_all)]
     async fn completion(&self, params: CompletionParams) -> LspResult<Option<CompletionResponse>> {
         let uri = params.text_document_position.text_document.uri.clone();
-        self.run_document_request(&uri, move |session| {
-            handlers::completions::get_completions(session, params).map(Some)
+        self.run_document_request(&uri, move |session, doc| {
+            let completions = handlers::completions::pull_completions(session, doc, params)?;
+            Ok(Some(handlers::completions::get_completions(
+                session,
+                doc,
+                completions,
+            )))
         })
         .await
     }
@@ -301,8 +368,9 @@ impl LanguageServer for LSPServer {
     async fn code_action(&self, params: CodeActionParams) -> LspResult<Option<CodeActionResponse>> {
         let uri = params.text_document.uri.clone();
         let result = self
-            .run_document_request(&uri, move |session| {
-                Ok(handlers::code_actions::get_actions(session, params)?)
+            .run_document_request(&uri, move |session, doc| {
+                let actions = handlers::code_actions::pull_actions(session, doc, params)?;
+                Ok(handlers::code_actions::get_actions(session, doc, actions)?)
             })
             .await?;
         tracing::trace!("Got {} Code Action(s)", result.len());
@@ -329,8 +397,9 @@ impl LanguageServer for LSPServer {
         params: DocumentFormattingParams,
     ) -> LspResult<Option<Vec<TextEdit>>> {
         let uri = params.text_document.uri.clone();
-        self.run_document_request(&uri, move |session| {
-            handlers::formatting::formatting(session, params)
+        self.run_document_request(&uri, move |session, doc| {
+            let formatted = handlers::formatting::pull_formatting(session, doc, params)?;
+            handlers::formatting::formatting(session, doc, formatted)
         })
         .await
     }
@@ -341,8 +410,9 @@ impl LanguageServer for LSPServer {
         params: DocumentRangeFormattingParams,
     ) -> LspResult<Option<Vec<TextEdit>>> {
         let uri = params.text_document.uri.clone();
-        self.run_document_request(&uri, move |session| {
-            handlers::formatting::range_formatting(session, params)
+        self.run_document_request(&uri, move |session, doc| {
+            let formatted = handlers::formatting::pull_range_formatting(session, doc, params)?;
+            handlers::formatting::formatting(session, doc, formatted)
         })
         .await
     }
@@ -369,7 +439,38 @@ type Sessions = Arc<Mutex<FxHashMap<SessionKey, SessionHandle>>>;
 /// Helper method for wrapping a [Workspace] method in a `custom_method` for
 /// the [LSPServer]
 macro_rules! workspace_method {
-    ( $builder:ident, $method:ident ) => {
+    ( $builder:ident, open_file($params:ty) ) => {
+        workspace_method!($builder, @write open_file($params));
+    };
+    ( $builder:ident, change_file($params:ty) ) => {
+        workspace_method!($builder, @write change_file($params));
+    };
+    ( $builder:ident, close_file($params:ty) ) => {
+        workspace_method!($builder, @write close_file($params));
+    };
+    // The methods that write documents go through the session's task, see `Session::write_file`.
+    ( $builder:ident, @write $method:ident($params:ty) ) => {
+        $builder = $builder.custom_method(
+            concat!("pgls/", stringify!($method)),
+            |server: &LSPServer, params: $params| {
+                let span = tracing::trace_span!(concat!("pgls/", stringify!($method)), params = ?params).or_current();
+                tracing::info!("Received request: {}", stringify!($method));
+
+                let session = Arc::clone(&server.session);
+                async move {
+                    let path = params.path.clone();
+                    session
+                        .write_file(path, move |workspace| {
+                            let _guard = span.entered();
+                            workspace.$method(params)
+                        })
+                        .await
+                        .map_err(into_lsp_error)
+                }
+            },
+        );
+    };
+    ( $builder:ident, $method:ident($params:ty) ) => {
         $builder = $builder.custom_method(
             concat!("pgls/", stringify!($method)),
             |server: &LSPServer, params| {
@@ -377,7 +478,7 @@ macro_rules! workspace_method {
                 tracing::info!("Received request: {}", stringify!($method));
 
                 let workspace = server.session.workspace.clone();
-                let result = spawn_blocking(move || {
+                let result = server.session.spawn_blocking(move || {
                     let _guard = span.entered();
                     workspace.$method(params)
                 });
@@ -408,10 +509,10 @@ pub struct ServerFactory {
     /// Synchronization primitive used to broadcast a shutdown signal to all
     /// active connections
     cancellation: Arc<Notify>,
-    /// Optional [Workspace] instance shared between all clients. Currently
-    /// this field is always [None] (meaning each connection will get its own
-    /// workspace) until we figure out how to handle concurrent access to the
-    /// same workspace from multiple client
+    /// Optional [Workspace] instance shared between all clients. Without one,
+    /// each connection gets its own workspace. Only tests set one, see
+    /// [ServerFactory::with_workspace], until we figure out how to handle
+    /// concurrent access to the same workspace from multiple clients
     workspace: Option<Arc<dyn Workspace>>,
 
     /// The sessions of the connected clients indexed by session key.
@@ -429,6 +530,8 @@ pub struct ServerFactory {
     /// The database settings of the environment variables (DATABASE_URL, PGHOST, etc.).
     /// Computed once at factory creation and passed to each session.
     environment: Option<PartialDatabaseConfiguration>,
+    /// How long the sessions' debounces wait.
+    debounce: DebounceDurations,
 }
 
 impl ServerFactory {
@@ -441,7 +544,20 @@ impl ServerFactory {
             stop_on_disconnect,
             is_initialized: Arc::default(),
             environment: PartialDatabaseConfiguration::from_env(),
+            debounce: DebounceDurations::default(),
         }
+    }
+
+    /// Serves every connection with `workspace`, e.g. a workspace with short backoffs for a test.
+    pub fn with_workspace(mut self, workspace: Arc<dyn Workspace>) -> Self {
+        self.workspace = Some(workspace);
+        self
+    }
+
+    /// Debounces as `debounce` says, e.g. short ones for a test.
+    pub fn with_debounce(mut self, debounce: DebounceDurations) -> Self {
+        self.debounce = debounce;
+        self
     }
 
     pub fn create(&self, config_path: Option<PathBuf>) -> ServerConnection {
@@ -462,6 +578,7 @@ impl ServerFactory {
         let session_key = SessionKey(self.next_session_key.fetch_add(1, Ordering::Relaxed));
 
         let environment = self.environment.clone();
+        let debounce = self.debounce;
         let mut builder = LspService::build(move |client| {
             let mut session = Session::new(
                 session_key,
@@ -470,6 +587,7 @@ impl ServerFactory {
                 self.cancellation.clone(),
                 fs,
                 environment,
+                debounce,
             );
             if let Some(path) = config_path {
                 session.set_config_path(path);
@@ -512,24 +630,13 @@ impl ServerFactory {
             },
         );
 
-        workspace_method!(builder, is_path_ignored);
-        workspace_method!(builder, update_settings);
-        workspace_method!(builder, update_nested_settings);
-        workspace_method!(builder, get_file_content);
-        workspace_method!(builder, open_file);
-        workspace_method!(builder, change_file);
-        workspace_method!(builder, close_file);
-        workspace_method!(builder, pull_file_diagnostics);
-        workspace_method!(builder, pull_code_actions);
-        workspace_method!(builder, fix_file);
-        workspace_method!(builder, check_database_connection);
-        workspace_method!(builder, get_completions);
-        workspace_method!(builder, pull_inlay_hints);
-        workspace_method!(builder, pull_semantic_tokens);
-        workspace_method!(builder, register_project_folder);
-        workspace_method!(builder, find_project);
-        workspace_method!(builder, unregister_project_folder);
-        workspace_method!(builder, invalidate_schema_cache);
+        // Every method of the workspace is a request `pgls/<name>`, which `WorkspaceClient` sends.
+        macro_rules! register_workspace_methods {
+            ([$builder:ident] $($(#[$attr:meta])* fn $name:ident($params:ty) -> $result:ty;)*) => {
+                $(workspace_method!($builder, $name($params));)*
+            };
+        }
+        pgls_workspace::for_each_workspace_method!(register_workspace_methods[builder]);
 
         let (service, socket) = builder.finish();
         ServerConnection { socket, service }
@@ -548,6 +655,12 @@ pub struct ServerConnection {
 }
 
 impl ServerConnection {
+    /// What the server of this connection is still doing, which a test waits for.
+    #[cfg(feature = "testing")]
+    pub fn activity(&self) -> crate::Activity {
+        self.service.inner().activity().clone()
+    }
+
     /// Destructure a connection into its inner service instance and socket
     pub fn into_inner(self) -> (LspService<LSPServer>, ClientSocket) {
         (self.service, self.socket)
@@ -569,12 +682,12 @@ impl ServerConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::documents::Document;
     use crate::session::SessionHandle;
     use futures::StreamExt;
     use pgls_configuration::PartialConfiguration;
     use pgls_fs::{ConfigName, OsFileSystem, PgLSPath};
-    use pgls_workspace::workspace::{IsPathIgnoredParams, OpenFileParams};
+    use pgls_text_size::TextSize;
+    use pgls_workspace::workspace::{GetFileContentParams, IsPathIgnoredParams};
     use serde_json::json;
     use std::future::ready;
     use std::path::Path;
@@ -616,6 +729,15 @@ mod tests {
             .expect("a valid configuration")
     }
 
+    fn open_event(uri: &Uri, text: &str) -> CoreMessage {
+        Event::DidOpen {
+            uri: uri.clone(),
+            version: 0,
+            text: text.to_string(),
+        }
+        .into()
+    }
+
     fn is_ignored(session: &SessionHandle, path: &Path) -> bool {
         session
             .workspace
@@ -626,24 +748,109 @@ mod tests {
             .expect("is_path_ignored")
     }
 
-    /// A result computed for a document is outdated once the document is closed and opened again,
-    /// even with the same version.
-    #[tokio::test]
-    async fn reopened_documents_are_not_current() {
+    /// The transport handles several messages at once, so the client can close a document while a
+    /// request on it runs. The workspace then no longer has the generation the handler reads, and
+    /// the request answers `ContentModified`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_on_a_document_closed_meanwhile_answers_content_modified() {
         let working_directory = tempfile::tempdir().unwrap();
-        let (_service, session, _socket) = session_in(working_directory.path());
+        let (service, session, socket) = session_in(working_directory.path());
+        let (stream, _sink) = socket.split();
+        tokio::spawn(stream.for_each(|_| ready(())));
         let url =
             Uri::from_file_path(working_directory.path().join("document.sql")).expect("a file url");
+        session.send(open_event(&url, "select 1;")).await;
 
-        session.insert_document(url.clone(), Document::new(1, "select 1;"));
-        let opened = session.document(&url).expect("the document is open");
-        assert!(session.is_current_document(&url, &opened));
+        let hovered = url.clone();
+        let closing = Arc::clone(&session);
+        let result = service
+            .inner()
+            .run_document_request(&url, move |session, doc| {
+                // The didClose of the document, while the handler runs.
+                let runtime = tokio::runtime::Handle::current();
+                runtime.block_on(
+                    closing.send(
+                        Event::DidClose {
+                            uri: hovered.clone(),
+                        }
+                        .into(),
+                    ),
+                );
+                assert!(runtime.block_on(closing.snapshot(&hovered)).is_none());
+                handlers::hover::on_hover(
+                    session,
+                    doc,
+                    HoverParams {
+                        text_document_position_params: TextDocumentPositionParams {
+                            text_document: TextDocumentIdentifier { uri: hovered },
+                            position: Position::new(0, 0),
+                        },
+                        work_done_progress_params: WorkDoneProgressParams::default(),
+                    },
+                )
+            })
+            .await;
 
-        session.remove_document(&url);
-        assert!(!session.is_current_document(&url, &opened));
+        assert_eq!(
+            result.map(drop).map_err(|error| error.code),
+            Err(jsonrpc::ErrorCode::ContentModified)
+        );
+    }
 
-        session.insert_document(url.clone(), Document::new(1, "select 1;"));
-        assert!(!session.is_current_document(&url, &opened));
+    /// #1503: a change that the session applies after a request took its snapshot gives the
+    /// workspace a text that the snapshot's line index wasn't built from. Converting the
+    /// workspace's offsets with that index would panic in debug builds and give wrong positions in
+    /// release builds. The read names the snapshot's generation, so the workspace refuses it, and
+    /// the request answers `ContentModified` before it converts anything.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_on_a_document_changed_meanwhile_converts_nothing() {
+        let working_directory = tempfile::tempdir().unwrap();
+        let (service, session, socket) = session_in(working_directory.path());
+        let (stream, _sink) = socket.split();
+        tokio::spawn(stream.for_each(|_| ready(())));
+        let url =
+            Uri::from_file_path(working_directory.path().join("document.sql")).expect("a file url");
+        // The end of the new text is inside the second `ä` of the old one.
+        session.send(open_event(&url, "select 'ää';")).await;
+
+        let changed = url.clone();
+        let changing = Arc::clone(&session);
+        let result = service
+            .inner()
+            .run_document_request(&url, move |session, doc| {
+                // The didChange of the document, before the request reads the workspace.
+                let runtime = tokio::runtime::Handle::current();
+                runtime.block_on(
+                    changing.send(
+                        Event::DidChange {
+                            uri: changed.clone(),
+                            version: 1,
+                            text: "select 123;".into(),
+                        }
+                        .into(),
+                    ),
+                );
+                let current = runtime.block_on(changing.snapshot(&changed));
+                assert_eq!(current.map(|doc| doc.version), Some(1));
+                let path = session.file_path(&changed)?;
+                let text = session.workspace.get_file_content(GetFileContentParams {
+                    project_key: session.project_key(&path),
+                    path,
+                    generation: doc.generation,
+                })?;
+                let end = TextSize::try_from(text.len()).expect("a short text");
+                Ok(crate::adapters::to_lsp::position(
+                    &doc.line_index,
+                    end,
+                    session.position_encoding(),
+                )?)
+            })
+            .await;
+
+        assert_eq!(
+            result.map(drop).map_err(|error| error.code),
+            Err(jsonrpc::ErrorCode::ContentModified)
+        );
     }
 
     /// Clearing an override has to restore the baseline. The configuration file is `{}` and there is
@@ -692,18 +899,11 @@ mod tests {
         // A transition refreshes the diagnostics of every open document, so give it one to publish.
         let document = working_directory.path().join("document.sql");
         session
-            .workspace
-            .open_file(OpenFileParams {
-                project_key: session.project_key(&document),
-                path: PgLSPath::new(&document),
-                version: 0,
-                content: "select 1;".to_string(),
-            })
-            .expect("open_file");
-        session.insert_document(
-            Uri::from_file_path(&document).expect("a file url"),
-            Document::new(0, "select 1;"),
-        );
+            .send(open_event(
+                &Uri::from_file_path(&document).expect("a file url"),
+                "select 1;",
+            ))
+            .await;
 
         let (stream, _sink) = socket.split();
         tokio::spawn(stream.for_each(|_| ready(())));

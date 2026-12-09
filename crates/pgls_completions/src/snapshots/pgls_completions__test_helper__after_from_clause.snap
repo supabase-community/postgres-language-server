@@ -36,9 +36,9 @@ select email from users where |
 Results:
 email - public.users.email (Column)
 id - public.users.id (Column)
-abbrev - pg_catalog.pg_timezone_abbrevs.abbrev (Column)
-action_condition - information_schema.triggers.action_condition (Column)
-action_order - information_schema.triggers.action_order (Column)
+users - public.users (Table)
+_sqlx_migrations - public._sqlx_migrations (Table)
+information_schema - information_schema (Schema)
 
 --------------
 
@@ -47,9 +47,9 @@ select email from users where i|
 Results:
 id - public.users.id (Column)
 email - public.users.email (Column)
-ident - pg_catalog.pg_backend_memory_contexts.ident (Column)
-identity_cycle - information_schema.columns.identity_cycle (Column)
-identity_generation - information_schema.columns.identity_generation (Column)
+interval - interval (Keyword)
+information_schema - information_schema (Schema)
+public - public (Schema)
 
 --------------
 
@@ -69,9 +69,9 @@ select email from users where id = |
 Results:
 email - public.users.email (Column)
 id - public.users.id (Column)
-abbrev - pg_catalog.pg_timezone_abbrevs.abbrev (Column)
-action_condition - information_schema.triggers.action_condition (Column)
-action_order - information_schema.triggers.action_order (Column)
+users - public.users (Table)
+_sqlx_migrations - public._sqlx_migrations (Table)
+information_schema - information_schema (Schema)
 
 --------------
 
@@ -80,9 +80,9 @@ select email from users where id = 1; |
 
 Results:
 alter - alter (Keyword)
+call - call (Keyword)
 copy - copy (Keyword)
 create - create (Keyword)
 delete - delete (Keyword)
-drop - drop (Keyword)
 
 --------------

@@ -9,7 +9,7 @@ select * from orders
 ```
 
 # Hover Results
-### `public.orders` - 🔓 RLS disabled  
+**`public.orders` - 🔓 RLS disabled**  
 ```plain  
 Columns:
 - price: int4 - not null

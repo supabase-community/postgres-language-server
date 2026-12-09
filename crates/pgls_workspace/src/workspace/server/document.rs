@@ -1,33 +1,40 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use pgls_diagnostics::{Diagnostic, DiagnosticExt, serde::Diagnostic as SDiagnostic};
+use pgls_lexer::SyntaxKind;
+use pgls_pretty_print::Terminator;
 use pgls_query_ext::{diagnostics::SyntaxDiagnostic, function_body::OffsetMap};
-use pgls_statement_splitter::SplitResult;
+use pgls_statement_splitter::{SplitResult, TextChange};
 use pgls_suppressions::Suppressions;
 use pgls_text_size::{TextRange, TextSize};
 use pgls_walk::{AnalysableStatement, UnparsableStatement};
 use rustc_hash::FxHashSet;
 
-use pgls_migrations::{MigrationTool, Preprocessed, Script, Unit};
+use pgls_migrations::{MigrationTool, Preprocessed, PsqlSyntaxDiagnostic, Script, Unit};
+use pgls_templating::Template;
 
+use crate::diagnostics::FileTooLarge;
 use crate::workspace::ProjectKey;
 
+#[cfg(feature = "db")]
+use super::document_cache::DatabaseResults;
 use super::{
-    document_cache::{ContentChange, DocumentCache, DocumentCacheStats, StaleEntries},
+    document_cache::{ContentChange, DocumentCache, DocumentCacheStats, ParseResult, StaleEntries},
     statement_identifier::StatementId,
 };
 
 /// An open document. Clones share the cache, which is keyed so that each clone only sees what
 /// was cached for its own content.
 #[derive(Clone)]
-pub struct Document {
+pub(crate) struct Document {
     content: String,
     /// Changes on every change of the content or of the migration tool, see
     /// [`Document::generation`].
     generation: u64,
+    /// The generation that the last change of the content got, see
+    /// [`Document::content_generation`].
+    content_generation: u64,
     version: i32,
     /// The statements of `content`, kept to split the next version of it incrementally.
     split: SplitResult,
@@ -41,81 +48,214 @@ pub struct Document {
     settings_version: u64,
     /// The migration tool that runs the file, from its settings. See [`Document::open`].
     migration_tool: MigrationTool,
-    /// How `migration_tool` runs the content.
+    /// The format strings of a host language that the file is, from its settings.
+    template: Template,
+    /// How `migration_tool` runs the content, with the placeholders of `template`, see
+    /// [`Document::script`].
     migration_script: Script,
     /// Where the last change of the content starts.
     edited_at: Option<TextSize>,
+    /// `files.maxSize` of the settings that `migration_tool` is from.
+    max_size: NonZeroU64,
+    /// Whether the content is larger than `max_size`. Then it is neither split nor parsed: the
+    /// document has no statements, and its only diagnostic is [`FileTooLarge`].
+    too_large: bool,
+    /// What the last run of the database checks found per statement. Only the core sets it, from
+    /// [`super::state::Event::DatabaseChecked`] of the document's generation. Unlike the cache,
+    /// only checking against the database again recomputes it. An edit drops the results of the
+    /// statements it removed, and the next run replaces all of it. The language server runs the
+    /// checks again whenever the settings or the database schema change.
+    #[cfg(feature = "db")]
+    database: DatabaseResults,
 }
 
-/// A generation that no document had before, see [`Document::generation`].
-fn next_generation() -> u64 {
-    static GENERATIONS: AtomicU64 = AtomicU64::new(0);
-    GENERATIONS.fetch_add(1, Ordering::Relaxed)
+/// Hands out the generations of documents, see [`Document::generation`]. The open documents get
+/// theirs from the one of [`super::state::WorkspaceState`].
+#[derive(Debug, Default)]
+#[cfg_attr(test, derive(Clone))]
+pub(crate) struct Generations {
+    next: u64,
+}
+
+impl Generations {
+    /// A generation that no document of this counter had before.
+    pub(crate) fn next(&mut self) -> u64 {
+        let generation = self.next;
+        self.next += 1;
+        generation
+    }
+}
+
+/// What a document takes from the settings that apply to its file, see [`Document::open`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DocumentSettings {
+    /// The project whose settings they are.
+    pub(crate) project_key: ProjectKey,
+    /// The version of the settings they are from, see [`Document::has_migration_tool_of`].
+    pub(crate) settings_version: u64,
+    /// The migration tool that runs the file.
+    pub(crate) migration_tool: MigrationTool,
+    /// The format strings of a host language that the file is.
+    pub(crate) template: Template,
+    /// `files.maxSize`.
+    pub(crate) max_size: NonZeroU64,
 }
 
 impl Document {
     /// A document without a project, and so without a migration tool: it is one migration.
     #[cfg(test)]
-    pub fn new(content: String, version: i32) -> Document {
+    pub(crate) fn new(content: String, version: i32, generations: &mut Generations) -> Document {
         Self::open(
-            ProjectKey::default(),
-            0,
-            MigrationTool::Plain,
+            DocumentSettings {
+                project_key: ProjectKey::default(),
+                settings_version: 0,
+                migration_tool: MigrationTool::Plain,
+                template: Template::None,
+                max_size: NonZeroU64::MAX,
+            },
             content,
             version,
+            generations,
         )
     }
 
-    /// A document of the project `project_key`, whose settings at `settings_version` make
-    /// `migration_tool` run the file. When the settings or the project change,
-    /// [`Document::set_migration_tool`] applies them.
+    /// A document whose `settings` make their migration tool run the file, make it a template,
+    /// and limit its size. When the settings or the project change, [`Document::set_settings`]
+    /// applies them. Its generations come from `generations`.
     pub(crate) fn open(
-        project_key: ProjectKey,
-        settings_version: u64,
-        migration_tool: MigrationTool,
-        content: String,
-        version: i32,
-    ) -> Document {
-        let migration_script = migration_tool.read(&content);
-        let split =
-            pgls_statement_splitter::split(text(&content, migration_script.preprocessed.as_ref()));
-        let diagnostics = split_diagnostics(&split);
-        let suppressions =
-            Suppressions::from(content.as_str()).with_statements(split.ranges.clone());
-
-        let generation = next_generation();
-        Document {
-            split,
-            diagnostics,
-            content,
-            generation,
-            version,
-            cache: Arc::new(DocumentCache::new(generation)),
-            suppressions,
+        DocumentSettings {
             project_key,
             settings_version,
             migration_tool,
-            migration_script,
+            template,
+            max_size,
+        }: DocumentSettings,
+        content: String,
+        version: i32,
+        generations: &mut Generations,
+    ) -> Document {
+        let generation = generations.next();
+        let mut document = Document {
+            split: pgls_statement_splitter::split(""),
+            diagnostics: Vec::new(),
+            content,
+            generation,
+            content_generation: generation,
+            version,
+            cache: Arc::new(DocumentCache::new(generation)),
+            suppressions: Suppressions::default(),
+            project_key,
+            settings_version,
+            migration_tool,
+            template,
+            migration_script: Script::default(),
             edited_at: None,
+            max_size,
+            too_large: false,
+            #[cfg(feature = "db")]
+            database: DatabaseResults::default(),
+        };
+        document.read();
+        document
+    }
+
+    /// Splits the whole content, unless it is larger than `max_size`. Returns the previous
+    /// migration script and statements.
+    fn read(&mut self) -> (Script, SplitResult) {
+        self.too_large = self.exceeds_max_size(&self.content);
+        let (migration_script, split) = if self.too_large {
+            let size = self.content.len();
+            let limit = usize::try_from(self.max_size.get()).unwrap_or(usize::MAX);
+            self.diagnostics = vec![SDiagnostic::new(FileTooLarge { size, limit })];
+            self.suppressions = Suppressions::default();
+            (Script::default(), pgls_statement_splitter::split(""))
+        } else {
+            let migration_script = self.script(&self.content);
+            let split = pgls_statement_splitter::split(text(
+                &self.content,
+                migration_script.preprocessed.as_ref(),
+            ));
+            self.diagnostics = split_diagnostics(&split);
+            self.suppressions =
+                Suppressions::from(self.content.as_str()).with_statements(split.ranges.clone());
+            (migration_script, split)
+        };
+        (
+            std::mem::replace(&mut self.migration_script, migration_script),
+            std::mem::replace(&mut self.split, split),
+        )
+    }
+
+    /// How the migration tool runs `content`. A template's placeholders take the place of the
+    /// tool's, like those of goose's `ENVSUB`: the host fills in the template before the tool
+    /// sees it.
+    fn script(&self, content: &str) -> Script {
+        let mut script = self.migration_tool.read(content);
+        if let Some(preprocessed) = self.template.read(content) {
+            script.preprocessed = Some(preprocessed);
         }
+        script
+    }
+
+    fn exceeds_max_size(&self, content: &str) -> bool {
+        u64::try_from(content.len()).unwrap_or(u64::MAX) > self.max_size.get()
+    }
+
+    /// Splits the whole content again after it changed from `old_content` or the settings
+    /// changed, unlike [`Document::update_content`], which splits only around the change.
+    /// Returns what is no longer current in the cache, for the caller to drop.
+    fn reread(&mut self, old_content: &str, generations: &mut Generations) -> StaleEntries {
+        let (old_script, old_split) = self.read();
+        self.generation = generations.next();
+        self.edited_at = Some(TextSize::from(0));
+        let stale = self.cache.content_changed(
+            ContentChange {
+                unchanged: TextSize::from(0),
+                first_changed_statement: TextSize::from(0),
+            },
+            self.generation,
+        );
+        let old_text = text(old_content, old_script.preprocessed.as_ref());
+        let removed = statements_not_in(
+            old_split.ranges.iter().map(|range| &old_text[*range]),
+            self.text(),
+            &self.split.ranges,
+        );
+        #[cfg(feature = "db")]
+        self.database.remove(&removed);
+        self.cache.remove_statements(removed);
+        stale
     }
 
     /// Replaces the content of the document. Returns what the change invalidated in its cache,
     /// for the caller to drop, see [`StaleEntries::drop_in_background`].
-    pub fn update_content(&mut self, content: String, version: i32) -> StaleEntries {
-        let migration_script = self.migration_tool.read(&content);
+    pub(crate) fn update_content(
+        &mut self,
+        content: String,
+        version: i32,
+        generations: &mut Generations,
+    ) -> StaleEntries {
+        // A content larger than `max_size` has no statements to split the other version from.
+        if self.too_large || self.exceeds_max_size(&content) {
+            let old_content = std::mem::replace(&mut self.content, content);
+            self.version = version;
+            let stale = self.reread(&old_content, generations);
+            self.content_generation = self.generation;
+            return stale;
+        }
+        let migration_script = self.script(&content);
         // The text that is split is the content with the placeholders of the migration tool.
         let old_text = self.text();
         let new_text = text(&content, migration_script.preprocessed.as_ref());
-        let unchanged = common_prefix(old_text, new_text);
-        let unchanged_suffix = common_suffix(old_text, new_text, unchanged);
+        let change = TextChange::between(old_text, new_text);
+        let unchanged = TextSize::try_from(change.start).unwrap_or_default();
         // Only the statements around the change are split again.
         let split = pgls_statement_splitter::split_edited(old_text, &self.split, new_text);
         let changed = changed_statements(
             &self.split.ranges,
             &split.ranges,
             unchanged,
-            TextSize::of(old_text) - unchanged_suffix,
+            TextSize::try_from(change.old_end).unwrap_or_default(),
             new_text.len() as i64 - old_text.len() as i64,
         );
         // The statements before the change keep what the walks cached for them. The splitter
@@ -129,7 +269,8 @@ impl Document {
         let old_script = std::mem::replace(&mut self.migration_script, migration_script);
         let old_split = std::mem::replace(&mut self.split, split);
         self.version = version;
-        self.generation = next_generation();
+        self.generation = generations.next();
+        self.content_generation = self.generation;
         self.edited_at = Some(unchanged);
 
         let ranges = &self.split.ranges;
@@ -143,6 +284,22 @@ impl Document {
             },
             self.generation,
         );
+        // The statements around the change are new to the checks against the database, which
+        // only run on save, see `DatabaseResults`.
+        #[cfg(feature = "db")]
+        {
+            let after = old_split.ranges.len().saturating_sub(changed.end);
+            let added = changed.start..self.split.ranges.len().saturating_sub(after);
+            let text = text(&self.content, self.migration_script.preprocessed.as_ref());
+            self.database.edited(
+                self.split
+                    .ranges
+                    .get(added)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|range| text.get(std::ops::Range::<usize>::from(*range))),
+            );
+        }
         // The statements around the change that are no longer in the document drop what was
         // cached for them, with the statements of their function bodies. The other statements
         // have the same text as before.
@@ -157,19 +314,33 @@ impl Document {
             self.text(),
             &self.split.ranges,
         );
+        #[cfg(feature = "db")]
+        self.database.remove(&removed);
         self.cache.remove_statements(removed);
         stale
+    }
+
+    /// The client's version of the content.
+    pub(crate) fn version(&self) -> i32 {
+        self.version
     }
 
     /// Which version of the content this is. Unlike the client's version, it is unique across
     /// all documents: it changes on every change, also of the migration tool, and a document that
     /// is closed and opened again gets a new one.
-    pub fn generation(&self) -> u64 {
+    pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
 
+    /// Which content this is: the generation of the last change of the content, which a change of
+    /// the settings keeps. `open_file` and `change_file` return it, and a read that names it only
+    /// works on this content, see [`super::state::FileSnapshot::document`].
+    pub(crate) fn content_generation(&self) -> u64 {
+        self.content_generation
+    }
+
     /// Where the last change of the content starts.
-    pub fn edited_at(&self) -> Option<TextSize> {
+    pub(crate) fn edited_at(&self) -> Option<TextSize> {
         self.edited_at
     }
 
@@ -178,19 +349,46 @@ impl Document {
         &self.cache
     }
 
-    /// Applies the migration tool of the settings of `project_key` at `settings_version`.
-    /// Returns what the change invalidated in the cache, for the caller to drop, see
+    /// What the last run of the database checks found, see [`DatabaseResults::reuse`].
+    #[cfg(feature = "db")]
+    pub(crate) fn database_results(&self) -> &DatabaseResults {
+        &self.database
+    }
+
+    /// Keeps what the database checks found for this content, see
+    /// [`super::state::Event::DatabaseChecked`].
+    #[cfg(feature = "db")]
+    pub(crate) fn set_database_results(&mut self, results: DatabaseResults) {
+        self.database = results;
+    }
+
+    /// Applies the migration tool, the template syntax and the size limit of `settings`. Returns
+    /// what the change invalidated in the cache, for the caller to drop, see
     /// [`StaleEntries::drop_in_background`].
-    pub(crate) fn set_migration_tool(
+    pub(crate) fn set_settings(
         &mut self,
-        project_key: ProjectKey,
-        settings_version: u64,
-        migration_tool: MigrationTool,
+        DocumentSettings {
+            project_key,
+            settings_version,
+            migration_tool,
+            template,
+            max_size,
+        }: DocumentSettings,
+        generations: &mut Generations,
     ) -> StaleEntries {
         self.project_key = project_key;
         self.settings_version = settings_version;
         self.migration_tool = migration_tool;
-        let migration_script = migration_tool.read(&self.content);
+        self.template = template;
+        let max_size_changed = max_size != self.max_size;
+        self.max_size = max_size;
+        if self.too_large || (max_size_changed && self.exceeds_max_size(&self.content)) {
+            // Settings change rarely, so the copy is cheaper than keeping the statements' texts
+            // apart from the content.
+            let content = self.content.clone();
+            return self.reread(&content, generations);
+        }
+        let migration_script = self.script(&self.content);
         let resplit = migration_script.preprocessed != self.migration_script.preprocessed;
         let old_script = std::mem::replace(&mut self.migration_script, migration_script);
         let old_split = resplit.then(|| {
@@ -204,7 +402,7 @@ impl Document {
         // new settings before they reached the document, so the document gets a new generation:
         // requests that still run with the old tool are outdated and don't cache what they
         // compute. The parse results only depend on the text, and stay.
-        self.generation = next_generation();
+        self.generation = generations.next();
         let stale = self.cache.content_changed(
             ContentChange {
                 unchanged: TextSize::from(0),
@@ -221,6 +419,8 @@ impl Document {
                 self.text(),
                 &self.split.ranges,
             );
+            #[cfg(feature = "db")]
+            self.database.remove(&removed);
             self.cache.remove_statements(removed);
         }
         stale
@@ -250,6 +450,16 @@ impl Document {
         self.migration_tool
     }
 
+    /// The format strings of a host language that the file is, from its settings.
+    pub(crate) fn template(&self) -> Template {
+        self.template
+    }
+
+    /// `files.maxSize` of the settings of the file.
+    pub(crate) fn max_size(&self) -> NonZeroU64 {
+        self.max_size
+    }
+
     /// How the migration tool runs the document.
     pub(crate) fn migration_script(&self) -> &Script {
         &self.migration_script
@@ -257,7 +467,7 @@ impl Document {
 
     /// The migration sections of the document, like the up and down migrations of dbmate and
     /// goose. A tool without section markers has none.
-    pub fn migration_sections(&self) -> &[Unit] {
+    pub(crate) fn migration_sections(&self) -> &[Unit] {
         &self.migration_script.units
     }
 
@@ -272,32 +482,109 @@ impl Document {
         self.cache.stats(&statements)
     }
 
-    pub fn suppressions(&self) -> &Suppressions {
+    pub(crate) fn suppressions(&self) -> &Suppressions {
         &self.suppressions
     }
 
     /// The ranges of the top-level statements, in file order.
-    pub fn statement_ranges(&self) -> &[TextRange] {
+    pub(crate) fn statement_ranges(&self) -> &[TextRange] {
         &self.split.ranges
     }
 
-    pub fn get_document_content(&self) -> &str {
+    /// The text and the range of each top-level statement, in file order.
+    #[cfg(feature = "db")]
+    pub(crate) fn top_level_statements(&self) -> impl Iterator<Item = (&str, TextRange)> {
+        let text = self.text();
+        self.split
+            .ranges
+            .iter()
+            .filter_map(|range| Some((text.get(std::ops::Range::<usize>::from(*range))?, *range)))
+    }
+
+    pub(crate) fn get_document_content(&self) -> &str {
         &self.content
+    }
+
+    /// The psql syntax in the document that its migration tool can't run, see
+    /// [`MigrationTool::psql_diagnostics`]. None in a document too large to analyse.
+    pub(crate) fn psql_diagnostics(&self) -> Vec<PsqlSyntaxDiagnostic> {
+        if self.too_large {
+            return Vec::new();
+        }
+        self.migration_tool.psql_diagnostics(self.text())
     }
 
     /// The text that is split and parsed: the content, with the placeholders of the migration
     /// tool if it replaces parts of it. It has the length of the content.
-    fn text(&self) -> &str {
+    pub(crate) fn text(&self) -> &str {
         text(&self.content, self.migration_script.preprocessed.as_ref())
     }
 
-    /// Whether `range` overlaps a part of the content that the migration tool replaces, like a
-    /// goose `ENVSUB` expansion. Edits there would write the placeholder into the file.
-    pub fn touches_placeholder(&self, range: TextRange) -> bool {
+    /// Whether `range` overlaps a part of the content that the host replaces, like a goose
+    /// `ENVSUB` expansion or a template directive. Edits there would write the placeholder into
+    /// the file.
+    pub(crate) fn touches_placeholder(&self, range: TextRange) -> bool {
         self.migration_script
             .preprocessed
             .as_ref()
             .is_some_and(|preprocessed| preprocessed.touches_placeholder(range))
+    }
+
+    /// What the host replaces in the content, if anything, see [`Document::text`].
+    pub(crate) fn preprocessed(&self) -> Option<&Preprocessed> {
+        self.migration_script.preprocessed.as_ref()
+    }
+
+    /// The first template placeholder in `range` that can't be read where it is, see
+    /// [`pgls_templating::Ambiguity`].
+    pub(crate) fn ambiguity_in(&self, range: TextRange) -> Option<&pgls_templating::Ambiguity> {
+        let ambiguous = &self.migration_script.preprocessed.as_ref()?.ambiguous;
+        let first =
+            ambiguous.partition_point(|ambiguity| ambiguity.placeholder.start() < range.start());
+        ambiguous
+            .get(first)
+            .filter(|ambiguity| ambiguity.placeholder.end() <= range.end())
+    }
+
+    /// What the formatter writes after the statement in `range`, or `None` if it must keep the
+    /// statement as written.
+    ///
+    /// A psql meta-command such as `\gexec` or `\gset` ends a statement instead of a `;`. psql
+    /// sends the query buffer at a `;` and again at a `\g` command, so a `;` added before one runs
+    /// the statement twice.
+    ///
+    /// `None` for a statement without a `;` that the splitter ended at the next one, its recovery
+    /// from a missing `;`: Postgres reads the next statement as part of it, e.g. a `SET` after a
+    /// `CREATE FUNCTION` as an option of the function, so a `;` would change what runs. The
+    /// statement is kept as written, since its printed text could read differently in front of
+    /// the next one.
+    ///
+    /// Cost: lexes the text between the statement and the next one.
+    pub(crate) fn terminator(&self, range: TextRange) -> Option<Terminator> {
+        let content = self.content.as_str();
+        if content[range].trim_end().ends_with(';') {
+            return Some(Terminator::Semicolon);
+        }
+        let next = self.split.ranges.get(
+            self.split
+                .ranges
+                .partition_point(|other| other.start() < range.end()),
+        );
+        let gap_end = next.map_or(content.len(), |other| usize::from(other.start()));
+        let Some(gap) = content.get(usize::from(range.end())..gap_end) else {
+            return Some(Terminator::Semicolon);
+        };
+        let ends_at_meta_command = pgls_lexer::lex(gap)
+            .tokens()
+            .find(|kind| !kind.is_trivia())
+            .is_some_and(|kind| kind == SyntaxKind::META_COMMAND);
+        if ends_at_meta_command {
+            Some(Terminator::Omitted)
+        } else if next.is_some() {
+            None
+        } else {
+            Some(Terminator::Semicolon)
+        }
     }
 
     /// Whether `range` overlaps a value that the migration tool replaces, but that the text
@@ -309,113 +596,226 @@ impl Document {
             .is_some_and(|preprocessed| preprocessed.touches_unknown_value(range))
     }
 
-    pub fn document_diagnostics(&self) -> &Vec<SDiagnostic> {
+    pub(crate) fn document_diagnostics(&self) -> &Vec<SDiagnostic> {
         &self.diagnostics
     }
 
-    pub fn find<'a, M>(&'a self, id: StatementId, mapper: M) -> Option<M::Output>
-    where
-        M: StatementMapper<'a>,
-    {
-        self.iter_with_filter(mapper, IdFilter::new(id)).next()
+    /// Every statement of the document, in file order: each top-level statement, followed by
+    /// the statements embedded in it, like the statements of a SQL function body.
+    ///
+    /// Cost: finding the embedded statements parses each top-level statement on a cold cache.
+    pub(crate) fn statements(&self) -> impl Iterator<Item = DocumentStatement> + '_ {
+        self.statements_in(&self.split.ranges)
     }
 
-    pub fn iter<'a, M>(&'a self, mapper: M) -> ParseIterator<'a, M, NoFilter>
-    where
-        M: StatementMapper<'a>,
-    {
-        self.iter_with_filter(mapper, NoFilter)
-    }
-
-    pub fn iter_with_filter<'a, M, F>(&'a self, mapper: M, filter: F) -> ParseIterator<'a, M, F>
-    where
-        M: StatementMapper<'a>,
-        F: StatementFilter<'a>,
-    {
-        ParseIterator::new(self, mapper, filter)
+    /// The statements from the first top-level statement that starts at or after `offset` on.
+    pub(crate) fn statements_from(
+        &self,
+        offset: TextSize,
+    ) -> impl Iterator<Item = DocumentStatement> + '_ {
+        let first = self
+            .split
+            .ranges
+            .partition_point(|range| range.start() < offset);
+        self.statements_in(self.split.ranges.get(first..).unwrap_or_default())
     }
 
     /// The statements that contain `position`, outermost first: the top-level statement, and the
-    /// body of a SQL function if `position` is in it. Unlike filtering all statements with a
-    /// [`CursorPositionFilter`], this doesn't look at the other statements of the document.
-    pub fn iter_at<'a, M>(
-        &'a self,
-        mapper: M,
+    /// body of a SQL function if `position` is in it. Only the top-level statement at `position`
+    /// is looked at.
+    pub(crate) fn statements_at(
+        &self,
         position: TextSize,
-    ) -> ParseIterator<'a, M, CursorPositionFilter>
-    where
-        M: StatementMapper<'a>,
-    {
+    ) -> impl Iterator<Item = DocumentStatement> + '_ {
         // The ranges are ordered and don't overlap, so only the first one that ends after
         // `position` can contain it.
         let first = self
             .split
             .ranges
             .partition_point(|range| range.end() <= position);
-        let ranges = self.split.ranges.get(first..=first).unwrap_or_default();
-        ParseIterator {
-            ranges: ranges.iter(),
-            ..ParseIterator::new(self, mapper, CursorPositionFilter::new(position))
-        }
+        self.statements_in(self.split.ranges.get(first..=first).unwrap_or_default())
+            .filter(move |stmt| stmt.range.contains(position))
     }
 
-    /// The statements from the first top-level statement that starts at or after `offset` on.
-    pub fn iter_from<'a, M>(&'a self, mapper: M, offset: TextSize) -> ParseIterator<'a, M, NoFilter>
-    where
-        M: StatementMapper<'a>,
-    {
-        let first = self
-            .split
-            .ranges
-            .partition_point(|range| range.start() < offset);
-        ParseIterator {
-            ranges: self.split.ranges.get(first..).unwrap_or_default().iter(),
-            ..ParseIterator::new(self, mapper, NoFilter)
-        }
-    }
-
-    /// The statements that [`GetCompletionsFilter`] accepts for `position`, without looking at
-    /// the statements far from it.
-    pub fn iter_for_completions<'a, M>(
-        &'a self,
-        mapper: M,
+    /// The statements that a completion at `position` can be in, see
+    /// [`DocumentStatement::completes_at`]. Only the top-level statements near `position` are
+    /// looked at.
+    pub(crate) fn statements_near(
+        &self,
         position: TextSize,
-    ) -> ParseIterator<'a, M, GetCompletionsFilter>
-    where
-        M: StatementMapper<'a>,
-    {
-        // The filter accepts a statement up to two characters after its end. The bodies of SQL
-        // functions are inside their top-level statement.
+    ) -> impl Iterator<Item = DocumentStatement> + '_ {
+        // A completion can be up to two characters after the end of a statement. The bodies of
+        // SQL functions are inside their top-level statement.
         let ranges = &self.split.ranges;
         let first = ranges.partition_point(|range| range.end() + TextSize::from(2) <= position);
         let near = ranges.get(first..).unwrap_or_default();
         let near = near
             .get(..near.partition_point(|range| range.start() <= position))
             .unwrap_or_default();
-        ParseIterator {
-            ranges: near.iter(),
-            ..ParseIterator::new(
-                self,
-                mapper,
-                GetCompletionsFilter {
-                    cursor_position: position,
-                },
-            )
+        self.statements_in(near)
+            .filter(move |stmt| stmt.completes_at(position))
+    }
+
+    /// The first statement with the id `id`. Only the top-level statement that it is or that it
+    /// is embedded in is parsed.
+    ///
+    /// Cost: a comparison of the text of each top-level statement of the same length as the
+    /// id's top-level statement.
+    #[cfg(feature = "db")]
+    pub(crate) fn statement(&self, id: &StatementId) -> Option<DocumentStatement> {
+        let root = id.parent_content().unwrap_or(id.content());
+        let text = self.text();
+        let range = *self
+            .split
+            .ranges
+            .iter()
+            .find(|range| usize::from(range.len()) == root.len() && &text[**range] == root)?;
+        self.statements_in(std::slice::from_ref(&range))
+            .find(|stmt| stmt.id == *id)
+    }
+
+    /// The statements of the top-level statements at `ranges`, see [`Self::statements`].
+    fn statements_in<'a>(
+        &'a self,
+        ranges: &'a [TextRange],
+    ) -> impl Iterator<Item = DocumentStatement> + 'a {
+        ranges.iter().flat_map(|range| {
+            let root_id = StatementId::new(&self.text()[*range]);
+            let embedded: Vec<_> = self
+                .cache
+                .embedded(&root_id, self.generation)
+                .iter()
+                .map(|embedded| DocumentStatement {
+                    id: root_id.create_child(&embedded.sql),
+                    range: embedded.range + range.start(),
+                    offsets: embedded.offsets.clone(),
+                })
+                .collect();
+            std::iter::once(DocumentStatement::top_level(root_id, *range)).chain(embedded)
+        })
+    }
+
+    /// The text of `stmt`. For an embedded statement, it can differ from the source text, like
+    /// a function body with escaped quotes, see [`DocumentStatement::offsets`].
+    pub(crate) fn sql<'a>(&'a self, stmt: &'a DocumentStatement) -> &'a str {
+        stmt.id.content()
+    }
+
+    /// The tree of `stmt`, or why it doesn't parse.
+    pub(crate) fn parse(&self, stmt: &DocumentStatement) -> Arc<ParseResult> {
+        self.cache.parse(&stmt.id, self.generation)
+    }
+
+    /// The tree-sitter tree of `stmt`.
+    pub(crate) fn tree(&self, stmt: &DocumentStatement) -> Arc<tree_sitter::Tree> {
+        self.cache.tree(&stmt.id, self.generation)
+    }
+
+    /// The SQL function whose body `id` is a statement of. Its parameters are in scope there.
+    pub(crate) fn function(&self, id: &StatementId) -> Option<pgls_resolve::FunctionContext> {
+        let parent = self.cache.parse(&id.parent()?, self.generation);
+        let Ok(pgls_query::NodeEnum::CreateFunctionStmt(create_fn)) = parent.as_ref().as_deref()
+        else {
+            return None;
+        };
+        pgls_resolve::FunctionContext::from_create_function(create_fn)
+    }
+
+    /// What the walk takes of `stmt`: the statement if it parses, its syntax error, and the
+    /// statement again if it is a top-level statement that doesn't parse.
+    pub(crate) fn walk_input(&self, stmt: DocumentStatement) -> StatementWalkInput {
+        let DocumentStatement { id, range, offsets } = stmt;
+        let maybe_node = self.cache.parse(&id, self.generation);
+
+        let (ast_option, syntax_error) = match &*maybe_node {
+            Ok(node) => {
+                let plpgsql_result = self.cache.plpgsql_parse(&id, self.generation);
+                if let Some(Err(diag)) = plpgsql_result {
+                    // offset the pgpsql diagnostic from the parent statement start
+                    let span = diag.location().span.map(|sp| sp + range.start());
+                    (Some(node.clone()), Some(diag.span(span.unwrap_or(range))))
+                } else {
+                    (Some(node.clone()), None)
+                }
+            }
+            Err(diag) => (None, Some(diag.clone().span(range))),
+        };
+        // A template placeholder that can't be read where it is makes the statement a syntax
+        // error that says why, also where the text with its placeholder happens to parse.
+        let (ast_option, syntax_error) = match self.ambiguity_in(range) {
+            Some(ambiguity) => (
+                None,
+                Some(SyntaxDiagnostic::new(
+                    ambiguity.message(&self.content),
+                    Some(ambiguity.placeholder),
+                )),
+            ),
+            None => (ast_option, syntax_error),
+        };
+        let unparsable =
+            (ast_option.is_none() && id.parent().is_none()).then(|| UnparsableStatement {
+                range,
+                sql: id.content().to_owned(),
+            });
+
+        let function = self.function(&id);
+
+        StatementWalkInput {
+            analysable: ast_option.map(|root| {
+                let conversion =
+                    pgls_lexer::convert_to_positional_params_with_metadata(id.content());
+                // A placeholder after a type name, like psql's `at :x` or Go's `at %s`, is what
+                // the host writes there, not the typed literal that libpg_query reads.
+                let literal_placeholder = !conversion.value_replacements.is_empty()
+                    && root
+                        .literal_parameters()
+                        .any(|param| conversion.replaces_value(param.number));
+                AnalysableStatement {
+                    offsets,
+                    ..AnalysableStatement::new(root, range).with_sql(id.content())
+                }
+                .with_function(function)
+                .with_identifier_parameters(conversion.has_identifier_parameters)
+                // psql fills in the string of a `:'name'` when it runs the statement.
+                // Two arguments of a template that got the same placeholder are one parameter.
+                .with_unknown_values(
+                    self.touches_unknown_value(range)
+                        || !conversion.string_replacements.is_empty()
+                        || literal_placeholder
+                        || self
+                            .preprocessed()
+                            .is_some_and(|preprocessed| preprocessed.shares_names_in(range)),
+                )
+            }),
+            syntax_error,
+            unparsable,
         }
     }
 }
 
+/// What the walk takes of a statement, see [`Document::walk_input`].
+pub(crate) struct StatementWalkInput {
+    /// The statement, if it parses.
+    pub analysable: Option<AnalysableStatement>,
+    /// Why the statement doesn't parse, or why the PL/pgSQL body of the function it creates
+    /// doesn't.
+    pub syntax_error: Option<SyntaxDiagnostic>,
+    /// The statement again if it is a top-level statement that doesn't parse.
+    pub unparsable: Option<UnparsableStatement>,
+}
+
 /// A statement of a document: a top-level statement, or a statement embedded in one, like a
-/// statement of a SQL function body.
+/// statement of a SQL function body. Its text, tree and parse result are read from the
+/// [`Document`].
 #[derive(Debug, Clone)]
-pub struct DocumentStatement {
-    pub id: StatementId,
+pub(crate) struct DocumentStatement {
+    id: StatementId,
     /// Where the statement is in the document.
-    pub range: TextRange,
+    range: TextRange,
     /// Maps offsets in the statement text, `id.content()`, to offsets in the document, relative
     /// to the start of `range`. They only differ for embedded statements whose text isn't the
     /// source text, like a function body with escaped quotes.
-    pub offsets: OffsetMap,
+    offsets: OffsetMap,
 }
 
 impl DocumentStatement {
@@ -427,362 +827,75 @@ impl DocumentStatement {
         }
     }
 
+    /// The id of the statement, which clients pass back to execute it.
+    pub(crate) fn id(&self) -> &StatementId {
+        &self.id
+    }
+
+    /// Where the statement is in the document.
+    pub(crate) fn range(&self) -> TextRange {
+        self.range
+    }
+
+    /// Maps offsets in the statement text to offsets in the document, relative to the start of
+    /// [`Self::range`]. They only differ for embedded statements whose text isn't the source
+    /// text, like a function body with escaped quotes.
+    pub(crate) fn offsets(&self) -> &OffsetMap {
+        &self.offsets
+    }
+
+    /// Whether the statement is embedded in a top-level statement, like a statement of a SQL
+    /// function body.
+    pub(crate) fn is_embedded(&self) -> bool {
+        self.id.is_child()
+    }
+
+    /// Whether the statement is embedded in the top-level statement `other`.
+    pub(crate) fn is_embedded_in(&self, other: &DocumentStatement) -> bool {
+        self.id.is_child_of(&other.id)
+    }
+
     /// The range in the document of `range` in the statement text. Like [`Self::statement_offset`],
     /// it can end after the statement text.
-    pub fn document_range(&self, range: TextRange) -> TextRange {
+    pub(crate) fn document_range(&self, range: TextRange) -> TextRange {
         self.offsets.range_to_source(range) + self.range.start()
     }
 
     /// The offset in the statement text of `offset` in the document, which is in the
     /// statement's range, or up to two bytes after the end of an unterminated statement, where
-    /// [`GetCompletionsFilter`] finds the cursor of a completion.
-    pub fn statement_offset(&self, offset: TextSize) -> TextSize {
+    /// [`Self::completes_at`] finds the cursor of a completion.
+    pub(crate) fn statement_offset(&self, offset: TextSize) -> TextSize {
         debug_assert!(self.range.start() <= offset);
         self.offsets
             .to_statement(offset.checked_sub(self.range.start()).unwrap_or_default())
     }
-}
 
-pub trait StatementMapper<'a> {
-    type Output;
-
-    fn map(&self, doc: &'a Document, stmt: DocumentStatement) -> Self::Output;
-}
-
-pub trait StatementFilter<'a> {
-    fn predicate(&self, stmt: &DocumentStatement) -> bool;
-}
-
-pub struct ParseIterator<'a, M, F> {
-    parser: &'a Document,
-    mapper: M,
-    filter: F,
-    ranges: std::slice::Iter<'a, TextRange>,
-    /// The embedded statements of the last top-level statement, last first.
-    pending_embedded: Vec<DocumentStatement>,
-}
-
-impl<'a, M, F> ParseIterator<'a, M, F> {
-    pub fn new(parser: &'a Document, mapper: M, filter: F) -> Self {
-        Self {
-            parser,
-            mapper,
-            filter,
-            ranges: parser.split.ranges.iter(),
-            pending_embedded: Vec::new(),
-        }
-    }
-}
-
-impl<'a, M, F> Iterator for ParseIterator<'a, M, F>
-where
-    M: StatementMapper<'a>,
-    F: StatementFilter<'a>,
-{
-    type Item = M::Output;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        // A loop rather than recursion: the filter can skip thousands of statements in a row.
-        loop {
-            if let Some(stmt) = self.pending_embedded.pop() {
-                if self.filter.predicate(&stmt) {
-                    return Some(self.mapper.map(self.parser, stmt));
-                }
-                continue;
-            }
-
-            let range = *self.ranges.next()?;
-            let root_id = StatementId::new(&self.parser.text()[range]);
-
-            // The statements of a SQL function body follow the function. They are pushed in
-            // reverse, so that they are popped in order.
-            let embedded = self.parser.cache.embedded(&root_id, self.parser.generation);
-            self.pending_embedded
-                .extend(embedded.iter().rev().map(|embedded| DocumentStatement {
-                    id: root_id.create_child(&embedded.sql),
-                    range: embedded.range + range.start(),
-                    offsets: embedded.offsets.clone(),
-                }));
-
-            let stmt = DocumentStatement::top_level(root_id, range);
-            if self.filter.predicate(&stmt) {
-                return Some(self.mapper.map(self.parser, stmt));
-            }
-        }
-    }
-}
-
-pub struct DefaultMapper;
-impl<'a> StatementMapper<'a> for DefaultMapper {
-    type Output = (StatementId, TextRange, String);
-
-    fn map(&self, _doc: &'a Document, stmt: DocumentStatement) -> Self::Output {
-        let sql = stmt.id.content().to_string();
-        (stmt.id, stmt.range, sql)
-    }
-}
-
-pub struct ExecuteStatementMapper;
-impl<'a> StatementMapper<'a> for ExecuteStatementMapper {
-    type Output = (
-        StatementId,
-        TextRange,
-        String,
-        Option<Arc<pgls_query::NodeEnum>>,
-    );
-
-    fn map(&self, doc: &'a Document, stmt: DocumentStatement) -> Self::Output {
-        let ast_result = doc.cache.parse(&stmt.id, doc.generation);
-        let ast_option = match &*ast_result {
-            Ok(node) => Some(node.clone()),
-            Err(_) => None,
-        };
-
-        let sql = stmt.id.content().to_string();
-        (stmt.id, stmt.range, sql, ast_option)
-    }
-}
-
-pub struct FormatStatementMapper;
-impl<'a> StatementMapper<'a> for FormatStatementMapper {
-    type Output = (
-        StatementId,
-        TextRange,
-        String,
-        Result<Arc<pgls_query::NodeEnum>, pgls_query_ext::diagnostics::SyntaxDiagnostic>,
-    );
-
-    fn map(&self, doc: &'a Document, stmt: DocumentStatement) -> Self::Output {
-        let ast_result = doc.cache.parse(&stmt.id, doc.generation);
-        let result = match &*ast_result {
-            Ok(node) => Ok(node.clone()),
-            Err(diag) => Err(diag.clone().span(stmt.range)),
-        };
-
-        let sql = stmt.id.content().to_string();
-        (stmt.id, stmt.range, sql, result)
-    }
-}
-
-pub struct TypecheckDiagnosticsMapper;
-impl<'a> StatementMapper<'a> for TypecheckDiagnosticsMapper {
-    type Output = (
-        StatementId,
-        TextRange,
-        Option<Arc<pgls_query::NodeEnum>>,
-        Arc<tree_sitter::Tree>,
-    );
-
-    fn map(&self, doc: &'a Document, stmt: DocumentStatement) -> Self::Output {
-        let ast_result = doc.cache.parse(&stmt.id, doc.generation);
-
-        let ast_option = match &*ast_result {
-            Ok(node) => Some(node.clone()),
-            Err(_) => None,
-        };
-
-        let cst_result = doc.cache.tree(&stmt.id, doc.generation);
-
-        (stmt.id, stmt.range, ast_option, cst_result)
-    }
-}
-
-pub struct AnalyserDiagnosticsMapper;
-impl<'a> StatementMapper<'a> for AnalyserDiagnosticsMapper {
-    /// The statement if it parses, its syntax error, and the statement again if it is a
-    /// top-level statement that doesn't parse.
-    type Output = (
-        Option<AnalysableStatement>,
-        Option<SyntaxDiagnostic>,
-        Option<UnparsableStatement>,
-    );
-
-    fn map(&self, doc: &'a Document, stmt: DocumentStatement) -> Self::Output {
-        let DocumentStatement { id, range, offsets } = stmt;
-        let maybe_node = doc.cache.parse(&id, doc.generation);
-
-        let (ast_option, diagnostics) = match &*maybe_node {
-            Ok(node) => {
-                let plpgsql_result = doc.cache.plpgsql_parse(&id, doc.generation);
-                if let Some(Err(diag)) = plpgsql_result {
-                    // offset the pgpsql diagnostic from the parent statement start
-                    let span = diag.location().span.map(|sp| sp + range.start());
-                    (Some(node.clone()), Some(diag.span(span.unwrap_or(range))))
-                } else {
-                    (Some(node.clone()), None)
-                }
-            }
-            Err(diag) => (None, Some(diag.clone().span(range))),
-        };
-        let unparsable =
-            (ast_option.is_none() && id.parent().is_none()).then(|| UnparsableStatement {
-                range,
-                sql: id.content().to_owned(),
-            });
-
-        // Statements in the body of a SQL function can reference its parameters.
-        let function = id.parent().and_then(|root| {
-            let parent = doc.cache.parse(&root, doc.generation);
-            let Ok(pgls_query::NodeEnum::CreateFunctionStmt(create_fn)) =
-                parent.as_ref().as_deref()
-            else {
-                return None;
-            };
-            pgls_resolve::FunctionContext::from_create_function(create_fn)
-        });
-
-        (
-            ast_option.map(|root| {
-                AnalysableStatement {
-                    offsets,
-                    ..AnalysableStatement::new(root, range).with_sql(id.content())
-                }
-                .with_function(function)
-                .with_identifier_parameters(
-                    pgls_lexer::convert_to_positional_params_with_metadata(id.content())
-                        .has_identifier_parameters,
-                )
-                .with_unknown_values(doc.touches_unknown_value(range))
-            }),
-            diagnostics,
-            unparsable,
-        )
-    }
-}
-pub struct WithCSTMapper;
-impl<'a> StatementMapper<'a> for WithCSTMapper {
-    type Output = (DocumentStatement, Arc<tree_sitter::Tree>);
-
-    fn map(&self, doc: &'a Document, stmt: DocumentStatement) -> Self::Output {
-        let tree = doc.cache.tree(&stmt.id, doc.generation);
-        (stmt, tree)
-    }
-}
-
-/*
- * We allow an offset of two for the statement:
- *
- * select * from | <-- we want to suggest items for the next token.
- *
- * However, if the current statement is terminated by a semicolon, we don't apply any
- * offset.
- *
- * select * from users; | <-- no autocompletions here.
- */
-pub struct GetCompletionsFilter {
-    pub cursor_position: TextSize,
-}
-impl StatementFilter<'_> for GetCompletionsFilter {
-    fn predicate(&self, stmt: &DocumentStatement) -> bool {
-        let range = stmt.range;
-        let is_terminated_by_semi = stmt.id.content().ends_with(';');
-
-        let measuring_range = if is_terminated_by_semi {
+    /// Whether a completion at `position` can be in the statement. We allow an offset of two
+    /// for the statement:
+    ///
+    /// ```sql
+    /// select * from | <-- we want to suggest items for the next token.
+    /// ```
+    ///
+    /// However, if the statement is terminated by a semicolon, we don't apply any offset:
+    ///
+    /// ```sql
+    /// select * from users; | <-- no autocompletions here.
+    /// ```
+    fn completes_at(&self, position: TextSize) -> bool {
+        let range = self.range;
+        let measuring_range = if self.id.content().ends_with(';') {
             range
         } else {
             range.checked_expand_end(2.into()).unwrap_or(range)
         };
-        measuring_range.contains(self.cursor_position)
-    }
-}
-
-pub struct NoFilter;
-impl StatementFilter<'_> for NoFilter {
-    fn predicate(&self, _stmt: &DocumentStatement) -> bool {
-        true
-    }
-}
-
-pub struct CursorPositionFilter {
-    pos: TextSize,
-}
-
-impl CursorPositionFilter {
-    pub fn new(pos: TextSize) -> Self {
-        Self { pos }
-    }
-}
-
-impl StatementFilter<'_> for CursorPositionFilter {
-    fn predicate(&self, stmt: &DocumentStatement) -> bool {
-        stmt.range.contains(self.pos)
-    }
-}
-
-pub struct IdFilter {
-    id: StatementId,
-}
-
-impl IdFilter {
-    pub fn new(id: StatementId) -> Self {
-        Self { id }
-    }
-}
-
-impl StatementFilter<'_> for IdFilter {
-    fn predicate(&self, stmt: &DocumentStatement) -> bool {
-        stmt.id == self.id
+        measuring_range.contains(position)
     }
 }
 
 /// See [`Document::text`].
 fn text<'a>(content: &'a str, preprocessed: Option<&'a Preprocessed>) -> &'a str {
     preprocessed.map_or(content, |preprocessed| &preprocessed.text)
-}
-
-/// The length of the longest common prefix of `a` and `b`, on a character boundary.
-fn common_prefix(a: &str, b: &str) -> TextSize {
-    /// Compares this many bytes at a time, which is faster than comparing each byte.
-    const BLOCK_BYTES: usize = 64;
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    let blocks = a
-        .as_chunks::<BLOCK_BYTES>()
-        .0
-        .iter()
-        .zip(b.as_chunks::<BLOCK_BYTES>().0)
-        .take_while(|(a, b)| a == b)
-        .count();
-    let mut equal = blocks * BLOCK_BYTES;
-    equal += a
-        .iter()
-        .skip(equal)
-        .zip(b.iter().skip(equal))
-        .take_while(|(a, b)| a == b)
-        .count();
-    // A change inside a character starts at its first byte.
-    while equal > 0 && a.get(equal).is_some_and(|byte| (byte & 0xC0) == 0x80) {
-        equal -= 1;
-    }
-    TextSize::try_from(equal).unwrap_or_default()
-}
-
-/// The length of the longest common suffix of `a` and `b` that doesn't overlap the common
-/// prefix of length `prefix`, on a character boundary.
-fn common_suffix(a: &str, b: &str, prefix: TextSize) -> TextSize {
-    const BLOCK_BYTES: usize = 64;
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    let len = a.len().min(b.len()).saturating_sub(usize::from(prefix));
-    // The `equal` bytes at the end of `a` and `b`, and the `more` bytes before them.
-    let ends_equal = |equal: usize, more: usize| {
-        let (a_start, b_start) = (a.len() - equal - more, b.len() - equal - more);
-        a.get(a_start..a.len() - equal)
-            .is_some_and(|a| b.get(b_start..b.len() - equal) == Some(a))
-    };
-    let mut equal = 0;
-    while equal + BLOCK_BYTES <= len && ends_equal(equal, BLOCK_BYTES) {
-        equal += BLOCK_BYTES;
-    }
-    while equal < len && ends_equal(equal, 1) {
-        equal += 1;
-    }
-    // A change inside a character ends after its last byte.
-    while equal > 0
-        && a.get(a.len() - equal)
-            .is_some_and(|byte| (byte & 0xC0) == 0x80)
-    {
-        equal -= 1;
-    }
-    TextSize::try_from(equal).unwrap_or_default()
 }
 
 /// The indexes of the statements of the split `old` that an edit changed, given the split `new`
@@ -852,22 +965,278 @@ fn split_diagnostics(split: &SplitResult) -> Vec<SDiagnostic> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pgls_line_index::{LineIndex, PositionEncoding, WideEncoding, WideLineCol};
+    use proptest::prelude::*;
 
-    #[test]
-    fn common_prefix_stops_at_the_first_difference_on_a_char_boundary() {
-        let long = "select 1;\n".repeat(20);
-        assert_eq!(common_prefix("", ""), TextSize::from(0));
-        assert_eq!(common_prefix(&long, &long), TextSize::of(long.as_str()));
-        assert_eq!(common_prefix(&long, "select 2;"), TextSize::from(7));
-        assert_eq!(
-            common_prefix(&format!("{long}x"), &format!("{long}y")),
-            TextSize::of(long.as_str())
-        );
-        // `ä` and `ö` share their first byte, so the change starts at that byte.
-        assert_eq!(
-            common_prefix(&format!("{long}ä"), &format!("{long}ö")),
-            TextSize::of(long.as_str())
-        );
+    impl Document {
+        /// The walk input of every statement.
+        fn walk_inputs(&self) -> Vec<StatementWalkInput> {
+            self.statements()
+                .map(|stmt| self.walk_input(stmt))
+                .collect()
+        }
+
+        /// Fails unless the document is the document opened on its content with its settings:
+        /// the same text, statements, diagnostics, suppressions and migration script, the same
+        /// embedded statements and parse results from the cache, and every range inside the text.
+        fn equals_a_fresh_document(&self) -> Result<(), TestCaseError> {
+            let fresh = Document::open(
+                DocumentSettings {
+                    project_key: self.project_key,
+                    settings_version: self.settings_version,
+                    migration_tool: self.migration_tool,
+                    template: self.template,
+                    max_size: self.max_size,
+                },
+                self.content.clone(),
+                self.version,
+                &mut Generations::default(),
+            );
+            let text = self.text();
+            prop_assert_eq!(text, fresh.text());
+            prop_assert_eq!(self.too_large, fresh.too_large);
+            prop_assert_eq!(&self.split, &fresh.split);
+            prop_assert_eq!(
+                format!("{:?}", self.diagnostics),
+                format!("{:?}", fresh.diagnostics)
+            );
+            prop_assert_eq!(
+                format!("{:?}", self.suppressions),
+                format!("{:?}", fresh.suppressions)
+            );
+            prop_assert_eq!(
+                format!("{:?}", self.migration_script),
+                format!("{:?}", fresh.migration_script)
+            );
+            for diagnostic in &self.diagnostics {
+                let span = diagnostic.location().span;
+                prop_assert!(
+                    span.is_none_or(|span| text
+                        .get(std::ops::Range::<usize>::from(span))
+                        .is_some()),
+                    "{span:?} is not inside the text"
+                );
+            }
+
+            let statements: Vec<_> = self.statements().collect();
+            let fresh_statements: Vec<_> = fresh.statements().collect();
+            prop_assert_eq!(format!("{statements:?}"), format!("{fresh_statements:?}"));
+            for stmt in &statements {
+                prop_assert!(
+                    text.get(std::ops::Range::<usize>::from(stmt.range()))
+                        .is_some(),
+                    "{:?} is not inside the text",
+                    stmt.range()
+                );
+                prop_assert_eq!(
+                    format!("{:?}", self.parse(stmt)),
+                    format!("{:?}", fresh.parse(stmt))
+                );
+            }
+            Ok(())
+        }
+    }
+
+    /// A change of the content as a client sends it: the text that replaces the content between
+    /// two UTF-16 positions, which can be past the end of their line or of the content, or inside
+    /// a character.
+    #[derive(Debug, Clone)]
+    struct ClientChange {
+        start: WideLineCol,
+        end: WideLineCol,
+        text: String,
+    }
+
+    impl ClientChange {
+        /// The statements that the texts are mostly made of, so that a change has statements on
+        /// both sides that it doesn't touch. They have all three line breaks and characters of 2
+        /// and 4 bytes in UTF-8 in and between them.
+        const STATEMENTS: &[&str] = &[
+            "select 1;\n",
+            "select x from t where y = 'é😀';\r\n",
+            "select é, 😀 from t\rwhere x = 1;\r",
+            "create function f() returns int language sql as $$ select 1; select 2 $$;\n",
+            "create function g() returns int language sql begin atomic select 1; end;\n",
+            "create function h() returns int language sql as 'select 1; select ''é''';\n",
+            "copy t from stdin;\n1\n\\.\n",
+            "insert into t values (${A}, ${B:-x});\n",
+            "select * from %s.{t} where id = %d and x = '%%{{' and y = 7 %% 2;\n",
+            "update t set x = 1\n\nselect 2;\n",
+        ];
+
+        /// The pieces that a change can open or close a statement, a string, a comment or a
+        /// function body with, line breaks, the markers of the migration tools and of
+        /// suppressions, and the directives of the templates.
+        const PIECES: &[&str] = &[
+            "select",
+            " ",
+            "x",
+            "é",
+            "😀",
+            "\n",
+            "\r\n",
+            "\r",
+            ";",
+            "'",
+            "\"",
+            "$$",
+            "$f$",
+            "(",
+            ")",
+            "--",
+            "/*",
+            "*/",
+            "\\",
+            "-- pgls-ignore lint\n",
+            "-- +goose Up\n",
+            "-- +goose Down\n",
+            "-- +goose ENVSUB ON\n",
+            "-- +goose ENVSUB OFF\n",
+            "-- +goose StatementBegin\n",
+            "-- +goose StatementEnd\n",
+            "-- migrate:up\n",
+            "-- migrate:down\n",
+            "%",
+            "%d",
+            "{",
+            "}",
+            "{x}",
+        ];
+
+        /// Up to `parts_max` of [`Self::STATEMENTS`] and [`Self::PIECES`], `statement_weight`
+        /// statements to one piece.
+        fn text(parts_max: usize, statement_weight: u32) -> impl Strategy<Value = String> {
+            proptest::collection::vec(
+                prop_oneof![
+                    statement_weight => proptest::sample::select(Self::STATEMENTS),
+                    1 => proptest::sample::select(Self::PIECES),
+                ],
+                0..=parts_max,
+            )
+            .prop_map(|parts| parts.concat())
+        }
+
+        fn arbitrary() -> impl Strategy<Value = Self> {
+            // Mostly typing: a change of a few characters within one line.
+            let lines = prop_oneof![4 => Just(0), 1 => 1..3u32];
+            (0..48u32, 0..48u32, lines, 0..16u32, Self::text(2, 1)).prop_map(
+                |(line, col, lines, width, text)| ClientChange {
+                    start: WideLineCol { line, col },
+                    end: WideLineCol {
+                        line: line + lines,
+                        col: if lines == 0 { col + width } else { width },
+                    },
+                    text,
+                },
+            )
+        }
+
+        /// Applies the change to `content`, with the positions mapped to offsets like the server
+        /// maps them: a position past the end of its line is the end of the line, and one inside
+        /// a character is the start of the character.
+        fn apply(&self, content: &mut String) {
+            let index = LineIndex::new(content);
+            let offset = |position| {
+                usize::from(index.offset_at(position, PositionEncoding::Wide(WideEncoding::Utf16)))
+            };
+            let (start, end) = (offset(self.start), offset(self.end));
+            content.replace_range(start.min(end)..start.max(end), &self.text);
+        }
+    }
+
+    /// What happens to an open document: a notification of changes, which the server applies in
+    /// order and passes on as one new version, or new settings.
+    #[derive(Debug, Clone)]
+    enum DocumentEvent {
+        Changes(Vec<ClientChange>),
+        Settings(MigrationTool, Template, NonZeroU64),
+    }
+
+    impl DocumentEvent {
+        fn arbitrary() -> impl Strategy<Value = Self> {
+            prop_oneof![
+                9 => proptest::collection::vec(ClientChange::arbitrary(), 1..3)
+                    .prop_map(DocumentEvent::Changes),
+                1 => Self::settings().prop_map(|(tool, template, max_size)| {
+                    DocumentEvent::Settings(tool, template, max_size)
+                }),
+            ]
+        }
+
+        /// A migration tool, a template syntax, and a size limit that the content is often above.
+        fn settings() -> impl Strategy<Value = (MigrationTool, Template, NonZeroU64)> {
+            (
+                proptest::sample::select(vec![
+                    MigrationTool::Plain,
+                    MigrationTool::Supabase,
+                    MigrationTool::Dbmate,
+                    MigrationTool::Goose,
+                ]),
+                proptest::sample::select(vec![
+                    Template::None,
+                    Template::GoPrintf,
+                    Template::RustFmt,
+                ]),
+                prop_oneof![
+                    3 => Just(NonZeroU64::MAX),
+                    1 => (0..256u64).prop_map(|size| NonZeroU64::MIN.saturating_add(size)),
+                ],
+            )
+        }
+    }
+
+    proptest! {
+        /// rust-analyzer's `reparse` fuzzing for documents: after random changes, like a client
+        /// sends them, every version of the document equals the document opened on its content,
+        /// although it only splits the text around a change and keeps its cache.
+        #[test]
+        fn edited_documents_equal_the_documents_opened_on_their_content(
+            (tool, template, max_size) in DocumentEvent::settings(),
+            content in ClientChange::text(40, 4),
+            events in proptest::collection::vec(DocumentEvent::arbitrary(), 1..12),
+        ) {
+            let mut content = content;
+            let mut generations = Generations::default();
+            let mut d = Document::open(
+                DocumentSettings {
+                    project_key: ProjectKey::default(),
+                    settings_version: 0,
+                    migration_tool: tool,
+                    template,
+                    max_size,
+                },
+                content.clone(),
+                0,
+                &mut generations,
+            );
+            d.equals_a_fresh_document()?;
+            for (version, event) in (1..).zip(events) {
+                match event {
+                    DocumentEvent::Changes(changes) => {
+                        for change in &changes {
+                            change.apply(&mut content);
+                        }
+                        d.update_content(content.clone(), version, &mut generations)
+                            .drop_in_background();
+                    }
+                    DocumentEvent::Settings(tool, template, max_size) => {
+                        d.set_settings(
+                            DocumentSettings {
+                                project_key: ProjectKey::default(),
+                                settings_version: version.unsigned_abs().into(),
+                                migration_tool: tool,
+                                template,
+                                max_size,
+                            },
+                            &mut generations,
+                        )
+                        .drop_in_background();
+                    }
+                }
+                prop_assert_eq!(d.get_document_content(), content.as_str());
+                d.equals_a_fresh_document()?;
+            }
+        }
     }
 
     #[test]
@@ -878,25 +1247,25 @@ mod tests {
     IMMUTABLE
     RETURNS NULL ON NULL INPUT;";
 
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
-        let stmts = d.iter(DefaultMapper).collect::<Vec<_>>();
+        let stmts = d.statements().collect::<Vec<_>>();
 
         assert_eq!(stmts.len(), 2);
-        assert_eq!(stmts[1].2, "select $1 + $2;");
+        assert_eq!(d.sql(&stmts[1]), "select $1 + $2;");
     }
 
     #[test]
     fn sql_function_body_sees_the_parameters() {
         let input =
             "CREATE FUNCTION add(a int, b int) RETURNS int AS 'SELECT a + $2;' LANGUAGE sql;";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
-        let results = d.iter(AnalyserDiagnosticsMapper).collect::<Vec<_>>();
+        let results = d.walk_inputs();
 
         assert_eq!(results.len(), 2);
-        assert!(results[0].0.as_ref().unwrap().function.is_none());
-        let body = results[1].0.as_ref().unwrap();
+        assert!(results[0].analysable.as_ref().unwrap().function.is_none());
+        let body = results[1].analysable.as_ref().unwrap();
         assert_eq!(body.sql.as_deref(), Some("SELECT a + $2;"));
         let function = body.function.as_ref().unwrap();
         assert_eq!(function.function_name, "add");
@@ -913,14 +1282,15 @@ mod tests {
     #[test]
     fn sql_function_body_with_several_statements() {
         let input = "create function f(a int) returns int language sql as $$\n  insert into t values (a);\n  select a;\n$$;";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
-        let results = d.iter(AnalyserDiagnosticsMapper).collect::<Vec<_>>();
+        let results = d.walk_inputs();
 
         assert_eq!(results.len(), 3);
-        for (statement, syntax_error, _) in &results[1..] {
+        for result in &results[1..] {
+            let syntax_error = &result.syntax_error;
             assert!(syntax_error.is_none(), "{syntax_error:?}");
-            let statement = statement.as_ref().unwrap();
+            let statement = result.analysable.as_ref().unwrap();
             assert!(statement.function.is_some());
             assert_eq!(
                 Some(&input[statement.range]),
@@ -929,11 +1299,11 @@ mod tests {
             );
         }
         assert_eq!(
-            results[1].0.as_ref().unwrap().sql.as_deref(),
+            results[1].analysable.as_ref().unwrap().sql.as_deref(),
             Some("insert into t values (a);")
         );
         assert_eq!(
-            results[2].0.as_ref().unwrap().sql.as_deref(),
+            results[2].analysable.as_ref().unwrap().sql.as_deref(),
             Some("select a;")
         );
     }
@@ -945,12 +1315,13 @@ mod tests {
             "create function return(p int) returns int return p + 1;",
             "create function f(return int) returns int return return + 1;",
         ] {
-            let d = Document::new(input.to_string(), 1);
+            let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
-            let results = d.iter(AnalyserDiagnosticsMapper).collect::<Vec<_>>();
+            let results = d.walk_inputs();
 
             assert_eq!(results.len(), 2, "{input}");
-            for (_, syntax_error, _) in &results {
+            for result in &results {
+                let syntax_error = &result.syntax_error;
                 assert!(syntax_error.is_none(), "{input}: {syntax_error:?}");
             }
         }
@@ -959,16 +1330,16 @@ mod tests {
     #[test]
     fn empty_sql_function_body_has_no_syntax_error() {
         let input = "create function f() returns void language sql as $$ $$;";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
-        let results = d.iter(AnalyserDiagnosticsMapper).collect::<Vec<_>>();
+        let results = d.walk_inputs();
 
         assert_eq!(results.len(), 1);
-        assert!(results[0].1.is_none());
+        assert!(results[0].syntax_error.is_none());
     }
 
     #[test]
-    fn test_sync_diagnostics_mapper_plpgsql_syntax_error() {
+    fn walk_input_has_the_plpgsql_syntax_error() {
         let input = "
 CREATE FUNCTION test_func()
     RETURNS void
@@ -981,11 +1352,15 @@ BEGIN
 END;
 $$;";
 
-        let d = Document::new(input.to_string(), 1);
-        let results = d.iter(AnalyserDiagnosticsMapper).collect::<Vec<_>>();
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
+        let results = d.walk_inputs();
 
         assert_eq!(results.len(), 1);
-        let (ast, diagnostic, _) = &results[0];
+        let StatementWalkInput {
+            analysable: ast,
+            syntax_error: diagnostic,
+            ..
+        } = &results[0];
 
         // Should have parsed the CREATE FUNCTION statement
         assert!(ast.is_some());
@@ -999,7 +1374,7 @@ $$;";
     }
 
     #[test]
-    fn test_sync_diagnostics_mapper_plpgsql_valid() {
+    fn walk_input_of_a_valid_plpgsql_function() {
         let input = "
 CREATE FUNCTION valid_func()
     RETURNS integer
@@ -1012,11 +1387,15 @@ BEGIN
 END;
 $$;";
 
-        let d = Document::new(input.to_string(), 1);
-        let results = d.iter(AnalyserDiagnosticsMapper).collect::<Vec<_>>();
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
+        let results = d.walk_inputs();
 
         assert_eq!(results.len(), 1);
-        let (ast, diagnostic, _) = &results[0];
+        let StatementWalkInput {
+            analysable: ast,
+            syntax_error: diagnostic,
+            ..
+        } = &results[0];
 
         // Should have parsed the CREATE FUNCTION statement
         assert!(ast.is_some());
@@ -1026,7 +1405,7 @@ $$;";
     }
 
     #[test]
-    fn test_sync_diagnostics_mapper_plpgsql_caching() {
+    fn walk_input_of_a_plpgsql_function_twice() {
         let input = "
 CREATE FUNCTION cached_func()
     RETURNS void
@@ -1037,68 +1416,66 @@ BEGIN
 END;
 $$;";
 
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
-        let results1 = d.iter(AnalyserDiagnosticsMapper).collect::<Vec<_>>();
+        let results1 = d.walk_inputs();
         assert_eq!(results1.len(), 1);
-        assert!(results1[0].0.is_some());
-        assert!(results1[0].1.is_none());
+        assert!(results1[0].analysable.is_some());
+        assert!(results1[0].syntax_error.is_none());
 
-        let results2 = d.iter(AnalyserDiagnosticsMapper).collect::<Vec<_>>();
+        let results2 = d.walk_inputs();
         assert_eq!(results2.len(), 1);
-        assert!(results2[0].0.is_some());
-        assert!(results2[0].1.is_none());
+        assert!(results2[0].analysable.is_some());
+        assert!(results2[0].syntax_error.is_none());
     }
 
     #[test]
-    fn test_default_mapper() {
+    fn statements_have_their_text_and_range() {
         let input = "SELECT 1; INSERT INTO users VALUES (1);";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
-        let results = d.iter(DefaultMapper).collect::<Vec<_>>();
+        let results = d.statements().collect::<Vec<_>>();
         assert_eq!(results.len(), 2);
 
-        assert_eq!(results[0].2, "SELECT 1;");
-        assert_eq!(results[1].2, "INSERT INTO users VALUES (1);");
+        assert_eq!(d.sql(&results[0]), "SELECT 1;");
+        assert_eq!(d.sql(&results[1]), "INSERT INTO users VALUES (1);");
 
-        assert_eq!(results[0].1.start(), 0.into());
-        assert_eq!(results[0].1.end(), 9.into());
-        assert_eq!(results[1].1.start(), 10.into());
-        assert_eq!(results[1].1.end(), 39.into());
+        assert_eq!(results[0].range(), TextRange::new(0.into(), 9.into()));
+        assert_eq!(results[1].range(), TextRange::new(10.into(), 39.into()));
     }
 
     #[test]
     fn hstore_delete_function_has_no_syntax_diagnostic() {
         let input = "SELECT delete(resource_attributes, 'gen_ai.system');";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         assert!(d.document_diagnostics().is_empty());
 
-        let results = d.iter(AnalyserDiagnosticsMapper).collect::<Vec<_>>();
+        let results = d.walk_inputs();
         assert_eq!(results.len(), 1);
-        assert!(results[0].0.is_some());
-        assert!(results[0].1.is_none());
+        assert!(results[0].analysable.is_some());
+        assert!(results[0].syntax_error.is_none());
     }
 
     #[test]
-    fn test_execute_statement_mapper() {
+    fn statements_parse_or_have_a_syntax_error() {
         let input = "SELECT 1; INVALID SYNTAX HERE;";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
-        let results = d.iter(ExecuteStatementMapper).collect::<Vec<_>>();
+        let results = d.statements().collect::<Vec<_>>();
         assert_eq!(results.len(), 2);
 
         // First statement should parse successfully
-        assert_eq!(results[0].2, "SELECT 1;");
-        assert!(results[0].3.is_some());
+        assert_eq!(d.sql(&results[0]), "SELECT 1;");
+        assert!(d.parse(&results[0]).is_ok());
 
         // Second statement should fail to parse
-        assert_eq!(results[1].2, "INVALID SYNTAX HERE;");
-        assert!(results[1].3.is_none());
+        assert_eq!(d.sql(&results[1]), "INVALID SYNTAX HERE;");
+        assert!(d.parse(&results[1]).is_err());
     }
 
     #[test]
-    fn test_async_diagnostics_mapper() {
+    fn statements_have_a_tree() {
         let input = "
 CREATE FUNCTION test_fn() RETURNS integer AS $$
 BEGIN
@@ -1106,101 +1483,53 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;";
 
-        let d = Document::new(input.to_string(), 1);
-        let results = d.iter(TypecheckDiagnosticsMapper).collect::<Vec<_>>();
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
+        let results = d.statements().collect::<Vec<_>>();
 
         assert_eq!(results.len(), 1);
-        let (_id, _range, ast, cst) = &results[0];
-
-        // Should have both AST and CST
-        assert!(ast.is_some());
-        assert_eq!(cst.root_node().kind(), "program");
+        assert!(d.parse(&results[0]).is_ok());
+        assert_eq!(d.tree(&results[0]).root_node().kind(), "program");
     }
 
     #[test]
-    fn test_async_diagnostics_mapper_with_sql_function_body() {
+    fn statements_of_a_sql_function_body_parse() {
         let input =
             "CREATE FUNCTION add(a int, b int) RETURNS int AS 'SELECT $1 + $2;' LANGUAGE sql;";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
-        let results = d.iter(TypecheckDiagnosticsMapper).collect::<Vec<_>>();
+        let results = d.statements().collect::<Vec<_>>();
         assert_eq!(results.len(), 2);
 
         // Check the function body
-        let (id, _range, ast, _cst) = &results[1];
-        assert_eq!(id.content(), "SELECT $1 + $2;");
-        assert!(ast.is_some());
+        assert!(results[1].is_embedded());
+        assert!(results[1].is_embedded_in(&results[0]));
+        assert_eq!(d.sql(&results[1]), "SELECT $1 + $2;");
+        assert!(d.parse(&results[1]).is_ok());
     }
 
     #[test]
-    fn test_get_completions_mapper() {
-        let input = "SELECT * FROM users;";
-        let d = Document::new(input.to_string(), 1);
-
-        let results = d.iter(WithCSTMapper).collect::<Vec<_>>();
-        assert_eq!(results.len(), 1);
-
-        let (stmt, tree) = &results[0];
-        assert_eq!(stmt.id.content(), "SELECT * FROM users;");
-        assert_eq!(tree.root_node().kind(), "program");
-    }
-
-    #[test]
-    fn test_get_completions_filter() {
+    fn statements_near_a_completion() {
         let input = "SELECT * FROM users; INSERT INTO";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
-        // Test cursor at end of first statement (terminated with semicolon)
-        let filter1 = GetCompletionsFilter {
-            cursor_position: 20.into(),
-        };
-        let results1 = d
-            .iter_with_filter(DefaultMapper, filter1)
-            .collect::<Vec<_>>();
-        assert_eq!(results1.len(), 0); // No completions after semicolon
+        // No completions after the semicolon of the first statement.
+        assert_eq!(d.statements_near(20.into()).count(), 0);
 
-        // Test cursor at end of second statement (not terminated)
-        let filter2 = GetCompletionsFilter {
-            cursor_position: 32.into(),
-        };
-        let results2 = d
-            .iter_with_filter(DefaultMapper, filter2)
-            .collect::<Vec<_>>();
-        assert_eq!(results2.len(), 1);
-        assert_eq!(results2[0].2, "INSERT INTO");
+        // Up to two characters after the end of an unterminated statement.
+        let results = d.statements_near(32.into()).collect::<Vec<_>>();
+        assert_eq!(results.len(), 1);
+        assert_eq!(d.sql(&results[0]), "INSERT INTO");
     }
 
     #[test]
-    fn test_cursor_position_filter() {
-        let input = "SELECT 1; INSERT INTO users VALUES (1);";
-        let d = Document::new(input.to_string(), 1);
-
-        // Cursor in first statement
-        let filter1 = CursorPositionFilter::new(5.into());
-        let results1 = d
-            .iter_with_filter(DefaultMapper, filter1)
-            .collect::<Vec<_>>();
-        assert_eq!(results1.len(), 1);
-        assert_eq!(results1[0].2, "SELECT 1;");
-
-        // Cursor in second statement
-        let filter2 = CursorPositionFilter::new(25.into());
-        let results2 = d
-            .iter_with_filter(DefaultMapper, filter2)
-            .collect::<Vec<_>>();
-        assert_eq!(results2.len(), 1);
-        assert_eq!(results2[0].2, "INSERT INTO users VALUES (1);");
-    }
-
-    #[test]
-    fn iter_at_yields_the_statements_at_the_position() {
+    fn statements_at_yields_the_statements_at_the_position() {
         let input =
             "select 1;\ncreate function f() returns int language sql as 'select 2;';\nselect 3;";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
         let at = |needle: &str| {
             let position = TextSize::try_from(input.find(needle).unwrap()).unwrap();
-            d.iter_at(DefaultMapper, position)
-                .map(|(_, _, sql)| sql)
+            d.statements_at(position)
+                .map(|stmt| d.sql(&stmt).to_owned())
                 .collect::<Vec<_>>()
         };
 
@@ -1220,23 +1549,20 @@ $$ LANGUAGE plpgsql;";
         assert_eq!(at("select 3"), ["select 3;"]);
         // Between two statements, and past the end.
         assert!(at("\ncreate").is_empty());
-        assert!(
-            d.iter_at(DefaultMapper, TextSize::of(input))
-                .next()
-                .is_none()
-        );
+        assert!(d.statements_at(TextSize::of(input)).next().is_none());
     }
 
     #[test]
     fn keeps_the_parsed_statements_that_are_still_in_the_document() {
-        let mut d = Document::new("select 1;\nselect 2;".to_string(), 1);
+        let mut generations = Generations::default();
+        let mut d = Document::new("select 1;\nselect 2;".to_string(), 1, &mut generations);
         let first = StatementId::new("select 1;");
         let second = StatementId::new("select 2;");
         let first_ast = d.cache.parse(&first, d.generation);
         let second_ast = d.cache.parse(&second, d.generation);
         let first_tree = d.cache.tree(&first, d.generation);
 
-        d.update_content("select 1;\nselect 3;".to_string(), 2)
+        d.update_content("select 1;\nselect 3;".to_string(), 2, &mut generations)
             .drop_in_background();
 
         assert!(Arc::ptr_eq(
@@ -1254,51 +1580,26 @@ $$ LANGUAGE plpgsql;";
     }
 
     #[test]
-    fn test_id_filter() {
-        let input = "SELECT 1; SELECT 2;";
-        let d = Document::new(input.to_string(), 1);
+    #[cfg(feature = "db")]
+    fn statement_finds_the_statement_with_the_id() {
+        let input =
+            "SELECT 1; SELECT 2;\ncreate function f() returns int language sql as 'select 3;';";
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
-        // Get all statements first to get their IDs
-        let all_results = d.iter(DefaultMapper).collect::<Vec<_>>();
-        assert_eq!(all_results.len(), 2);
+        let all = d.statements().collect::<Vec<_>>();
+        assert_eq!(all.len(), 4);
+        for stmt in &all {
+            let found = d.statement(stmt.id()).unwrap();
+            assert_eq!(found.range(), stmt.range());
+            assert_eq!(d.sql(&found), d.sql(stmt));
+        }
 
-        // Filter by first statement ID
-        let filter = IdFilter::new(all_results[0].0.clone());
-        let results = d
-            .iter_with_filter(DefaultMapper, filter)
-            .collect::<Vec<_>>();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].2, "SELECT 1;");
-    }
-
-    #[test]
-    fn test_no_filter() {
-        let input = "SELECT 1; SELECT 2; SELECT 3;";
-        let d = Document::new(input.to_string(), 1);
-
-        let results = d
-            .iter_with_filter(DefaultMapper, NoFilter)
-            .collect::<Vec<_>>();
-        assert_eq!(results.len(), 3);
-    }
-
-    #[test]
-    fn test_find_method() {
-        let input = "SELECT 1; SELECT 2;";
-        let d = Document::new(input.to_string(), 1);
-
-        // Get all statements to get their IDs
-        let all_results = d.iter(DefaultMapper).collect::<Vec<_>>();
-
-        // Find specific statement
-        let result = d.find(all_results[1].0.clone(), DefaultMapper);
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().2, "SELECT 2;");
-
-        // Try to find non-existent statement
-        let fake_id = StatementId::new("SELECT 3;");
-        let result = d.find(fake_id, DefaultMapper);
-        assert!(result.is_none());
+        // Neither a statement that isn't in the document, nor a body of another function.
+        assert!(d.statement(&StatementId::new("SELECT 3;")).is_none());
+        assert!(
+            d.statement(&StatementId::new("SELECT 1;").create_child("select 3;"))
+                .is_none()
+        );
     }
 
     /// Each change splits only the statements around it, with the same result as splitting the
@@ -1337,13 +1638,14 @@ $$ LANGUAGE plpgsql;";
             .map(|i| statements[i % statements.len()])
             .collect::<Vec<_>>()
             .join("\n");
-        let mut d = Document::new(content.clone(), 0);
+        let mut generations = Generations::default();
+        let mut d = Document::new(content.clone(), 0, &mut generations);
         for version in 1..1_000 {
             let at = below(content.len() + 1);
             let end = (at + below(20)).min(content.len());
             let inserted = snippets[below(snippets.len())];
             content = format!("{}{inserted}{}", &content[..at], &content[end..]);
-            d.update_content(content.clone(), version)
+            d.update_content(content.clone(), version, &mut generations)
                 .drop_in_background();
 
             let whole = pgls_statement_splitter::split(&content);
@@ -1380,14 +1682,22 @@ $$ LANGUAGE plpgsql;";
             (1, "-- +goose ENVSUB ON"),
         ];
         let mut lines = lines.map(str::to_string);
-        let mut d = Document::open(ProjectKey::default(), 0, goose, lines.join("\n"), 0);
+        let settings = DocumentSettings {
+            project_key: ProjectKey::default(),
+            settings_version: 0,
+            migration_tool: goose,
+            template: Template::None,
+            max_size: NonZeroU64::MAX,
+        };
+        let mut generations = Generations::default();
+        let mut d = Document::open(settings, lines.join("\n"), 0, &mut generations);
         for (version, (line, text)) in (1..).zip(edits) {
             lines[line] = text.to_string();
             let content = lines.join("\n");
-            d.update_content(content.clone(), version)
+            d.update_content(content.clone(), version, &mut generations)
                 .drop_in_background();
 
-            let whole = Document::open(ProjectKey::default(), 0, goose, content.clone(), 0);
+            let whole = Document::open(settings, content.clone(), 0, &mut generations);
             assert_eq!(d.split, whole.split, "{content}");
             assert_eq!(d.text(), whole.text(), "{content}");
         }
@@ -1418,10 +1728,12 @@ $$ LANGUAGE plpgsql;";
             .map(|i| statements[i % statements.len()])
             .collect::<Vec<_>>()
             .join("\n");
-        let mut d = Document::new(content.clone(), 0);
+        let mut generations = Generations::default();
+        let mut d = Document::new(content.clone(), 0, &mut generations);
         let fill = |d: &Document| {
-            for (stmt, _) in d.iter(WithCSTMapper) {
-                d.cache.parse(&stmt.id, d.generation);
+            for stmt in d.statements() {
+                d.tree(&stmt);
+                d.parse(&stmt);
             }
         };
         fill(&d);
@@ -1430,7 +1742,7 @@ $$ LANGUAGE plpgsql;";
             let end = (at + below(30)).min(content.len());
             let inserted = snippets[below(snippets.len())];
             content = format!("{}{inserted}{}", &content[..at], &content[end..]);
-            d.update_content(content.clone(), version)
+            d.update_content(content.clone(), version, &mut generations)
                 .drop_in_background();
             // Nothing is cached for a statement that isn't in the document.
             let stats = d.cache_stats();
@@ -1451,12 +1763,12 @@ $$ LANGUAGE plpgsql;";
                 pgls_statement_splitter::split(old),
                 pgls_statement_splitter::split(new),
             );
-            let unchanged = common_prefix(old, new);
+            let change = TextChange::between(old, new);
             let range = changed_statements(
                 &old_split.ranges,
                 &new_split.ranges,
-                unchanged,
-                TextSize::of(old) - common_suffix(old, new, unchanged),
+                TextSize::try_from(change.start).unwrap(),
+                TextSize::try_from(change.old_end).unwrap(),
                 new.len() as i64 - old.len() as i64,
             );
             old_split.ranges[range]
@@ -1505,14 +1817,16 @@ $$ LANGUAGE plpgsql;";
 
     #[test]
     fn requests_on_a_previous_version_add_nothing_to_the_cache() {
-        let previous = Document::new("select 1;\nselect 2;".into(), 1);
+        let mut generations = Generations::default();
+        let previous = Document::new("select 1;\nselect 2;".into(), 1, &mut generations);
         let mut current = previous.clone();
         current
-            .update_content("select 1;\nselect 3;".into(), 2)
+            .update_content("select 1;\nselect 3;".into(), 2, &mut generations)
             .drop_in_background();
         // `select 2;` is no longer in the document, so it stays out of the cache.
-        for (stmt, _) in previous.iter(WithCSTMapper) {
-            previous.cache.parse(&stmt.id, previous.generation);
+        for stmt in previous.statements() {
+            previous.tree(&stmt);
+            previous.parse(&stmt);
         }
         let stats = current.cache_stats();
         assert_eq!((stats.parse_results, stats.trees), (0, 0));
@@ -1534,10 +1848,11 @@ $$ LANGUAGE plpgsql;";
             server::document_cache::{CacheKey, MigrationContext, ResolvedStatement},
         };
 
-        let previous = Document::new("select 1;".into(), 1);
+        let mut generations = Generations::default();
+        let previous = Document::new("select 1;".into(), 1, &mut generations);
         let mut current = previous.clone();
         current
-            .update_content("select 2;".into(), 2)
+            .update_content("select 2;".into(), 2, &mut generations)
             .drop_in_background();
         let key = CacheKey::new(0, ProjectKey::default(), None);
         let context = MigrationContext::default();

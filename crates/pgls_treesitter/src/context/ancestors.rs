@@ -1,6 +1,6 @@
 #[derive(Debug)]
-pub struct Scope {
-    pub ancestors: AncestorTracker,
+pub(super) struct Scope<'tree> {
+    pub ancestors: AncestorTracker<'tree>,
 }
 
 static SCOPE_BOUNDARIES: &[&str] = &[
@@ -14,109 +14,101 @@ static SCOPE_BOUNDARIES: &[&str] = &[
 ];
 
 #[derive(Debug)]
-pub struct ScopeTracker {
-    scopes: Vec<Scope>,
+pub(super) struct ScopeTracker<'tree> {
+    /// The scope of the `program` root node, which is never registered, so it exists from the
+    /// start. Children of `program` that aren't scope boundaries, such as a stray `;`, belong
+    /// to it.
+    root: Scope<'tree>,
+    /// The scopes opened since, innermost last.
+    nested: Vec<Scope<'tree>>,
 }
 
-impl ScopeTracker {
-    pub fn new() -> Self {
-        // The `program` root node is never registered, so its scope exists from the start.
-        // Children of `program` that aren't scope boundaries, such as a stray `;`, belong to it.
+impl<'tree> ScopeTracker<'tree> {
+    pub(super) fn new() -> Self {
         Self {
-            scopes: vec![Scope {
+            root: Scope {
                 ancestors: AncestorTracker::new(),
-            }],
+            },
+            nested: Vec::new(),
         }
     }
 
-    pub fn register<'a>(&mut self, node: tree_sitter::Node<'a>, position: usize) {
+    pub(super) fn register(&mut self, node: tree_sitter::Node<'tree>, position: usize) {
         if SCOPE_BOUNDARIES.contains(&node.kind()) {
             self.add_new_scope(node);
         }
 
-        self.scopes
+        self.nested
             .last_mut()
-            .expect("the root scope always exists")
+            .unwrap_or(&mut self.root)
             .ancestors
             .register(node, position);
     }
 
     fn add_new_scope(&mut self, _node: tree_sitter::Node<'_>) {
-        self.scopes.push(Scope {
+        self.nested.push(Scope {
             ancestors: AncestorTracker::new(),
         })
     }
 
-    pub fn current(&self) -> &Scope {
-        self.scopes.last().expect("the root scope always exists")
+    pub(super) fn current(&self) -> &Scope<'tree> {
+        self.nested.last().unwrap_or(&self.root)
     }
 }
 
+/// A node on the path from the root to the cursor. Its kind and field names are borrowed from the
+/// tree's language, so they live as long as the tree.
 #[derive(Clone, Debug)]
-struct AncestorNode {
-    kind: String,
-    field: Option<String>,
+struct AncestorNode<'tree> {
+    kind: &'tree str,
+    field: Option<&'tree str>,
 }
 
 #[derive(Debug)]
-pub(crate) struct AncestorTracker {
-    ancestors: Vec<AncestorNode>,
-    next_field: Option<String>,
+pub(crate) struct AncestorTracker<'tree> {
+    ancestors: Vec<AncestorNode<'tree>>,
+    next_field: Option<&'tree str>,
 }
 
-impl AncestorTracker {
-    pub fn new() -> Self {
+impl<'tree> AncestorTracker<'tree> {
+    pub(super) fn new() -> Self {
         Self {
             ancestors: vec![],
             next_field: None,
         }
     }
 
-    pub fn register<'a>(&mut self, node: tree_sitter::Node<'a>, position: usize) {
+    pub(super) fn register(&mut self, node: tree_sitter::Node<'tree>, position: usize) {
         let ancestor_node = AncestorNode {
-            kind: node.kind().into(),
+            kind: node.kind(),
             field: self.next_field.take(),
         };
 
         if let Some(child_on_cursor) = node.first_child_for_byte(position) {
-            let (idx, _) = node
-                .children(&mut node.walk())
-                .enumerate()
+            // `first_child_for_byte` returns one of the children.
+            self.next_field = (0..)
+                .zip(node.children(&mut node.walk()))
                 .find(|(_, n)| n == &child_on_cursor)
-                .expect("Node has to exist");
-
-            self.next_field = node
-                .field_name_for_child(idx.try_into().unwrap())
-                .map(|f| f.to_string())
+                .and_then(|(idx, _)| node.field_name_for_child(idx))
         }
 
         self.ancestors.push(ancestor_node);
     }
 
-    pub fn is_within_one_of_fields(&self, field_names: &[&'static str]) -> bool {
+    pub(super) fn is_within_one_of_fields(&self, field_names: &[&'static str]) -> bool {
         self.ancestors
             .iter()
-            .any(|n| n.field.as_deref().is_some_and(|f| field_names.contains(&f)))
+            .any(|n| n.field.is_some_and(|f| field_names.contains(&f)))
     }
 
-    pub fn history_ends_with(&self, matchers: &[&'static str]) -> bool {
-        assert!(!matchers.is_empty());
+    pub(super) fn history_ends_with(&self, matchers: &[&'static str]) -> bool {
+        debug_assert!(!matchers.is_empty());
 
-        let mut tracking_idx = matchers.len() - 1;
-
-        for ancestor in self.ancestors.iter().rev() {
-            if ancestor.kind != matchers[tracking_idx] {
-                return false;
-            }
-
-            if tracking_idx >= 1 {
-                tracking_idx -= 1;
-            } else {
-                break;
-            }
-        }
-
-        true
+        self.ancestors
+            .iter()
+            .rev()
+            .zip(matchers.iter().rev())
+            .all(|(ancestor, matcher)| ancestor.kind == *matcher)
     }
 }
 

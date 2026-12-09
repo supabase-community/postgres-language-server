@@ -1,11 +1,15 @@
 use std::collections::{HashMap, HashSet};
 
+use pgls_text_size::TextRange;
+
 use crate::{SyntaxKind, lex};
 
 // Keywords that, when preceding a named parameter, indicate that the parameter should be treated
 // as an identifier rather than a positional parameter. `ON` does too, unless it introduces a
 // condition, see [`on_introduces_condition`].
-const IDENTIFIER_CONTEXT: [SyntaxKind; 26] = [
+const IDENTIFIER_CONTEXT: [SyntaxKind; 27] = [
+    // An alias or a type, like `select 1 as :alias` or `cast(x as :type)`.
+    SyntaxKind::AS_KW,
     SyntaxKind::TO_KW,
     SyntaxKind::FROM_KW,
     SyntaxKind::INTO_KW,
@@ -42,11 +46,41 @@ pub struct NamedParameterConversion {
     /// Placeholder identifier to the source text it replaced, for instance
     /// `raw_data` to `:raw_data`.
     pub identifier_replacements: HashMap<String, String>,
-    /// Positional index to the source text it replaced, for instance `1` to `:'agen_code'`.
+    /// Positional index to the source text it replaced, for instance `1` to `:id`.
     pub value_replacements: HashMap<usize, String>,
+    /// Placeholder string constant to the source text it replaced, for instance `':fname'` to
+    /// `:'fname'`. Its value is only known when psql runs the statement.
+    pub string_replacements: HashMap<String, String>,
+    /// Where the psql variables are, like `:name` or `:'name'`, in text order. Without psql,
+    /// Postgres receives them as written.
+    pub psql_variables: Vec<TextRange>,
     /// False when a placeholder collides with a real identifier of the same statement, in which
     /// case the substitution cannot be undone and the caller must not rewrite the statement.
     pub restorable: bool,
+}
+
+impl NamedParameterConversion {
+    /// Whether the parameter `$number` of the converted text replaces a named parameter, like
+    /// `:id`, and isn't written as such.
+    pub fn replaces_value(&self, number: i32) -> bool {
+        usize::try_from(number).is_ok_and(|index| self.value_replacements.contains_key(&index))
+    }
+
+    /// The source text of the string placeholder that the string constant `text` of the kind
+    /// `kind` is. A printer may write the placeholder `':name'` dollar-quoted, like `$$:name$$`
+    /// as the body of a DO statement.
+    pub fn string_replacement(&self, kind: SyntaxKind, text: &str) -> Option<&String> {
+        match kind {
+            SyntaxKind::STRING => self.string_replacements.get(text),
+            SyntaxKind::DOLLAR_QUOTED_STRING => {
+                // The tag is `$$` or `$tag$`, at both ends.
+                let tag_len = text.get(1..)?.find('$')? + 2;
+                let body = text.get(tag_len..text.len().checked_sub(tag_len)?)?;
+                self.string_replacements.get(&format!("'{body}'"))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Converts named parameters in a SQL query string to parser-compatible placeholders.
@@ -72,28 +106,92 @@ pub fn convert_to_positional_params_with_metadata(text: &str) -> NamedParameterC
         .map(|(idx, _)| lexed.text(idx))
         .collect();
 
+    // String constants written as such in the source, see `plain_identifiers`.
+    let plain_strings: HashSet<&str> = lexed
+        .tokens()
+        .enumerate()
+        .filter(|(_, kind)| *kind == SyntaxKind::STRING)
+        .map(|(idx, _)| lexed.text(idx))
+        .collect();
+
     let mut identifier_replacements: HashMap<String, String> = HashMap::new();
     let mut value_replacements: HashMap<usize, String> = HashMap::new();
+    let mut string_replacements: HashMap<String, String> = HashMap::new();
+    let mut psql_variables = Vec::new();
     let mut restorable = true;
+    let mut from_lists = FromLists::default();
 
     for (token_idx, kind) in lexed.tokens().enumerate() {
         if kind == SyntaxKind::EOF {
             break;
         }
+        let in_from_list = from_lists.is_open();
+        from_lists.advance(kind);
 
         let token_text = lexed.text(token_idx);
 
         if matches!(kind, SyntaxKind::NAMED_PARAM) {
             let flavor = NamedParamFlavor::from_text(token_text);
             let previous = previous_non_trivia_kind(&lexed, token_idx);
+            // An `@` after an operand is an operator, like in `a @b` or `jsonb_@path`. So is one
+            // right after a keyword, like in `left@n`: a parameter there would run into it,
+            // `left$1`, one identifier. Right after an operator, like in `@@a`, it is part of it.
+            let is_operator = flavor == Some(NamedParamFlavor::AtPrefix)
+                && (token_idx
+                    .checked_sub(1)
+                    .is_some_and(|before| lexed.kind(before).is_keyword())
+                    || lexed.is_at_param_after_operator(token_idx)
+                    || previous.is_some_and(|kind| {
+                        matches!(
+                            kind,
+                            SyntaxKind::IDENT
+                                | SyntaxKind::INT_NUMBER
+                                | SyntaxKind::FLOAT_NUMBER
+                                | SyntaxKind::STRING
+                                | SyntaxKind::ESC_STRING
+                                | SyntaxKind::BYTE_STRING
+                                | SyntaxKind::BIT_STRING
+                                | SyntaxKind::DOLLAR_QUOTED_STRING
+                                | SyntaxKind::POSITIONAL_PARAM
+                                | SyntaxKind::NAMED_PARAM
+                                | SyntaxKind::R_PAREN
+                                | SyntaxKind::R_BRACK
+                        )
+                    }));
+            if is_operator || flavor == Some(NamedParamFlavor::ColonRaw) && bracket_depth > 0 {
+                result.push_str(token_text);
+                continue;
+            }
+            if flavor.is_some_and(NamedParamFlavor::is_psql) {
+                psql_variables.push(lexed.range(token_idx));
+            }
             let next = next_non_trivia_kind(&lexed, token_idx);
             let is_identifier = match flavor {
-                Some(NamedParamFlavor::ColonRaw) if bracket_depth > 0 => {
-                    result.push_str(token_text);
+                // psql replaces `:'name'` with a string constant, which also goes where `$n`
+                // doesn't parse, like `COPY t FROM :'file'`. Swapping the colon and the quote
+                // makes one of the same length.
+                Some(NamedParamFlavor::ColonString) => {
+                    let placeholder = token_text.replacen(":'", "':", 1);
+                    restorable &= !plain_strings.contains(placeholder.as_str());
+                    result.push_str(&placeholder);
+                    string_replacements.insert(placeholder, token_text.to_string());
                     continue;
                 }
-                Some(NamedParamFlavor::ColonIdentifier) => true,
+                // psql replaces `:"name"` with a quoted identifier. Swapping the colon and the
+                // quote makes one of the same length, which no name of the statement collides
+                // with unless it is written that way too.
+                Some(NamedParamFlavor::ColonIdentifier) => {
+                    let placeholder = token_text.replacen(":\"", "\":", 1);
+                    has_identifier_parameters = true;
+                    restorable &= !plain_identifiers.contains(placeholder.as_str());
+                    result.push_str(&placeholder);
+                    identifier_replacements.insert(placeholder, token_text.to_string());
+                    continue;
+                }
+                Some(NamedParamFlavor::ColonDefined) => false,
                 _ if next == Some(SyntaxKind::DOT) => true,
+                // A relation of a FROM list, like `$b` in `from a, $b`.
+                _ if previous == Some(SyntaxKind::COMMA) && in_from_list => true,
                 _ if previous == Some(SyntaxKind::ON_KW) => {
                     !on_introduces_condition(&lexed, token_idx)
                 }
@@ -135,6 +233,20 @@ pub fn convert_to_positional_params_with_metadata(text: &str) -> NamedParameterC
                 format!("${index}")
             };
 
+            // The padding of a shorter replacement separates it from a name or a parameter right
+            // after it, like the `:R` of `$t:R`, which the parameter runs into as written: the
+            // conversion reads two tokens where psql writes one name, and can't be undone.
+            let runs_into_next = matches!(
+                lexed.kind(token_idx + 1),
+                SyntaxKind::IDENT
+                    | SyntaxKind::INT_NUMBER
+                    | SyntaxKind::FLOAT_NUMBER
+                    | SyntaxKind::NAMED_PARAM
+                    | SyntaxKind::POSITIONAL_PARAM
+            ) || lexed.kind(token_idx + 1).is_keyword();
+            if replacement.len() < token_text.len() && runs_into_next {
+                restorable = false;
+            }
             push_padded_replacement(&mut result, &replacement, token_text.len());
         } else {
             result.push_str(token_text);
@@ -153,7 +265,60 @@ pub fn convert_to_positional_params_with_metadata(text: &str) -> NamedParameterC
         has_identifier_parameters,
         identifier_replacements,
         value_replacements,
+        string_replacements,
+        psql_variables,
         restorable,
+    }
+}
+
+/// The FROM lists that a token is in, by the depth of the parentheses they are at. A comma at the
+/// depth of the innermost one separates its relations.
+#[derive(Default)]
+struct FromLists {
+    /// The depths of the open FROM lists, innermost last.
+    depths: Vec<usize>,
+    /// The depth of the parentheses of the token.
+    depth: usize,
+}
+
+impl FromLists {
+    /// Whether a comma here separates the relations of a FROM list.
+    fn is_open(&self) -> bool {
+        self.depths.last() == Some(&self.depth)
+    }
+
+    /// Moves past a token of `kind`. A FROM list ends with its parentheses, or at a clause after
+    /// it, like `WHERE`.
+    fn advance(&mut self, kind: SyntaxKind) {
+        match kind {
+            SyntaxKind::L_PAREN => self.depth += 1,
+            SyntaxKind::R_PAREN => {
+                self.depth = self.depth.saturating_sub(1);
+                while self.depths.last().is_some_and(|depth| *depth > self.depth) {
+                    self.depths.pop();
+                }
+            }
+            SyntaxKind::FROM_KW if !self.is_open() => self.depths.push(self.depth),
+            SyntaxKind::WHERE_KW
+            | SyntaxKind::GROUP_KW
+            | SyntaxKind::HAVING_KW
+            | SyntaxKind::WINDOW_KW
+            | SyntaxKind::ORDER_KW
+            | SyntaxKind::LIMIT_KW
+            | SyntaxKind::OFFSET_KW
+            | SyntaxKind::FETCH_KW
+            | SyntaxKind::FOR_KW
+            | SyntaxKind::UNION_KW
+            | SyntaxKind::INTERSECT_KW
+            | SyntaxKind::EXCEPT_KW
+            | SyntaxKind::RETURNING_KW
+            | SyntaxKind::SEMICOLON
+                if self.is_open() =>
+            {
+                self.depths.pop();
+            }
+            _ => {}
+        }
     }
 }
 
@@ -168,15 +333,25 @@ enum NamedParamFlavor {
     ColonRaw,
     ColonString,
     ColonIdentifier,
+    ColonDefined,
 }
 
 impl NamedParamFlavor {
+    /// Whether psql replaces the parameter, unlike `@name` or `$name`.
+    fn is_psql(self) -> bool {
+        matches!(
+            self,
+            Self::ColonRaw | Self::ColonString | Self::ColonIdentifier | Self::ColonDefined
+        )
+    }
+
     fn from_text(text: &str) -> Option<Self> {
         match text.as_bytes().first()? {
             b'@' => Some(Self::AtPrefix),
             b'$' => Some(Self::DollarRaw),
             b':' if text.starts_with(":'") => Some(Self::ColonString),
             b':' if text.starts_with(":\"") => Some(Self::ColonIdentifier),
+            b':' if text.starts_with(":{") => Some(Self::ColonDefined),
             b':' => Some(Self::ColonRaw),
             _ => None,
         }
@@ -237,7 +412,6 @@ fn push_padded_replacement(result: &mut String, replacement: &str, original_len:
 fn identifier_replacement(token_text: &str, max_len: usize) -> String {
     let name: String = token_text
         .trim_start_matches([':', '@', '$'])
-        .trim_matches('"')
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect::<String>()
@@ -270,7 +444,7 @@ mod tests {
         let result = convert_to_positional_params(input);
         assert_eq!(
             result,
-            "select * from users where id = $1   and name = $2   and email = $3      ;"
+            "select * from users where id = $1   and name = $2   and email = ':three';"
         );
     }
 
@@ -301,7 +475,7 @@ mod tests {
             ),
             (
                 "select * from :\"schema\".items",
-                "select * from schema_  .items",
+                "select * from \":schema\".items",
             ),
             (
                 "cross join :raw_data.migration_infos",
@@ -329,12 +503,53 @@ mod tests {
             "drop view if exists $report",
             "select * from orders join :customers using (id)",
             "update :items set id = 1",
+            "select total as :alias from orders",
+            "select cast(total as $type) from orders",
+            "select * from orders, :items",
+            "select * from orders o join items i on o.id = i.id, $more where o.id = 1",
+            "select * from (select * from a, b) s, $more",
         ] {
             let conversion = convert_to_positional_params_with_metadata(input);
             assert!(conversion.has_identifier_parameters, "{input}");
             assert!(!conversion.sql.contains('$'), "{}", conversion.sql);
             assert_eq!(conversion.sql.len(), input.len());
         }
+    }
+
+    #[test]
+    fn parameters_after_commas_outside_of_from_lists_are_values() {
+        for input in [
+            "select :a, :b from t",
+            "select f(a, :x) from t",
+            "select * from t where a in (1, :x)",
+            "select * from t group by a, :x",
+            "select * from (select 1, :x) s",
+            "select * from t, u where a in (select b from v, w where c = 1, :x)",
+            "select * from a, b; select 1, :x",
+        ] {
+            let conversion = convert_to_positional_params_with_metadata(input);
+            assert!(!conversion.has_identifier_parameters, "{input}");
+        }
+    }
+
+    #[test]
+    fn an_at_sign_after_an_operand_is_an_operator() {
+        for input in [
+            "select jsonb_@path_matci('{}', '$')",
+            "select a @b from t",
+            "select 1 @b, (a) @b, a[1] @b, 'x' @b",
+            // Found by the `formatter_roundtrip` fuzz target.
+            "select 1+left@n",
+            "select@a",
+            "select @@a@@t, 1+@j",
+        ] {
+            let conversion = convert_to_positional_params_with_metadata(input);
+            assert_eq!(conversion.sql, input);
+        }
+        assert_eq!(
+            convert_to_positional_params_with_metadata("select @a, f(@b), x = @c").sql,
+            "select $1, f($2), x = $3"
+        );
     }
 
     #[test]
@@ -390,7 +605,7 @@ mod tests {
         let input = "select arr[:'value'], arr[@value], arr[$value]";
         let normalized = convert_to_positional_params(input);
 
-        assert_eq!(normalized, "select arr[$1      ], arr[$2    ], arr[$3    ]");
+        assert_eq!(normalized, "select arr[':value'], arr[$1    ], arr[$2    ]");
         assert_eq!(normalized.len(), input.len());
     }
 
@@ -440,13 +655,126 @@ mod tests {
     #[test]
     fn value_placeholders_are_mapped_back_to_their_source_text() {
         let conversion =
-            convert_to_positional_params_with_metadata("SELECT 1 WHERE a = :'agen_code'");
+            convert_to_positional_params_with_metadata("SELECT 1 WHERE a = :agen_code");
 
         assert_eq!(
             conversion.value_replacements.get(&1),
-            Some(&":'agen_code'".to_string())
+            Some(&":agen_code".to_string())
         );
         assert!(conversion.restorable);
+    }
+
+    #[test]
+    fn string_variables_are_string_constants() {
+        // psql replaces `:'name'` with a string constant, so it parses where only one does.
+        for (input, expected) in [
+            ("COPY t FROM :'fname'", "COPY t FROM ':fname'"),
+            ("LOAD :'lib'", "LOAD ':lib'"),
+            (
+                "CREATE FUNCTION f() RETURNS int AS :'regresslib', 'f' LANGUAGE C",
+                "CREATE FUNCTION f() RETURNS int AS ':regresslib', 'f' LANGUAGE C",
+            ),
+            ("SET x.y = :'v'", "SET x.y = ':v'"),
+            (
+                "SELECT * FROM t WHERE a = :'a'",
+                "SELECT * FROM t WHERE a = ':a'",
+            ),
+        ] {
+            let conversion = convert_to_positional_params_with_metadata(input);
+            assert_eq!(conversion.sql, expected);
+            assert!(pgls_query::parse(&conversion.sql).is_ok(), "{input}");
+            assert!(!conversion.has_identifier_parameters, "{input}");
+            assert!(conversion.restorable, "{input}");
+        }
+
+        let conversion = convert_to_positional_params_with_metadata("LOAD :'lib'");
+        assert_eq!(
+            conversion.string_replacements.get("':lib'"),
+            Some(&":'lib'".to_string())
+        );
+    }
+
+    #[test]
+    fn a_string_placeholder_colliding_with_a_real_string_is_not_restorable() {
+        let conversion = convert_to_positional_params_with_metadata("SELECT ':a', :'a'");
+
+        assert!(!conversion.restorable);
+    }
+
+    /// A shorter replacement is padded with spaces, which would separate it from what the
+    /// parameter runs into as written. Found by the `formatter_roundtrip` fuzz target.
+    #[test]
+    fn a_parameter_running_into_the_next_token_is_not_restorable() {
+        for input in ["select J.$x:i", "select :ab:c"] {
+            assert!(
+                !convert_to_positional_params_with_metadata(input).restorable,
+                "{input}"
+            );
+        }
+        for input in ["select :a::int", "select :a, :b", "select J.$x, :i"] {
+            assert!(
+                convert_to_positional_params_with_metadata(input).restorable,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn finds_string_placeholders_in_either_quoting() {
+        let conversion = convert_to_positional_params_with_metadata("DO LANGUAGE plpgsql :'body'");
+        let found = |kind, text| {
+            conversion
+                .string_replacement(kind, text)
+                .map(String::as_str)
+        };
+
+        assert_eq!(found(SyntaxKind::STRING, "':body'"), Some(":'body'"));
+        assert_eq!(
+            found(SyntaxKind::DOLLAR_QUOTED_STRING, "$$:body$$"),
+            Some(":'body'")
+        );
+        assert_eq!(
+            found(SyntaxKind::DOLLAR_QUOTED_STRING, "$b$:body$b$"),
+            Some(":'body'")
+        );
+        assert_eq!(found(SyntaxKind::DOLLAR_QUOTED_STRING, "$$:other$$"), None);
+        assert_eq!(found(SyntaxKind::DOLLAR_QUOTED_STRING, "$$"), None);
+        assert_eq!(found(SyntaxKind::IDENT, "':body'"), None);
+    }
+
+    #[test]
+    fn identifier_variables_stay_identifiers() {
+        let conversion = convert_to_positional_params_with_metadata("COPY :\"t\" FROM :'fname'");
+
+        assert_eq!(conversion.sql, "COPY \":t\" FROM ':fname'");
+        assert!(conversion.has_identifier_parameters);
+    }
+
+    #[test]
+    fn finds_the_psql_variables() {
+        let input = "select arr[1:n], :a, :'b', @c, $d from :\"e\" where :{?f}";
+        let conversion = convert_to_positional_params_with_metadata(input);
+
+        let variables: Vec<&str> = conversion
+            .psql_variables
+            .iter()
+            .map(|range| &input[*range])
+            .collect();
+        assert_eq!(variables, [":a", ":'b'", ":\"e\"", ":{?f}"]);
+    }
+
+    #[test]
+    fn defined_tests_are_values() {
+        // psql replaces `:{?name}` with `TRUE` or `FALSE`.
+        let input = "SELECT * FROM t WHERE :{?flag} AND a = :a";
+        let conversion = convert_to_positional_params_with_metadata(input);
+
+        assert_eq!(conversion.sql, "SELECT * FROM t WHERE $1       AND a = $2");
+        assert!(pgls_query::parse(&conversion.sql).is_ok());
+        assert_eq!(
+            conversion.value_replacements.get(&1),
+            Some(&":{?flag}".to_string())
+        );
     }
 
     #[test]

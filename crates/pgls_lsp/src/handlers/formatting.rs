@@ -1,4 +1,3 @@
-use pgls_line_index::LineIndex;
 use pgls_text_edit::TextEdit as PglsTextEdit;
 use pgls_workspace::features::format::{PullFileFormattingParams, PullFormattingResult};
 use tower_lsp_server::ls_types::{
@@ -6,62 +5,66 @@ use tower_lsp_server::ls_types::{
 };
 
 use crate::{
-    adapters::{PositionEncoding, from_lsp, to_lsp},
+    adapters::{from_lsp, to_lsp},
     diagnostics::LspError,
+    documents::Document,
     session::Session,
 };
 
-pub fn formatting(
+/// The formatted document.
+pub(crate) fn pull_formatting(
     session: &Session,
+    doc: &Document,
     params: DocumentFormattingParams,
-) -> Result<Option<Vec<TextEdit>>, LspError> {
+) -> Result<PullFormattingResult, LspError> {
     let url = params.text_document.uri;
     let path = session.file_path(&url)?;
     let project_key = session.project_key(&path);
 
-    let result = session
+    Ok(session
         .workspace
         .pull_file_formatting(PullFileFormattingParams {
             project_key,
             path,
             range: None,
-        })?;
-
-    result_to_edits(result, session.position_encoding())
+            generation: doc.generation,
+        })?)
 }
 
-pub fn range_formatting(
+/// The document with the statements in the range of `params` formatted.
+pub(crate) fn pull_range_formatting(
     session: &Session,
+    doc: &Document,
     params: DocumentRangeFormattingParams,
-) -> Result<Option<Vec<TextEdit>>, LspError> {
+) -> Result<PullFormattingResult, LspError> {
     let url = params.text_document.uri;
     let path = session.file_path(&url)?;
     let project_key = session.project_key(&path);
-    let doc = session.document(&url)?;
     let range = from_lsp::text_range(&doc.line_index, params.range, session.position_encoding())?;
 
-    let result = session
+    Ok(session
         .workspace
         .pull_file_formatting(PullFileFormattingParams {
             project_key,
             path,
             range: Some(range),
-        })?;
-
-    result_to_edits(result, session.position_encoding())
+            generation: doc.generation,
+        })?)
 }
 
-fn result_to_edits(
+/// The edits that turn the document into the formatted text of `result`, whose original text is
+/// the document's.
+pub(crate) fn formatting(
+    session: &Session,
+    doc: &Document,
     result: PullFormattingResult,
-    encoding: PositionEncoding,
 ) -> Result<Option<Vec<TextEdit>>, LspError> {
     if result.original == result.formatted {
         return Ok(None);
     }
 
     let diff = PglsTextEdit::from_unicode_words(&result.original, &result.formatted);
-    let line_index = LineIndex::new(&result.original);
-    let edits = to_lsp::text_edits(&diff, &line_index, encoding)?;
+    let edits = to_lsp::text_edits(&diff, &doc.line_index, session.position_encoding())?;
 
     Ok(Some(edits))
 }

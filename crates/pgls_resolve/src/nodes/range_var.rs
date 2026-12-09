@@ -2,8 +2,8 @@
 
 use std::rc::Rc;
 
+use pgls_query::QualifiedName;
 use pgls_query::protobuf::RangeVar;
-use pgls_query_ext::utils::range_var_name;
 
 use super::{Resolver, alias::apply_alias};
 use crate::{
@@ -24,7 +24,7 @@ pub(super) fn resolve_range_var(r: &mut Resolver, n: &RangeVar) -> Item {
     let is_unqualified = n.schemaname.is_empty() && n.catalogname.is_empty();
     if is_unqualified
         && let Some(cte) = r
-            .ctes
+            .ctes()
             .iter()
             .rev()
             .find(|cte| cte.name == n.relname)
@@ -97,7 +97,7 @@ pub(super) struct ResolvedRelation {
 /// [`RangeVarGetRelidExtended`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/namespace.c#L441
 pub(super) fn lookup_relation(r: &mut Resolver, n: &RangeVar) -> ResolvedRelation {
     let unknown = ResolvedRelation::default();
-    let name = range_var_name(n);
+    let name = QualifiedName::of_range_var(n);
     // Postgres only accepts the current database, which we don't know.
     if name.catalog.is_some() {
         r.depends_on_file();

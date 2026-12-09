@@ -19,6 +19,7 @@ on:
       - ".github/actions/**"
       - ".sqlx/**"
       - ".cargo/**"
+      - ".config/**"
       - "clippy.toml"
       - "taplo.toml"
       - ".tree-sitter-cli-version"
@@ -43,19 +44,24 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Runs on main write the caches, so a newer one waits instead of cancelling them.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   RUST_LOG: info
   RUST_BACKTRACE: 1
   RUSTUP_WINDOWS_PATH_ADD_BIN: 1
+  # insta looks for the workspace root with `cargo metadata` in every process, and nextest runs every test in a
+  # process of its own (ruff #31446, uv #23539).
+  INSTA_WORKSPACE_ROOT: ${{ github.workspace }}
 
 jobs:
   # Docs-only changes skip the build and test jobs, but still run the checks that cover docs:
   # formatting, codegen (which generates parts of the docs) and the docs build.
   changes:
     name: Detect Changes
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
     outputs:
       code: ${{ github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' }}
       docs: ${{ github.event_name != 'pull_request' || steps.filter.outputs.docs == 'true' }}
@@ -83,6 +89,7 @@ jobs:
               - ".github/actions/**"
               - ".sqlx/**"
               - ".cargo/**"
+              - ".config/**"
               - "clippy.toml"
               - "taplo.toml"
               - ".tree-sitter-cli-version"
@@ -116,19 +123,17 @@ jobs:
   format:
     name: Format
     needs: changes
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
     steps:
       - name: Checkout PR branch
         uses: actions/checkout@v4
-
-      - name: Free Disk Space
-        uses: ./.github/actions/free-disk-space
 
       - name: Install toolchain
         uses: moonrepo/setup-rust@v1
         with:
           components: rustfmt
-          cache-base: main
+          cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # The release binary, because building taplo-cli without its lockfile picks up
@@ -163,7 +168,8 @@ jobs:
     name: Lint GitHub Actions
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Download actionlint
@@ -174,61 +180,56 @@ jobs:
         run: ${{ steps.get_actionlint.outputs.executable }} -color
         shell: bash
 
+  unused-dependencies:
+    name: Unused Dependencies
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - name: Checkout PR Branch
+        uses: actions/checkout@v4
+      - name: Install cargo-shear
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-shear
+      # A dependency that only enables a feature, or isn't used yet, is listed under
+      # `[package.metadata.cargo-shear]` in its crate's Cargo.toml, with the reason.
+      - name: Check for unused dependencies
+        run: cargo shear --deny-warnings
+
   lint:
     name: Lint Project
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 30
     steps:
       - name: Checkout PR Branch
         uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Free Disk Space
-        uses: ./.github/actions/free-disk-space
       - name: Install toolchain
         uses: moonrepo/setup-rust@v1
         with:
           components: clippy
-          cache-base: main
+          cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # One sticky disk per kind of build, written by the runs on main and mounted by pull requests.
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: lint
 
       # we need to use the same database as we do locally for sqlx prepare to output the same hashes
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build PostgreSQL image with cache
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          load: true
-          tags: postgres-language-server-dev:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Start PostgreSQL
-        run: |
-          docker run -d --name postgres \
-            -e POSTGRES_USER=postgres \
-            -e POSTGRES_PASSWORD=postgres \
-            -e POSTGRES_DB=postgres \
-            -p 5432:5432 \
-            postgres-language-server-dev:latest
-          # Wait for postgres to be ready
-          for _ in {1..30}; do
-            if docker exec postgres pg_isready -U postgres; then
-              break
-            fi
-            sleep 1
-          done
+      - name: Setup Postgres
+        uses: ./.github/actions/setup-postgres
 
       - uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/bin/tree-sitter
-            ~/.cargo/bin/sqlx
-            ~/.cargo/bin/cargo-sqlx
             target/**/build/pgls_treesitter_grammar-*/out/generated
           key: ${{ runner.os }}-tree-sitter-${{ hashFiles('.tree-sitter-cli-version', 'crates/pgls_treesitter_grammar/grammar.js', 'crates/pgls_treesitter_grammar/tree-sitter.json', 'rust-toolchain.toml', 'Cargo.lock') }}
 
@@ -237,8 +238,21 @@ jobs:
         with:
           tree-sitter-ref: v0.25.9
 
+      # There is no prebuilt sqlx-cli, so install-action builds it from source (~80 s).
+      - name: Restore sqlx-cli
+        id: sqlx-cli
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/sqlx
+            ~/.cargo/bin/cargo-sqlx
+          key: sqlx-cli-0.8.6-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
+
       - name: Setup sqlx-cli
-        run: command -v sqlx || cargo install sqlx-cli --version 0.8.6 --locked
+        if: steps.sqlx-cli.outputs.cache-hit != 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: sqlx-cli@0.8.6
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -259,6 +273,9 @@ jobs:
         run: |
           just lint-ci
 
+      - name: Lint other feature sets
+        run: just lint-features
+
       - name: Check for changes
         run: |
           if [[ $(git status --porcelain) ]]; then
@@ -274,53 +291,235 @@ jobs:
     name: Formatter Option Matrix
     needs: changes
     if: needs.changes.outputs.formatter == 'true'
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 30
     steps:
       - name: Checkout PR branch
         uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Free Disk Space
-        uses: ./.github/actions/free-disk-space
       - name: Install toolchain
         uses: moonrepo/setup-rust@v1
         with:
-          cache-base: main
+          cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: formatter-option-matrix
       - name: Run the option matrix
         run: cargo test -p pgls_pretty_print --release --test option_matrix -- --ignored
 
-  test:
-    name: Test
+  # Builds the release binary and the release tests of the corpus check and the completion harness
+  # once, for "Corpus" and "Test JS Packages". In release, because `format` of GitLab's schema takes
+  # minutes in debug.
+  build-release:
+    name: Build Release
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        include:
-          # use the same images we use for compiling
-          - os: windows-2022
-          - os: ubuntu-22.04
-          - os: macos-15
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 30
     steps:
       - name: Checkout PR branch
         uses: actions/checkout@v4
         with:
           submodules: true
+      - name: Install toolchain
+        uses: moonrepo/setup-rust@v1
+        with:
+          cache: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: release
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/tree-sitter
+            target/**/build/pgls_treesitter_grammar-*/out/generated
+          key: ${{ runner.os }}-tree-sitter-${{ hashFiles('.tree-sitter-cli-version', 'crates/pgls_treesitter_grammar/grammar.js', 'crates/pgls_treesitter_grammar/tree-sitter.json', 'rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Setup tree-sitter
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.25.9
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      # The archive holds the test binaries and the CLI binary that the corpus check runs.
+      - name: Build
+        run: |
+          cargo nextest archive --cargo-profile release -p pgls_cli -p pgls_completions \
+            --test corpus --test harness --archive-file release-tests.tar.zst
+      - name: Upload the tests
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-tests
+          path: release-tests.tar.zst
+          retention-days: 1
+      - name: Upload the CLI binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-release
+          path: target/release/postgres-language-server
+          retention-days: 1
 
-      - name: Free Disk Space
-        uses: ./.github/actions/free-disk-space
+  # The fuzz targets are a workspace of their own (fuzz/), so the other jobs don't build them. Nightly
+  # runs them (nightly.yml); here they only have to build and pass clippy.
+  fuzz-targets:
+    name: Fuzz Targets
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 20
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+        with:
+          submodules: true
       - name: Install toolchain
         uses: moonrepo/setup-rust@v1
         with:
           components: clippy
-          cache-base: main
+          cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # fuzz/ has no lockfile of its own: the root one pins the dependencies they share.
+      - name: Use the root lockfile
+        run: cp Cargo.lock fuzz/Cargo.lock
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: fuzz-targets
+          path: fuzz/target
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/tree-sitter
+            target/**/build/pgls_treesitter_grammar-*/out/generated
+          key: ${{ runner.os }}-tree-sitter-${{ hashFiles('.tree-sitter-cli-version', 'crates/pgls_treesitter_grammar/grammar.js', 'crates/pgls_treesitter_grammar/tree-sitter.json', 'rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Setup tree-sitter
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.25.9
+      - name: Run clippy
+        run: cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
+
+  # Runs the CLI and the fuzzers' oracles over real-world SQL (crates/pgls_cli/tests/corpus.toml)
+  # and compares a summary per source with its snapshot.
+  # Also runs the completion harness over the Postgres regression SQL
+  # (crates/pgls_completions/tests/harness.rs), which takes minutes in debug too.
+  corpus:
+    name: Corpus
+    needs: [changes, build-release]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Download the tests
+        uses: actions/download-artifact@v4
+        with:
+          name: release-tests
+      # The tests run the CLI at the path they were built with.
+      - name: Download the CLI binary
+        uses: actions/download-artifact@v4
+        with:
+          name: cli-release
+          path: target/release
+      - name: Make the CLI binary executable
+        run: chmod +x target/release/postgres-language-server
+      - name: Run the corpus check and the completion harness
+        run: |
+          cargo-nextest nextest run --archive-file release-tests.tar.zst --workspace-remap . \
+            --profile ci --run-ignored only
+
+  # Linux runs the tests against every supported major of Postgres; the other platforms against 15.
+  test:
+    name: Test (${{ matrix.os }}${{ matrix.postgres != 15 && format(', Postgres {0}', matrix.postgres) || '' }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      # LLD instead of MSVC's link.exe for the ~120 test binaries.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
+    strategy:
+      # A failure on one platform or major doesn't cancel the others, so it shows where it fails.
+      fail-fast: false
+      # `os` names the job: branch protection requires "Test (ubuntu-24.04)", "Test (windows-2025)" and
+      # "Test (macos-15)" by name, so a new name needs the protection updated too. `runner` is where it runs. Windows
+      # sets how long the run takes (~8 min), so Linux needs no more than 8 cores to finish before it. On 16 cores
+      # Windows takes ~6 min, but costs twice as much per minute.
+      matrix:
+        include:
+          - os: windows-2025
+            runner: blacksmith-8vcpu-windows-2025
+            postgres: 15
+          - os: ubuntu-24.04
+            runner: blacksmith-8vcpu-ubuntu-2404
+            postgres: 15
+          - os: ubuntu-24.04
+            runner: blacksmith-8vcpu-ubuntu-2404
+            postgres: 16
+          - os: ubuntu-24.04
+            runner: blacksmith-8vcpu-ubuntu-2404
+            postgres: 17
+          - os: ubuntu-24.04
+            runner: blacksmith-8vcpu-ubuntu-2404
+            postgres: 18
+          - os: macos-15
+            runner: blacksmith-6vcpu-macos-15
+            postgres: 15
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install toolchain
+        uses: moonrepo/setup-rust@v1
+        with:
+          components: clippy
+          cache: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Blacksmith's sticky disks are Linux only. The other platforms keep Swatinem's cache, in Blacksmith's cache.
+      - name: Cache Rust build
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: test
+          commit: ${{ matrix.postgres == 15 }}
+      # With the workspace crates, which .github/actions/source-mtimes keeps fresh.
+      - name: Cache Rust build
+        if: runner.os != 'Linux'
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: test-${{ runner.os }}
+          cache-workspace-crates: true
+          cache-directories: ~/.cache/pgls-source-blobs
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Restore the source mtimes
+        if: runner.os != 'Linux'
+        uses: ./.github/actions/source-mtimes
+        with:
+          manifest: ~/.cache/pgls-source-blobs/manifest
 
       - name: Setup Postgres
         uses: ./.github/actions/setup-postgres
+        with:
+          postgres-version: ${{ matrix.postgres }}
 
       - uses: actions/cache@v5
         with:
@@ -334,22 +533,41 @@ jobs:
         with:
           tree-sitter-ref: v0.25.9
 
+      # Linux code is linted in "Lint Project".
       - name: Run clippy
+        if: runner.os != 'Linux'
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Run tests
-        run: cargo test --workspace
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
 
+      - name: Run tests
+        run: cargo nextest run --workspace --profile ci
+
+      # nextest doesn't run doctests. `cargo test --doc` ignores `doctest = false`, so only the
+      # packages that keep their doctests on.
+      - name: Run doctests
+        if: matrix.postgres == 15
+        shell: bash
+        run: |
+          cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(any(.targets[]; .doctest)) | "-p", .name' \
+            | tr -d '\r' | xargs cargo test --doc
+
+  # Tests the binary that "Build Release" built.
   test-js-bindings:
-    needs: changes
+    needs: [changes, build-release]
     if: needs.changes.outputs.code == 'true'
     name:
       Test JS Packages
       # use the same image we use for compiling
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 15
     services:
       postgres:
-        image: postgres:latest
+        image: postgres:18
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -359,26 +577,13 @@ jobs:
     steps:
       - name: Checkout PR branch
         uses: actions/checkout@v4
+      - name: Download the CLI binary
+        uses: actions/download-artifact@v4
         with:
-          submodules: true
-      - name: Free Disk Space
-        uses: ./.github/actions/free-disk-space
-      - name: Install toolchain
-        uses: moonrepo/setup-rust@v1
-        with:
-          cache-base: main
-      - uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/bin/tree-sitter
-            target/**/build/pgls_treesitter_grammar-*/out/generated
-          key: ${{ runner.os }}-tree-sitter-${{ hashFiles('.tree-sitter-cli-version', 'crates/pgls_treesitter_grammar/grammar.js', 'crates/pgls_treesitter_grammar/tree-sitter.json', 'rust-toolchain.toml', 'Cargo.lock') }}
-      - name: Setup tree-sitter
-        uses: tree-sitter/setup-action/cli@v2
-        with:
-          tree-sitter-ref: v0.25.9
-      - name: Build main binary
-        run: cargo build -p pgls_cli --release
+          name: cli-release
+          path: target/release
+      - name: Make the CLI binary executable
+        run: chmod +x target/release/postgres-language-server
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
@@ -402,27 +607,32 @@ jobs:
     name: Test WASM Package
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 30
+    env:
+      # Emscripten's system libraries, which it builds at the first link, on the target directory's disk.
+      EM_CACHE: ${{ github.workspace }}/target/.emscripten-cache
     steps:
       - name: Checkout PR branch
         uses: actions/checkout@v4
         with:
           submodules: true
 
-      - name: Free Disk Space
-        uses: ./.github/actions/free-disk-space
+      - name: Setup Nix
+        uses: ./.github/actions/setup-nix
 
-      - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
-
-      - name: Setup Magic Nix Cache
-        uses: DeterminateSystems/magic-nix-cache-action@main
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: wasm
 
       - name: Install JS dependencies
         run: nix develop --command bun install
 
+      # Without regenerating the schema types first, as `bun run build` does: "Check Codegen"
+      # checks that the committed ones are current.
       - name: Build WASM package
-        run: nix develop --command bash -c "cd packages/@postgres-language-server/wasm && bun run build"
+        run: nix develop --command bash -c "cd packages/@postgres-language-server/wasm && bun run build:wasm && bun run build:ts:release-assets"
 
       - name: Run WASM unit tests
         run: nix develop --command bash -c "cd packages/@postgres-language-server/wasm && bun test"
@@ -436,10 +646,11 @@ jobs:
   codegen:
     name: Check Codegen
     needs: changes
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 20
     services:
       postgres:
-        image: postgres:latest
+        image: postgres:18
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -451,15 +662,17 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Free Disk Space
-        uses: ./.github/actions/free-disk-space
       - name: Install toolchain
         uses: moonrepo/setup-rust@v1
         with:
           components: rustfmt
-          cache-base: main
+          cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: codegen
       # The release binary, because building taplo-cli without its lockfile picks up
       # dependencies that need a newer Rust than our toolchain.
       - name: Install taplo
@@ -502,7 +715,8 @@ jobs:
     name: Build Docs
     needs: changes
     if: needs.changes.outputs.docs == 'true'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Install uv

@@ -100,7 +100,7 @@ select f.f1, f.f1 - '-10' as x from float8_tbl as f where f.f1 > '0.0';
 
 select f.f1 ^ '2.0' as square_f1 from float8_tbl as f where f.f1 = '1004.3';
 
-select f.f1, @f.f1 as abs_f1 from float8_tbl as f;
+select f.f1, @ f.f1 as abs_f1 from float8_tbl as f;
 
 select f.f1, trunc(f.f1) as trunc_f1 from float8_tbl as f;
 
@@ -435,9 +435,9 @@ immutable
 strict
 as $$int8out$$;
 
-create type xfloat8 (input = xfloat8in, output = xfloat8out, "like" = no_such_type);
+create type xfloat8 (input = xfloat8in, output = xfloat8out, like = no_such_type);
 
-create type xfloat8 (input = xfloat8in, output = xfloat8out, "like" = float8);
+create type xfloat8 (input = xfloat8in, output = xfloat8out, like = float8);
 
 create cast (xfloat8 as float8) without function;
 

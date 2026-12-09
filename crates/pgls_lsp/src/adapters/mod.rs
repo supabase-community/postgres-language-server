@@ -1,15 +1,16 @@
 //! The crate contains a set of converters to translate between `lsp-types` and `text_size` (and vice versa) types.
 
-use pgls_line_index::WideEncoding;
+use pgls_line_index::{PositionEncoding, WideEncoding};
 use pgls_text_size::TextSize;
-use tower_lsp_server::ls_types::{ClientCapabilities, Position, PositionEncodingKind, Uri};
+use tower_lsp_server::ls_types::{ClientCapabilities, Position, PositionEncodingKind};
 
+use crate::documents::Document;
 use crate::session::Session;
 
-pub mod from_lsp;
-pub mod to_lsp;
+pub(crate) mod from_lsp;
+pub(crate) mod to_lsp;
 
-pub fn negotiated_encoding(capabilities: &ClientCapabilities) -> PositionEncoding {
+pub(crate) fn negotiated_encoding(capabilities: &ClientCapabilities) -> PositionEncoding {
     let client_encodings = match &capabilities.general {
         Some(general) => general.position_encodings.as_deref().unwrap_or_default(),
         None => &[],
@@ -27,32 +28,21 @@ pub fn negotiated_encoding(capabilities: &ClientCapabilities) -> PositionEncodin
     PositionEncoding::Wide(WideEncoding::Utf16)
 }
 
-pub fn get_cursor_position(
+pub(crate) fn get_cursor_position(
     session: &Session,
-    url: &Uri,
+    doc: &Document,
     position: Position,
 ) -> anyhow::Result<TextSize> {
-    let doc = session
-        .document(url)
-        .map_err(|_| anyhow::anyhow!("Document not found."))?;
-
     let cursor_pos = from_lsp::offset(&doc.line_index, position, session.position_encoding())?;
 
     Ok(cursor_pos)
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum PositionEncoding {
-    Utf8,
-    Wide(WideEncoding),
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::adapters::PositionEncoding;
     use crate::adapters::from_lsp::{offset, text_range};
     use crate::adapters::to_lsp::position;
-    use pgls_line_index::{LineIndex, WideEncoding};
+    use pgls_line_index::{LineIndex, PositionEncoding, WideEncoding};
     use pgls_text_size::TextSize;
     use tower_lsp_server::ls_types::{Position, Range};
 

@@ -1,12 +1,10 @@
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, RuleFix};
 use pgls_analyse::{FixKind, RuleSource, declare_lint_rule};
-use pgls_catalog::{
-    MAX_IDENTIFIER_BYTES, truncate_identifier, unicode_identifier_name, untruncated_identifier_name,
-};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
+use pgls_query::Identifier;
 use pgls_query::protobuf::{ScanToken, Token};
-use pgls_text_size::{TextRange, TextSize};
+use pgls_text_size::TextRange;
 
 declare_lint_rule! {
     /// Identifiers longer than 63 bytes are silently truncated.
@@ -56,13 +54,7 @@ impl LinterRule for IdentifierTooLong {
         };
 
         let tokens = &scan.tokens;
-        let text = |token: &ScanToken| {
-            let range = TextRange::new(
-                TextSize::from(u32::try_from(token.start).ok()?),
-                TextSize::from(u32::try_from(token.end).ok()?),
-            );
-            Some((range, sql.get(range.start().into()..range.end().into())?))
-        };
+        let text = |token: &ScanToken| Some((token.range()?, token.text(sql)?));
 
         // Each long name, with the identifiers that spell it.
         let mut names: Vec<(String, Vec<Occurrence>)> = Vec::new();
@@ -71,18 +63,15 @@ impl LinterRule for IdentifierTooLong {
                 continue;
             };
             let (identifier, replaceable) = match token.token() {
-                Token::Ident => (untruncated_identifier_name(token_text), true),
+                Token::Ident => (Identifier::new(token_text).untruncated_name(), true),
                 Token::Uident => {
-                    let uescape = match (tokens.get(i + 1), tokens.get(i + 2)) {
-                        (Some(uescape), Some(escape)) if uescape.token() == Token::Uescape => {
-                            match text(escape) {
-                                Some((_, escape)) => Some(escape),
-                                None => continue,
-                            }
-                        }
-                        _ => None,
-                    };
-                    match unicode_identifier_name(token_text, uescape) {
+                    let identifier = Identifier::from_tokens(
+                        tokens
+                            .iter()
+                            .skip(i)
+                            .map_while(|token| Some((token.token(), text(token)?.1))),
+                    );
+                    match identifier.and_then(Identifier::unicode_name) {
                         // Rewriting a `U&"..."` identifier would leave its UESCAPE clause behind.
                         Some(identifier) => (identifier, false),
                         None => continue,
@@ -90,7 +79,7 @@ impl LinterRule for IdentifierTooLong {
                 }
                 _ => continue,
             };
-            if identifier.len() <= MAX_IDENTIFIER_BYTES {
+            if identifier.len() <= Identifier::NAME_BYTES_MAX {
                 continue;
             }
             let occurrence = Occurrence {
@@ -107,10 +96,10 @@ impl LinterRule for IdentifierTooLong {
         names
             .into_iter()
             .map(|(identifier, occurrences)| {
-                let truncated = truncate_identifier(&identifier);
+                let truncated = Identifier::truncate(&identifier);
                 LinterDiagnostic::new(
                     rule_category!(),
-                    Some(occurrences[0].range),
+                    occurrences.first().map(|occurrence| occurrence.range),
                     markup! {
                         "Identifier "<Emphasis>{identifier}</Emphasis>" is longer than 63 bytes."
                     },
@@ -143,11 +132,11 @@ fn truncate(sql: &str, truncated: &str, occurrences: &[Occurrence]) -> Option<Ru
             format!("\"{}\"", truncated.replace('"', "\"\""))
         } else {
             // Keep the case as written, downcasing it doesn't change the length.
-            truncate_identifier(&sql[occurrence.range]).to_owned()
+            Identifier::truncate(&sql[occurrence.range]).to_owned()
         };
         fix = fix.replace(occurrence.range, replacement);
     }
-    (!fix.edits.is_empty()).then_some(fix)
+    (!fix.edits().is_empty()).then_some(fix)
 }
 
 /// Whether `sql` may contain an identifier longer than 63 bytes, without scanning it. A name is
@@ -165,29 +154,32 @@ fn may_contain_long_identifier(sql: &str) -> bool {
     // The bytes since the last odd run of quotes, if there was one.
     let mut quoted: Option<usize> = None;
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            let quotes = bytes[i..].iter().take_while(|byte| **byte == b'"').count();
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'"' {
+            let quotes = bytes
+                .iter()
+                .skip(i)
+                .take_while(|byte| **byte == b'"')
+                .count();
             word = 0;
             i += quotes;
             if quotes % 2 == 0 {
                 quoted = quoted.map(|length| length + quotes);
             } else {
                 // The other quotes of the run belong to the identifier that ends or starts here.
-                if quoted.is_some_and(|length| length + quotes - 1 > MAX_IDENTIFIER_BYTES) {
+                if quoted.is_some_and(|length| length + quotes - 1 > Identifier::NAME_BYTES_MAX) {
                     return true;
                 }
                 quoted = Some(quotes - 1);
             }
             continue;
         }
-        let byte = bytes[i];
         word = if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte >= 0x80 {
             word + 1
         } else {
             0
         };
-        if word > MAX_IDENTIFIER_BYTES {
+        if word > Identifier::NAME_BYTES_MAX {
             return true;
         }
         quoted = quoted.map(|length| length + 1);

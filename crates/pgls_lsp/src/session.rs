@@ -1,18 +1,15 @@
-use crate::adapters::{PositionEncoding, negotiated_encoding};
-use crate::diagnostics::LspError;
+use crate::activity::{Activity, Job};
+use crate::adapters::negotiated_encoding;
 use crate::documents::Document;
-use crate::utils;
+use crate::session_state::{Analyse, Effect, Event, SessionState, Write};
+use crate::utils::apply_document_changes;
 use anyhow::Result;
-use futures::StreamExt;
-use futures::stream::FuturesUnordered;
 use parking_lot::{Mutex, RwLock};
-use pgls_analyse::RuleCategoriesBuilder;
 use pgls_configuration::database::PartialDatabaseConfiguration;
 use pgls_configuration::{ConfigurationPathHint, PartialConfiguration};
-use pgls_diagnostics::{DiagnosticExt, Error};
 use pgls_fs::{ConfigName, FileSystem, PgLSPath};
-use pgls_line_index::WideEncoding;
-use pgls_workspace::Workspace;
+use pgls_line_index::{PositionEncoding, WideEncoding};
+use pgls_workspace::DynRef;
 use pgls_workspace::configuration::{
     ConfigurationLayers, ConfigurationNotice, ConfigureProjectParams, ConfiguredProject,
     NestedConfiguration, NestedConfigurationSearch, VcsIntegration, apply_nested_configurations,
@@ -21,20 +18,22 @@ use pgls_workspace::configuration::{
 use pgls_workspace::features;
 use pgls_workspace::settings::FilesSettings;
 use pgls_workspace::workspace::{
-    FindProjectParams, ProjectKey, RegisterProjectFolderParams, UnregisterProjectFolderParams,
+    CloseFileParams, FindProjectParams, GetFileContentParams, ProjectKey,
+    RegisterProjectFolderParams, UnregisterProjectFolderParams,
 };
-use pgls_workspace::{DynRef, WorkspaceError};
+use pgls_workspace::{Workspace, WorkspaceError};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicU8};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
-use tokio::sync::Notify;
 use tokio::sync::OnceCell;
-use tokio::task::{AbortHandle, spawn_blocking};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tower_lsp_server::ls_types::Uri;
 use tower_lsp_server::ls_types::{self, ClientCapabilities};
 use tower_lsp_server::ls_types::{
@@ -45,16 +44,33 @@ use tower_lsp_server::ls_types::{MessageType, Registration};
 use tower_lsp_server::ls_types::{Unregistration, WorkspaceFolder};
 use tracing::{debug, error, info, warn};
 
-/// Debounce delay for `textDocument/didChange` diagnostics.
-///
-/// After each keystroke the server waits this long before running analysis.
-/// If another change arrives within the window the previous task is cancelled
-/// and the timer resets, so only one analysis run fires per burst.
-const DIAGNOSTIC_DEBOUNCE: Duration = Duration::from_millis(300);
+/// How long the server waits before it reacts to a burst of events. The defaults suit editors;
+/// tests set them short.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DebounceDurations {
+    /// Debounce delay for `textDocument/didChange` diagnostics.
+    ///
+    /// After each keystroke the server waits this long before running analysis.
+    /// If another change arrives within the window the previous task is cancelled
+    /// and the timer resets, so only one analysis run fires per burst.
+    pub diagnostics: Duration,
+    /// Debounce delay for the checks against the database after `textDocument/didSave`, so that
+    /// a burst of saves, e.g. by an editor that saves automatically, runs them once.
+    pub database_checks: Duration,
+    /// How long the server waits after a configuration file changed before it reloads the
+    /// configuration, so that a burst of changes causes one reload.
+    pub configuration_reload: Duration,
+}
 
-/// How long the server waits after a configuration file changed before it reloads the
-/// configuration, so that a burst of changes causes one reload.
-const CONFIGURATION_RELOAD_DEBOUNCE: Duration = Duration::from_millis(200);
+impl Default for DebounceDurations {
+    fn default() -> Self {
+        Self {
+            diagnostics: Duration::from_millis(300),
+            database_checks: Duration::from_millis(500),
+            configuration_reload: Duration::from_millis(200),
+        }
+    }
+}
 
 /// Key, uniquely identifying a LSP session.
 #[derive(Clone, Copy, Eq, PartialEq, Hash, Debug)]
@@ -88,7 +104,10 @@ pub(crate) struct Session {
     /// File system to read files inside the workspace
     pub(crate) fs: DynRef<'static, dyn FileSystem>,
 
-    documents: RwLock<FxHashMap<ls_types::Uri, Arc<Document>>>,
+    /// Sends to the task that owns the [`SessionState`], see [`Session::send`].
+    core: mpsc::Sender<(CoreMessage, Job)>,
+    /// The receiver of `core`, until the task starts.
+    core_receiver: Mutex<Option<mpsc::Receiver<(CoreMessage, Job)>>>,
 
     pub(crate) cancellation: Arc<Notify>,
 
@@ -129,10 +148,10 @@ pub(crate) struct Session {
     /// refreshing the diagnostics of all open documents.
     ///
     /// Two transitions really can run at the same time — the server runs on a multi-threaded
-    /// runtime and tower-lsp handles several messages concurrently — and that matters for two
-    /// things. An older transition's diagnostics refresh could publish after a newer one, leaving the client with diagnostics computed under superseded settings; the staleness
-    /// check does not catch that, because the document version is unchanged. And a burst of client
-    /// requests would otherwise run one full reload and one type check pass per message.
+    /// runtime and tower-lsp handles several messages concurrently — and a burst of client
+    /// requests would otherwise run one full reload and one type check pass per message. That an
+    /// older transition's diagnostics never replace a newer one's holds either way: only the
+    /// current run of a document publishes, see [`SessionState`].
     ///
     /// What it is *not* needed for is the applied layer itself: that is read immediately before the
     /// synchronous `update_settings` call, so the transition that writes last always writes the
@@ -146,17 +165,11 @@ pub(crate) struct Session {
     #[cfg(test)]
     max_running_transitions: std::sync::atomic::AtomicUsize,
 
-    /// Per-URL abort handles for pending debounced diagnostic tasks.
-    ///
-    /// When `did_change` fires, any in-flight handle for the URL is aborted
-    /// before a new task is spawned. This ensures that only one analysis run
-    /// fires at the end of a rapid-fire burst rather than one per keystroke.
-    diagnostic_debounce: Arc<Mutex<FxHashMap<ls_types::Uri, AbortHandle>>>,
+    /// How long the debounces wait.
+    debounce: DebounceDurations,
 
-    /// Set when inlay hints or semantic tokens were requested while the database was
-    /// unreachable. The next diagnostics run that finds it reachable asks the client to request
-    /// them again.
-    editor_features_without_database: AtomicBool,
+    /// The work in flight, which tests wait for.
+    pub(crate) activity: Activity,
 }
 
 /// The parameters provided by the client in the "initialize" request
@@ -234,15 +247,17 @@ impl Session {
         cancellation: Arc<Notify>,
         fs: DynRef<'static, dyn FileSystem>,
         environment: Option<PartialDatabaseConfiguration>,
+        debounce: DebounceDurations,
     ) -> Self {
-        let documents = Default::default();
+        let (core, core_receiver) = mpsc::channel(EVENTS_QUEUED_MAX);
         Self {
             key,
             client,
             initialize_params: OnceCell::default(),
             workspace,
             configuration_status: AtomicU8::new(ConfigurationStatus::Missing as u8),
-            documents,
+            core,
+            core_receiver: Mutex::new(Some(core_receiver)),
             fs,
             cancellation,
             config_path: None,
@@ -262,8 +277,8 @@ impl Session {
             running_transitions: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             max_running_transitions: std::sync::atomic::AtomicUsize::new(0),
-            diagnostic_debounce: Arc::new(Mutex::new(FxHashMap::default())),
-            editor_features_without_database: AtomicBool::new(false),
+            debounce,
+            activity: Activity::default(),
         }
     }
 
@@ -435,14 +450,16 @@ impl Session {
             return;
         }
         let session = Arc::clone(self);
+        let job = self.activity.job();
         tokio::spawn(async move {
-            tokio::time::sleep(CONFIGURATION_RELOAD_DEBOUNCE).await;
+            let _job = job;
+            tokio::time::sleep(session.debounce.configuration_reload).await;
             // A change from here on needs another reload, as this one may have read the file
             // before it.
             session.reload_scheduled.store(false, Ordering::Release);
             session.reload_workspace_settings().await;
             session.setup_capabilities().await;
-            session.update_all_diagnostics().await;
+            session.send(Event::Refresh.into()).await;
         });
     }
 
@@ -503,100 +520,204 @@ impl Session {
         }
     }
 
-    /// Computes diagnostics for the file matching the provided url and publishes
-    /// them to the client. Called from [`handlers::text_document`] when a file's
-    /// contents changes.
-    #[tracing::instrument(level = "trace", skip_all, fields(url = display(url.as_str()), diagnostic_count), err)]
-    pub(crate) async fn update_diagnostics(&self, url: ls_types::Uri) -> Result<(), LspError> {
-        let pgls_path = self.file_path(&url)?;
-        let doc = self.document(&url)?;
-        let captured_version = doc.version;
+    /// Sends `message` to the task that owns the [`SessionState`], and starts the task with the
+    /// first message. The task handles the messages in the order they are sent. A handler sends
+    /// its message before anything else: the transport starts the handlers in the order the
+    /// client sent the messages, and tokio's bounded channel hands out its places in the order
+    /// they are asked for, so the task sees them in the client's order.
+    ///
+    /// While the channel is full, the sender waits, and with it the transport, which then stops
+    /// reading the client's messages.
+    pub(crate) async fn send(self: &Arc<Self>, message: CoreMessage) {
+        if let Some(receiver) = self.core_receiver.lock().take() {
+            // The client's messages come after `initialize`, which negotiates the encoding.
+            let core = CoreTask {
+                state: SessionState::new(self.debounce, self.position_encoding()),
+                start: tokio::time::Instant::now(),
+                timer: None,
+            };
+            tokio::spawn(core.run(Arc::downgrade(self), receiver));
+        }
+        let job = self.activity.job();
+        if self.core.capacity() == 0 {
+            debug!("{EVENTS_QUEUED_MAX} events are queued, waiting for the session to handle one");
+        }
+        if self.core.send((message, job)).await.is_err() {
+            error!("the task of the session's documents stopped");
+        }
+    }
+
+    /// The current state of the document `uri`, if it is open, after every message sent before.
+    pub(crate) async fn snapshot(self: &Arc<Self>, uri: &Uri) -> Option<Document> {
+        let (reply, answer) = oneshot::channel();
+        self.send(CoreMessage::Snapshot {
+            uri: uri.clone(),
+            reply,
+        })
+        .await;
+        answer.await.ok().flatten()
+    }
+
+    /// Applies `write`, the `pgls/open_file`, `pgls/change_file` or `pgls/close_file` of the file
+    /// at `path`, between the messages sent before and after it. A document that the client has
+    /// open is only written by the steps of the [`SessionState`], so the write fails while one is
+    /// open at `path`.
+    pub(crate) async fn write_file<R: Send + 'static>(
+        self: &Arc<Self>,
+        path: PgLSPath,
+        write: impl FnOnce(&dyn Workspace) -> Result<R, WorkspaceError> + Send + 'static,
+    ) -> Result<R, WorkspaceError> {
+        let (reply, answer) = oneshot::channel();
+        let write: FileWrite = Box::new(move |workspace| {
+            let _ = reply.send(workspace.and_then(write));
+        });
+        self.send(CoreMessage::Write { path, write }).await;
+        answer
+            .await
+            .unwrap_or_else(|_| Err(WorkspaceError::runtime("the write of the file panicked")))
+    }
+
+    /// Makes the change of the workspace's documents of a step of the [`SessionState`], and
+    /// returns the generation of the text the workspace has after it. A write that fails, e.g.
+    /// panics, closes the file, so that no read works on a text that the session's line index
+    /// isn't of.
+    fn write_document(&self, write: Write) -> Option<u64> {
+        let uri = write.uri().clone();
+        let path = PgLSPath::new(document_path(&uri));
+        let project_key = self.project_key(&path);
+        let written = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            write.apply(&*self.workspace, project_key)
+        }));
+        match written {
+            Ok(Ok(generation)) => generation,
+            failed => {
+                error!("Failed to update the document {}: {failed:?}", uri.as_str());
+                let close = CloseFileParams { project_key, path };
+                let _ =
+                    std::panic::catch_unwind(AssertUnwindSafe(|| self.workspace.close_file(close)));
+                None
+            }
+        }
+    }
+
+    /// The text of `uri` after `changes`, made from the workspace's text.
+    fn changed_text(
+        &self,
+        uri: &Uri,
+        changes: Vec<ls_types::TextDocumentContentChangeEvent>,
+    ) -> Option<String> {
+        let path = PgLSPath::new(document_path(uri));
+        let params = GetFileContentParams {
+            project_key: self.project_key(&path),
+            path,
+            generation: None,
+        };
+        match self.workspace.get_file_content(params) {
+            Ok(text) => Some(apply_document_changes(
+                self.position_encoding(),
+                text,
+                changes,
+            )),
+            Err(err) => {
+                error!("Failed to change {}: {err}", uri.as_str());
+                None
+            }
+        }
+    }
+
+    /// Does a diagnostics run of the [`SessionState`] on the blocking thread pool, and reports
+    /// its result back.
+    async fn analyse(self: Arc<Self>, analyse: Analyse) {
         if self.configuration_status().is_error() && !self.notified_broken_configuration() {
             self.set_notified_broken_configuration();
             self.client
                     .show_message(MessageType::WARNING, "The configuration file has errors. PgLSP will report only parsing errors until the configuration is fixed.")
                     .await;
         }
-
-        let categories = RuleCategoriesBuilder::default().all();
-
-        let diagnostics: Vec<ls_types::Diagnostic> = {
-            // The analysis takes long on large files, so it runs on the blocking thread pool. It
-            // stops early if the document changes meanwhile.
-            let workspace = Arc::clone(&self.workspace);
-            let params = features::diagnostics::PullFileDiagnosticsParams {
-                project_key: self.project_key(&pgls_path),
-                path: pgls_path.clone(),
-                max_diagnostics: u32::MAX,
-                categories: categories.build(),
-                only: Vec::new(),
-                skip: Vec::new(),
-            };
-            let result = spawn_blocking(move || workspace.pull_file_diagnostics(params))
-                .await
-                .map_err(anyhow::Error::from)??;
-
-            result
-                .diagnostics
-                .into_iter()
-                .filter_map(|d| {
-                    match utils::diagnostic_to_lsp(
-                        d,
-                        &url,
-                        &doc.line_index,
-                        self.position_encoding(),
-                        None,
-                    ) {
-                        Ok(diag) => Some(diag),
-                        Err(err) => {
-                            error!("failed to convert diagnostic to LSP: {err:?}");
-                            None
-                        }
-                    }
-                })
-                .collect()
+        let (slot, run) = (analyse.slot, analyse.run);
+        let session = Arc::clone(&self);
+        let diagnostics = self
+            .spawn_blocking(move || {
+                let project_key = session.project_key(&document_path(&analyse.uri));
+                analyse.execute(&*session.workspace, project_key)
+            })
+            .await
+            .unwrap_or_else(|err| {
+                error!("A diagnostics run failed: {err}");
+                (None, false)
+            });
+        let (diagnostics, without_database) = diagnostics;
+        let analysed = Event::Analysed {
+            slot,
+            run,
+            diagnostics,
+            without_database,
         };
-
-        // A change, or closing and opening the document again, which can reset its version to
-        // the same or a lower number, makes the diagnostics outdated.
-        if !self.is_current_document(&url, &doc) {
-            debug!(
-                "discarding stale diagnostics for {}: computed for version {captured_version}",
-                url.as_str(),
-            );
-            return Ok(());
-        }
-
-        self.client
-            .publish_diagnostics(url, diagnostics, Some(captured_version))
-            .await;
-
-        if self
-            .editor_features_without_database
-            .load(Ordering::Relaxed)
-        {
-            let connection = self.workspace.check_database_connection(
-                features::diagnostics::CheckDatabaseConnectionParams {
-                    project_key: self.project_key(&pgls_path),
-                },
-            );
-            if connection.is_ok_and(|connection| connection.errors.is_empty())
-                && self
-                    .editor_features_without_database
-                    .swap(false, Ordering::Relaxed)
-            {
-                self.refresh_editor_features();
-            }
-        }
-
-        Ok(())
+        self.send(analysed.into()).await;
     }
 
-    /// Records that inlay hints or semantic tokens were requested while the database was
-    /// unreachable, so that the client is asked to request them again once it is reachable.
-    pub(crate) fn editor_features_without_database(&self) {
-        self.editor_features_without_database
-            .store(true, Ordering::Relaxed);
+    /// Sends the diagnostics of `uri` to the client.
+    async fn publish(
+        self: Arc<Self>,
+        uri: Uri,
+        version: Option<i32>,
+        diagnostics: Vec<ls_types::Diagnostic>,
+    ) {
+        self.client
+            .publish_diagnostics(uri, diagnostics, version)
+            .await;
+        self.activity.diagnostics_published();
+        self.send(Event::Sent.into()).await;
+    }
+
+    /// Checks whether the database of `uri` is reachable, see [`Effect::Probe`].
+    async fn probe(self: Arc<Self>, uri: Uri) {
+        let workspace = Arc::clone(&self.workspace);
+        let params = features::diagnostics::CheckDatabaseConnectionParams {
+            project_key: self.project_key(&document_path(&uri)),
+        };
+        let checked = self
+            .spawn_blocking(move || workspace.check_database_connection(params))
+            .await
+            .unwrap_or_else(|_| Err(WorkspaceError::runtime("the connection check panicked")));
+        self.send(Event::probed(checked).into()).await;
+    }
+
+    /// Runs `work` on the runtime, as a job of [`Activity`].
+    pub(crate) fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
+        let job = self.activity.job();
+        tokio::spawn(async move {
+            let _job = job;
+            work.await;
+        })
+    }
+
+    /// Runs `work` on tokio's blocking thread pool, so that the runtime keeps handling messages
+    /// meanwhile, and returns its result or the panic it raised.
+    pub(crate) fn spawn_blocking<F, R>(&self, work: F) -> JoinHandle<R>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let job = self.activity.job();
+        tokio::task::spawn_blocking(move || {
+            let _job = job;
+            work()
+        })
+    }
+
+    /// Tells the [`SessionState`] that a request of `uri` on the blocking thread pool answered
+    /// without the database, so that the client is asked to request it again once the database is
+    /// back.
+    pub(crate) fn answered_without_database(&self, uri: &Uri) {
+        let event = Event::AnsweredWithoutDatabase { uri: uri.clone() }.into();
+        if self
+            .core
+            .blocking_send((event, self.activity.job()))
+            .is_err()
+        {
+            error!("the task of the session's documents stopped");
+        }
     }
 
     /// Asks the client to request inlay hints and semantic tokens again, if it supports that.
@@ -619,7 +740,7 @@ impl Session {
         }
         // The client answers these requests asynchronously, so don't wait for it.
         let client = self.client.clone();
-        tokio::spawn(async move {
+        self.spawn(async move {
             if inlay_hints && let Err(err) = client.inlay_hint_refresh().await {
                 error!("Failed to refresh inlay hints: {err}");
             }
@@ -627,100 +748,6 @@ impl Session {
                 error!("Failed to refresh semantic tokens: {err}");
             }
         });
-    }
-
-    /// Schedules a debounced diagnostic update for the given URL.
-    ///
-    /// If a diagnostic task for `url` is already pending it is aborted first,
-    /// resetting the debounce window. A new task is spawned that waits
-    /// [`DIAGNOSTIC_DEBOUNCE`] before calling [`Self::update_diagnostics`].
-    /// This prevents a rapid-fire `textDocument/didChange` burst from queuing
-    /// one analysis run per keystroke.
-    pub(crate) fn schedule_diagnostics(self: &Arc<Self>, url: ls_types::Uri) {
-        // Cancel any pending task for this URL.
-        if let Some(handle) = self.diagnostic_debounce.lock().remove(&url) {
-            handle.abort();
-        }
-
-        let session = Arc::clone(self);
-        let url_clone = url.clone();
-        let join_handle = tokio::spawn(async move {
-            tokio::time::sleep(DIAGNOSTIC_DEBOUNCE).await;
-            // Remove our own entry so stale handles don't accumulate.
-            session.diagnostic_debounce.lock().remove(&url_clone);
-            if let Err(err) = session.update_diagnostics(url_clone).await {
-                error!("Failed to update diagnostics: {}", err);
-            }
-        });
-
-        self.diagnostic_debounce
-            .lock()
-            .insert(url, join_handle.abort_handle());
-    }
-
-    /// Cancels any pending debounced diagnostic task for `url`.
-    ///
-    /// Called from `did_close` to ensure no diagnostics are published after
-    /// the document has been closed.
-    pub(crate) fn cancel_pending_diagnostics(&self, url: &ls_types::Uri) {
-        if let Some(handle) = self.diagnostic_debounce.lock().remove(url) {
-            handle.abort();
-        }
-    }
-
-    /// Updates diagnostics for every [`Document`] in this [`Session`], and asks the client to
-    /// request inlay hints and semantic tokens again.
-    pub(crate) async fn update_all_diagnostics(&self) {
-        let mut futures: FuturesUnordered<_> = self
-            .documents
-            .read()
-            .keys()
-            .map(|url| self.update_diagnostics(url.clone()))
-            .collect();
-
-        while let Some(result) = futures.next().await {
-            if let Err(e) = result {
-                error!("Error while updating diagnostics: {}", e);
-            }
-        }
-
-        // Whatever invalidated the diagnostics of every document may have changed the inlay
-        // hints and semantic tokens too.
-        self.refresh_editor_features();
-    }
-
-    /// Get a [`Document`] matching the provided [`ls_types::Uri`]
-    ///
-    /// If document does not exist, result is [WorkspaceError::NotFound]
-    pub(crate) fn document(&self, url: &ls_types::Uri) -> Result<Arc<Document>, Error> {
-        self.documents
-            .read()
-            .get(url)
-            .cloned()
-            .ok_or_else(|| WorkspaceError::not_found().with_file_path(url.to_string()))
-    }
-
-    /// Set the [`Document`] for the provided [`ls_types::Uri`]
-    ///
-    /// Used by [`handlers::text_document] to synchronize documents with the client.
-    pub(crate) fn insert_document(&self, url: ls_types::Uri, document: Document) {
-        self.documents.write().insert(url, Arc::new(document));
-    }
-
-    /// Whether `doc` is still the open document at `url`, so that a result computed for it is
-    /// up to date. Every open and change of the document stores another one, also when the
-    /// document is closed and opened again with the same version. The caller holds `doc`, so no
-    /// other document can have its address.
-    pub(crate) fn is_current_document(&self, url: &ls_types::Uri, doc: &Arc<Document>) -> bool {
-        self.documents
-            .read()
-            .get(url)
-            .is_some_and(|current| Arc::ptr_eq(current, doc))
-    }
-
-    /// Remove the [`Document`] matching the provided [`ls_types::Uri`]
-    pub(crate) fn remove_document(&self, url: &ls_types::Uri) {
-        self.documents.write().remove(url);
     }
 
     pub(crate) fn file_path(&self, url: &ls_types::Uri) -> Result<PgLSPath> {
@@ -1033,19 +1060,20 @@ impl Session {
     ) -> ConfigurationStatus {
         // Walking a large folder takes a while, so keep it off the async runtime.
         let session = Arc::clone(self);
-        let result = spawn_blocking(move || {
-            apply_nested_configurations(
-                &*session.workspace,
-                &session.fs,
-                project_key,
-                NestedConfigurationSearch {
-                    root_files: Some(root_files),
-                    ..NestedConfigurationSearch::new(root)
-                },
-                &layers,
-            )
-        })
-        .await;
+        let result = self
+            .spawn_blocking(move || {
+                apply_nested_configurations(
+                    &*session.workspace,
+                    &session.fs,
+                    project_key,
+                    NestedConfigurationSearch {
+                        root_files: Some(root_files),
+                        ..NestedConfigurationSearch::new(root)
+                    },
+                    &layers,
+                )
+            })
+            .await;
         let nested = match result {
             Ok(Ok(nested)) => nested,
             Ok(Err(error)) => {
@@ -1109,7 +1137,7 @@ impl Session {
         #[cfg(test)]
         tokio::task::yield_now().await;
         self.load_workspace_settings().await;
-        self.update_all_diagnostics().await;
+        self.send(Event::Refresh.into()).await;
         self.configuration_status()
     }
 
@@ -1181,11 +1209,158 @@ impl Session {
             .store(true, Ordering::Relaxed);
     }
 
-    pub fn position_encoding(&self) -> PositionEncoding {
+    pub(crate) fn position_encoding(&self) -> PositionEncoding {
         self.client_capabilities().map_or(
             PositionEncoding::Wide(WideEncoding::Utf16),
             negotiated_encoding,
         )
+    }
+}
+
+/// How many messages the task of the [`SessionState`] queues at most, see [`Session::send`]. A full
+/// queue makes the handlers wait instead of dropping a message, which pushes back on the
+/// transport and so on the client. An editor sends a few messages per keystroke, so 1024 is far
+/// more than a burst queues, and it bounds the text the queued changes hold.
+const EVENTS_QUEUED_MAX: usize = 1024;
+
+/// A message to the task that owns the [`SessionState`].
+pub(crate) enum CoreMessage {
+    Event(Event),
+    /// A `didChange`, whose new text the task makes from the workspace's, which only it changes.
+    Change {
+        uri: Uri,
+        version: i32,
+        changes: Vec<ls_types::TextDocumentContentChangeEvent>,
+    },
+    Snapshot {
+        uri: Uri,
+        reply: oneshot::Sender<Option<Document>>,
+    },
+    /// A `pgls/open_file`, `pgls/change_file` or `pgls/close_file` of the file at `path`, which
+    /// the task applies unless a document at `path` is open, see [`Session::write_file`].
+    Write {
+        path: PgLSPath,
+        write: FileWrite,
+    },
+}
+
+/// The call of a `pgls/*` method that writes a file, see [`CoreMessage::Write`]. It gets the
+/// workspace, or the error that refuses the write, and answers the request itself.
+type FileWrite = Box<dyn FnOnce(Result<&dyn Workspace, WorkspaceError>) + Send>;
+
+impl From<Event> for CoreMessage {
+    fn from(event: Event) -> Self {
+        Self::Event(event)
+    }
+}
+
+/// The task that owns the [`SessionState`]: it steps it with each message and at each deadline,
+/// and does the effects.
+struct CoreTask {
+    state: SessionState,
+    /// When the session started, which the state's times count from.
+    start: tokio::time::Instant,
+    /// Held while a deadline is pending, so that tests wait for its run.
+    timer: Option<Job>,
+}
+
+impl CoreTask {
+    /// Handles the messages of `receiver` until the session is dropped. It holds the session only
+    /// while it handles a message, as the session holds the sender.
+    async fn run(
+        mut self,
+        session: Weak<Session>,
+        mut receiver: mpsc::Receiver<(CoreMessage, Job)>,
+    ) {
+        let mut effects = Vec::new();
+        loop {
+            let deadline = self.state.next_deadline().map(|at| self.start + at);
+            let received = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, receiver.recv()).await,
+                None => Ok(receiver.recv().await),
+            };
+            let (message, _job) = match received {
+                Ok(Some((message, job))) => (message, Some(job)),
+                Ok(None) => return,
+                // The deadline's job ends with its step.
+                Err(_) => (Event::Timer.into(), self.timer.take()),
+            };
+            let Some(session) = session.upgrade() else {
+                return;
+            };
+            // A panic loses the effects of the message, and may leave the state inconsistent,
+            // but the session goes on.
+            let handled = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                self.handle(&session, message, &mut effects);
+            }));
+            if handled.is_err() {
+                error!("The session's documents panicked while handling a message");
+            }
+            effects.clear();
+            if self.state.next_deadline().is_none() {
+                self.timer = None;
+            } else if self.timer.is_none() {
+                self.timer = Some(session.activity.job());
+            }
+        }
+    }
+
+    fn handle(&mut self, session: &Arc<Session>, message: CoreMessage, effects: &mut Vec<Effect>) {
+        let event = match message {
+            CoreMessage::Event(event) => event,
+            CoreMessage::Change {
+                uri,
+                version,
+                changes,
+            } => {
+                let Some(text) = session.changed_text(&uri, changes) else {
+                    return;
+                };
+                Event::DidChange { uri, version, text }
+            }
+            CoreMessage::Snapshot { uri, reply } => {
+                let _ = reply.send(self.state.snapshot(&uri));
+                return;
+            }
+            CoreMessage::Write { path, write } => {
+                if self.state.has_open(&path) {
+                    write(Err(WorkspaceError::protected_file(path.to_string_lossy())));
+                } else {
+                    write(Ok(&*session.workspace));
+                }
+                return;
+            }
+        };
+        let write = |write| session.write_document(write);
+        self.state.step(self.start.elapsed(), event, write, effects);
+        for effect in effects.drain(..) {
+            // Each effect on its own, so that one that panics doesn't lose the others.
+            let applied =
+                std::panic::catch_unwind(AssertUnwindSafe(|| self.apply(session, effect)));
+            if applied.is_err() {
+                error!("The session's documents panicked while applying an effect");
+            }
+        }
+    }
+
+    /// Starts an effect.
+    fn apply(&mut self, session: &Arc<Session>, effect: Effect) {
+        match effect {
+            Effect::Analyse(analyse) => {
+                session.spawn(Arc::clone(session).analyse(analyse));
+            }
+            Effect::Send {
+                uri,
+                version,
+                diagnostics,
+            } => {
+                session.spawn(Arc::clone(session).publish(uri, version, diagnostics));
+            }
+            Effect::Probe { uri } => {
+                session.spawn(Arc::clone(session).probe(uri));
+            }
+            Effect::RefreshEditorFeatures => session.refresh_editor_features(),
+        }
     }
 }
 
@@ -1227,7 +1402,7 @@ impl Drop for RunningTransition<'_> {
 /// often the path of a file, or the same for every cell of a notebook. The workspace keys
 /// documents by path, so they would otherwise share the document of that file, and closing them
 /// would close it.
-fn document_path(url: &ls_types::Uri) -> PathBuf {
+pub(crate) fn document_path(url: &ls_types::Uri) -> PathBuf {
     if !url.scheme().as_str().eq_ignore_ascii_case("file") {
         return PathBuf::from(url.as_str());
     }
@@ -1247,6 +1422,30 @@ mod tests {
     use tower_lsp_server::ls_types::Uri;
 
     use super::document_path;
+
+    /// [`Session::send`] relies on tokio's bounded channel handing out its places in the order the
+    /// senders first asked for one, whatever order they are polled in afterwards.
+    #[tokio::test]
+    async fn the_channel_keeps_the_order_of_its_senders() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        sender.send(0).await.unwrap();
+        let mut sends: Vec<_> = (1..=8).map(|i| Some(Box::pin(sender.send(i)))).collect();
+        for send in sends.iter_mut().flatten() {
+            assert!(futures::poll!(send).is_pending());
+        }
+        let mut received = Vec::new();
+        while received.len() <= sends.len() {
+            received.push(receiver.recv().await.unwrap());
+            for send in sends.iter_mut().rev() {
+                if let Some(pending) = send
+                    && futures::poll!(pending).is_ready()
+                {
+                    *send = None;
+                }
+            }
+        }
+        assert_eq!(received, (0..=8).collect::<Vec<_>>());
+    }
 
     fn path(uri: &str) -> std::path::PathBuf {
         document_path(&Uri::from_str(uri).expect("a valid URI"))

@@ -30,7 +30,7 @@ pub(super) fn emit_drop_stmt(e: &mut EventEmitter, n: &DropStmt) {
         e.indent_start();
         match object_type {
             ObjectType::ObjectCast => {
-                emit_comma_separated_list(e, &n.objects, emit_drop_cast_object);
+                emit_comma_separated_list(e, &n.objects, emit_cast_object);
             }
             ObjectType::ObjectOpclass | ObjectType::ObjectOpfamily => {
                 // DROP OPERATOR CLASS/FAMILY uses: name USING access_method
@@ -41,18 +41,22 @@ pub(super) fn emit_drop_stmt(e: &mut EventEmitter, n: &DropStmt) {
                     }
                 });
             }
+            ObjectType::ObjectTransform => {
+                emit_comma_separated_list(e, &n.objects, emit_transform_object);
+            }
             ObjectType::ObjectRule | ObjectType::ObjectTrigger | ObjectType::ObjectPolicy => {
                 // DROP RULE/TRIGGER/POLICY uses: name ON table_name
                 emit_comma_separated_list(e, &n.objects, emit_drop_on_object);
             }
-            ObjectType::ObjectAggregate => {
-                // DROP AGGREGATE needs (*) for "any argument types"
+            ObjectType::ObjectAggregate | ObjectType::ObjectOperator => {
+                // DROP AGGREGATE needs (*) for "any argument types", DROP OPERATOR writes the
+                // operator as is
                 emit_comma_separated_list(e, &n.objects, |e, node| {
                     if let Some(pgls_query::NodeEnum::ObjectWithArgs(owa)) = node.node.as_ref() {
                         super::emit_object_with_args_as(
                             e,
                             owa,
-                            super::ObjectArguments::AggregateSignature,
+                            super::ObjectArguments::of(object_type),
                         );
                     } else {
                         emit_node(e, node);
@@ -87,36 +91,16 @@ fn emit_dot_separated_identifiers(e: &mut EventEmitter, items: &[pgls_query::pro
     });
 }
 
-fn emit_drop_cast_object(e: &mut EventEmitter, node: &pgls_query::protobuf::Node) {
-    if let Some(pgls_query::NodeEnum::List(list)) = node.node.as_ref()
-        && list.items.len() == 2
-    {
-        e.token(TokenKind::L_PAREN);
-        emit_node(e, &list.items[0]);
-        e.space();
-        e.token(TokenKind::AS_KW);
-        e.space();
-        emit_node(e, &list.items[1]);
-        e.token(TokenKind::R_PAREN);
-        return;
-    }
-
-    // Fallback for unexpected structure
-    emit_node(e, node);
-}
-
 /// Emit DROP RULE/TRIGGER/POLICY object.
 /// Format: name ON table_name
 /// The list is [table_name_parts..., object_name] - last item is the object name
 fn emit_drop_on_object(e: &mut EventEmitter, node: &pgls_query::protobuf::Node) {
     if let Some(pgls_query::NodeEnum::List(list)) = node.node.as_ref()
-        && list.items.len() >= 2
-    {
         // Last element is the object name (trigger/rule/policy)
         // All previous elements are the table name parts (schema, table, etc.)
-        let (table_parts, object_name_item) = list.items.split_at(list.items.len() - 1);
-        let object_name = &object_name_item[0];
-
+        && let [table_parts @ .., object_name] = list.items.as_slice()
+        && !table_parts.is_empty()
+    {
         // Emit object name first
         if let Some(pgls_query::NodeEnum::String(s)) = object_name.node.as_ref() {
             emit_identifier_maybe_quoted(e, &s.sval);

@@ -1,616 +1,105 @@
-// The tokenizer runs on the client's SQL on every change, so a panic on unexpected input takes
-// down the server for every connected editor.
-#![warn(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
-
+mod class;
 mod cursor;
+mod identifier;
+mod keyword;
+mod number;
+mod operator;
+mod psql;
+mod quoted;
 mod token;
-use cursor::{Cursor, EOF_CHAR};
+mod trivia;
+
+pub use class::CharClass;
+use cursor::Cursor;
+pub use identifier::NamePosition;
+pub use keyword::{Keyword, KeywordCategory};
+use quoted::Quote;
 pub use token::{Base, LiteralKind, NamedParamKind, Token, TokenKind};
-
-// via: https://github.com/postgres/postgres/blob/db0c96cc18aec417101e37e59fcc53d4bf647915/src/backend/parser/scan.l#L346
-// ident_start		[A-Za-z\200-\377_]
-const fn is_ident_start(c: char) -> bool {
-    matches!(c, 'a'..='z' | 'A'..='Z' | '_' | '\u{80}'..='\u{FF}')
-}
-
-// ident_cont		[A-Za-z\200-\377_0-9\$]
-const fn is_ident_cont(c: char) -> bool {
-    matches!(c, 'a'..='z' | 'A'..='Z' | '_' | '0'..='9' | '$' | '\u{80}'..='\u{FF}')
-}
-
-// whitespace
-// - https://github.com/postgres/postgres/blob/db0c96cc18aec417101e37e59fcc53d4bf647915/src/backend/parser/scansup.c#L107-L128
-// - https://github.com/postgres/postgres/blob/db0c96cc18aec417101e37e59fcc53d4bf647915/src/backend/parser/scan.l#L204-L229
-
-const fn is_space(c: char) -> bool {
-    matches!(
-        c, ' ' // space
-    )
-}
-
-const fn is_tab(c: char) -> bool {
-    matches!(
-        c, '\t' // tab
-    )
-}
-
-const fn is_line_ending(c: char) -> bool {
-    matches!(
-        c,
-        '\n' | '\r' // newline or carriage return
-    )
-}
-
-const fn is_vertical_tab(c: char) -> bool {
-    matches!(
-        c, '\u{000B}' // vertical tab
-    )
-}
-
-const fn is_form_feed(c: char) -> bool {
-    matches!(
-        c, '\u{000C}' // form feed
-    )
-}
 
 impl Cursor<'_> {
     // see: https://github.com/rust-lang/rust/blob/ba1d7f4a083e6402679105115ded645512a7aea8/compiler/rustc_lexer/src/lib.rs#L339
     pub(crate) fn advance_token(&mut self) -> Token {
+        let rest = self.as_str();
         let Some(first_char) = self.bump() else {
             return Token::new(TokenKind::Eof, 0);
         };
         let token_kind = match first_char {
-            // Slash, comment or block comment.
-            '/' => match self.first() {
-                '*' => self.block_comment(),
-                _ => TokenKind::Slash,
-            },
-            '-' => match self.first() {
-                '-' => self.line_comment(),
-                _ => TokenKind::Minus,
-            },
+            // Comments, before the operators that start with `/` or `-`.
+            '/' if self.first() == '*' => self.block_comment(),
+            '-' if self.first() == '-' => self.line_comment(),
 
-            c if is_space(c) => {
-                self.eat_while(is_space);
+            // Whitespace, a token per kind of character:
+            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L208-L210
+            ' ' => {
+                self.eat_while(|c| c == ' ');
                 TokenKind::Space
             }
-
-            c if is_tab(c) => {
-                self.eat_while(is_tab);
+            '\t' => {
+                self.eat_while(|c| c == '\t');
                 TokenKind::Tab
             }
-
-            c if is_line_ending(c) => self.line_ending_sequence(c),
-
-            c if is_vertical_tab(c) => {
-                self.eat_while(is_vertical_tab);
+            '\u{000B}' => {
+                self.eat_while(|c| c == '\u{000B}');
                 TokenKind::VerticalTab
             }
-
-            c if is_form_feed(c) => {
-                self.eat_while(is_form_feed);
+            '\u{000C}' => {
+                self.eat_while(|c| c == '\u{000C}');
                 TokenKind::FormFeed
             }
+            c if CharClass::Newline.contains(c) => self.line_ending_sequence(c),
 
-            // https://www.postgresql.org/docs/current/sql-syntax-lexical.html#SQL-SYNTAX-STRINGS-UESCAPE
-            'u' | 'U' => match self.first() {
-                '&' => {
-                    self.bump();
-                    self.prefixed_string(
-                        |terminated| LiteralKind::UnicodeEscStr { terminated },
-                        true,
-                    )
-                }
-                _ => self.ident_or_unknown_prefix(),
+            '\'' => self.quoted(Quote::Xq),
+            '"' => self.quoted(Quote::Xd),
+            c if CharClass::IdentStart.contains(c) => match Quote::prefixed(rest) {
+                Some(quote) => self.quoted(quote),
+                None => self.ident(),
             },
 
-            // escaped strings
-            'e' | 'E' => {
-                self.prefixed_string(|terminated| LiteralKind::EscStr { terminated }, false)
-            }
-
-            // bit string
-            'b' | 'B' => {
-                self.prefixed_string(|terminated| LiteralKind::BitStr { terminated }, false)
-            }
-
-            // hexadecimal byte string
-            'x' | 'X' => {
-                self.prefixed_string(|terminated| LiteralKind::ByteStr { terminated }, false)
-            }
-
-            // Identifier (this should be checked after other variant that can
-            // start as identifier).
-            c if is_ident_start(c) => self.ident(),
-
-            // Numeric literal.
-            // see: https://www.postgresql.org/docs/current/sql-syntax-lexical.html#SQL-SYNTAX-CONSTANTS-NUMERIC
-            c @ '0'..='9' => {
-                let literal_kind = self.number(c);
-                TokenKind::Literal { kind: literal_kind }
-            }
+            c @ '0'..='9' => TokenKind::Literal {
+                kind: self.number(c),
+            },
             '.' => match self.first() {
-                '0'..='9' => {
-                    let literal_kind = self.number('.');
-                    TokenKind::Literal { kind: literal_kind }
+                '0'..='9' => TokenKind::Literal {
+                    kind: self.fraction(),
+                },
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L339
+                // dot_dot			\.\.
+                '.' => {
+                    self.bump();
+                    TokenKind::DotDot
                 }
                 _ => TokenKind::Dot,
             },
-            '@' => {
-                if is_ident_start(self.first()) {
-                    // Named parameter with @ prefix.
-                    self.eat_while(is_ident_cont);
-                    TokenKind::NamedParam {
-                        kind: NamedParamKind::AtPrefix,
-                    }
-                } else {
-                    TokenKind::At
-                }
-            }
-            ':' => {
-                if self.first() == ':' {
+            ':' => match self.first() {
+                ':' => {
                     self.bump();
                     TokenKind::DoubleColon
-                } else {
-                    // Named parameters in psql with different substitution styles.
-                    //
-                    // https://www.postgresql.org/docs/current/app-psql.html#APP-PSQL-INTERPOLATION
-                    match self.first() {
-                        '\'' => {
-                            // Named parameter with colon prefix and single quotes.
-                            self.bump();
-                            let terminated = self.single_quoted_string();
-                            let kind = NamedParamKind::ColonString { terminated };
-                            TokenKind::NamedParam { kind }
-                        }
-                        '"' => {
-                            // Named parameter with colon prefix and double quotes.
-                            self.bump();
-                            let terminated = self.double_quoted_string();
-                            let kind = NamedParamKind::ColonIdentifier { terminated };
-                            TokenKind::NamedParam { kind }
-                        }
-                        c if is_ident_start(c) => {
-                            // Named parameter with colon prefix.
-                            self.eat_while(is_ident_cont);
-                            TokenKind::NamedParam {
-                                kind: NamedParamKind::ColonRaw,
-                            }
-                        }
-                        _ => TokenKind::Colon,
-                    }
                 }
-            }
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L340
+                // colon_equals	":="
+                '=' => {
+                    self.bump();
+                    TokenKind::ColonEquals
+                }
+                _ => self.psql_variable(),
+            },
+            '@' if self.at_identifier() => self.at_param(),
+            c if CharClass::OpChar.contains(c) => self.operator(c),
+            '$' => self.dollar(),
+            '\\' => self.backslash(),
+
             // One-symbol tokens.
             ';' => TokenKind::Semi,
-            '\\' => TokenKind::Backslash,
             ',' => TokenKind::Comma,
             '(' => TokenKind::OpenParen,
             ')' => TokenKind::CloseParen,
             '[' => TokenKind::OpenBracket,
             ']' => TokenKind::CloseBracket,
-            '#' => TokenKind::Pound,
-            '~' => TokenKind::Tilde,
-            '?' => TokenKind::Question,
-            '$' => {
-                // Dollar quoted strings
-                if is_ident_start(self.first()) || self.first() == '$' {
-                    // Get the start sequence of the dollar quote, i.e., 'foo' in $foo$hello$foo$
-                    // if ident does not continue and there is no terminating dollar
-                    // sign, we have a positional param `$name`
-                    let mut start = vec![];
-                    loop {
-                        match self.first() {
-                            '$' => {
-                                self.bump();
-                                break self.dollar_quoted_string(start);
-                            }
-                            c if is_ident_cont(c) => {
-                                self.bump();
-                                start.push(c);
-                            }
-                            _ => {
-                                break TokenKind::NamedParam {
-                                    kind: NamedParamKind::DollarRaw,
-                                };
-                            }
-                        }
-                    }
-                } else {
-                    // positional parameter, e.g. `$1`
-                    while self.first().is_ascii_digit() {
-                        self.bump();
-                    }
-                    TokenKind::PositionalParam
-                }
-            }
-            '`' => TokenKind::Backtick,
-            '=' => TokenKind::Eq,
-            '!' => TokenKind::Bang,
-            '<' => TokenKind::Lt,
-            '>' => TokenKind::Gt,
-            '&' => TokenKind::And,
-            '|' => TokenKind::Or,
-            '+' => TokenKind::Plus,
-            '*' => TokenKind::Star,
-            '^' => TokenKind::Caret,
-            '%' => TokenKind::Percent,
-
-            // String literal
-            '\'' => {
-                let terminated = self.single_quoted_string();
-                let kind = LiteralKind::Str { terminated };
-                TokenKind::Literal { kind }
-            }
-
-            // Quoted indentifiers
-            '"' => {
-                let terminated = self.double_quoted_string();
-                TokenKind::QuotedIdent { terminated }
-            }
             _ => TokenKind::Unknown,
         };
         let res = Token::new(token_kind, self.pos_within_token());
         self.reset_pos_within_token();
         res
-    }
-    pub(crate) fn ident(&mut self) -> TokenKind {
-        self.eat_while(is_ident_cont);
-        TokenKind::Ident
-    }
-
-    fn ident_or_unknown_prefix(&mut self) -> TokenKind {
-        // Start is already eaten, eat the rest of identifier.
-        self.eat_while(is_ident_cont);
-        // Known prefixes must have been handled earlier. So if
-        // we see a prefix here, it is definitely an unknown prefix.
-        match self.first() {
-            '#' | '"' | '\'' => TokenKind::UnknownPrefix,
-            _ => TokenKind::Ident,
-        }
-    }
-
-    // see: https://github.com/postgres/postgres/blob/db0c96cc18aec417101e37e59fcc53d4bf647915/src/backend/parser/scan.l#L227
-    // comment			("--"{non_newline}*)
-    pub(crate) fn line_comment(&mut self) -> TokenKind {
-        self.bump();
-
-        self.eat_while(|c| c != '\n');
-        TokenKind::LineComment
-    }
-
-    // see: https://github.com/postgres/postgres/blob/db0c96cc18aec417101e37e59fcc53d4bf647915/src/backend/parser/scan.l#L324-L344
-    pub(crate) fn block_comment(&mut self) -> TokenKind {
-        self.bump();
-
-        let mut depth = 1usize;
-        while let Some(c) = self.bump() {
-            match c {
-                '/' if self.first() == '*' => {
-                    self.bump();
-                    depth += 1;
-                }
-                '*' if self.first() == '/' => {
-                    self.bump();
-                    depth -= 1;
-                    if depth == 0 {
-                        // This block comment is closed, so for a construction like "/* */ */"
-                        // there will be a successfully parsed block comment "/* */"
-                        // and " */" will be processed separately.
-                        break;
-                    }
-                }
-                _ => (),
-            }
-        }
-
-        TokenKind::BlockComment {
-            terminated: depth == 0,
-        }
-    }
-
-    // invariant: we care about the number of consecutive newlines so we count them.
-    //
-    // Postgres considers a DOS-style \r\n sequence as two successive newlines, but we care about
-    // logical line breaks and consider \r\n as one logical line break
-    fn line_ending_sequence(&mut self, prev: char) -> TokenKind {
-        // already consumed first line ending character (\n or \r)
-        let mut line_breaks = 1;
-
-        // started with \r, check if it's part of \r\n
-        if prev == '\r' && self.first() == '\n' {
-            // consume the \n - \r\n still counts as 1 logical line break
-            self.bump();
-        }
-
-        // continue checking for more line endings
-        loop {
-            match self.first() {
-                '\r' if self.second() == '\n' => {
-                    self.bump(); // consume \r
-                    self.bump(); // consume \n
-                    line_breaks += 1;
-                }
-                '\n' => {
-                    self.bump();
-                    line_breaks += 1;
-                }
-                '\r' => {
-                    self.bump();
-                    line_breaks += 1;
-                }
-                _ => break,
-            }
-        }
-
-        TokenKind::LineEnding { count: line_breaks }
-    }
-
-    fn prefixed_string(
-        &mut self,
-        mk_kind: fn(bool) -> LiteralKind,
-        allows_double: bool,
-    ) -> TokenKind {
-        match self.first() {
-            '\'' => {
-                self.bump();
-                let terminated = self.single_quoted_string();
-                let kind = mk_kind(terminated);
-                TokenKind::Literal { kind }
-            }
-            '"' if allows_double => {
-                self.bump();
-                let terminated = self.double_quoted_string();
-                TokenKind::QuotedIdent { terminated }
-            }
-            _ => self.ident_or_unknown_prefix(),
-        }
-    }
-
-    fn number(&mut self, first_digit: char) -> LiteralKind {
-        let mut base = Base::Decimal;
-        if first_digit == '0' {
-            // Attempt to parse encoding base.
-            match self.first() {
-                // https://github.com/postgres/postgres/blob/db0c96cc18aec417101e37e59fcc53d4bf647915/src/backend/parser/scan.l#L403
-                'b' | 'B' => {
-                    base = Base::Binary;
-                    self.bump();
-                    if !self.eat_decimal_digits() {
-                        return LiteralKind::Int {
-                            base,
-                            empty_int: true,
-                        };
-                    }
-                }
-                // https://github.com/postgres/postgres/blob/db0c96cc18aec417101e37e59fcc53d4bf647915/src/backend/parser/scan.l#L402
-                'o' | 'O' => {
-                    base = Base::Octal;
-                    self.bump();
-                    if !self.eat_decimal_digits() {
-                        return LiteralKind::Int {
-                            base,
-                            empty_int: true,
-                        };
-                    }
-                }
-                // https://github.com/postgres/postgres/blob/db0c96cc18aec417101e37e59fcc53d4bf647915/src/backend/parser/scan.l#L401
-                'x' | 'X' => {
-                    base = Base::Hexadecimal;
-                    self.bump();
-                    if !self.eat_hexadecimal_digits() {
-                        return LiteralKind::Int {
-                            base,
-                            empty_int: true,
-                        };
-                    }
-                }
-                // Not a base prefix; consume additional digits.
-                '0'..='9' | '_' => {
-                    self.eat_decimal_digits();
-                }
-
-                // Also not a base prefix; nothing more to do here.
-                '.' | 'e' | 'E' => {}
-
-                // Just a 0.
-                _ => {
-                    return LiteralKind::Int {
-                        base,
-                        empty_int: false,
-                    };
-                }
-            }
-        } else {
-            // No base prefix, parse number in the usual way.
-            self.eat_decimal_digits();
-        };
-
-        match self.first() {
-            '.' => {
-                // might have stuff after the ., and if it does, it needs to start
-                // with a number
-                self.bump();
-                let mut empty_exponent = false;
-                if self.first().is_ascii_digit() {
-                    self.eat_decimal_digits();
-                    match self.first() {
-                        'e' | 'E' => {
-                            self.bump();
-                            empty_exponent = !self.eat_float_exponent();
-                        }
-                        _ => (),
-                    }
-                } else {
-                    match self.first() {
-                        'e' | 'E' => {
-                            self.bump();
-                            empty_exponent = !self.eat_float_exponent();
-                        }
-                        _ => (),
-                    }
-                }
-                LiteralKind::Float {
-                    base,
-                    empty_exponent,
-                }
-            }
-            'e' | 'E' => {
-                self.bump();
-                let empty_exponent = !self.eat_float_exponent();
-                LiteralKind::Float {
-                    base,
-                    empty_exponent,
-                }
-            }
-            _ => LiteralKind::Int {
-                base,
-                empty_int: false,
-            },
-        }
-    }
-
-    fn single_quoted_string(&mut self) -> bool {
-        // Parse until either quotes are terminated or error is detected.
-        loop {
-            match self.first() {
-                // Quotes might be terminated.
-                '\'' => {
-                    self.bump();
-
-                    match self.first() {
-                        // encountered an escaped quote ''
-                        '\'' => {
-                            self.bump();
-                        }
-                        // encountered terminating quote
-                        _ => return true,
-                    }
-                }
-                // End of file, stop parsing.
-                EOF_CHAR if self.is_eof() => break,
-                // Skip the character.
-                _ => {
-                    self.bump();
-                }
-            }
-        }
-        // String was not terminated.
-        false
-    }
-
-    /// Eats double-quoted string and returns true
-    /// if string is terminated.
-    fn double_quoted_string(&mut self) -> bool {
-        while let Some(c) = self.bump() {
-            match c {
-                '"' if self.first() == '"' => {
-                    // Bump again to skip escaped character.
-                    self.bump();
-                }
-                '"' => {
-                    return true;
-                }
-                _ => (),
-            }
-        }
-        // End of file reached.
-        false
-    }
-
-    // https://www.postgresql.org/docs/16/sql-syntax-lexical.html#SQL-SYNTAX-DOLLAR-QUOTING
-    fn dollar_quoted_string(&mut self, start: Vec<char>) -> TokenKind {
-        // we have a dollar quoted string deliminated with `$$`
-        let Some(&first) = start.first() else {
-            loop {
-                self.eat_while(|c| c != '$');
-                if self.is_eof() {
-                    return TokenKind::Literal {
-                        kind: LiteralKind::DollarQuotedString { terminated: false },
-                    };
-                }
-                // eat $
-                self.bump();
-                if self.first() == '$' {
-                    self.bump();
-                    return TokenKind::Literal {
-                        kind: LiteralKind::DollarQuotedString { terminated: true },
-                    };
-                }
-            }
-        };
-        loop {
-            self.eat_while(|c| c != first);
-            if self.is_eof() {
-                return TokenKind::Literal {
-                    kind: LiteralKind::DollarQuotedString { terminated: false },
-                };
-            }
-
-            // might be the start of our start/end sequence
-            let mut match_count = 0;
-            for start_char in &start {
-                if self.first() == *start_char {
-                    self.bump();
-                    match_count += 1;
-                } else {
-                    self.bump();
-                    break;
-                }
-            }
-
-            // closing '$'
-            let terminated = match_count == start.len();
-            if self.first() == '$' && terminated {
-                self.bump();
-                return TokenKind::Literal {
-                    kind: LiteralKind::DollarQuotedString { terminated },
-                };
-            }
-        }
-    }
-
-    fn eat_decimal_digits(&mut self) -> bool {
-        let mut has_digits = false;
-        loop {
-            match self.first() {
-                '_' => {
-                    self.bump();
-                }
-                '0'..='9' => {
-                    has_digits = true;
-                    self.bump();
-                }
-                _ => break,
-            }
-        }
-        has_digits
-    }
-
-    fn eat_hexadecimal_digits(&mut self) -> bool {
-        let mut has_digits = false;
-        loop {
-            match self.first() {
-                '_' => {
-                    self.bump();
-                }
-                '0'..='9' | 'a'..='f' | 'A'..='F' => {
-                    has_digits = true;
-                    self.bump();
-                }
-                _ => break,
-            }
-        }
-        has_digits
-    }
-
-    /// Eats the float exponent. Returns true if at least one digit was met,
-    /// and returns false otherwise.
-    fn eat_float_exponent(&mut self) -> bool {
-        if self.first() == '-' || self.first() == '+' {
-            self.bump();
-        }
-        self.eat_decimal_digits()
     }
 }
 
@@ -720,6 +209,87 @@ mod tests {
     }
 
     #[test]
+    fn named_param_colon_defined() {
+        let result = lex("select :{?flag}");
+        assert_debug_snapshot!(result, @r#"
+        [
+            "select" @ Ident,
+            " " @ Space,
+            ":{?flag}" @ NamedParam { kind: ColonDefined },
+        ]
+        "#);
+    }
+
+    #[test]
+    fn psql_variable_names_are_variable_characters() {
+        // psql reads a variable only when its name is variable characters, so the `:` of the
+        // others is a colon, and `$` ends the name.
+        let result = lex(":'a b' :\"\" :{?} :{x} :a$b :1");
+        assert_debug_snapshot!(result, @r#"
+        [
+            ":" @ Colon,
+            "'a b'" @ Literal { kind: Str { terminated: true } },
+            " " @ Space,
+            ":" @ Colon,
+            "\"\"" @ QuotedIdent { terminated: true },
+            " " @ Space,
+            ":" @ Colon,
+            "{" @ Unknown,
+            "?" @ Question,
+            "}" @ Unknown,
+            " " @ Space,
+            ":" @ Colon,
+            "{" @ Unknown,
+            "x" @ Ident,
+            "}" @ Unknown,
+            " " @ Space,
+            ":a" @ NamedParam { kind: ColonRaw },
+            "$b" @ NamedParam { kind: DollarRaw },
+            " " @ Space,
+            ":1" @ NamedParam { kind: ColonRaw },
+        ]
+        "#);
+    }
+
+    #[test]
+    fn meta_commands() {
+        let result = lex(concat!(
+            "\\set x 1\n",
+            "select :x \\gset\n",
+            "\\echo don't\n",
+            "\\echo 'a \\\\ b' \"c \\ d\" `e \\ f` \\\\ select 1;\n",
+            "\\if :c \\echo a\n",
+            "\\copy t from stdin \\\\ x\n",
+            "\\g | cat \\\\ x\n",
+            "\\endif",
+        ));
+        assert_debug_snapshot!(result);
+    }
+
+    #[test]
+    fn backslash_semicolon_and_colon_are_sql() {
+        let result = lex("select 1 \\; select 2\\: x");
+        assert_debug_snapshot!(result, @r#"
+        [
+            "select" @ Ident,
+            " " @ Space,
+            "1" @ Literal { kind: Int { base: Decimal, empty_int: false } },
+            " " @ Space,
+            "\\" @ Backslash,
+            ";" @ Semi,
+            " " @ Space,
+            "select" @ Ident,
+            " " @ Space,
+            "2" @ Literal { kind: Int { base: Decimal, empty_int: false } },
+            "\\" @ Backslash,
+            ":" @ Colon,
+            " " @ Space,
+            "x" @ Ident,
+        ]
+        "#);
+    }
+
+    #[test]
     fn lex_statement() {
         let result = lex("select 1;");
         assert_debug_snapshot!(result);
@@ -746,12 +316,93 @@ mod tests {
         assert_debug_snapshot!(result);
     }
 
+    /// A run of operator characters is one operator. It stops at a comment and before `@name`,
+    /// and puts back a trailing `+` or `-` unless it has a character no SQL operator has.
+    #[test]
+    fn operator_runs() {
+        assert_debug_snapshot!(lex("a<=b ~* 1=-1 ?- a+/*c*/b <->c=@p @@x a<--c"), @r#"
+        [
+            "a" @ Ident,
+            "<=" @ Operator,
+            "b" @ Ident,
+            " " @ Space,
+            "~*" @ Operator,
+            " " @ Space,
+            "1" @ Literal { kind: Int { base: Decimal, empty_int: false } },
+            "=" @ Eq,
+            "-" @ Minus,
+            "1" @ Literal { kind: Int { base: Decimal, empty_int: false } },
+            " " @ Space,
+            "?-" @ Operator,
+            " " @ Space,
+            "a" @ Ident,
+            "+" @ Plus,
+            "/*c*/" @ BlockComment { terminated: true },
+            "b" @ Ident,
+            " " @ Space,
+            "<->" @ Operator,
+            "c" @ Ident,
+            "=" @ Eq,
+            "@p" @ NamedParam { kind: AtPrefix },
+            " " @ Space,
+            "@" @ At,
+            "@x" @ NamedParam { kind: AtPrefix },
+            " " @ Space,
+            "a" @ Ident,
+            "<" @ Lt,
+            "--c" @ LineComment,
+        ]
+        "#);
+    }
+
+    #[test]
+    fn long_operator_runs_are_scanned_once() {
+        // A run of `+` and `-` is put back to its first character, so each is its own token.
+        // Scanning the whole run for every token took minutes. (A run of `-` is a comment.)
+        for run in ["+", "+-", "-+"] {
+            let input = run.repeat(20_000 / run.len());
+            let kinds: Vec<_> = tokenize(&input).map(|token| token.kind).collect();
+            let expected: Vec<_> = input
+                .chars()
+                .map(|c| {
+                    if c == '+' {
+                        TokenKind::Plus
+                    } else {
+                        TokenKind::Minus
+                    }
+                })
+                .collect();
+            assert!(kinds == expected, "{run}");
+        }
+    }
+
     #[test]
     fn line_comment() {
         let result = lex(r#"
 -- foooooooooooo bar buzz
 "#);
         assert_debug_snapshot!(result);
+    }
+
+    #[test]
+    fn line_comment_ends_at_a_lone_carriage_return() {
+        assert_debug_snapshot!(lex("select 1 -- c\rfrom t;\r\n-- d\r\n"), @r#"
+        [
+            "select" @ Ident,
+            " " @ Space,
+            "1" @ Literal { kind: Int { base: Decimal, empty_int: false } },
+            " " @ Space,
+            "-- c" @ LineComment,
+            "\r" @ LineEnding { count: 1 },
+            "from" @ Ident,
+            " " @ Space,
+            "t" @ Ident,
+            ";" @ Semi,
+            "\r\n" @ LineEnding { count: 1 },
+            "-- d" @ LineComment,
+            "\r\n" @ LineEnding { count: 1 },
+        ]
+        "#);
     }
 
     #[test]
@@ -797,6 +448,26 @@ $foo$hello$world$bar$
     }
 
     #[test]
+    fn dollar_quote_closes_only_at_full_tag() {
+        // `myfn$` and `$other$` don't close `$fn$`
+        assert_debug_snapshot!(lex("$fn$ select 1 /* myfn$ $other$ fn$ $f$ */ $fn$;"), @r#"
+        [
+            "$fn$ select 1 /* myfn$ $other$ fn$ $f$ */ $fn$" @ Literal { kind: DollarQuotedString { terminated: true } },
+            ";" @ Semi,
+        ]
+        "#);
+    }
+
+    #[test]
+    fn dollar_quote_unterminated_at_partial_tag() {
+        assert_debug_snapshot!(lex("$fn$ select 1 myfn$"), @r#"
+        [
+            "$fn$ select 1 myfn$" @ Literal { kind: DollarQuotedString { terminated: false } },
+        ]
+        "#);
+    }
+
+    #[test]
     fn numeric() {
         assert_debug_snapshot!(lex(r#"
 42
@@ -825,6 +496,34 @@ $foo$hello$world$bar$
 "#))
     }
 
+    /// Found by the `lexer_vs_scan` fuzz target.
+    #[test]
+    fn numeric_non_decimal_has_no_fraction() {
+        assert_debug_snapshot!(lex("SELECT 0b100000.a"), @r#"
+        [
+            "SELECT" @ Ident,
+            " " @ Space,
+            "0b100000" @ Literal { kind: Int { base: Binary, empty_int: false } },
+            "." @ Dot,
+            "a" @ Ident,
+        ]
+        "#);
+    }
+
+    /// Found by the `lexer_vs_scan` fuzz target.
+    #[test]
+    fn numeric_has_one_fraction() {
+        assert_debug_snapshot!(lex("-.5228787.(0"), @r#"
+        [
+            "-" @ Minus,
+            ".5228787" @ Literal { kind: Float { base: Decimal, empty_exponent: false } },
+            "." @ Dot,
+            "(" @ OpenParen,
+            "0" @ Literal { kind: Int { base: Decimal, empty_int: false } },
+        ]
+        "#);
+    }
+
     #[test]
     fn numeric_with_seperators() {
         assert_debug_snapshot!(lex(r#"
@@ -841,6 +540,11 @@ $foo$hello$world$bar$
         assert_debug_snapshot!(lex(r#"
 select public.users;
 "#))
+    }
+
+    #[test]
+    fn dot_dot() {
+        assert_debug_snapshot!(lex("deep... 1..10 ..5"))
     }
 
     #[test]
@@ -900,6 +604,64 @@ e'\x0\x11\xFF'
 e'\uAAAA \UFFFFFFFF'
 
 "#))
+    }
+
+    /// Found by the `lexer_vs_scan` fuzz target.
+    #[test]
+    fn string_with_escaped_quote() {
+        assert_debug_snapshot!(lex(r"trim(E'\'\\000'::bytea)"), @r#"
+        [
+            "trim" @ Ident,
+            "(" @ OpenParen,
+            "E'\\'\\\\000'" @ Literal { kind: EscStr { terminated: true } },
+            "::" @ DoubleColon,
+            "bytea" @ Ident,
+            ")" @ CloseParen,
+        ]
+        "#);
+    }
+
+    /// Found by the `lexer_vs_scan` fuzz target.
+    #[test]
+    fn unicode_prefix_needs_a_quote() {
+        assert_debug_snapshot!(lex("U&ER"), @r#"
+        [
+            "U" @ Ident,
+            "&" @ And,
+            "ER" @ Ident,
+        ]
+        "#);
+    }
+
+    /// Found by the `lexer_vs_scan` fuzz target.
+    #[test]
+    fn prefixed_string_after_param_prefix() {
+        assert_debug_snapshot!(lex(r":e'Infinity' @x'0080' $U&'\1100' :eb"), @r#"
+        [
+            ":" @ Colon,
+            "e'Infinity'" @ Literal { kind: EscStr { terminated: true } },
+            " " @ Space,
+            "@" @ At,
+            "x'0080'" @ Literal { kind: ByteStr { terminated: true } },
+            " " @ Space,
+            "$" @ PositionalParam,
+            "U&'\\1100'" @ Literal { kind: UnicodeEscStr { terminated: true } },
+            " " @ Space,
+            ":eb" @ NamedParam { kind: ColonRaw },
+        ]
+        "#);
+    }
+
+    /// Found by the `lexer_vs_scan` fuzz target.
+    #[test]
+    fn colon_string_continues_on_the_next_line() {
+        assert_debug_snapshot!(lex(":'line'\n' - next'\n\t' - third' 'x'"), @r#"
+        [
+            ":'line'\n' - next'\n\t' - third'" @ NamedParam { kind: ColonString },
+            " " @ Space,
+            "'x'" @ Literal { kind: Str { terminated: true } },
+        ]
+        "#);
     }
 
     #[test]

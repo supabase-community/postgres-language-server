@@ -6,9 +6,16 @@
 //! workload, e.g. `MEMORY_DOCUMENTS=20 MEMORY_GROUPS=1250` for 20 documents with 5,000
 //! statements each. Run it in a release build for numbers that match what users see.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
+)]
+
 mod common;
 
-use common::{MIB, count_native_allocations, current, mib, peak, reset_peak};
+use common::{MIB, count_native_allocations, current, mib, migration_file, peak, reset_peak};
 use pgls_analyse::RuleCategories;
 use pgls_configuration::{Merge, PartialConfiguration, database::PartialDatabaseConfiguration};
 use pgls_fs::PgLSPath;
@@ -16,8 +23,10 @@ use pgls_text_size::{TextRange, TextSize};
 use pgls_workspace::{
     Workspace,
     features::{
-        code_actions::CodeActionsParams, diagnostics::PullFileDiagnosticsParams,
-        inlay_hints::PullInlayHintsParams, on_hover::OnHoverParams,
+        code_actions::CodeActionsParams,
+        diagnostics::{DatabaseChecks, PullFileDiagnosticsParams},
+        inlay_hints::PullInlayHintsParams,
+        on_hover::OnHoverParams,
     },
     workspace::server::DOCUMENT_CACHE_ENTRIES_MAX,
     workspace::{
@@ -29,20 +38,6 @@ use sqlx::PgPool;
 
 fn env(name: &str, default: usize) -> usize {
     std::env::var(name).map_or(default, |value| value.parse().unwrap())
-}
-
-/// A migration-style file: per group a table, an index, a SQL function and a query.
-fn migration_file(document: usize, groups: usize) -> String {
-    let mut sql = String::new();
-    for i in 0..groups {
-        sql.push_str(&format!(
-            "create table t{document}_{i} (id bigint primary key, name text not null, status text, created_at timestamp default now());\n\
-             create index t{document}_{i}_name_idx on t{document}_{i} (name);\n\
-             create function f{document}_{i}(a int, b text) returns int language sql stable as $$ select count(*)::int from t{document}_{i} where id = a and name = b $$;\n\
-             select t.id, t.name, f{document}_{i}(1, 'x') from t{document}_{i} t where t.status = 'active' order by t.created_at;\n"
-        ));
-    }
-    sql
 }
 
 fn workspace(test_db: &PgPool) -> (Box<dyn Workspace>, ProjectKey) {
@@ -96,11 +91,13 @@ fn use_document(
             max_diagnostics: u32::MAX,
             only: vec![],
             skip: vec![],
+            database_checks: DatabaseChecks::Run,
         })
         .unwrap();
     let last = TextSize::try_from(content.rfind("select t.id").unwrap()).unwrap();
     workspace
         .on_hover(OnHoverParams {
+            generation: None,
             project_key,
             path: path.clone(),
             position: last + TextSize::from(9),
@@ -110,6 +107,7 @@ fn use_document(
     let start = TextSize::try_from(content.len().saturating_sub(4_000)).unwrap();
     workspace
         .pull_inlay_hints(PullInlayHintsParams {
+            generation: None,
             project_key,
             path: path.clone(),
             range: TextRange::new(start, len),
@@ -117,6 +115,7 @@ fn use_document(
         .unwrap();
     workspace
         .pull_code_actions(CodeActionsParams {
+            generation: None,
             project_key,
             path: path.clone(),
             cursor_position: last + TextSize::from(9),
@@ -208,6 +207,7 @@ async fn open_documents_stay_within_the_budget(test_db: PgPool) {
                 max_diagnostics: u32::MAX,
                 only: vec![],
                 skip: vec![],
+                database_checks: DatabaseChecks::Run,
             })
             .unwrap();
         workspace

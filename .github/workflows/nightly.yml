@@ -1,0 +1,402 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  # A change to this file runs it, with the fuzz targets only replaying their inputs.
+  pull_request:
+    paths:
+      - ".github/workflows/nightly.yml"
+
+env:
+  RUST_BACKTRACE: 1
+
+jobs:
+  # Fetches the corpus test's sources (crates/pgls_cli/tests/corpus.toml) for the fuzz jobs' seeds,
+  # and keeps them in the Actions cache until a pin moves. Building the test takes a while, so it
+  # runs only when the cache misses.
+  corpus-sources:
+    name: Corpus Sources
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - id: cache
+        uses: actions/cache@v5
+        with:
+          path: target/tmp/corpus
+          key: corpus-sources-${{ hashFiles('crates/pgls_cli/tests/corpus.toml') }}
+      - name: Install toolchain
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: moonrepo/setup-rust@v1
+        with:
+          cache-base: main
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Setup tree-sitter
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.25.9
+      - name: Fetch the sources
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo test -p pgls_cli --test corpus -- --ignored --exact corpus_sources
+
+  # Runs the fuzzers' oracles on the variants of the Postgres regression statements that put a
+  # statement keyword, a name that needs quotes or one around the 63-byte limit in each name
+  # position, and a template directive or a parameter at each token boundary
+  # (crates/pgls_cli/tests/grammar_positions.rs). The pull requests check a sample of it.
+  grammar-positions:
+    name: Grammar Positions
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install toolchain
+        uses: moonrepo/setup-rust@v1
+        with:
+          cache: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-grammar-positions
+      - name: Setup tree-sitter
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.25.9
+      - name: Sweep
+        run: cargo test -p pgls_cli --release --test grammar_positions -- --ignored --exact grammar_positions
+
+  # Checks every text of up to 6 characters of a small alphabet against Postgres' scanner
+  # (crates/pgls_lexer/tests/exhaustive.rs), and that formatting every statement of up to 6 or 7
+  # pieces with named parameters or template directives keeps its program
+  # (crates/pgls_workspace/tests/exhaustive.rs). The pull requests check shorter ones.
+  exhaustive:
+    name: Exhaustive
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install toolchain
+        uses: moonrepo/setup-rust@v1
+        with:
+          cache: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-exhaustive
+      - name: Setup tree-sitter
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.25.9
+      - name: Check
+        run: cargo test --release -p pgls_lexer -p pgls_workspace --test exhaustive -- --ignored
+
+  # Runs the checks that the lexer, the splitter, the formatter, formatting a file and an edit take
+  # linear time (crates/pgls_postgres_regress/tests/scaling.rs,
+  # crates/pgls_workspace/tests/time_scaling.rs) on inputs calibrated to 30 times the time the pull
+  # requests use. A quadratic part much cheaper than the work per statement, like a substring search
+  # of the file per line, only shows on these. They are optimized: unoptimized, the slow work per
+  # statement hides such a part at any affordable size.
+  scaling:
+    name: Scaling
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install toolchain
+        uses: moonrepo/setup-rust@v1
+        with:
+          cache: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-scaling
+      - name: Setup tree-sitter
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.25.9
+      - name: Build
+        run: cargo test --release -p pgls_postgres_regress -p pgls_workspace --test scaling --test time_scaling --no-run
+      # One test at a time, so that they don't slow each other down.
+      - name: Check
+        run: cargo test --release -p pgls_postgres_regress -p pgls_workspace --test scaling --test time_scaling -- --nocapture --test-threads 1
+        env:
+          SCALING_CALIBRATION_FACTOR: 30
+
+  # Runs the LSP simulation (crates/pgls_lsp/tests/simulation.rs) for 10 minutes of random editor
+  # sessions through the real transport on every core, where the pull requests run 64 sessions.
+  # It is built unoptimized like the tests, which keeps the server's work slow enough for the
+  # shell's concurrent work to interleave; the lsp_sessions fuzz target runs the same sessions
+  # optimized. The orders of the session's own events are explored by the scheduler's tests.
+  simulation:
+    name: LSP Simulation
+    if: github.event_name != 'pull_request'
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install toolchain
+        uses: moonrepo/setup-rust@v1
+        with:
+          cache: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-simulation
+      - name: Setup tree-sitter
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.25.9
+      - name: Build
+        run: cargo test -p pgls_lsp --test simulation --no-run
+      # One simulation per core, each with its own random sessions; the job fails if one does.
+      - name: Simulate
+        run: |
+          for i in $(seq "$(nproc)"); do
+            cargo test -p pgls_lsp --test simulation -- --exact simulated_sessions > "simulation-$i.log" 2>&1 &
+          done
+          status=0
+          for job in $(jobs -p); do wait "$job" || status=1; done
+          cat simulation-*.log
+          exit "$status"
+        env:
+          PROPTEST_CASES: 20000
+          SIMULATION_SECONDS: 600
+
+  # Walks fresh seeds of the seeded simulation with faults (crates/pgls_lsp/src/testing/scheduler/
+  # faults.rs) on every core, where the pull requests run the 16 seeds of the test. Each night
+  # starts at another range, so that the seeds of a failure name it; a seed alone reproduces it
+  # with PGLS_FAULT_SEEDS. Then the two exhaustive explorations that the tests skip, in release:
+  # the LSP explorer's (8.7M states, about a minute) and the workspace core's.
+  seeded-simulation:
+    name: Seeded Simulation
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Free Disk Space
+        uses: ./.github/actions/free-disk-space
+      - name: Install toolchain
+        uses: moonrepo/setup-rust@v1
+        with:
+          cache-base: main
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Setup tree-sitter
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.25.9
+      - name: Build
+        run: cargo test --release -p pgls_lsp -p pgls_workspace --lib --no-run
+      # 2,000 seeds a core, about 0.3 s each.
+      - name: Walk
+        run: |
+          seeds=2000
+          start=$(( GITHUB_RUN_NUMBER * 100000 ))
+          for i in $(seq 0 $(( $(nproc) - 1 ))); do
+            from=$(( start + i * seeds ))
+            PGLS_FAULT_SEEDS="$from..$(( from + seeds ))" cargo test --release -p pgls_lsp --lib -- --exact testing::scheduler::faults::tests::seeded_walks_with_faults > "walk-$i.log" 2>&1 &
+          done
+          status=0
+          for job in $(jobs -p); do wait "$job" || status=1; done
+          grep -h -E "seed [0-9]+ failed|panicked" walk-*.log || true
+          exit $status
+      - name: Explore
+        run: |
+          cargo test --release -p pgls_lsp --lib -- --ignored --exact testing::scheduler::tests::every_order_of_a_session_with_a_request_and_a_configuration_change --nocapture
+          cargo test --release -p pgls_workspace --lib -- --ignored --exact workspace::server::explore::tests::every_order_of_requests_while_the_schema_and_settings_change --nocapture
+
+  # Checks that the splitter splits a document after one or two edits as it splits the new text
+  # (crates/pgls_lsp/tests/split_edited.rs): every first edit of every document of three of the
+  # LSP simulation's statements, with a sampled second edit, then random longer documents, on every
+  # core with a new seed each night. The pull requests check two documents.
+  split-edited:
+    name: Split Edited
+    if: github.event_name != 'pull_request'
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install toolchain
+        uses: moonrepo/setup-rust@v1
+        with:
+          cache: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-split-edited
+      - name: Setup tree-sitter
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.25.9
+      - name: Build
+        run: cargo test --release -p pgls_lsp --test split_edited --no-run
+      - name: Search
+        run: cargo test --release -p pgls_lsp --test split_edited -- --ignored --exact two_edits --nocapture
+        env:
+          SPLIT_SEARCH_SEED: ${{ github.run_id }}
+          SPLIT_SEARCH_DOCUMENTS: 6859
+
+  # Calls every operator and function of `pg_catalog` with each kind of argument and compares the
+  # findings and the inferred types with what Postgres describes
+  # (crates/pgls_resolve/src/differential_tests.rs), on every supported major. The pull requests
+  # call every 25th.
+  generated-calls:
+    name: Generated Calls (Postgres ${{ matrix.postgres }})
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [15, 16, 17, 18]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install toolchain
+        uses: moonrepo/setup-rust@v1
+        with:
+          cache: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-generated-calls
+          commit: ${{ matrix.postgres == 15 }}
+      - name: Setup Postgres
+        uses: ./.github/actions/setup-postgres
+        with:
+          postgres-version: ${{ matrix.postgres }}
+      - name: Setup tree-sitter
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.25.9
+      - name: Build
+        run: cargo test -p pgls_resolve --lib --no-run
+      - name: Check
+        run: cargo test -p pgls_resolve --lib -- --ignored --exact differential_tests::all_generated_calls_agree_with_postgres --nocapture
+
+  # Runs each target of fuzz/ for its seconds with debug assertions, seeded from the regression SQL
+  # and the corpus sources, and with AddressSanitizer in libpg_query and the tree-sitter grammar
+  # (fuzz/asan-cc). The corpus a run finds is kept in the Actions cache for the next one; a crash
+  # fails the job and is uploaded as an artifact. On a pull request, it only replays the seeds and the
+  # cached corpus (-runs=0), so it fails on a known input but leaves new finds to the nightly run.
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    needs: corpus-sources
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 60
+    # AddressSanitizer keeps the stack of every allocation and free, 30 frames by default, and
+    # never frees one. The formatter's recursion makes most of them unique, so formatter_roundtrip
+    # grew past libFuzzer's 2 GB limit: 1.6 GB after replaying the seeds, 2.4 GB after 840 s, with
+    # 0.5 GB of heap. With 8 frames it stays at 0.7 GB, and a report still shows where in the C code
+    # the memory was allocated and freed; rerunning the crash locally shows the whole stack.
+    env:
+      ASAN_OPTIONS: malloc_context_size=8
+    strategy:
+      fail-fast: false
+      # 40 minutes in all. lexer_vs_scan and lsp_messages found nothing in 24 local rounds, so most
+      # of their time goes to the targets that find bugs, the most to the slowest,
+      # formatter_roundtrip. The grammar-positions job checks the positions where
+      # splitter_vs_parser and formatter_roundtrip found most of their bugs. lsp_steps walks the
+      # session's steps against a workspace with simulated databases, faults and time, the
+      # state machine that lsp_sessions reaches only through the transport, its runtime and the
+      # real clock. Side by side on a loaded 8-core machine, one process each, lsp_steps ran
+      # about 2 inputs a second of up to 3,000 choices each, lsp_sessions 1 of at most 60
+      # actions, and lsp_messages 21. So most of lsp_sessions' time went to lsp_steps:
+      # lsp_sessions keeps what only the transport reaches (ordering on the wire, cancellation,
+      # the blocking pool), and lsp_messages the parameters.
+      matrix:
+        include:
+          - { target: splitter_vs_parser, seconds: 600 }
+          - { target: formatter_roundtrip, seconds: 840 }
+          - { target: lexer_vs_scan, seconds: 120 }
+          - { target: lsp_messages, seconds: 180, cmin: -use_counters=0 -max_len=4096 -timeout=30 }
+          - { target: lsp_sessions, seconds: 240, cmin: -use_counters=0 -len_control=0 -max_len=4096 -timeout=30 }
+          - { target: lsp_steps, seconds: 420, cmin: -max_len=1024 -timeout=30 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install toolchain
+        uses: moonrepo/setup-rust@v1
+        with:
+          cache: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-fuzz-${{ matrix.target }}
+          path: fuzz/target
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Setup tree-sitter
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.25.9
+      - name: Setup Just
+        uses: extractions/setup-just@v3
+      - uses: actions/cache@v5
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Restore the corpus sources
+        uses: actions/cache/restore@v5
+        with:
+          path: target/tmp/corpus
+          key: corpus-sources-${{ hashFiles('crates/pgls_cli/tests/corpus.toml') }}
+      - name: Fuzz
+        run: just fuzz ${{ matrix.target }} ${{ github.event_name == 'pull_request' && '0 -runs=0' || matrix.seconds }}
+        env:
+          CC: ${{ github.workspace }}/fuzz/asan-cc
+          RUSTFLAGS: -Clinker=clang -Clink-arg=-fsanitize=address
+      # The edges lsp_sessions reaches depend on timing too, so its corpus would keep growing, and
+      # with it the replay at the start of every run. Keeping the fewest inputs that cover the
+      # edges bounds it: from 640 inputs after two runs to 337, in 48 s. lsp_messages' corpus grows
+      # by about 2,000 inputs a run, 3 ms of its replay each; without hit counts, cmin keeps 1,710 of
+      # 5,156 with the same edges, in 43 s. matrix.cmin has the target's libFuzzer flags.
+      - name: Minimize the corpus
+        if: github.event_name != 'pull_request' && matrix.cmin
+        run: |
+          cargo fuzz cmin --fuzz-dir fuzz -s none -a --target "$(rustc -vV | sed -n 's/^host: //p')" ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} -- ${{ matrix.cmin }}
+        env:
+          CC: ${{ github.workspace }}/fuzz/asan-cc
+          RUSTFLAGS: -Clinker=clang -Clink-arg=-fsanitize=address
+      - name: Upload the crash
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}

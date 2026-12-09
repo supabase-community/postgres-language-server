@@ -18,6 +18,7 @@ pub mod plpgsql_check;
 pub mod rules;
 pub mod semantic_tokens;
 pub mod splinter;
+pub mod templating;
 pub mod typecheck;
 pub mod utils;
 pub mod vcs;
@@ -53,7 +54,7 @@ use pglinter::{
     PartialPglinterConfiguration, PglinterConfiguration, partial_pglinter_configuration,
 };
 use pgls_configuration_macros::{Merge, Partial};
-use pgls_env::PGLS_WEBSITE;
+use pgls_env::{PGLS_WEBSITE, VERSION};
 use plpgsql_check::{
     PartialPlPgSqlCheckConfiguration, PlPgSqlCheckConfiguration,
     partial_pl_pg_sql_check_configuration,
@@ -70,12 +71,13 @@ use serde::{Deserialize, Serialize};
 use splinter::{
     PartialSplinterConfiguration, SplinterConfiguration, partial_splinter_configuration,
 };
+use templating::{
+    PartialTemplatingConfiguration, TemplatingConfiguration, partial_templating_configuration,
+};
 pub use typecheck::{
     PartialTypecheckConfiguration, TypecheckConfiguration, partial_typecheck_configuration,
 };
 use vcs::VcsClientKind;
-
-pub use pgls_env::VERSION;
 
 /// The configuration that is contained inside the configuration file.
 #[derive(Clone, Debug, Default, Deserialize, Eq, Partial, PartialEq, Serialize)]
@@ -110,6 +112,13 @@ pub struct Configuration {
     )]
     pub migrations: MigrationsConfiguration,
 
+    /// The configuration of SQL files that are format strings of a host language
+    #[partial(
+        type,
+        bpaf(external(partial_templating_configuration), optional, hide_usage)
+    )]
+    pub templating: TemplatingConfiguration,
+
     /// The configuration for the linter
     #[partial(type, bpaf(external(partial_linter_configuration), optional))]
     pub linter: LinterConfiguration,
@@ -130,7 +139,7 @@ pub struct Configuration {
     #[partial(type, bpaf(external(partial_typecheck_configuration), optional))]
     pub typecheck: TypecheckConfiguration,
 
-    /// The configuration for type checking
+    /// The configuration for plpgsql_check
     #[partial(type, bpaf(external(partial_pl_pg_sql_check_configuration), optional))]
     pub plpgsql_check: PlPgSqlCheckConfiguration,
 
@@ -175,6 +184,7 @@ impl PartialConfiguration {
                 ..Default::default()
             }),
             migrations: None,
+            templating: None,
             vcs: Some(PartialVcsConfiguration {
                 enabled: Some(false),
                 client_kind: Some(VcsClientKind::Git),
@@ -266,8 +276,9 @@ pub enum ConfigurationPathHint {
     None,
 
     /// Very similar to [ConfigurationPathHint::None]. However, the path provided by this variant
-    /// will be used as **working directory**, which means that all globs defined in the configuration
-    /// will use **this path** as base path.
+    /// will be used as **working directory**: the configuration file is searched from it upwards,
+    /// and the globs of the user configuration use **this path** as base path. The globs of a
+    /// configuration file use its folder.
     FromWorkspace(PathBuf),
 
     /// The configuration path provided by the LSP, not having a configuration file is not an error.

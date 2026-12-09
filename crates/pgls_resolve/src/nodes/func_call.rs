@@ -1,12 +1,13 @@
+use pgls_query::{NameParts, QualifiedName};
 use pgls_query::{
     NodeEnum,
     protobuf::{CoercionForm, FuncCall},
 };
-use pgls_query_ext::utils::{QualifiedName, qualified_name, string_values};
 
 use super::{Resolver, resolve_list, resolve_node, resolve_opt};
 use crate::{
     FindingKind,
+    expr::infer_expr,
     lookups::record_function,
     scope::{find_column_type, find_item},
 };
@@ -33,7 +34,7 @@ pub(super) fn resolve_func_call(r: &mut Resolver, n: &FuncCall) {
         return;
     }
 
-    let Some(QualifiedName { schema, name, .. }) = qualified_name(&n.funcname) else {
+    let Some(QualifiedName { schema, name, .. }) = QualifiedName::of(&n.funcname) else {
         r.depends_on_file();
         return;
     };
@@ -96,31 +97,42 @@ fn may_be_type_coercion(r: &Resolver, schema: Option<&str>, name: &str, n: &Func
     )
 }
 
-/// Postgres reads `name(row)` as a field access if `row` is a whole row or a composite value:
-/// `name(t)` is the same as `t.name`, and `name(t.col)` as `(t.col).name` ([`ParseComplexProjection`], from [`ParseFuncOrColumn`]).
+/// Postgres reads `name(row)` as a field access if `row` is a whole row or any other composite
+/// value: `name(t)` is the same as `t.name`, `name(t.col)` as `(t.col).name`, and
+/// `name(coalesce(t))` as `(coalesce(t)).name` ([`ParseComplexProjection`], from
+/// [`ParseFuncOrColumn`]).
 ///
 /// [`ParseComplexProjection`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c#L1967
-/// [`ParseFuncOrColumn`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c#L90
-fn may_be_field_access(r: &Resolver, n: &FuncCall) -> bool {
+/// [`ParseFuncOrColumn`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c#L223
+fn may_be_field_access(r: &mut Resolver, n: &FuncCall) -> bool {
     let [argument] = n.args.as_slice() else {
         return false;
     };
     match argument.node.as_ref() {
-        Some(NodeEnum::ColumnRef(column)) => match string_values(&column.fields).as_deref() {
+        Some(NodeEnum::ColumnRef(column)) => match NameParts::of(&column.fields)
+            .as_ref()
+            .map(NameParts::as_slice)
+        {
             // A whole row, a function parameter, or a column that may be composite.
             Some([name]) => {
-                find_item(&r.levels, name).is_some()
+                find_item(r.levels(), name).is_some()
                     || r.function_param(name).is_some()
-                    || may_be_composite(r, find_column_type(&r.levels, name))
+                    || may_be_composite(r, find_column_type(r.levels(), name))
             }
             Some([table, name]) => may_be_composite(
                 r,
-                find_item(&r.levels, table).and_then(|item| item.type_of(name).flatten()),
+                find_item(r.levels(), table).and_then(|item| item.type_of(name).flatten()),
             ),
             _ => true,
         },
         Some(NodeEnum::ParamRef(_) | NodeEnum::RowExpr(_) | NodeEnum::AIndirection(_)) => true,
-        _ => false,
+        // Any other expression, unless it is known to be a scalar. Its findings are reported
+        // with the arguments.
+        Some(argument) => {
+            let ty = r.without_findings(|r| infer_expr(r, argument));
+            may_be_composite(r, ty)
+        }
+        None => false,
     }
 }
 

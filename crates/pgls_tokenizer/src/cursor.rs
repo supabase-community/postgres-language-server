@@ -8,6 +8,7 @@ use std::str::Chars;
 /// - <https://github.com/rust-lang/rust/blob/d1b7355d3d7b4ead564dbecb1d240fcc74fff21b/compiler/rustc_lexer/src/cursor.rs>
 /// - <https://github.com/astral-sh/ruff/blob/d1079680bb29f6b797b5df15327195300f635f3c/crates/ruff_python_parser/src/lexer/cursor.rs>
 ///
+#[derive(Clone)]
 pub(crate) struct Cursor<'a> {
     /// Iterator over chars. Slightly faster than a &str.
     chars: Chars<'a>,
@@ -46,6 +47,11 @@ impl<'a> Cursor<'a> {
         self.chars.as_str().is_empty()
     }
 
+    /// Returns the input that is not consumed yet.
+    pub(crate) fn as_str(&self) -> &'a str {
+        self.chars.as_str()
+    }
+
     /// Returns amount of already consumed symbols.
     pub(crate) fn pos_within_token(&self) -> u32 {
         (self.len_remaining - self.chars.as_str().len()) as u32
@@ -60,6 +66,20 @@ impl<'a> Cursor<'a> {
     pub(crate) fn bump(&mut self) -> Option<char> {
         let c = self.chars.next()?;
         Some(c)
+    }
+
+    /// Moves past the next `len` bytes, which end at a character boundary.
+    pub(crate) fn bump_bytes(&mut self, len: usize) {
+        let rest = self.chars.as_str();
+        debug_assert!(rest.is_char_boundary(len), "{len} in {rest:?}");
+        self.chars = rest.get(len..).unwrap_or_default().chars();
+    }
+
+    /// Returns the text eaten since `start`, an earlier [`Cursor::as_str`].
+    pub(crate) fn eaten_since(&self, start: &'a str) -> &'a str {
+        start
+            .get(..start.len() - self.as_str().len())
+            .unwrap_or_default()
     }
 
     /// Eats symbols while predicate returns true or until the end of file is reached.

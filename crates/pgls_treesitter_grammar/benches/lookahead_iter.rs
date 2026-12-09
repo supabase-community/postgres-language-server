@@ -1,3 +1,10 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "a benchmark stops at a setup error; clippy exempts tests, but not benches"
+)]
+
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use tree_sitter::Language;
 
@@ -16,7 +23,7 @@ pub fn criterion_benchmark(c: &mut Criterion) {
                     .expect("Invalid Parse State");
 
                 // contains about 106 nodes for ParseState 32
-                let it: Vec<&'static str> = lh_iterator.iter_names().collect();
+                let it: Vec<&str> = lh_iterator.iter_names().collect();
 
                 black_box(it);
             });

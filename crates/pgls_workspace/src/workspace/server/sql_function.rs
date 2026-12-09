@@ -1,10 +1,10 @@
-use pgls_query_ext::utils::{find_option_value, find_option_value_mut};
+use pgls_query_ext::function_body::Language;
 
 /// Puts the formatted body into `CREATE FUNCTION ... AS '<body>'` for a `LANGUAGE sql` function.
 ///
 /// A reformatted body goes on lines of its own between the quotes. A body that formatting leaves
 /// alone keeps the layout it was written with. Returns true when the body was replaced.
-pub fn set_formatted_sql_fn_body(ast: &mut pgls_query::NodeEnum, formatted: &str) -> bool {
+pub(super) fn set_formatted_sql_fn_body(ast: &mut pgls_query::NodeEnum, formatted: &str) -> bool {
     let Some(body) = sql_fn_body_mut(ast) else {
         return false;
     };
@@ -22,11 +22,13 @@ fn sql_fn_body_mut(ast: &mut pgls_query::NodeEnum) -> Option<&mut String> {
         return None;
     };
 
-    if find_option_value(create_fn, "language") != Some("sql") {
+    // The statements of a `BEGIN ATOMIC` or `RETURN` body are in the tree, not in a string. The
+    // parser accepts an `AS` string next to such a body, which only execution rejects.
+    if Language::of(create_fn) != Some(Language::Sql) || create_fn.sql_body.is_some() {
         return None;
     }
 
-    find_option_value_mut(create_fn, "as")
+    create_fn.option_value_mut("as")
 }
 
 #[cfg(test)]
@@ -49,7 +51,7 @@ mod tests {
             _ => panic!("Expected CreateFunctionStmt"),
         };
 
-        let body = find_option_value(create_fn, "as");
+        let body = create_fn.option_value("as");
         assert_eq!(body, Some("\nselect $1 + $2;\n"));
     }
 

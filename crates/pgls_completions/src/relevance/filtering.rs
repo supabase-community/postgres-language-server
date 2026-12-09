@@ -1,7 +1,7 @@
 use pgls_catalog::ProcKind;
 use pgls_treesitter::{
     context::{TreesitterContext, WrappingClause, WrappingNode},
-    goto_node_at_position, previous_sibling_completed,
+    goto_node_at_position, goto_previous_leaf, previous_sibling_completed,
 };
 use std::ops::Range;
 
@@ -19,7 +19,7 @@ fn parse_with_replaced_keyword(
     text: &str,
     keyword: &str,
     range: Range<usize>,
-) -> Tree {
+) -> Option<Tree> {
     let start_byte = range.start;
     let start_position = point_at(text, start_byte);
     let old_end_byte = range.end;
@@ -41,9 +41,6 @@ fn parse_with_replaced_keyword(
     });
 
     let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
-        .unwrap();
 
     let replaced_sql = format!(
         "{}{}{}",
@@ -52,7 +49,11 @@ fn parse_with_replaced_keyword(
         &text[old_end_byte..]
     );
 
-    let tree = parser.parse(replaced_sql, Some(shared_tree)).unwrap();
+    // No tree means a cancelled parse; the edit is undone either way.
+    let tree = parser
+        .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
+        .ok()
+        .and_then(|()| parser.parse(replaced_sql, Some(shared_tree)));
 
     // undo edit so shared_tree can be reused
     shared_tree.edit(&InputEdit {
@@ -67,9 +68,9 @@ fn parse_with_replaced_keyword(
     tree
 }
 
-/// The row and the byte column of `byte` in `text`.
+/// The row and the byte column of `byte` in `text`. Rows end at `\n` only, as in tree-sitter.
 fn point_at(text: &str, byte: usize) -> Point {
-    let before = &text.as_bytes()[..byte];
+    let before = text.as_bytes().get(..byte).unwrap_or_default();
     let line_start = before
         .iter()
         .rposition(|b| *b == b'\n')
@@ -93,7 +94,11 @@ impl<'a> From<CompletionRelevanceData<'a>> for CompletionFilter<'a> {
 }
 
 impl CompletionFilter<'_> {
-    pub fn is_relevant(&self, ctx: &TreesitterContext, shared_tree: &mut Tree) -> Option<()> {
+    pub(crate) fn is_relevant(
+        &self,
+        ctx: &TreesitterContext,
+        shared_tree: &mut Tree,
+    ) -> Option<()> {
         if let CompletionRelevanceData::Keyword(kw) = self.data {
             self.check_keyword_requires_prefix(ctx, kw)?;
             self.valid_keyword(ctx, shared_tree)?;
@@ -106,7 +111,9 @@ impl CompletionFilter<'_> {
                 .or_else(|| self.check_clause(ctx))?;
 
             self.check_invocation(ctx)?;
+            self.check_call_target(ctx)?;
             self.check_mentioned_schema_or_alias(ctx)?;
+            self.check_column_in_scope(ctx)?;
             self.check_merge_visibility(ctx)?;
 
             Some(())
@@ -166,6 +173,31 @@ impl CompletionFilter<'_> {
             return None;
         }
 
+        // The column aliases of a FROM item, `a` in `from f() as v(a)`, are new names too.
+        if ctx.history_ends_with(&["relation", "list", "column", "column_identifier"]) {
+            return None;
+        }
+
+        // A type name, as in `x::i` or `create table t (a i`, is neither a column nor a function.
+        if ctx.node_under_cursor_is_within_field(&["custom_type"])
+            && matches!(
+                self.data,
+                CompletionRelevanceData::Column(_)
+                    | CompletionRelevanceData::Function(_)
+                    | CompletionRelevanceData::Parameter { .. }
+            )
+        {
+            return None;
+        }
+
+        // A column that can't be qualified, like the target of `SET col = ...`, is a name and
+        // not a value.
+        if current_node_kind == "column_identifier"
+            && matches!(self.data, CompletionRelevanceData::Parameter { .. })
+        {
+            return None;
+        }
+
         // No autocompletions if there are two identifiers without a separator.
         if ctx.node_under_cursor.prev_sibling().is_some_and(|p| {
             (p.kind() == "any_identifier" || p.kind() == "object_reference")
@@ -197,7 +229,7 @@ impl CompletionFilter<'_> {
             "policy_identifier" => matches!(self.data, CompletionRelevanceData::Policy(_)),
 
             "any_identifier" => match self.data {
-                CompletionRelevanceData::Column(_) => {
+                CompletionRelevanceData::Column(_) | CompletionRelevanceData::Parameter { .. } => {
                     let matches_field = ctx.node_under_cursor_is_within_field(&[
                         "object_reference_1of1",
                         "object_reference_2of2",
@@ -354,8 +386,6 @@ impl CompletionFilter<'_> {
                             // only autocomplete left side of binary expression
                             WrappingClause::Where => {
                                 ctx.before_cursor_matches_kind(&["keyword_and", "keyword_where"])
-                                    || (ctx.before_cursor_matches_kind(&["field_qualifier"])
-                                        && ctx.history_ends_with(&["field", "any_identifier"]))
                             }
 
                             WrappingClause::CheckOrUsingClause => {
@@ -369,9 +399,34 @@ impl CompletionFilter<'_> {
                         }
                     }
 
+                    // A value, wherever a column is one, and on both sides of a condition.
+                    CompletionRelevanceData::Parameter { .. } => match clause {
+                        WrappingClause::Select
+                        | WrappingClause::Update
+                        | WrappingClause::Delete
+                        | WrappingClause::Returning
+                        | WrappingClause::MergeWhen
+                        | WrappingClause::Where => true,
+
+                        WrappingClause::Merge => !is_merge_relation(ctx),
+
+                        WrappingClause::Join { on_node: Some(on) } => {
+                            ctx.node_under_cursor.start_byte() >= on.end_byte()
+                        }
+
+                        _ => false,
+                    },
+
                     CompletionRelevanceData::Function(f) => match clause {
-                        WrappingClause::From
-                        | WrappingClause::Select
+                        // DELETE takes a table, not a function.
+                        WrappingClause::From => !ctx.history_ends_with(&[
+                            "delete_statement",
+                            "from",
+                            "table_reference",
+                            "any_identifier",
+                        ]),
+
+                        WrappingClause::Select
                         | WrappingClause::Returning
                         | WrappingClause::MergeWhen
                         | WrappingClause::Where
@@ -473,6 +528,42 @@ impl CompletionFilter<'_> {
             .and_then(|is_ok| if is_ok { Some(()) } else { None })
     }
 
+    /// Once the statement names its relations, an unqualified column can only come from one of
+    /// them, so the columns of every other table aren't offered: `select * from orders where st|`
+    /// offers `status`, not the `stattarget` of `pg_attribute`. Before the statement names one,
+    /// as in `select |`, every column is. A relation of an outer query counts, for correlated
+    /// subqueries. A field of a composite value, as in `(new).|`, is qualified by the value and
+    /// left to the other checks.
+    fn check_column_in_scope(&self, ctx: &TreesitterContext) -> Option<()> {
+        let CompletionRelevanceData::Column(column) = self.data else {
+            return Some(());
+        };
+        let scoped_clause = matches!(
+            ctx.wrapping_clause_type,
+            Some(
+                WrappingClause::Select
+                    | WrappingClause::Where
+                    | WrappingClause::Join { .. }
+                    | WrappingClause::Update
+                    | WrappingClause::Delete
+                    | WrappingClause::Returning
+            )
+        );
+        if !scoped_clause
+            || ctx.has_any_qualifier()
+            || ctx.before_cursor_matches_kind(&["."])
+            || !ctx.has_any_mentioned_relations()
+        {
+            return Some(());
+        }
+
+        let mentioned_in = |schema: Option<String>| {
+            ctx.get_mentioned_relations(&schema)
+                .is_some_and(|relations| relations.contains(&column.table_name))
+        };
+        (mentioned_in(None) || mentioned_in(Some(column.schema_name.clone()))).then_some(())
+    }
+
     /// A `WHEN` clause of MERGE sees only the target, only the source, or both.
     fn check_merge_visibility(&self, ctx: &TreesitterContext) -> Option<()> {
         let hidden = match self.data {
@@ -487,13 +578,30 @@ impl CompletionFilter<'_> {
         (!hidden).then_some(())
     }
 
+    /// `CALL` takes a procedure, and its arguments take functions: Postgres rejects `CALL` of a
+    /// function and a procedure in an expression.
+    fn check_call_target(&self, ctx: &TreesitterContext) -> Option<()> {
+        let CompletionRelevanceData::Function(f) = self.data else {
+            return Some(());
+        };
+
+        if ctx.wrapping_clause_type != Some(WrappingClause::Call) {
+            return Some(());
+        }
+
+        let is_target = !ctx.node_under_cursor_is_within_field(&["parameter"]);
+        (is_target == matches!(f.kind, ProcKind::Procedure)).then_some(())
+    }
+
     fn check_invocation(&self, ctx: &TreesitterContext) -> Option<()> {
         if !ctx.is_invocation {
             return Some(());
         }
 
         match self.data {
-            CompletionRelevanceData::Table(_) | CompletionRelevanceData::Column(_) => return None,
+            CompletionRelevanceData::Table(_)
+            | CompletionRelevanceData::Column(_)
+            | CompletionRelevanceData::Parameter { .. } => return None,
             _ => {}
         }
 
@@ -518,6 +626,11 @@ impl CompletionFilter<'_> {
                     && ctx
                         .head_qualifier_sanitized()
                         .is_none_or(|schema| col.schema_name == schema.as_str())
+            }
+
+            // `fn.param`, qualified with the name of the function.
+            CompletionRelevanceData::Parameter { function, .. } => {
+                function.function_name == tail_qualifier && ctx.head_qualifier_sanitized().is_none()
             }
 
             // we should never allow schema suggestions if there already was one.
@@ -548,15 +661,26 @@ impl CompletionFilter<'_> {
             return Some(());
         }
 
+        // After `WHEN [NOT] MATCHED [BY SOURCE | TARGET]` of MERGE, only `AND` and `THEN`
+        // continue the clause.
+        if goto_previous_leaf(ctx.node_under_cursor).is_some_and(|leaf| {
+            matches!(
+                leaf.kind(),
+                "keyword_matched" | "keyword_source" | "keyword_target"
+            ) && leaf
+                .parent()
+                .is_some_and(|clause| clause.kind() == "when_clause")
+        }) {
+            return Some(());
+        }
+
         let content = &ctx.text[word_at_cursor(ctx)];
         if content.is_empty() || crate::sanitization::is_sanitized_token(content) {
             return None;
         }
 
-        if !kw
-            .name
-            .starts_with(content.chars().next().unwrap().to_ascii_lowercase())
-        {
+        let first = content.chars().next()?;
+        if !kw.name.starts_with(first.to_ascii_lowercase()) {
             return None;
         }
 
@@ -594,7 +718,7 @@ impl CompletionFilter<'_> {
 
         let word = word_at_cursor(ctx);
         let start_byte = word.start;
-        let tree = parse_with_replaced_keyword(shared_tree, ctx.text, keyword.name, word);
+        let tree = parse_with_replaced_keyword(shared_tree, ctx.text, keyword.name, word)?;
 
         if tree.root_node().has_error() {
             return None;
@@ -647,7 +771,7 @@ impl CompletionFilter<'_> {
                 return None;
             }
 
-            let old_unfinished_parent = clause_to_investigate.unwrap();
+            let old_unfinished_parent = clause_to_investigate?;
 
             let mut new_parent = investigated_node.parent();
 
@@ -782,5 +906,80 @@ mod tests {
             QueryWithCursorPosition::cursor_marker()
         );
         assert_no_complete_results(query.as_str(), None, &pool).await;
+    }
+
+    /// Spots where Postgres rejects what was offered there, from the completion harness.
+    #[pgls_test_utils::db_test]
+    async fn no_items_that_postgres_rejects(pool: PgPool) {
+        let setup = r#"
+            create table users (id int, name text);
+            create function user_count() returns bigint language sql as 'select 1';
+        "#;
+        pool.execute(setup).await.unwrap();
+        let cursor = QueryWithCursorPosition::cursor_marker();
+
+        // The column aliases of a FROM item are new names.
+        for query in [
+            format!("select * from (values (1)) v({cursor}"),
+            format!("select * from users as u(i{cursor}"),
+            format!("select * from user_count() as c(a, {cursor}"),
+        ] {
+            assert_no_complete_results(&query, None, &pool).await;
+        }
+
+        // A type name is neither a column nor a function.
+        for query in [
+            format!("select id::u{cursor} from users"),
+            format!("create table t (a u{cursor}"),
+        ] {
+            assert_complete_results(
+                &query,
+                vec![
+                    CompletionAssertion::KindNotExists(crate::CompletionItemKind::Column),
+                    CompletionAssertion::KindNotExists(crate::CompletionItemKind::Function),
+                ],
+                None,
+                &pool,
+            )
+            .await;
+        }
+
+        // DELETE takes a table.
+        assert_complete_results(
+            &format!("delete from u{cursor}"),
+            vec![
+                CompletionAssertion::LabelAndKind("users".into(), crate::CompletionItemKind::Table),
+                CompletionAssertion::KindNotExists(crate::CompletionItemKind::Function),
+            ],
+            None,
+            &pool,
+        )
+        .await;
+
+        // Postgres has no `CREATE EXTERNAL TABLE`.
+        assert_complete_results(
+            &format!("create t{cursor}"),
+            vec![CompletionAssertion::LabelNotExists("external".into())],
+            None,
+            &pool,
+        )
+        .await;
+
+        // ALTER TABLE adds a column only after ADD.
+        for query in [
+            format!("alter table users detach p{cursor}"),
+            format!("alter table users disable tri{cursor}"),
+        ] {
+            assert_complete_results(
+                &query,
+                vec![
+                    CompletionAssertion::KindNotExists(crate::CompletionItemKind::Column),
+                    CompletionAssertion::KindNotExists(crate::CompletionItemKind::Function),
+                ],
+                None,
+                &pool,
+            )
+            .await;
+        }
     }
 }

@@ -3,7 +3,7 @@ use pgls_workspace::WorkspaceError;
 use std::fmt::{Display, Formatter};
 
 #[derive(Debug)]
-pub enum LspError {
+pub(crate) enum LspError {
     WorkspaceError(WorkspaceError),
     Anyhow(anyhow::Error),
     Error(pgls_diagnostics::Error),
@@ -38,5 +38,18 @@ impl Display for LspError {
             }
             LspError::Error(err) => err.description(f),
         }
+    }
+}
+
+impl LspError {
+    /// Whether the workspace refused a read because the document's text is no longer the one of
+    /// the generation the read named.
+    pub(crate) fn is_document_changed(&self) -> bool {
+        let error = match self {
+            LspError::WorkspaceError(error) => Some(error),
+            LspError::Anyhow(error) => error.downcast_ref::<WorkspaceError>(),
+            LspError::Error(_) => None,
+        };
+        matches!(error, Some(WorkspaceError::DocumentChanged(_)))
     }
 }

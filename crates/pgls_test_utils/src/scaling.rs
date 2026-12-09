@@ -1,0 +1,171 @@
+//! Checks that work takes time linear in the size of its input.
+//!
+//! The work runs with `n` repeats of its input and with `SCALE * n`, where `n` is the smallest
+//! power of two at which the fastest of `TIMED_RUNS` runs takes the calibrated minimum. With
+//! linear time, the larger input takes `SCALE` times as long, with quadratic `SCALE²`. The check
+//! allows `RATIO_MAX`, three times the linear ratio, and takes the fastest of `TIMED_RUNS` runs,
+//! so a noisy CI machine doesn't fail it, while a quadratic loop does. The work is timed with
+//! [`CpuTime`], since a busy machine preempts the larger input more often.
+//!
+//! A quadratic part much cheaper than the work per repeat only shows on far larger inputs than
+//! the pull requests can afford, so the nightly run multiplies the calibrated minimum by
+//! `SCALING_CALIBRATION_FACTOR`.
+
+use std::time::Duration;
+
+/// How many times larger the second input is.
+const SCALE: usize = 8;
+
+/// The most the second input may take, as a multiple of the first.
+const RATIO_MAX: f64 = 3.0 * SCALE as f64;
+
+/// How long a run of the first input takes at least by default, so that the timer and the noise
+/// don't dominate.
+const CALIBRATED_TIME_MIN: Duration = Duration::from_millis(3);
+
+/// The variable that multiplies the calibrated minimum, e.g. for a nightly run on larger inputs.
+const CALIBRATION_FACTOR_VAR: &str = "SCALING_CALIBRATION_FACTOR";
+
+/// The factor without the variable.
+const CALIBRATION_FACTOR_DEFAULT: u32 = 1;
+
+/// The most repeats the calibration tries, which bounds the size of the input: `SCALE` times it
+/// is 32 MiB of a unit of one byte. Below it, even such cheap work reaches the default 3 ms in
+/// debug; with 65536, a long string literal for the formatter stopped at 0.8 ms, where a runner
+/// that preempts the larger input fails the check.
+const REPEATS_MAX: usize = 1 << 22;
+
+/// How many runs of each input are timed; the fastest counts.
+const TIMED_RUNS: usize = 3;
+
+/// Work that grows with a number of repeats, timed by `run`.
+pub struct LinearTime<F> {
+    name: String,
+    /// Runs the work once on the input of the given number of repeats, and returns how long the
+    /// work took by [`CpuTime`], without building the input or anything else the work needs.
+    run: F,
+    calibrated_time_min: Duration,
+}
+
+impl<F: FnMut(usize) -> Duration> LinearTime<F> {
+    pub fn new(name: impl Into<String>, run: F) -> Self {
+        Self {
+            name: name.into(),
+            run,
+            calibrated_time_min: CALIBRATED_TIME_MIN,
+        }
+    }
+
+    /// Calibrates `n` to at least `time` instead of the default 3 ms, for work with a large
+    /// overhead per run that would hide a quadratic part at a small input.
+    pub fn calibrated_to(mut self, time: Duration) -> Self {
+        self.calibrated_time_min = time;
+        self
+    }
+
+    /// Asserts that the work takes at most `RATIO_MAX` times as long on `SCALE` times the
+    /// repeats.
+    pub fn assert(mut self) {
+        let calibrated_time_min = self.calibrated_time_min * Self::calibration_factor();
+        // The fastest of the timed runs calibrates: a single slow run would stop at an input so
+        // small that the overhead and the noise dominate.
+        let mut repeats = 1;
+        let mut small = self.fastest(repeats);
+        while repeats < REPEATS_MAX && small < calibrated_time_min {
+            repeats *= 2;
+            small = self.fastest(repeats);
+        }
+        if small < calibrated_time_min {
+            println!(
+                "{}: the calibration stops at {REPEATS_MAX} repeats, {small:?} instead of \
+                 {calibrated_time_min:?}",
+                self.name
+            );
+        }
+        let large = self.fastest(repeats * SCALE);
+        let ratio = large.as_secs_f64() / small.as_secs_f64().max(f64::EPSILON);
+        println!(
+            "{}: {repeats} → {} repeats, {ratio:.1}× ({small:?} → {large:?})",
+            self.name,
+            repeats * SCALE
+        );
+        assert!(
+            ratio <= RATIO_MAX,
+            "{}: {SCALE} times the input ({repeats} repeats) takes {ratio:.1} times as long \
+             ({small:?} → {large:?}), at most {RATIO_MAX} is linear",
+            self.name
+        );
+    }
+
+    /// `CALIBRATION_FACTOR_VAR`, or `CALIBRATION_FACTOR_DEFAULT` without it.
+    fn calibration_factor() -> u32 {
+        match std::env::var(CALIBRATION_FACTOR_VAR) {
+            Ok(factor) => factor
+                .parse()
+                .unwrap_or_else(|_| panic!("{CALIBRATION_FACTOR_VAR} is not an integer: {factor}")),
+            Err(_) => CALIBRATION_FACTOR_DEFAULT,
+        }
+    }
+
+    /// The fastest of `TIMED_RUNS` runs with `repeats`.
+    fn fastest(&mut self, repeats: usize) -> Duration {
+        (0..TIMED_RUNS)
+            .map(|_| (self.run)(repeats))
+            .min()
+            .unwrap_or_default()
+    }
+}
+
+/// The CPU time of the current thread, which doesn't count the time the thread waits for a core.
+/// On a runner with more threads than cores, a run of the larger input waits for one more often
+/// than a run of the smaller, so the wall clock failed `LinearTime` on linear work, while a
+/// quadratic loop takes CPU time as well. Windows counts the time of a thread in ticks of about
+/// 15 ms, so it times with the wall clock.
+#[derive(Clone, Copy, Debug)]
+pub struct CpuTime {
+    #[cfg(unix)]
+    start: Duration,
+    #[cfg(not(unix))]
+    start: std::time::Instant,
+}
+
+#[cfg(unix)]
+impl CpuTime {
+    pub fn now() -> Self {
+        Self {
+            start: Self::thread_time(),
+        }
+    }
+
+    pub fn elapsed(self) -> Duration {
+        Self::thread_time().saturating_sub(self.start)
+    }
+
+    /// `CLOCK_THREAD_CPUTIME_ID`.
+    fn thread_time() -> Duration {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `time` is a valid `timespec` for the call to write to.
+        let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+        assert_eq!(result, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID) failed");
+        Duration::new(
+            u64::try_from(time.tv_sec).unwrap_or_default(),
+            u32::try_from(time.tv_nsec).unwrap_or_default(),
+        )
+    }
+}
+
+#[cfg(not(unix))]
+impl CpuTime {
+    pub fn now() -> Self {
+        Self {
+            start: std::time::Instant::now(),
+        }
+    }
+
+    pub fn elapsed(self) -> Duration {
+        self.start.elapsed()
+    }
+}

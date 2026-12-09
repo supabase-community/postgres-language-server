@@ -17,7 +17,7 @@ use pgls_walk::{
 
 use super::{
     WorkspaceServer,
-    document::{AnalyserDiagnosticsMapper, Document, DocumentStatement},
+    document::{Document, DocumentStatement, StatementWalkInput},
     document_cache::{CacheKey, MigrationContext, ResolvedStatement, WalkCache},
 };
 use crate::settings::Settings;
@@ -62,7 +62,7 @@ impl WorkspaceServer {
         EditorRequest {
             path,
             settings,
-            key: self.cache_key(project_key, Some(&snapshot)),
+            key: self.cache_key(project_key, doc, Some(&snapshot)),
             snapshot,
             context: MigrationContext::new(&sections, doc.statement_ranges()),
             sections,
@@ -71,6 +71,15 @@ impl WorkspaceServer {
 
     /// The indexed database snapshot, built once per snapshot.
     pub(super) fn catalog_base(&self, snapshot: &Arc<Snapshot>) -> Arc<CatalogBase> {
+        #[cfg(all(feature = "db", feature = "testing"))]
+        if let Some(base) = self
+            .database
+            .simulated
+            .as_ref()
+            .and_then(|simulated| simulated.catalog_base(snapshot))
+        {
+            return base;
+        }
         let mut cached = self.catalog_base.lock();
         if let Some(base) = cached.as_ref().filter(|base| base.is_built_from(snapshot)) {
             return Arc::clone(base);
@@ -123,13 +132,15 @@ impl WorkspaceServer {
         let mut stmts = Vec::new();
         let mut unparsable = Vec::new();
         let walk_start = from.as_ref().map_or(TextSize::from(0), |from| from.at());
-        for (i, (stmt, _, skipped)) in doc
-            .iter_from(AnalyserDiagnosticsMapper, walk_start)
-            .enumerate()
-        {
+        for (i, stmt) in doc.statements_from(walk_start).enumerate() {
             if (i + 1).is_multiple_of(STOP_CHECK_INTERVAL) && should_stop() {
                 return None;
             }
+            let StatementWalkInput {
+                analysable: stmt,
+                unparsable: skipped,
+                ..
+            } = doc.walk_input(stmt);
             let Some(stmt_start) = stmt
                 .as_ref()
                 .map(|stmt| stmt.range.start())
@@ -268,34 +279,51 @@ impl WorkspaceServer {
     /// The database snapshot as `stmt` sees it: with the objects that the statements before it
     /// create, change, or drop. The statements of a function body also see the function.
     ///
-    /// Cost: a lookup if it was the last one built for the document. Otherwise a walk to the
-    /// statement, see [`Self::walk`], and building the snapshot, which is linear in the objects
-    /// that the file changed.
+    /// Cost: see [`Self::catalog_before`].
     pub(super) fn snapshot_before(
         &self,
         request: &EditorRequest,
         doc: &Document,
         stmt: &DocumentStatement,
     ) -> Arc<Snapshot> {
+        self.catalog_before(request, doc, stmt).0
+    }
+
+    /// The database snapshot as `stmt` sees it, see [`Self::snapshot_before`], and the catalog
+    /// it is built from. No catalog if the request is outdated or cancelled; its result is
+    /// discarded.
+    ///
+    /// Cost: a lookup if it was the last one built for the document. Otherwise a walk to the
+    /// statement, see [`Self::walk`], and building the snapshot, which is linear in the objects
+    /// that the file changed.
+    pub(super) fn catalog_before(
+        &self,
+        request: &EditorRequest,
+        doc: &Document,
+        stmt: &DocumentStatement,
+    ) -> (Arc<Snapshot>, Option<Arc<Catalog>>) {
         let ranges = doc.statement_ranges();
         let top = ranges
-            .get(ranges.partition_point(|range| range.end() <= stmt.range.start()))
-            .map_or(stmt.range.start(), |range| range.start());
-        let in_body = stmt.id.is_child();
-        if let Some(snapshot) = request.with_walk(doc, |walk| walk.snapshot(top, in_body)) {
-            return snapshot;
+            .get(ranges.partition_point(|range| range.end() <= stmt.range().start()))
+            .map_or(stmt.range().start(), |range| range.start());
+        let in_body = stmt.is_embedded();
+        if let Some((snapshot, catalog)) =
+            request.with_walk(doc, |walk| walk.snapshot(top, in_body))
+        {
+            return (snapshot, Some(catalog));
         }
-        // An outdated or cancelled request gets the database snapshot. Its result is discarded.
-        let Some((catalog, _)) = self.walk(request, doc, top, stmt.range.start(), |_, _| {}) else {
-            return Arc::clone(&request.snapshot);
+        let Some((catalog, _)) = self.walk(request, doc, top, stmt.range().start(), |_, _| {})
+        else {
+            return (Arc::clone(&request.snapshot), None);
         };
         let snapshot = catalog
             .snapshot()
             .unwrap_or_else(|| Arc::clone(&request.snapshot));
+        let catalog = Arc::new(catalog);
         request.with_walk(doc, |walk| {
-            walk.record_snapshot(top, in_body, Arc::clone(&snapshot))
+            walk.record_snapshot(top, in_body, Arc::clone(&snapshot), Arc::clone(&catalog))
         });
-        snapshot
+        (snapshot, Some(catalog))
     }
 
     /// For hover on `stmt`: the references whose span contains `position`, and the database
@@ -307,11 +335,11 @@ impl WorkspaceServer {
         stmt: &DocumentStatement,
         position: TextSize,
     ) -> (Vec<Reference>, Arc<Snapshot>) {
-        let resolved = self.resolved_statements(request, doc, stmt.range);
+        let resolved = self.resolved_statements(request, doc, stmt.range());
         let Some(resolved) = resolved
             .iter()
             .flat_map(|statements| statements.iter())
-            .find(|resolved| resolved.stmt.range == stmt.range)
+            .find(|resolved| resolved.stmt.range == stmt.range())
         else {
             // A statement that doesn't parse, or that has identifier parameters.
             return (Vec::new(), self.snapshot_before(request, doc, stmt));

@@ -1,0 +1,75 @@
+DROP FUNCTION "+"(int), s."<"(), "+".f(text);
+
+DROP PROCEDURE "+"(int);
+
+DROP ROUTINE "+"(int);
+
+DROP AGGREGATE "+"(*), "-"(int);
+
+DROP OPERATOR + (int, int), "+".- (NONE, int);
+
+COMMENT ON FUNCTION "+"(int) IS 'x';
+
+COMMENT ON PROCEDURE "+"(int) IS 'x';
+
+COMMENT ON ROUTINE "+"(int) IS 'x';
+
+COMMENT ON AGGREGATE "+"(*) IS 'x';
+
+COMMENT ON OPERATOR "+".+ (int, int) IS 'x';
+
+SECURITY LABEL ON FUNCTION "+"(int) IS 'x';
+
+SECURITY LABEL ON AGGREGATE "+"(*) IS 'x';
+
+ALTER FUNCTION "+"(int) IMMUTABLE;
+
+ALTER PROCEDURE "+"(int) SECURITY DEFINER;
+
+ALTER ROUTINE "+"(int) STABLE;
+
+ALTER FUNCTION "+"(int) RENAME TO f;
+
+ALTER AGGREGATE "+"(*) RENAME TO a;
+
+ALTER FUNCTION "+"(int) OWNER TO r;
+
+ALTER AGGREGATE "+"(*) OWNER TO r;
+
+ALTER OPERATOR "+".+ (int, int) OWNER TO r;
+
+ALTER FUNCTION "+"(int) SET SCHEMA s;
+
+ALTER AGGREGATE "+"(*) SET SCHEMA s;
+
+ALTER OPERATOR "+".+ (int, int) SET SCHEMA s;
+
+ALTER OPERATOR "+".+ (int, int) SET (restrict = eqsel);
+
+ALTER FUNCTION "+"(int) DEPENDS ON EXTENSION e;
+
+ALTER PROCEDURE "+"(int) NO DEPENDS ON EXTENSION e;
+
+GRANT EXECUTE ON FUNCTION "+"(int), "-"() TO r;
+
+REVOKE EXECUTE ON PROCEDURE "+"(int) FROM r;
+
+GRANT EXECUTE ON ROUTINE "+"(int) TO r;
+
+ALTER EXTENSION e ADD FUNCTION "+"(int);
+
+ALTER EXTENSION e DROP PROCEDURE "+"(int);
+
+ALTER EXTENSION e ADD ROUTINE "+"(int);
+
+ALTER EXTENSION e ADD AGGREGATE "+"(*);
+
+ALTER EXTENSION e DROP OPERATOR "+".+ (int, int);
+
+CREATE CAST (int AS t) WITH FUNCTION "+"(int);
+
+CREATE TRANSFORM FOR int LANGUAGE l (FROM SQL WITH FUNCTION "+"(internal), TO SQL WITH FUNCTION "-"(internal));
+
+CREATE OPERATOR CLASS oc FOR TYPE int USING btree AS OPERATOR 1 "+".<, FUNCTION 1 "+"(int, int);
+
+ALTER OPERATOR FAMILY of USING btree ADD OPERATOR 1 "+".< (int, int), FUNCTION 1 (int, int) "+"(int, int);

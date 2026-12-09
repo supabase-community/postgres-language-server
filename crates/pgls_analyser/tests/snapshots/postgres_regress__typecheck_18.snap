@@ -2,7 +2,7 @@
 source: crates/pgls_analyser/tests/postgres_regress.rs
 expression: "report(&version, &analysed, &rejected, &artefacts, &known_false_positives)"
 ---
-REL_18_6: 49577 statements and 421 in SQL function bodies, 1898 findings on statements Postgres rejected
+REL_18_6: 49882 statements and 423 in SQL function bodies, 1903 findings on statements Postgres rejected
 
 ambiguousColumn 42702: 6
 ambiguousColumn 42712: 2
@@ -21,16 +21,16 @@ invalidMerge 42P01: 2
 missingFromClauseEntry 42P01: 13
 operatorTypeMismatch 42725: 1
 operatorTypeMismatch 42883: 12
-unknownColumn 42703: 40
+unknownColumn 42703: 41
 unknownColumn 42P01: 2
 unknownFunction 42704: 4
 unknownFunction 42883: 99
-unknownFunction 42P01: 19
+unknownFunction 42P01: 15
 unknownRelation 0A000: 2
 unknownRelation 25006: 1
 unknownRelation 25P01: 3
 unknownRelation 42501: 1
-unknownRelation 42P01: 1554
+unknownRelation 42P01: 1562
 unknownType 42704: 88
 unknownType 42P01: 2
 
@@ -176,15 +176,12 @@ aggregates.sql:1072:1 42P01 unknownRelation
 aggregates.sql:1084:1 42P01 unknownRelation
 aggregates.sql:1097:1 42P01 unknownFunction
 aggregates.sql:1097:1 42P01 unknownRelation
-aggregates.sql:1098:1 42P01 unknownFunction
 aggregates.sql:1098:1 42P01 unknownRelation
 aggregates.sql:1100:1 42P01 unknownFunction
 aggregates.sql:1100:1 42P01 unknownRelation
 aggregates.sql:1101:1 42P01 unknownFunction
 aggregates.sql:1101:1 42P01 unknownRelation
-aggregates.sql:1102:1 42P01 unknownFunction
 aggregates.sql:1102:1 42P01 unknownRelation
-aggregates.sql:1103:1 42P01 unknownFunction
 aggregates.sql:1103:1 42P01 unknownRelation
 aggregates.sql:1314:1 42P01 unknownRelation
 aggregates.sql:1456:1 42P01 unknownRelation
@@ -272,6 +269,9 @@ create_index_spgist.sql:19:1 42P01 unknownRelation
 create_table.sql:59:1 42P01 unknownRelation
 create_table.sql:60:1 42P01 unknownRelation
 create_table.sql:537:1 42701 banDuplicateColumnAssignments
+create_view.sql:29:1 42P01 unknownRelation
+create_view.sql:34:1 42P01 unknownRelation
+create_view.sql:39:1 42P01 unknownRelation
 delete.sql:16:1 42P01 missingFromClauseEntry
 encoding.sql:257:1 42703 unknownColumn
 equivclass.sql:259:1 42P01 unknownRelation
@@ -1030,6 +1030,10 @@ merge.sql:527:1 42P01 missingFromClauseEntry
 merge.sql:873:1 42P01 ambiguousColumn
 merge.sql:944:1 42P01 invalidMerge
 merge.sql:945:1 42P01 invalidMerge
+misc.sql:26:1 42P01 unknownRelation
+misc.sql:29:1 42P01 unknownRelation
+misc.sql:48:1 42P01 unknownRelation
+misc.sql:52:1 42P01 unknownRelation
 misc_functions.sql:77:1 42883 unknownFunction
 misc_functions.sql:78:1 42883 unknownFunction
 multirangetypes.sql:8:1 42704 unknownType
@@ -1081,7 +1085,6 @@ multirangetypes.sql:58:1 42704 unknownType
 multirangetypes.sql:59:1 42704 unknownType
 multirangetypes.sql:71:1 42883 unknownFunction
 multirangetypes.sql:72:1 42883 unknownFunction
-multirangetypes.sql:72:1 42883 unknownFunction
 multirangetypes.sql:73:1 42883 unknownFunction
 multirangetypes.sql:73:1 42883 unknownFunction
 multirangetypes.sql:73:1 42883 unknownFunction
@@ -1108,7 +1111,6 @@ multirangetypes.sql:573:1 42704 unknownType
 multirangetypes.sql:573:1 42704 unknownType
 multirangetypes.sql:573:1 42704 unknownType
 multirangetypes.sql:645:1 42704 unknownType
-multirangetypes.sql:647:1 42P01 unknownFunction
 multirangetypes.sql:647:1 42P01 unknownFunction
 numerology.sql:91:1 42703 unknownColumn
 opr_sanity.sql:480:1 42883 unknownFunction
@@ -1158,6 +1160,7 @@ plancache.sql:5:1 42P01 unknownRelation
 plpgsql.sql:1617:1 42883 unknownFunction
 plpgsql.sql:1635:1 42883 unknownFunction
 plpgsql.sql:1652:1 42883 unknownFunction
+plpgsql.sql:1766:1 42883 unknownFunction
 point.sql:11:1 42P01 unknownRelation
 point.sql:13:1 42P01 unknownRelation
 point.sql:15:1 42P01 unknownRelation
@@ -1255,6 +1258,7 @@ privileges.sql:451:1 42P01 unknownRelation
 privileges.sql:451:1 42P01 unknownRelation
 privileges.sql:458:1 42P01 unknownRelation
 privileges.sql:458:1 42P01 unknownRelation
+psql.sql:90:1 42703 unknownColumn
 rangefuncs.sql:359:1 42P13 functionReturnTypeMismatch
 rangefuncs.sql:361:1 42P13 functionReturnTypeMismatch
 rangefuncs.sql:367:1 42P01 unknownRelation
@@ -1413,6 +1417,7 @@ select_implicit.sql:140:1 42702 ambiguousColumn
 select_into.sql:5:1 42P01 unknownRelation
 select_into.sql:12:1 42P01 unknownRelation
 select_into.sql:90:1 (body) 42P01 unknownRelation
+select_into.sql:97:1 42P01 unknownRelation
 select_parallel.sql:24:1 42P01 unknownRelation
 select_parallel.sql:26:1 42P01 unknownRelation
 select_parallel.sql:31:1 42P01 unknownRelation
