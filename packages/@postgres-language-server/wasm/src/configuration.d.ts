@@ -846,6 +846,10 @@ export interface LinterRules {
    */
   noUnreadVariables?: RuleConfiguration_for_Null;
   /**
+   * A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoting it.
+   */
+  noUnsafeDynamicSql?: RuleConfiguration_for_Null;
+  /**
    * A format() call passes an argument that its format string never reads.
    */
   noUnusedFormatArguments?: RuleConfiguration_for_Null;

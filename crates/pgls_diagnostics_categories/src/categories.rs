@@ -105,6 +105,7 @@ define_categories! {
     "lint/noUnreachableCode": "https://pg-language-server.com/latest/reference/rules/no-unreachable-code/",
     "lint/noUnreadParameters": "https://pg-language-server.com/latest/reference/rules/no-unread-parameters/",
     "lint/noUnreadVariables": "https://pg-language-server.com/latest/reference/rules/no-unread-variables/",
+    "lint/noUnsafeDynamicSql": "https://pg-language-server.com/latest/reference/rules/no-unsafe-dynamic-sql/",
     "lint/noUnusedFormatArguments": "https://pg-language-server.com/latest/reference/rules/no-unused-format-arguments/",
     "lint/noUnusedParameters": "https://pg-language-server.com/latest/reference/rules/no-unused-parameters/",
     "lint/noUnusedVariables": "https://pg-language-server.com/latest/reference/rules/no-unused-variables/",

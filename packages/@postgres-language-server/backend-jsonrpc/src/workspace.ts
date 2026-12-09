@@ -171,6 +171,7 @@ export type Category =
   | "lint/noUnreachableCode"
   | "lint/noUnreadParameters"
   | "lint/noUnreadVariables"
+  | "lint/noUnsafeDynamicSql"
   | "lint/noUnusedFormatArguments"
   | "lint/noUnusedParameters"
   | "lint/noUnusedVariables"
@@ -1581,6 +1582,10 @@ export interface LinterRules {
    * Variables of a PL/pgSQL function or DO block that are assigned but never read.
    */
   noUnreadVariables?: RuleConfiguration_for_Null;
+  /**
+   * A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoting it.
+   */
+  noUnsafeDynamicSql?: RuleConfiguration_for_Null;
   /**
    * A format() call passes an argument that its format string never reads.
    */

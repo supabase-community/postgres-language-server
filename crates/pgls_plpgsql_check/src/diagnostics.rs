@@ -266,6 +266,8 @@ impl PlPgSqlCheckIssue {
             | "The \"pg_temp\" is not included in the SEARCH_PATH." => {
                 Some(category!("lint/requireFunctionSearchPath"))
             }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L2538
+            "text type variable is not sanitized" => Some(category!("lint/noUnsafeDynamicSql")),
             _ => None,
         }
     }
@@ -844,9 +846,10 @@ mod tests {
 
     /// The search path issues, which have no line, are the rule's. The schema that PUBLIC can
     /// create in isn't: the rule doesn't report it, and a finding of the rule on the same
-    /// function would drop it.
+    /// function would drop it. Nor is an injection in an expression that isn't simple, which
+    /// `noUnsafeDynamicSql` doesn't look into.
     #[test]
-    fn search_path_issues_are_relabelled() {
+    fn security_issues_are_relabelled() {
         let issue = |message: &str| PlPgSqlCheckIssue {
             level: "security extra".to_string(),
             message: message.to_string(),
@@ -862,6 +865,8 @@ mod tests {
                 issue("The \"pg_catalog\" is not at first position in the SEARCH_PATH."),
                 issue("The \"pg_temp\" is not included in the SEARCH_PATH."),
                 issue("There is a schema \"public\" in SEARCH_PATH, where PUBLIC can create."),
+                issue("text type variable is not sanitized"),
+                issue("the expression is not SQL injection safe"),
             ],
         };
         let sql = "create function f() returns int language plpgsql as $$begin\n return 1;\nend$$";
@@ -878,6 +883,8 @@ mod tests {
                 "lint/requireFunctionSearchPath",
                 "lint/requireFunctionSearchPath",
                 "lint/requireFunctionSearchPath",
+                "plpgsql_check",
+                "lint/noUnsafeDynamicSql",
                 "plpgsql_check"
             ]
         );

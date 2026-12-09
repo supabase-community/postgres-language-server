@@ -1,5 +1,6 @@
 //! Methods on the generated AST types.
 
+mod a_expr;
 mod alter_domain_stmt;
 mod alter_table_stmt;
 mod constraint;

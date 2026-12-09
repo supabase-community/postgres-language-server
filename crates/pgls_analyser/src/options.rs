@@ -142,6 +142,8 @@ pub type NoUnreadParameters =
     <lint::correctness::no_unread_parameters::NoUnreadParameters as crate::LinterRule>::Options;
 pub type NoUnreadVariables =
     <lint::correctness::no_unread_variables::NoUnreadVariables as crate::LinterRule>::Options;
+pub type NoUnsafeDynamicSql =
+    <lint::security::no_unsafe_dynamic_sql::NoUnsafeDynamicSql as crate::LinterRule>::Options;
 pub type NoUnusedFormatArguments = < lint :: correctness :: no_unused_format_arguments :: NoUnusedFormatArguments as crate :: LinterRule > :: Options ;
 pub type NoUnusedParameters =
     <lint::correctness::no_unused_parameters::NoUnusedParameters as crate::LinterRule>::Options;

@@ -472,6 +472,7 @@ const PLPGSQL_FUNCTION_RULES: &[RuleFilter<'static>] = &[
     RuleFilter::Rule("correctness", "noUnassignedOutParameters"),
     RuleFilter::Rule("correctness", "noAutomaticVariableAssignment"),
     RuleFilter::Rule("performance", "noCompositeOutParameter"),
+    RuleFilter::Rule("security", "noUnsafeDynamicSql"),
 ];
 
 /// Why the rules over whole PL/pgSQL functions are right where they report on Postgres'
