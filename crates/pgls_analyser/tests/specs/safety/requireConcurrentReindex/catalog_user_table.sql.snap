@@ -6,7 +6,6 @@ expression: snapshot
 ```
 -- A table of the user whose name starts with pg_ isn't a system catalog, so it gets the fix. The
 -- system catalog pg_class doesn't.
--- catalog: builtin
 -- section: up transaction:false queries:separate
 create table public.pg_audit_log (id int);
 -- expect_lint/requireConcurrentReindex
@@ -29,7 +28,6 @@ lint/requireConcurrentReindex  FIXABLE  ━━━━━━━━━━━━━�
 ```
 -- A table of the user whose name starts with pg_ isn't a system catalog, so it gets the fix. The
 -- system catalog pg_class doesn't.
--- catalog: builtin
 -- section: up transaction:false queries:separate
 create table public.pg_audit_log (id int);
 -- expect_lint/requireConcurrentReindex

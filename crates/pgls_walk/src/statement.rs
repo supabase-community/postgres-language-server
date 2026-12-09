@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use pgls_query_ext::function_body::{EmbeddedStatement, OffsetMap};
+use pgls_query::protobuf::PLpgSqlFunction;
+use pgls_query_ext::function_body::{EmbeddedStatement, Language, OffsetMap};
 use pgls_resolve::FunctionContext;
 use pgls_text_size::{TextRange, TextSize};
 
@@ -28,6 +29,9 @@ pub struct AnalysableStatement {
     /// Where the text of the statement is in the file, when it is embedded in another statement
     /// and its text is not the source text, like a function body with escaped quotes.
     pub offsets: OffsetMap,
+    /// The PL/pgSQL function that the statement creates, or the `DO` block it is, when the
+    /// caller parsed it already, see [`Self::plpgsql_function`].
+    pub plpgsql: Option<Arc<PLpgSqlFunction>>,
 }
 
 impl AnalysableStatement {
@@ -40,6 +44,7 @@ impl AnalysableStatement {
             has_identifier_parameters: false,
             has_unknown_values: false,
             offsets: OffsetMap::default(),
+            plpgsql: None,
         }
     }
 
@@ -100,6 +105,28 @@ impl AnalysableStatement {
     pub fn with_unknown_values(mut self, has_unknown_values: bool) -> Self {
         self.has_unknown_values = has_unknown_values;
         self
+    }
+
+    pub fn with_plpgsql(mut self, plpgsql: Option<Arc<PLpgSqlFunction>>) -> Self {
+        self.plpgsql = plpgsql;
+        self
+    }
+
+    /// The PL/pgSQL function that the statement creates (`CREATE FUNCTION` or
+    /// `CREATE PROCEDURE`), or the PL/pgSQL `DO` block it is: [`Self::plpgsql`], or else the
+    /// statement's text parsed with libpg_query's PL/pgSQL parser. `None` for other statements,
+    /// without the text, and where the body doesn't compile.
+    ///
+    /// Cost: a parse of the statement, unless the caller passed the tree.
+    pub fn plpgsql_function(&self) -> Option<Arc<PLpgSqlFunction>> {
+        if Language::of_statement(&self.root) != Some(Language::PlPgSql) {
+            return None;
+        }
+        if let Some(function) = &self.plpgsql {
+            return Some(Arc::clone(function));
+        }
+        let parsed = pgls_query::parse_plpgsql(self.sql.as_deref()?).ok()?;
+        parsed.into_functions().pop().map(Arc::new)
     }
 }
 

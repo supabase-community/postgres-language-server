@@ -1,5 +1,4 @@
 -- Names of relations, aliases, parameters and output columns that Postgres resolves to a column.
--- catalog: builtin
 create table public.accounts (id integer, secret text);
 create table public.posts (id integer);
 create table public.collision (u integer);

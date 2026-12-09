@@ -85,6 +85,7 @@ define_categories! {
     "lint/lockTimeoutWarning": "https://pg-language-server.com/latest/reference/rules/lock-timeout-warning/",
     "lint/missingFromClauseEntry": "https://pg-language-server.com/latest/reference/rules/missing-from-clause-entry/",
     "lint/multipleAlterTable": "https://pg-language-server.com/latest/reference/rules/multiple-alter-table/",
+    "lint/noUnreachableCode": "https://pg-language-server.com/latest/reference/rules/no-unreachable-code/",
     "lint/operatorTypeMismatch": "https://pg-language-server.com/latest/reference/rules/operator-type-mismatch/",
     "lint/preferBigInt": "https://pg-language-server.com/latest/reference/rules/prefer-big-int/",
     "lint/preferIdentity": "https://pg-language-server.com/latest/reference/rules/prefer-identity/",

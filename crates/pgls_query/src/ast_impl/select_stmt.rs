@@ -1,5 +1,5 @@
 use crate::NodeEnum;
-use crate::protobuf::{IntoClause, Node, SelectStmt, SetOperation};
+use crate::protobuf::{IntoClause, Node, SelectStmt, SetOperation, a_const};
 
 /// How many arms of a chain of set operations, like `select 1 union select 2 union ...`, are
 /// followed to the left-most select. Postgres transforms the chain recursively, and fails with
@@ -61,5 +61,66 @@ impl SelectStmt {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Whether the query is a pragma of the plpgsql_check extension in a PL/pgSQL body: its first
+    /// column is a call of a function named `plpgsql_check_pragma` in any schema, or, in a
+    /// `PERFORM`, a string constant that starts with `pragma:` after spaces, in any case
+    /// ([`plch_apply_inline_pragmas`]). `perform` tells whether the query is that of a `PERFORM`.
+    ///
+    /// [`plch_apply_inline_pragmas`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L1189
+    pub fn is_plpgsql_check_pragma(&self, perform: bool) -> bool {
+        let Some(NodeEnum::ResTarget(target)) = self
+            .target_list
+            .first()
+            .and_then(|target| target.node.as_ref())
+        else {
+            return false;
+        };
+        match target.val.as_deref().and_then(|val| val.node.as_ref()) {
+            Some(NodeEnum::FuncCall(call)) => {
+                call.funcname.last().and_then(|name| name.string_value())
+                    == Some("plpgsql_check_pragma")
+            }
+            Some(NodeEnum::AConst(constant)) if perform => match &constant.val {
+                Some(a_const::Val::Sval(value)) => value
+                    .sval
+                    .trim_start_matches(' ')
+                    .get(.."pragma:".len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("pragma:")),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::NodeEnum;
+
+    fn is_pragma(sql: &str, perform: bool) -> bool {
+        match crate::parse(sql).unwrap().into_root().unwrap() {
+            NodeEnum::SelectStmt(select) => select.is_plpgsql_check_pragma(perform),
+            _ => panic!("Expected SelectStmt"),
+        }
+    }
+
+    #[test]
+    fn plpgsql_check_pragmas() {
+        assert!(is_pragma(
+            "select plpgsql_check_pragma('disable:check')",
+            false
+        ));
+        assert!(is_pragma(
+            "select ext.plpgsql_check_pragma('type: r (a int)')",
+            true
+        ));
+        assert!(is_pragma("select '  PRAGMA:disable:check'", true));
+        // Only `PERFORM` takes a string constant.
+        assert!(!is_pragma("select 'pragma:disable:check'", false));
+        assert!(!is_pragma("select 'disable:check'", true));
+        assert!(!is_pragma("select 1, plpgsql_check_pragma('x')", true));
+        assert!(!is_pragma("select f('pragma:x')", true));
     }
 }

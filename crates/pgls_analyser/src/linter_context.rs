@@ -4,7 +4,10 @@ use pgls_analyse::{GroupCategory, RuleCategory, RuleGroup, RuleMetadata};
 use pgls_catalog::{Catalog, Session};
 use pgls_resolve::{Finding, FunctionContext, QueryOutput, Resolution, SearchPathLookup};
 
-use pgls_query::protobuf::{RangeVar, ScanToken, Token};
+use pgls_query::protobuf::{PLpgSqlExpr, PLpgSqlFunction, RangeVar, ScanToken, Token};
+use pgls_query_ext::plpgsql_body::{PlpgsqlBody, PlpgsqlLocations};
+use pgls_query_ext::plpgsql_flow::PlpgsqlFlow;
+use pgls_text_size::TextRange;
 
 use crate::fix::StatementTokens;
 use crate::linter_rule::LinterRule;
@@ -24,7 +27,9 @@ pub enum FileKind {
 
 pub struct LinterRuleContext<'a, R: LinterRule> {
     stmt: &'a pgls_query::NodeEnum,
-    options: &'a R::Options,
+    /// Owned, so that the context can borrow the statement for as long as the statement context
+    /// lives: [`StatementContext`] is invariant in its lifetime.
+    options: R::Options,
     file_context: &'a AnalysedFileContext<'a>,
     statement: &'a StatementContext<'a>,
 }
@@ -35,7 +40,7 @@ where
 {
     pub fn new(
         stmt: &'a pgls_query::NodeEnum,
-        options: &'a R::Options,
+        options: R::Options,
         file_context: &'a AnalysedFileContext,
         statement: &'a StatementContext<'a>,
     ) -> Self {
@@ -128,6 +133,14 @@ where
             .flat_map(|resolution| &resolution.findings)
     }
 
+    /// The PL/pgSQL function that the current statement creates, or the `DO` block it is, with
+    /// the analyses that the rules over whole functions share. Set for the rules with
+    /// [`RuleScope::PlpgsqlFunction`](crate::RuleScope::PlpgsqlFunction), which only run where
+    /// it is.
+    pub fn plpgsql(&self) -> Option<&PlpgsqlFunctionContext<'a>> {
+        self.statement.plpgsql.as_ref()
+    }
+
     /// The SQL function whose body the current statement is in, if it is in one.
     pub fn function(&self) -> Option<&FunctionContext> {
         self.statement.stmt.function.as_ref()
@@ -165,7 +178,7 @@ where
     /// data structure and define it inside the generic type `type Options` of the [LinterRule]
     ///
     pub fn options(&self) -> &R::Options {
-        self.options
+        &self.options
     }
 }
 
@@ -176,6 +189,9 @@ pub struct StatementContext<'a> {
     collect_lookups: bool,
     /// The tokens of the statement without its comments, and the comments.
     tokens: OnceCell<Option<(Vec<ScanToken>, Vec<ScanToken>)>>,
+    /// The PL/pgSQL function that the statement creates or is, see
+    /// [`LinterRuleContext::plpgsql`].
+    plpgsql: Option<PlpgsqlFunctionContext<'a>>,
 }
 
 impl<'a> StatementContext<'a> {
@@ -184,7 +200,27 @@ impl<'a> StatementContext<'a> {
             stmt,
             collect_lookups,
             tokens: OnceCell::new(),
+            plpgsql: None,
         }
+    }
+
+    /// Sets the parse tree of the PL/pgSQL function that the statement creates or is, see
+    /// [`AnalysableStatement::plpgsql_function`].
+    pub fn with_plpgsql(mut self, function: Option<&'a PLpgSqlFunction>) -> Self {
+        self.plpgsql = function.map(|function| PlpgsqlFunctionContext {
+            stmt: self.stmt,
+            function,
+            body: OnceCell::new(),
+            locations: OnceCell::new(),
+            flow: OnceCell::new(),
+            expressions: OnceCell::new(),
+        });
+        self
+    }
+
+    /// The PL/pgSQL function that the statement creates or is, if it was set.
+    pub fn plpgsql(&self) -> Option<&PlpgsqlFunctionContext<'a>> {
+        self.plpgsql.as_ref()
     }
 
     pub(crate) fn tokens(&self) -> Option<StatementTokens<'_>> {
@@ -222,5 +258,69 @@ impl<'a> StatementContext<'a> {
     /// The output of the statement's query, also without a database snapshot.
     pub fn output(&self, file_context: &'a AnalysedFileContext) -> Option<&'a QueryOutput> {
         file_context.resolution(self.stmt).output.as_ref()
+    }
+}
+
+/// A PL/pgSQL function or `DO` block that the rules over whole functions run on, see
+/// [`RuleScope::PlpgsqlFunction`](crate::RuleScope::PlpgsqlFunction). The analyses are
+/// computed on the first call and shared by the rules.
+///
+/// The ranges are relative to the statement, like the spans of diagnostics.
+pub struct PlpgsqlFunctionContext<'a> {
+    stmt: &'a AnalysableStatement,
+    function: &'a PLpgSqlFunction,
+    body: OnceCell<Option<PlpgsqlBody<'a>>>,
+    locations: OnceCell<Option<PlpgsqlLocations<'a>>>,
+    flow: OnceCell<PlpgsqlFlow>,
+    expressions: OnceCell<Vec<(&'a PLpgSqlExpr, FunctionContext)>>,
+}
+
+impl<'a> PlpgsqlFunctionContext<'a> {
+    /// libpg_query's parse tree of the function, see [`pgls_query::parse_plpgsql`].
+    pub fn function(&self) -> &'a PLpgSqlFunction {
+        self.function
+    }
+
+    /// The body in the text of the statement. `None` without the text, or where it can't be
+    /// found or scanned, see [`PlpgsqlBody::of`].
+    pub fn body(&self) -> Option<&PlpgsqlBody<'a>> {
+        self.body
+            .get_or_init(|| PlpgsqlBody::of(&self.stmt.root, self.stmt.sql.as_deref()?))
+            .as_ref()
+    }
+
+    /// Where the body is in the statement: where a rule reports what has no location of its own.
+    pub fn body_range(&self) -> Option<TextRange> {
+        self.body().map(PlpgsqlBody::range)
+    }
+
+    /// Where the statements, expressions and variables of the function are in the statement,
+    /// see [`PlpgsqlBody::locate`]. Its statements are in the order of
+    /// [`PLpgSqlFunction::statements`].
+    ///
+    /// Cost: O(body), once.
+    pub fn locations(&self) -> Option<&PlpgsqlLocations<'a>> {
+        self.locations
+            .get_or_init(|| Some(self.body()?.locate(self.function)))
+            .as_ref()
+    }
+
+    /// Where control can go in the function, see [`PlpgsqlFlow`]. Its statements are in the order
+    /// of [`PLpgSqlFunction::statements`].
+    ///
+    /// Cost: O(statements), once.
+    pub fn flow(&self) -> &PlpgsqlFlow {
+        self.flow.get_or_init(|| PlpgsqlFlow::of(self.function))
+    }
+
+    /// The names in scope at each expression of the function, in the order of
+    /// [`PLpgSqlFunction::expressions`], see [`FunctionContext::plpgsql`]. Empty if a parameter
+    /// of the function can't be read.
+    ///
+    /// Cost: one walk over the statements and a scan of the body, once.
+    pub fn expressions(&self) -> &[(&'a PLpgSqlExpr, FunctionContext)] {
+        self.expressions.get_or_init(|| {
+            FunctionContext::plpgsql(&self.stmt.root, self.function, &[]).unwrap_or_default()
+        })
     }
 }

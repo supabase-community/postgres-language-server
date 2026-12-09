@@ -451,6 +451,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
+        group: "correctness",
+        name: "noUnreachableCode",
+        recommended: true,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
         group: "typecheck",
         name: "operatorTypeMismatch",
         recommended: true,
@@ -918,6 +924,9 @@ pub struct Rules {
     #[doc = "Multiple ALTER TABLE statements on the same table should be combined into a single statement."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multiple_alter_table: Option<RuleConfiguration<pgls_analyser::options::MultipleAlterTable>>,
+    #[doc = "Statements that control can never reach in a PL/pgSQL function or DO block."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unreachable_code: Option<RuleConfiguration<pgls_analyser::options::NoUnreachableCode>>,
     #[doc = "An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operator_type_mismatch:
@@ -1275,6 +1284,10 @@ impl Rules {
                 .map(RuleConfiguration::level),
             "multipleAlterTable" => self
                 .multiple_alter_table
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noUnreachableCode" => self
+                .no_unreachable_code
                 .as_ref()
                 .map(RuleConfiguration::level),
             "operatorTypeMismatch" => self
@@ -1664,6 +1677,10 @@ impl Rules {
                 .and_then(RuleConfiguration::get_options),
             "multipleAlterTable" => self
                 .multiple_alter_table
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noUnreachableCode" => self
+                .no_unreachable_code
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "operatorTypeMismatch" => self

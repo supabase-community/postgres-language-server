@@ -225,6 +225,69 @@ impl<'a> PlpgsqlBody<'a> {
         })
     }
 
+    /// Where the string constant of the body is in the statement.
+    pub fn range(&self) -> TextRange {
+        self.range
+    }
+
+    /// The range in the statement of the body without the whitespace around it, where
+    /// plpgsql_check's issues without a statement are reported.
+    pub fn content_range(&self) -> Option<TextRange> {
+        let value = self.value.as_str();
+        let start = value.len() - value.trim_ascii_start().len();
+        let end = value.trim_ascii_end().len().max(start);
+        Some(self.to_statement(TextRange::new(
+            TextSize::try_from(start).ok()?,
+            TextSize::try_from(end).ok()?,
+        )))
+    }
+
+    /// The range in the statement of line `lineno` of the body, counted like
+    /// [`PLpgSqlStmt::lineno`]. `None` if the body has no such line.
+    pub fn line_range(&self, lineno: i32) -> Option<TextRange> {
+        self.line(lineno).map(|line| self.to_statement(line))
+    }
+
+    /// The range in the statement of the last `<<label>>` that ends at `offset` of the statement
+    /// or before it. `label` is the name as PL/pgSQL reads it ([`opt_block_label`]), so
+    /// `<<Outer>>` is `outer` and `<<"Outer">>` is `Outer`.
+    ///
+    /// Cost: O(pieces), a pass over the split's [`PlpgsqlPieceKind::Label`]s.
+    ///
+    /// [`opt_block_label`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2448
+    pub fn label_before(&self, offset: TextSize, label: &str) -> Option<TextRange> {
+        let offset = self
+            .offsets
+            .to_statement(offset.checked_sub(self.range.start())?);
+        let tokens = &self.split.tokens;
+        self.split
+            .pieces
+            .iter()
+            .rev()
+            .filter(|piece| piece.kind == PlpgsqlPieceKind::Label && piece.range.end() <= offset)
+            .find(|piece| {
+                // `<<`, the name and `>>`, the last token of the piece.
+                let name = self.split.token_index(piece.range.start()) + 1;
+                tokens.get(name).is_some_and(|token| {
+                    token.is_word() && Identifier::new(self.text(token.range)).name() == label
+                }) && tokens.get(name + 1).is_some_and(|token| {
+                    token.range.end() == piece.range.end() && self.text(token.range) == ">>"
+                })
+            })
+            .map(|piece| self.to_statement(piece.range))
+    }
+
+    /// The line of the body that `offset` of the statement is on, counted like
+    /// [`PLpgSqlStmt::lineno`]. `None` outside the body.
+    pub fn line_of(&self, offset: TextSize) -> Option<i32> {
+        if !self.range.contains_inclusive(offset) {
+            return None;
+        }
+        let offset = self.offsets.to_statement(offset - self.range.start());
+        let lines = self.line_starts.partition_point(|start| *start <= offset);
+        i32::try_from(lines).ok()
+    }
+
     /// The value of the body, which PL/pgSQL compiles and whose offsets [`Self::to_statement`]
     /// maps.
     pub fn value(&self) -> &str {
@@ -1166,11 +1229,6 @@ impl<'a> PlpgsqlBody<'a> {
 }
 
 impl PlpgsqlBody<'_> {
-    /// Where the body's string constant is in the statement.
-    pub fn range(&self) -> TextRange {
-        self.range
-    }
-
     /// The statement or expression at `offset` of the statement, in a body that libpg_query
     /// doesn't compile, like while a statement is typed, and the variables declared before it,
     /// read from the pieces of its split, see [`PlpgsqlSplit`]. The piece at `offset` is a query, read
@@ -1382,6 +1440,19 @@ mod tests {
             .into_functions()
             .remove(0);
         (body, function)
+    }
+
+    #[test]
+    fn lines_of_offsets_of_the_statement() {
+        let sql =
+            "create function f() returns int language plpgsql as 'begin\n  return ''a'';\nend'";
+        let (body, _) = parse(sql);
+        let at = |text: &str| TextSize::try_from(sql.find(text).unwrap()).unwrap();
+        assert_eq!(body.line_of(at("begin")), Some(1));
+        // After an escaped quote.
+        assert_eq!(body.line_of(at("a''")), Some(2));
+        assert_eq!(body.line_of(at("end")), Some(3));
+        assert_eq!(body.line_of(at("create")), None);
     }
 
     /// The text of each statement, and of each of its expressions, `-` where there is none.
@@ -1599,6 +1670,23 @@ end'";
         let sql =
             "create function f() returns int language plpgsql as $body$ begin return 1; end $body$";
         assert_eq!(expressions(sql), [("SELECT 1".into(), "1".into())]);
+    }
+
+    #[test]
+    fn finds_labels_by_their_name() {
+        let sql = r#"do $$ <<"Outer">>
+declare x int;
+begin
+  <<Inner>>loop exit inner; end loop;
+  << "User" >> for i in 1..2 loop null; end loop;
+end $$"#;
+        let (body, _) = parse(sql);
+        let end = TextSize::of(sql);
+        let label = |name| body.label_before(end, name).map(|range| &sql[range]);
+        assert_eq!(label("Outer"), Some(r#"<<"Outer">>"#));
+        assert_eq!(label("outer"), None);
+        assert_eq!(label("inner"), Some("<<Inner>>"));
+        assert_eq!(label("User"), Some(r#"<< "User" >>"#));
     }
 
     #[test]
