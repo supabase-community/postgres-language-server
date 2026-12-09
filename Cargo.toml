@@ -57,6 +57,7 @@ serde_json          = "1.0.114"
 similar             = "2.6.0"
 slotmap             = "1.0.7"
 strum               = { version = "0.27.1", features = ["derive"] }
+# sqlx runs on tokio only
 camino                   = "1.1.9"
 convert_case             = "0.6.0"
 dir-test                 = "0.4.1"

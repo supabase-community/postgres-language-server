@@ -91,6 +91,11 @@ pub async fn check_sql(
             }
             Ok(Some(create_type_error(pg_err, tree, sql, source_offset)))
         }
+        // Postgres accepted the statement; sqlx then fails to read the `typtype` of a multirange
+        // output type while it describes the columns ([`TypType`]).
+        //
+        // [`TypType`]: https://github.com/launchbadge/sqlx/blob/v0.9.1/sqlx-postgres/src/connection/resolve.rs#L625
+        Err(sqlx::Error::ColumnDecode { .. }) => Ok(None),
         Err(err) => Err(err),
     }
 }

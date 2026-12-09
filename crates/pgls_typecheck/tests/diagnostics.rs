@@ -314,6 +314,18 @@ async fn duplicate_assignments_are_reported_once(test_db: PgPool) {
     );
 }
 
+/// sqlx can't describe a multirange output type, which a statement that Postgres accepts may
+/// return.
+#[pgls_test_utils::db_test]
+async fn multirange_results_are_accepted(test_db: PgPool) {
+    for sql in [
+        "select nummultirange(numrange(1, 2))",
+        "select datemultirange()",
+    ] {
+        assert_eq!(check(&test_db, sql, false).await, None, "{sql}");
+    }
+}
+
 /// The message of the error of `sql`, if any.
 async fn check(
     test_db: &PgPool,
