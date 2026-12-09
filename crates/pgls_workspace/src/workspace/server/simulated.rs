@@ -37,6 +37,10 @@ pub struct Recording {
     checks: Vec<HashMap<String, RecordedCheck>>,
     /// The executed statements that change a schema, `(from, statement, to)`.
     executions: Vec<(usize, String, usize)>,
+    /// The index of each catalog, built once for all the workspaces of the simulations, see
+    /// [`SimulatedDatabase::catalog_base`].
+    #[serde(skip)]
+    bases: Mutex<Vec<Arc<pgls_catalog::CatalogBase>>>,
 }
 
 /// The checks' result of one statement, with spans relative to its start.
@@ -203,6 +207,30 @@ impl SimulatedDatabase {
         }
     }
 
+    /// The index of `snapshot` if it is a catalog of the recording, built once. A workspace
+    /// builds the index of a catalog on its first use, which took most of a short walk: the
+    /// simulations start a live and a scratch workspace for every walk.
+    pub(super) fn catalog_base(
+        &self,
+        snapshot: &Arc<Snapshot>,
+    ) -> Option<Arc<pgls_catalog::CatalogBase>> {
+        if !self
+            .recording
+            .catalogs
+            .iter()
+            .any(|catalog| Arc::ptr_eq(catalog, snapshot))
+        {
+            return None;
+        }
+        let mut bases = self.recording.bases.lock();
+        if let Some(base) = bases.iter().find(|base| base.is_built_from(snapshot)) {
+            return Some(Arc::clone(base));
+        }
+        let base = Arc::new(pgls_catalog::CatalogBase::new(Arc::clone(snapshot)));
+        bases.push(Arc::clone(&base));
+        Some(base)
+    }
+
     /// Loads the catalog of the database of `settings`: the one of the schema it had when the
     /// load started.
     pub(super) fn load_catalog(
@@ -351,6 +379,7 @@ impl Recording {
             catalogs: Vec::new(),
             checks: Vec::new(),
             executions,
+            bases: Mutex::default(),
         };
         for schema in schemas {
             for statement in *schema {

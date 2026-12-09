@@ -248,11 +248,7 @@ pub(super) enum Act {
 /// every choice is the first.
 pub(super) enum Picker {
     Seeded(SplitMix64),
-    #[allow(dead_code, reason = "the step-level fuzz target picks from its input")]
-    Bytes {
-        bytes: Vec<u8>,
-        at: usize,
-    },
+    Bytes { bytes: Vec<u8>, at: usize },
 }
 
 impl Picker {
@@ -622,7 +618,7 @@ impl Workspaces {
         });
     }
 
-    /// What a run of document `doc` finds in the live workspace now, see [`Driver::settle`].
+    /// What a run of document `doc` finds in the live workspace now, see [`Walk::settle`].
     fn analyse_live(&self, doc: usize) -> Vec<String> {
         let (live, key) = self.live.as_ref().unwrap();
         let uri = self.uris[doc].clone();
@@ -633,7 +629,8 @@ impl Workspaces {
             uri,
             checks: pgls_workspace::features::diagnostics::DatabaseChecks::Run,
         };
-        let found = analyse.execute(&**live, project_key).unwrap_or_default();
+        let (found, _) = analyse.execute(&**live, project_key);
+        let found = found.unwrap_or_default();
         found
             .iter()
             .map(|diagnostic| diagnostic.description_text().to_string())
@@ -801,8 +798,8 @@ impl World {
 }
 
 /// The walk: the world, the workspaces and the picker, which the hook of the simulated database
-/// reaches too, see [`Driver::interleave`].
-pub(super) struct Driver {
+/// reaches too, see [`Walk::interleave`].
+pub struct Walk {
     world: Mutex<World>,
     workspaces: Mutex<Workspaces>,
     picker: Mutex<Picker>,
@@ -811,23 +808,23 @@ pub(super) struct Driver {
     interleaving: AtomicBool,
 }
 
-impl Driver {
+impl Walk {
     pub(super) fn new(documents: usize, picker: Picker) -> Arc<Self> {
         let workspaces = Workspaces::with_faults(documents);
         let database = Arc::clone(&workspaces.faults.as_ref().unwrap().live);
-        let driver = Arc::new(Self {
+        let walk = Arc::new(Self {
             world: Mutex::new(World::new(documents)),
             workspaces: Mutex::new(workspaces),
             picker: Mutex::new(picker),
             interleaving: AtomicBool::new(true),
         });
-        let weak: Weak<Driver> = Arc::downgrade(&driver);
+        let weak: Weak<Walk> = Arc::downgrade(&walk);
         database.set_hook(move |_| {
-            if let Some(driver) = weak.upgrade() {
-                driver.interleave();
+            if let Some(walk) = weak.upgrade() {
+                walk.interleave();
             }
         });
-        driver
+        walk
     }
 
     /// Does up to [`INTERLEAVED_MAX`] choices while the shell waits for a database. Their own
@@ -976,17 +973,35 @@ impl Driver {
         self.settle();
     }
 
+    /// The documents and the choices of the walk of a fuzz input, see [`Walk::run_input`], with
+    /// one settle at the end. The fuzzer's coverage comes from the orders of short walks, and the
+    /// seeds' sweeps walk long ones: with 256 choices on 4 documents, one in each folder, the
+    /// target runs about 40 inputs a second, and grew its coverage fastest in the same time of
+    /// the sizes measured (64, 128, 256 and 4,096 choices).
+    const INPUT_DOCUMENTS: usize = 4;
+    const INPUT_STEPS_MAX: usize = 256;
+
+    /// Runs the walk whose choices `bytes` make, for the `lsp_steps` fuzz target. A failure
+    /// panics, which the input alone reproduces.
+    pub fn run_input(bytes: &[u8]) {
+        let picker = Picker::Bytes {
+            bytes: bytes.to_vec(),
+            at: 0,
+        };
+        Self::new(Self::INPUT_DOCUMENTS, picker).run(Self::INPUT_STEPS_MAX, usize::MAX);
+    }
+
     /// Runs the walk of `seed`, and reports the seed and the last choices if it fails.
     pub(super) fn run_seed(seed: u64, documents: usize, steps: usize, settle_every: usize) {
-        let driver = Self::new(documents, Picker::Seeded(SplitMix64(seed)));
+        let walk = Self::new(documents, Picker::Seeded(SplitMix64(seed)));
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            driver.run(steps, settle_every);
+            walk.run(steps, settle_every);
         }));
         if let Err(panic) = ran {
-            if let Some(mut workspaces) = driver.workspaces.try_lock() {
+            if let Some(mut workspaces) = walk.workspaces.try_lock() {
                 eprintln!("{}", workspaces.faults().describe());
             }
-            if let Some(world) = driver.world.try_lock() {
+            if let Some(world) = walk.world.try_lock() {
                 for line in &world.log {
                     eprintln!("{line}");
                 }
@@ -1041,7 +1056,7 @@ mod tests {
             })
             .unwrap_or(SEEDS_DEFAULT);
         for seed in seeds {
-            Driver::run_seed(seed, DOCUMENTS, STEPS, SETTLE_EVERY);
+            Walk::run_seed(seed, DOCUMENTS, STEPS, SETTLE_EVERY);
         }
     }
 
