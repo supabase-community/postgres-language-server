@@ -1181,6 +1181,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#performance" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Performance
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#safety" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1412,6 +1423,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#performance" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Performance
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#safety" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1528,6 +1550,21 @@
 <td><a href=".././rules/invalid-drop-type-signature/">invalidDropTypeSignature</a> ✅</td>
 <td><code>DROP TYPE</code> and <code>DROP DOMAIN</code> don't take a parameter list.</td>
 <td></td>
+</tr>
+<tr>
+<td><a href=".././rules/no-labeled-expression/">noLabeledExpression</a> ✅</td>
+<td>An expression of a PL/pgSQL function or <code>DO</code> block that ends in a word Postgres reads as a label.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/expression-label</a></td>
+</tr>
+<tr>
+<td><a href=".././rules/no-multi-column-expression/">noMultiColumnExpression</a> ✅</td>
+<td>An expression of a PL/pgSQL function or <code>DO</code> block that returns several columns, like <code>x := 1, 2</code>.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/expr-column-count</a></td>
+</tr>
+<tr>
+<td><a href=".././rules/no-query-in-expression/">noQueryInExpression</a></td>
+<td>An expression of a PL/pgSQL function or <code>DO</code> block that is a query, like <code>x := a from t</code>.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/impure-expression</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/no-unreachable-code/">noUnreachableCode</a> ✅</td>
@@ -1744,6 +1781,23 @@
 </tr>
 </tbody>
 </table>
+<h2 id="performance">Performance<a class="headerlink" href="#performance" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Rule</th>
+<th>Description</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href=".././rules/prefer-assignment/">preferAssignment</a></td>
+<td><code>SELECT expr INTO variable</code> without a <code>FROM</code> in a PL/pgSQL function or <code>DO</code> block, where an assignment <code>variable := expr</code> does the same.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/select-into-assign</a></td>
+</tr>
+</tbody>
+</table>
 <h2 id="safety">Safety<a class="headerlink" href="#safety" title="Permanent link">&para;</a></h2>
 <p>Valid code that may be dangerous against a live database: locks, rewrites, or blocking.</p>
 <table>
@@ -1917,6 +1971,11 @@
 <td><a href=".././rules/creating-enum/">creatingEnum</a></td>
 <td>Creating enum types is not recommended for new applications.</td>
 <td><a href="https://kaveland.no/eugene/hints/W13/index.html">eugene/W13</a></td>
+</tr>
+<tr>
+<td><a href=".././rules/no-refcursor-name/">noRefcursorName</a></td>
+<td>A cursor name given as a string in a PL/pgSQL function or <code>DO</code> block, like <code>curs := 'mycursor'</code>.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/refcursor-name</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/prefer-big-int/">preferBigInt</a></td>

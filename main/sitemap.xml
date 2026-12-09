@@ -367,10 +367,25 @@
         <loc>https://pg-language-server.com/main/reference/rules/multiple-alter-table/</loc>
       </url>
       <url>
+        <loc>https://pg-language-server.com/main/reference/rules/no-labeled-expression/</loc>
+      </url>
+      <url>
+        <loc>https://pg-language-server.com/main/reference/rules/no-multi-column-expression/</loc>
+      </url>
+      <url>
+        <loc>https://pg-language-server.com/main/reference/rules/no-query-in-expression/</loc>
+      </url>
+      <url>
+        <loc>https://pg-language-server.com/main/reference/rules/no-refcursor-name/</loc>
+      </url>
+      <url>
         <loc>https://pg-language-server.com/main/reference/rules/no-unreachable-code/</loc>
       </url>
       <url>
         <loc>https://pg-language-server.com/main/reference/rules/operator-type-mismatch/</loc>
+      </url>
+      <url>
+        <loc>https://pg-language-server.com/main/reference/rules/prefer-assignment/</loc>
       </url>
       <url>
         <loc>https://pg-language-server.com/main/reference/rules/prefer-big-int/</loc>

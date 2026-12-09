@@ -22,6 +22,9 @@ Code that fails at runtime for reasons other than names or types.
 | [banUncommittedTransaction](<https://pg-language-server.com/main/reference/rules/ban-uncommitted-transaction/index.md>) ✅ 🛠 🔧 | A transaction is started but never committed or rolled back. | [squawk/ban-uncommitted-transaction](<https://squawkhq.com/docs/ban-uncommitted-transaction>) |
 | [identifierTooLong](<https://pg-language-server.com/main/reference/rules/identifier-too-long/index.md>) ✅ 🔧 | Identifiers longer than 63 bytes are silently truncated. | [squawk/identifier-too-long](<https://squawkhq.com/docs/identifier-too-long>) |
 | [invalidDropTypeSignature](<https://pg-language-server.com/main/reference/rules/invalid-drop-type-signature/index.md>) ✅ | `DROP TYPE` and `DROP DOMAIN` don't take a parameter list. |  |
+| [noLabeledExpression](<https://pg-language-server.com/main/reference/rules/no-labeled-expression/index.md>) ✅ | An expression of a PL/pgSQL function or `DO` block that ends in a word Postgres reads as a label. | [plpgsql\_check/expression-label](<https://github.com/okbob/plpgsql_check>) |
+| [noMultiColumnExpression](<https://pg-language-server.com/main/reference/rules/no-multi-column-expression/index.md>) ✅ | An expression of a PL/pgSQL function or `DO` block that returns several columns, like `x := 1, 2`. | [plpgsql\_check/expr-column-count](<https://github.com/okbob/plpgsql_check>) |
+| [noQueryInExpression](<https://pg-language-server.com/main/reference/rules/no-query-in-expression/index.md>) | An expression of a PL/pgSQL function or `DO` block that is a query, like `x := a from t`. | [plpgsql\_check/impure-expression](<https://github.com/okbob/plpgsql_check>) |
 | [noUnreachableCode](<https://pg-language-server.com/main/reference/rules/no-unreachable-code/index.md>) ✅ | Statements that control can never reach in a PL/pgSQL function or `DO` block. | [plpgsql\_check/unreachable-code](<https://github.com/okbob/plpgsql_check>) |
 | [transactionNesting](<https://pg-language-server.com/main/reference/rules/transaction-nesting/index.md>) | Detects problematic transaction nesting that could lead to unexpected behavior. | [squawk/transaction-nesting](<https://squawkhq.com/docs/transaction-nesting>) |
 
@@ -70,6 +73,12 @@ Code that loses data or breaks existing clients.
 | [renamingObject](<https://pg-language-server.com/main/reference/rules/renaming-object/index.md>) 🛠 | Renaming an object or an enum value may break existing clients. | [squawk/renaming-object](<https://squawkhq.com/docs/renaming-object>) |
 | [renamingTable](<https://pg-language-server.com/main/reference/rules/renaming-table/index.md>) 🛠 | Renaming tables may break existing queries and application code. | [squawk/renaming-table](<https://squawkhq.com/docs/renaming-table>) |
 
+## Performance
+
+| Rule | Description | Source |
+| --- | --- | --- |
+| [preferAssignment](<https://pg-language-server.com/main/reference/rules/prefer-assignment/index.md>) | `SELECT expr INTO variable` without a `FROM` in a PL/pgSQL function or `DO` block, where an assignment `variable := expr` does the same. | [plpgsql\_check/select-into-assign](<https://github.com/okbob/plpgsql_check>) |
+
 ## Safety
 
 Valid code that may be dangerous against a live database: locks, rewrites, or blocking.
@@ -113,6 +122,7 @@ Schema design preferences. Not enabled by the recommended preset.
 | --- | --- | --- |
 | [banCharField](<https://pg-language-server.com/main/reference/rules/ban-char-field/index.md>) 🔧 | Using CHAR(n) or CHARACTER(n) types is discouraged. | [squawk/ban-char-field](<https://squawkhq.com/docs/ban-char-field>) |
 | [creatingEnum](<https://pg-language-server.com/main/reference/rules/creating-enum/index.md>) | Creating enum types is not recommended for new applications. | [eugene/W13](<https://kaveland.no/eugene/hints/W13/index.html>) |
+| [noRefcursorName](<https://pg-language-server.com/main/reference/rules/no-refcursor-name/index.md>) | A cursor name given as a string in a PL/pgSQL function or `DO` block, like `curs := 'mycursor'`. | [plpgsql\_check/refcursor-name](<https://github.com/okbob/plpgsql_check>) |
 | [preferBigInt](<https://pg-language-server.com/main/reference/rules/prefer-big-int/index.md>) | Prefer BIGINT over smaller integer types. | [squawk/prefer-big-int](<https://squawkhq.com/docs/prefer-big-int>) |
 | [preferIdentity](<https://pg-language-server.com/main/reference/rules/prefer-identity/index.md>) | Prefer using IDENTITY columns over serial columns. | [squawk/prefer-identity](<https://squawkhq.com/docs/prefer-identity>) |
 | [preferJsonb](<https://pg-language-server.com/main/reference/rules/prefer-jsonb/index.md>) 🔧 | Prefer JSONB over JSON types. | [eugene/E3](<https://kaveland.no/eugene/hints/E3/index.html>) |
