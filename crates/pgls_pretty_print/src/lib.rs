@@ -244,6 +244,7 @@ pub fn format_statement(params: FormatStatementParams<'_>) -> Result<FormatResul
     let has_comments = !attached.leading_by_location.is_empty()
         || !attached.trailing_by_location.is_empty()
         || !attached.before_case_end_by_location.is_empty()
+        || !attached.ending_statement.is_empty()
         || !attached.unattached.is_empty();
 
     if !has_comments {
@@ -292,7 +293,7 @@ fn format_statement_once(
     config: &FormatConfig,
     attached: AttachedComments,
 ) -> Result<FormatResult, FormatError> {
-    // A comment that no node follows cannot be placed. Refusing here preserves the original text,
+    // A comment that no node can hold cannot be placed. Refusing here preserves the original text,
     // which is safer than emitting a statement that would silently drop it.
     if !attached.unattached.is_empty() {
         return Err(FormatError::UnplaceableComment {
@@ -370,12 +371,10 @@ fn render(
         attached.trailing_by_location,
     );
     emitter.set_comments_before_case_end(attached.before_case_end_by_location);
+    emitter.set_comments_ending_statement(attached.ending_statement);
     emitter.set_node_locations(attached.node_locations);
     emitter.set_truncated_identifiers(truncated_identifiers);
-    match terminator {
-        Terminator::Semicolon => nodes::emit_statement(&mut emitter, ast),
-        Terminator::Omitted => nodes::emit_node_enum(&mut emitter, ast),
-    }
+    nodes::emit_top_level_statement(&mut emitter, ast, terminator);
     let pending = emitter.pending_comments();
     if pending > 0 {
         return Err(FormatError::UnplaceableComment { count: pending });
@@ -547,6 +546,24 @@ mod tests {
         .unwrap();
 
         assert_eq!(result.formatted, "select a, b from t order by 1");
+    }
+
+    #[test]
+    fn a_comment_ending_a_statement_with_an_omitted_terminator_ends_the_output() {
+        for (sql, expected) in [
+            ("show a -- x", "show a -- x\n"),
+            ("set a = a -- x", "set a = a -- x\n"),
+        ] {
+            let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+
+            let result = format_statement(FormatStatementParams {
+                terminator: Terminator::Omitted,
+                ..FormatStatementParams::new(&ast, sql, &FormatConfig::default())
+            })
+            .unwrap();
+
+            assert_eq!(result.formatted, expected);
+        }
     }
 
     #[test]
