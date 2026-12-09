@@ -126,7 +126,7 @@ impl RuleCoverage {
     /// The rules that derive a text, those of [`LrParser::rule_sentences`].
     fn derivable_rules(&self) -> Vec<usize> {
         (2..self.derivations.rules.lhs.len())
-            .filter(|&rule| self.derivations.sentence(rule, None, None).is_some())
+            .filter(|&rule| self.derivations.sentence(rule, None, &[], None).is_some())
             .collect()
     }
 
@@ -136,7 +136,7 @@ impl RuleCoverage {
             .pairs()
             .filter(|&(rule, at, inner)| {
                 self.derivations
-                    .sentence(rule, Some((at, inner)), None)
+                    .sentence(rule, Some((at, inner)), &[], None)
                     .is_some()
             })
             .collect()
