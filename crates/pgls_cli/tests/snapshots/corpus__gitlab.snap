@@ -10,6 +10,7 @@ check:
   lint/avoidWideLockWindow: 371
   lint/lockTimeoutWarning: 372
   lint/multipleAlterTable: 4837
+  lint/preferAssignment: 4
   lint/preferBigInt: 2015
   lint/preferRobustStmts: 1472
   lint/preferTextField: 113

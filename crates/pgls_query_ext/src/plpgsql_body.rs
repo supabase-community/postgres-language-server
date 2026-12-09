@@ -72,6 +72,17 @@ pub struct PlpgsqlLocations<'f> {
     pub statements: Vec<StatementLocation<'f>>,
     /// The variables of [`PLpgSqlFunction::datums`], in its order.
     pub variables: Vec<VariableLocation<'f>>,
+    /// The address of each expression of `statements` and `variables`, in ascending order, with
+    /// where it is in them, see [`Self::expression`].
+    by_address: Vec<(usize, ExpressionIndex)>,
+}
+
+/// Where an [`ExpressionLocation`] is in [`PlpgsqlLocations`]: the index of its statement or
+/// variable, and its index in that one's expressions.
+#[derive(Debug, Clone, Copy)]
+enum ExpressionIndex {
+    Statement(usize, usize),
+    Variable(usize, usize),
 }
 
 impl<'f> PlpgsqlLocations<'f> {
@@ -92,6 +103,56 @@ impl<'f> PlpgsqlLocations<'f> {
             .collect();
         embedded.sort_by_key(|(_, stmt)| (stmt.range.start(), stmt.range.end()));
         embedded
+    }
+
+    /// The locations of `statements` and `variables`, with the index of their expressions by
+    /// address, see [`Self::expression`].
+    ///
+    /// Cost: O(expressions log expressions).
+    fn new(statements: Vec<StatementLocation<'f>>, variables: Vec<VariableLocation<'f>>) -> Self {
+        let address =
+            |location: &ExpressionLocation<'_>| std::ptr::from_ref(location.expr) as usize;
+        let of_statements = statements.iter().enumerate().flat_map(|(i, stmt)| {
+            stmt.expressions
+                .iter()
+                .enumerate()
+                .map(move |(j, location)| (address(location), ExpressionIndex::Statement(i, j)))
+        });
+        let of_variables = variables.iter().enumerate().flat_map(|(i, variable)| {
+            variable
+                .expressions
+                .iter()
+                .enumerate()
+                .map(move |(j, location)| (address(location), ExpressionIndex::Variable(i, j)))
+        });
+        let mut by_address: Vec<_> = of_statements.chain(of_variables).collect();
+        by_address.sort_unstable_by_key(|(address, _)| *address);
+        Self {
+            statements,
+            variables,
+            by_address,
+        }
+    }
+
+    /// Where `expr`, an expression of the function, is in the statement, see
+    /// [`ExpressionLocation::statement`]. `None` where it wasn't found.
+    ///
+    /// Cost: O(log expressions).
+    pub fn expression(&self, expr: &PLpgSqlExpr) -> Option<&EmbeddedStatement> {
+        let address = std::ptr::from_ref(expr) as usize;
+        let found = self
+            .by_address
+            .binary_search_by_key(&address, |(address, _)| *address)
+            .ok()?;
+        let location = match self.by_address.get(found)?.1 {
+            ExpressionIndex::Statement(i, j) => self.statements.get(i)?.expressions.get(j)?,
+            ExpressionIndex::Variable(i, j) => self.variables.get(i)?.expressions.get(j)?,
+        };
+        debug_assert!(
+            std::ptr::eq(location.expr, expr),
+            "the index is that of the expression"
+        );
+        location.statement.as_ref()
     }
 }
 
@@ -881,10 +942,7 @@ impl<'a> PlpgsqlBody<'a> {
             }
             debug_assert!(index > parent, "a parent comes before its pieces");
         }
-        PlpgsqlLocations {
-            statements,
-            variables,
-        }
+        PlpgsqlLocations::new(statements, variables)
     }
 
     /// The statement of the body that `stmt`, a statement of the tree, is: the first of
@@ -1476,12 +1534,49 @@ mod tests {
             .collect()
     }
 
+    /// Each expression of the function is found by its address, at the location that has it.
+    #[test]
+    fn finds_the_location_of_an_expression() {
+        let sql = "create function f(a int) returns int language plpgsql as $$
+declare
+  x int := a + 1;
+  c cursor (k int) for select k;
+begin
+  open c(1);
+  if x > 0 then
+    x := x * 2;
+  end if;
+  return x;
+end $$";
+        let (body, function) = parse(sql);
+        let locations = body.locate(&function);
+        let found: Vec<_> = function
+            .expressions()
+            .map(|expr| locations.expression(expr).map(|stmt| &sql[stmt.range]))
+            .collect();
+        // PL/pgSQL writes the arguments of a cursor, so they aren't found. `RETURN x` returns the
+        // variable, without an expression.
+        assert_eq!(
+            found,
+            [
+                Some("a + 1"),
+                Some("select k"),
+                None,
+                Some("x > 0"),
+                Some("x := x * 2"),
+            ]
+        );
+        let other = pgls_query::protobuf::PLpgSqlExpr::default();
+        assert_eq!(locations.expression(&other), None);
+    }
+
     /// The expressions that were found, as their query and their text.
     fn expressions(sql: &str) -> Vec<(String, String)> {
         let (body, function) = parse(sql);
         let PlpgsqlLocations {
             statements,
             variables,
+            ..
         } = body.locate(&function);
         variables
             .iter()

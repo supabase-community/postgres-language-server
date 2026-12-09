@@ -13,6 +13,7 @@ mod plpgsql_datum;
 mod plpgsql_expr;
 mod plpgsql_function;
 mod plpgsql_stmt;
+mod plpgsql_type;
 mod reindex_stmt;
 mod select_stmt;
 mod star;

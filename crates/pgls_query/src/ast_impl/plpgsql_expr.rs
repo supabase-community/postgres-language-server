@@ -39,6 +39,26 @@ impl PLpgSqlExpr {
         self.assignment().map(|(_, value)| value)
     }
 
+    /// The `SELECT` that Postgres parses the expression as: for an expression, the select list
+    /// of its value and any clause of a `SELECT` after it, like `FROM` ([`PLpgSQL_Expr`]), see
+    /// [`Self::value`], and for a statement, its query if that is a `SELECT`. `None` for other
+    /// statements, and if it doesn't parse.
+    ///
+    /// Cost: a parse of the query.
+    ///
+    /// [`PLpgSQL_Expr`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17560
+    pub fn select(&self) -> Option<SelectStmt> {
+        let parsed = if self.is_statement() {
+            crate::parse(&self.query)
+        } else {
+            crate::parse(&format!("SELECT {}", self.value()?))
+        };
+        match parsed.ok()?.into_root()? {
+            NodeEnum::SelectStmt(select) => Some(*select),
+            _ => None,
+        }
+    }
+
     /// The target and the value of an assignment `target := value`: the target as written,
     /// without the whitespace around it, which can be qualified and have subscripts, and what
     /// comes after its first `:=` or `=` outside of subscripts, a suffix of the query. Postgres
@@ -200,6 +220,75 @@ mod tests {
                 ("r.f := 'a:=b'", Some(("r.f", " 'a:=b'"))),
                 ("x > 0", None),
                 ("x + 1", None),
+            ]
+        );
+    }
+
+    /// The shape of each expression's `SELECT`: its first clause, the columns it returns at
+    /// least, and the label of a single expression.
+    #[test]
+    fn selects_of_expressions() {
+        let result = parse_plpgsql(
+            "create function f(a int) returns refcursor language plpgsql as $$
+            declare
+              x int := 1, 2;
+              c cursor (k int, l int) for select k, l;
+            begin
+              x := 10 y;
+              x := count(*) from pg_class;
+              if x = 10 and then x := x; end if;
+              case x when 1, 2 then null; else null; end case;
+              open c(k := 1, l := 2);
+              select 1 into x;
+              return 'c';
+            end $$",
+        )
+        .unwrap();
+        let function = result.function().unwrap();
+        let arguments: Vec<_> = function
+            .statements()
+            .filter_map(|stmt| stmt.cursor_arguments())
+            .map(|expr| expr.query.as_str())
+            .collect();
+        assert_eq!(arguments, ["1 AS k, 2 AS l"]);
+        assert!(function.returns_refcursor());
+        let selects: Vec<_> = function
+            .expressions()
+            .map(|expr| {
+                let select = expr.select();
+                (
+                    expr.query.as_str(),
+                    select.as_ref().and_then(|select| select.query_clause()),
+                    select.as_ref().map(|select| select.columns_min()),
+                    select
+                        .as_ref()
+                        .and_then(|select| select.single_expression())
+                        .map(|target| target.name.clone()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            selects,
+            [
+                ("1, 2", None, Some(2), None),
+                ("select k, l", None, Some(2), None),
+                ("x := 10 y", None, Some(1), Some("y".into())),
+                ("x := count(*) from pg_class", Some("FROM"), Some(1), None),
+                ("x = 10 and", None, Some(1), Some("and".into())),
+                ("x := x", None, Some(1), Some("".into())),
+                ("x", None, Some(1), Some("".into())),
+                // PL/pgSQL tests the value of a simple `CASE`, in a variable it adds, with `IN`.
+                (
+                    "\"__Case__Variable_7__\" IN (1, 2)",
+                    None,
+                    Some(1),
+                    Some("".into())
+                ),
+                // The arguments of a cursor are a select list.
+                ("1 AS k, 2 AS l", None, Some(2), None),
+                // The `INTO` of a statement isn't in its query.
+                ("select 1", None, Some(1), Some("".into())),
+                ("'c'", None, Some(1), Some("".into())),
             ]
         );
     }
