@@ -41,8 +41,10 @@ use crate::{
     },
     features::diagnostics::{DatabaseChecks, PullDatabaseDiagnosticsParams},
     features::format::PullFileFormattingParams,
+    features::goto_definition::GoToDefinitionParams,
     features::inlay_hints::{InlayHint, InlayHintKind, PullInlayHintsParams},
     features::on_hover::OnHoverParams,
+    features::references::FindReferencesParams,
     features::semantic_tokens::{PullSemanticTokensParams, SemanticTokenKind},
     settings::FilesSettings,
     workspace::{
@@ -9300,4 +9302,232 @@ async fn test_pull_db_diagnostics_pglinter_not_installed(test_db: PgPool) {
         workspace.db_diagnostic_categories(project_key),
         ["pglinter/extensionNotInstalled"]
     );
+}
+
+/// A file open in a workspace connected to the test database, for go to definition and find
+/// references.
+struct NavigationFile {
+    workspace: WorkspaceServer,
+    project_key: ProjectKey,
+    path: PgLSPath,
+    content: String,
+}
+
+impl NavigationFile {
+    fn open(test_db: &PgPool, content: &str) -> Self {
+        let mut conf = PartialConfiguration::init();
+        conf.merge_with(PartialConfiguration {
+            db: Some(PartialDatabaseConfiguration {
+                database: Some(
+                    test_db
+                        .connect_options()
+                        .get_database()
+                        .unwrap()
+                        .to_string(),
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let (workspace, project_key) =
+            get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+        let file = Self {
+            workspace,
+            project_key,
+            path: PgLSPath::new("test.sql"),
+            content: content.to_owned(),
+        };
+        file.workspace
+            .open_file(OpenFileParams {
+                project_key,
+                path: file.path.clone(),
+                content: content.into(),
+                version: 1,
+            })
+            .expect("Unable to open test file");
+        file
+    }
+
+    /// The offset of the `n`th occurrence of `needle`, counted from 0.
+    fn at(&self, needle: &str, n: usize) -> TextSize {
+        let (offset, _) = self
+            .content
+            .match_indices(needle)
+            .nth(n)
+            .unwrap_or_else(|| panic!("no occurrence {n} of {needle:?}"));
+        TextSize::try_from(offset).unwrap()
+    }
+
+    /// Each range with the line it starts on, counted from 0, and its text.
+    fn texts(&self, ranges: impl IntoIterator<Item = TextRange>) -> Vec<(usize, &str)> {
+        ranges
+            .into_iter()
+            .map(|range| {
+                let line = self.content[..usize::from(range.start())]
+                    .matches('\n')
+                    .count();
+                (line, &self.content[range])
+            })
+            .collect()
+    }
+
+    fn definition(&self, position: TextSize) -> Vec<(usize, &str)> {
+        let result = self
+            .workspace
+            .go_to_definition(GoToDefinitionParams {
+                generation: None,
+                project_key: self.project_key,
+                path: self.path.clone(),
+                position,
+            })
+            .expect("Unable to go to the definition");
+        self.texts(result)
+    }
+
+    fn references(&self, position: TextSize, include_declaration: bool) -> Vec<(usize, &str)> {
+        let result = self
+            .workspace
+            .find_references(FindReferencesParams {
+                generation: None,
+                project_key: self.project_key,
+                path: self.path.clone(),
+                position,
+                include_declaration,
+            })
+            .expect("Unable to find references");
+        self.texts(result)
+    }
+}
+
+#[pgls_test_utils::db_test]
+async fn definition_and_references_of_plpgsql_parameters(test_db: PgPool) {
+    let file = NavigationFile::open(
+        &test_db,
+        "create function add(a int, \"B\" int) returns int language plpgsql as $$
+begin
+  return a + \"B\" + add.a + $1;
+end $$;
+",
+    );
+    // From a use, by name, qualified by the function's name and by number.
+    for position in [file.at("a +", 0), file.at("add.a", 0), file.at("$1", 0)] {
+        assert_eq!(file.definition(position), [(0, "a")]);
+    }
+    assert_eq!(file.definition(file.at("\"B\" +", 0)), [(0, "\"B\"")]);
+    // From the declaration.
+    assert_eq!(
+        file.references(file.at("a int", 0), true),
+        [(0, "a"), (2, "a"), (2, "add.a"), (2, "$1")]
+    );
+    assert_eq!(
+        file.references(file.at("a int", 0), false),
+        [(2, "a"), (2, "add.a"), (2, "$1")]
+    );
+}
+
+#[pgls_test_utils::db_test]
+async fn definition_and_references_of_plpgsql_variables(test_db: PgPool) {
+    let file = NavigationFile::open(
+        &test_db,
+        "create function f(n int) returns int language plpgsql as $$
+<<outer>>
+declare
+  total int := n;
+  step int default 2;
+begin
+  if total > step then
+    return total * step;
+  end if;
+  return outer.total;
+end $$;
+",
+    );
+    assert_eq!(file.definition(file.at("total >", 0)), [(3, "total")]);
+    assert_eq!(file.definition(file.at("step;", 0)), [(4, "step")]);
+    assert_eq!(file.definition(file.at("outer.total", 0)), [(3, "total")]);
+    assert_eq!(
+        file.references(file.at("total", 0), true),
+        [(3, "total"), (6, "total"), (7, "total"), (9, "outer.total")]
+    );
+    // The parameter in a variable's default.
+    assert_eq!(
+        file.definition(file.at(":= n", 0) + TextSize::from(3)),
+        [(0, "n")]
+    );
+}
+
+#[pgls_test_utils::db_test]
+async fn definition_and_references_of_shadowed_plpgsql_variables(test_db: PgPool) {
+    let file = NavigationFile::open(
+        &test_db,
+        "create function f() returns int language plpgsql as $$
+declare
+  x int := 1;
+begin
+  declare
+    x int := 2;
+  begin
+    return x;
+  end;
+  return x;
+end $$;
+",
+    );
+    assert_eq!(file.definition(file.at("x;", 0)), [(5, "x")]);
+    assert_eq!(file.definition(file.at("x;", 1)), [(2, "x")]);
+    assert_eq!(
+        file.references(file.at("x int", 1), true),
+        [(5, "x"), (7, "x")]
+    );
+    assert_eq!(
+        file.references(file.at("x int", 0), true),
+        [(2, "x"), (9, "x")]
+    );
+}
+
+#[pgls_test_utils::db_test]
+async fn definition_of_plpgsql_loop_variables(test_db: PgPool) {
+    let file = NavigationFile::open(
+        &test_db,
+        "create function f(n int) returns int language plpgsql as $$
+declare
+  total int := 0;
+begin
+  for i in 1..n loop
+    total := total + i;
+  end loop;
+  return total;
+end $$;
+",
+    );
+    assert_eq!(file.definition(file.at("i;", 0)), [(4, "i")]);
+    assert_eq!(
+        file.references(file.at("i in", 0), true),
+        [(4, "i"), (5, "i")]
+    );
+}
+
+/// A name that is a column, not a variable, has no definition or references.
+#[pgls_test_utils::db_test]
+async fn columns_in_plpgsql_functions_have_no_definition(test_db: PgPool) {
+    let file = NavigationFile::open(
+        &test_db,
+        "create table items (id int, price int);
+create function f(n int) returns int language plpgsql as $$
+declare
+  total int;
+begin
+  select sum(price) into total from items where id = n;
+  return total;
+end $$;
+",
+    );
+    assert!(file.definition(file.at("price)", 0)).is_empty());
+    assert!(file.definition(file.at("id =", 0)).is_empty());
+    assert!(file.references(file.at("id =", 0), true).is_empty());
+    // The function's name and keywords aren't variables either.
+    assert!(file.definition(file.at("f(", 0)).is_empty());
+    assert!(file.definition(file.at("return", 0)).is_empty());
+    // The parameter in the same statement is.
+    assert_eq!(file.definition(file.at("n;", 0)), [(1, "n")]);
 }

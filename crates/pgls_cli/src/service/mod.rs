@@ -512,8 +512,10 @@ mod tests {
         PullFileDiagnosticsParams,
     };
     use pgls_workspace::features::format::PullFileFormattingParams;
+    use pgls_workspace::features::goto_definition::GoToDefinitionParams;
     use pgls_workspace::features::inlay_hints::PullInlayHintsParams;
     use pgls_workspace::features::on_hover::OnHoverParams;
+    use pgls_workspace::features::references::FindReferencesParams;
     use pgls_workspace::features::semantic_tokens::PullSemanticTokensParams;
     use pgls_workspace::workspace::{
         ChangeFileParams, CloseFileParams, FindProjectParams, GetFileContentParams,
@@ -724,6 +726,23 @@ mod tests {
                 project_key,
                 path: path.clone(),
                 position: TextSize::new(0),
+            })
+            .unwrap();
+        client
+            .go_to_definition(GoToDefinitionParams {
+                generation: None,
+                project_key,
+                path: path.clone(),
+                position: TextSize::new(0),
+            })
+            .unwrap();
+        client
+            .find_references(FindReferencesParams {
+                generation: None,
+                project_key,
+                path: path.clone(),
+                position: TextSize::new(0),
+                include_declaration: true,
             })
             .unwrap();
         client
