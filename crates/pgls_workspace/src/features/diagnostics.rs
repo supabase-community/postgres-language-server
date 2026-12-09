@@ -51,6 +51,10 @@ pub struct PullDiagnosticsResult {
     /// document changed, e.g. by an edit or by a settings change. It has no diagnostics then,
     /// which doesn't mean that the document has none.
     pub stopped: bool,
+    /// Whether the settings use a database that the pull couldn't use, e.g. because it can't be
+    /// reached: the diagnostics lack those that need its catalog.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub without_database: bool,
 }
 
 impl PullDiagnosticsResult {
@@ -80,6 +84,7 @@ impl PullDiagnosticsResult {
             skipped_diagnostics: u32::try_from(skipped).unwrap_or(u32::MAX),
             version: None,
             stopped: false,
+            without_database: false,
         }
     }
 }
@@ -97,6 +102,10 @@ pub struct CheckDatabaseConnectionParams {
 pub struct CheckDatabaseConnectionResult {
     /// Why the configured databases cannot be used, one message per database that can't.
     pub errors: Vec<String>,
+    /// In how many milliseconds the first of the databases that can't be used is tried again,
+    /// if they are backed off. A check before then finds them unusable without connecting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

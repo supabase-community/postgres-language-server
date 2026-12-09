@@ -16,7 +16,8 @@ pub(crate) struct SplitResult {
     /// The statement keywords after a token that needs an operand, see [`Splitter::at_operand`].
     pub operand_keywords: OperandKeywords,
     /// The statement keywords after a statement that doesn't parse, see
-    /// [`Splitter::after_unfinished_statement`].
+    /// [`Splitter::after_unfinished_statement`], or after a name that ends one that does, see
+    /// [`Splitter::after_name_keyword`].
     pub unfinished_keywords: OperandKeywords,
 }
 
@@ -162,7 +163,8 @@ pub(crate) struct Splitter<'a> {
     hold_back_statement_starts: bool,
     /// The tokens of the statement keywords after a token that needs an operand.
     operand_keywords: Vec<usize>,
-    /// The tokens of the statement keywords after a statement that doesn't parse.
+    /// The tokens of the statement keywords after a statement that doesn't parse, or after a
+    /// name that ends one that does.
     unfinished_keywords: Vec<usize>,
     /// How often [`Splitter::statement_parses`] parsed the start of the current
     /// statement.
@@ -347,11 +349,31 @@ impl<'a> Splitter<'a> {
     }
 
     /// Whether the token at `idx` ends an operand: a name, a constant, a parameter, a `)` or a
-    /// `]`. Keywords are left out, as many of them need an operand after them.
+    /// `]`, or a keyword that is an expression on its own, like `null` or `current_user`
+    /// ([`AexprConst`] and [`SQLValueFunction`]). Other keywords are left out, as many of them
+    /// need an operand after them.
+    ///
+    /// [`AexprConst`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17354
+    /// [`SQLValueFunction`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L15820
     fn ends_operand(&self, idx: usize) -> bool {
         matches!(
             self.kind(idx),
-            SyntaxKind::INT_NUMBER
+            SyntaxKind::NULL_KW
+                | SyntaxKind::TRUE_KW
+                | SyntaxKind::FALSE_KW
+                | SyntaxKind::CURRENT_DATE_KW
+                | SyntaxKind::CURRENT_TIME_KW
+                | SyntaxKind::CURRENT_TIMESTAMP_KW
+                | SyntaxKind::LOCALTIME_KW
+                | SyntaxKind::LOCALTIMESTAMP_KW
+                | SyntaxKind::CURRENT_ROLE_KW
+                | SyntaxKind::CURRENT_USER_KW
+                | SyntaxKind::SESSION_USER_KW
+                | SyntaxKind::SYSTEM_USER_KW
+                | SyntaxKind::USER_KW
+                | SyntaxKind::CURRENT_CATALOG_KW
+                | SyntaxKind::CURRENT_SCHEMA_KW
+                | SyntaxKind::INT_NUMBER
                 | SyntaxKind::FLOAT_NUMBER
                 | SyntaxKind::IDENT
                 | SyntaxKind::STRING

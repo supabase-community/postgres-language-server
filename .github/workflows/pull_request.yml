@@ -51,13 +51,16 @@ env:
   RUST_LOG: info
   RUST_BACKTRACE: 1
   RUSTUP_WINDOWS_PATH_ADD_BIN: 1
+  # insta looks for the workspace root with `cargo metadata` in every process, and nextest runs every test in a
+  # process of its own (ruff #31446, uv #23539).
+  INSTA_WORKSPACE_ROOT: ${{ github.workspace }}
 
 jobs:
   # Docs-only changes skip the build and test jobs, but still run the checks that cover docs:
   # formatting, codegen (which generates parts of the docs) and the docs build.
   changes:
     name: Detect Changes
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     outputs:
       code: ${{ github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' }}
@@ -120,7 +123,7 @@ jobs:
   format:
     name: Format
     needs: changes
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
       - name: Checkout PR branch
@@ -165,7 +168,7 @@ jobs:
     name: Lint GitHub Actions
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -181,7 +184,7 @@ jobs:
     name: Unused Dependencies
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
       - name: Checkout PR Branch
@@ -199,7 +202,7 @@ jobs:
     name: Lint Project
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
     steps:
       - name: Checkout PR Branch
@@ -213,13 +216,11 @@ jobs:
           cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      # One cache per kind of build, written by the runs on main and restored by pull requests.
-      # Swatinem keys it on the lockfile and the toolchain, so it follows main.
+      # One sticky disk per kind of build, written by the runs on main and mounted by pull requests.
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
+        uses: ./.github/actions/cargo-cache
         with:
-          shared-key: lint
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: lint
 
       # we need to use the same database as we do locally for sqlx prepare to output the same hashes
       - name: Setup Postgres
@@ -237,7 +238,18 @@ jobs:
         with:
           tree-sitter-ref: v0.25.9
 
+      # There is no prebuilt sqlx-cli, so install-action builds it from source (~80 s).
+      - name: Restore sqlx-cli
+        id: sqlx-cli
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/sqlx
+            ~/.cargo/bin/cargo-sqlx
+          key: sqlx-cli-0.8.6-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
+
       - name: Setup sqlx-cli
+        if: steps.sqlx-cli.outputs.cache-hit != 'true'
         uses: taiki-e/install-action@v2
         with:
           tool: sqlx-cli@0.8.6
@@ -279,7 +291,7 @@ jobs:
     name: Formatter Option Matrix
     needs: changes
     if: needs.changes.outputs.formatter == 'true'
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
     steps:
       - name: Checkout PR branch
@@ -293,10 +305,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
+        uses: ./.github/actions/cargo-cache
         with:
-          shared-key: formatter-option-matrix
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: formatter-option-matrix
       - name: Run the option matrix
         run: cargo test -p pgls_pretty_print --release --test option_matrix -- --ignored
 
@@ -307,7 +318,7 @@ jobs:
     name: Build Release
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
     steps:
       - name: Checkout PR branch
@@ -321,10 +332,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
+        uses: ./.github/actions/cargo-cache
         with:
-          shared-key: release
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: release
       - uses: actions/cache@v5
         with:
           path: |
@@ -363,7 +373,7 @@ jobs:
     name: Fuzz Targets
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 20
     steps:
       - name: Checkout PR branch
@@ -381,11 +391,10 @@ jobs:
       - name: Use the root lockfile
         run: cp Cargo.lock fuzz/Cargo.lock
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
+        uses: ./.github/actions/cargo-cache
         with:
-          shared-key: fuzz-targets
-          workspaces: fuzz -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: fuzz-targets
+          path: fuzz/target
       - uses: actions/cache@v5
         with:
           path: |
@@ -407,7 +416,7 @@ jobs:
     name: Corpus
     needs: [changes, build-release]
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     steps:
       - name: Checkout PR branch
@@ -440,25 +449,37 @@ jobs:
     name: Test (${{ matrix.os }}${{ matrix.postgres != 15 && format(', Postgres {0}', matrix.postgres) || '' }})
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    env:
+      # LLD instead of MSVC's link.exe for the ~120 test binaries.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
     strategy:
       # A failure on one platform or major doesn't cancel the others, so it shows where it fails.
       fail-fast: false
+      # `os` names the job: branch protection requires "Test (ubuntu-24.04)", "Test (windows-2025)" and
+      # "Test (macos-15)" by name, so a new name needs the protection updated too. `runner` is where it runs. Windows
+      # sets how long the run takes (~8 min), so Linux needs no more than 8 cores to finish before it. On 16 cores
+      # Windows takes ~6 min, but costs twice as much per minute.
       matrix:
         include:
-          # use the same images we use for compiling
-          - os: windows-2022
+          - os: windows-2025
+            runner: blacksmith-8vcpu-windows-2025
             postgres: 15
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
+            runner: blacksmith-8vcpu-ubuntu-2404
             postgres: 15
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
+            runner: blacksmith-8vcpu-ubuntu-2404
             postgres: 16
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
+            runner: blacksmith-8vcpu-ubuntu-2404
             postgres: 17
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
+            runner: blacksmith-8vcpu-ubuntu-2404
             postgres: 18
           - os: macos-15
+            runner: blacksmith-6vcpu-macos-15
             postgres: 15
     steps:
       - name: Checkout PR branch
@@ -473,11 +494,27 @@ jobs:
           cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Blacksmith's sticky disks are Linux only. The other platforms keep Swatinem's cache, in Blacksmith's cache.
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: test
+          commit: ${{ matrix.postgres == 15 }}
+      # With the workspace crates, which .github/actions/source-mtimes keeps fresh.
+      - name: Cache Rust build
+        if: runner.os != 'Linux'
+        uses: Swatinem/rust-cache@v2.9.3
         with:
           shared-key: test-${{ runner.os }}
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.postgres == 15 }}
+          cache-workspace-crates: true
+          cache-directories: ~/.cache/pgls-source-blobs
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Restore the source mtimes
+        if: runner.os != 'Linux'
+        uses: ./.github/actions/source-mtimes
+        with:
+          manifest: ~/.cache/pgls-source-blobs/manifest
 
       - name: Setup Postgres
         uses: ./.github/actions/setup-postgres
@@ -526,7 +563,7 @@ jobs:
     name:
       Test JS Packages
       # use the same image we use for compiling
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 15
     services:
       postgres:
@@ -570,24 +607,24 @@ jobs:
     name: Test WASM Package
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
+    env:
+      # Emscripten's system libraries, which it builds at the first link, on the target directory's disk.
+      EM_CACHE: ${{ github.workspace }}/target/.emscripten-cache
     steps:
       - name: Checkout PR branch
         uses: actions/checkout@v4
         with:
           submodules: true
 
-      - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
+      - name: Setup Nix
+        uses: ./.github/actions/setup-nix
 
-      # The toolchain is the dev shell's, so the cache asks it for cargo and rustc.
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
+        uses: ./.github/actions/cargo-cache
         with:
-          shared-key: wasm
-          cmd-format: nix develop --command {0}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: wasm
 
       - name: Install JS dependencies
         run: nix develop --command bun install
@@ -609,7 +646,7 @@ jobs:
   codegen:
     name: Check Codegen
     needs: changes
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 20
     services:
       postgres:
@@ -633,10 +670,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
+        uses: ./.github/actions/cargo-cache
         with:
-          shared-key: codegen
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: codegen
       # The release binary, because building taplo-cli without its lockfile picks up
       # dependencies that need a newer Rust than our toolchain.
       - name: Install taplo
@@ -679,7 +715,7 @@ jobs:
     name: Build Docs
     needs: changes
     if: needs.changes.outputs.docs == 'true'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
