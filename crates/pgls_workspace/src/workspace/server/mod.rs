@@ -1689,6 +1689,7 @@ impl Workspace for WorkspaceServer {
         info!("Pulled {:?} diagnostic(s)", diagnostics.len());
         Ok(PullDiagnosticsResult {
             version: Some(doc.version()),
+            without_database: settings.db.enable_connection && !analysis.with_catalog(),
             ..PullDiagnosticsResult::limited(diagnostics, params.max_diagnostics)
         })
     }

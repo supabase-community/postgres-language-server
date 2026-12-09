@@ -56,7 +56,8 @@ const SWAPS: &[(&str, &str)] = &[("CURRENT_ROLE", "IDENT"), ("PARAM", "SCONST")]
 /// The names of options that an action of `gram.y` looks up, put in place of [`IDENTIFIERS`] when
 /// Postgres rejects a sentence, after [`SWAPS`]: `PARTITION BY list`, `FOR VALUES WITH (modulus 1,
 /// remainder 1)`, an XMLTABLE column's `default`, `AS permissive` of a policy, a role's
-/// `superuser` and `ENCODING utf8`. They are quoted, so they stay identifiers.
+/// `superuser` and `ENCODING utf8`. They are quoted, so they stay identifiers. Then each of them
+/// again with all of [`SWAPS`], for `CREATE ROLE superuser` and a JSON_TABLE path.
 const OPTION_NAMES: &[&[&str]] = &[
     &["\"list\""],
     &["\"modulus\"", "\"remainder\""],
@@ -65,6 +66,23 @@ const OPTION_NAMES: &[&[&str]] = &[
     &["\"superuser\""],
     &["\"utf8\""],
 ];
+
+/// The most parses of a sentence, over its spellings and [`Edit`]s. A sentence the precedences of
+/// `gram.y` reject takes at most 9; the others take the rest when an action of `gram.y` rejects
+/// them in any context, like `UNIQUE (SELECT)`. 64 would parse 5 more of the pair sentences.
+const PARSES_PER_SENTENCE_MAX: usize = 32;
+
+/// How many steps of the context of a sentence, from the left side of its rule outward, an
+/// [`Edit`] changes: `WITH TIES` needs an `ORDER BY` two steps out.
+const CONTEXT_DEPTH_MAX: usize = 2;
+
+/// The most rules of a nonterminal other than its shortest, the shortest first, that an [`Edit`]
+/// derives it by.
+const VARIANTS_PER_SYMBOL_MAX: usize = 3;
+
+/// The most places of a nonterminal other than its shortest context, the shortest first, that an
+/// [`Edit`] puts it in.
+const CONTEXTS_PER_STEP_MAX: usize = 4;
 
 /// A sentence of Postgres' grammar whose derivation uses a given rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +102,22 @@ pub(super) struct Rules {
     pub(super) rhs: Vec<Vec<usize>>,
     /// The rules of each nonterminal.
     of: Vec<Vec<usize>>,
+    /// The places of each nonterminal: the rules with it on their right side, and its position.
+    uses: Vec<Vec<(usize, usize)>>,
+    /// The rules of [`AVOIDED_IN_SHORTEST`].
+    avoided: Vec<usize>,
+}
+
+/// The shortest context of a nonterminal from the start symbol.
+#[derive(Clone)]
+struct Context {
+    /// The terminals before the nonterminal.
+    prefix: Vec<usize>,
+    /// The terminals after it.
+    suffix: Vec<usize>,
+    /// The rule with the nonterminal on its right side and its position there, whose left side's
+    /// context this one extends, or `None` for the start symbol.
+    step: Option<(usize, usize)>,
 }
 
 /// The rules with the shortest string each symbol derives and the shortest context of each
@@ -91,7 +125,38 @@ pub(super) struct Rules {
 pub(super) struct Derivations {
     pub(super) rules: Rules,
     shortest: Vec<Option<Vec<usize>>>,
-    contexts: Vec<Option<(Vec<usize>, Vec<usize>)>>,
+    contexts: Vec<Option<Context>>,
+    /// The rules of each nonterminal other than the one of its shortest string that an [`Edit`]
+    /// derives it by, the shortest first, at most [`VARIANTS_PER_SYMBOL_MAX`].
+    variants: Vec<Vec<usize>>,
+}
+
+/// A change to the derivation of a sentence that Postgres rejects in every spelling, though the
+/// grammar's tables accept it: an action of `gram.y` rejects the shortest string or context, not
+/// the rule. `$1 FOLLOWING` as the start of a frame needs `BETWEEN UNBOUNDED PRECEDING AND`
+/// before it ([`Context`](Edit::Context)), `WITH TIES` an `ORDER BY` in place of the empty
+/// `opt_sort_clause` ([`Sibling`](Edit::Sibling)), and a hash partition bound both `modulus` and
+/// `remainder`, a list of two ([`Operand`](Edit::Operand)). The terminals of the rule and of the
+/// pair's second rule stay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Edit {
+    /// The nonterminal at `at` of the rule's right side, with the pair's second rule put in,
+    /// derived by `rule`.
+    Operand { at: usize, rule: usize },
+    /// The nonterminal at `at` of the rule of the context's `depth`-th step, from the rule's left
+    /// side outward, derived by `rule`.
+    Sibling {
+        depth: usize,
+        at: usize,
+        rule: usize,
+    },
+    /// The context's `depth`-th step replaced by the nonterminal at `at` of `rule`, in the
+    /// shortest context of its left side.
+    Context {
+        depth: usize,
+        rule: usize,
+        at: usize,
+    },
 }
 
 impl LrParser {
@@ -104,13 +169,13 @@ impl LrParser {
     /// The terminals are keywords, the punctuation, `1`, `1.5`, `$1`, `b'1'`, `x'1f'`, `||` for
     /// an operator, and the identifiers and strings round robin from small sets of names that
     /// need quotes and of strings. A sentence that Postgres doesn't parse as one statement is
-    /// written again with each of [`SWAPS`] and then [`OPTION_NAMES`], and kept as is if none
-    /// parses.
+    /// written again with each of [`SWAPS`] and then [`OPTION_NAMES`], then with each [`Edit`] if
+    /// the grammar's tables accept it, and kept as is if none parses.
     /// The rules of the modes for PL/pgSQL expressions and type names derive no text: their first
     /// token comes from `raw_parser`, not from the text.
     ///
     /// Cost: about rules × nonterminals steps for the shortest strings, and a parse per sentence
-    /// and per spelling tried; about 0.5 s in debug.
+    /// and per spelling tried, at most [`PARSES_PER_SENTENCE_MAX`]; about 0.5 s in debug.
     pub fn rule_sentences() -> Vec<RuleSentence> {
         let derivations = Derivations::new();
         derivations.written((2..derivations.rules.lhs.len()).map(|rule| (rule, None)))
@@ -122,7 +187,7 @@ impl LrParser {
     /// shortest has one. About 8 times as many as [`LrParser::rule_sentences`], and spelled the
     /// same way.
     ///
-    /// Cost: about 1.7 s in debug and 0.2 s in release, most of it parsing each sentence.
+    /// Cost: about 2 s in debug and 0.25 s in release, most of it parsing each sentence.
     pub fn rule_pair_sentences() -> Vec<RuleSentence> {
         let derivations = Derivations::new();
         derivations.written(
@@ -138,10 +203,12 @@ impl Derivations {
         let rules = Rules::read();
         let shortest = rules.shortest_strings();
         let contexts = rules.shortest_contexts(&shortest);
+        let variants = rules.variants(&shortest);
         Self {
             rules,
             shortest,
             contexts,
+            variants,
         }
     }
 
@@ -171,71 +238,251 @@ impl Derivations {
     }
 
     /// The sentence of `rule` and `inner` and `true` in the first spelling that Postgres parses
-    /// as one statement: as is, with each of [`SWAPS`], and with each of [`OPTION_NAMES`]. Else
-    /// the sentence as is and `false`.
+    /// as one statement: as is, with each of [`SWAPS`], and with each of [`OPTION_NAMES`]; then,
+    /// if the grammar's tables accept it, with each of [`OPTION_NAMES`] and all of [`SWAPS`], and
+    /// with each of [`Derivations::edits`] as is and then in the other spellings, in at most
+    /// [`PARSES_PER_SENTENCE_MAX`] parses. Else the sentence as is and `false`. A sentence the
+    /// tables reject is a reading the precedences of `gram.y` remove, which no other spelling or
+    /// context brings back.
     fn spelled(&self, rule: usize, inner: Option<(usize, usize)>) -> Option<(String, bool)> {
-        let spellings = std::iter::once((None, IDENTIFIERS))
-            .chain(SWAPS.iter().map(|&swap| (Some(swap), IDENTIFIERS)))
-            .chain(OPTION_NAMES.iter().map(|&names| (None, names)));
-        let mut first: Option<String> = None;
-        for (swap, identifiers) in spellings {
-            let swap = swap.and_then(|(from, to)| Some((Rules::symbol(from)?, Rules::symbol(to)?)));
-            let sql = Rules::render(&self.sentence(rule, inner, swap)?, identifiers);
-            if first.as_ref() == Some(&sql) {
+        let swaps = SWAPS
+            .iter()
+            .filter_map(|&(from, to)| Some((Rules::symbol(from)?, Rules::symbol(to)?)))
+            .collect::<Vec<_>>();
+        let spellings = std::iter::once((&[][..], IDENTIFIERS))
+            .chain(swaps.chunks(1).map(|swap| (swap, IDENTIFIERS)))
+            .chain(OPTION_NAMES.iter().map(|&names| (&[][..], names)))
+            .chain(OPTION_NAMES.iter().map(|&names| (swaps.as_slice(), names)));
+        let as_derived = 1 + swaps.len() + OPTION_NAMES.len();
+        let edits = std::cell::OnceCell::new();
+        let each_edit = || {
+            std::iter::once_with(|| edits.get_or_init(|| self.edits(rule, inner)))
+                .flatten()
+                .map(|&edit| Some(edit))
+        };
+        // Each edit as is first: most need no other spelling.
+        let attempts = spellings
+            .clone()
+            .map(|spelling| (None, spelling))
+            .chain(each_edit().map(|edit| (edit, (&[][..], IDENTIFIERS))))
+            .chain(each_edit().flat_map(|edit| {
+                spellings
+                    .clone()
+                    .skip(1)
+                    .map(move |spelling| (edit, spelling))
+            }))
+            .enumerate();
+        let mut tried: Vec<String> = Vec::new();
+        let mut accepted: Option<bool> = None;
+        for (attempt, (edit, (swaps, identifiers))) in attempts {
+            if tried.len() >= PARSES_PER_SENTENCE_MAX {
+                break;
+            }
+            if attempt >= as_derived
+                && !*accepted.get_or_insert_with(|| {
+                    tried.first().is_some_and(|first| LrParser::parses(first))
+                })
+            {
+                break;
+            }
+            let Some(symbols) = self.sentence(rule, inner, swaps, edit) else {
+                // Only an edit can fail to derive, not the sentence the edits change.
+                edit?;
+                continue;
+            };
+            let sql = Rules::render(&symbols, identifiers);
+            if tried.contains(&sql) {
                 continue;
             }
             if crate::parse(&sql).is_ok_and(|parsed| parsed.stmts().len() == 1) {
                 return Some((sql, true));
             }
-            first.get_or_insert(sql);
+            tried.push(sql);
         }
-        first.map(|sql| (sql, false))
+        if tried.len() >= PARSES_PER_SENTENCE_MAX {
+            tracing::debug!(
+                "rule_sentences: no spelling of {} in {PARSES_PER_SENTENCE_MAX} parses",
+                self.rules.describe(rule)
+            );
+        }
+        tried.into_iter().next().map(|sql| (sql, false))
     }
 
     /// The terminals of a sentence whose derivation uses `rule`: its left side in its shortest
     /// context, with each symbol of its right side derived to its shortest string, or, with
-    /// `inner` as `(at, inner)`, the symbol at `at` derived by the rule `inner` instead. With
-    /// `swap` as `(from, to)`, the terminal `from` is `to` in the context and the shortest strings,
-    /// but not on the right side of `rule` and `inner`. `None` if there's no such sentence.
+    /// `inner` as `(at, inner)`, the symbol at `at` derived by the rule `inner` instead, changed by
+    /// `edit`. With `swaps` of `(from, to)`, the terminal `from` is `to` in the context and the
+    /// shortest strings, but not on the right side of `rule` and `inner`. `None` if there's no
+    /// such sentence.
     pub(super) fn sentence(
         &self,
         rule: usize,
         inner: Option<(usize, usize)>,
-        swap: Option<(usize, usize)>,
+        swaps: &[(usize, usize)],
+        edit: Option<Edit>,
     ) -> Option<Vec<usize>> {
-        let swapped = |symbols: &[usize]| {
-            symbols
+        let swapped = |symbol: usize| {
+            swaps
                 .iter()
-                .map(|&symbol| match swap {
-                    Some((from, to)) if from == symbol => to,
-                    _ => symbol,
-                })
-                .collect::<Vec<_>>()
+                .find(|&&(from, _)| from == symbol)
+                .map_or(symbol, |&(_, to)| to)
         };
+        // A symbol of the context or of a shortest string.
         let derived = |symbol: usize| -> Option<Vec<usize>> {
-            let string = self.shortest.get(symbol)?.as_ref()?;
-            if symbol < YYNTOKENS as usize {
-                return Some(string.clone());
-            }
-            Some(swapped(string))
+            Some(
+                self.shortest
+                    .get(symbol)?
+                    .as_ref()?
+                    .iter()
+                    .map(|&symbol| swapped(symbol))
+                    .collect(),
+            )
         };
-        let (prefix, suffix) = self.contexts.get(*self.rules.lhs.get(rule)?)?.as_ref()?;
-        let mut symbols = swapped(prefix);
-        for (at, &symbol) in self.rules.rhs.get(rule)?.iter().enumerate() {
-            match inner {
-                Some((inner_at, inner)) if inner_at == at => {
-                    if self.rules.lhs.get(inner) != Some(&symbol) {
-                        return None;
-                    }
-                    for &symbol in self.rules.rhs.get(inner)? {
-                        symbols.extend(derived(symbol)?);
-                    }
+        let variant = |rule: usize| -> Option<Vec<usize>> {
+            self.rules
+                .rhs
+                .get(rule)?
+                .iter()
+                .try_fold(Vec::new(), |mut string, &symbol| {
+                    string.extend(derived(symbol)?);
+                    Some(string)
+                })
+        };
+        let body = self.body(rule, inner)?;
+        let (mut steps, replaced) = match edit {
+            Some(Edit::Sibling { depth, .. }) => (depth, None),
+            Some(Edit::Context { depth, rule, at }) => (depth.checked_sub(1)?, Some((rule, at))),
+            Some(Edit::Operand { .. }) | None => (0, None),
+        };
+        let mut symbol = *self.rules.lhs.get(rule)?;
+        let mut path = Vec::with_capacity(steps + 1);
+        while steps > 0 {
+            let (rule, at) = self.contexts.get(symbol)?.as_ref()?.step?;
+            path.push((rule, at));
+            symbol = *self.rules.lhs.get(rule)?;
+            steps -= 1;
+        }
+        if let Some((rule, at)) = replaced {
+            if self.rules.rhs.get(rule)?.get(at) != Some(&symbol) {
+                return None;
+            }
+            path.push((rule, at));
+            symbol = *self.rules.lhs.get(rule)?;
+        }
+        let context = self.contexts.get(symbol)?.as_ref()?;
+        // The symbol at `at` of the rule of the `depth`-th step of `path`.
+        let sibling = |depth: usize, at: usize, symbol: usize| match edit {
+            Some(Edit::Sibling {
+                depth: edited,
+                at: edited_at,
+                rule,
+            }) if (edited, edited_at) == (depth, at) => variant(rule),
+            _ => derived(symbol),
+        };
+        let mut symbols = context
+            .prefix
+            .iter()
+            .map(|&symbol| swapped(symbol))
+            .collect::<Vec<_>>();
+        for (depth, &(rule, at)) in path.iter().enumerate().rev() {
+            for (before, &symbol) in self.rules.rhs.get(rule)?.get(..at)?.iter().enumerate() {
+                symbols.extend(sibling(depth + 1, before, symbol)?);
+            }
+        }
+        for (at, &symbol) in body.iter().enumerate() {
+            match edit {
+                Some(Edit::Operand { at: edited, rule }) if edited == at => {
+                    symbols.extend(variant(rule)?);
+                }
+                // Not swapped, and `None` for a terminal without a text.
+                _ if symbol < YYNTOKENS as usize => {
+                    symbols.extend(self.shortest.get(symbol)?.as_ref()?);
                 }
                 _ => symbols.extend(derived(symbol)?),
             }
         }
-        symbols.extend(swapped(suffix));
+        for (depth, &(rule, at)) in path.iter().enumerate() {
+            let rhs = self.rules.rhs.get(rule)?;
+            for (after, &symbol) in rhs.iter().enumerate().skip(at + 1) {
+                symbols.extend(sibling(depth + 1, after, symbol)?);
+            }
+        }
+        symbols.extend(context.suffix.iter().map(|&symbol| swapped(symbol)));
         Some(symbols)
+    }
+
+    /// The right side of `rule`, with the right side of the rule `inner` in place of the symbol
+    /// at `at` for `inner` as `(at, inner)`, if that's its left side.
+    fn body(&self, rule: usize, inner: Option<(usize, usize)>) -> Option<Vec<usize>> {
+        let rhs = self.rules.rhs.get(rule)?;
+        let Some((at, inner)) = inner else {
+            return Some(rhs.clone());
+        };
+        if self.rules.lhs.get(inner) != rhs.get(at) {
+            return None;
+        }
+        Some(
+            [
+                rhs.get(..at)?,
+                self.rules.rhs.get(inner)?,
+                rhs.get(at + 1..)?,
+            ]
+            .concat(),
+        )
+    }
+
+    /// The [`Edit`]s of the sentence of `rule` and `inner`, the nearest to the rule first: the
+    /// operands of its right side, then at each step of its context up to [`CONTEXT_DEPTH_MAX`]
+    /// the other places of the step's nonterminal and the other rules of the step's siblings.
+    fn edits(&self, rule: usize, inner: Option<(usize, usize)>) -> Vec<Edit> {
+        let mut edits = Vec::new();
+        let variants = |symbol: usize| self.variants.get(symbol).into_iter().flatten().copied();
+        for (at, &symbol) in self.body(rule, inner).iter().flatten().enumerate() {
+            edits.extend(variants(symbol).map(|rule| Edit::Operand { at, rule }));
+        }
+        let mut symbol = self.rules.lhs.get(rule).copied();
+        for depth in 1..=CONTEXT_DEPTH_MAX {
+            let Some(context) = symbol.and_then(|symbol| self.contexts.get(symbol)?.as_ref())
+            else {
+                break;
+            };
+            // The other places, the shortest context first, ties in the order of the rules.
+            let mut places = symbol
+                .and_then(|symbol| self.rules.uses.get(symbol))
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|&(rule, at)| {
+                    Some((rule, at)) != context.step && !self.rules.avoided.contains(&rule)
+                })
+                .filter_map(|(rule, at)| {
+                    let context = self.contexts.get(*self.rules.lhs.get(rule)?)?.as_ref()?;
+                    let siblings = self.rules.rhs.get(rule)?.iter().enumerate();
+                    let len = siblings.filter(|&(sibling, _)| sibling != at).try_fold(
+                        context.prefix.len() + context.suffix.len(),
+                        |len, (_, &symbol)| Some(len + self.shortest.get(symbol)?.as_ref()?.len()),
+                    )?;
+                    Some((len, Edit::Context { depth, rule, at }))
+                })
+                .collect::<Vec<_>>();
+            places.sort_by_key(|&(len, _)| len);
+            edits.extend(
+                places
+                    .into_iter()
+                    .take(CONTEXTS_PER_STEP_MAX)
+                    .map(|(_, edit)| edit),
+            );
+            let Some((step, step_at)) = context.step else {
+                break;
+            };
+            for (at, &symbol) in self.rules.rhs.get(step).into_iter().flatten().enumerate() {
+                if at != step_at {
+                    edits.extend(variants(symbol).map(|rule| Edit::Sibling { depth, at, rule }));
+                }
+            }
+            symbol = self.rules.lhs.get(step).copied();
+        }
+        edits
     }
 
     /// Each rule with the position of a nonterminal on its right side and a rule of that
@@ -278,6 +525,7 @@ impl Rules {
         let mut lhs = Vec::with_capacity(rules);
         let mut rhs = Vec::with_capacity(rules);
         let mut of = vec![Vec::new(); YYTNAME.len()];
+        let mut uses = vec![Vec::new(); YYTNAME.len()];
         for rule in 0..rules {
             let left = YYR1.get(rule).map_or(0, |&symbol| usize::from(symbol));
             let start = YYPRHS.get(rule).map_or(0, |&start| usize::from(start));
@@ -293,10 +541,27 @@ impl Rules {
             {
                 rules.push(rule);
             }
+            if rule > 1 {
+                for (at, &symbol) in right.iter().enumerate() {
+                    if let Some(places) = uses.get_mut(symbol) {
+                        places.push((rule, at));
+                    }
+                }
+            }
             lhs.push(left);
             rhs.push(right);
         }
-        Self { lhs, rhs, of }
+        let mut rules = Self {
+            lhs,
+            rhs,
+            of,
+            uses,
+            avoided: Vec::new(),
+        };
+        rules.avoided = (2..rules.lhs.len())
+            .filter(|&rule| AVOIDED_IN_SHORTEST.contains(&rules.describe(rule).as_str()))
+            .collect();
+        rules
     }
 
     /// The number of the symbol named `name` in `gram.y`, like `PARAM`.
@@ -351,7 +616,6 @@ impl Rules {
         let mut shortest: Vec<Option<Vec<usize>>> = (0..YYTNAME.len())
             .map(|symbol| Self::terminal_text(symbol).map(|_| vec![symbol]))
             .collect();
-        let avoided = self.avoided();
         let rounds_max = YYTNAME.len();
         for _ in 0..rounds_max {
             let mut best: Option<(usize, usize)> = None;
@@ -359,7 +623,7 @@ impl Rules {
                 let (Some(&lhs), Some(rhs)) = (self.lhs.get(rule), self.rhs.get(rule)) else {
                     continue;
                 };
-                if avoided.contains(&rule) {
+                if self.avoided.contains(&rule) {
                     continue;
                 }
                 if !matches!(shortest.get(lhs), Some(None)) {
@@ -403,13 +667,9 @@ impl Rules {
     /// and after it, if it has one, by Dijkstra's algorithm: the context of a symbol on the right
     /// side of a rule is the context of the rule's left side and the shortest strings of the
     /// rest of its right side. The rules of [`AVOIDED_IN_SHORTEST`] give no context.
-    fn shortest_contexts(
-        &self,
-        shortest: &[Option<Vec<usize>>],
-    ) -> Vec<Option<(Vec<usize>, Vec<usize>)>> {
-        let mut contexts: Vec<Option<(Vec<usize>, Vec<usize>)>> = vec![None; YYTNAME.len()];
+    fn shortest_contexts(&self, shortest: &[Option<Vec<usize>>]) -> Vec<Option<Context>> {
+        let mut contexts: Vec<Option<Context>> = vec![None; YYTNAME.len()];
         let mut settled = vec![false; YYTNAME.len()];
-        let avoided = self.avoided();
         // `$accept: parse_toplevel $end`.
         if let Some(start) = self
             .rhs
@@ -417,9 +677,13 @@ impl Rules {
             .and_then(|rhs| rhs.first())
             .and_then(|&start| contexts.get_mut(start))
         {
-            *start = Some((Vec::new(), Vec::new()));
+            *start = Some(Context {
+                prefix: Vec::new(),
+                suffix: Vec::new(),
+                step: None,
+            });
         }
-        let len = |context: &(Vec<usize>, Vec<usize>)| context.0.len() + context.1.len();
+        let len = |context: &Context| context.prefix.len() + context.suffix.len();
         let string = |symbols: &[usize]| -> Option<Vec<usize>> {
             symbols.iter().try_fold(Vec::new(), |mut string, &symbol| {
                 string.extend(shortest.get(symbol)?.as_ref()?);
@@ -439,11 +703,12 @@ impl Rules {
             if let Some(settled) = settled.get_mut(symbol) {
                 *settled = true;
             }
-            let Some((prefix, suffix)) = contexts.get(symbol).cloned().flatten() else {
+            let Some(Context { prefix, suffix, .. }) = contexts.get(symbol).cloned().flatten()
+            else {
                 continue;
             };
             for &rule in self.of.get(symbol).into_iter().flatten() {
-                if avoided.contains(&rule) {
+                if self.avoided.contains(&rule) {
                     continue;
                 }
                 let rhs = self.rhs.get(rule).map_or(&[][..], Vec::as_slice);
@@ -457,10 +722,11 @@ impl Rules {
                     ) else {
                         continue;
                     };
-                    let candidate = (
-                        [prefix.as_slice(), &before].concat(),
-                        [after.as_slice(), &suffix].concat(),
-                    );
+                    let candidate = Context {
+                        prefix: [prefix.as_slice(), &before].concat(),
+                        suffix: [after.as_slice(), &suffix].concat(),
+                        step: Some((rule, at)),
+                    };
                     if len(&candidate) > SENTENCE_TOKENS_MAX {
                         continue;
                     }
@@ -478,10 +744,39 @@ impl Rules {
         contexts
     }
 
-    /// The rules of [`AVOIDED_IN_SHORTEST`].
-    fn avoided(&self) -> Vec<usize> {
-        (2..self.lhs.len())
-            .filter(|&rule| AVOIDED_IN_SHORTEST.contains(&self.describe(rule).as_str()))
+    /// The rules of each nonterminal other than the one of its shortest string, those of
+    /// [`AVOIDED_IN_SHORTEST`] and those with the same string, by the length of their string and
+    /// then in the order of the rules, at most [`VARIANTS_PER_SYMBOL_MAX`].
+    fn variants(&self, shortest: &[Option<Vec<usize>>]) -> Vec<Vec<usize>> {
+        let string = |rule: usize| -> Option<Vec<usize>> {
+            self.rhs
+                .get(rule)?
+                .iter()
+                .try_fold(Vec::new(), |mut string, &symbol| {
+                    string.extend(shortest.get(symbol)?.as_ref()?);
+                    Some(string)
+                })
+        };
+        (0..YYTNAME.len())
+            .map(|symbol| {
+                let mut variants = self
+                    .of
+                    .get(symbol)
+                    .into_iter()
+                    .flatten()
+                    .filter(|&rule| !self.avoided.contains(rule))
+                    .filter_map(|&rule| Some((string(rule)?, rule)))
+                    .filter(|(string, _)| {
+                        shortest.get(symbol).and_then(Option::as_ref) != Some(string)
+                    })
+                    .collect::<Vec<_>>();
+                variants.sort_by_key(|(string, _)| string.len());
+                variants
+                    .into_iter()
+                    .take(VARIANTS_PER_SYMBOL_MAX)
+                    .map(|(_, rule)| rule)
+                    .collect()
+            })
             .collect()
     }
 
@@ -567,6 +862,33 @@ mod tests {
         assert_eq!(
             statistics,
             Some("ALTER STATISTICS a SET STATISTICS DEFAULT")
+        );
+    }
+
+    /// Each kind of [`Edit`] on a sentence that an action of `gram.y` rejects as derived.
+    #[test]
+    fn an_edit_where_an_action_rejects_the_sentence() {
+        let sentences = LrParser::rule_sentences();
+        let sql = |rule: &str| {
+            sentences
+                .iter()
+                .find(|sentence| sentence.rule == rule)
+                .map(|sentence| sentence.sql.as_str())
+        };
+        assert_eq!(
+            sql("frame_bound: a_expr FOLLOWING"),
+            Some("SELECT WINDOW a AS ( RANGE BETWEEN UNBOUNDED PRECEDING AND $1 FOLLOWING )")
+        );
+        assert_eq!(
+            sql("limit_clause: FETCH first_or_next row_or_rows WITH TIES"),
+            Some("SELECT ORDER BY $1 FETCH FIRST ROW WITH TIES")
+        );
+        assert_eq!(
+            sql("PartitionBoundSpec: FOR VALUES WITH '(' hash_partbound ')'"),
+            Some(
+                "CREATE TABLE \"modulus\" PARTITION OF \"remainder\" FOR VALUES WITH ( \"modulus\" 1 \
+                 , \"remainder\" 1 )"
+            )
         );
     }
 }
