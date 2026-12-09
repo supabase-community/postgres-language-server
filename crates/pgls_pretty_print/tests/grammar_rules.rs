@@ -5,7 +5,8 @@
 //! printer that drops `DEFAULT` from `SET STATISTICS DEFAULT` passes them. A rule like
 //! `set_statistics_value: DEFAULT` is such a value, and its sentence fails the round trip. A pair
 //! is a value in a place, like a qualified table in `COMMENT ON CONSTRAINT c ON s.t`, which no
-//! regression statement has (#1582).
+//! regression statement has (#1582). `LrParser::keyword_list_sentences` goes a level further in
+//! lists of keyword options, like `INCLUDING ALL EXCLUDING COMMENTS`.
 //!
 //! A refusal of the printer fails the test too: it leaves a statement as written for a comment it
 //! can't place or an empty string `''` the AST doesn't keep (`FormatError`), and a sentence has
@@ -40,6 +41,11 @@ fn a_sentence_of_every_rule_round_trips() {
 #[test]
 fn a_sentence_of_every_rule_pair_round_trips() {
     Sentences(LrParser::rule_pair_sentences()).assert_round_trip();
+}
+
+#[test]
+fn a_sentence_of_every_keyword_list_round_trips() {
+    Sentences(LrParser::keyword_list_sentences()).assert_round_trip();
 }
 
 struct Sentences(Vec<RuleSentence>);
