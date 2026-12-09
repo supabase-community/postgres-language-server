@@ -18,7 +18,7 @@ jobs:
   # runs only when the cache misses.
   corpus-sources:
     name: Corpus Sources
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -29,9 +29,6 @@ jobs:
         with:
           path: target/tmp/corpus
           key: corpus-sources-${{ hashFiles('crates/pgls_cli/tests/corpus.toml') }}
-      - name: Free Disk Space
-        if: steps.cache.outputs.cache-hit != 'true'
-        uses: ./.github/actions/free-disk-space
       - name: Install toolchain
         if: steps.cache.outputs.cache-hit != 'true'
         uses: moonrepo/setup-rust@v1
@@ -54,20 +51,22 @@ jobs:
   # (crates/pgls_cli/tests/grammar_positions.rs). The pull requests check a sample of it.
   grammar-positions:
     name: Grammar Positions
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Free Disk Space
-        uses: ./.github/actions/free-disk-space
       - name: Install toolchain
         uses: moonrepo/setup-rust@v1
         with:
-          cache-base: main
+          cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-grammar-positions
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
@@ -81,20 +80,22 @@ jobs:
   # (crates/pgls_workspace/tests/exhaustive.rs). The pull requests check shorter ones.
   exhaustive:
     name: Exhaustive
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Free Disk Space
-        uses: ./.github/actions/free-disk-space
       - name: Install toolchain
         uses: moonrepo/setup-rust@v1
         with:
-          cache-base: main
+          cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-exhaustive
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
@@ -110,20 +111,22 @@ jobs:
   # statement hides such a part at any affordable size.
   scaling:
     name: Scaling
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Free Disk Space
-        uses: ./.github/actions/free-disk-space
       - name: Install toolchain
         uses: moonrepo/setup-rust@v1
         with:
-          cache-base: main
+          cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-scaling
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
@@ -144,20 +147,22 @@ jobs:
   simulation:
     name: LSP Simulation
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Free Disk Space
-        uses: ./.github/actions/free-disk-space
       - name: Install toolchain
         uses: moonrepo/setup-rust@v1
         with:
-          cache-base: main
+          cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-simulation
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
@@ -178,15 +183,16 @@ jobs:
           PROPTEST_CASES: 20000
           SIMULATION_SECONDS: 600
 
-  # Checks that the splitter splits a document after one or two edits as it splits the new text
-  # (crates/pgls_lsp/tests/split_edited.rs): every first edit of every document of three of the
-  # LSP simulation's statements, with a sampled second edit, then random longer documents, on every
-  # core with a new seed each night. The pull requests check two documents.
-  split-edited:
-    name: Split Edited
+  # Walks fresh seeds of the seeded simulation with faults (crates/pgls_lsp/src/testing/scheduler/
+  # faults.rs) on every core, where the pull requests run the 16 seeds of the test. Each night
+  # starts at another range, so that the seeds of a failure name it; a seed alone reproduces it
+  # with PGLS_FAULT_SEEDS. Then the two exhaustive explorations that the tests skip, in release:
+  # the LSP explorer's (8.7M states, about a minute) and the workspace core's.
+  seeded-simulation:
+    name: Seeded Simulation
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -199,6 +205,53 @@ jobs:
           cache-base: main
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Setup tree-sitter
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.25.9
+      - name: Build
+        run: cargo test --release -p pgls_lsp -p pgls_workspace --lib --no-run
+      # 2,000 seeds a core, about 0.3 s each.
+      - name: Walk
+        run: |
+          seeds=2000
+          start=$(( GITHUB_RUN_NUMBER * 100000 ))
+          for i in $(seq 0 $(( $(nproc) - 1 ))); do
+            from=$(( start + i * seeds ))
+            PGLS_FAULT_SEEDS="$from..$(( from + seeds ))" cargo test --release -p pgls_lsp --lib -- --exact testing::scheduler::faults::tests::seeded_walks_with_faults > "walk-$i.log" 2>&1 &
+          done
+          status=0
+          for job in $(jobs -p); do wait "$job" || status=1; done
+          grep -h -E "seed [0-9]+ failed|panicked" walk-*.log || true
+          exit $status
+      - name: Explore
+        run: |
+          cargo test --release -p pgls_lsp --lib -- --ignored --exact testing::scheduler::tests::every_order_of_a_session_with_a_request_and_a_configuration_change --nocapture
+          cargo test --release -p pgls_workspace --lib -- --ignored --exact workspace::server::explore::tests::every_order_of_requests_while_the_schema_and_settings_change --nocapture
+
+  # Checks that the splitter splits a document after one or two edits as it splits the new text
+  # (crates/pgls_lsp/tests/split_edited.rs): every first edit of every document of three of the
+  # LSP simulation's statements, with a sampled second edit, then random longer documents, on every
+  # core with a new seed each night. The pull requests check two documents.
+  split-edited:
+    name: Split Edited
+    if: github.event_name != 'pull_request'
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install toolchain
+        uses: moonrepo/setup-rust@v1
+        with:
+          cache: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-split-edited
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
@@ -217,7 +270,7 @@ jobs:
   # call every 25th.
   generated-calls:
     name: Generated Calls (Postgres ${{ matrix.postgres }})
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -230,9 +283,14 @@ jobs:
       - name: Install toolchain
         uses: moonrepo/setup-rust@v1
         with:
-          cache-base: main
+          cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-generated-calls
+          commit: ${{ matrix.postgres == 15 }}
       - name: Setup Postgres
         uses: ./.github/actions/setup-postgres
         with:
@@ -254,7 +312,7 @@ jobs:
   fuzz:
     name: Fuzz ${{ matrix.target }}
     needs: corpus-sources
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 60
     # AddressSanitizer keeps the stack of every allocation and free, 30 frames by default, and
     # never frees one. The formatter's recursion makes most of them unique, so formatter_roundtrip
@@ -267,28 +325,38 @@ jobs:
       fail-fast: false
       # 40 minutes in all. lexer_vs_scan and lsp_messages found nothing in 24 local rounds, so most
       # of their time goes to the targets that find bugs, the most to the slowest,
-      # formatter_roundtrip, and to lsp_sessions, which runs a few sessions a second. The
-      # grammar-positions job checks the positions where splitter_vs_parser and formatter_roundtrip
-      # found most of their bugs.
+      # formatter_roundtrip. The grammar-positions job checks the positions where
+      # splitter_vs_parser and formatter_roundtrip found most of their bugs. lsp_steps walks the
+      # session's steps against a workspace with simulated databases, faults and time, the
+      # state machine that lsp_sessions reaches only through the transport, its runtime and the
+      # real clock. Side by side on a loaded 8-core machine, one process each, lsp_steps ran
+      # about 2 inputs a second of up to 3,000 choices each, lsp_sessions 1 of at most 60
+      # actions, and lsp_messages 21. So most of lsp_sessions' time went to lsp_steps:
+      # lsp_sessions keeps what only the transport reaches (ordering on the wire, cancellation,
+      # the blocking pool), and lsp_messages the parameters.
       matrix:
         include:
           - { target: splitter_vs_parser, seconds: 600 }
           - { target: formatter_roundtrip, seconds: 840 }
           - { target: lexer_vs_scan, seconds: 120 }
-          - { target: lsp_messages, seconds: 240, cmin: -use_counters=0 -max_len=4096 -timeout=30 }
-          - { target: lsp_sessions, seconds: 600, cmin: -use_counters=0 -len_control=0 -max_len=4096 -timeout=30 }
+          - { target: lsp_messages, seconds: 180, cmin: -use_counters=0 -max_len=4096 -timeout=30 }
+          - { target: lsp_sessions, seconds: 240, cmin: -use_counters=0 -len_control=0 -max_len=4096 -timeout=30 }
+          - { target: lsp_steps, seconds: 420, cmin: -max_len=1024 -timeout=30 }
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Free Disk Space
-        uses: ./.github/actions/free-disk-space
       - name: Install toolchain
         uses: moonrepo/setup-rust@v1
         with:
-          cache-base: main
+          cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-fuzz-${{ matrix.target }}
+          path: fuzz/target
       - name: Install cargo-fuzz
         uses: taiki-e/install-action@v2
         with:

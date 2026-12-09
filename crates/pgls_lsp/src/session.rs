@@ -644,12 +644,14 @@ impl Session {
             .await
             .unwrap_or_else(|err| {
                 error!("A diagnostics run failed: {err}");
-                None
+                (None, false)
             });
+        let (diagnostics, without_database) = diagnostics;
         let analysed = Event::Analysed {
             slot,
             run,
             diagnostics,
+            without_database,
         };
         self.send(analysed.into()).await;
     }
@@ -674,21 +676,11 @@ impl Session {
         let params = features::diagnostics::CheckDatabaseConnectionParams {
             project_key: self.project_key(&document_path(&uri)),
         };
-        let connection = self
+        let checked = self
             .spawn_blocking(move || workspace.check_database_connection(params))
-            .await;
-        let (reachable, retry_after) = match connection {
-            Ok(Ok(connection)) => (
-                connection.errors.is_empty(),
-                connection.retry_after_ms.map(Duration::from_millis),
-            ),
-            _ => (false, None),
-        };
-        let probed = Event::Probed {
-            reachable,
-            retry_after,
-        };
-        self.send(probed.into()).await;
+            .await
+            .unwrap_or_else(|_| Err(WorkspaceError::runtime("the connection check panicked")));
+        self.send(Event::probed(checked).into()).await;
     }
 
     /// Runs `work` on the runtime, as a job of [`Activity`].

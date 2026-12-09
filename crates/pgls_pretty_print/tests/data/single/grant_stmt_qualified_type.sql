@@ -1,0 +1,1 @@
+GRANT USAGE ON TYPE s.t, u TO r;
