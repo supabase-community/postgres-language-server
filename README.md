@@ -5,7 +5,7 @@ ____
 
   A collection of language tools and a Language Server Protocol (LSP) implementation for Postgres, focusing on developer experience and reliable SQL tooling.
 
-  [Documentation](https://pg-language-server.com/latest/) | [Installation](https://pg-language-server.com/latest/getting_started/) | [CLI Releases](https://github.com/supabase-community/postgres-language-server/releases)
+  [Documentation](https://pg-language-server.com/latest/) | [Installation](https://pg-language-server.com/latest/getting_started/) | [Coding Agents](https://pg-language-server.com/latest/guides/coding_agents/) | [CLI Releases](https://github.com/supabase-community/postgres-language-server/releases)
 
   [VSCode](https://marketplace.visualstudio.com/items?itemName=Supabase.postgrestools) | [Cursor](https://open-vsx.org/extension/supabase/postgrestools) | [Neovim](https://github.com/neovim/nvim-lspconfig/blob/master/doc/configs.md#postgres_lsp) | [Emacs](https://pg-language-server.com/latest/guides/ide_setup/#emacs) | [Helix](https://pg-language-server.com/latest/guides/ide_setup/#helix) | [Zed](https://github.com/LoamStudios/zed-postgres-language-server) | [Sublime Text](https://lsp.sublimetext.io/language_servers/#postgresql)
 </div>
