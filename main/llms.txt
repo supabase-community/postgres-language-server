@@ -120,6 +120,8 @@ One binary, `postgres-language-server`, runs both the CLI and the language serve
 - [lockTimeoutWarning](<https://pg-language-server.com/main/reference/rules/lock-timeout-warning/index.md>)
 - [missingFromClauseEntry](<https://pg-language-server.com/main/reference/rules/missing-from-clause-entry/index.md>)
 - [multipleAlterTable](<https://pg-language-server.com/main/reference/rules/multiple-alter-table/index.md>)
+- [noAutomaticVariableAssignment](<https://pg-language-server.com/main/reference/rules/no-automatic-variable-assignment/index.md>)
+- [noCompositeOutParameter](<https://pg-language-server.com/main/reference/rules/no-composite-out-parameter/index.md>)
 - [noConstantAssignment](<https://pg-language-server.com/main/reference/rules/no-constant-assignment/index.md>)
 - [noCopyClientInFunction](<https://pg-language-server.com/main/reference/rules/no-copy-client-in-function/index.md>)
 - [noIntoWithoutReturning](<https://pg-language-server.com/main/reference/rules/no-into-without-returning/index.md>)

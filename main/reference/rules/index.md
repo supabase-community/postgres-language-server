@@ -23,6 +23,7 @@ Code that fails at runtime for reasons other than names or types.
 | [identifierTooLong](<https://pg-language-server.com/main/reference/rules/identifier-too-long/index.md>) ✅ 🔧 | Identifiers longer than 63 bytes are silently truncated. | [squawk/identifier-too-long](<https://squawkhq.com/docs/identifier-too-long>) |
 | [invalidDropTypeSignature](<https://pg-language-server.com/main/reference/rules/invalid-drop-type-signature/index.md>) ✅ | `DROP TYPE` and `DROP DOMAIN` don't take a parameter list. |  |
 | [invalidFormatString](<https://pg-language-server.com/main/reference/rules/invalid-format-string/index.md>) ✅ | A `format()` call whose format string Postgres rejects. | [plpgsql\_check/format-too-few-args](<https://github.com/okbob/plpgsql_check>), [plpgsql\_check/format-unterminated](<https://github.com/okbob/plpgsql_check>), [plpgsql\_check/format-bad-specifier](<https://github.com/okbob/plpgsql_check>), [plpgsql\_check/format-arg-zero](<https://github.com/okbob/plpgsql_check>), [plpgsql\_check/format-width-dollar](<https://github.com/okbob/plpgsql_check>), [plpgsql\_check/format-out-of-range](<https://github.com/okbob/plpgsql_check>) |
+| [noAutomaticVariableAssignment](<https://pg-language-server.com/main/reference/rules/no-automatic-variable-assignment/index.md>) | Assignments to the variables that PL/pgSQL sets itself: the variable of an integer `FOR` loop, `FOUND` and the `TG_` variables. | [plpgsql\_check/modified-auto-variable](<https://github.com/okbob/plpgsql_check>) |
 | [noCopyClientInFunction](<https://pg-language-server.com/main/reference/rules/no-copy-client-in-function/index.md>) ✅ | `COPY FROM STDIN` or `COPY TO STDOUT` in PL/pgSQL. | [plpgsql\_check/copy-client](<https://github.com/okbob/plpgsql_check>) |
 | [noIntoWithoutReturning](<https://pg-language-server.com/main/reference/rules/no-into-without-returning/index.md>) ✅ | `INTO` on an `INSERT`, `UPDATE`, `DELETE` or `MERGE` without `RETURNING`. | [plpgsql\_check/into-without-data](<https://github.com/okbob/plpgsql_check>) |
 | [noLabeledExpression](<https://pg-language-server.com/main/reference/rules/no-labeled-expression/index.md>) ✅ | An expression of a PL/pgSQL function or `DO` block that ends in a word Postgres reads as a label. | [plpgsql\_check/expression-label](<https://github.com/okbob/plpgsql_check>) |
@@ -92,6 +93,7 @@ Code that loses data or breaks existing clients.
 
 | Rule | Description | Source |
 | --- | --- | --- |
+| [noCompositeOutParameter](<https://pg-language-server.com/main/reference/rules/no-composite-out-parameter/index.md>) | Composite `OUT` parameters of a PL/pgSQL function or procedure with other `OUT` parameters. | [plpgsql\_check/composite-out-not-single](<https://github.com/okbob/plpgsql_check>) |
 | [preferAssignment](<https://pg-language-server.com/main/reference/rules/prefer-assignment/index.md>) | `SELECT expr INTO variable` without a `FROM` in a PL/pgSQL function or `DO` block, where an assignment `variable := expr` does the same. | [plpgsql\_check/select-into-assign](<https://github.com/okbob/plpgsql_check>) |
 
 ## Safety

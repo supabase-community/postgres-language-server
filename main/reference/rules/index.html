@@ -1557,6 +1557,11 @@
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/format-too-few-args</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/format-unterminated</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/format-bad-specifier</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/format-arg-zero</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/format-width-dollar</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/format-out-of-range</a></td>
 </tr>
 <tr>
+<td><a href=".././rules/no-automatic-variable-assignment/">noAutomaticVariableAssignment</a></td>
+<td>Assignments to the variables that PL/pgSQL sets itself: the variable of an integer <code>FOR</code> loop, <code>FOUND</code> and the <code>TG_</code> variables.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/modified-auto-variable</a></td>
+</tr>
+<tr>
 <td><a href=".././rules/no-copy-client-in-function/">noCopyClientInFunction</a> ✅</td>
 <td><code>COPY FROM STDIN</code> or <code>COPY TO STDOUT</code> in PL/pgSQL.</td>
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/copy-client</a></td>
@@ -1866,6 +1871,11 @@
 </tr>
 </thead>
 <tbody>
+<tr>
+<td><a href=".././rules/no-composite-out-parameter/">noCompositeOutParameter</a></td>
+<td>Composite <code>OUT</code> parameters of a PL/pgSQL function or procedure with other <code>OUT</code> parameters.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/composite-out-not-single</a></td>
+</tr>
 <tr>
 <td><a href=".././rules/prefer-assignment/">preferAssignment</a></td>
 <td><code>SELECT expr INTO variable</code> without a <code>FROM</code> in a PL/pgSQL function or <code>DO</code> block, where an assignment <code>variable := expr</code> does the same.</td>
