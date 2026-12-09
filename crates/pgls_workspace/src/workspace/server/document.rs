@@ -765,6 +765,24 @@ impl Document {
         self.cache.tree(&stmt.id, self.generation)
     }
 
+    /// The body of the PL/pgSQL function that `stmt` creates, or of the PL/pgSQL `DO` block it
+    /// is, split and compiled, see [`PlpgsqlBody::of`]. That of a function is the one the walk
+    /// and the analyser read, cached per text of the statement; that of a `DO` block, which
+    /// isn't cached, is read again. `None` for other statements and where the body isn't found.
+    ///
+    /// Cost: a lookup for a function whose body was read; else a scan of the statement, a split
+    /// of the body and one compilation (two for a type that libpg_query doesn't know).
+    pub(crate) fn plpgsql_body(&self, stmt: &DocumentStatement) -> Option<Arc<PlpgsqlBody>> {
+        let parsed = self.parse(stmt);
+        let ast = parsed.as_ref().as_ref().ok()?;
+        match ast.as_ref() {
+            pgls_query::NodeEnum::CreateFunctionStmt(_) => {
+                self.cache.plpgsql(&stmt.id, self.generation)
+            }
+            _ => PlpgsqlBody::of(ast, self.sql(stmt)).map(Arc::new),
+        }
+    }
+
     /// Where the variables of the PL/pgSQL function that the top-level statement `stmt` creates
     /// are declared in the document, and where the statements that keep their numbers name
     /// them, like `RETURN x` and the targets of assignments and `INTO`, see

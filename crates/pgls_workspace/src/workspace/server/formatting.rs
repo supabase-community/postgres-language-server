@@ -11,7 +11,7 @@ use pgls_diagnostics::{DiagnosticExt, serde::Diagnostic as SDiagnostic};
 use pgls_pretty_print::{FormatConfig, FormatStatementParams};
 use pgls_text_size::{TextRange, TextSize};
 
-use pgls_query_ext::{diagnostics::SyntaxDiagnostic, function_body::Language};
+use pgls_query_ext::diagnostics::SyntaxDiagnostic;
 use pgls_templating::Template;
 
 use super::{StatementId, document::Document, sql_function};
@@ -235,11 +235,13 @@ pub(super) fn format_document(
                     );
                 } else if !settings.skip_fn_bodies
                     && tagged.is_none()
-                    && Language::of_statement(&ast) == Some(Language::PlPgSql)
+                    // The body the linter reads, which isn't compiled again.
+                    && let Some(body) = doc.plpgsql_body(stmt)
                     // Left as written when it can't be formatted safely, see `PlpgsqlRefusal`.
-                    && let Ok(body) = pgls_pretty_print::format_plpgsql_body(&ast, text, &config)
+                    && let Ok(formatted) =
+                        pgls_pretty_print::format_plpgsql_body(&ast, &body, &config)
                 {
-                    sql_function::set_formatted_fn_body(Arc::make_mut(&mut ast), &body);
+                    sql_function::set_formatted_fn_body(Arc::make_mut(&mut ast), &formatted);
                 }
 
                 match pgls_pretty_print::format_statement(FormatStatementParams {
