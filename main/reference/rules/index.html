@@ -1567,6 +1567,16 @@
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/impure-expression</a></td>
 </tr>
 <tr>
+<td><a href=".././rules/no-reraise-outside-handler/">noReraiseOutsideHandler</a> ✅</td>
+<td><code>RAISE</code> without parameters outside an exception handler.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/raise-outside-handler</a></td>
+</tr>
+<tr>
+<td><a href=".././rules/no-stacked-diagnostics-outside-handler/">noStackedDiagnosticsOutsideHandler</a> ✅</td>
+<td><code>GET STACKED DIAGNOSTICS</code> outside an exception handler.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/getdiag-outside-handler</a></td>
+</tr>
+<tr>
 <td><a href=".././rules/no-unreachable-code/">noUnreachableCode</a> ✅</td>
 <td>Statements that control can never reach in a PL/pgSQL function or <code>DO</code> block.</td>
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/unreachable-code</a></td>

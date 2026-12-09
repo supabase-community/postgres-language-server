@@ -379,6 +379,12 @@
         <loc>https://pg-language-server.com/main/reference/rules/no-refcursor-name/</loc>
       </url>
       <url>
+        <loc>https://pg-language-server.com/main/reference/rules/no-reraise-outside-handler/</loc>
+      </url>
+      <url>
+        <loc>https://pg-language-server.com/main/reference/rules/no-stacked-diagnostics-outside-handler/</loc>
+      </url>
+      <url>
         <loc>https://pg-language-server.com/main/reference/rules/no-unreachable-code/</loc>
       </url>
       <url>

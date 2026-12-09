@@ -123,6 +123,8 @@ One binary, `postgres-language-server`, runs both the CLI and the language serve
 - [noMultiColumnExpression](<https://pg-language-server.com/main/reference/rules/no-multi-column-expression/index.md>)
 - [noQueryInExpression](<https://pg-language-server.com/main/reference/rules/no-query-in-expression/index.md>)
 - [noRefcursorName](<https://pg-language-server.com/main/reference/rules/no-refcursor-name/index.md>)
+- [noReraiseOutsideHandler](<https://pg-language-server.com/main/reference/rules/no-reraise-outside-handler/index.md>)
+- [noStackedDiagnosticsOutsideHandler](<https://pg-language-server.com/main/reference/rules/no-stacked-diagnostics-outside-handler/index.md>)
 - [noUnreachableCode](<https://pg-language-server.com/main/reference/rules/no-unreachable-code/index.md>)
 - [operatorTypeMismatch](<https://pg-language-server.com/main/reference/rules/operator-type-mismatch/index.md>)
 - [preferAssignment](<https://pg-language-server.com/main/reference/rules/prefer-assignment/index.md>)
