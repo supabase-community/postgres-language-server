@@ -430,7 +430,9 @@ fn restore_named_parameters(
 
         let replacement = match kind {
             SyntaxKind::IDENT => conversion.identifier_replacements.get(text),
-            SyntaxKind::STRING => conversion.string_replacements.get(text),
+            SyntaxKind::STRING | SyntaxKind::DOLLAR_QUOTED_STRING => {
+                conversion.string_replacement(kind, text)
+            }
             SyntaxKind::POSITIONAL_PARAM => text
                 .trim_start_matches('$')
                 .parse::<usize>()
