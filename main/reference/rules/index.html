@@ -1557,6 +1557,11 @@
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/copy-client</a></td>
 </tr>
 <tr>
+<td><a href=".././rules/no-into-without-returning/">noIntoWithoutReturning</a> ✅</td>
+<td><code>INTO</code> on an <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code> or <code>MERGE</code> without <code>RETURNING</code>.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/into-without-data</a></td>
+</tr>
+<tr>
 <td><a href=".././rules/no-labeled-expression/">noLabeledExpression</a> ✅</td>
 <td>An expression of a PL/pgSQL function or <code>DO</code> block that ends in a word Postgres reads as a label.</td>
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/expression-label</a></td>
@@ -1590,6 +1595,16 @@
 <td><a href=".././rules/no-unreachable-code/">noUnreachableCode</a> ✅</td>
 <td>Statements that control can never reach in a PL/pgSQL function or <code>DO</code> block.</td>
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/unreachable-code</a></td>
+</tr>
+<tr>
+<td><a href=".././rules/no-write-in-stable-function/">noWriteInStableFunction</a> ✅</td>
+<td>A statement that writes in a <code>STABLE</code> or <code>IMMUTABLE</code> PL/pgSQL function.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/write-in-readonly</a></td>
+</tr>
+<tr>
+<td><a href=".././rules/require-select-into/">requireSelectInto</a> ✅</td>
+<td>A query in PL/pgSQL whose rows go nowhere.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/no-destination</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/transaction-nesting/">transactionNesting</a></td>
@@ -2119,6 +2134,11 @@
 <td><a href=".././rules/missing-from-clause-entry/">missingFromClauseEntry</a> ✅ 🔌</td>
 <td>A column is qualified with a name that is not in the <code>FROM</code> clause.</td>
 <td></td>
+</tr>
+<tr>
+<td><a href=".././rules/no-constant-assignment/">noConstantAssignment</a> ✅ 🔌</td>
+<td>A <code>CONSTANT</code> variable passed to an output parameter of a procedure.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/assign-constant</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/operator-type-mismatch/">operatorTypeMismatch</a> ✅ 🔌</td>
