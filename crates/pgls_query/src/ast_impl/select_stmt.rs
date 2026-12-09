@@ -139,27 +139,50 @@ impl SelectStmt {
     ///
     /// [`plch_apply_inline_pragmas`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L1189
     pub fn is_plpgsql_check_pragma(&self, perform: bool) -> bool {
+        self.plpgsql_check_pragmas(perform).is_some()
+    }
+
+    /// The pragmas of plpgsql_check that the query gives, if it is a pragma, see
+    /// [`Self::is_plpgsql_check_pragma`]: the string constants among the arguments of
+    /// `plpgsql_check_pragma`, like `disable:check`, or what follows `pragma:` in the string of a
+    /// `PERFORM`. Arguments that aren't string constants give none, like in plpgsql_check.
+    pub fn plpgsql_check_pragmas(&self, perform: bool) -> Option<Vec<&str>> {
         let Some(NodeEnum::ResTarget(target)) = self
             .target_list
             .first()
             .and_then(|target| target.node.as_ref())
         else {
-            return false;
+            return None;
         };
-        match target.val.as_deref().and_then(|val| val.node.as_ref()) {
-            Some(NodeEnum::FuncCall(call)) => {
-                call.funcname.last().and_then(|name| name.string_value())
-                    == Some("plpgsql_check_pragma")
+        fn string(node: Option<&NodeEnum>) -> Option<&str> {
+            match node {
+                Some(NodeEnum::AConst(constant)) => match &constant.val {
+                    Some(a_const::Val::Sval(value)) => Some(value.sval.as_str()),
+                    _ => None,
+                },
+                _ => None,
             }
-            Some(NodeEnum::AConst(constant)) if perform => match &constant.val {
-                Some(a_const::Val::Sval(value)) => value
-                    .sval
-                    .trim_start_matches(' ')
+        }
+        match target.val.as_deref().and_then(|val| val.node.as_ref()) {
+            Some(NodeEnum::FuncCall(call))
+                if call.funcname.last().and_then(|name| name.string_value())
+                    == Some("plpgsql_check_pragma") =>
+            {
+                Some(
+                    call.args
+                        .iter()
+                        .filter_map(|arg| string(arg.node.as_ref()))
+                        .collect(),
+                )
+            }
+            node @ Some(NodeEnum::AConst(_)) if perform => {
+                let value = string(node)?.trim_start_matches(' ');
+                value
                     .get(.."pragma:".len())
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("pragma:")),
-                _ => false,
-            },
-            _ => false,
+                    .filter(|prefix| prefix.eq_ignore_ascii_case("pragma:"))?;
+                Some(vec![value.get("pragma:".len()..)?])
+            }
+            _ => None,
         }
     }
 }
@@ -191,5 +214,34 @@ mod tests {
         assert!(!is_pragma("select 'disable:check'", true));
         assert!(!is_pragma("select 1, plpgsql_check_pragma('x')", true));
         assert!(!is_pragma("select f('pragma:x')", true));
+    }
+
+    fn pragmas(sql: &str, perform: bool) -> Option<Vec<String>> {
+        match crate::parse(sql).unwrap().into_root().unwrap() {
+            NodeEnum::SelectStmt(select) => select
+                .plpgsql_check_pragmas(perform)
+                .map(|pragmas| pragmas.into_iter().map(str::to_owned).collect()),
+            _ => panic!("Expected SelectStmt"),
+        }
+    }
+
+    #[test]
+    fn plpgsql_check_pragma_texts() {
+        assert_eq!(
+            pragmas(
+                "select plpgsql_check_pragma('disable:check', 1, 'enable:extra_warnings')",
+                true
+            ),
+            Some(vec!["disable:check".into(), "enable:extra_warnings".into()])
+        );
+        assert_eq!(
+            pragmas("select '  PRAGMA:disable:check'", true),
+            Some(vec!["disable:check".into()])
+        );
+        assert_eq!(
+            pragmas("select plpgsql_check_pragma(x)", true),
+            Some(vec![])
+        );
+        assert_eq!(pragmas("select 'pragma:disable:check'", false), None);
     }
 }
