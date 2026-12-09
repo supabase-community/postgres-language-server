@@ -142,6 +142,31 @@ const UNFINISHED_STATEMENT_LEN_MAX: usize = 8 * 1024;
 /// a long run of them without a `;`, after which a keyword starts a statement.
 const UNFINISHED_STATEMENT_PARSES_MAX: usize = 4;
 
+/// The statement keywords that [`Splitter::unknown`] holds back: it notes them, and
+/// [`crate::split`] decides with Postgres' parser whether they start a statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoldBack {
+    /// Those after a token that needs an operand, see [`Splitter::at_operand`], and those after a
+    /// statement that doesn't parse, see [`Splitter::after_unfinished_statement`].
+    All,
+    /// Only those after a token that needs an operand.
+    Operands,
+    /// None: each starts a statement.
+    Nothing,
+}
+
+impl HoldBack {
+    /// Whether a statement keyword after a token that needs an operand, if `operand`, or after a
+    /// statement that doesn't parse, is held back.
+    pub(crate) fn holds(self, operand: bool) -> bool {
+        match self {
+            HoldBack::All => true,
+            HoldBack::Operands => operand,
+            HoldBack::Nothing => false,
+        }
+    }
+}
+
 /// Internal error type used during splitting
 #[derive(Debug, Clone)]
 pub struct SplitError {
@@ -158,9 +183,8 @@ pub(crate) struct Splitter<'a> {
     current_stmt_start: Option<usize>,
     /// Whether a blank line terminates the current statement.
     blank_line_is_boundary: bool,
-    /// Whether a statement keyword that is an operand continues the statement, see
-    /// [`Splitter::at_operand`].
-    hold_back_statement_starts: bool,
+    /// The statement keywords that continue the statement, see [`HoldBack`].
+    hold_back: HoldBack,
     /// The tokens of the statement keywords after a token that needs an operand.
     operand_keywords: Vec<usize>,
     /// The tokens of the statement keywords after a statement that doesn't parse, or after a
@@ -174,13 +198,12 @@ pub(crate) struct Splitter<'a> {
 impl<'a> Splitter<'a> {
     /// Splits on `;` and on structural statement starts. If `blank_line_is_boundary`, a blank
     /// line is a statement boundary too: a recovery pass on fragments PostgreSQL cannot parse,
-    /// where there is no better signal to resynchronize on. If `hold_back_statement_starts`, a
-    /// statement keyword after a token that needs an operand doesn't start a statement, see
-    /// [`Splitter::at_operand`].
+    /// where there is no better signal to resynchronize on. The statement keywords of `hold_back`
+    /// don't start a statement, see [`HoldBack`].
     pub(crate) fn new(
         lexed: &'a Lexed<'a>,
         blank_line_is_boundary: bool,
-        hold_back_statement_starts: bool,
+        hold_back: HoldBack,
     ) -> Self {
         Self {
             lexed,
@@ -189,7 +212,7 @@ impl<'a> Splitter<'a> {
             errors: Vec::new(),
             current_stmt_start: None,
             blank_line_is_boundary,
-            hold_back_statement_starts,
+            hold_back,
             operand_keywords: Vec::new(),
             unfinished_keywords: Vec::new(),
             unfinished_statement_parses: 0,
