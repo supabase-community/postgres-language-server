@@ -1,0 +1,1 @@
+ALTER FUNCTION f SUPPORT s.f_support;
