@@ -639,7 +639,8 @@ impl Workspaces {
             uri,
             checks: pgls_workspace::features::diagnostics::DatabaseChecks::Run,
         };
-        let found = analyse.execute(&**live, project_key).unwrap_or_default();
+        let (found, _) = analyse.execute(&**live, project_key);
+        let found = found.unwrap_or_default();
         found
             .iter()
             .map(|diagnostic| diagnostic.description_text().to_string())
