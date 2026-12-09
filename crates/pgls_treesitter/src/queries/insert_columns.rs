@@ -59,7 +59,7 @@ impl<'a> Query<'a> for InsertColumnMatch<'a> {
         let mut to_return = vec![];
 
         matches.for_each(|m| {
-            if let [capture] = m.captures {
+            if let [capture] = m.captures() {
                 to_return.push(QueryResult::InsertClauseColumns(InsertColumnMatch {
                     column: capture.node,
                 }));
