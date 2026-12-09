@@ -6,7 +6,7 @@
 )]
 
 use pgls_pretty_print::{
-    CommaStyle, FormatConfig, FormatStatementParams, IndentStyle, KeywordCase, Layout,
+    CommaStyle, FormatConfig, FormatError, FormatStatementParams, IndentStyle, KeywordCase, Layout,
     LogicalOperatorPlacement, format_statement,
 };
 
@@ -530,6 +530,97 @@ fn a_comment_before_a_ddl_keyword_stays_before_the_keyword() {
     }
 }
 
+/// The form of NORMALIZE, the isolation level of BEGIN and SET TRANSACTION, the namespaces of
+/// XMLTABLE, a cast in FROM, the row of a multi-column assignment and the marks of a CTE's CYCLE
+/// are printed by their statement, without `emit_node`. The comments attached to them were never
+/// emitted, and the statement was refused.
+#[test]
+fn a_comment_next_to_a_word_its_statement_prints_itself_stays_there() {
+    for (sql, expected) in [
+        (
+            "select normalize('foo', -- x\nnfkd)",
+            &[",", "-- x", "nfkd"][..],
+        ),
+        ("select normalize(b, nfd/* x */)", &["nfd", "/* x */", ")"]),
+        (
+            "select 'foo' is -- x\nnfkc normalized",
+            &["is", "-- x", "nfkc"],
+        ),
+        (
+            "select 'foo' is nfkc -- x\nnormalized",
+            &["nfkc", "-- x", "normalized"],
+        ),
+        (
+            "select 'foo' is nfkc normalized -- x\nas n",
+            &["normalized", ")", "-- x", "as"],
+        ),
+        (
+            "begin isolation /* x */level serializable",
+            &["isolation", "/* x */", "level"],
+        ),
+        (
+            "begin isolation level /* x */serializable",
+            &["level", "/* x */", "serializable"],
+        ),
+        (
+            "begin isolation -- x\nlevel serializable",
+            &["isolation", "-- x", "level"],
+        ),
+        (
+            "begin isolation level -- x\nserializable",
+            &["level", "-- x", "serializable"],
+        ),
+        (
+            "begin isolation level read -- x\ncommitted",
+            &["read", "-- x", "committed"],
+        ),
+        (
+            "set transaction isolation level /* x */serializable",
+            &["level", "/* x */", "serializable"],
+        ),
+        (
+            "set transaction isolation level repeatable /* x */read",
+            &["repeatable", "/* x */", "read"],
+        ),
+        (
+            "select * from xmltable(-- x\nxmlnamespaces(default 'u'), '/r' passing 'x' columns a int)",
+            &["(", "-- x", "xmlnamespaces"],
+        ),
+        (
+            "select * from xmltable(xmlnamespaces(-- x\ndefault 'u'), '/r' passing 'x' columns a int)",
+            &["(", "-- x", "default"],
+        ),
+        (
+            "select * from xmltable(xmlnamespaces(default -- x\n'u'), '/r' passing 'x' columns a int)",
+            &["default", "-- x", "'u'"],
+        ),
+        (
+            "select * from a, /* x */cast(1 as int4) as i4",
+            &[",", "/* x */", "cast"],
+        ),
+        (
+            "update t set (c, b) = /* x */('car', a + b)",
+            &["=", "/* x */", "("],
+        ),
+        (
+            "insert into t values (1) on conflict (k) do update set (a, b) = /* x */(excluded.a, 1)",
+            &["=", "/* x */", "("],
+        ),
+        (
+            "with recursive s(a) as (select 1) cycle a set c to point '(1,1)' -- x\n\
+             default point '(0,0)' using p select * from s",
+            &["'(1,1)'", "-- x", "default"],
+        ),
+        (
+            "with recursive s(a) as (select 1) cycle a set c to point /* x */ '(1,1)' \
+             default point '(0,0)' using p select * from s",
+            &["point", "/* x */", "'(1,1)'"],
+        ),
+    ] {
+        assert_comment_tokens(sql, expected);
+    }
+}
+
 fn assert_comment_tokens(sql: &str, expected: &[&str]) {
     for output in format_both_layouts(sql) {
         let scan = pgls_query::scan(&output).unwrap();
@@ -544,6 +635,108 @@ fn assert_comment_tokens(sql: &str, expected: &[&str]) {
                 .any(|window| window == expected),
             "expected consecutive tokens {expected:?} in:\n{output}"
         );
+    }
+}
+
+/// An option is a `DefElem` that its statement prints itself, without `emit_node`, and so is a role
+/// in GRANTED BY or ALTER ROLE. The comments attached to it were never emitted, and the statement
+/// was refused.
+#[test]
+fn a_comment_next_to_an_option_stays_next_to_it() {
+    for (sql, expected) in [
+        (
+            "vacuum (verbose -- why\n) t",
+            &["verbose", "-- why", ")"][..],
+        ),
+        ("vacuum (\n-- why\nverbose) t", &["(", "-- why", "verbose"]),
+        (
+            "explain (analyze -- why\n) select 1",
+            &["analyze", "-- why", ")"],
+        ),
+        (
+            "reindex (verbose -- why\n) table t",
+            &["verbose", "-- why", ")"],
+        ),
+        ("cluster (verbose -- why\n) t", &["verbose", "-- why", ")"]),
+        (
+            "copy t to stdout (header /* why */)",
+            &["header", "/* why */", ")"],
+        ),
+        (
+            "create function f() returns int as $$ select 1 $$ -- why\nlanguage sql",
+            &["$$ select 1 $$", "-- why", ";"],
+        ),
+        (
+            "create function f() returns int language -- why\nsql as $$ select 1 $$",
+            &["sql", "-- why", "as"],
+        ),
+        (
+            "create or replace function f()\nreturns table (\n a int\n)\nstable\n-- why\n\
+             set search_path = ''\nas $$ select 1 $$ language sql",
+            &["stable", "-- why", "set"],
+        ),
+        (
+            "alter function f() -- why\nstable",
+            &[")", "-- why", "stable"],
+        ),
+        (
+            "create operator === (\n-- why\nleftarg = int, rightarg = int, function = f)",
+            &["(", "-- why", "leftarg"],
+        ),
+        (
+            "alter operator === (int, int) set (\n-- why\nrestrict = none)",
+            &["(", "-- why", "restrict"],
+        ),
+        (
+            "grant r to u with admin -- why\ntrue",
+            &["option", "-- why", ";"],
+        ),
+        ("create role r -- why\nlogin", &["r", "-- why", "login"]),
+        ("alter role r -- why\nlogin", &["r", "-- why", "login"]),
+        ("grant r to u granted by g -- why\n", &["g", "-- why", ";"]),
+        (
+            "revoke r from u granted by /* why */ g",
+            &["by", "/* why */", "g"],
+        ),
+        (
+            "create table t (a int generated always as identity (-- why\nincrement by 2))",
+            &["(", "-- why", "increment"],
+        ),
+        (
+            "create server s foreign data wrapper w options (host 'h' -- why\n)",
+            &["'h'", "-- why", ")"],
+        ),
+        (
+            "create foreign data wrapper w -- why\nhandler h",
+            &["w", "-- why", "handler"],
+        ),
+        (
+            "start transaction -- why\nread only",
+            &["transaction", "-- why", "read"],
+        ),
+        (
+            "do language plpgsql -- why\n$$ begin end $$",
+            &["plpgsql", "-- why", "$$ begin end $$"],
+        ),
+        (
+            "alter extension e update -- why\nto '2'",
+            &["update", "-- why", "to"],
+        ),
+        (
+            "alter default privileges -- why\nin schema s grant select on tables to u",
+            &["privileges", "-- why", "in"],
+        ),
+        (
+            "create event trigger e on ddl_command_start when -- why\ntag in ('x') \
+             execute function f()",
+            &["when", "-- why", "tag"],
+        ),
+        (
+            "drop database d with (-- why\nforce)",
+            &["(", "-- why", "force"],
+        ),
+    ] {
+        assert_comment_tokens(sql, expected);
     }
 }
 
@@ -685,4 +878,363 @@ fn a_carriage_return_ends_a_line_comment() {
         format_idempotently("select-\t--}\r--\np", &FormatConfig::default()),
         "select\n  -\n  --\n  p --}\n;"
     );
+}
+
+/// Comments before a command are attached to the command's first node, which it writes after its
+/// keywords, and came out after `add column`: one moved to the line before on the next pass, two
+/// never settled (#1583).
+#[test]
+fn comments_before_an_alter_table_command_stay_before_it() {
+    for (sql, expected) in [
+        (
+            "alter table t\n-- one\n-- two\nadd column a text,\nadd column b text;",
+            "alter table t\n  -- one\n  -- two\n  add column a text,\n  add column b text;",
+        ),
+        (
+            "alter table t\nadd column a text,\n-- one\n-- two\nadd column b text;",
+            "alter table t\n  add column a text,\n  -- one\n  -- two\n  add column b text;",
+        ),
+        (
+            "alter table t\n-- one\nadd column a text,\nadd column b text;",
+            "alter table t\n  -- one\n  add column a text,\n  add column b text;",
+        ),
+        (
+            "alter table t\n-- one\nalter column a type int,\n-- two\ndrop column b,\n\
+             -- three\nadd constraint c check (a > 0);",
+            "alter table t\n  -- one\n  alter column a type int,\n  -- two\n  drop column b,\n  \
+             -- three\n  add constraint c check (a > 0);",
+        ),
+        (
+            "alter table t /* c */ add column a text",
+            "alter table t\n  /* c */ add column a text;",
+        ),
+    ] {
+        assert_eq!(format_idempotently(sql, &FormatConfig::default()), expected);
+    }
+}
+
+/// The parameter list writes each parameter with a typed emitter, which never took the comments of
+/// the parameter's location, so a comment before a parameter couldn't be placed (#1583).
+#[test]
+fn comments_before_a_function_parameter_stay_before_it() {
+    for (sql, expected) in [
+        (
+            "create function f(\n  a int,\n  -- one\n  -- two\n  b int\n) returns int language sql as $$ select 1 $$;",
+            "create function\nf(\n  a int,\n  -- one\n  -- two\n  b int\n)\nreturns int\nlanguage sql\nas $$ select 1 $$;",
+        ),
+        (
+            "create function f(\n  a int,\n  -- one\n  b int\n) returns int language sql as $$ select 1 $$;",
+            "create function\nf(\n  a int,\n  -- one\n  b int\n)\nreturns int\nlanguage sql\nas $$ select 1 $$;",
+        ),
+        (
+            "create function f(\n  -- one\n  a int,\n  b int\n) returns int language sql as $$ select 1 $$;",
+            "create function\nf(\n  -- one\n  a int,\n  b int\n)\nreturns int\nlanguage sql\nas $$ select 1 $$;",
+        ),
+    ] {
+        assert_eq!(format_idempotently(sql, &FormatConfig::default()), expected);
+    }
+}
+
+/// A comment after the last token of a statement stays before its terminator, also when no node
+/// can hold it: the statement has no node with a location, like `drop table a`, or the printer
+/// writes its last node without taking that node's comments, like the value of `set a = a`.
+#[test]
+fn a_comment_after_the_last_token_stays_before_the_terminator() {
+    for (sql, expected) in [
+        ("drop table a -- x\n;", "drop table a -- x\n;"),
+        ("begin -- x\n;", "begin -- x\n;"),
+        ("END-- x", "commit -- x\n;"),
+        ("fetch a-- x", "fetch next from a -- x\n;"),
+        ("show a-- x", "show a -- x\n;"),
+        ("RESET a/* x */", "reset a /* x */ ;"),
+        ("CREATE ROLE a-- x", "create role a -- x\n;"),
+        ("show a\n-- x\n-- y\n;", "show a\n-- x\n-- y\n;"),
+        ("SET a=a-- x", "set a = a -- x\n;"),
+        // An option prints its own comments, so the comment stays with it like with any other
+        // node that holds one, as in `create table t (a int) -- x`.
+        (
+            "ALTER SEQUENCE a CYCLE-- x",
+            "alter sequence a\ncycle -- x\n;",
+        ),
+        (
+            "INSERT INTO a (a) VALUES (1) ON CONFLICT DO NOTHING-- x",
+            "insert into a (a) values (1) on conflict do nothing -- x\n;",
+        ),
+        // The type prints its own comments, as in `select a::int -- x`.
+        (
+            "SELECT interval '3' day-- x",
+            "select\n  cast(\n    '3'\n    as interval day -- x\n  );",
+        ),
+        // Here too.
+        ("VACUUM (a)-- x", "vacuum (\n  a -- x\n);"),
+        (
+            "START TRANSACTION READ WRITE-- x",
+            "start transaction read write -- x\n;",
+        ),
+    ] {
+        assert_eq!(format_idempotently(sql, &FormatConfig::default()), expected);
+    }
+}
+
+/// CREATE PUBLICATION wrote its objects without their comments, so a comment next to a table or a
+/// schema of the publication was left over and the statement was refused. Found by the sweep over
+/// the grammar positions with a comment at each token boundary.
+#[test]
+fn comments_between_publication_objects_stay_with_their_object() {
+    for (sql, expected) in [
+        (
+            "create publication p for table a, -- the second\nb",
+            &["a", ",", "-- the second", "table", "b"][..],
+        ),
+        (
+            "create publication p for table a,\n-- the schema\ntables in schema s",
+            &["a", ",", "-- the schema", "tables"],
+        ),
+        (
+            "create publication p for tables in schema s /* first */, t",
+            &["s", "/* first */", ","],
+        ),
+        (
+            "create publication p for table -- the table\na",
+            &["a", "-- the table"],
+        ),
+    ] {
+        assert_comment_tokens(sql, expected);
+    }
+}
+
+/// A line comment on a line of its own was printed after the token before its node, `into -- y`,
+/// so on the next pass it followed that token and attached to the node before it. Two comments in
+/// a row then swapped places on every pass and the formatter gave up. Found by the sweep over the
+/// grammar positions with a comment at each token boundary.
+#[test]
+fn a_line_comment_on_a_line_of_its_own_stays_on_one() {
+    for sql in [
+        "select f(a) into -- x\n-- y\nb",
+        "select f(a)-- x\n-- y\n into b",
+        "update t set a[1] = -- x\n-- y\n1",
+        "select (a())[-- x\n-- y\n1]",
+        "select f((1)) over-- x\n-- y\n()",
+        "create table t (like -- x\n-- y\nu)",
+        "create publication p for table a, -- x\n-- y\nb",
+    ] {
+        for output in format_both_layouts(sql) {
+            assert!(output.contains("-- x"), "{sql:?} lost a comment:\n{output}");
+            assert!(
+                output.lines().any(|line| line.trim_start() == "-- y"),
+                "{sql:?} moved `-- y` off its line:\n{output}"
+            );
+        }
+    }
+}
+
+/// A comment after a `]` was printed before the next node, as after a subscript, `a[1] -- x`. But
+/// brackets that hold no node, like the bounds of `int[]`, end the node before them, and the next
+/// node may follow a keyword its parent prints first: the comment of `cast(a as int[]) -- x` went
+/// after the `as` of the outer cast, then back to `int[]`, and the formatter gave up. Found by the
+/// sweep over the grammar positions with a comment at each token boundary.
+#[test]
+fn a_comment_after_empty_brackets_stays_after_them() {
+    for sql in [
+        "select a::a-- x\n[]::a",
+        "select array[-- x\n]::a",
+        "select ('{}'::a[])[-- x\n1]",
+        "create function f(a[-- x\n]) returns a language sql as 'select 1'",
+        "create table t (a a[]-- x\n) partition by list (a)",
+        "prepare p(a[]) as -- x\ninsert into t values ($1)",
+    ] {
+        for output in format_both_layouts(sql) {
+            assert!(output.contains("-- x"), "{sql:?} lost a comment:\n{output}");
+        }
+    }
+}
+
+/// A column named like a clause keyword, as `set`, read as the keyword: the comment after it led
+/// the cast's type, and the passes moved it back and forth. Found by the sweep over the grammar
+/// positions with a comment at each token boundary.
+#[test]
+fn a_comment_after_a_column_named_like_a_keyword_stays_after_the_column() {
+    for sql in [
+        "select (set -- x\n::int) from t",
+        "select (set -- x\n::int || a) from t",
+    ] {
+        for output in format_both_layouts(sql) {
+            assert!(
+                output.contains("set -- x\n") || output.contains("set\" -- x\n"),
+                "{sql:?}:\n{output}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_comment_in_an_sql_json_clause_stays_where_it_was_written() {
+    for (sql, expected) in [
+        (
+            "select json_array('1' /* c */ format json)",
+            &["'1'", "/* c */", "format", "json"][..],
+        ),
+        (
+            "select json_array('1' format -- c\njson)",
+            &["format", "-- c", "json"],
+        ),
+        (
+            "select json_query(a format json -- c\n, '$')",
+            &["json", "-- c", ","],
+        ),
+        (
+            "select json_query('1', '$' /* c */ true on error)",
+            &["'$'", "/* c */", "true", "on"],
+        ),
+        (
+            "select json_query('1', '$' true -- c\non error)",
+            &["true", "-- c", "on", "error"],
+        ),
+        (
+            "select json_query('1', '$' true on /* c */ error)",
+            &["on", "/* c */", "error"],
+        ),
+        (
+            "select json_value('1', '$' default -- c\n1 on error)",
+            &["default", "-- c", "1", "on"],
+        ),
+        (
+            "select from json_table('1', '$' /* c */ columns (a int))",
+            &["'$'", "/* c */", "columns", "("],
+        ),
+        (
+            "select from json_table('1', '$' columns (-- c\na int))",
+            &["(", "-- c", "a", "int"],
+        ),
+        (
+            "select from json_table('1', '$' columns (a -- c\nint))",
+            &["a", "-- c", "int"],
+        ),
+        (
+            "select from json_table('1', '$' columns (a int -- c\n, b int))",
+            &["int", "-- c"],
+        ),
+        (
+            "select from json_table('1', '$' columns (a for ordinality -- c\n, b int))",
+            &["ordinality", "-- c", ","],
+        ),
+        (
+            "select 1 +\n-- c\njson_arrayagg(a) from t",
+            &["+", "-- c", "json_arrayagg", "("],
+        ),
+        (
+            "select 1 +\n-- c\njson_objectagg(a: a) from t",
+            &["+", "-- c", "json_objectagg", "("],
+        ),
+    ] {
+        assert_comment_tokens(sql, expected);
+    }
+}
+
+/// A constant, a call, a type, an option, a constraint, a column or an assignment that its
+/// statement prints itself, without `emit_node`: an interval's fields, a value of SET, the field
+/// of EXTRACT, the call of CALL, ... The comments attached to it were never emitted, and the
+/// statement was refused. So were the comments before a keyword that has no node, which lead the
+/// node after it.
+#[test]
+fn a_comment_next_to_a_node_its_statement_prints_itself_stays_there() {
+    for (sql, expected) in [
+        (
+            "select interval '3' /* x */ day",
+            &["interval", "/* x */", "day"][..],
+        ),
+        (
+            "select interval '1' day -- x\nto second",
+            &["day", "-- x", "to"],
+        ),
+        ("set time zone -- x\n'+2'", &["zone", "-- x", "'+2'"]),
+        ("set -- x\ntime zone '+2'", &["set", "-- x", "time"]),
+        ("set datestyle = iso, /* x */ ymd", &[",", "/* x */", "ymd"]),
+        (
+            "set -- x\ntransaction read only",
+            &["set", "-- x", "transaction"],
+        ),
+        (
+            "set transaction -- x\nread only",
+            &["transaction", "-- x", "read"],
+        ),
+        (
+            "select extract(-- x\nday from now())",
+            &["(", "-- x", "day"],
+        ),
+        ("update t set (-- x\nb, a) = (1, 2)", &["(", "-- x", "b"]),
+        ("update t set (b, -- x\na) = (1, 2)", &[",", "-- x", "a"]),
+        (
+            "create function f(a int) returns table -- x\n(b int) language sql as $$ select 1 $$",
+            &["table", "-- x", "("],
+        ),
+        ("call -- x\np()", &["call", "-- x", "p"]),
+        (
+            "create -- x\ncollation c from \"C\"",
+            &["create", "-- x", "collation"],
+        ),
+        (
+            "create collation c -- x\nfrom \"C\"",
+            &["c", "-- x", "from"],
+        ),
+        (
+            "alter table t alter column a set -- x\ngenerated by default",
+            &["set", "-- x", "generated"],
+        ),
+        (
+            "alter table t alter column a set generated by -- x\ndefault",
+            &["by", "-- x", "default"],
+        ),
+        (
+            "alter -- x\ndomain d add not null",
+            &["alter", "-- x", "domain"],
+        ),
+        ("alter domain d add -- x\nnot null", &["add", "-- x", "not"]),
+        (
+            "alter table t alter c -- x\ntype bigint",
+            &["c", "-- x", "type"],
+        ),
+        (
+            "alter table t alter c type -- x\nbigint",
+            &["type", "-- x", "bigint"],
+        ),
+        (
+            "alter type t alter attribute a -- x\ntype bigint",
+            &["a", "-- x", "type"],
+        ),
+        (
+            "create table t of typ (-- x\na with options not null)",
+            &["(", "-- x", "a"],
+        ),
+        (
+            "create table t of typ (a -- x\nwith options not null)",
+            &["a", "-- x", "with"],
+        ),
+    ] {
+        assert_comment_tokens(sql, expected);
+    }
+}
+
+/// A comment leading the first value of `SET a = b`, or the collation of `CREATE COLLATION a FROM
+/// b`, may have been written before the name in front of it. Emitting it with the value would
+/// move it past the name, so the statement is left as written.
+#[test]
+fn a_comment_that_may_be_before_a_name_refuses_the_statement() {
+    for sql in [
+        "set -- x\ndatestyle = iso",
+        "set datestyle = -- x\niso",
+        "create collation -- x\nc from \"C\"",
+        "create collation c from -- x\n\"C\"",
+    ] {
+        let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let result = format_statement(FormatStatementParams::new(
+            &ast,
+            sql,
+            &FormatConfig::default(),
+        ));
+        assert!(
+            matches!(result, Err(FormatError::UnplaceableComment { .. })),
+            "{sql}: {result:?}"
+        );
+    }
 }
