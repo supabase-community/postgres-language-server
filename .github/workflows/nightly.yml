@@ -323,7 +323,7 @@ jobs:
       ASAN_OPTIONS: malloc_context_size=8
     strategy:
       fail-fast: false
-      # 40 minutes in all. lexer_vs_scan and lsp_messages found nothing in 24 local rounds, so most
+      # 45 minutes in all. lexer_vs_scan and lsp_messages found nothing in 24 local rounds, so most
       # of their time goes to the targets that find bugs, the most to the slowest,
       # formatter_roundtrip. The grammar-positions job checks the positions where
       # splitter_vs_parser and formatter_roundtrip found most of their bugs. lsp_steps walks the
@@ -334,6 +334,7 @@ jobs:
       # actions, and lsp_messages 21. So most of lsp_sessions' time went to lsp_steps:
       # lsp_sessions keeps what only the transport reaches (ordering on the wire, cancellation,
       # the blocking pool), and lsp_messages the parameters.
+      # plpgsql_parse runs libpg_query's PL/pgSQL parser, which upstream fuzzes too.
       matrix:
         include:
           - { target: splitter_vs_parser, seconds: 600 }
@@ -342,6 +343,7 @@ jobs:
           - { target: lsp_messages, seconds: 180, cmin: -use_counters=0 -max_len=4096 -timeout=30 }
           - { target: lsp_sessions, seconds: 240, cmin: -use_counters=0 -len_control=0 -max_len=4096 -timeout=30 }
           - { target: lsp_steps, seconds: 420, cmin: -max_len=1024 -timeout=30 }
+          - { target: plpgsql_parse, seconds: 300 }
     steps:
       - uses: actions/checkout@v4
         with:

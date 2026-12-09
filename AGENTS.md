@@ -29,7 +29,7 @@ cargo run -p pgls_cli -- check file.sql
 just tree-print file.sql          # tree-sitter tree, for completions and hover
 just record-regress <major>       # re-record the Postgres regression fixtures (Docker); --catalog-only after changing snapshot queries
 just corpus                       # CLI and fuzz oracles over real-world SQL (crates/pgls_cli/tests/corpus.toml)
-just fuzz <target> [seconds]      # libFuzzer targets in fuzz/: splitter_vs_parser, formatter_roundtrip, lexer_vs_scan, lsp_messages
+just fuzz <target> [seconds]      # libFuzzer targets in fuzz/: splitter_vs_parser, formatter_roundtrip, lexer_vs_scan, lsp_messages, plpgsql_parse
 just lint-actions                 # actionlint over .github/workflows
 ```
 
