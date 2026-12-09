@@ -653,7 +653,10 @@ fn may_change_catalog(sql: &str) -> bool {
 }
 
 /// Whether the statement only reads or writes rows, without changing the catalog or the
-/// session.
+/// session. `TRUNCATE` removes the rows of tables, and the catalog keeps the same objects
+/// ([`ExecuteTruncate`]).
+///
+/// [`ExecuteTruncate`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L1870
 pub fn is_plain_query(root: &pgls_query::NodeEnum) -> bool {
     use pgls_query::NodeEnum;
     match root {
@@ -661,7 +664,8 @@ pub fn is_plain_query(root: &pgls_query::NodeEnum) -> bool {
         NodeEnum::InsertStmt(_)
         | NodeEnum::UpdateStmt(_)
         | NodeEnum::DeleteStmt(_)
-        | NodeEnum::MergeStmt(_) => true,
+        | NodeEnum::MergeStmt(_)
+        | NodeEnum::TruncateStmt(_) => true,
         _ => false,
     }
 }
@@ -965,6 +969,7 @@ select * from scratch;";
             plpgsql("insert into t values (1);"),
             [false, false, false, false]
         );
+        assert_eq!(plpgsql("truncate t;"), [false, false, false, false]);
         // Postgres rejects the body, so the function doesn't exist (42804), unless it doesn't
         // compile bodies.
         assert_eq!(
