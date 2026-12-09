@@ -6,9 +6,9 @@
 //! statements Postgres rejected are snapshotted per version, so a change in what we detect shows
 //! up in review.
 //!
-//! The body of a `LANGUAGE sql` function is analysed like the workspace does it: right after the
-//! `CREATE FUNCTION`, with the function's parameters in scope. A finding in the body of a function
-//! Postgres accepted is a false positive too.
+//! The bodies of SQL and PL/pgSQL functions are analysed like the workspace does it: right after
+//! the `CREATE FUNCTION`, with the function's parameters and variables in scope. A finding in the
+//! body of a function Postgres accepted is a false positive too.
 //!
 //! The output columns that the resolver infers for the statements that return rows are compared
 //! with the types Postgres described for them, see [`output_types_agree_with_postgres`], and the
@@ -39,13 +39,26 @@ use pgls_console::StdDisplay;
 use pgls_diagnostics::{Diagnostic, PrintDiagnostic};
 use pgls_postgres_regress::{DatabaseObject, File, Verdict, Version};
 use pgls_query::{Node, NodeEnum, protobuf};
-use pgls_resolve::FunctionContext;
 use pgls_text_size::{TextRange, TextSize};
 use rayon::prelude::*;
 
-/// Findings on statements Postgres accepted only because an earlier statement of the file failed.
-/// The linter assumes every statement succeeds, like a migration that stops at the first error.
+/// Findings on statements Postgres accepted only because an earlier statement of the file failed,
+/// or in PL/pgSQL bodies, which Postgres checks only when the function runs, on errors that the
+/// test expects then. The linter assumes every statement succeeds, like a migration that stops at
+/// the first error.
 const KNOWN_ARTEFACTS: &[(&str, &str, &str)] = &[
+    (
+        "triggers",
+        "argstr := argstr || TG_argv[i]",
+        "`ALTER TABLE main_table DROP COLUMN b` is rolled back, so the trigger function of \
+         `main_view` still finds `b`",
+    ),
+    (
+        "plpgsql",
+        "create function excpt_test",
+        "`excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in \
+         exception handlers, which Postgres checks when they run",
+    ),
     (
         "transactions",
         "writetest",
@@ -65,7 +78,7 @@ const KNOWN_ARTEFACTS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Known false positives in the bodies of SQL functions Postgres accepted: the file, a snippet of
+/// Known false positives in the bodies of functions Postgres accepted: the file, a snippet of
 /// the function, the rule, and the root cause. Remove an entry once it is fixed; an entry that
 /// matches nothing fails the test.
 const KNOWN_FALSE_POSITIVES: &[(&str, &str, &str, &str)] = &[];
@@ -148,7 +161,7 @@ fn typecheck_reports_nothing_postgres_accepts() {
 
 struct Analysed {
     statements: usize,
-    /// The statements in SQL function bodies.
+    /// The statements in function bodies.
     body_statements: usize,
 }
 
@@ -162,7 +175,7 @@ struct Finding {
     /// Where the statement starts.
     line: usize,
     col: usize,
-    /// Whether the finding is in the body of a SQL function.
+    /// Whether the finding is in the body of a function.
     in_body: bool,
     rule: String,
     message: String,
@@ -190,6 +203,7 @@ fn check(catalog: &Arc<CatalogBase>, file: &File) -> Checked {
     let rules = [
         RuleFilter::Group(TYPECHECK_GROUP),
         RuleFilter::Rule("correctness", "banDuplicateColumnAssignments"),
+        RuleFilter::Rule("correctness", "invalidFormatString"),
     ];
     let analyser = Analyser::new(AnalyserConfig {
         options: &options,
@@ -246,11 +260,11 @@ fn check(catalog: &Arc<CatalogBase>, file: &File) -> Checked {
 
 /// The statements of a file as the workspace analyses them: statements our parser doesn't
 /// understand (newer syntax) are passed on as unparsable, and the statements of the body of a SQL
-/// function follow its `CREATE FUNCTION`.
+/// or PL/pgSQL function follow its `CREATE FUNCTION`.
 struct Statements {
     stmts: Vec<AnalysableStatement>,
     unparsable: Vec<UnparsableStatement>,
-    /// The ranges of the statements in SQL function bodies.
+    /// The ranges of the statements in function bodies.
     bodies: Vec<TextRange>,
 }
 
@@ -267,7 +281,7 @@ impl Statements {
             let sql = file.sql(statement);
             match parse(sql) {
                 Ok(Some((root, has_identifier_parameters))) => {
-                    let body = sql_function_body(&root, sql, statement.range);
+                    let body = AnalysableStatement::function_body(&root, sql, statement.range);
                     stmts.push(
                         AnalysableStatement::new(root, statement.range)
                             .with_sql(sql)
@@ -354,25 +368,6 @@ fn parse(sql: &str) -> Result<Option<(NodeEnum, bool)>, ()> {
         .map(|root| (root, conversion.has_identifier_parameters)))
 }
 
-/// The statements in the body of a SQL function, as the workspace extracts and analyses them.
-fn sql_function_body(root: &NodeEnum, sql: &str, range: TextRange) -> Vec<AnalysableStatement> {
-    let NodeEnum::CreateFunctionStmt(create_fn) = root else {
-        return Vec::new();
-    };
-    let function = FunctionContext::from_create_function(create_fn);
-    pgls_query_ext::function_body::sql_function_body(root, sql)
-        .iter()
-        .filter_map(|statement| {
-            let (root, has_identifier_parameters) = parse(&statement.sql).ok()??;
-            Some(
-                AnalysableStatement::embedded(root, range.start(), statement)
-                    .with_function(function.clone())
-                    .with_identifier_parameters(has_identifier_parameters),
-            )
-        })
-        .collect()
-}
-
 fn known_false_positive(finding: &Finding) -> Option<usize> {
     KNOWN_FALSE_POSITIVES
         .iter()
@@ -405,7 +400,7 @@ fn report(
         *counts.entry((&finding.rule, state)).or_default() += 1;
     }
     let mut report = format!(
-        "{}: {} statements and {} in SQL function bodies, {} findings on statements Postgres rejected\n\n",
+        "{}: {} statements and {} in function bodies, {} findings on statements Postgres rejected\n\n",
         version.tag,
         analysed.statements,
         analysed.body_statements,
@@ -447,6 +442,130 @@ fn truncate(sql: &str, max: usize) -> String {
     } else {
         format!("{}…", sql.chars().take(max).collect::<String>())
     }
+}
+
+/// The rules over whole PL/pgSQL functions, which report advice on functions Postgres accepts,
+/// like unreachable code.
+const PLPGSQL_FUNCTION_RULES: &[RuleFilter<'static>] = &[
+    RuleFilter::Rule("correctness", "noUnreachableCode"),
+    RuleFilter::Rule("correctness", "noReraiseOutsideHandler"),
+    RuleFilter::Rule("correctness", "noStackedDiagnosticsOutsideHandler"),
+    RuleFilter::Rule("correctness", "noLabeledExpression"),
+    RuleFilter::Rule("correctness", "noQueryInExpression"),
+    RuleFilter::Rule("correctness", "noMultiColumnExpression"),
+    RuleFilter::Rule("performance", "preferAssignment"),
+    RuleFilter::Rule("style", "noRefcursorName"),
+    RuleFilter::Rule("correctness", "noTransactionControlInFunction"),
+    RuleFilter::Rule("correctness", "noCopyClientInFunction"),
+    RuleFilter::Rule("correctness", "requireSelectInto"),
+    RuleFilter::Rule("correctness", "noIntoWithoutReturning"),
+    RuleFilter::Rule("correctness", "noWriteInStableFunction"),
+    RuleFilter::Rule("typecheck", "noConstantAssignment"),
+    RuleFilter::Rule("correctness", "requireReturn"),
+    RuleFilter::Rule("style", "noShadowedParameters"),
+    RuleFilter::Rule("style", "noShadowedVariables"),
+    RuleFilter::Rule("style", "noReservedKeywordNames"),
+];
+
+/// Why the rules over whole PL/pgSQL functions are right where they report on Postgres'
+/// regression suite: the file, a text of the function, and the reason.
+const PLPGSQL_FUNCTION_FINDINGS: &[(&str, &str, &str)] = &[
+    (
+        "plpgsql",
+        "create function missing_return_expr()",
+        "tests the error `control reached end of function without RETURN`",
+    ),
+    (
+        "object_address",
+        "CREATE FUNCTION addr_nsp.trig()",
+        "an empty trigger function that the test attaches to list the trigger's address, and \
+         never fires",
+    ),
+    (
+        "triggers",
+        "create function my_trigger_function()",
+        "an empty trigger function for a trigger on a view that Postgres rejects",
+    ),
+    (
+        "triggers",
+        "create function trigger_nothing()",
+        "an empty trigger function that the test attaches to partitioned tables to check how \
+         triggers are created and dropped, and never fires",
+    ),
+    (
+        "triggers",
+        "create function trigger_parted_trigfunc()",
+        "an empty trigger function that the test leaves attached to an empty table for other \
+         tests, and never fires",
+    ),
+];
+
+/// Runs the rules over whole PL/pgSQL functions on the functions and `DO` blocks Postgres
+/// accepted, on the newest version, and snapshots what they report with the reason from
+/// [`PLPGSQL_FUNCTION_FINDINGS`], for review: each finding must be right. The analyser checks in
+/// debug builds that their spans are in their statement.
+#[test]
+fn plpgsql_function_rules_on_accepted_functions() {
+    let version = pgls_postgres_regress::versions()
+        .pop()
+        .expect("the regression suite of a version");
+    let catalog = catalog(&version);
+    let options = LinterOptions::default();
+    let analyser = Analyser::new(AnalyserConfig {
+        options: &options,
+        filter: AnalysisFilter::from_enabled_rules(PLPGSQL_FUNCTION_RULES),
+    });
+    let mut functions = 0;
+    let mut findings = Vec::new();
+    for file in version.files() {
+        let Statements {
+            stmts, unparsable, ..
+        } = Statements::accepted(&file);
+        functions += stmts
+            .iter()
+            .filter(|stmt| stmt.function.is_none() && stmt.plpgsql_function().is_some())
+            .count();
+        let ranges: Vec<TextRange> = stmts.iter().map(|stmt| stmt.range).collect();
+        let diagnostics = analyser
+            .analyse(AnalyserParams {
+                stmts,
+                unparsable,
+                catalog_base: Some(catalog.clone()),
+                search_path: vec!["public".into()],
+                ..Default::default()
+            })
+            .diagnostics;
+        findings.extend(diagnostics.iter().map(|diagnostic| {
+            let span = diagnostic.location().span.expect("findings have a span");
+            let (line, _) = file.line_col_at(span.start());
+            let finding = format!(
+                "{}.sql:{line} {}: {}",
+                file.name,
+                diagnostic.get_category_name().trim_start_matches("lint/"),
+                &file.source[span]
+            );
+            let statement = ranges
+                .iter()
+                .find(|range| range.contains_range(span))
+                .map(|range| &file.source[*range])
+                .expect("findings are in a statement");
+            // The findings of the other rules were reviewed in the snapshot without a reason.
+            match PLPGSQL_FUNCTION_FINDINGS
+                .iter()
+                .find(|(name, function, _)| file.name == *name && statement.contains(function))
+            {
+                Some((_, _, reason)) => format!("{finding}\n  {reason}"),
+                None => finding,
+            }
+        }));
+    }
+    insta::assert_snapshot!(
+        format!("plpgsql_function_rules_{}", version.major),
+        format!(
+            "{functions} PL/pgSQL functions and DO blocks\n\n{}",
+            findings.join("\n")
+        )
+    );
 }
 
 /// Compares the output columns that the resolver infers with the types that Postgres described

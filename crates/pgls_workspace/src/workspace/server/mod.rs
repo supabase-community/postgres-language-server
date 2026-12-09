@@ -21,7 +21,7 @@ use catalogs::{CatalogError, CatalogStatus, LoadId};
 #[cfg(feature = "db")]
 use database::Database;
 use document::Document;
-use document_cache::{CacheBudget, CacheKey};
+use document_cache::{CacheBudget, CacheKey, ResolvedStatement};
 pub use document_cache::{DOCUMENT_CACHE_ENTRIES_MAX, DocumentCacheStats};
 #[cfg(feature = "db")]
 use document_cache::{DatabaseDiagnostics, DatabaseResults, StatementDatabaseResult};
@@ -66,8 +66,10 @@ use crate::{
             PullFileDiagnosticsParams,
         },
         format::{PullFileFormattingParams, PullFormattingResult},
+        goto_definition::{GoToDefinitionParams, GoToDefinitionResult},
         inlay_hints::{InlayHint, PullInlayHintsParams, PullInlayHintsResult},
         on_hover::{OnHoverParams, OnHoverResult},
+        references::{FindReferencesParams, FindReferencesResult},
         semantic_tokens::{PullSemanticTokensParams, PullSemanticTokensResult, SemanticToken},
     },
     settings::{Settings, WorkspaceSettings},
@@ -1608,7 +1610,12 @@ impl Workspace for WorkspaceServer {
             // A statement that the checks haven't checked since an edit may still need its
             // suppressions of them.
             let pending = database.pending();
-            diagnostics.extend(database.diagnostics);
+            diagnostics.extend(
+                database
+                    .diagnostics
+                    .into_iter()
+                    .filter(|diagnostic| analysis.reports_database_diagnostic(doc, diagnostic)),
+            );
             (database.plpgsql_checked, pending)
         };
         #[cfg(not(feature = "db"))]
@@ -1999,7 +2006,6 @@ impl Workspace for WorkspaceServer {
                 let search_path = settings
                     .map(|settings| settings.typecheck.search_path.as_slice())
                     .unwrap_or_default();
-                let function = doc.function(stmt.id());
 
                 let items = pgls_completions::complete(pgls_completions::CompletionParams {
                     position,
@@ -2008,7 +2014,7 @@ impl Workspace for WorkspaceServer {
                     search_path,
                     tree: &cst,
                     text: doc.sql(&stmt).to_string(),
-                    function: function.as_ref(),
+                    function: stmt.function(),
                 });
 
                 self.charge_document_caches(&params.path, doc);
@@ -2056,7 +2062,7 @@ impl Workspace for WorkspaceServer {
                 let position_in_stmt = stmt.statement_offset(params.position);
                 let request =
                     self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
-                let (references, snapshot) =
+                let (references, snapshot, function) =
                     self.hover_references(&request, doc, &stmt, params.position);
 
                 let markdown_blocks = pgls_hover::on_hover(pgls_hover::OnHoverParams {
@@ -2065,6 +2071,7 @@ impl Workspace for WorkspaceServer {
                     position: position_in_stmt,
                     stmt_sql: doc.sql(&stmt),
                     references: &references,
+                    function: function.as_ref(),
                 })
                 .unwrap_or_default();
 
@@ -2073,6 +2080,101 @@ impl Workspace for WorkspaceServer {
             }
             None => Ok(OnHoverResult::default()),
         }
+    }
+
+    /// Only variables and parameters of PL/pgSQL functions, which are declared in the same file.
+    #[ignored_path(project=params.project_key, path=&params.path)]
+    #[tracing::instrument(level = "debug", skip_all, fields(
+        path = params.path.as_os_str().to_str(),
+        position = params.position.to_string()
+    ), err)]
+    fn go_to_definition(
+        &self,
+        params: GoToDefinitionParams,
+    ) -> Result<GoToDefinitionResult, WorkspaceError> {
+        let snapshot = self.snapshot(params.project_key, &params.path);
+        let document = snapshot.document(params.generation)?;
+        let doc: &Document = document;
+
+        let settings = snapshot
+            .settings_for(params.project_key, params.path.as_path())
+            .map(|settings| settings.settings());
+
+        #[cfg(feature = "db")]
+        let Some(snapshot) = settings
+            .and_then(|settings| {
+                let now = self.now();
+                self.catalog(&settings.db, now)
+            })
+            .transpose()?
+        else {
+            tracing::debug!("No database connection available. Skipping go to definition.");
+            return Ok(GoToDefinitionResult::default());
+        };
+
+        #[cfg(not(feature = "db"))]
+        let Some(snapshot) = self.get_schema() else {
+            tracing::debug!("No schema loaded. Skipping go to definition.");
+            return Ok(GoToDefinitionResult::default());
+        };
+
+        let request =
+            self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
+        let Some(variable) = self.plpgsql_variable_at(&request, doc, params.position) else {
+            return Ok(GoToDefinitionResult::default());
+        };
+        let ranges = variable.declaration.into_iter().collect();
+
+        self.charge_document_caches(&params.path, doc);
+        Ok(GoToDefinitionResult { ranges })
+    }
+
+    /// Only variables and parameters of PL/pgSQL functions, which are used in their function.
+    #[ignored_path(project=params.project_key, path=&params.path)]
+    #[tracing::instrument(level = "debug", skip_all, fields(
+        path = params.path.as_os_str().to_str(),
+        position = params.position.to_string()
+    ), err)]
+    fn find_references(
+        &self,
+        params: FindReferencesParams,
+    ) -> Result<FindReferencesResult, WorkspaceError> {
+        let snapshot = self.snapshot(params.project_key, &params.path);
+        let document = snapshot.document(params.generation)?;
+        let doc: &Document = document;
+
+        let settings = snapshot
+            .settings_for(params.project_key, params.path.as_path())
+            .map(|settings| settings.settings());
+
+        #[cfg(feature = "db")]
+        let Some(snapshot) = settings
+            .and_then(|settings| {
+                let now = self.now();
+                self.catalog(&settings.db, now)
+            })
+            .transpose()?
+        else {
+            tracing::debug!("No database connection available. Skipping find references.");
+            return Ok(FindReferencesResult::default());
+        };
+
+        #[cfg(not(feature = "db"))]
+        let Some(snapshot) = self.get_schema() else {
+            tracing::debug!("No schema loaded. Skipping find references.");
+            return Ok(FindReferencesResult::default());
+        };
+
+        let request =
+            self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
+        let Some(variable) = self.plpgsql_variable_at(&request, doc, params.position) else {
+            return Ok(FindReferencesResult::default());
+        };
+        let declaration = variable.declaration.filter(|_| params.include_declaration);
+        let ranges = declaration.into_iter().chain(variable.references).collect();
+
+        self.charge_document_caches(&params.path, doc);
+        Ok(FindReferencesResult { ranges })
     }
 
     #[ignored_path(project=params.project_key, path=&params.path)]
@@ -2202,6 +2304,27 @@ impl Workspace for WorkspaceServer {
             self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
         let mut tokens = Vec::new();
         for statements in self.resolved_statements(&request, doc, range) {
+            // The variables that a PL/pgSQL function declares, in the statement that creates it.
+            if let (Some(top), Some(function)) = (
+                statements.first(),
+                ResolvedStatement::plpgsql_function(&statements),
+            ) && top.stmt.function.is_none()
+                && top.stmt.range.intersect(range).is_some()
+            {
+                tokens.extend(
+                    function
+                        .plpgsql
+                        .iter()
+                        .flat_map(|scope| {
+                            pgls_semantic_tokens::semantic_tokens_of_declarations(&scope.names)
+                        })
+                        .map(|token| SemanticToken {
+                            range: top.stmt.document_range(token.range),
+                            kind: token.kind.into(),
+                            default_library: token.default_library,
+                        }),
+                );
+            }
             for resolved in statements.iter() {
                 let stmt = &resolved.stmt;
                 let Some(sql) = stmt.sql.as_deref() else {

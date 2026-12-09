@@ -16,7 +16,6 @@ use std::sync::{
 
 use parking_lot::{Mutex, MutexGuard};
 use pgls_catalog::CatalogBase;
-use pgls_query_ext::{diagnostics::SyntaxDiagnostic, function_body::EmbeddedStatement};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -33,7 +32,7 @@ mod walk;
 pub(crate) use budget::CacheBudget;
 #[cfg(feature = "db")]
 pub(crate) use database::{DatabaseDiagnostics, DatabaseResults, StatementDatabaseResult};
-pub(crate) use parse::ParseResult;
+pub(crate) use parse::{Embedded, ParseResult, PlpgsqlParseResult};
 use parse::{ParseEntries, PgQueryStore};
 use tree::TreeSitterStore;
 pub(crate) use walk::{ContentChange, MigrationContext, ResolvedStatement, WalkCache};
@@ -345,20 +344,20 @@ impl DocumentCache {
             .get_or_cache_ast(id, || self.is_current(generation))
     }
 
-    /// The syntax error of the PL/pgSQL body of the function that `id` creates, if it creates a
-    /// PL/pgSQL function.
+    /// The PL/pgSQL parse tree of the body of the function that `id` creates, or its syntax
+    /// error, if it creates a PL/pgSQL function, see [`PgQueryStore::get_or_cache_plpgsql_parse`].
     pub(crate) fn plpgsql_parse(
         &self,
         id: &StatementId,
         generation: u64,
-    ) -> Option<Result<(), SyntaxDiagnostic>> {
+    ) -> Option<PlpgsqlParseResult> {
         self.parses
             .get_or_cache_plpgsql_parse(id, || self.is_current(generation))
     }
 
     /// The statements embedded in the top-level statement `id`, see
     /// [`PgQueryStore::get_or_cache_embedded`].
-    pub(crate) fn embedded(&self, id: &StatementId, generation: u64) -> Arc<[EmbeddedStatement]> {
+    pub(crate) fn embedded(&self, id: &StatementId, generation: u64) -> Arc<[Embedded]> {
         self.parses
             .get_or_cache_embedded(id, || self.is_current(generation))
     }
@@ -367,6 +366,12 @@ impl DocumentCache {
     pub(crate) fn tree(&self, id: &StatementId, generation: u64) -> Arc<tree_sitter::Tree> {
         self.trees
             .get_or_cache_tree(id, || self.is_current(generation))
+    }
+
+    /// The tree-sitter tree of the statement `id`, which isn't cached: `id` isn't a statement of
+    /// the document, see [`Document::completion_statement`](super::Document::completion_statement).
+    pub(crate) fn uncached_tree(&self, id: &StatementId) -> Arc<tree_sitter::Tree> {
+        self.trees.get_or_cache_tree(id, || false)
     }
 
     /// Drops what is cached for the top-level statements with the texts `removed`, and for the

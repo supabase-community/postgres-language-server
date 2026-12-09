@@ -64,7 +64,7 @@ check:
   lint/renamingColumn: 8
   lint/renamingObject: 36
   lint/renamingTable: 1
-  lint/requireColumnQualifier: 557
+  lint/requireColumnQualifier: 561
   lint/requireConcurrentDetachPartition: 1
   lint/requireConcurrentIndexCreation: 20
   lint/requireConcurrentIndexDeletion: 10
@@ -73,8 +73,8 @@ check:
   lint/requireEnumValueOrdering: 1
   lint/requireFunctionSchema: 157
   lint/requireIdleInTransactionTimeout: 232
-  lint/requireOperatorSchema: 465
-  lint/requireRelationSchema: 615
+  lint/requireOperatorSchema: 473
+  lint/requireRelationSchema: 617
   lint/requireSeparateConstraintValidation: 1
   lint/requireStatementTimeout: 232
   lint/requireTableSchema: 299
@@ -112,3 +112,9 @@ crashes: 0
 format round-trip: 0
 splitter vs parser: 0
 lexer vs scanner: 0
+plpgsql: 11 parsed, 0 failed without a catalog
+plpgsql failed: 4
+  test/fixtures/dialects/postgres/create_function.sql:115
+  test/fixtures/dialects/postgres/do.sql:48
+  test/fixtures/dialects/postgres/do.sql:50
+  test/fixtures/dialects/postgres/do.sql:52

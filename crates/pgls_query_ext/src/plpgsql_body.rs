@@ -1,0 +1,2634 @@
+//! The body of a PL/pgSQL function or `DO` block, and where the statements, expressions and
+//! variables of its parse tree ([`pgls_query::parse_plpgsql`]) are in the statement that holds it.
+//!
+//! The tree has no offsets: statements and variables have the line they start on, counted from
+//! the line of the opening quote of the body at `\n` only ([`plpgsql_location_to_lineno`]), and
+//! expressions keep their SQL as text, copied from the body. [`PlpgsqlBody::locate`] pairs the
+//! statements and variables of the tree with the statements and declarations that
+//! [`PlpgsqlSplit`] splits the body into, in order, by kind and line, and each expression with a
+//! piece of its statement or declaration whose text is its query. The text of an expression is
+//! the text of the body, except that PL/pgSQL
+//!
+//! - replaces the `INTO target` of a SQL statement with as many spaces ([`make_execsql_stmt`]),
+//! - writes `SELECT` for the `PERFORM` of a `PERFORM` statement ([`stmt_perform`]),
+//! - writes the `WHEN` values of a `CASE` with a test expression as `"__Case__Variable_N__" IN
+//!   (values)` ([`make_case`]),
+//! - and builds the query of the arguments of a cursor from their texts ([`read_cursor_args`]).
+//!
+//! The first three are mapped by the [`OffsetMap`] of the expression; the arguments of a cursor
+//! aren't located.
+//!
+//! [`plpgsql_location_to_lineno`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_scanner.c#L551
+//! [`make_execsql_stmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3042
+//! [`stmt_perform`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L1976
+//! [`make_case`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L4122
+//! [`read_cursor_args`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3833
+
+use pgls_lexer::SyntaxKind;
+use pgls_query::NodeEnum;
+use pgls_query::protobuf::{
+    CreateFunctionStmt, PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, p_lpg_sql_datum,
+    p_lpg_sql_stmt::Node,
+};
+use pgls_query::{CASE_VARIABLE_PREFIX, Identifier};
+use pgls_statement_splitter::plpgsql::{
+    PlpgsqlDeclarationKind, PlpgsqlKeyword, PlpgsqlPieceKind, PlpgsqlSplit, PlpgsqlStatementKind,
+    PlpgsqlToken,
+};
+use pgls_text_size::{TextRange, TextSize};
+
+use crate::function_body::{
+    EmbeddedKind, EmbeddedStatement, Escape, Language, OffsetMap, StringBody, string_body, tokens,
+};
+
+/// The most statements of a tree that [`PlpgsqlBody::locate`] pairs with the body. Postgres
+/// stores the number of a statement in 32 bits, and a body of millions of statements takes it
+/// minutes to compile, so a tree this large is broken.
+const STATEMENTS_MAX: usize = 10_000_000;
+
+/// The body of a PL/pgSQL function or `DO` block in the text of the statement that holds it.
+#[derive(Debug, Clone)]
+pub struct PlpgsqlBody<'a> {
+    /// The text of the statement.
+    sql: &'a str,
+    /// The value of the string constant, which PL/pgSQL compiles.
+    value: String,
+    /// Where the string constant's text is in the statement.
+    range: TextRange,
+    /// Maps offsets in `value` to the constant's text, which differ where it escapes characters.
+    offsets: OffsetMap,
+    /// The pieces and tokens of `value`.
+    split: PlpgsqlSplit,
+    /// The offset in `value` of the start of each line, line 1 first. PL/pgSQL counts lines at
+    /// `\n` only, unlike [`pgls_line_index`], which also breaks them at a lone `\r`.
+    line_starts: Vec<TextSize>,
+}
+
+/// Where the statements, expressions and variables of a PL/pgSQL function are in the statement
+/// that creates it, see [`PlpgsqlBody::locate`].
+#[derive(Debug, Clone)]
+pub struct PlpgsqlLocations<'f> {
+    /// The statements of [`PLpgSqlFunction::statements`], in its order.
+    pub statements: Vec<StatementLocation<'f>>,
+    /// The variables of [`PLpgSqlFunction::datums`], in its order.
+    pub variables: Vec<VariableLocation<'f>>,
+    /// The address of each expression of `statements` and `variables`, in ascending order, with
+    /// where it is in them, see [`Self::expression`].
+    by_address: Vec<(usize, ExpressionIndex)>,
+}
+
+/// Where an [`ExpressionLocation`] is in [`PlpgsqlLocations`]: the index of its statement or
+/// variable, and its index in that one's expressions.
+#[derive(Debug, Clone, Copy)]
+enum ExpressionIndex {
+    Statement(usize, usize),
+    Variable(usize, usize),
+}
+
+impl<'f> PlpgsqlLocations<'f> {
+    /// The statements and expressions that were found, of the statements and of the variables'
+    /// defaults, in source order, each with its expression.
+    pub fn into_embedded(self) -> Vec<(&'f PLpgSqlExpr, EmbeddedStatement)> {
+        let statements = self
+            .statements
+            .into_iter()
+            .flat_map(|stmt| stmt.expressions);
+        let variables = self
+            .variables
+            .into_iter()
+            .flat_map(|variable| variable.expressions);
+        let mut embedded: Vec<_> = statements
+            .chain(variables)
+            .filter_map(|expression| Some((expression.expr, expression.statement?)))
+            .collect();
+        embedded.sort_by_key(|(_, stmt)| (stmt.range.start(), stmt.range.end()));
+        embedded
+    }
+
+    /// The locations of `statements` and `variables`, with the index of their expressions by
+    /// address, see [`Self::expression`].
+    ///
+    /// Cost: O(expressions log expressions).
+    fn new(statements: Vec<StatementLocation<'f>>, variables: Vec<VariableLocation<'f>>) -> Self {
+        let address =
+            |location: &ExpressionLocation<'_>| std::ptr::from_ref(location.expr) as usize;
+        let of_statements = statements.iter().enumerate().flat_map(|(i, stmt)| {
+            stmt.expressions
+                .iter()
+                .enumerate()
+                .map(move |(j, location)| (address(location), ExpressionIndex::Statement(i, j)))
+        });
+        let of_variables = variables.iter().enumerate().flat_map(|(i, variable)| {
+            variable
+                .expressions
+                .iter()
+                .enumerate()
+                .map(move |(j, location)| (address(location), ExpressionIndex::Variable(i, j)))
+        });
+        let mut by_address: Vec<_> = of_statements.chain(of_variables).collect();
+        by_address.sort_unstable_by_key(|(address, _)| *address);
+        Self {
+            statements,
+            variables,
+            by_address,
+        }
+    }
+
+    /// Where `expr`, an expression of the function, is in the statement, see
+    /// [`ExpressionLocation::statement`]. `None` where it wasn't found.
+    ///
+    /// Cost: O(log expressions).
+    pub fn expression(&self, expr: &PLpgSqlExpr) -> Option<&EmbeddedStatement> {
+        let address = std::ptr::from_ref(expr) as usize;
+        let found = self
+            .by_address
+            .binary_search_by_key(&address, |(address, _)| *address)
+            .ok()?;
+        let location = match self.by_address.get(found)?.1 {
+            ExpressionIndex::Statement(i, j) => self.statements.get(i)?.expressions.get(j)?,
+            ExpressionIndex::Variable(i, j) => self.variables.get(i)?.expressions.get(j)?,
+        };
+        debug_assert!(
+            std::ptr::eq(location.expr, expr),
+            "the index is that of the expression"
+        );
+        location.statement.as_ref()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StatementLocation<'f> {
+    pub stmt: &'f PLpgSqlStmt,
+    /// A statement up to its `;`, or the head of one with a body: an `IF` up to its `THEN`, a
+    /// loop up to its `LOOP`, a `CASE` up to its test expression and a block's `BEGIN`. `None`
+    /// for a statement that PL/pgSQL adds, which has no line.
+    pub range: Option<TextRange>,
+    /// The expressions of [`PLpgSqlStmt::expressions`], in source order.
+    pub expressions: Vec<ExpressionLocation<'f>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExpressionLocation<'f> {
+    pub expr: &'f PLpgSqlExpr,
+    /// The expression's query, where it is in the statement and how their offsets map. `None`
+    /// where it wasn't found, like the arguments of a cursor, which PL/pgSQL rewrites.
+    pub statement: Option<EmbeddedStatement>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VariableLocation<'f> {
+    pub datum: &'f PLpgSqlDatum,
+    /// Where the variable is declared, by its name. `None` for the parameters and the row of the
+    /// `OUT` parameters, the variables that PL/pgSQL declares, like `found`, and fields of
+    /// records: their line is 0 or -1.
+    pub name: Option<TextRange>,
+    /// The type that the declaration names, as written in the body, like `int[]`,
+    /// `users%rowtype` or `public.mood`. `None` where the name isn't located, and for
+    /// cursors, aliases and the variables of `FOR` loops, which name no type.
+    pub declared_type: Option<String>,
+    /// The expressions of [`PLpgSqlDatum::expressions`].
+    pub expressions: Vec<ExpressionLocation<'f>>,
+}
+
+/// The statement or expression at a cursor in a PL/pgSQL body that doesn't compile, and the
+/// variables declared before it, read from the pieces of the body, see
+/// [`PlpgsqlBody::uncompiled_at`].
+#[derive(Debug, Clone)]
+pub struct UncompiledStatement {
+    /// The statement, or a `SELECT` of the expression, like the expressions of a body that
+    /// compiles, see [`EmbeddedStatement::into_select`]. It ends at its last token, and is empty
+    /// if it has none yet, like after the `:=` of an assignment: the cursor can be after it.
+    pub statement: EmbeddedStatement,
+    /// The variables that the `DECLARE` sections of the blocks around the statement declare
+    /// before it, and those of the integer `FOR` loops around it, of the outermost block or loop
+    /// first, each in the order of the declarations.
+    pub blocks: Vec<Vec<DeclaredVariable>>,
+}
+
+/// A variable that a `DECLARE` section or an integer `FOR` loop declares, read from the text of
+/// the body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredVariable {
+    pub name: String,
+    /// The type as written, like `int[]` or `users%rowtype`, and `integer` for the variable of a
+    /// `FOR` loop. `None` for cursors.
+    pub type_name: Option<String>,
+}
+
+/// An expression found in the body.
+struct Found {
+    /// Where the expression is in the body's value.
+    range: TextRange,
+    /// The parts of the query that differ from the body, see [`OffsetMap::slice_replaced`].
+    replaced: Vec<Escape>,
+}
+
+/// What a piece of the body is paired with, see [`PlpgsqlBody::locate`].
+#[derive(Debug, Clone, Copy)]
+enum Paired {
+    /// The statement at this index of [`PlpgsqlLocations::statements`].
+    Statement(usize),
+    /// The variable at this index of [`PlpgsqlLocations::variables`].
+    Variable(usize),
+}
+
+impl EmbeddedKind {
+    /// The kind of the statement of `expr`, an expression of a PL/pgSQL body.
+    pub fn of(expr: &PLpgSqlExpr) -> Self {
+        if expr.is_statement() {
+            EmbeddedKind::PlpgsqlStatement
+        } else {
+            EmbeddedKind::PlpgsqlExpression
+        }
+    }
+}
+
+impl<'a> PlpgsqlBody<'a> {
+    /// The body of the PL/pgSQL function that `stmt` creates, or of the PL/pgSQL `DO` block
+    /// `stmt` is, split into its pieces. `sql` is the text of `stmt`. `None` for other
+    /// statements, and if the body can't be found in `sql`, like a string with an invalid escape.
+    ///
+    /// Takes O(statement): it is scanned once, and the body split once, see [`PlpgsqlSplit`].
+    pub fn of(stmt: &NodeEnum, sql: &'a str) -> Option<Self> {
+        if Language::of_statement(stmt) != Some(Language::PlPgSql) {
+            return None;
+        }
+        let tokens = tokens(sql)?;
+        let body = match stmt {
+            NodeEnum::CreateFunctionStmt(create_fn) => string_body(create_fn, &tokens, sql)?,
+            _ => {
+                let value = stmt.string_body()?;
+                // The language of a `DO` can be a string constant too, which can't be the body.
+                (0..tokens.len()).find_map(|i| StringBody::at(value, &tokens, i, sql))?
+            }
+        };
+        let StringBody {
+            value,
+            range,
+            offsets,
+        } = body;
+        let size = |offset: usize| TextSize::try_from(offset).ok();
+        let split = PlpgsqlSplit::new(&value);
+        let line_starts = std::iter::once(Some(TextSize::from(0)))
+            .chain(value.match_indices('\n').map(|(i, _)| size(i + 1)))
+            .collect::<Option<Vec<_>>>()?;
+        debug_assert!(
+            usize::from(range.end()) <= sql.len(),
+            "the body is in the statement"
+        );
+        Some(Self {
+            sql,
+            value,
+            range,
+            offsets,
+            split,
+            line_starts,
+        })
+    }
+
+    /// Where the string constant of the body is in the statement.
+    pub fn range(&self) -> TextRange {
+        self.range
+    }
+
+    /// The range in the statement of the body without the whitespace around it, where
+    /// plpgsql_check's issues without a statement are reported.
+    pub fn content_range(&self) -> Option<TextRange> {
+        let value = self.value.as_str();
+        let start = value.len() - value.trim_ascii_start().len();
+        let end = value.trim_ascii_end().len().max(start);
+        Some(self.to_statement(TextRange::new(
+            TextSize::try_from(start).ok()?,
+            TextSize::try_from(end).ok()?,
+        )))
+    }
+
+    /// The range in the statement of line `lineno` of the body, counted like
+    /// [`PLpgSqlStmt::lineno`]. `None` if the body has no such line.
+    pub fn line_range(&self, lineno: i32) -> Option<TextRange> {
+        self.line(lineno).map(|line| self.to_statement(line))
+    }
+
+    /// The range in the statement of the last `<<label>>` that ends at `offset` of the statement
+    /// or before it. `label` is the name as PL/pgSQL reads it ([`opt_block_label`]), so
+    /// `<<Outer>>` is `outer` and `<<"Outer">>` is `Outer`.
+    ///
+    /// Cost: O(pieces), a pass over the split's [`PlpgsqlPieceKind::Label`]s.
+    ///
+    /// [`opt_block_label`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2448
+    pub fn label_before(&self, offset: TextSize, label: &str) -> Option<TextRange> {
+        let offset = self
+            .offsets
+            .to_statement(offset.checked_sub(self.range.start())?);
+        let tokens = &self.split.tokens;
+        self.split
+            .pieces
+            .iter()
+            .rev()
+            .filter(|piece| piece.kind == PlpgsqlPieceKind::Label && piece.range.end() <= offset)
+            .find(|piece| {
+                // `<<`, the name and `>>`, the last token of the piece.
+                let name = self.split.token_index(piece.range.start()) + 1;
+                tokens.get(name).is_some_and(|token| {
+                    token.is_word() && Identifier::new(self.text(token.range)).name() == label
+                }) && tokens.get(name + 1).is_some_and(|token| {
+                    token.range.end() == piece.range.end() && self.text(token.range) == ">>"
+                })
+            })
+            .map(|piece| self.to_statement(piece.range))
+    }
+
+    /// The line of the body that `offset` of the statement is on, counted like
+    /// [`PLpgSqlStmt::lineno`]. `None` outside the body.
+    pub fn line_of(&self, offset: TextSize) -> Option<i32> {
+        if !self.range.contains_inclusive(offset) {
+            return None;
+        }
+        let offset = self.offsets.to_statement(offset - self.range.start());
+        let lines = self.line_starts.partition_point(|start| *start <= offset);
+        i32::try_from(lines).ok()
+    }
+
+    /// The value of the body, which PL/pgSQL compiles and whose offsets [`Self::to_statement`]
+    /// maps.
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+
+    /// The pieces and tokens of the body's value.
+    pub fn split(&self) -> &PlpgsqlSplit {
+        &self.split
+    }
+
+    /// The range in the statement of `range` in the body's value.
+    pub fn to_statement(&self, range: TextRange) -> TextRange {
+        let range = self.offsets.range_to_source(range) + self.range.start();
+        debug_assert!(
+            self.range.contains_range(range)
+                && self.sql.is_char_boundary(range.start().into())
+                && self.sql.is_char_boundary(range.end().into()),
+            "{range:?} is in the body {:?} and on character boundaries",
+            self.range
+        );
+        range
+    }
+
+    /// The range in the statement of the token at `offset` of the statement. `None` if `offset`
+    /// isn't in a token of the body, like at its end.
+    pub fn token_at(&self, offset: TextSize) -> Option<TextRange> {
+        let offset = self
+            .offsets
+            .to_statement(offset.checked_sub(self.range.start())?);
+        let token = self.split.token_at(offset)?;
+        Some(self.to_statement(token.range))
+    }
+
+    /// The range in the statement of the head of the body: its first token that isn't a comment,
+    /// like `DECLARE` or `BEGIN`, and the comments before it. Where a finding about the whole
+    /// function goes: it starts on the line of the body's first token, like plpgsql_check's
+    /// findings without a statement. `None` if the body has no tokens.
+    ///
+    /// Takes O(comments before the head).
+    pub fn head(&self) -> Option<TextRange> {
+        let tokens = &self.split.tokens;
+        let first = tokens.first()?;
+        let head = tokens
+            .iter()
+            .find(|token| !token.is_comment())
+            .unwrap_or(first);
+        Some(self.to_statement(TextRange::new(first.range.start(), head.range.end())))
+    }
+
+    /// The range in the statement of the `END` of the body's block, where control reaches the end
+    /// of the function: the last `END` of the body, which only a label, a `;` and comments can
+    /// follow ([`pl_function`]). `None` if the body has none.
+    ///
+    /// Takes O(tokens after the `END`).
+    ///
+    /// [`pl_function`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L374
+    pub fn end(&self) -> Option<TextRange> {
+        let token = self
+            .split
+            .tokens
+            .iter()
+            .rev()
+            .find(|token| token.kind == SyntaxKind::END_KW)?;
+        Some(self.to_statement(token.range))
+    }
+
+    /// The expression whose query is `query`, starting on line `lineno` or, before the next `;`,
+    /// after it. `None` if there is none, or the line is not in the body. Its kind is
+    /// [`EmbeddedKind::PlpgsqlExpression`]: a query alone doesn't tell whether it is a statement.
+    ///
+    /// Takes O(log pieces + the pieces on the line × query).
+    pub fn find_expression(&self, query: &str, lineno: i32) -> Option<EmbeddedStatement> {
+        let line = self.line(lineno)?;
+        let first = self.split.token_index(line.start());
+        let semicolon = self
+            .split
+            .tokens
+            .get(first..)?
+            .iter()
+            .find(|token| token.kind == SyntaxKind::SEMICOLON)
+            .map_or(TextSize::of(self.value.as_str()), |token| {
+                token.range.start()
+            });
+        let end = line.end().max(semicolon);
+        let pieces = &self.split.pieces;
+        let first = pieces.partition_point(|piece| piece.range.start() < line.start());
+        let found = pieces
+            .get(first..)?
+            .iter()
+            .take_while(|piece| piece.range.start() < end)
+            .find_map(|piece| self.found_at(query, piece.range.start()))?;
+        Some(self.embedded(query, found, EmbeddedKind::PlpgsqlExpression))
+    }
+
+    /// Where in the statement libpg_query's PL/pgSQL parser rejects the body, see
+    /// [`pgls_query::Error::Plpgsql`]: the first token from the start of the line of the error
+    /// on whose text its message says it is at or near. The line can be one before the statement
+    /// that fails, so the token can be an earlier one with the same text. `None`
+    /// for an error without a line or a token, like `RETURN cannot have a parameter in function
+    /// returning void`, and if the token isn't in the body, like the `SELECT` that PL/pgSQL
+    /// writes for a `PERFORM`.
+    ///
+    /// Takes O(body).
+    pub fn error_range(&self, error: &pgls_query::Error) -> Option<TextRange> {
+        let pgls_query::Error::Plpgsql {
+            lineno: Some(lineno),
+            ..
+        } = error
+        else {
+            return None;
+        };
+        let near = error.near()?;
+        let line = self.line(*lineno)?;
+        let token = self
+            .split
+            .tokens
+            .get(self.split.token_index(line.start())..)?
+            .iter()
+            .find(|token| self.text(token.range) == near)?;
+        Some(self.to_statement(token.range))
+    }
+
+    /// The statement that plpgsql_check names `name` on line `lineno`, like `RETURN QUERY` or
+    /// `IF`: from its words, or the first token of the line if it is a name like `assignment`.
+    /// An `IF` or `ELSIF` goes up to its `THEN`, any other statement up to its `;` or the end of
+    /// the line.
+    pub fn statement_at(&self, lineno: i32, name: &str) -> Option<TextRange> {
+        let line = self.line(lineno)?;
+        let tokens = &self.split.tokens;
+        let first = self.split.token_index(line.start());
+        let last = self.split.token_index(line.end());
+        let word = |i: usize, word: &str| {
+            i < last
+                && tokens.get(i).is_some_and(|token| {
+                    token.is_word() && self.text(token.range).eq_ignore_ascii_case(word)
+                })
+        };
+        let comment = |i: usize| tokens.get(i).is_some_and(|token| token.is_comment());
+        let words: Vec<&str> = name.split_whitespace().collect();
+        let start = (first..last)
+            .find(|&i| words.iter().enumerate().all(|(j, name)| word(i + j, name)))
+            .or_else(|| (first..last).find(|&i| !comment(i)))?;
+        let end = if name.eq_ignore_ascii_case("if") || name.eq_ignore_ascii_case("elsif") {
+            (start..tokens.len()).find(|&i| {
+                tokens.get(i).is_some_and(|token| {
+                    token.is_word() && self.text(token.range).eq_ignore_ascii_case("then")
+                })
+            })?
+        } else {
+            (start..last)
+                .find(|&i| {
+                    tokens
+                        .get(i)
+                        .is_some_and(|token| token.kind == SyntaxKind::SEMICOLON)
+                })
+                .or_else(|| (start..last).rev().find(|&i| !comment(i)))?
+        };
+        Some(self.to_statement(TextRange::new(
+            tokens.get(start)?.range.start(),
+            tokens.get(end)?.range.end(),
+        )))
+    }
+
+    /// Where each parameter of `create_fn`, the statement of this body, is declared by its name
+    /// in the statement, in the order of [`CreateFunctionStmt::parameters`], which is the order
+    /// of the first datums of the function ([`plpgsql_compile_callback`]). `None` for a
+    /// parameter without a name. A parameter's location is that of its first token, its mode or
+    /// its name, so the name is one of its first two tokens.
+    ///
+    /// Takes O(statement): it scans the statement again.
+    ///
+    /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L262
+    pub fn parameter_names(&self, create_fn: &CreateFunctionStmt) -> Vec<Option<TextRange>> {
+        let tokens = tokens(self.sql).unwrap_or_default();
+        create_fn
+            .parameters
+            .iter()
+            .map(|param| {
+                let Some(NodeEnum::FunctionParameter(param)) = &param.node else {
+                    return None;
+                };
+                let location = TextSize::try_from(usize::try_from(param.location).ok()?).ok()?;
+                let first = tokens.partition_point(|token| {
+                    token.range().is_some_and(|range| range.start() < location)
+                });
+                let candidates = tokens.get(first..)?.iter().take(2);
+                candidates
+                    .filter_map(|token| Some((token.range()?, token.text(self.sql)?)))
+                    .find(|(_, text)| {
+                        !param.name.is_empty() && Identifier::new(text).name() == param.name
+                    })
+                    .map(|(range, _)| range)
+            })
+            .collect()
+    }
+
+    /// The variables that the statement at `location` names without an expression for them, by
+    /// the index of their datum, and where it names them, label included, in source order.
+    /// PL/pgSQL keeps the numbers of these variables instead of an expression:
+    ///
+    /// - the variable of a `RETURN x` or `RETURN NEXT x` ([`make_return_stmt`],
+    ///   [`make_return_next_stmt`]),
+    /// - the target of an assignment, `x := ...`, also with subscripts ([`stmt_assign`]),
+    /// - the targets of the `INTO` of a SQL statement, an `EXECUTE` and a `FETCH`
+    ///   ([`read_into_target`]),
+    /// - the targets of `GET DIAGNOSTICS` ([`stmt_getdiag`]),
+    /// - and the variables of a loop over a query or an array ([`for_control`],
+    ///   [`stmt_foreach_a`]). An integer loop and a loop over a cursor declare theirs.
+    ///
+    /// A field of a record, like `r.f := ...`, names its record `r`. `location` is where
+    /// [`Self::locate`] found the statement and `function` the parse tree of this body. Names
+    /// that aren't found where PL/pgSQL reads them are left out, and so are all targets of a
+    /// list that doesn't have as many names as the tree has variables.
+    ///
+    /// Takes O(statement).
+    ///
+    /// [`make_return_stmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3355
+    /// [`make_return_next_stmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3437
+    /// [`stmt_assign`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L972
+    /// [`read_into_target`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3590
+    /// [`stmt_getdiag`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L1013
+    /// [`for_control`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L1366
+    /// [`stmt_foreach_a`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L1673
+    pub fn named_variables(
+        &self,
+        location: &StatementLocation<'_>,
+        function: &PLpgSqlFunction,
+    ) -> Vec<(usize, TextRange)> {
+        let Some(range) = location.range else {
+            return Vec::new();
+        };
+        let value = |offset: TextSize| {
+            offset
+                .checked_sub(self.range.start())
+                .map(|offset| self.offsets.to_statement(offset))
+        };
+        let (Some(start), Some(end)) = (value(range.start()), value(range.end())) else {
+            return Vec::new();
+        };
+        // The tokens of the statement, its `;` included.
+        let (first, end) = (self.split.token_index(start), self.split.token_index(end));
+        let usize_of = |dno: i32| usize::try_from(dno).ok();
+        let one =
+            |name: Option<Vec<usize>>, dno: i32| name.zip(usize_of(dno)).map(|named| vec![named]);
+        let zip = |names: Option<Vec<Vec<usize>>>, datums: Vec<usize>| {
+            names
+                .filter(|names| names.len() == datums.len())
+                .map(|names| names.into_iter().zip(datums).collect())
+        };
+        let list = |names, dno| zip(names, function.target_datums(dno));
+        let named = match &location.stmt.node {
+            Some(Node::StmtReturn(stmt)) if stmt.expr.is_none() => {
+                one(self.returned_name(first, end, 1), stmt.retvarno)
+            }
+            Some(Node::StmtReturnNext(stmt)) if stmt.expr.is_none() => {
+                one(self.returned_name(first, end, 2), stmt.retvarno)
+            }
+            Some(Node::StmtAssign(stmt)) => {
+                let name = self.name_at(first, end).filter(|(_, after)| {
+                    self.skip_comments(*after, end).is_some_and(|i| {
+                        matches!(
+                            self.split.tokens.get(i).map(|token| token.kind),
+                            Some(SyntaxKind::COLON_EQUALS | SyntaxKind::EQ | SyntaxKind::L_BRACK)
+                        )
+                    })
+                });
+                one(name.map(|(words, _)| words), stmt.varno)
+            }
+            Some(Node::StmtExecsql(stmt)) if stmt.into => {
+                let into = location
+                    .expressions
+                    .first()
+                    .and_then(|expression| self.blanked_into(expression, first, end));
+                list(self.target_names(into, end), stmt.target_dno)
+            }
+            Some(Node::StmtDynexecute(stmt)) if stmt.into => list(
+                self.target_names(self.top_level_into(first, end), end),
+                stmt.target_dno,
+            ),
+            Some(Node::StmtFetch(stmt)) if !stmt.is_move => list(
+                self.target_names(self.top_level_into(first, end), end),
+                stmt.target_dno,
+            ),
+            Some(Node::StmtGetdiag(stmt)) => {
+                let targets = stmt.diag_items.iter().map(|item| usize_of(item.target));
+                zip(
+                    self.diagnostics_names(first, end),
+                    targets.flatten().collect(),
+                )
+            }
+            Some(Node::StmtFors(stmt)) => {
+                list(self.loop_names(first, end, "for", &["in"]), stmt.var_dno)
+            }
+            Some(Node::StmtDynfors(stmt)) => {
+                list(self.loop_names(first, end, "for", &["in"]), stmt.var_dno)
+            }
+            Some(Node::StmtForeachA(stmt)) => list(
+                self.loop_names(first, end, "foreach", &["slice", "in"]),
+                stmt.varno,
+            ),
+            _ => None,
+        };
+        named
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(words, dno)| {
+                // A field of a record is a datum of its own, named by its record and its name.
+                let (dno, words) = match &function.datums.get(dno)?.node {
+                    Some(p_lpg_sql_datum::Node::Recfield(field)) => {
+                        (usize_of(field.recparentno)?, words.split_last()?.1)
+                    }
+                    _ => (dno, words.as_slice()),
+                };
+                let start = self.split.tokens.get(*words.first()?)?.range.start();
+                let end = self.split.tokens.get(*words.last()?)?.range.end();
+                Some((dno, self.to_statement(TextRange::new(start, end))))
+            })
+            .collect()
+    }
+
+    /// The words of the variable that the `RETURN` statement at `first` returns, after its
+    /// `keywords` first tokens and before its `;`.
+    fn returned_name(&self, first: usize, end: usize, keywords: usize) -> Option<Vec<usize>> {
+        let start = (first..end)
+            .filter(|&i| !self.is_comment(i))
+            .nth(keywords)?;
+        let (words, after) = self.name_at(start, end)?;
+        let semicolon = self.skip_comments(after, end)?;
+        (self.split.tokens.get(semicolon)?.kind == SyntaxKind::SEMICOLON).then_some(words)
+    }
+
+    /// The `INTO` of the SQL statement that `expression` is the query of, among the tokens
+    /// `first..end` of its statement: the one whose text the query blanks
+    /// ([`make_execsql_stmt`]). The query ends before an `INTO` at its end, since PL/pgSQL trims
+    /// it. `None` if the query wasn't found.
+    ///
+    /// [`make_execsql_stmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3028
+    fn blanked_into(
+        &self,
+        expression: &ExpressionLocation<'_>,
+        first: usize,
+        end: usize,
+    ) -> Option<usize> {
+        let found = expression.statement.as_ref()?.range;
+        let start = self
+            .offsets
+            .to_statement(found.start().checked_sub(self.range.start())?);
+        let query = expression.expr.query.as_bytes();
+        (first..end).find(|&i| {
+            self.split.tokens.get(i).is_some_and(|token| {
+                token.kind == SyntaxKind::INTO_KW
+                    && token.range.start().checked_sub(start).is_some_and(|at| {
+                        query
+                            .get(usize::from(at)..)
+                            .is_none_or(|rest| rest.is_empty() || rest.starts_with(b"    "))
+                    })
+            })
+        })
+    }
+
+    /// The first `INTO` among the tokens `first..end` outside of parentheses and brackets: where
+    /// the query of an `EXECUTE` and its parameters end ([`read_sql_construct`]), and the one
+    /// `INTO` of a `FETCH`.
+    ///
+    /// [`read_sql_construct`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2756
+    fn top_level_into(&self, first: usize, end: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        (first..end).find(|&i| {
+            match self.split.tokens.get(i).map(|token| token.kind) {
+                Some(SyntaxKind::L_PAREN | SyntaxKind::L_BRACK) => depth += 1,
+                Some(SyntaxKind::R_PAREN | SyntaxKind::R_BRACK) => depth = depth.saturating_sub(1),
+                Some(SyntaxKind::INTO_KW) => return depth == 0,
+                _ => {}
+            }
+            false
+        })
+    }
+
+    /// The words of each name of the `INTO [STRICT] target` at `into`, before `end`.
+    fn target_names(&self, into: Option<usize>, end: usize) -> Option<Vec<Vec<usize>>> {
+        self.read_into_target(into?, end).map(|(names, _)| names)
+    }
+
+    /// The words of each variable of the loop whose keyword is at `first`, a list of names
+    /// before one of the keywords `before`.
+    fn loop_names(
+        &self,
+        first: usize,
+        end: usize,
+        keyword: &str,
+        before: &[&str],
+    ) -> Option<Vec<Vec<usize>>> {
+        if !self.is_keyword(first, keyword) {
+            return None;
+        }
+        let (names, after) = self.names_at(first + 1, end)?;
+        let next = self.skip_comments(after, end)?;
+        before
+            .iter()
+            .any(|keyword| self.is_keyword(next, keyword))
+            .then_some(names)
+    }
+
+    /// The words of the target of each item of the `GET [CURRENT | STACKED] DIAGNOSTICS target
+    /// = item, ...` among the tokens `first..end`.
+    fn diagnostics_names(&self, first: usize, end: usize) -> Option<Vec<Vec<usize>>> {
+        let mut i = (first..end).find(|&i| self.is_keyword(i, "diagnostics"))? + 1;
+        let mut names = Vec::new();
+        loop {
+            let (words, after) = self.name_at(i, end)?;
+            names.push(words);
+            let assign = self.skip_comments(after, end)?;
+            if !matches!(
+                self.split.tokens.get(assign)?.kind,
+                SyntaxKind::COLON_EQUALS | SyntaxKind::EQ
+            ) {
+                return None;
+            }
+            let item = self.skip_comments(assign + 1, end)?;
+            let next = self.skip_comments(item + 1, end)?;
+            match self.split.tokens.get(next)?.kind {
+                SyntaxKind::COMMA => i = next + 1,
+                SyntaxKind::SEMICOLON => return Some(names),
+                _ => return None,
+            }
+        }
+    }
+
+    /// The words of each name of the `INTO [STRICT] target` at `index`, before `end`, see
+    /// [`Self::names_at`], and the index of the token after the last one.
+    fn read_into_target(&self, index: usize, end: usize) -> Option<(Vec<Vec<usize>>, usize)> {
+        let mut i = self.skip_comments(index + 1, end)?;
+        if self.is_keyword(i, "strict") {
+            i += 1;
+        }
+        self.names_at(i, end)
+    }
+
+    /// The words of each name of the list of names at `index`, separated by commas, before
+    /// `end`, and the index of the token after the last one.
+    fn names_at(&self, mut index: usize, end: usize) -> Option<(Vec<Vec<usize>>, usize)> {
+        let mut names = Vec::new();
+        loop {
+            let (words, after) = self.name_at(index, end)?;
+            names.push(words);
+            match self.skip_comments(after, end) {
+                Some(comma) if self.token_text(comma) == "," => index = comma + 1,
+                _ => return Some((names, after)),
+            }
+        }
+    }
+
+    /// The indices of the words of the name at the first token from `index` on that isn't a
+    /// comment, like `x`, `outer.x` or `r.f`, before `end`, and the index of the token after it.
+    fn name_at(&self, index: usize, end: usize) -> Option<(Vec<usize>, usize)> {
+        let mut i = self
+            .skip_comments(index, end)
+            .filter(|&i| self.is_word(i))?;
+        let mut words = vec![i];
+        loop {
+            match self.skip_comments(i + 1, end) {
+                Some(dot) if self.token_text(dot) == "." => {
+                    i = self
+                        .skip_comments(dot + 1, end)
+                        .filter(|&i| self.is_word(i))?;
+                    words.push(i);
+                }
+                _ => return Some((words, i + 1)),
+            }
+        }
+    }
+
+    /// The index of the first token from `index` on that isn't a comment, if it is before `end`.
+    fn skip_comments(&self, mut index: usize, end: usize) -> Option<usize> {
+        while self.is_comment(index) {
+            index += 1;
+        }
+        (index < end).then_some(index)
+    }
+
+    /// Where the statements, expressions and variables of `function`, the parse tree of this
+    /// body, are in the statement. The statements of the tree pair with the body's statements in
+    /// order, by kind and line ([`PlpgsqlSplit::tree_statements`]), and its variables with the
+    /// names that its declarations and `FOR` loops declare, by name and line. An expression is a
+    /// piece of its statement or declaration whose text is its query, the first after the one
+    /// before it.
+    ///
+    /// Takes O(body): one pass over the statements and one over the pieces, each compared with
+    /// the queries of its statement that aren't found yet, which is one unless PL/pgSQL rewrote
+    /// one.
+    pub fn locate<'f>(&self, function: &'f PLpgSqlFunction) -> PlpgsqlLocations<'f> {
+        let pieces = &self.split.pieces;
+        let mut paired: Vec<Option<Paired>> = vec![None; pieces.len()];
+
+        let body_statements: Vec<(usize, TextSize)> =
+            self.split.tree_statements(function).collect();
+        let mut next = 0;
+        let mut statements = Vec::new();
+        for stmt in function.statements() {
+            if statements.len() == STATEMENTS_MAX {
+                tracing::warn!(
+                    "stopped locating the statements of a PL/pgSQL body after {STATEMENTS_MAX}"
+                );
+                break;
+            }
+            let piece = self.statement_piece(stmt, &body_statements, &mut next);
+            if let Some(piece) = piece.and_then(|piece| paired.get_mut(piece)) {
+                *piece = Some(Paired::Statement(statements.len()));
+            }
+            let mut expressions = stmt.expressions();
+            // The parameters of `RAISE` come before its options.
+            if let Some(Node::StmtRaise(raise)) = &stmt.node {
+                let options = raise.options.iter().filter(|o| o.expr.is_some()).count();
+                let options = options.min(expressions.len());
+                expressions.rotate_left(options);
+            }
+            statements.push(StatementLocation {
+                stmt,
+                range: piece.and_then(|piece| self.statement_head(piece)),
+                expressions: expressions
+                    .into_iter()
+                    .map(|expr| ExpressionLocation {
+                        expr,
+                        statement: None,
+                    })
+                    .collect(),
+            });
+        }
+
+        let mut variables: Vec<VariableLocation<'f>> = function
+            .datums
+            .iter()
+            .map(|datum| VariableLocation {
+                datum,
+                name: None,
+                declared_type: None,
+                expressions: datum
+                    .expressions()
+                    .into_iter()
+                    .map(|expr| ExpressionLocation {
+                        expr,
+                        statement: None,
+                    })
+                    .collect(),
+            })
+            .collect();
+        self.name_variables(&mut variables, &mut paired);
+
+        // The expressions of the statements and variables, and the heads of the statements whose
+        // head ends at a keyword or at their first expression.
+        let mut next_expression = vec![0; statements.len()];
+        let mut head_done = vec![false; statements.len()];
+        let mut next_default = vec![0; variables.len()];
+        for (index, piece) in pieces.iter().enumerate() {
+            let Some(parent) = piece.parent else {
+                continue;
+            };
+            match paired.get(parent).copied().flatten() {
+                Some(Paired::Statement(at)) => {
+                    let (Some(location), Some(next), Some(done), Some(statement)) = (
+                        statements.get_mut(at),
+                        next_expression.get_mut(at),
+                        head_done.get_mut(at),
+                        pieces.get(parent),
+                    ) else {
+                        continue;
+                    };
+                    let PlpgsqlPieceKind::Statement(kind) = statement.kind else {
+                        continue;
+                    };
+                    let start = match (kind, piece.kind) {
+                        // `PERFORM` is written as `SELECT`, and an assignment has its target.
+                        (PlpgsqlStatementKind::Perform, PlpgsqlPieceKind::Expression)
+                        | (PlpgsqlStatementKind::Assign, PlpgsqlPieceKind::Target) => {
+                            statement.range.start()
+                        }
+                        (_, PlpgsqlPieceKind::Expression | PlpgsqlPieceKind::Query) => {
+                            piece.range.start()
+                        }
+                        (_, PlpgsqlPieceKind::Keyword(keyword)) => {
+                            if !*done {
+                                *done = matches!(
+                                    keyword,
+                                    PlpgsqlKeyword::Then
+                                        | PlpgsqlKeyword::Loop
+                                        | PlpgsqlKeyword::When
+                                );
+                                if *done && keyword != PlpgsqlKeyword::When {
+                                    location.range = location
+                                        .range
+                                        .map(|head| head.cover(self.to_statement(piece.range)));
+                                }
+                            }
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    let found = self.locate_expression(&mut location.expressions, next, start);
+                    // The head of a `CASE` ends at its test expression.
+                    if let Some(found) = found
+                        && kind == PlpgsqlStatementKind::Case
+                        && !*done
+                    {
+                        location.range = location.range.map(|head| head.cover(found));
+                    }
+                }
+                Some(Paired::Variable(at)) => {
+                    if let (Some(location), Some(next)) =
+                        (variables.get_mut(at), next_default.get_mut(at))
+                        && matches!(
+                            piece.kind,
+                            PlpgsqlPieceKind::Expression | PlpgsqlPieceKind::Query
+                        )
+                    {
+                        self.locate_expression(
+                            &mut location.expressions,
+                            next,
+                            piece.range.start(),
+                        );
+                    }
+                }
+                None => {}
+            }
+            debug_assert!(index > parent, "a parent comes before its pieces");
+        }
+        PlpgsqlLocations::new(statements, variables)
+    }
+
+    /// The statement of the body that `stmt`, a statement of the tree, is: the first of
+    /// `statements` from `next` on, the statements of [`PlpgsqlSplit::tree_statements`], on its
+    /// line and of its kind. Moves `next` past it. `None` for a statement without a line, which
+    /// PL/pgSQL adds.
+    fn statement_piece(
+        &self,
+        stmt: &PLpgSqlStmt,
+        statements: &[(usize, TextSize)],
+        next: &mut usize,
+    ) -> Option<usize> {
+        let lineno = usize::try_from(stmt.lineno()).ok().filter(|&n| n > 0)?;
+        let kind = PlpgsqlStatementKind::of(stmt)?;
+        // Statements of the body before the line aren't in the tree.
+        while statements
+            .get(*next)
+            .is_some_and(|&(_, at)| self.lineno_of(at) < lineno)
+        {
+            *next += 1;
+        }
+        let rest = statements.get(*next..)?;
+        let position = rest
+            .iter()
+            .take_while(|&&(_, at)| self.lineno_of(at) == lineno)
+            .position(|&(piece, _)| {
+                self.split.pieces.get(piece).map(|piece| piece.kind)
+                    == Some(PlpgsqlPieceKind::Statement(kind))
+            })?;
+        *next += position + 1;
+        rest.get(position).map(|&(piece, _)| piece)
+    }
+
+    /// The head of the statement at `piece`, as far as the statement itself tells: a block's
+    /// `BEGIN`, the first token of a statement with a body, which its `THEN`, `LOOP` or test
+    /// expression extends in [`Self::locate`], and any other statement up to its `;`.
+    fn statement_head(&self, piece: usize) -> Option<TextRange> {
+        let statement = self.split.pieces.get(piece)?;
+        let range = match statement.kind {
+            PlpgsqlPieceKind::Statement(PlpgsqlStatementKind::Block) => {
+                self.split
+                    .pieces
+                    .get(piece + 1..)?
+                    .iter()
+                    .find(|keyword| {
+                        keyword.parent == Some(piece)
+                            && keyword.kind == PlpgsqlPieceKind::Keyword(PlpgsqlKeyword::Begin)
+                    })?
+                    .range
+            }
+            PlpgsqlPieceKind::Statement(
+                PlpgsqlStatementKind::If
+                | PlpgsqlStatementKind::Case
+                | PlpgsqlStatementKind::Loop
+                | PlpgsqlStatementKind::While
+                | PlpgsqlStatementKind::For
+                | PlpgsqlStatementKind::Foreach,
+            ) => self.split.token_at(statement.range.start())?.range,
+            _ => statement.range,
+        };
+        Some(self.to_statement(range))
+    }
+
+    /// Pairs the variables with the names that declare them: those of the declarations, with
+    /// their type as written, and the variable of each `FOR` loop, which declares the record of
+    /// a loop over a cursor, in source order, by line and name. A variable whose declaration has
+    /// expressions is paired with its piece in `paired`.
+    fn name_variables(
+        &self,
+        variables: &mut [VariableLocation<'_>],
+        paired: &mut [Option<Paired>],
+    ) {
+        let pieces = &self.split.pieces;
+        let start = |piece: usize| pieces.get(piece).map(|piece| piece.range.start());
+        // In the order of the pieces that declare them, which puts the arguments of a cursor
+        // before it, like PL/pgSQL.
+        let declarations = self.split.declarations.iter().filter_map(|declaration| {
+            let piece = match declaration.kind {
+                PlpgsqlDeclarationKind::Variable | PlpgsqlDeclarationKind::Cursor => {
+                    Some(declaration.piece)
+                }
+                PlpgsqlDeclarationKind::CursorArgument | PlpgsqlDeclarationKind::LoopVariable => {
+                    None
+                }
+                PlpgsqlDeclarationKind::Alias => return None,
+            };
+            let data_type = match declaration.kind {
+                PlpgsqlDeclarationKind::Variable | PlpgsqlDeclarationKind::CursorArgument => {
+                    declaration.data_type
+                }
+                _ => None,
+            };
+            Some((
+                start(declaration.piece)?,
+                declaration.name,
+                piece,
+                data_type,
+            ))
+        });
+        let loops = pieces.iter().filter_map(|piece| {
+            let parent = piece.parent?;
+            (piece.kind == PlpgsqlPieceKind::Target
+                && pieces.get(parent)?.kind
+                    == PlpgsqlPieceKind::Statement(PlpgsqlStatementKind::For))
+            .then_some((start(parent)?, piece.range, None, None))
+        });
+        let mut names: Vec<(TextSize, TextRange, Option<usize>, Option<TextRange>)> =
+            declarations.chain(loops).collect();
+        names.sort_by_key(|(start, _, _, _)| *start);
+        // The variable of an integer `FOR` loop is a declaration and the loop's target.
+        names.dedup_by_key(|(_, name, _, _)| *name);
+
+        let mut next = 0;
+        for (index, variable) in variables.iter_mut().enumerate() {
+            let refname = match &variable.datum.node {
+                Some(p_lpg_sql_datum::Node::Var(var)) => var.refname.as_str(),
+                Some(p_lpg_sql_datum::Node::Row(row)) => row.refname.as_str(),
+                Some(p_lpg_sql_datum::Node::Rec(rec)) => rec.refname.as_str(),
+                Some(p_lpg_sql_datum::Node::Recfield(_)) | None => continue,
+            };
+            let Some(lineno) = variable
+                .datum
+                .lineno()
+                .and_then(|lineno| usize::try_from(lineno).ok())
+                .filter(|&lineno| lineno > 0)
+            else {
+                continue;
+            };
+            while names
+                .get(next)
+                .is_some_and(|(_, name, _, _)| self.lineno_of(name.start()) < lineno)
+            {
+                next += 1;
+            }
+            let Some(rest) = names.get(next..) else {
+                continue;
+            };
+            let Some(position) = rest
+                .iter()
+                .take_while(|(_, name, _, _)| self.lineno_of(name.start()) == lineno)
+                .position(|(_, name, _, _)| Identifier::new(self.text(*name)).name() == refname)
+            else {
+                continue;
+            };
+            let Some(&(_, name, piece, data_type)) = rest.get(position) else {
+                continue;
+            };
+            next += position + 1;
+            variable.name = Some(self.to_statement(name));
+            variable.declared_type = data_type.map(|data_type| self.text(data_type).to_owned());
+            if let Some(piece) = piece.and_then(|piece| paired.get_mut(piece)) {
+                *piece = Some(Paired::Variable(index));
+            }
+        }
+    }
+
+    /// Locates the first of `expressions` from `next` on whose query is the text at `start` of
+    /// the body's value, and moves `next` past it. Returns where it is in the statement.
+    fn locate_expression(
+        &self,
+        expressions: &mut [ExpressionLocation<'_>],
+        next: &mut usize,
+        start: TextSize,
+    ) -> Option<TextRange> {
+        let rest = expressions.get_mut(*next..)?;
+        let (position, found) = rest.iter().enumerate().find_map(|(position, expression)| {
+            Some((position, self.found_at(&expression.expr.query, start)?))
+        })?;
+        let expression = rest.get_mut(position)?;
+        let statement = self.expression(expression.expr, found);
+        let range = statement.range;
+        expression.statement = Some(statement);
+        *next += position + 1;
+        Some(range)
+    }
+
+    /// The range in the body's value of line `lineno`, without its `\n`. `None` if the body has
+    /// no such line, like for line 0 of the parameters and of the statements that PL/pgSQL adds,
+    /// and line -1 of the row of the `OUT` parameters.
+    fn line(&self, lineno: i32) -> Option<TextRange> {
+        let index = usize::try_from(lineno).ok()?.checked_sub(1)?;
+        let start = *self.line_starts.get(index)?;
+        let end = self
+            .line_starts
+            .get(index + 1)
+            .map_or(TextSize::of(self.value.as_str()), |next| {
+                *next - TextSize::of("\n")
+            });
+        Some(TextRange::new(start, end))
+    }
+
+    /// The line of `offset` of the body's value, as PL/pgSQL counts them, see [`Self::line`].
+    fn lineno_of(&self, offset: TextSize) -> usize {
+        self.line_starts.partition_point(|&start| start <= offset)
+    }
+
+    fn text(&self, range: TextRange) -> &str {
+        self.value
+            .get(std::ops::Range::<usize>::from(range))
+            .unwrap_or_default()
+    }
+
+    /// The text of the token at `index` of the split.
+    fn token_text(&self, index: usize) -> &str {
+        self.split
+            .tokens
+            .get(index)
+            .map_or("", |token| self.text(token.range))
+    }
+
+    fn is_comment(&self, index: usize) -> bool {
+        self.split
+            .tokens
+            .get(index)
+            .is_some_and(PlpgsqlToken::is_comment)
+    }
+
+    /// Whether the token at `index` is a word, a keyword or an identifier, quoted or not.
+    fn is_word(&self, index: usize) -> bool {
+        self.split
+            .tokens
+            .get(index)
+            .is_some_and(PlpgsqlToken::is_word)
+    }
+
+    fn is_keyword(&self, index: usize, keyword: &str) -> bool {
+        self.is_word(index) && self.token_text(index).eq_ignore_ascii_case(keyword)
+    }
+
+    /// The expression whose query is `query` at `start` of the body's value: the text from
+    /// `start` on is a copy of the query, except for what PL/pgSQL rewrites, see the module
+    /// documentation. Takes O(query).
+    fn found_at(&self, query: &str, start: TextSize) -> Option<Found> {
+        // The `WHEN` values of a `CASE` with a test expression are compared to a variable.
+        let (prefix, inner, suffix) = match query
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_prefix(CASE_VARIABLE_PREFIX))
+            .and_then(|rest| rest.split_once("\" IN ("))
+            .and_then(|(_, values)| values.strip_suffix(')'))
+        {
+            Some(values) => (query.len() - values.len() - 1, values, 1),
+            None => (0, query, 0),
+        };
+        let size = |offset: usize| TextSize::try_from(offset).ok();
+        let text = self.value.get(usize::from(start)..)?;
+        let mut replaced = Vec::new();
+        let perform = "perform".len();
+        let len = match (inner.strip_prefix("SELECT"), text.get(..perform)) {
+            // `PERFORM` is written as `SELECT`, which is one byte shorter.
+            (Some(rest), Some(keyword))
+                if keyword.eq_ignore_ascii_case("perform")
+                    && text.get(perform..perform + rest.len()) == Some(rest) =>
+            {
+                replaced.push(Escape {
+                    statement: TextRange::up_to(TextSize::of("SELECT")),
+                    source: TextRange::up_to(TextSize::of("perform")),
+                });
+                inner.len() + 1
+            }
+            _ => {
+                let copy = text.get(..inner.len())?;
+                if copy != inner {
+                    // The `INTO target` of a SQL statement is blanked in its query, up to the
+                    // token after it.
+                    let into = inner
+                        .bytes()
+                        .zip(copy.bytes())
+                        .position(|(query, text)| query != text)?;
+                    let blank = inner
+                        .get(into..)?
+                        .bytes()
+                        .take_while(|&byte| byte == b' ')
+                        .count();
+                    let target = TextRange::new(size(into)?, size(into + blank)?);
+                    if !copy
+                        .get(into..into + "into".len())
+                        .is_some_and(|word| word.eq_ignore_ascii_case("into"))
+                        || inner.get(into + blank..) != copy.get(into + blank..)
+                    {
+                        return None;
+                    }
+                    replaced.push(Escape {
+                        statement: target,
+                        source: target,
+                    });
+                }
+                inner.len()
+            }
+        };
+        let mut found = Found {
+            range: TextRange::at(start, size(len)?),
+            replaced,
+        };
+        if prefix > 0 {
+            let len = found.range.len();
+            let at = |offset: TextSize| TextRange::empty(offset);
+            for part in &mut found.replaced {
+                part.statement += size(prefix)?;
+            }
+            found.replaced.insert(
+                0,
+                Escape {
+                    statement: TextRange::up_to(size(prefix)?),
+                    source: at(0.into()),
+                },
+            );
+            found.replaced.push(Escape {
+                statement: TextRange::at(size(prefix)? + size(inner.len())?, size(suffix)?),
+                source: at(len),
+            });
+        }
+        Some(found)
+    }
+
+    /// The expression `expr`, `found` in the statement: a statement as it is, and any other
+    /// expression as a `SELECT` of its value, see [`EmbeddedStatement::into_select`]. An
+    /// assignment whose value can't be found stays as it is, which doesn't parse.
+    fn expression(&self, expr: &PLpgSqlExpr, found: Found) -> EmbeddedStatement {
+        let embedded = self.embedded(&expr.query, found, EmbeddedKind::of(expr));
+        match expr.value() {
+            Some(value) if !expr.is_statement() => embedded.into_select(value),
+            _ => embedded,
+        }
+    }
+
+    /// The expression `found` in the statement.
+    fn embedded(&self, query: &str, found: Found, kind: EmbeddedKind) -> EmbeddedStatement {
+        let offsets = self.offsets.slice_replaced(found.range, &found.replaced);
+        let range = self.to_statement(found.range);
+        debug_assert_eq!(
+            offsets.to_source(TextSize::of(query)),
+            range.len(),
+            "the query of {range:?} maps to its source"
+        );
+        EmbeddedStatement {
+            sql: query.to_owned(),
+            range,
+            offsets,
+            kind,
+        }
+    }
+}
+
+impl PlpgsqlBody<'_> {
+    /// The statement or expression at `offset` of the statement, in a body that libpg_query
+    /// doesn't compile, like while a statement is typed, and the variables declared before it,
+    /// read from the pieces of its split, see [`PlpgsqlSplit`]. The piece at `offset` is a query, read
+    /// as it is, or an expression, read as `SELECT <expression>`. The variables are those of
+    /// the blocks around it that their `DECLARE` sections declare before it, and the variables
+    /// of the integer `FOR` loops whose body it is in.
+    ///
+    /// `None` if `offset` isn't in the body, or is in a comment, in a keyword or in a piece
+    /// without SQL, like between statements or in a declaration without a default.
+    ///
+    /// Takes O(log tokens + blocks × declarations), the blocks around the statement: the body was
+    /// split once, by [`Self::of`].
+    pub fn uncompiled_at(&self, offset: TextSize) -> Option<UncompiledStatement> {
+        if !self.range.contains_inclusive(offset) {
+            return None;
+        }
+        let at = self.offsets.to_statement(offset - self.range.start());
+        let split = &self.split;
+        // In a comment. A `--` comment ends before its newline, so its end is in it too.
+        let index = split.tokens.partition_point(|token| token.range.end() < at);
+        if split.tokens.get(index).is_some_and(|token| {
+            token.is_comment()
+                && token.range.start() < at
+                && (at < token.range.end()
+                    || self
+                        .value
+                        .get(std::ops::Range::<usize>::from(token.range))
+                        .is_some_and(|text| text.starts_with("--")))
+        }) {
+            return None;
+        }
+
+        let index = split.piece_at(at)?;
+        let piece = split.pieces.get(index)?;
+        let is_expression = match piece.kind {
+            PlpgsqlPieceKind::Expression => true,
+            PlpgsqlPieceKind::Query => false,
+            _ => return None,
+        };
+        let query = self
+            .value
+            .get(std::ops::Range::<usize>::from(piece.range))?;
+        // An empty piece starts after the space after the token before it. Its statement starts
+        // at the end of that token, like a statement of the document ends before the space after
+        // it, so a cursor after the space is ready to write the next token for the completions.
+        let range = if piece.range.is_empty() {
+            let before = self
+                .value
+                .get(..usize::from(piece.range.start()))?
+                .trim_end();
+            TextRange::empty(TextSize::of(before))
+        } else {
+            piece.range
+        };
+        let found = Found {
+            range,
+            replaced: Vec::new(),
+        };
+        let statement = if is_expression {
+            self.embedded(query, found, EmbeddedKind::PlpgsqlExpression)
+                .into_select(query)
+        } else {
+            self.embedded(query, found, EmbeddedKind::PlpgsqlStatement)
+        };
+
+        // The blocks and loops around the piece, outermost last, each with the piece in it that
+        // the piece at `offset` is in.
+        let mut scopes = Vec::new();
+        let mut inner = index;
+        for outer in split.ancestors(index) {
+            match split.pieces.get(outer).map(|piece| piece.kind) {
+                Some(PlpgsqlPieceKind::Statement(PlpgsqlStatementKind::Block)) => {
+                    scopes.push(outer);
+                }
+                // The variable of a `FOR` loop is in scope in its body, not in its bounds.
+                Some(PlpgsqlPieceKind::Statement(PlpgsqlStatementKind::For))
+                    if split.pieces.get(inner).is_some_and(|piece| {
+                        matches!(piece.kind, PlpgsqlPieceKind::Statement(_))
+                    }) =>
+                {
+                    scopes.push(outer);
+                }
+                _ => {}
+            }
+            inner = outer;
+        }
+        let blocks = scopes
+            .into_iter()
+            .rev()
+            .map(|scope| {
+                split
+                    .declarations
+                    .iter()
+                    .filter(|declaration| {
+                        let declared_by = split.pieces.get(declaration.piece);
+                        match declaration.kind {
+                            PlpgsqlDeclarationKind::Variable | PlpgsqlDeclarationKind::Cursor => {
+                                declared_by.is_some_and(|declared_by| {
+                                    declared_by.parent == Some(scope)
+                                        && declared_by.range.end() <= piece.range.start()
+                                })
+                            }
+                            PlpgsqlDeclarationKind::LoopVariable => declaration.piece == scope,
+                            PlpgsqlDeclarationKind::Alias
+                            | PlpgsqlDeclarationKind::CursorArgument => false,
+                        }
+                    })
+                    .filter_map(|declaration| {
+                        let text = |range: TextRange| {
+                            self.value
+                                .get(std::ops::Range::<usize>::from(range))
+                                .map(str::to_owned)
+                        };
+                        Some(DeclaredVariable {
+                            name: Identifier::new(&text(declaration.name)?).name(),
+                            type_name: match declaration.kind {
+                                PlpgsqlDeclarationKind::LoopVariable => Some("integer".to_owned()),
+                                _ => declaration.data_type.and_then(text),
+                            },
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        Some(UncompiledStatement { statement, blocks })
+    }
+}
+
+#[cfg(feature = "testing")]
+impl PlpgsqlBody<'_> {
+    /// The expressions of `locations` whose text in the body isn't their query, each with the
+    /// text: the oracle of [`Self::locate`]. The text of an expression is its query, except for
+    /// the parts that PL/pgSQL rewrites, see the module documentation.
+    pub fn misplaced<'l>(&self, locations: &'l PlpgsqlLocations<'_>) -> Vec<(&'l str, String)> {
+        let expressions = locations
+            .variables
+            .iter()
+            .flat_map(|variable| &variable.expressions)
+            .chain(
+                locations
+                    .statements
+                    .iter()
+                    .flat_map(|stmt| &stmt.expressions),
+            );
+        expressions
+            .filter_map(|expression| {
+                let range = expression.statement.as_ref()?.range;
+                let start = self
+                    .offsets
+                    .to_statement(range.start() - self.range.start());
+                let end = self.offsets.to_statement(range.end() - self.range.start());
+                let text = self
+                    .value
+                    .get(usize::from(start)..usize::from(end))
+                    .unwrap_or_default();
+                let query = expression.expr.query.as_str();
+                (!Self::is_copy(query, text)).then(|| (query, text.to_owned()))
+            })
+            .collect()
+    }
+
+    /// Whether `query` is the query that PL/pgSQL makes of `text`.
+    fn is_copy(query: &str, text: &str) -> bool {
+        let query = query
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_prefix(CASE_VARIABLE_PREFIX))
+            .and_then(|rest| rest.split_once("\" IN ("))
+            .and_then(|(_, values)| values.strip_suffix(')'))
+            .unwrap_or(query);
+        let (query, text) = match (query.strip_prefix("SELECT"), text.get(.."perform".len())) {
+            (Some(rest), Some(perform)) if perform.eq_ignore_ascii_case("perform") => {
+                (rest, text.get("perform".len()..).unwrap_or_default())
+            }
+            _ => (query, text),
+        };
+        if query.len() != text.len() {
+            return false;
+        }
+        // The bytes that differ are the `INTO target` of the text, which the query blanks.
+        let differ = |(q, t): (&u8, &u8)| q != t;
+        let pairs = || query.as_bytes().iter().zip(text.as_bytes());
+        let Some(first) = pairs().position(differ) else {
+            return true;
+        };
+        let last = pairs().rposition(differ).unwrap_or(first);
+        query
+            .as_bytes()
+            .get(first..=last)
+            .is_some_and(|blank| blank.iter().all(|b| *b == b' '))
+            && text
+                .get(first..first + "into".len())
+                .is_some_and(|into| into.eq_ignore_ascii_case("into"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pgls_query::protobuf::p_lpg_sql_datum::Node as Datum;
+    use pgls_text_size::TextSize;
+
+    use super::{PlpgsqlBody, PlpgsqlLocations};
+
+    /// The body of the one statement of `sql`, and the parse tree of its function.
+    fn parse(sql: &str) -> (PlpgsqlBody<'_>, pgls_query::protobuf::PLpgSqlFunction) {
+        let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let body = PlpgsqlBody::of(&ast, sql).expect("a PL/pgSQL body");
+        let function = pgls_query::parse_plpgsql(sql)
+            .unwrap()
+            .into_functions()
+            .remove(0);
+        (body, function)
+    }
+
+    #[test]
+    fn lines_of_offsets_of_the_statement() {
+        let sql =
+            "create function f() returns int language plpgsql as 'begin\n  return ''a'';\nend'";
+        let (body, _) = parse(sql);
+        let at = |text: &str| TextSize::try_from(sql.find(text).unwrap()).unwrap();
+        assert_eq!(body.line_of(at("begin")), Some(1));
+        // After an escaped quote.
+        assert_eq!(body.line_of(at("a''")), Some(2));
+        assert_eq!(body.line_of(at("end")), Some(3));
+        assert_eq!(body.line_of(at("create")), None);
+    }
+
+    /// The text of each statement, and of each of its expressions, `-` where there is none.
+    fn statements(sql: &str) -> Vec<(String, Vec<String>)> {
+        let (body, function) = parse(sql);
+        let text = |range: Option<pgls_text_size::TextRange>| {
+            range.map_or("-".to_string(), |range| sql[range].to_string())
+        };
+        body.locate(&function)
+            .statements
+            .into_iter()
+            .map(|stmt| {
+                (
+                    text(stmt.range),
+                    stmt.expressions
+                        .iter()
+                        .map(|expr| text(expr.statement.as_ref().map(|s| s.range)))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// Each expression of the function is found by its address, at the location that has it.
+    #[test]
+    fn finds_the_location_of_an_expression() {
+        let sql = "create function f(a int) returns int language plpgsql as $$
+declare
+  x int := a + 1;
+  c cursor (k int) for select k;
+begin
+  open c(1);
+  if x > 0 then
+    x := x * 2;
+  end if;
+  return x;
+end $$";
+        let (body, function) = parse(sql);
+        let locations = body.locate(&function);
+        let found: Vec<_> = function
+            .expressions()
+            .map(|expr| locations.expression(expr).map(|stmt| &sql[stmt.range]))
+            .collect();
+        // PL/pgSQL writes the arguments of a cursor, so they aren't found. `RETURN x` returns the
+        // variable, without an expression.
+        assert_eq!(
+            found,
+            [
+                Some("a + 1"),
+                Some("select k"),
+                None,
+                Some("x > 0"),
+                Some("x := x * 2"),
+            ]
+        );
+        let other = pgls_query::protobuf::PLpgSqlExpr::default();
+        assert_eq!(locations.expression(&other), None);
+    }
+
+    /// The expressions that were found, as their query and their text.
+    fn expressions(sql: &str) -> Vec<(String, String)> {
+        let (body, function) = parse(sql);
+        let PlpgsqlLocations {
+            statements,
+            variables,
+            ..
+        } = body.locate(&function);
+        variables
+            .iter()
+            .flat_map(|variable| &variable.expressions)
+            .chain(statements.iter().flat_map(|stmt| &stmt.expressions))
+            .filter_map(|expr| expr.statement.as_ref())
+            .map(|expr| (expr.sql.clone(), sql[expr.range].to_string()))
+            .collect()
+    }
+
+    fn owned(pairs: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
+        pairs
+            .iter()
+            .map(|(stmt, exprs)| {
+                (
+                    stmt.to_string(),
+                    exprs.iter().map(|expr| expr.to_string()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn locates_statements_and_expressions() {
+        let sql = "create function f(a int) returns int language plpgsql as $$
+declare
+  x int := a + 1;
+begin
+  x := x * 2;
+  if x > 10 then
+    return x;
+  elsif x < 0 then
+    raise notice 'negative: %', x;
+  else
+    perform pg_sleep(0);
+  end if;
+  return 0;
+end $$";
+        assert_eq!(
+            statements(sql),
+            owned(&[
+                ("x := x * 2;", &["x := x * 2"]),
+                ("if x > 10 then", &["x > 10", "x < 0"]),
+                // A variable is returned by its number, without an expression.
+                ("return x;", &[]),
+                ("raise notice 'negative: %', x;", &["x"]),
+                ("perform pg_sleep(0);", &["perform pg_sleep(0)"]),
+                ("return 0;", &["0"]),
+            ])
+        );
+        // `PERFORM` is `SELECT` in the query.
+        assert!(
+            expressions(sql).contains(&("SELECT pg_sleep(0)".into(), "perform pg_sleep(0)".into()))
+        );
+        // Expressions are `SELECT`s of their value, and assignments lose their target.
+        assert_eq!(expressions(sql)[0], ("SELECT a + 1".into(), "a + 1".into()));
+        assert_eq!(
+            expressions(sql)[1],
+            ("SELECT  x * 2".into(), "x := x * 2".into())
+        );
+        let (body, function) = parse(sql);
+        let locations = body.locate(&function);
+        let assignment = locations.statements[0].expressions[0]
+            .statement
+            .as_ref()
+            .unwrap();
+        let source = &sql[assignment.range];
+        // `SELECT ` stands for the target and the `:=`, the value maps to itself.
+        let value = TextSize::of("SELECT  ");
+        assert_eq!(
+            &source[usize::from(assignment.offsets.to_source(value))..],
+            "x * 2"
+        );
+        assert_eq!(assignment.offsets.to_source(TextSize::from(3)), 0.into());
+        assert_eq!(
+            assignment.offsets.to_statement(TextSize::of("x := x")),
+            TextSize::of("SELECT  x")
+        );
+        assert!(!assignment.offsets.is_verbatim());
+    }
+
+    #[test]
+    fn finds_the_same_text_twice_on_a_line() {
+        let sql = "do $$ declare x int := 0; begin x := x + 1; x := x + 1; if x > 1 then x := x + 1; end if; end $$";
+        assert_eq!(
+            statements(sql),
+            owned(&[
+                ("x := x + 1;", &["x := x + 1"]),
+                ("x := x + 1;", &["x := x + 1"]),
+                ("if x > 1 then", &["x > 1"]),
+                ("x := x + 1;", &["x := x + 1"]),
+                ("-", &[]),
+            ])
+        );
+        let (body, function) = parse(sql);
+        let starts: Vec<usize> = body
+            .locate(&function)
+            .statements
+            .iter()
+            .filter_map(|stmt| stmt.range)
+            .map(|range| range.start().into())
+            .collect();
+        assert!(starts.is_sorted() && starts.windows(2).all(|w| w[0] != w[1]));
+    }
+
+    #[test]
+    fn maps_the_into_target_and_multi_line_queries() {
+        let sql = "create function f() returns int language plpgsql as $$
+declare n int;
+begin
+  select count(*)
+    into strict n
+    from t   -- all of them
+   where a > 0;
+  select 1 from t into n;
+  return n;
+end $$";
+        let (body, function) = parse(sql);
+        let locations = body.locate(&function);
+        let select = locations.statements[0].expressions[0]
+            .statement
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            &sql[select.range],
+            "select count(*)\n    into strict n\n    from t   -- all of them\n   where a > 0"
+        );
+        // The target and the whitespace up to the next token are blanked.
+        let blanked = format!(
+            "count(*)\n{}from t",
+            " ".repeat(4 + "into strict n\n    ".len())
+        );
+        assert!(select.sql.contains(&blanked), "{:?}", select.sql);
+        // Offsets after the blanked target are the same in the query and the source.
+        let from = TextSize::try_from(select.sql.find("from").unwrap()).unwrap();
+        assert_eq!(
+            &sql[select.range][usize::from(select.offsets.to_source(from))..][..4],
+            "from"
+        );
+        assert!(!select.offsets.is_verbatim());
+        assert_eq!(
+            locations.statements[0].range.map(|range| &sql[range]),
+            Some(
+                "select count(*)\n    into strict n\n    from t   -- all of them\n   where a > 0;"
+            )
+        );
+        // A target at the end isn't part of the query.
+        assert_eq!(
+            expressions(sql)[1],
+            ("select 1 from t".into(), "select 1 from t".into())
+        );
+    }
+
+    #[test]
+    fn maps_escaped_bodies() {
+        let sql = "create function f(a text) returns text language plpgsql as 'begin
+  raise notice ''it''''s %'', a;
+  return a || ''b'';
+end'";
+        assert_eq!(
+            expressions(sql),
+            [
+                ("SELECT a".into(), "a".into()),
+                ("SELECT a || 'b'".into(), "a || ''b''".into()),
+            ]
+        );
+        let (body, function) = parse(sql);
+        let locations = body.locate(&function);
+        let ret = locations.statements[1].expressions[0]
+            .statement
+            .as_ref()
+            .unwrap();
+        let b = TextSize::of("SELECT a || '");
+        assert_eq!(
+            &sql[ret.range][usize::from(ret.offsets.to_source(b))..],
+            "b''"
+        );
+
+        let sql = "create function f(a text) returns text language plpgsql as E'begin\\n  return a || \\'\\\\n\\';\\nend'";
+        assert_eq!(
+            expressions(sql),
+            [("SELECT a || '\\n'".into(), "a || \\'\\\\n\\'".into())]
+        );
+        assert_eq!(statements(sql)[0].0, "return a || \\'\\\\n\\';");
+
+        let sql =
+            "create function f() returns int language plpgsql as $body$ begin return 1; end $body$";
+        assert_eq!(expressions(sql), [("SELECT 1".into(), "1".into())]);
+    }
+
+    #[test]
+    fn finds_the_end_of_the_block() {
+        // The `END` and what follows it.
+        for (sql, end) in [
+            (
+                "create function f() returns int language plpgsql as $$ begin if true then null; end if; end $$",
+                "end $$",
+            ),
+            (
+                "create function f() returns int language plpgsql as $$ <<b>> begin null; END b; -- end\n $$",
+                "END b; -- end\n $$",
+            ),
+            (
+                "do 'begin raise notice ''end''; end; /* end */'",
+                "end; /* end */'",
+            ),
+        ] {
+            let (body, _) = parse(sql);
+            let range = body.end().unwrap();
+            assert_eq!(&sql[range], &end[..3], "{sql}");
+            assert_eq!(&sql[usize::from(range.start())..], end, "{sql}");
+        }
+    }
+
+    #[test]
+    fn finds_the_head_of_the_body() {
+        for (sql, head) in [
+            (
+                "create function f() returns int language plpgsql as $$\n  begin return 1; end $$",
+                "begin",
+            ),
+            (
+                "create function f() returns int language plpgsql as $$ -- f\n declare a int; begin return a; end $$",
+                "-- f\n declare",
+            ),
+            ("do '/* x */ <<b>> begin null; end'", "/* x */ <<"),
+        ] {
+            let (body, _) = parse(sql);
+            assert_eq!(&sql[body.head().unwrap()], head, "{sql}");
+        }
+    }
+
+    #[test]
+    fn finds_labels_by_their_name() {
+        let sql = r#"do $$ <<"Outer">>
+declare x int;
+begin
+  <<Inner>>loop exit inner; end loop;
+  << "User" >> for i in 1..2 loop null; end loop;
+end $$"#;
+        let (body, _) = parse(sql);
+        let end = TextSize::of(sql);
+        let label = |name| body.label_before(end, name).map(|range| &sql[range]);
+        assert_eq!(label("Outer"), Some(r#"<<"Outer">>"#));
+        assert_eq!(label("outer"), None);
+        assert_eq!(label("inner"), Some("<<Inner>>"));
+        assert_eq!(label("User"), Some(r#"<< "User" >>"#));
+    }
+
+    #[test]
+    fn counts_lines_at_newlines_only() {
+        // A lone `\r` doesn't end a line for PL/pgSQL, `\r\n` does.
+        let sql = "create function f() returns int language plpgsql as $$\r\nbegin\r  perform 1;\r\n  return 2;\r\nend $$";
+        assert_eq!(
+            statements(sql),
+            owned(&[("perform 1;", &["perform 1"]), ("return 2;", &["2"]),])
+        );
+        let (body, _) = parse(sql);
+        assert_eq!(
+            body.statement_at(3, "RETURN").map(|range| &sql[range]),
+            Some("return 2;")
+        );
+        assert_eq!(body.statement_at(5, "RETURN"), None);
+        assert_eq!(body.statement_at(0, "RETURN"), None);
+    }
+
+    #[test]
+    fn walks_nested_blocks_exception_handlers_and_cases() {
+        let sql = "create function f(a int) returns text language plpgsql as $$
+begin
+  begin
+    case a
+      when 1, 2 then return 'small';
+      when 3 then return 'three';
+      else null;
+    end case;
+    case when a > 9 then return 'big'; end case;
+  exception
+    when division_by_zero then
+      raise notice 'caught';
+  end;
+  for i in reverse 10..a by 2 loop
+    exit when i = a;
+  end loop;
+  return 'other';
+exception when others then
+  return sqlerrm;
+end $$";
+        assert_eq!(
+            statements(sql),
+            owned(&[
+                ("begin", &[]),
+                ("case a", &["a", "1, 2", "3"]),
+                ("return 'small';", &["'small'"]),
+                ("return 'three';", &["'three'"]),
+                ("case", &["a > 9"]),
+                ("return 'big';", &["'big'"]),
+                ("raise notice 'caught';", &[]),
+                ("for i in reverse 10..a by 2 loop", &["10", "a", "2"]),
+                ("exit when i = a;", &["i = a"]),
+                ("return 'other';", &["'other'"]),
+                ("return sqlerrm;", &[]),
+            ])
+        );
+        // The values of a `WHEN` are compared to the test expression in the query.
+        let (body, function) = parse(sql);
+        let locations = body.locate(&function);
+        let when = locations.statements[1].expressions[1]
+            .statement
+            .as_ref()
+            .unwrap();
+        assert!(when.sql.ends_with("\" IN (1, 2)"), "{}", when.sql);
+        let two = TextSize::try_from(when.sql.rfind('2').unwrap()).unwrap();
+        assert_eq!(usize::from(when.offsets.to_source(two)), 3);
+    }
+
+    #[test]
+    fn locates_variables() {
+        let sql = "create function f(a int) returns void language plpgsql as $$
+declare
+  ä int := a;  \"Big\" text default 'x';
+  c cursor (k int) for select k;
+begin
+  open c(1);
+  for r in c(2) loop end loop;
+  for j in 1..ä loop end loop;
+end $$";
+        let (body, function) = parse(sql);
+        let locations = body.locate(&function);
+        let variables: Vec<_> = locations
+            .variables
+            .iter()
+            .map(|variable| {
+                (
+                    variable.name.map(|range| &sql[range]),
+                    variable
+                        .expressions
+                        .iter()
+                        .map(|expr| expr.statement.as_ref().map(|s| &sql[s.range]))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            variables,
+            [
+                // The parameter and `found`.
+                (None, vec![]),
+                (None, vec![]),
+                (Some("ä"), vec![Some("a")]),
+                (Some("\"Big\""), vec![Some("'x'")]),
+                (Some("k"), vec![]),
+                // The row of the cursor's arguments.
+                (None, vec![]),
+                (Some("c"), vec![Some("select k")]),
+                (Some("r"), vec![]),
+                (Some("j"), vec![]),
+            ]
+        );
+        // The arguments of a cursor are rewritten.
+        assert_eq!(
+            statements(sql),
+            owned(&[
+                ("open c(1);", &["-"]),
+                ("for r in c(2) loop", &["-"]),
+                ("for j in 1..ä loop", &["1", "ä"]),
+                ("-", &[]),
+            ])
+        );
+    }
+
+    #[test]
+    fn declarations_have_their_type_as_written() {
+        let sql = r#"create function f(a int) returns int language plpgsql as $$
+declare
+  x int[] := '{}';
+  k constant public.mood not null default 'happy';
+  u users%rowtype;
+  t text collate "C";
+  d double precision = 1;
+  c cursor for select 1;
+  r record;
+begin
+  for i in 1..a loop null; end loop;
+  return 1;
+end $$"#;
+        let (body, function) = parse(sql);
+        let types: Vec<(&str, Option<String>)> = body
+            .locate(&function)
+            .variables
+            .into_iter()
+            .filter_map(|variable| Some((&sql[variable.name?], variable.declared_type)))
+            .collect();
+        let owned = |s: &str| Some(s.to_owned());
+        assert_eq!(
+            types,
+            [
+                ("x", owned("int[]")),
+                ("k", owned("public.mood")),
+                ("u", owned("users%rowtype")),
+                ("t", owned("text")),
+                ("d", owned("double precision")),
+                ("c", None),
+                ("r", owned("record")),
+                ("i", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn locates_parameter_names() {
+        let sql = "create function f(a int, out \"B\" text, int, inout /* c */ c int default 1, d variadic int[])
+returns record language plpgsql as $$ begin end $$";
+        let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let body = PlpgsqlBody::of(&ast, sql).expect("a PL/pgSQL body");
+        let pgls_query::NodeEnum::CreateFunctionStmt(create_fn) = &ast else {
+            panic!("{ast:?}");
+        };
+        let names: Vec<_> = body
+            .parameter_names(create_fn)
+            .into_iter()
+            .map(|range| range.map(|range| &sql[range]))
+            .collect();
+        assert_eq!(
+            names,
+            [Some("a"), Some("\"B\""), None, Some("c"), Some("d")]
+        );
+    }
+
+    /// The variables that the statements of `sql` name without an expression, by the name of
+    /// the datum and the text that names it.
+    fn named_variables(sql: &str) -> Vec<(String, &str)> {
+        let (body, function) = parse(sql);
+        let locations = body.locate(&function);
+        let refname = |dno: usize| match &function.datums[dno].node {
+            Some(Datum::Var(var)) => var.refname.clone(),
+            Some(Datum::Rec(rec)) => rec.refname.clone(),
+            other => format!("{other:?}"),
+        };
+        locations
+            .statements
+            .iter()
+            .flat_map(|location| body.named_variables(location, &function))
+            .map(|(dno, range)| (refname(dno), &sql[range]))
+            .collect()
+    }
+
+    fn named(pairs: &[(&str, &'static str)]) -> Vec<(String, &'static str)> {
+        pairs
+            .iter()
+            .map(|(name, text)| (name.to_string(), *text))
+            .collect()
+    }
+
+    #[test]
+    fn names_returned_variables() {
+        let sql = "create function f() returns setof int language plpgsql as $$
+<<outer>>
+declare
+  x int := 1;
+begin
+  if x > 0 then return next x; end if;
+  return next /* c */ outer.x;
+  return;
+end $$";
+        assert_eq!(named_variables(sql), named(&[("x", "x"), ("x", "outer.x")]));
+    }
+
+    #[test]
+    fn names_assignment_targets() {
+        let sql = "create function f() returns void language plpgsql as $$
+<<blk>>
+declare
+  x int;
+  a int[];
+  r record;
+begin
+  x := 1;
+  blk.x = x + 1;
+  a[1] := x;
+  a[x:x + 1] := array[1, 2];
+  r := row(1);
+  r.f := 2;
+  blk.r.f := 3;
+  /* c */ x /* d */ := 4;
+end $$";
+        assert_eq!(
+            named_variables(sql),
+            named(&[
+                ("x", "x"),
+                ("x", "blk.x"),
+                ("a", "a"),
+                ("a", "a"),
+                ("r", "r"),
+                ("r", "r"),
+                ("r", "blk.r"),
+                ("x", "x"),
+            ])
+        );
+    }
+
+    #[test]
+    fn names_into_targets() {
+        let sql = "create function f() returns void language plpgsql as $$
+<<blk>>
+declare
+  x int;
+  y text;
+  r record;
+begin
+  select 1 into x;
+  select 1, 'a' into strict x, blk.y from t;
+  select * into r from t;
+  select 1 into r.f;
+  insert into t values (1) returning id into x;
+  insert into t values (1) returning id, name into strict blk.x, y;
+  execute 'select 1' into x;
+  execute 'select $1, $2' into strict x, y using 1, (2);
+  execute 'select $1' using x into y;
+  update t set a = 1 where b = (select 1) returning a into x;
+end $$";
+        assert_eq!(
+            named_variables(sql),
+            named(&[
+                ("x", "x"),
+                ("x", "x"),
+                ("y", "blk.y"),
+                ("r", "r"),
+                ("r", "r"),
+                ("x", "x"),
+                ("x", "blk.x"),
+                ("y", "y"),
+                ("x", "x"),
+                ("x", "x"),
+                ("y", "y"),
+                ("y", "y"),
+                ("x", "x"),
+            ])
+        );
+    }
+
+    #[test]
+    fn names_fetch_and_diagnostics_targets() {
+        let sql = "create function f() returns void language plpgsql as $$
+declare
+  c cursor for select 1, 2;
+  x int;
+  y int;
+begin
+  open c;
+  fetch c into x, y;
+  fetch next from c into x;
+  move c;
+  get diagnostics x = row_count;
+  get current diagnostics y := pg_routine_oid, x = row_count;
+end $$";
+        assert_eq!(
+            named_variables(sql),
+            named(&[
+                ("x", "x"),
+                ("y", "y"),
+                ("x", "x"),
+                ("x", "x"),
+                ("y", "y"),
+                ("x", "x"),
+            ])
+        );
+    }
+
+    #[test]
+    fn names_loop_variables() {
+        let sql = "create function f() returns void language plpgsql as $$
+<<blk>>
+declare
+  x int;
+  y int;
+  r record;
+  a int[];
+begin
+  for r in select 1 loop end loop;
+  <<inner>> for x, blk.y in select 1, 2 loop end loop;
+  for x in execute 'select 1' loop end loop;
+  foreach x in array a loop end loop;
+  foreach a slice 1 in array a loop end loop;
+  -- Declare their variables.
+  for i in 1..2 loop end loop;
+end $$";
+        assert_eq!(
+            named_variables(sql),
+            named(&[
+                ("r", "r"),
+                ("x", "x"),
+                ("y", "blk.y"),
+                ("x", "x"),
+                ("x", "x"),
+                ("a", "a"),
+            ])
+        );
+    }
+
+    #[test]
+    fn variables_without_a_line_have_no_location() {
+        // The row of the `OUT` parameters is on line -1, the parameters and `found` on line 0.
+        let sql = "create function f(a int, out b int, out c text) language plpgsql as $$
+begin
+  b := a;
+  c := 'x';
+end $$";
+        let (body, function) = parse(sql);
+        let linenos: Vec<i32> = function
+            .datums
+            .iter()
+            .filter_map(|datum| match &datum.node {
+                Some(pgls_query::protobuf::p_lpg_sql_datum::Node::Row(row)) => Some(row.lineno),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(linenos, [-1]);
+        let locations = body.locate(&function);
+        assert!(
+            locations
+                .variables
+                .iter()
+                .all(|variable| variable.name.is_none() && variable.expressions.is_empty())
+        );
+        assert_eq!(
+            statements(sql),
+            owned(&[
+                ("b := a;", &["b := a"]),
+                ("c := 'x';", &["c := 'x'"]),
+                ("-", &[])
+            ])
+        );
+        for lineno in [-1, 0] {
+            assert_eq!(body.statement_at(lineno, "assignment"), None);
+            assert!(body.find_expression("a", lineno).is_none());
+        }
+    }
+
+    #[test]
+    fn locates_dynamic_sql_and_queries() {
+        let sql = "create function f(t text) returns setof int language plpgsql as $$
+declare r record; n int;
+begin
+  for r in select id from x where id > 0 loop return next r.id; end loop;
+  return query select 1;
+  return query execute 'select $1' using t;
+  execute format('select count(*) from %I', t) into n using t;
+  for r in execute 'select 1' loop end loop;
+  get diagnostics n = row_count;
+  assert n > 0, 'none';
+  call p(n);
+  commit;
+end $$";
+        assert_eq!(
+            statements(sql),
+            owned(&[
+                (
+                    "for r in select id from x where id > 0 loop",
+                    &["select id from x where id > 0"]
+                ),
+                ("return next r.id;", &["r.id"]),
+                ("return query select 1;", &["select 1"]),
+                (
+                    "return query execute 'select $1' using t;",
+                    &["'select $1'", "t"]
+                ),
+                (
+                    "execute format('select count(*) from %I', t) into n using t;",
+                    &["format('select count(*) from %I', t)", "t"]
+                ),
+                ("for r in execute 'select 1' loop", &["'select 1'"]),
+                ("get diagnostics n = row_count;", &[]),
+                ("assert n > 0, 'none';", &["n > 0", "'none'"]),
+                ("call p(n);", &["call p(n)"]),
+                ("commit;", &[]),
+                ("-", &[]),
+            ])
+        );
+    }
+
+    #[test]
+    fn locates_fetch_counts_and_only_declared_variables() {
+        let sql = "create function f(c refcursor) returns text language plpgsql as $$
+declare x int;
+begin
+  fetch relative -2 from c into x;
+  move backward 2 from c;
+  fetch c into x;
+  return x;
+exception when others then
+  return sqlerrm;
+end $$";
+        assert_eq!(
+            statements(sql),
+            owned(&[
+                ("fetch relative -2 from c into x;", &["-2"]),
+                ("move backward 2 from c;", &["2"]),
+                ("fetch c into x;", &[]),
+                ("return x;", &[]),
+                ("return sqlerrm;", &[]),
+            ])
+        );
+        // `sqlstate` and `sqlerrm`, which the exception handler declares, have no declaration,
+        // also where their name is on its line.
+        let (body, function) = parse(sql);
+        let names: Vec<_> = body
+            .locate(&function)
+            .variables
+            .iter()
+            .filter_map(|variable| variable.name.map(|range| &sql[range]))
+            .collect();
+        assert_eq!(names, ["x"]);
+    }
+
+    #[test]
+    fn maps_plpgsql_check_queries() {
+        let sql = "create function f() returns setof int language plpgsql as $$
+begin
+  return query
+    -- prüfen
+    select missing_column from t;
+end $$";
+        let (body, _) = parse(sql);
+        let query = body
+            .find_expression("select missing_column from t", 3)
+            .unwrap();
+        assert_eq!(&sql[query.range], "select missing_column from t");
+        let column = query.offsets.to_source(TextSize::of("select ")) + query.range.start();
+        assert_eq!(
+            body.token_at(column).map(|range| &sql[range]),
+            Some("missing_column")
+        );
+        // Lines and queries that aren't in the body.
+        assert!(
+            body.find_expression("select missing_column from t", 9)
+                .is_none()
+        );
+        assert!(body.find_expression("select other from t", 2).is_none());
+        assert_eq!(
+            body.statement_at(3, "RETURN QUERY")
+                .map(|range| &sql[range]),
+            Some("return query")
+        );
+        assert_eq!(
+            body.statement_at(3, "assignment").map(|range| &sql[range]),
+            Some("return query")
+        );
+    }
+
+    #[test]
+    fn places_errors_at_their_token() {
+        let error_at = |sql: &str| {
+            let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+            let body = PlpgsqlBody::of(&ast, sql).expect("a PL/pgSQL body");
+            let error = pgls_query::parse_plpgsql(sql).unwrap_err();
+            body.error_range(&error).map(|range| sql[range].to_string())
+        };
+        for sql in [
+            "create function f() returns void language plpgsql as $$\nbegin\n  raise notice 'x' 'y';\nend $$",
+            "create function f() returns void language plpgsql as $body$\r\nbegin\r\n  raise notice 'x' 'y';\r\nend $body$",
+            "create function f() returns void language plpgsql as 'begin\n  raise notice ''x'' ''y'';\nend'",
+        ] {
+            let expected = if sql.contains("''y''") {
+                "''y''"
+            } else {
+                "'y'"
+            };
+            assert_eq!(error_at(sql).as_deref(), Some(expected), "{sql}");
+        }
+        // The error names line 1, the token is the first `from` after it.
+        let sql = "create function f() returns void language plpgsql as $$\nbegin\n  null; select from from;\nend $$";
+        let start = sql.find("from").unwrap();
+        let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let body = PlpgsqlBody::of(&ast, sql).unwrap();
+        let error = pgls_query::parse_plpgsql(sql).unwrap_err();
+        assert_eq!(
+            body.error_range(&error).map(std::ops::Range::<usize>::from),
+            Some(start..start + 4)
+        );
+        // Neither a token nor one that is in the body.
+        for sql in [
+            "create function f() returns void language plpgsql as $$\nbegin\n  return 1;\nend $$",
+            "create function f() returns void language plpgsql as $$\nbegin\n  null;\n",
+        ] {
+            if let Ok(ast) = pgls_query::parse(sql) {
+                let ast = ast.into_root().unwrap();
+                let body = PlpgsqlBody::of(&ast, sql).unwrap();
+                let error = pgls_query::parse_plpgsql(sql).unwrap_err();
+                assert_eq!(body.error_range(&error), None, "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_plpgsql_bodies_have_one() {
+        for sql in [
+            "create function f() returns int language sql as $$ select 1 $$",
+            "do language plpython3u $$ pass $$",
+            "select 1",
+        ] {
+            let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+            assert!(PlpgsqlBody::of(&ast, sql).is_none(), "{sql}");
+        }
+        let sql = "do language 'plpgsql' 'begin perform 1; end'";
+        assert_eq!(
+            statements(sql),
+            owned(&[("perform 1;", &["perform 1"]), ("-", &[])])
+        );
+    }
+
+    /// The statement at the `|` in the body of `create function f(a int)` with the declarations
+    /// `declarations` and the statements `body`, which don't compile: its query, its text and the
+    /// names in scope in each block, as `name type`. `None` where there is none.
+    fn uncompiled(declarations: &str, body: &str) -> Option<(String, String, Vec<String>)> {
+        let sql = format!(
+            "create function f(a int) returns int language plpgsql as $$\ndeclare\n{declarations}\nbegin\n{body}\nend $$"
+        );
+        let at = sql.find('|').expect("a cursor");
+        let sql = sql.replace('|', "");
+        assert!(pgls_query::parse_plpgsql(&sql).is_err(), "{sql}");
+        let ast = pgls_query::parse(&sql).unwrap().into_root().unwrap();
+        let body = PlpgsqlBody::of(&ast, &sql).expect("a PL/pgSQL body");
+        let found = body.uncompiled_at(TextSize::try_from(at).unwrap())?;
+        assert!(found.statement.range.start() <= TextSize::try_from(at).unwrap());
+        let blocks = found
+            .blocks
+            .iter()
+            .map(|block| {
+                block
+                    .iter()
+                    .map(|variable| {
+                        format!(
+                            "{} {}",
+                            variable.name,
+                            variable.type_name.as_deref().unwrap_or("-")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .collect();
+        Some((
+            found.statement.sql,
+            sql[found.statement.range].to_owned(),
+            blocks,
+        ))
+    }
+
+    fn at(sql: &str, text: &str, blocks: &[&str]) -> Option<(String, String, Vec<String>)> {
+        Some((
+            sql.to_owned(),
+            text.to_owned(),
+            blocks.iter().map(|block| block.to_string()).collect(),
+        ))
+    }
+
+    #[test]
+    fn reads_the_statement_at_a_cursor_in_a_body_that_does_not_compile() {
+        let declarations = "  total int := 0;\n  name varchar(10);";
+        let scope = ["total int, name varchar(10)"];
+        // A SQL statement without anything after its `=`, which takes it up to the cursor.
+        assert_eq!(
+            uncompiled(declarations, "  select * from users where id = |;"),
+            at(
+                "select * from users where id =",
+                "select * from users where id =",
+                &scope
+            )
+        );
+        // Without its `;`, it ends before the next PL/pgSQL statement.
+        assert_eq!(
+            uncompiled(
+                declarations,
+                "  select * from users where id = |\n  return total;"
+            ),
+            at(
+                "select * from users where id =",
+                "select * from users where id =",
+                &scope
+            )
+        );
+        // The value of an assignment without its `;`, as a `SELECT`.
+        assert_eq!(
+            uncompiled(declarations, "  total := to|"),
+            at("SELECT to", "to", &scope)
+        );
+        assert_eq!(
+            uncompiled(declarations, "  total := |"),
+            at("SELECT ", "", &scope)
+        );
+        // An `IF`, a `RETURN` or an argument of `RAISE` with nothing typed after it yet.
+        for body in [
+            "  if | then",
+            "  if |; then",
+            "  return |;",
+            "  raise notice '%', |",
+        ] {
+            assert_eq!(
+                uncompiled(declarations, body),
+                at("SELECT ", "", &scope),
+                "{body}"
+            );
+        }
+        // The condition of an `IF` without its `THEN`, and a statement in one without `END IF`.
+        assert_eq!(
+            uncompiled(declarations, "  if total > |"),
+            at("SELECT total >", "total >", &scope)
+        );
+        assert_eq!(
+            uncompiled(
+                declarations,
+                "  if total > 0 then\n    perform 1 from users where |"
+            ),
+            at("SELECT 1 from users where", "1 from users where", &scope)
+        );
+        // The condition of `EXIT WHEN`, and the query of a `FOR` loop and of `RETURN QUERY`.
+        assert_eq!(
+            uncompiled(declarations, "  loop exit when total > |"),
+            at("SELECT total >", "total >", &scope)
+        );
+        assert_eq!(
+            uncompiled(
+                declarations,
+                "  for r in select | from users loop\n  end loop;"
+            ),
+            at("select  from users", "select  from users", &scope)
+        );
+        assert_eq!(
+            uncompiled(declarations, "  return query select |"),
+            at("select", "select", &scope)
+        );
+        // A SQL `CASE` doesn't end the statement at its `THEN`, `ELSE` or `END`.
+        assert_eq!(
+            uncompiled(
+                declarations,
+                "  total := case when a > 0 then 1 else 0 end + |\n  perform 1;"
+            ),
+            at(
+                "SELECT case when a > 0 then 1 else 0 end +",
+                "case when a > 0 then 1 else 0 end +",
+                &scope
+            )
+        );
+        // `;` and keywords in strings and comments don't end it.
+        assert_eq!(
+            uncompiled(
+                declarations,
+                "  select 'a; then' /* ; begin */ -- end;\n    from users where |"
+            ),
+            at(
+                "select 'a; then' /* ; begin */ -- end;\n    from users where",
+                "select 'a; then' /* ; begin */ -- end;\n    from users where",
+                &scope
+            )
+        );
+    }
+
+    #[test]
+    fn reads_the_declarations_in_scope_in_a_body_that_does_not_compile() {
+        // The default of a declaration sees the declarations before it.
+        assert_eq!(
+            uncompiled("  total int := 0;\n  other int := tot|", "  return 1;"),
+            at("SELECT tot", "tot", &["total int"])
+        );
+        // A declaration without a default yet has no SQL, and aliases aren't variables.
+        assert_eq!(
+            uncompiled("  total int := 0;\n  other int|", "  return 1;"),
+            None
+        );
+        assert_eq!(
+            uncompiled(
+                "  b alias for a;\n  c constant public.mood not null := 'x';\n  cur cursor for select 1;",
+                "  return |"
+            ),
+            at("SELECT ", "", &["c public.mood, cur -"])
+        );
+        // Nested blocks, which end at their `END` but not at `END IF` or `END LOOP`.
+        let declarations = "  outer_v int;";
+        assert_eq!(
+            uncompiled(
+                declarations,
+                "  declare inner_v text; begin\n    if true then null; end if;\n    loop null; end loop;\n    outer_v := |\n  end;"
+            ),
+            at("SELECT ", "", &["outer_v int", "inner_v text"])
+        );
+        assert_eq!(
+            uncompiled(
+                declarations,
+                "  declare inner_v text; begin null; end;\n  begin\n    outer_v := |\n  end;"
+            ),
+            at("SELECT ", "", &["outer_v int", ""])
+        );
+        // The variable of an integer `FOR` loop, in its body but not in its bounds.
+        assert_eq!(
+            uncompiled(declarations, "  for i in 1..10 loop\n    outer_v := |"),
+            at("SELECT ", "", &["outer_v int", "i integer"])
+        );
+        assert_eq!(
+            uncompiled(declarations, "  for i in 1..|"),
+            at("SELECT ", "", &["outer_v int"])
+        );
+        // An assignment without its `;` before the next one.
+        assert_eq!(
+            uncompiled(declarations, "  outer_v := 1\n  outer_v := outer_|"),
+            at("SELECT outer_", "outer_", &["outer_v int"])
+        );
+    }
+
+    #[test]
+    fn reads_nothing_between_statements_or_in_comments_and_keywords() {
+        let declarations = "  total int;";
+        for body in [
+            "  total := 1;\n  |\n  total := 2",
+            "  if total > 0 th|en",
+            "  -- total := |\n  total := 1",
+            "  if total > 0 then |",
+        ] {
+            assert_eq!(uncompiled(declarations, body), None, "{body}");
+        }
+    }
+}

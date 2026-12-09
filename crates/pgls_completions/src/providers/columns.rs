@@ -1307,6 +1307,7 @@ mod tests {
                 param("user_id", "int4", false),
                 param("names", "text", true),
             ],
+            plpgsql: None,
         };
         let items = complete(crate::CompletionParams {
             catalog: Some(&catalog),

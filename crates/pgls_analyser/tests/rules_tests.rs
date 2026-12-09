@@ -26,10 +26,10 @@ use pgls_migrations::{Direction, Unit};
 use pgls_text_edit::RangeEdit;
 use pgls_text_size::{TextRange, TextSize};
 
-static TYPECHECK_CATALOG: OnceLock<Arc<pgls_catalog::CatalogBase>> = OnceLock::new();
+static BUILTIN_CATALOG: OnceLock<Arc<pgls_catalog::CatalogBase>> = OnceLock::new();
 
-fn typecheck_catalog() -> Arc<pgls_catalog::CatalogBase> {
-    TYPECHECK_CATALOG
+fn builtin_catalog() -> Arc<pgls_catalog::CatalogBase> {
+    BUILTIN_CATALOG
         .get_or_init(|| {
             let database_url = pgls_test_utils::db::database_url().unwrap_or_else(|error| panic!("{error}"));
             let runtime = tokio::runtime::Runtime::new().expect("failed to create test database runtime");
@@ -39,12 +39,12 @@ fn typecheck_catalog() -> Arc<pgls_catalog::CatalogBase> {
                     .await
                     .unwrap_or_else(|error| {
                         panic!(
-                            "typecheck specs need the test database at {database_url}; run `just db` ({error})"
+                            "specs need the test database at {database_url}; run `just db` ({error})"
                         )
                     });
                 pgls_catalog::Snapshot::load(&pool).await.unwrap_or_else(|error| {
                     panic!(
-                        "typecheck specs need the test database at {database_url}; run `just db` ({error})"
+                        "specs need the test database at {database_url}; run `just db` ({error})"
                     )
                 })
             });
@@ -53,8 +53,16 @@ fn typecheck_catalog() -> Arc<pgls_catalog::CatalogBase> {
         .clone()
 }
 
+/// The built-in objects of the test database's `snapshot`, at the newest server version of the
+/// regression fixtures, like in the rule docs: the test database can be of any version, and a
+/// rule that reads the version would report differently on each.
 fn builtin_snapshot(mut snapshot: pgls_catalog::Snapshot) -> pgls_catalog::Snapshot {
     let is_builtin = pgls_catalog::Schema::is_builtin;
+    let newest = pgls_postgres_regress::versions()
+        .pop()
+        .expect("the regression fixtures of a version");
+    snapshot.version.version_num = Some(i64::from(newest.major) * 10_000);
+    snapshot.version.major_version = Some(i64::from(newest.major));
 
     snapshot.schemas.retain(|schema| is_builtin(&schema.name));
     snapshot.schemas.push(pgls_catalog::Schema {
@@ -122,13 +130,17 @@ fn rule_test(fixture: Fixture<std::io::Result<String>>) {
         .unwrap_or_else(|_| panic!("Failed to read file: {full_path} "))
         .clone();
 
-    let options = LinterOptions::default();
+    let spec = Spec {
+        rule: &rule,
+        query: &query,
+    };
+    let options = spec.options();
     let analyser = Analyser::new(AnalyserConfig {
         options: &options,
         filter,
     });
     let is_typecheck = group == pgls_analyser::TYPECHECK_GROUP;
-    let catalog = spec_catalog(&query, is_typecheck);
+    let catalog = spec.catalog();
 
     let results = analyse(&analyser, &query, is_typecheck, catalog.clone());
 
@@ -148,49 +160,60 @@ fn rule_test(fixture: Fixture<std::io::Result<String>>) {
     assert_fixes_converge(&analyser, &query, is_typecheck, catalog);
 }
 
-/// A spec of a lint rule can set the server version with a `-- server_version: <major>` line.
-/// Its rules then see an otherwise empty database snapshot of that version.
-fn server_version_catalog(query: &str) -> Option<Arc<pgls_catalog::CatalogBase>> {
-    let major = query.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix("-- server_version:")
-            .map(|major| major.trim().parse().expect("a major version"))
-    })?;
-    let snapshot = pgls_catalog::Snapshot {
-        version: pgls_catalog::Version {
-            version_num: Some(major * 10000),
-            major_version: Some(major),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    Some(Arc::new(pgls_catalog::CatalogBase::new(Arc::new(snapshot))))
+/// A spec of a lint rule: the rule and the SQL of its file.
+struct Spec<'a> {
+    rule: &'a str,
+    query: &'a str,
 }
 
-/// The catalog of a spec: the built-in catalog of the test database for typecheck specs and for
-/// specs with a `-- catalog: builtin` line. A `-- server_version_num: 110000` line makes it the
-/// catalog of that server version, since the test database can be of any version. Other specs
-/// get the catalog of [`server_version_catalog`], if any.
-fn spec_catalog(query: &str, is_typecheck: bool) -> Option<Arc<pgls_catalog::CatalogBase>> {
-    let directive = |name: &str| {
-        query
+impl Spec<'_> {
+    /// The value of the first `-- <name>` directive line of the spec, e.g. `-- catalog: none`.
+    fn directive(&self, name: &str) -> Option<&str> {
+        self.query
             .lines()
             .find_map(|line| line.trim().strip_prefix(name).map(str::trim))
-    };
-    if !is_typecheck && directive("-- catalog:") != Some("builtin") {
-        return server_version_catalog(query);
     }
-    let catalog = typecheck_catalog();
-    let Some(version) = directive("-- server_version_num:") else {
-        return Some(catalog);
-    };
-    let version_num: i64 = version
-        .parse()
-        .unwrap_or_else(|_| panic!("Invalid server_version_num `{version}`"));
-    let mut snapshot = pgls_catalog::Snapshot::clone(catalog.snapshot());
-    snapshot.version.version_num = Some(version_num);
-    snapshot.version.major_version = Some(version_num / 10_000);
-    Some(Arc::new(pgls_catalog::CatalogBase::new(Arc::new(snapshot))))
+
+    /// The linter options of the spec. A `-- options: <json>` line sets the options of its rule,
+    /// e.g. `-- options: {"report": "possible"}`: they are read as `linter.rules.<rule>.options`
+    /// of the configuration and passed to the analyser like the workspace does.
+    fn options(&self) -> LinterOptions {
+        let mut options = LinterOptions::default();
+        let Some(json) = self.directive("-- options:") else {
+            return options;
+        };
+        let rule_options: serde_json::Value =
+            serde_json::from_str(json).expect("the options are JSON");
+        let rule = serde_json::json!({ "level": "warn", "options": rule_options });
+        let rules: pgls_configuration::Rules = serde_json::from_value(serde_json::Value::Object(
+            [(self.rule.to_owned(), rule)].into_iter().collect(),
+        ))
+        .expect("the options of the rule");
+        pgls_configuration::LinterRuleSettings::new(&rules, &Default::default())
+            .push_to_analyser_rules(&pgls_analyser::METADATA, &mut options.rules);
+        options
+    }
+
+    /// The catalog of the spec: the built-in catalog of the test database, which every rule gets,
+    /// like it gets the database snapshot in the workspace, at the newest server version, see
+    /// [`builtin_snapshot`]. A `-- server_version_num: 110000` line sets another version. A
+    /// `-- catalog: none` line runs the spec without a database, like the CLI without a connection.
+    fn catalog(&self) -> Option<Arc<pgls_catalog::CatalogBase>> {
+        if self.directive("-- catalog:") == Some("none") {
+            return None;
+        }
+        let catalog = builtin_catalog();
+        let Some(version) = self.directive("-- server_version_num:") else {
+            return Some(catalog);
+        };
+        let version_num: i64 = version
+            .parse()
+            .unwrap_or_else(|_| panic!("Invalid server_version_num `{version}`"));
+        let mut snapshot = pgls_catalog::Snapshot::clone(catalog.snapshot());
+        snapshot.version.version_num = Some(version_num);
+        snapshot.version.major_version = Some(version_num / 10_000);
+        Some(Arc::new(pgls_catalog::CatalogBase::new(Arc::new(snapshot))))
+    }
 }
 
 fn analyse(
@@ -202,8 +225,8 @@ fn analyse(
     let split = pgls_statement_splitter::split(query);
 
     // Statements that don't parse are passed on as such, like the workspace does. Like there,
-    // placeholders such as psql variables are parsed as parameters. The statements of a SQL
-    // function body follow the function, with its parameters in scope.
+    // placeholders such as psql variables are parsed as parameters. The statements of a SQL or
+    // PL/pgSQL function body follow the function, with its parameters and variables in scope.
     let mut stmts = Vec::new();
     let mut unparsable = Vec::new();
     for r in &split.ranges {
@@ -213,7 +236,7 @@ fn analyse(
         match pgls_query::parse(&conversion.sql) {
             Ok(ast) => {
                 let root = ast.into_root().expect("Failed to convert AST to root node");
-                let body = sql_function_body(&root, text, *r);
+                let body = AnalysableStatement::function_body(&root, text, *r);
                 stmts.push(
                     AnalysableStatement::new(root, *r)
                         .with_sql(text)
@@ -285,28 +308,6 @@ fn assert_fixes_converge(
             .expect("the fixes don't fit the text");
     }
     panic!("the fixes still change the input after 10 passes:\n{code}");
-}
-
-/// The statements in the body of a SQL function, as the workspace extracts them.
-fn sql_function_body(
-    root: &pgls_query::NodeEnum,
-    sql: &str,
-    range: TextRange,
-) -> Vec<AnalysableStatement> {
-    let pgls_query::NodeEnum::CreateFunctionStmt(create_fn) = root else {
-        return Vec::new();
-    };
-    let function = pgls_resolve::FunctionContext::from_create_function(create_fn);
-    pgls_query_ext::function_body::sql_function_body(root, sql)
-        .iter()
-        .filter_map(|statement| {
-            let root = pgls_query::parse(&statement.sql).ok()?.into_root()?;
-            Some(
-                AnalysableStatement::embedded(root, range.start(), statement)
-                    .with_function(function.clone()),
-            )
-        })
-        .collect()
 }
 
 /// The migration sections of the file, each starting at a `-- section: up` or

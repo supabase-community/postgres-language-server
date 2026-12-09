@@ -2,7 +2,7 @@
 source: crates/pgls_analyser/tests/postgres_regress.rs
 expression: "report(&version, &analysed, &rejected, &artefacts, &known_false_positives)"
 ---
-REL_18_6: 49882 statements and 423 in SQL function bodies, 1904 findings on statements Postgres rejected
+REL_18_6: 49882 statements and 1963 in function bodies, 1913 findings on statements Postgres rejected
 
 ambiguousColumn 42702: 6
 ambiguousColumn 42712: 2
@@ -15,6 +15,7 @@ functionReturnTypeMismatch 42P13: 5
 generatedColumnAssignment 428C9: 18
 insertColumnMismatch 42601: 6
 invalidCast 42846: 2
+invalidFormatString 22023: 9
 invalidMerge 42601: 2
 invalidMerge 42712: 1
 invalidMerge 42P01: 2
@@ -39,12 +40,28 @@ constraints.sql:868:1
   `ALTER COLUMN a ADD GENERATED ALWAYS AS IDENTITY` fails because `a` has an invalid NOT NULL constraint, so `a` is no identity column
 foreign_key.sql:1193:1
   `CREATE TEMP TABLE fktable2 (fk int references pktable ENFORCED NOT ENFORCED)` fails, so no temporary `fktable2` shadows the one created later
+plpgsql.sql:2222:1 (body)
+  `excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in exception handlers, which Postgres checks when they run
+plpgsql.sql:2222:1 (body)
+  `excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in exception handlers, which Postgres checks when they run
+plpgsql.sql:2230:1 (body)
+  `excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in exception handlers, which Postgres checks when they run
+plpgsql.sql:2230:1 (body)
+  `excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in exception handlers, which Postgres checks when they run
 transactions.sql:108:1
   `DROP TABLE writetest` fails in a read-only session, so the table still exists
 transactions.sql:110:1
   `DROP TABLE writetest` fails in a read-only session, so the table still exists
 transactions.sql:111:1
   `DROP TABLE writetest` fails in a read-only session, so the table still exists
+triggers.sql:525:1 (body)
+  `ALTER TABLE main_table DROP COLUMN b` is rolled back, so the trigger function of `main_view` still finds `b`
+triggers.sql:525:1 (body)
+  `ALTER TABLE main_table DROP COLUMN b` is rolled back, so the trigger function of `main_view` still finds `b`
+triggers.sql:525:1 (body)
+  `ALTER TABLE main_table DROP COLUMN b` is rolled back, so the trigger function of `main_view` still finds `b`
+triggers.sql:525:1 (body)
+  `ALTER TABLE main_table DROP COLUMN b` is rolled back, so the trigger function of `main_view` still finds `b`
 
 Findings
 aggregates.sql:23:1 42P01 unknownRelation
@@ -1650,6 +1667,15 @@ tablesample.sql:59:1 42P01 unknownRelation
 text.sql:10:1 42P01 unknownRelation
 text.sql:15:1 42883 functionArgumentMismatch
 text.sql:26:1 42883 operatorTypeMismatch
+text.sql:61:1 22023 invalidFormatString
+text.sql:62:1 22023 invalidFormatString
+text.sql:63:1 22023 invalidFormatString
+text.sql:75:1 22023 invalidFormatString
+text.sql:76:1 22023 invalidFormatString
+text.sql:77:1 22023 invalidFormatString
+text.sql:78:1 22023 invalidFormatString
+text.sql:79:1 22023 invalidFormatString
+text.sql:80:1 22023 invalidFormatString
 tidscan.sql:88:1 42P01 unknownRelation
 tidscan.sql:88:1 42P01 unknownRelation
 tidscan.sql:90:1 42P01 unknownRelation

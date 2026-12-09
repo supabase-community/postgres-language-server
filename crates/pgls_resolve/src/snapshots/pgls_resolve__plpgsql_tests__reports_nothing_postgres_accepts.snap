@@ -1,0 +1,8 @@
+---
+source: crates/pgls_resolve/src/plpgsql_tests.rs
+expression: snapshot
+---
+REL_15_19: 461 functions, 1648 expressions (0 unparsable), references to 269 parameters, 471 typed and 169 opaque variables
+REL_16_15: 474 functions, 1678 expressions (0 unparsable), references to 272 parameters, 485 typed and 169 opaque variables
+REL_17_11: 487 functions, 1704 expressions (0 unparsable), references to 273 parameters, 497 typed and 172 opaque variables
+REL_18_6: 500 functions, 1752 expressions (0 unparsable), references to 281 parameters, 510 typed and 185 opaque variables

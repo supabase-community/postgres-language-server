@@ -754,6 +754,107 @@ async fn hover_reports_why_the_schema_could_not_be_loaded(test_db: PgPool) -> Re
     Ok(())
 }
 
+/// Go to definition and find references on a variable of a PL/pgSQL function.
+#[pgls_test_utils::db_test]
+async fn definition_and_references_of_plpgsql_variables(test_db: PgPool) -> Result<()> {
+    let database = test_db
+        .connect_options()
+        .get_database()
+        .unwrap()
+        .to_string();
+    let text = "create function f(a int) returns int language plpgsql as $$
+declare
+  total int := a;
+begin
+  total := total * 2;
+  return total + 1;
+end $$;
+";
+    let (mut server, reader) = server_with_database(
+        PartialDatabaseConfiguration {
+            database: Some(database),
+            ..Default::default()
+        },
+        text,
+    )
+    .await?;
+    let uri = Server::uri("document.sql");
+    let at = |position| TextDocumentPositionParams {
+        text_document: TextDocumentIdentifier { uri: uri.clone() },
+        position,
+    };
+    let location = |line, start, end| {
+        lsp::Location::new(
+            uri.clone(),
+            Range::new(Position::new(line, start), Position::new(line, end)),
+        )
+    };
+
+    // On `total` in `return total + 1`, and on the target of `total := total * 2`.
+    for position in [Position::new(5, 10), Position::new(4, 3)] {
+        let definition: Option<Option<lsp::GotoDefinitionResponse>> = server
+            .request(
+                "textDocument/definition",
+                "definition",
+                lsp::GotoDefinitionParams {
+                    text_document_position_params: at(position),
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                },
+            )
+            .await?;
+        assert_eq!(
+            definition,
+            Some(Some(lsp::GotoDefinitionResponse::Array(vec![location(
+                2, 2, 7
+            )])))
+        );
+    }
+
+    // On the declaration of `total`.
+    let references: Option<Option<Vec<lsp::Location>>> = server
+        .request(
+            "textDocument/references",
+            "references",
+            lsp::ReferenceParams {
+                text_document_position: at(Position::new(2, 3)),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+                context: lsp::ReferenceContext {
+                    include_declaration: true,
+                },
+            },
+        )
+        .await?;
+    assert_eq!(
+        references,
+        Some(Some(vec![
+            location(2, 2, 7),
+            location(4, 2, 7),
+            location(4, 11, 16),
+            location(5, 9, 14)
+        ]))
+    );
+
+    // `f` is no variable.
+    let definition: Option<Option<lsp::GotoDefinitionResponse>> = server
+        .request(
+            "textDocument/definition",
+            "definition",
+            lsp::GotoDefinitionParams {
+                text_document_position_params: at(Position::new(0, 16)),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+            },
+        )
+        .await?;
+    assert_eq!(definition, Some(None));
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
 #[pgls_test_utils::db_test]
 async fn test_inlay_hints(test_db: PgPool) -> Result<()> {
     let factory = ServerFactory::default();
@@ -3360,15 +3461,16 @@ $$;
                     if msg.diagnostics.iter().any(|d| {
                         d.message
                             .contains("Invalid statement: syntax error at or near \"declre\"")
+                            // At the token, not over the whole body.
                             && d.range
                                 == Range {
                                     start: Position {
-                                        line: 5,
-                                        character: 9,
+                                        line: 6,
+                                        character: 4,
                                     },
                                     end: Position {
-                                        line: 11,
-                                        character: 0,
+                                        line: 6,
+                                        character: 10,
                                     },
                                 }
                     }) {

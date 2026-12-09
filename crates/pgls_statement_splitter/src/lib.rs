@@ -3,6 +3,7 @@
 //! This crate provides a function to split a SQL source string into individual statements.
 mod change;
 pub mod diagnostics;
+pub mod plpgsql;
 mod splitter;
 #[cfg(feature = "testing")]
 mod testing;

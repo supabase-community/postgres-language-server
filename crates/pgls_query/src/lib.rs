@@ -2,6 +2,7 @@ mod ast_impl;
 mod deparse;
 mod error;
 mod fingerprint;
+mod format_string;
 #[cfg(feature = "testing")]
 mod grammar;
 mod identifier;
@@ -15,13 +16,16 @@ mod node_structs;
 mod normalize;
 mod parse;
 mod plpgsql;
+#[cfg(feature = "testing")]
+mod plpgsql_oracle;
 mod scan;
 mod split;
 
-pub use ast_impl::{AlterDomainKind, ConstraintSite};
+pub use ast_impl::{AlterDomainKind, ConstraintSite, PLpgSqlExprSql};
 pub use deparse::*;
 pub use error::*;
 pub use fingerprint::*;
+pub use format_string::{FormatCheck, FormatError, FormatErrorKind, FormatString};
 #[cfg(feature = "testing")]
 pub use grammar::{LrParser, RuleCoverage, RuleSentence};
 pub use identifier::Identifier;
@@ -34,6 +38,8 @@ pub use node_ref::*;
 pub use normalize::*;
 pub use parse::*;
 pub use plpgsql::*;
+#[cfg(feature = "testing")]
+pub use plpgsql_oracle::PlpgsqlOutcome;
 pub use scan::*;
 pub use split::*;
 

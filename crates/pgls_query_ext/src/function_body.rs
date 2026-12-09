@@ -26,6 +26,61 @@ pub struct EmbeddedStatement {
     pub range: TextRange,
     /// Maps offsets in `sql` to offsets in the source text at `range`.
     pub offsets: OffsetMap,
+    /// What the statement is in the statement that contains it.
+    pub kind: EmbeddedKind,
+}
+
+/// What an [`EmbeddedStatement`] is. The features that only handle SQL statements, like the
+/// analyser, the formatter and executing a statement, skip the PL/pgSQL kinds: their SQL refers
+/// to the variables of the function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EmbeddedKind {
+    /// A statement of the body of a SQL function.
+    SqlBody,
+    /// A SQL statement of a PL/pgSQL body, like the `SELECT ...` of `FOR r IN SELECT ...`, see
+    /// [`PLpgSqlExpr::is_statement`](pgls_query::protobuf::PLpgSqlExpr::is_statement).
+    PlpgsqlStatement,
+    /// An expression of a PL/pgSQL body, like the condition of an `IF` or an assignment.
+    PlpgsqlExpression,
+}
+
+impl EmbeddedStatement {
+    /// The statement `SELECT value`, for an expression of a PL/pgSQL body whose `value` is a
+    /// suffix of the statement's text, see [`PLpgSqlExpr::value`]. Postgres parses the value like
+    /// a `SELECT` without its keyword, so findings on the statement are findings on the value.
+    /// `SELECT ` stands for what comes before the value in the source, like the target of an
+    /// assignment.
+    ///
+    /// [`PLpgSqlExpr::value`]: pgls_query::protobuf::PLpgSqlExpr::value
+    pub fn into_select(self, value: &str) -> Self {
+        const SELECT: &str = "SELECT ";
+        debug_assert!(self.sql.ends_with(value), "the value ends the statement");
+        let removed = TextSize::of(self.sql.as_str()) - TextSize::of(value);
+        Self {
+            sql: format!("{SELECT}{value}"),
+            offsets: self.offsets.replace_prefix(removed, TextSize::of(SELECT)),
+            ..self
+        }
+    }
+
+    /// The range in the statement that contains this one of `range` in [`Self::sql`].
+    pub fn source_range(&self, range: TextRange) -> TextRange {
+        debug_assert!(
+            usize::from(range.end()) <= self.sql.len(),
+            "{range:?} is in the statement"
+        );
+        self.offsets.range_to_source(range) + self.range.start()
+    }
+}
+
+impl EmbeddedKind {
+    /// Whether the statement is part of a PL/pgSQL body.
+    pub fn is_plpgsql(self) -> bool {
+        matches!(
+            self,
+            EmbeddedKind::PlpgsqlStatement | EmbeddedKind::PlpgsqlExpression
+        )
+    }
 }
 
 /// Maps offsets between the text of a statement and its source, both relative to their start.
@@ -58,9 +113,9 @@ pub enum Quoting {
 
 /// An escape in the source, and the bytes of the statement it stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Escape {
-    statement: TextRange,
-    source: TextRange,
+pub(crate) struct Escape {
+    pub(crate) statement: TextRange,
+    pub(crate) source: TextRange,
 }
 
 impl OffsetMap {
@@ -117,6 +172,43 @@ impl OffsetMap {
             escaped.push(c);
         }
         Cow::Owned(escaped)
+    }
+
+    /// The map of the statement whose first `removed` bytes are replaced by `inserted` bytes,
+    /// which stand for the source of the removed ones. `removed` is on a token boundary, so no
+    /// escape spans it.
+    fn replace_prefix(&self, removed: TextSize, inserted: TextSize) -> OffsetMap {
+        let kept = self
+            .escapes
+            .partition_point(|escape| escape.statement.start() < removed);
+        debug_assert!(
+            self.escapes
+                .get(..kept)
+                .unwrap_or_default()
+                .iter()
+                .all(|escape| escape.statement.end() <= removed),
+            "no escape spans the end of the prefix"
+        );
+        let prefix = Escape {
+            statement: TextRange::up_to(inserted),
+            source: TextRange::up_to(self.to_source(removed)),
+        };
+        let escapes = std::iter::once(prefix)
+            .chain(
+                self.escapes
+                    .get(kept..)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|escape| Escape {
+                        statement: escape.statement - removed + inserted,
+                        source: escape.source,
+                    }),
+            )
+            .collect();
+        OffsetMap {
+            escapes,
+            quoting: self.quoting,
+        }
     }
 
     /// The offset in the source of `offset` in the statement. An offset inside the bytes that an
@@ -197,6 +289,59 @@ impl OffsetMap {
             quoting: self.quoting,
         }
     }
+
+    /// Like [`Self::slice`], for a text that is the part of the statement at `range` except where
+    /// it replaces parts of it: each of `replaced` maps a part of the text to the part of the
+    /// statement at `range` it stands for, relative to their starts, in order. The escapes of the
+    /// source in a replaced part become part of the replacement.
+    pub(crate) fn slice_replaced(&self, range: TextRange, replaced: &[Escape]) -> OffsetMap {
+        let slice = self.slice(range);
+        // Both kinds of escape at the part of the statement they cover, with the change of length
+        // from the statement to the text and from the statement to the source.
+        let mut parts: Vec<(TextRange, i64, i64)> = replaced
+            .iter()
+            .map(|part| {
+                let delta = i64::from(u32::from(part.statement.len()))
+                    - i64::from(u32::from(part.source.len()));
+                (part.source, delta, 0)
+            })
+            .chain(slice.escapes.iter().map(|escape| {
+                let delta = i64::from(u32::from(escape.source.len()))
+                    - i64::from(u32::from(escape.statement.len()));
+                (escape.statement, 0, delta)
+            }))
+            .collect();
+        parts.sort_by_key(|(part, ..)| (part.start(), part.end()));
+        let mut map = OffsetMap {
+            escapes: Vec::with_capacity(parts.len()),
+            quoting: self.quoting,
+        };
+        // How much longer the text is than the statement before the current part.
+        let mut shift = 0i64;
+        let mut parts = parts.into_iter().peekable();
+        while let Some((mut part, mut text_delta, mut source_delta)) = parts.next() {
+            // Parts that overlap, or touch an empty one, are one escape.
+            while let Some((next, next_text_delta, next_source_delta)) =
+                parts.next_if(|(next, ..)| {
+                    next.start() < part.end()
+                        || (next.start() == part.end() && (next.is_empty() || part.is_empty()))
+                })
+            {
+                part = part.cover(next);
+                text_delta += next_text_delta;
+                source_delta += next_source_delta;
+            }
+            let len = i64::from(u32::from(part.len()));
+            let size = |offset: i64| TextSize::from(u32::try_from(offset).unwrap_or_default());
+            map.push_escape(
+                size(i64::from(u32::from(part.start())) + shift),
+                size(len + text_delta),
+                size(len + source_delta),
+            );
+            shift += text_delta;
+        }
+        map
+    }
 }
 
 /// The statements of the body of the SQL function that `stmt` creates, in order. `sql` is the
@@ -265,17 +410,36 @@ impl Language {
         let Some(language) = create_fn.option_value("language") else {
             return create_fn.sql_body.is_some().then_some(Self::Sql);
         };
-        Some(match language {
+        Some(Self::named(language))
+    }
+
+    /// The language of the body of a `CREATE FUNCTION` or `DO` statement, see [`Self::of`]. A
+    /// `DO` block without `LANGUAGE` is PL/pgSQL, like in [`ExecuteDoStmt`].
+    ///
+    /// [`ExecuteDoStmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/functioncmds.c#L2084
+    pub fn of_statement(statement: &pgls_query::NodeEnum) -> Option<Self> {
+        match statement {
+            pgls_query::NodeEnum::CreateFunctionStmt(create_fn) => Self::of(create_fn),
+            pgls_query::NodeEnum::DoStmt(stmt) => Some(Self::named(
+                stmt.option_value("language").unwrap_or("plpgsql"),
+            )),
+            _ => None,
+        }
+    }
+
+    /// The language named `name`, as the grammar left it.
+    fn named(name: &str) -> Self {
+        match name {
             "sql" => Self::Sql,
             "plpgsql" => Self::PlPgSql,
             "internal" => Self::Internal,
             _ => Self::Other,
-        })
+        }
     }
 }
 
 /// The tokens of `sql` without comments.
-fn tokens(sql: &str) -> Option<Vec<ScanToken>> {
+pub(crate) fn tokens(sql: &str) -> Option<Vec<ScanToken>> {
     Some(
         pgls_query::scan(sql)
             .ok()?
@@ -287,13 +451,40 @@ fn tokens(sql: &str) -> Option<Vec<ScanToken>> {
 }
 
 /// A string body: its value, where the value is in the statement, and how they map.
-struct StringBody {
-    value: String,
-    range: TextRange,
-    offsets: OffsetMap,
+pub(crate) struct StringBody {
+    pub(crate) value: String,
+    pub(crate) range: TextRange,
+    pub(crate) offsets: OffsetMap,
 }
 
 impl StringBody {
+    /// The string constant at `tokens[index]` whose value is `value`, like the body of a function
+    /// after its `AS`. A `U&'...'` constant has the escape character of the `UESCAPE` clause after
+    /// it.
+    pub(crate) fn at(value: &str, tokens: &[ScanToken], index: usize, sql: &str) -> Option<Self> {
+        let string = tokens.get(index)?;
+        match string.token() {
+            Token::Sconst => string_constant(value, string.range()?, sql, None),
+            Token::Usconst => {
+                // Postgres rejects a statement whose escape character is invalid, so it has no
+                // body to find.
+                let escape = Identifier::unicode_escape(
+                    tokens
+                        .get(index + 1..)?
+                        .iter()
+                        .map_while(|token| Some((token.token(), token.text(sql)?))),
+                )?;
+                string_constant(
+                    value,
+                    string.range()?,
+                    sql,
+                    Some(u8::try_from(escape).ok()?),
+                )
+            }
+            _ => None,
+        }
+    }
+
     /// The statements of the body, split like Postgres splits it.
     fn statements(self) -> Vec<EmbeddedStatement> {
         let whole = TextRange::up_to(TextSize::of(self.value.as_str()));
@@ -314,6 +505,7 @@ impl StringBody {
                 sql: self.value[range].to_owned(),
                 range: self.offsets.range_to_source(range) + self.range.start(),
                 offsets: self.offsets.slice(range),
+                kind: EmbeddedKind::SqlBody,
             })
             .collect()
     }
@@ -342,7 +534,7 @@ fn statement_range(body: &str, stmt: &pgls_query::protobuf::RawStmt) -> Option<T
 
 /// The string constant after an `AS` token whose value is the `AS` option of the function. A
 /// default of a parameter can have the same text, so the value alone doesn't locate it.
-fn string_body(
+pub(crate) fn string_body(
     create_fn: &CreateFunctionStmt,
     tokens: &[ScanToken],
     sql: &str,
@@ -352,27 +544,7 @@ fn string_body(
         if as_token.token() != Token::As {
             return None;
         }
-        let string = tokens.get(i + 1)?;
-        match string.token() {
-            Token::Sconst => string_constant(value, string.range()?, sql, None),
-            Token::Usconst => {
-                // Postgres rejects a statement whose escape character is invalid, so it has no
-                // body to find.
-                let escape = Identifier::unicode_escape(
-                    tokens
-                        .get(i + 2..)?
-                        .iter()
-                        .map_while(|token| Some((token.token(), token.text(sql)?))),
-                )?;
-                string_constant(
-                    value,
-                    string.range()?,
-                    sql,
-                    Some(u8::try_from(escape).ok()?),
-                )
-            }
-            _ => None,
-        }
+        StringBody::at(value, tokens, i + 1, sql)
     })
 }
 
@@ -663,6 +835,7 @@ fn atomic_body(
                     .to_owned(),
                 range,
                 offsets: OffsetMap::default(),
+                kind: EmbeddedKind::SqlBody,
             }),
         })
         .collect()
@@ -703,6 +876,7 @@ fn returned_expression(range: TextRange, sql: &str) -> Option<EmbeddedStatement>
         sql: format!("select{expression}"),
         range,
         offsets,
+        kind: EmbeddedKind::SqlBody,
     })
 }
 
@@ -1183,6 +1357,27 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(language(input), expected, "{input}");
         }
+    }
+
+    #[test]
+    fn a_do_block_is_plpgsql_unless_it_names_a_language() {
+        let language = |input: &str| {
+            Language::of_statement(&pgls_query::parse(input).unwrap().into_root().unwrap())
+        };
+        assert_eq!(language("do $$ begin end $$"), Some(Language::PlPgSql));
+        assert_eq!(
+            language("do language plpgsql $$ begin end $$"),
+            Some(Language::PlPgSql)
+        );
+        assert_eq!(
+            language("do language plpython3u $$ pass $$"),
+            Some(Language::Other)
+        );
+        assert_eq!(
+            language("create function f() returns int language sql as 'select 1'"),
+            Some(Language::Sql)
+        );
+        assert_eq!(language("select 1"), None);
     }
 
     #[test]

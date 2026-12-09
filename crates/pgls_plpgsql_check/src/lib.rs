@@ -2,11 +2,11 @@ mod diagnostics;
 
 use std::borrow::Cow;
 
-pub use diagnostics::PlPgSqlCheckDiagnostic;
+pub use diagnostics::{PlPgSqlCheckDiagnostic, RuleSites};
 use pgls_query::QualifiedName;
 use pgls_query::protobuf::{CreateFunctionStmt, FunctionParameterMode, Token, TypeName};
-use pgls_query_ext::function_body::{Language, OffsetMap, function_body_location};
-use pgls_text_size::TextRange;
+use pgls_query_ext::function_body::Language;
+use pgls_query_ext::plpgsql_body::PlpgsqlBody;
 use pgls_tokenizer::NamePosition;
 use serde::Deserialize;
 use sqlx::{Acquire, PgPool, Postgres, Transaction};
@@ -69,30 +69,13 @@ pub(crate) struct Query {
     pub(crate) text: String,
 }
 
-/// The body of a function: its value, which plpgsql_check's positions are in, and where it is
-/// in the statement.
-pub(crate) struct FunctionBody<'a> {
-    pub(crate) value: &'a str,
-    /// Where the string constant's text is in the statement.
-    range: TextRange,
-    /// How offsets in `value` map to the constant's text, which differ where it escapes
-    /// characters.
-    offsets: OffsetMap,
-}
-
-impl FunctionBody<'_> {
-    /// The range in the statement of `range` in the body's value.
-    pub(crate) fn to_statement(&self, range: TextRange) -> TextRange {
-        self.offsets.range_to_source(range) + self.range.start()
-    }
-}
-
 /// A PL/pgSQL function that a statement creates, which plpgsql_check can check.
 struct PlPgSqlFunction<'a> {
     create_fn: &'a CreateFunctionStmt,
     schema: Option<&'a str>,
     name: &'a str,
-    body: FunctionBody<'a>,
+    /// The body, which plpgsql_check's lines and positions are in.
+    body: PlpgsqlBody<'a>,
     /// The schema of the plpgsql_check extension, whose functions check this one.
     extension_schema: Option<&'a str>,
 }
@@ -102,7 +85,7 @@ impl<'a> PlPgSqlFunction<'a> {
     /// it in the database of `snapshot`.
     fn of(
         ast: &'a pgls_query::NodeEnum,
-        sql: &str,
+        sql: &'a str,
         snapshot: &'a pgls_catalog::Snapshot,
     ) -> Option<Self> {
         let pgls_query::NodeEnum::CreateFunctionStmt(create_fn) = ast else {
@@ -116,23 +99,14 @@ impl<'a> PlPgSqlFunction<'a> {
             .extension("plpgsql_check")
             .filter(|extension| extension.is_installed())?;
         let QualifiedName { schema, name, .. } = QualifiedName::of(&create_fn.funcname)?;
-        // The body's value is the `AS` option; the scanner finds its constant, so that an
-        // escaped body or one whose text also occurs earlier in the statement is found.
-        let value = create_fn.option_value("as")?;
-        let (range, offsets) = function_body_location(create_fn, sql)?;
-        debug_assert!(
-            usize::from(range.end()) <= sql.len(),
-            "the body is in the statement"
-        );
+        // The scanner finds the body's constant, so that an escaped body or one whose text also
+        // occurs earlier in the statement is found.
+        let body = PlpgsqlBody::of(ast, sql)?;
         Some(Self {
             create_fn,
             schema,
             name,
-            body: FunctionBody {
-                value,
-                range,
-                offsets,
-            },
+            body,
             extension_schema: extension.schema.as_deref(),
         })
     }

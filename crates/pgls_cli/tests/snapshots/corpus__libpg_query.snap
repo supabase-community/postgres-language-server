@@ -19,23 +19,30 @@ check:
   lint/creatingEnum: 1
   lint/lockTimeoutWarning: 2
   lint/multipleAlterTable: 3
+  lint/noCopyClientInFunction: 2
+  lint/noMultiColumnExpression: 1
+  lint/noQueryInExpression: 5
+  lint/noShadowedVariables: 3
+  lint/noTransactionControlInFunction: 7
+  lint/noUnreachableCode: 13
+  lint/preferAssignment: 2
   lint/preferBigInt: 25
   lint/preferIdentity: 1
   lint/preferRobustStmts: 30
   lint/preferTimestamptz: 1
-  lint/requireColumnQualifier: 54
+  lint/requireColumnQualifier: 60
   lint/requireConcurrentIndexCreation: 1
-  lint/requireFunctionSchema: 243
+  lint/requireFunctionSchema: 276
   lint/requireIdleInTransactionTimeout: 31
-  lint/requireOperatorSchema: 50
-  lint/requireRelationSchema: 100
+  lint/requireOperatorSchema: 141
+  lint/requireRelationSchema: 110
   lint/requireStatementTimeout: 31
   lint/requireTableSchema: 30
-  lint/requireTypeSchema: 167
+  lint/requireTypeSchema: 184
   lint/transactionNesting: 34
   syntax: 9
 format:
-  would reformat: 496
+  would reformat: 564
 format errors: 0
 reformatted files: 60
   test/sql/deparse-depesz/12-explains.d/01-base.sql
@@ -63,3 +70,11 @@ crashes: 0
 format round-trip: 0
 splitter vs parser: 0
 lexer vs scanner: 0
+plpgsql: 253 parsed, 19 failed without a catalog
+plpgsql failed: 18
+  test/sql/plpgsql_regress/plpgsql_call.sql:17
+  test/sql/plpgsql_regress/plpgsql_control.sql:163
+  test/sql/plpgsql_regress/plpgsql_control.sql:172
+  test/sql/plpgsql_regress/plpgsql_control.sql:181
+  test/sql/plpgsql_regress/plpgsql_control.sql:192
+  and 13 more

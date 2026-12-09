@@ -113,6 +113,9 @@ pub struct Walk {
 /// - The statements of SQL function bodies are visited, but they don't run. A statement that
 ///   calls a function of the file whose body may change the catalog taints it, see
 ///   [`CatalogFunctions`].
+/// - The statements and expressions of PL/pgSQL bodies are visited with the function's variables
+///   in scope. They don't run either, but each sees the changes of the statements of its body
+///   before it, see [`AnalysedFileContext::apply_body_statement`].
 /// - The names of a statement with identifier parameters, like psql's `:name`, are placeholders.
 ///   Such a statement is visited and applied to the session (its locks and its effect on the
 ///   transaction), but if it may change the catalog, it taints it instead of being applied to it.
@@ -266,6 +269,10 @@ pub fn walk_statements(
                     stopped: true,
                 };
             }
+            let runs = stmt.function.is_none();
+            if runs {
+                file_context.end_body();
+            }
             while let Some(at) = checkpoint_at.next_if(|at| stmt.range.start() >= *at) {
                 skip_unparsable(&mut unparsable, at, &mut file_context);
                 checkpoints.push(state(
@@ -276,7 +283,6 @@ pub fn walk_statements(
                     &catalog_functions,
                 ));
             }
-            let runs = stmt.function.is_none();
             if runs {
                 while implicit_blocks
                     .next_if(|block| block.end() <= stmt.range.start())
@@ -307,8 +313,11 @@ pub fn walk_statements(
             if runs && placeholders {
                 file_context.taint_catalog();
             }
-            // Before `next`, which drops the resolution of the statement.
-            if stmt.function.is_some() {
+            // Before `next`, which drops the resolution of the statement. Whether a PL/pgSQL
+            // function may change the catalog was recorded with its `CREATE FUNCTION`.
+            if stmt.is_plpgsql() {
+                file_context.apply_body_statement(stmt);
+            } else if stmt.function.is_some() {
                 catalog_functions.record_body_statement(stmt, &file_context);
             }
             file_context.next(runs, !placeholders);
@@ -324,6 +333,7 @@ pub fn walk_statements(
             }
         }
 
+        file_context.end_body();
         while let Some(at) = checkpoint_at.next_if(|at| *at < unit.end && *at <= params.end) {
             skip_unparsable(&mut unparsable, at, &mut file_context);
             checkpoints.push(state(
@@ -754,10 +764,11 @@ mod tests {
         let statement_ranges = pgls_statement_splitter::split(sql).ranges;
         let stmts: Vec<_> = statement_ranges
             .iter()
-            .map(|&range| {
+            .flat_map(|&range| {
                 let text = &sql[range];
                 let root = pgls_query::parse(text).unwrap().into_root().unwrap();
-                AnalysableStatement::new(root, range).with_sql(text)
+                let body = AnalysableStatement::function_body(&root, text, range);
+                std::iter::once(AnalysableStatement::new(root, range).with_sql(text)).chain(body)
             })
             .collect();
         walk_statements(
@@ -817,6 +828,51 @@ mod tests {
         assert_eq!(outputs, [false, true]);
     }
 
+    #[test]
+    fn plpgsql_bodies_see_their_own_changes_but_not_the_file() {
+        let sql = "create function f(n int) returns void language plpgsql as $$
+begin
+  if n > 0 then
+    create temp table scratch (a int);
+  end if;
+  insert into scratch values (n);
+end $$;
+select * from scratch;";
+        let mut seen = Vec::new();
+        let catalog = walk_file(sql, |stmt, file_context| {
+            let scratch = file_context
+                .catalog()
+                .relation(None, "scratch", &["public".into()])
+                .found()
+                .is_some();
+            seen.push((stmt.sql.clone().unwrap(), stmt.is_plpgsql(), scratch));
+        });
+        let seen: Vec<_> = seen
+            .iter()
+            .map(|(sql, plpgsql, scratch)| (sql.lines().next().unwrap(), *plpgsql, *scratch))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (
+                    "create function f(n int) returns void language plpgsql as $$",
+                    false,
+                    false
+                ),
+                ("SELECT n > 0", true, false),
+                ("create temp table scratch (a int)", true, false),
+                ("insert into scratch values (n)", true, true),
+                ("select * from scratch;", false, false),
+            ]
+        );
+        assert!(
+            catalog
+                .relation(None, "scratch", &["public".into()])
+                .found()
+                .is_none()
+        );
+    }
+
     /// Walks `sql`, with `body` as the body of the SQL function `create_and_insert`, which the
     /// first statement creates. Returns whether the catalog is tainted before each statement
     /// that runs, and how long the walk took.
@@ -824,6 +880,7 @@ mod tests {
         let function = pgls_resolve::FunctionContext {
             function_name: "create_and_insert".to_string(),
             params: Vec::new(),
+            plpgsql: None,
         };
         let mut stmts = Vec::new();
         let statement_ranges = pgls_statement_splitter::split(sql).ranges;

@@ -1,0 +1,98 @@
+# noUnreachableCode
+
+**Group** [`correctness`](../rules.md#correctness) · **Recommended** · **Since** `Unreleased`  
+**Diagnostic** `lint/noUnreachableCode`
+
+**Sources**: inspired by [`plpgsql_check/unreachable-code`](https://github.com/okbob/plpgsql_check)
+
+## Description
+Statements that control can never reach in a PL/pgSQL function or `DO` block.
+
+Control leaves a list of statements at a `RETURN`, a `RAISE` of level `EXCEPTION`, an
+`EXIT` or `CONTINUE` without `WHEN`, an `IF` or `CASE` all of whose branches leave, and a
+`LOOP` that no `EXIT` ends. The statements after it never run, which is often a misplaced
+`RETURN` or a forgotten condition.
+
+The rule reports the first statement of each piece of unreachable code, and only code that
+no path reaches, whatever the values of the conditions: a `WHILE` or `FOR` loop may run
+zero times, and an exception handler may run after any statement of its block.
+The pragmas of plpgsql_check, like `PERFORM plpgsql_check_pragma('disable:check')`, are
+not reported.
+
+## Examples
+
+### Invalid
+
+```sql
+create function sign_of(a int) returns int language plpgsql as $$
+begin
+  if a >= 0 then
+    return 1;
+  else
+    return -1;
+  end if;
+  return 0;
+end
+$$;
+```
+
+```sh
+code-block.sql:8:3 lint/noUnreachableCode ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  ! This code is unreachable.
+  
+     6 │     return -1;
+     7 │   end if;
+   > 8 │   return 0;
+       │   ^^^^^^^^^
+     9 │ end
+    10 │ $$;
+  
+  i Control doesn't continue after this statement.
+  
+    1 │ create function sign_of(a int) returns int language plpgsql as $$
+    2 │ begin
+  > 3 │   if a >= 0 then
+      │   ^^^^^^^^^^^^^^
+    4 │     return 1;
+    5 │   else
+  
+  i Remove the code, or fix the statement before it.
+  
+
+```
+
+### Valid
+
+```sql
+create function sign_of(a int) returns int language plpgsql as $$
+begin
+  if a > 0 then
+    return 1;
+  elsif a < 0 then
+    return -1;
+  end if;
+  return 0;
+end
+$$;
+```
+
+## How to configure
+```json
+
+{
+  "linter": {
+    "rules": {
+      "noUnreachableCode": "error"
+    }
+  }
+}
+
+```
+## How to suppress
+
+Suppress this diagnostic with a comment:
+
+```sql
+-- pgls-ignore noUnreachableCode
+```

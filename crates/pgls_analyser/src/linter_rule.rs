@@ -27,8 +27,27 @@ pub trait LinterRule: RuleMeta + Sized {
     /// for a statement the rule reported, see [`crate::StatementAnalysis`].
     const REPORTS_DATABASE_ERROR: bool = false;
 
+    /// What the rule runs on: each statement, or each PL/pgSQL function.
+    const SCOPE: RuleScope = RuleScope::Statement;
+
+    /// Whether the rule runs on the statements and expressions of PL/pgSQL function bodies, see
+    /// [`AnalysableStatement::is_plpgsql`]. Rules that report an error of the statement itself,
+    /// like the typecheck rules, do. Rules about running a migration, like those about locks or
+    /// the transaction of the file, don't: a body runs when the function is called.
+    const IN_PLPGSQL_BODIES: bool = false;
+
     /// Execute the rule on the given AST context
     fn run(rule_context: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic>;
+}
+
+/// What a rule runs on, see [`LinterRule::SCOPE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleScope {
+    /// Each statement of the file, and each statement of a SQL function body.
+    Statement,
+    /// Each PL/pgSQL function that a `CREATE FUNCTION` or `CREATE PROCEDURE` creates, and each
+    /// PL/pgSQL `DO` block, once, with its parse tree: [`LinterRuleContext::plpgsql`].
+    PlpgsqlFunction,
 }
 
 /// Diagnostic object returned by a single linter rule

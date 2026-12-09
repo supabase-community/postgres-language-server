@@ -152,6 +152,8 @@ pub enum RuleSource {
     Eugene(&'static str),
     /// Rules from [pgfence](https://github.com/flvmnt/pgfence)
     Pgfence(&'static str),
+    /// Checks of [plpgsql_check](https://github.com/okbob/plpgsql_check)
+    PlpgsqlCheck(&'static str),
 }
 
 impl PartialEq for RuleSource {
@@ -166,6 +168,7 @@ impl std::fmt::Display for RuleSource {
             Self::Squawk(_) => write!(f, "Squawk"),
             Self::Eugene(_) => write!(f, "Eugene"),
             Self::Pgfence(_) => write!(f, "pgfence"),
+            Self::PlpgsqlCheck(_) => write!(f, "plpgsql_check"),
         }
     }
 }
@@ -190,6 +193,7 @@ impl RuleSource {
             Self::Squawk(rule_name) => rule_name,
             Self::Eugene(rule_name) => rule_name,
             Self::Pgfence(rule_name) => rule_name,
+            Self::PlpgsqlCheck(rule_name) => rule_name,
         }
     }
 
@@ -198,6 +202,7 @@ impl RuleSource {
             Self::Squawk(rule_name) => format!("squawk/{rule_name}"),
             Self::Eugene(rule_name) => format!("eugene/{rule_name}"),
             Self::Pgfence(rule_name) => format!("pgfence/{rule_name}"),
+            Self::PlpgsqlCheck(rule_name) => format!("plpgsql_check/{rule_name}"),
         }
     }
 
@@ -208,6 +213,7 @@ impl RuleSource {
                 format!("https://kaveland.no/eugene/hints/{rule_name}/index.html")
             }
             Self::Pgfence(_) => "https://github.com/flvmnt/pgfence".to_string(),
+            Self::PlpgsqlCheck(_) => "https://github.com/okbob/plpgsql_check".to_string(),
         }
     }
 }

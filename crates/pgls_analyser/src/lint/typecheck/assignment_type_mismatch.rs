@@ -36,6 +36,8 @@ declare_lint_rule! {
 impl LinterRule for AssignmentTypeMismatch {
     type Options = ();
 
+    const IN_PLPGSQL_BODIES: bool = true;
+
     fn run(ctx: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic> {
         ctx.findings().filter_map(|finding| {
             let FindingKind::AssignmentMismatch { column, column_type, expr_type } = &finding.kind else { return None };

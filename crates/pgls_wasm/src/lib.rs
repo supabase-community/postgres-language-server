@@ -26,7 +26,7 @@ use pgls_analyse::RuleCategories;
 use pgls_configuration::{Merge, PartialConfiguration, PartialFormatConfiguration};
 use pgls_diagnostics::Diagnostic as _;
 use pgls_fs::PgLSPath;
-use pgls_text_size::TextSize;
+use pgls_text_size::{TextRange, TextSize};
 use pgls_workspace::Workspace as WorkspaceTrait;
 use pgls_workspace::features::code_actions::{
     CodeAction, CodeActionsParams, FixFileMode, FixFileParams, FixFileResult,
@@ -34,7 +34,9 @@ use pgls_workspace::features::code_actions::{
 use pgls_workspace::features::completions::GetCompletionsParams;
 use pgls_workspace::features::diagnostics::{DatabaseChecks, PullFileDiagnosticsParams};
 use pgls_workspace::features::format::PullFileFormattingParams;
+use pgls_workspace::features::goto_definition::GoToDefinitionParams;
 use pgls_workspace::features::on_hover::OnHoverParams;
+use pgls_workspace::features::references::FindReferencesParams;
 use pgls_workspace::workspace::{
     ChangeFileParams, CloseFileParams, OpenFileParams, ProjectKey, RegisterProjectFolderParams,
     UpdateSettingsParams,
@@ -558,6 +560,7 @@ impl Workspace {
                     pgls_completions::CompletionItemKind::Table => "table",
                     pgls_completions::CompletionItemKind::Column => "column",
                     pgls_completions::CompletionItemKind::Parameter => "parameter",
+                    pgls_completions::CompletionItemKind::Variable => "variable",
                     pgls_completions::CompletionItemKind::Function => "function",
                     pgls_completions::CompletionItemKind::Schema => "schema",
                     pgls_completions::CompletionItemKind::Policy => "policy",
@@ -606,6 +609,63 @@ impl Workspace {
         } else {
             Ok(Some(blocks.join("\n\n")))
         }
+    }
+
+    /// Where the name at a position in a file is declared: a variable or parameter of a PL/pgSQL
+    /// function. Like hover, it needs a schema.
+    ///
+    /// # Arguments
+    /// * `path` - The virtual file path
+    /// * `offset` - The byte offset in the file
+    ///
+    /// # Returns
+    /// The ranges of the declarations in the file, empty if there are none.
+    pub fn definition(&self, path: &str, offset: u32) -> Result<Vec<TextRange>, WasmError> {
+        // Verify file exists
+        let _content = self.fs.read(path)?;
+
+        let result = self
+            .inner
+            .go_to_definition(GoToDefinitionParams {
+                generation: None,
+                project_key: self.project_key,
+                path: PgLSPath::new(PathBuf::from(path)),
+                position: TextSize::from(offset),
+            })
+            .map_err(|e| WasmError::ParseError(format!("Go to definition failed: {e}")))?;
+        Ok(result.into_iter().collect())
+    }
+
+    /// The uses of the name at a position in a file in its PL/pgSQL function, see
+    /// [`Self::definition`].
+    ///
+    /// # Arguments
+    /// * `path` - The virtual file path
+    /// * `offset` - The byte offset in the file
+    /// * `include_declaration` - Whether the declaration is one of the uses
+    ///
+    /// # Returns
+    /// The ranges of the uses in the file, in order, empty if there are none.
+    pub fn references(
+        &self,
+        path: &str,
+        offset: u32,
+        include_declaration: bool,
+    ) -> Result<Vec<TextRange>, WasmError> {
+        // Verify file exists
+        let _content = self.fs.read(path)?;
+
+        let result = self
+            .inner
+            .find_references(FindReferencesParams {
+                generation: None,
+                project_key: self.project_key,
+                path: PgLSPath::new(PathBuf::from(path)),
+                position: TextSize::from(offset),
+                include_declaration,
+            })
+            .map_err(|e| WasmError::ParseError(format!("Find references failed: {e}")))?;
+        Ok(result.into_iter().collect())
     }
 
     /// Parse SQL and return parse errors (if any).

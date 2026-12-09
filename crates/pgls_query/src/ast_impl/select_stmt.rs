@@ -1,4 +1,5 @@
-use crate::protobuf::{IntoClause, SelectStmt, SetOperation};
+use crate::NodeEnum;
+use crate::protobuf::{IntoClause, Node, ResTarget, SelectStmt, SetOperation, a_const};
 
 /// How many arms of a chain of set operations, like `select 1 union select 2 union ...`, are
 /// followed to the left-most select. Postgres transforms the chain recursively, and fails with
@@ -30,5 +31,165 @@ impl SelectStmt {
     /// [`transformOptionalSelectInto`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L273
     pub fn into_clause_of_query(&self) -> Option<&IntoClause> {
         self.leftmost()?.into_clause.as_deref()
+    }
+
+    /// The first clause of a select that makes it read or group rows, by its keyword: `FROM`,
+    /// `DISTINCT`, `GROUP BY` or `HAVING`. In the `SELECT` of a PL/pgSQL expression
+    /// ([`PLpgSqlExpr::select`]), such a clause makes the expression a query, like plpgsql_check
+    /// tells them apart ([`is_pure_expr`]). `None` for other selects, and for a set operation,
+    /// `WITH` and `VALUES`, which a PL/pgSQL expression can't be.
+    ///
+    /// [`PLpgSqlExpr::select`]: crate::protobuf::PLpgSqlExpr::select
+    /// [`is_pure_expr`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L1130
+    pub fn query_clause(&self) -> Option<&'static str> {
+        if self.op() != SetOperation::SetopNone
+            || self.with_clause.is_some()
+            || !self.values_lists.is_empty()
+        {
+            return None;
+        }
+        let clauses = [
+            (!self.distinct_clause.is_empty(), "DISTINCT"),
+            (!self.from_clause.is_empty(), "FROM"),
+            (!self.group_clause.is_empty(), "GROUP BY"),
+            (self.having_clause.is_some(), "HAVING"),
+        ];
+        clauses
+            .into_iter()
+            .find_map(|(present, keyword)| present.then_some(keyword))
+    }
+
+    /// The select-list entry of a select that is a single expression, like `SELECT a + 1`: one
+    /// entry that isn't a `*`, and no other clause. `None` for any other select.
+    pub fn single_expression(&self) -> Option<&ResTarget> {
+        let clauses = [
+            self.op() != SetOperation::SetopNone,
+            self.with_clause.is_some(),
+            !self.values_lists.is_empty(),
+            self.into_clause.is_some(),
+            !self.distinct_clause.is_empty(),
+            !self.from_clause.is_empty(),
+            self.where_clause.is_some(),
+            !self.group_clause.is_empty(),
+            self.having_clause.is_some(),
+            !self.window_clause.is_empty(),
+            !self.sort_clause.is_empty(),
+            self.limit_count.is_some(),
+            self.limit_offset.is_some(),
+            !self.locking_clause.is_empty(),
+        ];
+        if clauses.into_iter().any(|present| present) {
+            return None;
+        }
+        let [target] = self.target_list.as_slice() else {
+            return None;
+        };
+        match &target.node {
+            Some(NodeEnum::ResTarget(target)) if !target.is_star() => Some(target),
+            _ => None,
+        }
+    }
+
+    /// How many columns the select returns at least: the entries of its select list that aren't
+    /// a `*`, which can expand to no column at all.
+    pub fn columns_min(&self) -> usize {
+        self.target_list
+            .iter()
+            .filter(|target| match &target.node {
+                Some(NodeEnum::ResTarget(target)) => !target.is_star(),
+                _ => false,
+            })
+            .count()
+    }
+
+    /// The values of a `SELECT` that has nothing but a select list without names, like the
+    /// `SELECT x > 0` that Postgres parses a PL/pgSQL expression as. `None` for any other
+    /// `SELECT`.
+    pub fn select_list_values(&self) -> Option<Vec<&Node>> {
+        let only_a_select_list = self.op() == SetOperation::SetopNone
+            && self.distinct_clause.is_empty()
+            && self.into_clause.is_none()
+            && self.from_clause.is_empty()
+            && self.where_clause.is_none()
+            && self.group_clause.is_empty()
+            && self.having_clause.is_none()
+            && self.window_clause.is_empty()
+            && self.values_lists.is_empty()
+            && self.sort_clause.is_empty()
+            && self.limit_offset.is_none()
+            && self.limit_count.is_none()
+            && self.locking_clause.is_empty()
+            && self.with_clause.is_none();
+        if !only_a_select_list {
+            return None;
+        }
+        self.target_list
+            .iter()
+            .map(|target| match target.node.as_ref()? {
+                NodeEnum::ResTarget(target) if target.name.is_empty() => target.val.as_deref(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether the query is a pragma of the plpgsql_check extension in a PL/pgSQL body: its first
+    /// column is a call of a function named `plpgsql_check_pragma` in any schema, or, in a
+    /// `PERFORM`, a string constant that starts with `pragma:` after spaces, in any case
+    /// ([`plch_apply_inline_pragmas`]). `perform` tells whether the query is that of a `PERFORM`.
+    ///
+    /// [`plch_apply_inline_pragmas`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L1189
+    pub fn is_plpgsql_check_pragma(&self, perform: bool) -> bool {
+        let Some(NodeEnum::ResTarget(target)) = self
+            .target_list
+            .first()
+            .and_then(|target| target.node.as_ref())
+        else {
+            return false;
+        };
+        match target.val.as_deref().and_then(|val| val.node.as_ref()) {
+            Some(NodeEnum::FuncCall(call)) => {
+                call.funcname.last().and_then(|name| name.string_value())
+                    == Some("plpgsql_check_pragma")
+            }
+            Some(NodeEnum::AConst(constant)) if perform => match &constant.val {
+                Some(a_const::Val::Sval(value)) => value
+                    .sval
+                    .trim_start_matches(' ')
+                    .get(.."pragma:".len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("pragma:")),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::NodeEnum;
+
+    fn is_pragma(sql: &str, perform: bool) -> bool {
+        match crate::parse(sql).unwrap().into_root().unwrap() {
+            NodeEnum::SelectStmt(select) => select.is_plpgsql_check_pragma(perform),
+            _ => panic!("Expected SelectStmt"),
+        }
+    }
+
+    #[test]
+    fn plpgsql_check_pragmas() {
+        assert!(is_pragma(
+            "select plpgsql_check_pragma('disable:check')",
+            false
+        ));
+        assert!(is_pragma(
+            "select ext.plpgsql_check_pragma('type: r (a int)')",
+            true
+        ));
+        assert!(is_pragma("select '  PRAGMA:disable:check'", true));
+        // Only `PERFORM` takes a string constant.
+        assert!(!is_pragma("select 'pragma:disable:check'", false));
+        assert!(!is_pragma("select 'disable:check'", true));
+        assert!(!is_pragma("select 1, plpgsql_check_pragma('x')", true));
+        assert!(!is_pragma("select f('pragma:x')", true));
     }
 }
