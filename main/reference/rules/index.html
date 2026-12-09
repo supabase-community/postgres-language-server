@@ -1203,6 +1203,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#security" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Security
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#style" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1438,6 +1449,17 @@
     <span class="md-ellipsis">
       <span class="md-typeset">
         Safety
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#security" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Security
       </span>
     </span>
   </a>
@@ -2033,6 +2055,24 @@
 <td><a href=".././rules/running-statement-while-holding-access-exclusive/">runningStatementWhileHoldingAccessExclusive</a> ✅ 🛠</td>
 <td>Running additional statements while holding an ACCESS EXCLUSIVE lock blocks all table access.</td>
 <td><a href="https://kaveland.no/eugene/hints/E4/index.html">eugene/E4</a></td>
+</tr>
+</tbody>
+</table>
+<h2 id="security">Security<a class="headerlink" href="#security" title="Permanent link">&para;</a></h2>
+<p>Security issues in new DDL.</p>
+<table>
+<thead>
+<tr>
+<th>Rule</th>
+<th>Description</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href=".././rules/require-function-search-path/">requireFunctionSearchPath</a></td>
+<td>A SQL or PL/pgSQL function or procedure without a safe <code>search_path</code> of its own.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/no-search-path</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/search-path-catalog-first</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/search-path-pg-temp</a></td>
 </tr>
 </tbody>
 </table>

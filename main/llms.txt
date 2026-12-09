@@ -162,6 +162,7 @@ One binary, `postgres-language-server`, runs both the CLI and the language serve
 - [requireConcurrentReindex](<https://pg-language-server.com/main/reference/rules/require-concurrent-reindex/index.md>)
 - [requireEnumValueOrdering](<https://pg-language-server.com/main/reference/rules/require-enum-value-ordering/index.md>)
 - [requireFunctionSchema](<https://pg-language-server.com/main/reference/rules/require-function-schema/index.md>)
+- [requireFunctionSearchPath](<https://pg-language-server.com/main/reference/rules/require-function-search-path/index.md>)
 - [requireIdleInTransactionTimeout](<https://pg-language-server.com/main/reference/rules/require-idle-in-transaction-timeout/index.md>)
 - [requireOperatorSchema](<https://pg-language-server.com/main/reference/rules/require-operator-schema/index.md>)
 - [requireRelationSchema](<https://pg-language-server.com/main/reference/rules/require-relation-schema/index.md>)

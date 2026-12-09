@@ -496,6 +496,9 @@
         <loc>https://pg-language-server.com/main/reference/rules/require-function-schema/</loc>
       </url>
       <url>
+        <loc>https://pg-language-server.com/main/reference/rules/require-function-search-path/</loc>
+      </url>
+      <url>
         <loc>https://pg-language-server.com/main/reference/rules/require-idle-in-transaction-timeout/</loc>
       </url>
       <url>
