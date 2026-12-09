@@ -1596,7 +1596,7 @@
 <p>The formatter changes whitespace, line breaks, the case of keywords, types and constants, and quotes that an identifier does not need. It does not change what is written:</p>
 <ul>
 <li>Schema qualifiers stay as written, <code>pg_catalog.</code> included.</li>
-<li>Function and <code>DO</code> bodies are kept byte for byte, and always dollar-quoted with <code>$$</code> (or <code>$body$</code> when the body contains <code>$$</code>), whatever quotes they were written with. Only <code>language sql</code> bodies are reformatted, unless <code>skipFnBodies</code> is set.</li>
+<li>Function and <code>DO</code> bodies are always dollar-quoted with <code>$$</code> (or <code>$body$</code> when the body contains <code>$$</code>), whatever quotes they were written with. <code>language sql</code> and <code>language plpgsql</code> bodies are reformatted unless <code>skipFnBodies</code> is set; other bodies are kept byte for byte. A PL/pgSQL body stays as written when it has a comment outside its SQL, a compiler option such as <code>#variable_conflict</code>, or an <code>ALIAS</code> declaration, and whenever the formatted body would not compile to the same function.</li>
 <li>String literals are kept as written.</li>
 <li>Function signatures keep their argument names and modes, in <code>ALTER FUNCTION</code>, <code>GRANT</code> and <code>DROP</code> as well.</li>
 <li>Identifiers that need quotes keep them: mixed case, reserved words such as <code>"user"</code>, and special characters.</li>
@@ -1704,7 +1704,7 @@
 <tr>
 <td><code>skipFnBodies</code></td>
 <td><code>false</code></td>
-<td>Keep <code>language sql</code> function bodies as written instead of formatting them</td>
+<td>Keep <code>language sql</code> and <code>language plpgsql</code> function and <code>DO</code> bodies as written instead of formatting them</td>
 </tr>
 <tr>
 <td><code>functionArgumentGroups</code></td>

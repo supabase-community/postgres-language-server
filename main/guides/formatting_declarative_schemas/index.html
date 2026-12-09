@@ -1394,7 +1394,7 @@
 postgres-language-server<span class="w"> </span>format<span class="w"> </span>supabase/schemas<span class="w"> </span>supabase/migrations<span class="w"> </span>--write
 </code></pre></div>
 <p>The first run also formats the migrations you already have. Once they are formatted, each run only changes the files that were just generated. To leave existing migrations as they are, pass the new migration file instead of the <code>supabase/migrations</code> directory.</p>
-<p>pg-delta loads the schema files through Postgres, so formatting doesn't change the diff, with one exception: Postgres stores the body of a <code>language sql</code> function written as a string as it was written, and the formatter reformats these bodies by default. Set <code>skipFnBodies</code> to keep function bodies as written, so that a formatted schema still syncs without changes:</p>
+<p>pg-delta loads the schema files through Postgres, so formatting doesn't change the diff, with one exception: Postgres stores the body of a <code>language sql</code> or <code>language plpgsql</code> function written as a string as it was written, and the formatter reformats these bodies by default. Set <code>skipFnBodies</code> to keep function bodies as written, so that a formatted schema still syncs without changes:</p>
 <div class="highlight"><pre><span></span><code><span class="p">{</span>
 <span class="w">  </span><span class="nt">"format"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
 <span class="w">    </span><span class="nt">"skipFnBodies"</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span>
