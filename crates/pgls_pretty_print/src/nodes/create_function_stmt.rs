@@ -150,6 +150,8 @@ fn emit_function_parameter_list(e: &mut EventEmitter, params: &[&FunctionParamet
                 ListSeparatorSpacing::SoftOrSpace,
             );
         }
-        super::emit_function_parameter(e, param);
+        emit_with_comments_at(e, param.location, |e| {
+            super::emit_function_parameter(e, param)
+        });
     }
 }
