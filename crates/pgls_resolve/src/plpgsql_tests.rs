@@ -38,7 +38,7 @@ impl Expression {
 
     /// The expressions of `function`, compiled from `stmt`.
     fn of(stmt: &NodeEnum, function: &PLpgSqlFunction) -> Vec<Expression> {
-        let scopes = FunctionContext::plpgsql(stmt, function).expect("a PL/pgSQL function");
+        let scopes = FunctionContext::plpgsql(stmt, function, &[]).expect("a PL/pgSQL function");
         // One scope per expression, in their order.
         let order: Vec<_> = function.expressions().map(std::ptr::from_ref).collect();
         let scoped: Vec<_> = scopes

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use pgls_catalog::{Catalog, CatalogBase, Origin, Snapshot};
 use pgls_fs::PgLSPath;
-use pgls_resolve::{ColumnSource, Reference};
+use pgls_resolve::{ColumnSource, FunctionContext, Reference};
 use pgls_text_size::{TextRange, TextSize};
 use pgls_walk::{
     AnalysableStatement, AnalysedFileContext, ResolveOptions, STOP_CHECK_INTERVAL, Unit, WalkParams,
@@ -336,27 +336,46 @@ impl WorkspaceServer {
         (snapshot, Some(catalog))
     }
 
-    /// For hover on `stmt`: the references whose span contains `position`, and the database
-    /// snapshot as the statement sees it.
+    /// For hover on `stmt`: the references whose span contains `position`, the database
+    /// snapshot as the statement sees it, and the function whose parameters and variables the
+    /// references can be. That is the function whose body `stmt` is in, or the PL/pgSQL function
+    /// that `stmt` creates, whose declarations of variables are references too, see
+    /// [`PlpgsqlNames::declarations`](pgls_resolve::PlpgsqlNames::declarations).
     pub(super) fn hover_references(
         &self,
         request: &EditorRequest,
         doc: &Document,
         stmt: &DocumentStatement,
         position: TextSize,
-    ) -> (Vec<Reference>, Arc<Snapshot>) {
+    ) -> (Vec<Reference>, Arc<Snapshot>, Option<FunctionContext>) {
         let resolved = self.resolved_statements(request, doc, stmt.range());
-        let Some(resolved) = resolved
-            .iter()
-            .flat_map(|statements| statements.iter())
-            .find(|resolved| resolved.stmt.range == stmt.range())
-        else {
+        let Some((statements, resolved)) = resolved.iter().find_map(|statements| {
+            let resolved = statements
+                .iter()
+                .find(|resolved| resolved.stmt.range == stmt.range())?;
+            Some((statements, resolved))
+        }) else {
             // A statement that doesn't parse, or that has identifier parameters.
-            return (Vec::new(), self.snapshot_before(request, doc, stmt));
+            return (Vec::new(), self.snapshot_before(request, doc, stmt), None);
         };
         let position = resolved.stmt.statement_offset(position);
-        let (references, others): (Vec<_>, Vec<_>) =
-            resolved.references.iter().cloned().partition(|reference| {
+        let function = resolved
+            .stmt
+            .function
+            .as_ref()
+            .or_else(|| ResolvedStatement::plpgsql_function(statements));
+        // Only the statement that creates the function has its declarations.
+        let declarations = function
+            .filter(|_| resolved.stmt.function.is_none())
+            .and_then(|function| function.plpgsql.as_ref())
+            .into_iter()
+            .flat_map(|scope| scope.names.declarations());
+        let (references, others): (Vec<_>, Vec<_>) = resolved
+            .references
+            .iter()
+            .cloned()
+            .chain(declarations)
+            .partition(|reference| {
                 reference
                     .span()
                     .is_some_and(|span| span.contains_inclusive(position))
@@ -367,7 +386,7 @@ impl WorkspaceServer {
         } else {
             self.snapshot_before(request, doc, stmt)
         };
-        (references, snapshot)
+        (references, snapshot, function.cloned())
     }
 
     /// The references whose span contains `position`, in the innermost statement at `position`

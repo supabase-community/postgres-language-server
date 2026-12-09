@@ -127,6 +127,10 @@ pub struct VariableLocation<'f> {
     /// `OUT` parameters, the variables that PL/pgSQL declares, like `found`, and fields of
     /// records: their line is 0 or -1.
     pub name: Option<TextRange>,
+    /// The type that the declaration names, as written in the body, like `int[]`,
+    /// `users%rowtype` or `public.mood`. `None` where the name isn't located, and for
+    /// cursors, aliases and the variables of `FOR` loops, which name no type.
+    pub declared_type: Option<String>,
     /// The expressions of [`PLpgSqlDatum::expressions`].
     pub expressions: Vec<ExpressionLocation<'f>>,
 }
@@ -933,14 +937,15 @@ impl<'a> PlpgsqlBody<'a> {
             Some(p_lpg_sql_datum::Node::Recfield(_)) | None => "",
         };
         let line = datum.lineno().and_then(|lineno| self.line(lineno));
-        let name = line.and_then(|line| {
+        let name_index = line.and_then(|line| {
             let first = self.token_index(line.start());
             let last = self.token_index(line.end());
             (first..last)
                 .find(|&i| self.is_word(i) && Identifier::new(self.text(i)).name() == refname)
-                .and_then(|i| self.tokens.get(i))
-                .map(|token| token.range)
         });
+        let name = name_index
+            .and_then(|i| self.tokens.get(i))
+            .map(|token| token.range);
         let expressions = datum
             .expressions()
             .into_iter()
@@ -955,8 +960,46 @@ impl<'a> PlpgsqlBody<'a> {
         VariableLocation {
             datum,
             name: name.map(|name| self.to_statement(name)),
+            declared_type: name_index.and_then(|i| self.declared_type(i)),
             expressions,
         }
+    }
+
+    /// The type of the declaration whose name is the token at `index`, as written: the tokens
+    /// after the name and `CONSTANT`, up to its `COLLATE`, `NOT NULL`, default or `;`
+    /// ([`decl_statement`]). `None` for cursors and aliases, and the variables of `FOR` loops.
+    ///
+    /// [`decl_statement`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L523
+    fn declared_type(&self, index: usize) -> Option<String> {
+        let mut first = index + 1;
+        if self.is_keyword(first, "constant") {
+            first += 1;
+        }
+        if ["alias", "cursor", "no", "scroll", "in"]
+            .iter()
+            .any(|keyword| self.is_keyword(first, keyword))
+        {
+            return None;
+        }
+        let end = (first..self.window_end(first)).find(|&i| {
+            self.tokens
+                .get(i)
+                .is_some_and(|token| matches!(token.kind, Token::ColonEquals | Token::Ascii61))
+                || ["collate", "not", "default"]
+                    .iter()
+                    .any(|keyword| self.is_keyword(i, keyword))
+        });
+        let end = end.unwrap_or_else(|| self.window_end(first));
+        if end <= first {
+            return None;
+        }
+        let range = TextRange::new(
+            self.tokens.get(first)?.range.start(),
+            self.tokens.get(end - 1)?.range.end(),
+        );
+        self.value
+            .get(std::ops::Range::<usize>::from(range))
+            .map(str::to_owned)
     }
 
     /// The range in the body's value of line `lineno`, without its `\n`. `None` if the body has
@@ -1641,6 +1684,44 @@ end $$";
                 ("for j in 1..ä loop", &["1", "ä"]),
                 ("-", &[]),
             ])
+        );
+    }
+
+    #[test]
+    fn declarations_have_their_type_as_written() {
+        let sql = r#"create function f(a int) returns int language plpgsql as $$
+declare
+  x int[] := '{}';
+  k constant public.mood not null default 'happy';
+  u users%rowtype;
+  t text collate "C";
+  d double precision = 1;
+  c cursor for select 1;
+  r record;
+begin
+  for i in 1..a loop null; end loop;
+  return 1;
+end $$"#;
+        let (body, function) = parse(sql);
+        let types: Vec<(&str, Option<String>)> = body
+            .locate(&function)
+            .variables
+            .into_iter()
+            .filter_map(|variable| Some((&sql[variable.name?], variable.declared_type)))
+            .collect();
+        let owned = |s: &str| Some(s.to_owned());
+        assert_eq!(
+            types,
+            [
+                ("x", owned("int[]")),
+                ("k", owned("public.mood")),
+                ("u", owned("users%rowtype")),
+                ("t", owned("text")),
+                ("d", owned("double precision")),
+                ("c", None),
+                ("r", owned("record")),
+                ("i", None),
+            ]
         );
     }
 

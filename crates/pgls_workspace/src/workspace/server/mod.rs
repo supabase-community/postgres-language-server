@@ -21,7 +21,7 @@ use catalogs::{CatalogError, CatalogStatus, LoadId};
 #[cfg(feature = "db")]
 use database::Database;
 use document::Document;
-use document_cache::{CacheBudget, CacheKey};
+use document_cache::{CacheBudget, CacheKey, ResolvedStatement};
 pub use document_cache::{DOCUMENT_CACHE_ENTRIES_MAX, DocumentCacheStats};
 #[cfg(feature = "db")]
 use document_cache::{DatabaseDiagnostics, DatabaseResults, StatementDatabaseResult};
@@ -2057,7 +2057,7 @@ impl Workspace for WorkspaceServer {
                 let position_in_stmt = stmt.statement_offset(params.position);
                 let request =
                     self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
-                let (references, snapshot) =
+                let (references, snapshot, function) =
                     self.hover_references(&request, doc, &stmt, params.position);
 
                 let markdown_blocks = pgls_hover::on_hover(pgls_hover::OnHoverParams {
@@ -2066,6 +2066,7 @@ impl Workspace for WorkspaceServer {
                     position: position_in_stmt,
                     stmt_sql: doc.sql(&stmt),
                     references: &references,
+                    function: function.as_ref(),
                 })
                 .unwrap_or_default();
 
@@ -2298,6 +2299,27 @@ impl Workspace for WorkspaceServer {
             self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
         let mut tokens = Vec::new();
         for statements in self.resolved_statements(&request, doc, range) {
+            // The variables that a PL/pgSQL function declares, in the statement that creates it.
+            if let (Some(top), Some(function)) = (
+                statements.first(),
+                ResolvedStatement::plpgsql_function(&statements),
+            ) && top.stmt.function.is_none()
+                && top.stmt.range.intersect(range).is_some()
+            {
+                tokens.extend(
+                    function
+                        .plpgsql
+                        .iter()
+                        .flat_map(|scope| {
+                            pgls_semantic_tokens::semantic_tokens_of_declarations(&scope.names)
+                        })
+                        .map(|token| SemanticToken {
+                            range: top.stmt.document_range(token.range),
+                            kind: token.kind.into(),
+                            default_library: token.default_library,
+                        }),
+                );
+            }
             for resolved in statements.iter() {
                 let stmt = &resolved.stmt;
                 let Some(sql) = stmt.sql.as_deref() else {
