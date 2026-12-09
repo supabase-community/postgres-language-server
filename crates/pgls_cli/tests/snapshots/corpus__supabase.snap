@@ -46,12 +46,11 @@ check:
   lint/runningStatementWhileHoldingAccessExclusive: 56
   lint/transactionNesting: 12
 format:
-  would reformat: 617
-format errors: 3
+  would reformat: 618
+format errors: 2
   named parameters not restored: 1
     docker/volumes/db/_supabase.sql:3
-  unplaceable comment: 2
-    supabase/migrations/20250529214621_store_error_metadata.sql:35
+  unplaceable comment: 1
     supabase/migrations/20261026163622_improve_docs_search_v2.sql:19
 reformatted files: 88
   docker/volumes/db/jwt.sql
