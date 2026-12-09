@@ -7,14 +7,20 @@ use super::prelude::*;
 /// These use the syntax: column_name WITH OPTIONS constraints
 fn emit_typed_table_column_override(e: &mut EventEmitter, item: &pgls_query::protobuf::Node) {
     if let Some(NodeEnum::ColumnDef(col)) = &item.node {
-        // Emit column name
+        // The column is written here rather than through emit_node, so this is the only place
+        // that can emit the comments written next to its name, before WITH, OPTIONS or the
+        // constraints.
+        e.take_leading_comments_at(col.location);
         emit_identifier_maybe_quoted(e, &col.colname);
 
         // WITH OPTIONS keyword
+        e.take_trailing_comments_before_keyword_at(col.location, "with");
         e.space();
         e.token(TokenKind::WITH_KW);
+        e.take_trailing_comments_before_keyword_at(col.location, "options");
         e.space();
         e.token(TokenKind::OPTIONS_KW);
+        e.take_trailing_comments_at(col.location);
 
         // Emit constraints (e.g., GENERATED ALWAYS AS ... STORED)
         for constraint in &col.constraints {
