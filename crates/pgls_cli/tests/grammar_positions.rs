@@ -1,7 +1,8 @@
 //! The sweep over the grammar positions: the fuzzers' oracles on the variants of the statements of
 //! Postgres' regression suite that put a statement or block keyword, a name that needs quotes or
-//! one around the 63-byte limit in place of each name, and a template directive or a parameter at
-//! each token boundary (`pgls_postgres_regress::Variant`).
+//! one around the 63-byte limit in place of each name, give each name more or fewer parts (`t` as
+//! `s.t` and `c.s.t`, `s.t` as `t`), and put a template directive or a parameter at each token
+//! boundary (`pgls_postgres_regress::Variant`).
 //!
 //! The oracles live in their crates behind the `testing` features: the splitter's statements of a
 //! variant that parses are the parser's (`SplitResult::parser_difference`, minus the bare-label
