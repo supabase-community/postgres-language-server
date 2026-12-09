@@ -56,6 +56,8 @@ pub(crate) enum Prefix {
     None,
 }
 
+/// The parents of a FORMAT clause reach it directly rather than through emit_node, so this is the
+/// only place that can emit the comments written next to it.
 pub(crate) fn emit_json_format_after(e: &mut EventEmitter, format: &JsonFormat, prefix: Prefix) {
     let prefix_space = matches!(prefix, Prefix::Space);
     let mut wrote_any = false;
@@ -65,7 +67,9 @@ pub(crate) fn emit_json_format_after(e: &mut EventEmitter, format: &JsonFormat, 
             if prefix_space {
                 e.space();
             }
+            e.take_leading_comments_at(format.location);
             e.token(TokenKind::FORMAT_KW);
+            e.take_trailing_comments_before_keyword_at(format.location, "json");
             e.space();
             e.token(TokenKind::JSON_KW);
             wrote_any = true;
@@ -74,6 +78,7 @@ pub(crate) fn emit_json_format_after(e: &mut EventEmitter, format: &JsonFormat, 
             if prefix_space {
                 e.space();
             }
+            e.take_leading_comments_at(format.location);
             e.token(TokenKind::FORMAT_KW);
             e.space();
             emit_keyword(e, "jsonb");
@@ -83,14 +88,17 @@ pub(crate) fn emit_json_format_after(e: &mut EventEmitter, format: &JsonFormat, 
     }
 
     match format.encoding() {
-        JsonEncoding::JsEncUtf8 => emit_encoding(e, "UTF8", prefix_space || wrote_any),
-        JsonEncoding::JsEncUtf16 => emit_encoding(e, "UTF16", prefix_space || wrote_any),
-        JsonEncoding::JsEncUtf32 => emit_encoding(e, "UTF32", prefix_space || wrote_any),
+        JsonEncoding::JsEncUtf8 => emit_encoding(e, format, "UTF8", prefix_space || wrote_any),
+        JsonEncoding::JsEncUtf16 => emit_encoding(e, format, "UTF16", prefix_space || wrote_any),
+        JsonEncoding::JsEncUtf32 => emit_encoding(e, format, "UTF32", prefix_space || wrote_any),
         JsonEncoding::Undefined | JsonEncoding::JsEncDefault => {}
     }
+
+    e.take_trailing_comments_at(format.location);
 }
 
-fn emit_encoding(e: &mut EventEmitter, label: &str, needs_space: bool) {
+fn emit_encoding(e: &mut EventEmitter, format: &JsonFormat, label: &str, needs_space: bool) {
+    e.take_trailing_comments_before_keyword_at(format.location, "encoding");
     if needs_space {
         e.space();
     }
@@ -121,6 +129,9 @@ pub(crate) fn emit_json_behavior_keywords(e: &mut EventEmitter, behavior: &JsonB
         }
         JsonBehaviorType::JsonBehaviorDefault => {
             e.token(TokenKind::DEFAULT_KW);
+            // A comment after the expression follows one of the expression's nodes, so the comments
+            // that follow the behavior's own location were written before the expression.
+            e.take_trailing_comments_at(behavior.location);
             if let Some(expr) = behavior.expr.as_ref() {
                 e.space();
                 emit_node(e, expr);
@@ -139,17 +150,24 @@ pub(crate) enum JsonBehaviorClause {
     OnError,
 }
 
+/// The parents of a behavior reach it directly rather than through emit_node, so this is the only
+/// place that can emit the comments written next to it.
 pub(crate) fn emit_json_behavior_clause(
     e: &mut EventEmitter,
     behavior: &JsonBehavior,
     clause: JsonBehaviorClause,
 ) {
+    e.take_leading_comments_at(behavior.location);
     emit_json_behavior_keywords(e, behavior);
+    e.take_trailing_comments_before_keyword_at(behavior.location, "on");
     e.space();
     e.token(TokenKind::ON_KW);
+    let (keyword, token) = match clause {
+        JsonBehaviorClause::OnEmpty => ("empty", TokenKind::EMPTY_KW),
+        JsonBehaviorClause::OnError => ("error", TokenKind::ERROR_KW),
+    };
+    e.take_trailing_comments_before_keyword_at(behavior.location, keyword);
     e.space();
-    match clause {
-        JsonBehaviorClause::OnEmpty => e.token(TokenKind::EMPTY_KW),
-        JsonBehaviorClause::OnError => e.token(TokenKind::ERROR_KW),
-    }
+    e.token(token);
+    e.take_trailing_comments_at(behavior.location);
 }
