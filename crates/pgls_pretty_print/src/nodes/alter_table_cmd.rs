@@ -7,6 +7,56 @@ pub(super) fn emit_alter_table_cmd(e: &mut EventEmitter, cmd: &AlterTableCmd) {
     emit_alter_table_cmd_of(e, cmd, ObjectType::ObjectTable);
 }
 
+/// Emits the comments written before `cmd`, whose last node before it is at `previous`. They lead
+/// the node after `previous`, which the command writes after its first keyword. A comment before
+/// another keyword stays with that node.
+pub(super) fn emit_comments_before_alter_table_cmd(
+    e: &mut EventEmitter,
+    cmd: &AlterTableCmd,
+    previous: i32,
+) {
+    let keyword = match cmd.subtype() {
+        AlterTableType::AtAddColumn | AlterTableType::AtAddConstraint => "add",
+        AlterTableType::AtDropColumn | AlterTableType::AtDropConstraint => "drop",
+        AlterTableType::AtSetTableSpace
+        | AlterTableType::AtSetLogged
+        | AlterTableType::AtSetUnLogged
+        | AlterTableType::AtSetRelOptions
+        | AlterTableType::AtDropCluster
+        | AlterTableType::AtSetAccessMethod
+        | AlterTableType::AtDropOids => "set",
+        AlterTableType::AtResetRelOptions => "reset",
+        AlterTableType::AtValidateConstraint => "validate",
+        AlterTableType::AtChangeOwner => "owner",
+        AlterTableType::AtReplicaIdentity => "replica",
+        AlterTableType::AtClusterOn => "cluster",
+        AlterTableType::AtEnableTrig
+        | AlterTableType::AtEnableTrigAll
+        | AlterTableType::AtEnableTrigUser
+        | AlterTableType::AtEnableAlwaysTrig
+        | AlterTableType::AtEnableReplicaTrig
+        | AlterTableType::AtEnableRule
+        | AlterTableType::AtEnableAlwaysRule
+        | AlterTableType::AtEnableReplicaRule
+        | AlterTableType::AtEnableRowSecurity => "enable",
+        AlterTableType::AtDisableTrig
+        | AlterTableType::AtDisableTrigAll
+        | AlterTableType::AtDisableTrigUser
+        | AlterTableType::AtDisableRule
+        | AlterTableType::AtDisableRowSecurity => "disable",
+        AlterTableType::AtForceRowSecurity => "force",
+        AlterTableType::AtNoForceRowSecurity | AlterTableType::AtDropInherit => "no",
+        AlterTableType::AtAddInherit => "inherit",
+        AlterTableType::AtAddOf => "of",
+        AlterTableType::AtDropOf => "not",
+        AlterTableType::AtAttachPartition => "attach",
+        AlterTableType::AtDetachPartition | AlterTableType::AtDetachPartitionFinalize => "detach",
+        AlterTableType::AtGenericOptions => "options",
+        _ => "alter",
+    };
+    emit_comments_before_keyword_after(e, keyword, previous);
+}
+
 /// Emits a command of `ALTER <object_type>`. ALTER TYPE writes ATTRIBUTE where the other
 /// statements write COLUMN.
 pub(super) fn emit_alter_table_cmd_of(
