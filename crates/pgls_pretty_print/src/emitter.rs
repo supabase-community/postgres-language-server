@@ -53,9 +53,9 @@ pub(crate) struct EventEmitter {
     trailing_comments: HashMap<i32, Vec<Comment>>,
     /// Comments waiting for the END of the CASE at this source location.
     comments_before_case_end: HashMap<i32, Vec<Comment>>,
-    /// Boolean operands need standalone line comments to start their own line, otherwise a
-    /// comment can join the preceding operand and drift on the next formatting pass.
-    leading_line_comments_require_break: bool,
+    /// Comments after the last token of a statement without a node with a location, waiting for
+    /// the terminator.
+    comments_ending_statement: Vec<Comment>,
     /// Line comments written after a list comma, waiting for the emitter to reach that comma.
     comments_after_separator: Vec<Comment>,
     /// `config.layout` as configured, while `with_layout` overrides it for part of a statement.
@@ -101,9 +101,9 @@ impl EventEmitter {
             leading_comments,
             trailing_comments,
             comments_before_case_end: HashMap::new(),
+            comments_ending_statement: Vec::new(),
             truncated_identifiers: HashMap::new(),
             node_locations: Vec::new(),
-            leading_line_comments_require_break: false,
             comments_after_separator: Vec::new(),
         }
     }
@@ -118,6 +118,33 @@ impl EventEmitter {
             .comments_before_case_end
             .remove(&location)
             .unwrap_or_default();
+        self.emit_trailing_comments(comments);
+    }
+
+    /// Comments after the last token of a statement that has no node with a location.
+    pub(crate) fn set_comments_ending_statement(&mut self, comments: Vec<Comment>) {
+        self.comments_ending_statement = comments;
+    }
+
+    /// Emits and consumes the comments after the last token of the statement that no node took:
+    /// those of a statement without a node with a location, and those following its last node when
+    /// the printer writes that node without its comments, like the value of `set a = a -- why`.
+    /// Call it right after the statement, before its terminator.
+    pub(crate) fn take_comments_ending_statement(&mut self) {
+        let mut comments = std::mem::take(&mut self.comments_ending_statement);
+        if let Some(last) = self.node_locations.last()
+            && let Some(trailing) = self.trailing_comments.get_mut(last)
+        {
+            let (ending, rest): (Vec<_>, Vec<_>) = std::mem::take(trailing)
+                .into_iter()
+                .partition(|comment| comment.ends_statement);
+            if rest.is_empty() {
+                self.trailing_comments.remove(last);
+            } else {
+                *trailing = rest;
+            }
+            comments.extend(ending);
+        }
         self.emit_trailing_comments(comments);
     }
 
@@ -220,7 +247,9 @@ impl EventEmitter {
         for comment in comments {
             let line_comment = comment.line_comment;
             let multiline = comment.text.contains('\n');
-            if line_comment && comment.own_line && self.leading_line_comments_require_break {
+            // A line comment written on a line of its own stays on one. Printed after a token,
+            // it would follow that token on the next pass and attach to the node before it.
+            if line_comment && comment.own_line {
                 self.force_current_line_break();
             }
             self.comment(comment.text, line_comment);
@@ -335,13 +364,8 @@ impl EventEmitter {
                 .values()
                 .map(Vec::len)
                 .sum::<usize>()
+            + self.comments_ending_statement.len()
             + self.comments_after_separator.len()
-    }
-
-    pub(crate) fn with_leading_comment_line_break(&mut self, body: impl FnOnce(&mut EventEmitter)) {
-        let previous = std::mem::replace(&mut self.leading_line_comments_require_break, true);
-        body(self);
-        self.leading_line_comments_require_break = previous;
     }
 
     fn force_current_line_break(&mut self) {

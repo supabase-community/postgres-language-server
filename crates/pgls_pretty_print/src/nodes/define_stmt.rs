@@ -143,15 +143,17 @@ pub(super) fn emit_define_stmt(e: &mut EventEmitter, n: &DefineStmt) {
 }
 
 fn emit_operator_def_elem(e: &mut EventEmitter, def: &DefElem) {
-    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L6529
-    emit_keyword_or_quoted(e, &def.defname, NamePosition::ColLabel);
+    emit_with_comments_at(e, def.location, |e| {
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L6529
+        emit_keyword_or_quoted(e, &def.defname, NamePosition::ColLabel);
 
-    if let Some(ref arg) = def.arg {
-        e.space();
-        e.token(TokenKind::IDENT("=".to_string()));
-        e.space();
-        emit_def_arg(e, arg);
-    }
+        if let Some(ref arg) = def.arg {
+            e.space();
+            e.token(TokenKind::IDENT("=".to_string()));
+            e.space();
+            emit_def_arg(e, arg);
+        }
+    });
 }
 
 fn emit_aggregate_args(e: &mut EventEmitter, args: &[Node]) {
