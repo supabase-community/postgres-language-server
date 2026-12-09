@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use pgls_query::protobuf::{ScanToken, Token};
 
 /// The text of a statement and its tokens, scanned once per formatting pass. Comment attachment
@@ -38,6 +40,27 @@ impl<'a> Source<'a> {
             .and_then(ScanToken::range)
             .map_or(self.sql.len(), |range| usize::from(range.start()));
         Some((last_token_end, terminator_start))
+    }
+
+    /// The start of the `[` that each `]` closes, by the end of the `]`.
+    pub(crate) fn bracket_starts(&self) -> HashMap<usize, usize> {
+        let mut open = Vec::new();
+        let mut starts = HashMap::new();
+        for token in &self.tokens {
+            let Some(range) = token.range() else {
+                continue;
+            };
+            match Token::try_from(token.token) {
+                Ok(Token::Ascii91) => open.push(usize::from(range.start())),
+                Ok(Token::Ascii93) => {
+                    if let Some(start) = open.pop() {
+                        starts.insert(usize::from(range.end()), start);
+                    }
+                }
+                _ => {}
+            }
+        }
+        starts
     }
 
     /// How many string constants of `sql` are empty, like `''`, `E''` or `$$$$`.

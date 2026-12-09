@@ -91,6 +91,7 @@ pub(crate) fn attach_comments(source: &Source<'_>, ast: &NodeEnum) -> AttachedCo
     let sql = source.sql;
     let keyword_after = keywords_after_comments(source, &locations, &case_locations);
     let end = source.statement_end();
+    let bracket_starts = source.bracket_starts();
     let mut group_placements = HashMap::new();
 
     for mut source_comment in comments {
@@ -120,11 +121,27 @@ pub(crate) fn attach_comments(source: &Source<'_>, ast: &NodeEnum) -> AttachedCo
             && !source_comment.comment.own_line
             && line_prefix.trim_end().ends_with(',');
 
+        let next = locations
+            .iter()
+            .find(|location| **location as usize >= source_comment.end)
+            .copied();
+        let previous = locations
+            .iter()
+            .rev()
+            .find(|location| **location as usize <= source_comment.start)
+            .copied();
+        // Brackets that hold no node, like the bounds of `int[]` or an empty `array[]`, end the
+        // node before them. A comment after them belongs to that node, like after any other token
+        // of it, so that it doesn't move past what the parent prints before the next node.
+        let ends_empty_brackets = bracket_starts
+            .get(&(line_start + line_prefix.trim_end().len()))
+            .is_some_and(|start| previous.is_none_or(|location| (location as usize) < *start));
+
         let leads = !source_comment.comment.after_separator
             && (!source_comment.comment.line_comment
                 || line_prefix.trim().is_empty()
                 || ends_with_clause_header(line_prefix)
-                || ends_with_structural_separator(line_prefix));
+                || (ends_with_structural_separator(line_prefix) && !ends_empty_brackets));
 
         let anchor = keyword_after.get(&source_comment.start);
         // A comma only anchors a comment within the line of the item before it.
@@ -142,15 +159,6 @@ pub(crate) fn attach_comments(source: &Source<'_>, ast: &NodeEnum) -> AttachedCo
             continue;
         }
 
-        let next = locations
-            .iter()
-            .find(|location| **location as usize >= source_comment.end)
-            .copied();
-        let previous = locations
-            .iter()
-            .rev()
-            .find(|location| **location as usize <= source_comment.start)
-            .copied();
         // The preferred side first, the other one as a fallback. A comment closing a list or a
         // statement has no node after it, and printing it after the node it already follows in the
         // source keeps it where its author wrote it, where refusing the statement keeps nothing.
