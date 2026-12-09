@@ -35,13 +35,13 @@ check:
   lint/preferIdentity: 1
   lint/preferRobustStmts: 30
   lint/preferTimestamptz: 1
-  lint/requireColumnQualifier: 60
+  lint/requireColumnQualifier: 61
   lint/requireConcurrentIndexCreation: 1
-  lint/requireFunctionSchema: 276
+  lint/requireFunctionSchema: 278
   lint/requireFunctionSearchPath: 136
   lint/requireIdleInTransactionTimeout: 31
   lint/requireOperatorSchema: 141
-  lint/requireRelationSchema: 110
+  lint/requireRelationSchema: 112
   lint/requireStatementTimeout: 31
   lint/requireTableSchema: 30
   lint/requireTypeSchema: 184

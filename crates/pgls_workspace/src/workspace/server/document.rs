@@ -861,9 +861,11 @@ impl Document {
     /// What the walk takes of `stmt`: the statement if it parses, its syntax error, and the
     /// statement again if it is a top-level statement that doesn't parse. A statement of a
     /// PL/pgSQL body has no syntax error of its own, since the body compiled: one that doesn't
-    /// parse, or whose function can't be read, is left out.
+    /// parse, or whose function can't be read, is left out. Constant dynamic SQL, which
+    /// Postgres only parses when it runs, has its own.
     pub(crate) fn walk_input(&self, stmt: DocumentStatement) -> StatementWalkInput {
         let plpgsql = stmt.is_plpgsql();
+        let dynamic = stmt.kind == Some(EmbeddedKind::PlpgsqlDynamicStatement);
         let DocumentStatement {
             id,
             range,
@@ -895,7 +897,7 @@ impl Document {
                     (Some(node.clone()), None)
                 }
             }
-            Err(_) if plpgsql => (None, None),
+            Err(_) if plpgsql && !dynamic => (None, None),
             Err(diag) => (None, Some(diag.clone().span(range))),
         };
         // A template placeholder that can't be read where it is makes the statement a syntax
@@ -1818,6 +1820,103 @@ end $$;";
                 (Statement, "perform 1", "SELECT 1".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn constant_dynamic_sql_of_a_plpgsql_body_is_embedded() {
+        use EmbeddedKind::{PlpgsqlDynamicStatement as Dynamic, PlpgsqlExpression as Expression};
+        let input = "create function f(n int) returns setof int language plpgsql as $$
+declare r record;
+begin
+  execute 'insert into t values ($1); delete from u' using n;
+  for r in execute 'select a from t' loop end loop;
+  return query execute E'select \\'x\\'';
+  execute 'select ' || n;
+end $$;";
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
+        assert_eq!(
+            d.embedded(),
+            [
+                (
+                    Expression,
+                    "'insert into t values ($1); delete from u'",
+                    "SELECT 'insert into t values ($1); delete from u'".to_owned()
+                ),
+                (
+                    Dynamic,
+                    "insert into t values ($1);",
+                    "insert into t values ($1);".to_owned()
+                ),
+                (Dynamic, "delete from u", "delete from u".to_owned()),
+                (Expression, "n", "SELECT n".to_owned()),
+                (
+                    Expression,
+                    "'select a from t'",
+                    "SELECT 'select a from t'".to_owned()
+                ),
+                (Dynamic, "select a from t", "select a from t".to_owned()),
+                (
+                    Expression,
+                    "E'select \\'x\\''",
+                    "SELECT E'select \\'x\\''".to_owned()
+                ),
+                (Dynamic, "select \\'x\\'", "select 'x'".to_owned()),
+                (
+                    Expression,
+                    "'select ' || n",
+                    "SELECT 'select ' || n".to_owned()
+                ),
+            ]
+        );
+        // Its statements are walked, and see none of the function's names.
+        let walked: Vec<_> = d
+            .walk_inputs()
+            .into_iter()
+            .filter_map(|input| input.analysable)
+            .filter(|stmt| stmt.sql.as_deref() == Some("select a from t"))
+            .collect();
+        let [stmt] = walked.as_slice() else {
+            panic!("{walked:?}");
+        };
+        assert!(stmt.is_plpgsql());
+        let function = stmt.function.as_ref().unwrap();
+        assert!(function.params.is_empty());
+        assert!(
+            function
+                .plpgsql
+                .as_ref()
+                .unwrap()
+                .names
+                .variables
+                .is_empty()
+        );
+
+        // In a quoted body, the quotes of the constant are doubled again.
+        let input = "create function f() returns void language plpgsql as 'begin execute ''select ''''a''''''; end';";
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
+        assert_eq!(
+            d.embedded()
+                .into_iter()
+                .filter(|(kind, ..)| *kind == Dynamic)
+                .collect::<Vec<_>>(),
+            [(Dynamic, "select ''''a''''", "select 'a'".to_owned())]
+        );
+    }
+
+    #[test]
+    fn constant_dynamic_sql_has_syntax_errors() {
+        let input = "create function f() returns void language plpgsql as $$
+begin
+  execute 'select from from';
+end $$;";
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
+        let errors: Vec<_> = d
+            .walk_inputs()
+            .into_iter()
+            .filter_map(|input| input.syntax_error)
+            .map(|error| &input[error.location().span.expect("a span")])
+            .collect();
+        assert_eq!(errors, ["select from from"]);
     }
 
     #[test]
