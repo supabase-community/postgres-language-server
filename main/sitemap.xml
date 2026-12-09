@@ -367,6 +367,9 @@
         <loc>https://pg-language-server.com/main/reference/rules/multiple-alter-table/</loc>
       </url>
       <url>
+        <loc>https://pg-language-server.com/main/reference/rules/no-copy-client-in-function/</loc>
+      </url>
+      <url>
         <loc>https://pg-language-server.com/main/reference/rules/no-labeled-expression/</loc>
       </url>
       <url>
@@ -383,6 +386,9 @@
       </url>
       <url>
         <loc>https://pg-language-server.com/main/reference/rules/no-stacked-diagnostics-outside-handler/</loc>
+      </url>
+      <url>
+        <loc>https://pg-language-server.com/main/reference/rules/no-transaction-control-in-function/</loc>
       </url>
       <url>
         <loc>https://pg-language-server.com/main/reference/rules/no-unreachable-code/</loc>

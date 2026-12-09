@@ -1722,6 +1722,17 @@
             }
           ]
         },
+        "noCopyClientInFunction": {
+          "description": "COPY FROM STDIN or COPY TO STDOUT in PL/pgSQL.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "noLabeledExpression": {
           "description": "An expression of a PL/pgSQL function or DO block that ends in a word Postgres reads as a label.",
           "anyOf": [
@@ -1779,6 +1790,17 @@
         },
         "noStackedDiagnosticsOutsideHandler": {
           "description": "GET STACKED DIAGNOSTICS outside an exception handler.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noTransactionControlInFunction": {
+          "description": "Transaction control that PL/pgSQL rejects when it runs.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"

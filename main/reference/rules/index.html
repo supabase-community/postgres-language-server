@@ -1552,6 +1552,11 @@
 <td></td>
 </tr>
 <tr>
+<td><a href=".././rules/no-copy-client-in-function/">noCopyClientInFunction</a> ✅</td>
+<td><code>COPY FROM STDIN</code> or <code>COPY TO STDOUT</code> in PL/pgSQL.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/copy-client</a></td>
+</tr>
+<tr>
 <td><a href=".././rules/no-labeled-expression/">noLabeledExpression</a> ✅</td>
 <td>An expression of a PL/pgSQL function or <code>DO</code> block that ends in a word Postgres reads as a label.</td>
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/expression-label</a></td>
@@ -1575,6 +1580,11 @@
 <td><a href=".././rules/no-stacked-diagnostics-outside-handler/">noStackedDiagnosticsOutsideHandler</a> ✅</td>
 <td><code>GET STACKED DIAGNOSTICS</code> outside an exception handler.</td>
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/getdiag-outside-handler</a></td>
+</tr>
+<tr>
+<td><a href=".././rules/no-transaction-control-in-function/">noTransactionControlInFunction</a> ✅</td>
+<td>Transaction control that PL/pgSQL rejects when it runs.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/commit-in-function</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/commit-in-subtransaction</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/sql-transaction-stmt</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/no-unreachable-code/">noUnreachableCode</a> ✅</td>
