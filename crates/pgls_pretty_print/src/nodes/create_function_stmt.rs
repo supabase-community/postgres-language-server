@@ -59,7 +59,14 @@ pub(super) fn emit_create_function_stmt(e: &mut EventEmitter, n: &CreateFunction
         e.line(LineType::Hard);
         e.token(TokenKind::RETURNS_KW);
         e.space();
-        e.token(TokenKind::TABLE_KW);
+        // The return type is at TABLE: `RETURNS TABLE (...)` stands for a type that isn't printed,
+        // and this is the only place that can emit the comments written next to it.
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8385
+        let location = n
+            .return_type
+            .as_ref()
+            .map_or(-1, |return_type| return_type.location);
+        emit_with_comments_at(e, location, |e| e.token(TokenKind::TABLE_KW));
         e.space();
         e.token(TokenKind::L_PAREN);
         e.indent_start();

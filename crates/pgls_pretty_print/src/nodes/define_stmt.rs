@@ -1,3 +1,4 @@
+use pgls_query::NodeRef;
 use pgls_query::protobuf::{DefElem, DefineStmt, ObjectType};
 
 use super::prelude::*;
@@ -22,6 +23,7 @@ fn emit_collation_definition(e: &mut EventEmitter, definition: &[Node]) {
             if let Some(pgls_query::NodeEnum::DefElem(def_elem)) = &def_node.node
                 && def_elem.defname == "from"
             {
+                emit_comments_before_keyword(e, "from", def_node);
                 e.space();
                 e.token(TokenKind::FROM_KW);
                 e.space();
@@ -41,6 +43,11 @@ fn emit_collation_definition(e: &mut EventEmitter, definition: &[Node]) {
                         }
                     }
                 }
+                // The option is at the name, and this is the only place that can emit the
+                // comments written after it. A comment leading it may have been written after
+                // FROM or before the new collation's name, `CREATE COLLATION -- x\n a FROM b`,
+                // and is left to refuse the statement.
+                e.take_trailing_comments_at(def_elem.location);
             }
         }
     } else {
@@ -75,9 +82,18 @@ pub(super) fn emit_define_stmt(e: &mut EventEmitter, n: &DefineStmt) {
         emit_or_replace(e);
     }
 
+    let kind = n.kind();
+
+    // The object type has no node, so the comments written before it lead the first node of the
+    // statement.
+    if let Some(keyword) = object_type_keywords(kind).and_then(|words| words.split(' ').next())
+        && let Some(location) = crate::comments::first_node_location(NodeRef::DefineStmt(n))
+    {
+        e.take_comments_before_keyword_at(location, &keyword.to_ascii_lowercase());
+    }
+
     e.space();
 
-    let kind = n.kind();
     match object_type_keywords(kind) {
         Some(keywords) => emit_keywords(e, keywords),
         None => e.token(TokenKind::IDENT(format!("{kind:?}"))),

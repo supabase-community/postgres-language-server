@@ -494,7 +494,9 @@ fn emit_extract_field(e: &mut EventEmitter, node: &Node) {
         && let Some(Val::Sval(field)) = &a_const.val
         && !NamePosition::NonReservedWord.needs_quotes(&field.sval)
     {
-        emit_keyword(e, &field.sval);
+        // The field is written as a word rather than through emit_node, so this is the only place
+        // that can emit the comments written next to it.
+        emit_with_comments_at(e, a_const.location, |e| emit_keyword(e, &field.sval));
         return;
     }
 
