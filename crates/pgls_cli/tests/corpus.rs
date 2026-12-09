@@ -559,6 +559,7 @@ impl fmt::Display for Summary {
         )?;
         Summary::write_listed(
             f,
+            "",
             "plpgsql failed",
             &self.oracles.plpgsql_failed,
             FINDINGS_LISTED_MAX,
