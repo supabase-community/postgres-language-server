@@ -122,20 +122,24 @@ fn emit_multi_assign_clause(
     // Source expressions - wrap in group for compact formatting
     if expand_tuple {
         if let Some(row_expr) = maybe_row_expr {
-            e.group_start();
-            e.token(TokenKind::L_PAREN);
-            e.line(LineType::Soft);
-            e.indent_start();
-            for (idx, expr) in row_expr.args.iter().enumerate() {
-                if idx > 0 {
-                    emit_list_comma(e, Some(expr), ListSeparatorSpacing::SoftOrSpace);
+            // The row is printed without emit_node, so this is the only place that can emit the
+            // comments written next to it.
+            emit_with_comments_at(e, row_expr.location, |e| {
+                e.group_start();
+                e.token(TokenKind::L_PAREN);
+                e.line(LineType::Soft);
+                e.indent_start();
+                for (idx, expr) in row_expr.args.iter().enumerate() {
+                    if idx > 0 {
+                        emit_list_comma(e, Some(expr), ListSeparatorSpacing::SoftOrSpace);
+                    }
+                    emit_node(e, expr);
                 }
-                emit_node(e, expr);
-            }
-            e.indent_end();
-            e.line(LineType::Soft);
-            e.token(TokenKind::R_PAREN);
-            e.group_end();
+                e.indent_end();
+                e.line(LineType::Soft);
+                e.token(TokenKind::R_PAREN);
+                e.group_end();
+            });
         }
     } else {
         emit_node(e, source_node);

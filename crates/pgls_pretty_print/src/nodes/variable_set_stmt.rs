@@ -278,40 +278,7 @@ fn emit_transaction_option_tokens(e: &mut EventEmitter, def: &pgls_query::protob
     match def.defname.as_str() {
         "transaction_isolation" => {
             e.token(TokenKind::ISOLATION_KW);
-            e.space();
-            e.token(TokenKind::LEVEL_KW);
-            e.space();
-            // Value is the isolation level name
-            if let Some(ref arg) = def.arg
-                && let Some(NodeEnum::AConst(a_const)) = &arg.node
-                && let Some(pgls_query::protobuf::a_const::Val::Sval(s)) = &a_const.val
-            {
-                // Emit the isolation level as uppercase keywords
-                let level = s.sval.to_uppercase();
-                match level.as_str() {
-                    "SERIALIZABLE" => {
-                        e.token(TokenKind::SERIALIZABLE_KW);
-                    }
-                    "REPEATABLE READ" => {
-                        e.token(TokenKind::REPEATABLE_KW);
-                        e.space();
-                        e.token(TokenKind::READ_KW);
-                    }
-                    "READ COMMITTED" => {
-                        e.token(TokenKind::READ_KW);
-                        e.space();
-                        e.token(TokenKind::COMMITTED_KW);
-                    }
-                    "READ UNCOMMITTED" => {
-                        e.token(TokenKind::READ_KW);
-                        e.space();
-                        e.token(TokenKind::UNCOMMITTED_KW);
-                    }
-                    _ => {
-                        e.token(TokenKind::IDENT(level));
-                    }
-                }
-            }
+            super::transaction_stmt::emit_isolation_level(e, def);
         }
         "transaction_read_only" => {
             // arg is boolean: true = READ ONLY, false = READ WRITE
