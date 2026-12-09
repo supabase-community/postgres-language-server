@@ -307,7 +307,9 @@ use alter_seq_stmt::emit_alter_seq_stmt;
 use alter_stats_stmt::emit_alter_stats_stmt;
 use alter_subscription_stmt::emit_alter_subscription_stmt;
 use alter_system_stmt::emit_alter_system_stmt;
-use alter_table_cmd::{emit_alter_table_cmd, emit_alter_table_cmd_of};
+use alter_table_cmd::{
+    emit_alter_table_cmd, emit_alter_table_cmd_of, emit_comments_before_alter_table_cmd,
+};
 use alter_table_move_all_stmt::emit_alter_table_move_all_stmt;
 use alter_table_space_options_stmt::emit_alter_table_space_options_stmt;
 use alter_table_stmt::emit_alter_table_stmt;
@@ -555,13 +557,35 @@ use utils::comments::emit_node_with;
 /// separate their children with `;`: `BEGIN ATOMIC` bodies and rules with several actions.
 ///
 /// The terminator goes in a group around the statement, so that `isolate_semicolon` puts it on
-/// its own line exactly when the statement breaks. A top-level statement without one, see
-/// [`crate::Terminator::Omitted`], is emitted with [`emit_node_enum`].
+/// its own line exactly when the statement breaks. A top-level statement is emitted with
+/// [`emit_top_level_statement`].
 pub(crate) fn emit_statement(e: &mut EventEmitter, stmt: &NodeEnum) {
     e.group_start();
     emit_node_enum(e, stmt);
     e.token(crate::TokenKind::SEMICOLON);
     e.group_end();
+}
+
+/// Emits a top-level statement like [`emit_statement`], with the comments after its last token
+/// that no node took right before its terminator, or at its end when the terminator is omitted.
+pub(crate) fn emit_top_level_statement(
+    e: &mut EventEmitter,
+    stmt: &NodeEnum,
+    terminator: crate::Terminator,
+) {
+    match terminator {
+        crate::Terminator::Semicolon => {
+            e.group_start();
+            emit_node_enum(e, stmt);
+            e.take_comments_ending_statement();
+            e.token(crate::TokenKind::SEMICOLON);
+            e.group_end();
+        }
+        crate::Terminator::Omitted => {
+            emit_node_enum(e, stmt);
+            e.take_comments_ending_statement();
+        }
+    }
 }
 
 pub(crate) fn emit_node(e: &mut EventEmitter, node: &Node) {
