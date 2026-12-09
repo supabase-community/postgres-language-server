@@ -447,6 +447,7 @@ end $$;";
             syntax_diagnostics: Vec::new(),
             disabled_rules: disabled.to_vec(),
             skipped_sections: Vec::new(),
+            with_catalog: true,
         };
         let database = SDiagnostic::new(LinterDiagnostic::new(category, Some(span), "database"));
         analysis.reports_database_diagnostic(&doc, &database)
