@@ -764,6 +764,60 @@ fn the_connection_check_says_when_a_backed_off_database_is_tried_again() {
     }
 }
 
+/// A pull says when it couldn't use the database of its settings, so that the language server
+/// checks the document again once the database is back. Without a database, it doesn't.
+#[test]
+fn a_pull_says_that_it_ran_without_the_database() {
+    // A port that refuses connections.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let pull = |db: PartialDatabaseConfiguration| {
+        let mut conf = PartialConfiguration::init();
+        conf.merge_with(PartialConfiguration {
+            db: Some(db),
+            ..Default::default()
+        });
+        let (workspace, project_key) =
+            get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+        let path = PgLSPath::new("test.sql");
+        workspace
+            .open_file(OpenFileParams {
+                project_key,
+                path: path.clone(),
+                content: "select 1;".into(),
+                version: 1,
+            })
+            .expect("Unable to open test file");
+        workspace
+            .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+                project_key,
+                path,
+                categories: RuleCategories::all(),
+                max_diagnostics: 100,
+                only: vec![],
+                skip: vec![],
+                database_checks: DatabaseChecks::Run,
+            })
+            .expect("Unable to pull diagnostics")
+    };
+    let unreachable = pull(PartialDatabaseConfiguration {
+        connection_string: Some(format!(
+            "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
+        )),
+        conn_timeout_secs: Some(1),
+        ..Default::default()
+    });
+    assert!(unreachable.without_database);
+    let disabled = pull(PartialDatabaseConfiguration {
+        disable_connection: Some(true),
+        ..Default::default()
+    });
+    assert!(!disabled.without_database);
+}
+
 /// A connection that fails while the database checks run, after its catalog loaded, is backed
 /// off like one that fails while the catalog loads.
 #[test]
@@ -1108,6 +1162,27 @@ async fn format_restores_psql_string_variables_and_defined_tests() {
     assert_eq!(
         result.formatted,
         "copy t from :'fname';\nload :'lib';\ncreate function f()\nreturns int\nlanguage c\nas :'regresslib', 'f';\nset x.y = :'v';\nselect * from :\"s\".t where :{?flag};\nselect :'a'\n' - next';\n"
+    );
+}
+
+/// psql writes `:"status"` as a quoted identifier, which stands in for it, so a name of the same
+/// statement, like the column `status`, doesn't collide with it. Found in sqlfluff's
+/// `psql_variable_bare.sql` by the corpus.
+#[test]
+fn format_restores_a_psql_identifier_variable_named_like_a_column() {
+    assert_eq!(
+        format_content("SELECT count(*) FROM foo WHERE status = :\"status\";\n"),
+        "select count(*) from foo where status = :\"status\";\n"
+    );
+}
+
+/// The printer dollar-quotes the body of a DO statement, also the string that stands in for psql's
+/// `:'dobody'`. Found in libpg_query's `plpgsql_copy.sql` by the corpus.
+#[test]
+fn format_restores_a_psql_string_variable_that_the_printer_dollar_quotes() {
+    assert_eq!(
+        format_content("DO LANGUAGE plpgsql :'dobody';\n"),
+        "do language plpgsql :'dobody';\n"
     );
 }
 

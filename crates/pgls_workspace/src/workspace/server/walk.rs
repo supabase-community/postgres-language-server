@@ -81,6 +81,15 @@ impl WorkspaceServer {
 
     /// The indexed database snapshot, built once per snapshot.
     pub(super) fn catalog_base(&self, snapshot: &Arc<Snapshot>) -> Arc<CatalogBase> {
+        #[cfg(all(feature = "db", feature = "testing"))]
+        if let Some(base) = self
+            .database
+            .simulated
+            .as_ref()
+            .and_then(|simulated| simulated.catalog_base(snapshot))
+        {
+            return base;
+        }
         let mut cached = self.catalog_base.lock();
         if let Some(base) = cached.as_ref().filter(|base| base.is_built_from(snapshot)) {
             return Arc::clone(base);

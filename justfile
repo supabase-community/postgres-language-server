@@ -100,19 +100,20 @@ test-doc:
 corpus:
 	cargo test -p pgls_cli --release --test corpus -- --ignored
 
-# Fuzzes a target of fuzz/ (splitter_vs_parser, formatter_roundtrip, lexer_vs_scan, lsp_messages, lsp_sessions, plpgsql_parse) for the given seconds, with debug assertions, e.g. just fuzz splitter_vs_parser 600.
+# Fuzzes a target of fuzz/ (splitter_vs_parser, formatter_roundtrip, lexer_vs_scan, lsp_messages, lsp_sessions, lsp_steps, plpgsql_parse) for the given seconds, with debug assertions, e.g. just fuzz splitter_vs_parser 600.
 # With CC=$PWD/fuzz/asan-cc RUSTFLAGS="-Clinker=clang -Clink-arg=-fsanitize=address", libpg_query and the tree-sitter grammar run under AddressSanitizer.
 # Seeded from the regression SQL and the corpus test's sources if fetched (target/tmp/corpus), with a dictionary of Postgres' keywords and the target's tokens if the seeds generator writes one (fuzz/seeds/<target>.dict); extra arguments go to libFuzzer. A crash is saved in fuzz/artifacts/<target>/ and reruns with
 # cargo fuzz run --fuzz-dir fuzz -s none -a <target> <file>. The target is the host's: a prebuilt cargo-fuzz builds for its own (musl) otherwise.
 # lsp_sessions reads an editor session from its input, not SQL, and runs a few sessions a second, so it starts from its own corpus and new random sessions (fuzz/seeds/lsp_sessions), with inputs of any length.
 # Its coverage is the edges only: how often the server's threads run a piece of code depends on the timing, so the hit counts would keep adding inputs to its corpus.
 # lsp_messages runs a few hundred inputs a second, so it starts from a sample of the SQL seeds (fuzz/seeds/lsp_messages): all of them took its whole nightly time to replay.
+# lsp_steps reads the choices of the seeded simulation's walk from its input, one or two bytes each, so it also starts from random inputs (fuzz/seeds/lsp_steps). Its walk ends after 256 choices, about 700 bytes, so its inputs are at most 1024 bytes.
 # plpgsql_parse reads a PL/pgSQL function body, so it starts from the bodies of the regression SQL and of libpg_query's PL/pgSQL tests (fuzz/seeds/plpgsql_parse).
 fuzz target seconds="300" *args:
 	cp Cargo.lock fuzz/Cargo.lock
 	env -u CC -u RUSTFLAGS cargo run --manifest-path fuzz/Cargo.toml --example seeds -- target/tmp/corpus
 	mkdir -p fuzz/corpus/{{target}}
-	cargo fuzz run --fuzz-dir fuzz -s none -a --target "$(rustc -vV | sed -n 's/^host: //p')" {{target}} fuzz/corpus/{{target}} {{ if target == "lsp_sessions" { "fuzz/seeds/lsp_sessions -- -len_control=0 -use_counters=0" } else if target == "lsp_messages" { "fuzz/seeds/lsp_messages --" } else if target == "plpgsql_parse" { "fuzz/seeds/plpgsql_parse --" } else { "fuzz/seeds/inputs crates/pgls_statement_splitter/tests/data --" } }} $(test -f fuzz/seeds/{{target}}.dict && echo -dict=fuzz/seeds/{{target}}.dict) -max_len=4096 -timeout=30 -max_total_time={{seconds}} {{args}}
+	cargo fuzz run --fuzz-dir fuzz -s none -a --target "$(rustc -vV | sed -n 's/^host: //p')" {{target}} fuzz/corpus/{{target}} {{ if target == "lsp_sessions" { "fuzz/seeds/lsp_sessions -- -len_control=0 -use_counters=0" } else if target == "lsp_steps" { "fuzz/seeds/lsp_steps --" } else if target == "lsp_messages" { "fuzz/seeds/lsp_messages --" } else if target == "plpgsql_parse" { "fuzz/seeds/plpgsql_parse --" } else { "fuzz/seeds/inputs crates/pgls_statement_splitter/tests/data --" } }} $(test -f fuzz/seeds/{{target}}.dict && echo -dict=fuzz/seeds/{{target}}.dict) -max_len={{ if target == "lsp_steps" { "1024" } else { "4096" } }} -timeout=30 -max_total_time={{seconds}} {{args}}
 
 # Alias for `cargo clippy`, it runs clippy on the whole codebase
 lint:
