@@ -35,22 +35,11 @@ pub fn parse(statement: &str) -> Result<ParseResult> {
             .to_string_lossy()
             .to_string();
         protobuf::ParseResult::decode(data)
-            .map_err(decode_error)
+            .map_err(Error::from)
             .map(|result| ParseResult::new(result, stderr))
     };
     unsafe { pg_query_free_protobuf_parse_result(result) };
     parse_result
-}
-
-/// prost reports a tree deeper than its recursion limit of 100 messages like a malformed message,
-/// "failed to decode Protobuf message: ...: recursion limit reached". prost has no other way to
-/// tell, so this looks at the message.
-fn decode_error(err: prost::DecodeError) -> Error {
-    if err.to_string().ends_with("recursion limit reached") {
-        Error::TooDeep
-    } else {
-        Error::Decode(err)
-    }
 }
 
 /// The result of parsing a SQL query
