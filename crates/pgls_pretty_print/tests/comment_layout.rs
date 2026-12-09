@@ -880,3 +880,30 @@ fn a_comment_after_the_last_token_stays_before_the_terminator() {
         assert_eq!(format_idempotently(sql, &FormatConfig::default()), expected);
     }
 }
+
+/// CREATE PUBLICATION wrote its objects without their comments, so a comment next to a table or a
+/// schema of the publication was left over and the statement was refused. Found by the sweep over
+/// the grammar positions with a comment at each token boundary.
+#[test]
+fn comments_between_publication_objects_stay_with_their_object() {
+    for (sql, expected) in [
+        (
+            "create publication p for table a, -- the second\nb",
+            &["a", ",", "-- the second", "table", "b"][..],
+        ),
+        (
+            "create publication p for table a,\n-- the schema\ntables in schema s",
+            &["a", ",", "-- the schema", "tables"],
+        ),
+        (
+            "create publication p for tables in schema s /* first */, t",
+            &["s", "/* first */", ","],
+        ),
+        (
+            "create publication p for table -- the table\na",
+            &["a", "-- the table"],
+        ),
+    ] {
+        assert_comment_tokens(sql, expected);
+    }
+}
