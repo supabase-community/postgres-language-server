@@ -13,15 +13,16 @@
 use std::sync::Arc;
 
 use pgls_query::protobuf::{
-    CreateFunctionStmt, KeywordKind, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlPromiseType,
-    PLpgSqlResolveOption, PLpgSqlStmt, PLpgSqlTrigtype, PLpgSqlTypeType, PLpgSqlVar, ScanToken,
-    Token, p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
+    CreateFunctionStmt, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlPromiseType, PLpgSqlResolveOption,
+    PLpgSqlStmt, PLpgSqlTrigtype, PLpgSqlTypeType, PLpgSqlVar, p_lpg_sql_datum::Node as Datum,
+    p_lpg_sql_stmt::Node as Stmt,
 };
 use pgls_query::{CASE_VARIABLE_PREFIX, Identifier, NodeEnum, QualifiedName};
 use pgls_query_ext::{
     function_body::EmbeddedStatement,
     plpgsql_body::{PlpgsqlBody, VariableLocation},
 };
+use pgls_statement_splitter::plpgsql::{PlpgsqlDeclarationKind, PlpgsqlPieceKind, PlpgsqlSplit};
 use pgls_text_size::TextRange;
 use rustc_hash::FxHashMap;
 
@@ -151,7 +152,7 @@ pub struct PlpgsqlNames {
     /// exception section, and of the arguments of cursors. Each block's parent comes before it.
     blocks: Vec<Block>,
     /// The names that `ALIAS FOR` declarations give to variables, which libpg_query's tree
-    /// doesn't keep. `None` if the body couldn't be scanned, so that any name may be one.
+    /// doesn't keep. `None` without the body's text, so that any name may be one.
     aliases: Option<Vec<String>>,
     /// What the body's `#variable_conflict` option sets, if it has one. Otherwise the
     /// `plpgsql.variable_conflict` setting applies.
@@ -303,14 +304,26 @@ impl FunctionContext {
     /// `locations` are where the datums of `function` are declared in `stmt`'s text, by `dno`,
     /// see [`PlpgsqlBody::locate`]; empty if they weren't located.
     ///
-    /// Cost: one walk over the statements, and a scan of the body for `ALIAS FOR` and
-    /// `#variable_conflict`; the contexts share the names, so each costs a copy of the
-    /// parameters.
+    /// Cost: one walk over the statements, and a split of the body for `ALIAS FOR` and
+    /// `#variable_conflict` ([`PlpgsqlSplit`]); the contexts share the names, so each costs a copy
+    /// of the parameters.
     ///
     /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L262
     pub fn plpgsql<'f>(
         stmt: &NodeEnum,
         function: &'f PLpgSqlFunction,
+        locations: &[VariableLocation<'_>],
+    ) -> Option<Vec<(&'f PLpgSqlExpr, FunctionContext)>> {
+        let body = stmt.string_body();
+        let split = body.map(PlpgsqlSplit::new);
+        Self::plpgsql_with(stmt, function, split.as_ref().zip(body), locations)
+    }
+
+    /// [`Self::plpgsql`], with the split of the body and the body.
+    fn plpgsql_with<'f>(
+        stmt: &NodeEnum,
+        function: &'f PLpgSqlFunction,
+        body: Option<(&PlpgsqlSplit, &str)>,
         locations: &[VariableLocation<'_>],
     ) -> Option<Vec<(&'f PLpgSqlExpr, FunctionContext)>> {
         let (function_name, params) = match stmt {
@@ -328,13 +341,8 @@ impl FunctionContext {
             NodeEnum::DoStmt(_) => (DO_BLOCK_LABEL.to_owned(), Vec::new()),
             _ => return None,
         };
-        let (names, scopes) = PlpgsqlNamesBuilder::build(
-            function,
-            &function_name,
-            params.len(),
-            stmt.string_body(),
-            locations,
-        );
+        let (names, scopes) =
+            PlpgsqlNamesBuilder::build(function, &function_name, params.len(), body, locations);
         let names = Arc::new(names);
         Some(
             scopes
@@ -361,7 +369,7 @@ impl FunctionContext {
     /// statements are `SELECT`s of their value, see [`EmbeddedStatement::into_select`]. The
     /// context is `None` where [`Self::plpgsql`] can't read the function.
     ///
-    /// Cost: O(body) to locate the expressions, and [`Self::plpgsql`].
+    /// Cost: O(body) to locate the expressions, and [`Self::plpgsql`] on the same split.
     pub fn plpgsql_statements(
         stmt: &NodeEnum,
         sql: &str,
@@ -371,12 +379,16 @@ impl FunctionContext {
             return Vec::new();
         };
         let locations = body.locate(function);
-        let mut contexts: FxHashMap<*const PLpgSqlExpr, FunctionContext> =
-            Self::plpgsql(stmt, function, &locations.variables)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(expr, context)| (std::ptr::from_ref(expr), context))
-                .collect();
+        let mut contexts: FxHashMap<*const PLpgSqlExpr, FunctionContext> = Self::plpgsql_with(
+            stmt,
+            function,
+            Some((body.split(), body.value())),
+            &locations.variables,
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(expr, context)| (std::ptr::from_ref(expr), context))
+        .collect();
         locations
             .into_embedded()
             .into_iter()
@@ -406,13 +418,13 @@ type ExprScope<'f> = (&'f PLpgSqlExpr, usize, usize);
 
 impl<'f> PlpgsqlNamesBuilder<'f> {
     /// `label` is the label of the function's own names, its name. `params` is the number of
-    /// parameters, which are the first datums. `locations` are where the datums are declared,
-    /// by `dno`.
+    /// parameters, which are the first datums. `body` is the split of the body and its text.
+    /// `locations` are where the datums are declared, by `dno`.
     fn build(
         function: &'f PLpgSqlFunction,
         label: &str,
         params: usize,
-        body: Option<&str>,
+        body: Option<(&PlpgsqlSplit, &str)>,
         locations: &[VariableLocation<'_>],
     ) -> (PlpgsqlNames, Vec<ExprScope<'f>>) {
         let mut variables = Vec::new();
@@ -453,15 +465,10 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
             block_of_dno: vec![None; function.datums.len()],
         };
         let scopes = builder.walk(label);
-        // The tokens of the body, for what libpg_query's tree doesn't keep. `None` if it doesn't
-        // scan.
-        let scanned = body.and_then(|body| Some((body, pgls_query::scan(body).ok()?.tokens)));
         let names = PlpgsqlNames {
             variables: builder.variables,
             blocks: builder.blocks,
-            aliases: scanned
-                .as_ref()
-                .map(|(body, tokens)| Self::aliases(body, tokens)),
+            aliases: body.map(|(split, body)| Self::aliases(split, body)),
             dml_trigger: function.fn_is_trigger() == PLpgSqlTrigtype::PlpgsqlDmlTrigger,
             variable_conflict: match function.resolve_option() {
                 PLpgSqlResolveOption::PlpgsqlResolveVariable => Some(VariableConflict::UseVariable),
@@ -469,9 +476,8 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
                 // libpg_query compiles with the setting's default, `error`, so only the body
                 // tells whether the option sets it.
                 PLpgSqlResolveOption::PlpgsqlResolveError
-                | PLpgSqlResolveOption::PlpgsqlResolveOptionUndefined => scanned
-                    .as_ref()
-                    .is_some_and(|(body, tokens)| Self::sets_variable_conflict(body, tokens))
+                | PLpgSqlResolveOption::PlpgsqlResolveOptionUndefined => body
+                    .is_some_and(|(split, body)| Self::sets_variable_conflict(split, body))
                     .then_some(VariableConflict::Error),
             },
         };
@@ -729,50 +735,43 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
         stack.extend(body.rev().map(|stmt| (stmt, body_block)));
     }
 
-    /// The names that `name ALIAS FOR ...` declarations in `body` declare. PL/pgSQL reads its
-    /// body with Postgres' scanner, so the declarations are these three tokens in a row
-    /// ([`decl_aliasitem`]).
+    /// The names that the `name ALIAS FOR ...` declarations of `split`, the split of `body`,
+    /// declare ([`decl_aliasitem`]).
     ///
     /// [`decl_aliasitem`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L618
-    fn aliases(body: &str, tokens: &[ScanToken]) -> Vec<String> {
-        tokens
-            .windows(3)
-            .filter_map(|window| match window {
-                // `ALIAS` is a keyword of PL/pgSQL, not of SQL.
-                [name, alias, for_]
-                    if alias.token() == Token::Ident
-                        && alias
-                            .text(body)
-                            .is_some_and(|text| text.eq_ignore_ascii_case("alias"))
-                        && for_.token() == Token::For
-                        && (name.token() == Token::Ident
-                            || name.keyword_kind() != KeywordKind::NoKeyword) =>
-                {
-                    Some(Identifier::new(name.text(body)?).name())
-                }
-                _ => None,
+    fn aliases(split: &PlpgsqlSplit, body: &str) -> Vec<String> {
+        split
+            .declarations
+            .iter()
+            .filter(|declaration| declaration.kind == PlpgsqlDeclarationKind::Alias)
+            .filter_map(|declaration| {
+                let name = body.get(std::ops::Range::<usize>::from(declaration.name))?;
+                Some(Identifier::new(name).name())
             })
             .collect()
     }
 
-    /// Whether `body` has a `#variable_conflict` option. The options come before the body's
-    /// block, each `#`, its name and one value ([`comp_options`]).
+    /// Whether the body `body`, split into `split`, has a `#variable_conflict` option: an option
+    /// piece whose first word is its name ([`comp_options`]). The options come before the
+    /// body's block.
     ///
     /// [`comp_options`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L374
-    fn sets_variable_conflict(body: &str, tokens: &[ScanToken]) -> bool {
-        let mut tokens = tokens
+    fn sets_variable_conflict(split: &PlpgsqlSplit, body: &str) -> bool {
+        split
+            .pieces
             .iter()
-            .filter(|token| !matches!(token.token(), Token::SqlComment | Token::CComment));
-        while let Some(hash) = tokens.next() {
-            if hash.token() != Token::Op || hash.text(body) != Some("#") {
-                return false;
-            }
-            let name = tokens.next().and_then(|name| name.text(body));
-            if name.is_some_and(|name| name.eq_ignore_ascii_case("variable_conflict")) {
-                return true;
-            }
-            tokens.next();
-        }
-        false
+            .take_while(|piece| piece.kind == PlpgsqlPieceKind::Option)
+            .any(|piece| {
+                let tokens = split
+                    .tokens
+                    .get(split.token_index(piece.range.start())..)
+                    .unwrap_or_default();
+                tokens
+                    .iter()
+                    .take_while(|token| token.range.end() <= piece.range.end())
+                    .find(|token| token.is_word())
+                    .and_then(|token| body.get(std::ops::Range::<usize>::from(token.range)))
+                    .is_some_and(|name| name.eq_ignore_ascii_case("variable_conflict"))
+            })
     }
 }
