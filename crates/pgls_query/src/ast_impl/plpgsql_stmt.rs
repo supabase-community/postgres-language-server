@@ -145,6 +145,22 @@ impl PLpgSqlStmt {
         }
     }
 
+    /// The SQL statement that this statement runs, if the body has its text: the statement of a
+    /// SQL statement, the `SELECT` of `PERFORM`, the query of `FOR ... IN`, `RETURN QUERY` and
+    /// `OPEN ... FOR`, and the `CALL` or `DO` of `CALL` and `DO`. Not the statements of
+    /// [`Self::dynamic_query`], which are only known when they run.
+    pub fn query(&self) -> Option<&PLpgSqlExpr> {
+        match self.node.as_ref()? {
+            Node::StmtExecsql(stmt) => stmt.sqlstmt.as_ref(),
+            Node::StmtPerform(stmt) => stmt.expr.as_ref(),
+            Node::StmtFors(stmt) => stmt.query.as_ref(),
+            Node::StmtReturnQuery(stmt) => stmt.query.as_ref(),
+            Node::StmtOpen(stmt) => stmt.query.as_ref(),
+            Node::StmtCall(stmt) => stmt.expr.as_ref(),
+            _ => None,
+        }
+    }
+
     /// The arguments of the cursor that an `OPEN` or `FOR` over a bound cursor passes, like
     /// `1, 'a'` of `OPEN c(1, 'a')`. PL/pgSQL writes them as the select list of an expression,
     /// with a label for each named argument ([`read_cursor_args`]), and runs it as a query.
