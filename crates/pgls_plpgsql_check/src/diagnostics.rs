@@ -3,76 +3,10 @@ use std::io;
 use pgls_console::markup;
 use pgls_diagnostics::{Advices, Diagnostic, LogCategory, MessageAndDescription, Severity, Visit};
 use pgls_line_index::offset_of_char_position;
-use pgls_text_size::TextRange;
+use pgls_query_ext::plpgsql_body::PlpgsqlBody;
+use pgls_text_size::{TextRange, TextSize};
 
-use crate::{FunctionBody, PlPgSqlCheckIssue, PlPgSqlCheckResult, Query};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ByteOffset(usize);
-
-impl ByteOffset {
-    fn get(self) -> usize {
-        self.0
-    }
-}
-
-/// Find the first occurrence of target text that is not within string literals.
-///
-/// Returned offsets are byte offsets into `text`, because `TextRange` uses UTF-8
-/// byte offsets internally. Iterate with `char_indices` so every slice starts on
-/// a valid UTF-8 character boundary.
-fn find_text_outside_strings(text: &str, target: &str) -> Option<ByteOffset> {
-    let mut in_string = false;
-    let mut quote_char = '\0';
-    let bytes = text.as_bytes();
-    let mut chars = text.char_indices().peekable();
-
-    while let Some((i, ch)) = chars.next() {
-        if !in_string {
-            // Check if we're starting a string literal
-            if ch == '\'' || ch == '"' {
-                in_string = true;
-                quote_char = ch;
-            } else if let Some(candidate) = text[i..].get(..target.len()) {
-                // Check if we found our target at this position. The query text
-                // emitted by plpgsql_check is SQL, so ASCII-insensitive matching
-                // is sufficient and avoids lowercasing into a string with
-                // potentially different byte offsets.
-                if candidate == target || candidate.eq_ignore_ascii_case(target) {
-                    // Check if this is a complete word (not part of another identifier)
-                    let is_word_boundary =
-                        |byte: &u8| !byte.is_ascii_alphanumeric() && *byte != b'_';
-                    let is_word_start = i
-                        .checked_sub(1)
-                        .and_then(|before| bytes.get(before))
-                        .is_none_or(is_word_boundary);
-                    let is_word_end = bytes.get(i + target.len()).is_none_or(is_word_boundary);
-
-                    if is_word_start && is_word_end {
-                        return Some(ByteOffset(i));
-                    }
-                }
-            }
-        } else {
-            // We're inside a string literal
-            if ch == quote_char {
-                // Check if it's escaped (look for double quotes/apostrophes)
-                if let Some((_, next_ch)) = chars.peek()
-                    && *next_ch == quote_char
-                {
-                    // Skip the escaped quote
-                    chars.next();
-                } else {
-                    // End of string literal
-                    in_string = false;
-                    quote_char = '\0';
-                }
-            }
-        }
-    }
-
-    None
-}
+use crate::{PlPgSqlCheckIssue, PlPgSqlCheckResult, Query};
 
 /// A specialized diagnostic for plpgsql_check.
 #[derive(Clone, Debug, Diagnostic)]
@@ -157,7 +91,7 @@ impl PlPgSqlCheckResult {
     /// statement. `relation` is the table that a trigger function was checked for.
     pub(crate) fn diagnostics(
         &self,
-        body: &FunctionBody<'_>,
+        body: &PlpgsqlBody<'_>,
         relation: Option<String>,
     ) -> Vec<PlPgSqlCheckDiagnostic> {
         self.issues
@@ -173,7 +107,7 @@ impl PlPgSqlCheckResult {
                 PlPgSqlCheckDiagnostic {
                     message: message_with_detail_and_hint(issue),
                     severity,
-                    span: resolve_span(issue, body.value).map(|span| body.to_statement(span)),
+                    span: issue.span(body),
                     advices: PlPgSqlCheckAdvices {
                         code: issue.sql_state.clone(),
                         detail: issue.detail.clone(),
@@ -186,156 +120,86 @@ impl PlPgSqlCheckResult {
     }
 }
 
-/// The range of the issue in `fn_body`, the value of the function's body.
-fn resolve_span(issue: &PlPgSqlCheckIssue, fn_body: &str) -> Option<TextRange> {
-    let stmt = match issue.statement.as_ref() {
-        Some(s) => s,
-        None => {
+impl PlPgSqlCheckIssue {
+    /// The range of the issue in the statement that holds `body`.
+    fn span(&self, body: &PlpgsqlBody<'_>) -> Option<TextRange> {
+        let Some(stmt) = &self.statement else {
             // Errors that prevent compiling the function, e.g. syntax errors, have no statement.
             // Their query is the function body, and the position points at the offending token.
-            if let Some(range) = issue
+            if let Some(range) = self
                 .query
                 .as_ref()
-                .and_then(|q| query_token_range(q, fn_body, 0))
-                .filter(|range| !range.is_empty())
+                .filter(|query| query.text == body.value())
+                .and_then(|query| {
+                    let offset = offset_of_char_position(body.value(), query.position()?)?;
+                    body.token_at(body.to_statement(TextRange::empty(offset)).start())
+                })
             {
                 return Some(range);
             }
+            let value = body.value();
+            let start = value.len() - value.trim_ascii_start().len();
+            let end = value.trim_ascii_end().len().max(start);
+            return Some(body.to_statement(TextRange::new(
+                TextSize::try_from(start).ok()?,
+                TextSize::try_from(end).ok()?,
+            )));
+        };
 
-            let leading_whitespace = fn_body.len() - fn_body.trim_ascii_start().len();
-            let trailing_whitespace = fn_body.len() - fn_body.trim_ascii_end().len();
-
-            return Some(TextRange::new(
-                leading_whitespace.try_into().ok()?,
-                (fn_body.len() - trailing_whitespace).try_into().ok()?,
-            ));
-        }
-    };
-
-    // The line number and the text come from the database. If they don't fit the body we have,
-    // there is no span.
-    let line_index = stmt.line_number.parse::<usize>().ok()?.checked_sub(1)?;
-    let text = &stmt.text;
-
-    // calculate the offset to the target line, keeping `\r\n` line endings. `\n` only: plpgsql
-    // counts the lines of a function body at `\n`.
-    let line_offset: usize = fn_body
-        .split_inclusive('\n')
-        .take(line_index)
-        .map(str::len)
-        .sum();
-
-    // find the position within the target line
-    let line = fn_body.lines().nth(line_index)?;
-    let start = find_ascii_case_insensitive(line, text).unwrap_or_else(|| {
-        line.char_indices()
-            .find_map(|(i, c)| if !c.is_whitespace() { Some(i) } else { None })
-            .unwrap_or(0)
-    });
-
-    let stmt_offset = line_offset + start;
-
-    if let Some(q) = &issue.query {
-        return query_token_range(q, fn_body, stmt_offset);
-    }
-
-    // if no query is present, the end range covers
-    // - if text is "IF" or "ELSIF", then until the next "THEN"
-    // - TODO: check "LOOP", "CASE", "WHILE", "EXPECTION" and others
-    // - else: until the next semicolon or end of line
-
-    if text.to_uppercase() == "IF" || text.to_uppercase() == "ELSIF" {
-        // Find the position of the next "THEN" after the statement
-        let remaining = fn_body.get(stmt_offset..)?;
-        if let Some(then_pos) = find_ascii_case_insensitive(remaining, "THEN") {
-            let end = then_pos + "THEN".len();
-            return Some(TextRange::new(
-                stmt_offset.try_into().ok()?,
-                (stmt_offset + end).try_into().ok()?,
-            ));
-        }
-    }
-
-    // if no specific end is found, use the next semicolon or the end of the line
-    let remaining = fn_body.get(stmt_offset..)?;
-    let end = remaining
-        .char_indices()
-        .find(|(_, c)| matches!(c, ';' | '\n' | '\r'))
-        .map(|(i, c)| {
-            if c == ';' {
-                i + 1 // include the semicolon
-            } else {
-                i // just the end of the line
+        // The line number and the text come from the database. If they don't fit the body we have,
+        // there is no span.
+        let lineno = stmt.line_number.parse::<i32>().ok()?;
+        match &self.query {
+            Some(query) => {
+                // The position is in the query, which is searched for from the statement's line.
+                let expression = body.find_expression(&query.text, lineno)?;
+                let offset = offset_of_char_position(&query.text, query.position()?)?;
+                body.token_at(expression.range.start() + expression.offsets.to_source(offset))
             }
-        })
-        .unwrap_or(remaining.len());
-
-    Some(TextRange::new(
-        stmt_offset.try_into().ok()?,
-        (stmt_offset + end).try_into().ok()?,
-    ))
+            None => body.statement_at(lineno, &stmt.text),
+        }
+    }
 }
 
-/// The byte offset of the first occurrence of `target` in `text`, ignoring ASCII case. Unlike
-/// lowercasing both, this keeps the offsets of `text`.
-fn find_ascii_case_insensitive(text: &str, target: &str) -> Option<usize> {
-    text.char_indices().map(|(i, _)| i).find(|&i| {
-        text[i..]
-            .get(..target.len())
-            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(target))
-    })
-}
-
-/// The range in `fn_body` of the token at the position of the query, which is searched for
-/// after `search_from`.
-fn query_token_range(q: &Query, fn_body: &str, search_from: usize) -> Option<TextRange> {
-    // first find the query within the fn body *after* search_from, ignoring string literals
-    let query_start = find_text_outside_strings(fn_body.get(search_from..)?, &q.text)
-        .map(|pos| ByteOffset(pos.get() + search_from));
-
-    // The position is *within* the query text, as a 1-based character position.
-    let pos = offset_of_char_position(&q.text, q.position.parse::<usize>().ok()?)?;
-
-    let start = query_start?.get() + usize::from(pos);
-
-    // the range of the diagnostics is the token that `pos` is on
-    // Find the end of the current token by looking for whitespace or SQL delimiters
-    let is_delimiter = |c: char| matches!(c, ',' | ';' | ')' | '(' | '=' | '<' | '>');
-    let remaining = fn_body.get(start..)?;
-    let end = match remaining.chars().next() {
-        // the token is the delimiter itself, e.g. in `syntax error at or near ";"`
-        Some(c) if is_delimiter(c) => c.len_utf8(),
-        _ => remaining
-            .char_indices()
-            .find(|(_, c)| c.is_whitespace() || is_delimiter(*c))
-            .map(|(i, _c)| {
-                i // just the token end, don't include delimiters
-            })
-            .unwrap_or(remaining.len()),
-    };
-
-    Some(TextRange::new(
-        (start as u32).into(),
-        ((start + end) as u32).into(),
-    ))
+impl Query {
+    /// The position of the issue in the query, as a 1-based character position.
+    fn position(&self) -> Option<usize> {
+        self.position.parse().ok()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use pgls_query_ext::function_body::OffsetMap;
-    use pgls_text_size::TextSize;
-
     use super::*;
     use crate::{Query, Statement};
 
-    impl<'a> FunctionBody<'a> {
-        /// A body at `offset` in the statement, written as its value is, like a `$$` body.
-        fn at(value: &'a str, offset: u32) -> Self {
+    /// A PL/pgSQL function with a `$$` body.
+    struct Function {
+        sql: String,
+    }
+
+    impl Function {
+        fn new(body: &str) -> Self {
             Self {
-                value,
-                range: TextRange::at(offset.into(), TextSize::of(value)),
-                offsets: OffsetMap::default(),
+                sql: format!("create function f() returns void language plpgsql as $${body}$$"),
             }
+        }
+
+        /// The diagnostics of `result` on the function, with the text of their spans.
+        fn diagnostics(
+            &self,
+            result: &PlPgSqlCheckResult,
+        ) -> Vec<(PlPgSqlCheckDiagnostic, Option<&str>)> {
+            let ast = pgls_query::parse(&self.sql).unwrap().into_root().unwrap();
+            let body = PlpgsqlBody::of(&ast, &self.sql).expect("a PL/pgSQL body");
+            result
+                .diagnostics(&body, None)
+                .into_iter()
+                .map(|diagnostic| {
+                    let text = diagnostic.span.map(|span| &self.sql[span]);
+                    (diagnostic, text)
+                })
+                .collect()
         }
     }
 
@@ -358,9 +222,12 @@ mod tests {
             }],
         };
 
-        let diagnostics = result.diagnostics(&FunctionBody::at(fn_body, 0), None);
-        let span = diagnostics[0].span.expect("expected diagnostic span");
-        fn_body[usize::from(span.start())..usize::from(span.end())].to_string()
+        let function = Function::new(fn_body);
+        let diagnostics = function.diagnostics(&result);
+        diagnostics[0]
+            .1
+            .expect("expected diagnostic span")
+            .to_string()
     }
 
     /// The text of the span of an issue of a statement without a query.
@@ -379,9 +246,9 @@ mod tests {
                 sql_state: None,
             }],
         };
-        let diagnostics = result.diagnostics(&FunctionBody::at(fn_body, 0), None);
-        let span = diagnostics[0].span?;
-        Some(fn_body[usize::from(span.start())..usize::from(span.end())].to_string())
+        let function = Function::new(fn_body);
+        let diagnostics = function.diagnostics(&result);
+        diagnostics[0].1.map(str::to_string)
     }
 
     #[test]
@@ -429,23 +296,51 @@ mod tests {
                 }],
             };
 
-            let diagnostics =
-                result.diagnostics(&FunctionBody::at("BEGIN\n  RETURN 1;\nEND", 0), None);
+            let function = Function::new("BEGIN\n  RETURN 1;\nEND");
+            let diagnostics = function.diagnostics(&result);
 
             assert_eq!(diagnostics.len(), 1);
-            assert_eq!(diagnostics[0].span, None, "line number {line_number:?}");
+            assert_eq!(diagnostics[0].0.span, None, "line number {line_number:?}");
         }
     }
 
     #[test]
     fn ignores_a_query_position_that_is_not_a_number() {
-        let query = Query {
-            position: "unknown".to_string(),
-            text: "SELECT 1".to_string(),
+        let result = PlPgSqlCheckResult {
+            issues: vec![PlPgSqlCheckIssue {
+                level: "error".to_string(),
+                message: "column does not exist".to_string(),
+                detail: None,
+                hint: None,
+                statement: Some(Statement {
+                    line_number: "2".to_string(),
+                    text: "SQL statement".to_string(),
+                }),
+                query: Some(Query {
+                    position: "unknown".to_string(),
+                    text: "SELECT 1".to_string(),
+                }),
+                sql_state: None,
+            }],
         };
+        let function = Function::new("BEGIN\n  SELECT 1;\nEND");
+        let diagnostics = function.diagnostics(&result);
+        assert_eq!(diagnostics[0].0.span, None);
+    }
+
+    #[test]
+    fn maps_query_span_of_perform_and_into() {
+        // plpgsql_check reports the query of the expression, where `PERFORM` is `SELECT` and the
+        // `INTO` target is blanked.
+        let fn_body = "\nBEGIN\n  PERFORM missing_column FROM t;\nEND";
         assert_eq!(
-            query_token_range(&query, "BEGIN\n  SELECT 1;\nEND", 0),
-            None
+            diagnostic_span_for(fn_body, "SELECT missing_column FROM t", 8),
+            "missing_column"
+        );
+        let fn_body = "\nBEGIN\n  SELECT a INTO x FROM missing_table;\nEND";
+        assert_eq!(
+            diagnostic_span_for(fn_body, "SELECT a        FROM missing_table", 22),
+            "missing_table"
         );
     }
 
@@ -489,10 +384,12 @@ mod tests {
             }],
         };
 
-        let offset = 10;
-        let diagnostics = result.diagnostics(&FunctionBody::at(fn_body, 10), None);
-        let span = diagnostics[0].span.expect("expected diagnostic span");
-        fn_body[usize::from(span.start()) - offset..usize::from(span.end()) - offset].to_string()
+        let function = Function::new(fn_body);
+        let diagnostics = function.diagnostics(&result);
+        diagnostics[0]
+            .1
+            .expect("expected diagnostic span")
+            .to_string()
     }
 
     #[test]
@@ -539,10 +436,11 @@ mod tests {
             }],
         };
 
-        let diagnostics = result.diagnostics(&FunctionBody::at("BEGIN\nEND", 0), None);
+        let function = Function::new("BEGIN\nEND");
+        let diagnostics = function.diagnostics(&result);
 
         assert_eq!(
-            pgls_diagnostics::PrintDescription(&diagnostics[0]).to_string(),
+            pgls_diagnostics::PrintDescription(&diagnostics[0].0).to_string(),
             "column does not exist"
         );
     }
@@ -561,8 +459,9 @@ mod tests {
             }],
         };
 
-        let diagnostics = result.diagnostics(&FunctionBody::at("BEGIN\nEND", 0), None);
-        let diagnostic = &diagnostics[0];
+        let function = Function::new("BEGIN\nEND");
+        let diagnostics = function.diagnostics(&result);
+        let diagnostic = &diagnostics[0].0;
 
         assert_eq!(
             pgls_diagnostics::PrintDescription(diagnostic).to_string(),

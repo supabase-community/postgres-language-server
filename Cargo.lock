@@ -2745,9 +2745,13 @@ dependencies = [
 name = "pgls_query_ext"
 version = "0.0.0"
 dependencies = [
+ "insta",
  "pgls_diagnostics",
+ "pgls_postgres_regress",
  "pgls_query",
+ "pgls_query_ext",
  "pgls_text_size",
+ "tracing",
 ]
 
 [[package]]
