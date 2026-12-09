@@ -50,6 +50,10 @@ pub struct PullDiagnosticsResult {
     /// document changed, e.g. by an edit or by a settings change. It has no diagnostics then,
     /// which doesn't mean that the document has none.
     pub stopped: bool,
+    /// Whether the settings use a database that the pull couldn't use, e.g. because it can't be
+    /// reached: the diagnostics lack those that need its catalog.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub without_database: bool,
 }
 
 impl PullDiagnosticsResult {
@@ -79,6 +83,7 @@ impl PullDiagnosticsResult {
             skipped_diagnostics: u32::try_from(skipped).unwrap_or(u32::MAX),
             version: None,
             stopped: false,
+            without_database: false,
         }
     }
 }
