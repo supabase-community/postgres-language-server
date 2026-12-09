@@ -456,6 +456,10 @@ const PLPGSQL_FUNCTION_RULES: &[RuleFilter<'static>] = &[
     RuleFilter::Rule("style", "noRefcursorName"),
     RuleFilter::Rule("correctness", "noTransactionControlInFunction"),
     RuleFilter::Rule("correctness", "noCopyClientInFunction"),
+    RuleFilter::Rule("correctness", "requireSelectInto"),
+    RuleFilter::Rule("correctness", "noIntoWithoutReturning"),
+    RuleFilter::Rule("correctness", "noWriteInStableFunction"),
+    RuleFilter::Rule("typecheck", "noConstantAssignment"),
 ];
 
 /// Runs the rules over whole PL/pgSQL functions on the functions and `DO` blocks Postgres

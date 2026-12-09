@@ -46,6 +46,7 @@ check:
   lint/requireIdleInTransactionTimeout: 130
   lint/requireOperatorSchema: 874
   lint/requireRelationSchema: 682
+  lint/requireSelectInto: 3
   lint/requireStatementTimeout: 130
   lint/requireTableSchema: 352
   lint/requireTypeSchema: 1006
