@@ -25,6 +25,7 @@ Code that fails at runtime for reasons other than names or types.
 | [identifierTooLong](./rules/identifier-too-long.md) ✅ 🔧 | Identifiers longer than 63 bytes are silently truncated. | [squawk/identifier-too-long](https://squawkhq.com/docs/identifier-too-long) |
 | [invalidDropTypeSignature](./rules/invalid-drop-type-signature.md) ✅ | `DROP TYPE` and `DROP DOMAIN` don't take a parameter list. |  |
 | [invalidFormatString](./rules/invalid-format-string.md) ✅ | A `format()` call whose format string Postgres rejects. | [plpgsql_check/format-too-few-args](https://github.com/okbob/plpgsql_check), [plpgsql_check/format-unterminated](https://github.com/okbob/plpgsql_check), [plpgsql_check/format-bad-specifier](https://github.com/okbob/plpgsql_check), [plpgsql_check/format-arg-zero](https://github.com/okbob/plpgsql_check), [plpgsql_check/format-width-dollar](https://github.com/okbob/plpgsql_check), [plpgsql_check/format-out-of-range](https://github.com/okbob/plpgsql_check) |
+| [noAutomaticVariableAssignment](./rules/no-automatic-variable-assignment.md) | Assignments to the variables that PL/pgSQL sets itself: the variable of an integer `FOR` loop, `FOUND` and the `TG_` variables. | [plpgsql_check/modified-auto-variable](https://github.com/okbob/plpgsql_check) |
 | [noCopyClientInFunction](./rules/no-copy-client-in-function.md) ✅ | `COPY FROM STDIN` or `COPY TO STDOUT` in PL/pgSQL. | [plpgsql_check/copy-client](https://github.com/okbob/plpgsql_check) |
 | [noIntoWithoutReturning](./rules/no-into-without-returning.md) ✅ | `INTO` on an `INSERT`, `UPDATE`, `DELETE` or `MERGE` without `RETURNING`. | [plpgsql_check/into-without-data](https://github.com/okbob/plpgsql_check) |
 | [noLabeledExpression](./rules/no-labeled-expression.md) ✅ | An expression of a PL/pgSQL function or `DO` block that ends in a word Postgres reads as a label. | [plpgsql_check/expression-label](https://github.com/okbob/plpgsql_check) |
@@ -94,6 +95,7 @@ Code that loses data or breaks existing clients.
 
 | Rule | Description | Source |
 | --- | --- | --- |
+| [noCompositeOutParameter](./rules/no-composite-out-parameter.md) | Composite `OUT` parameters of a PL/pgSQL function or procedure with other `OUT` parameters. | [plpgsql_check/composite-out-not-single](https://github.com/okbob/plpgsql_check) |
 | [preferAssignment](./rules/prefer-assignment.md) | `SELECT expr INTO variable` without a `FROM` in a PL/pgSQL function or `DO` block, where an assignment `variable := expr` does the same. | [plpgsql_check/select-into-assign](https://github.com/okbob/plpgsql_check) |
 
 ## Safety

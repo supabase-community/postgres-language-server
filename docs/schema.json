@@ -1733,6 +1733,28 @@
             }
           ]
         },
+        "noAutomaticVariableAssignment": {
+          "description": "Assignments to the variables that PL/pgSQL sets itself: the variable of an integer FOR loop, FOUND and the TG_ variables.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noCompositeOutParameter": {
+          "description": "Composite OUT parameters of a PL/pgSQL function or procedure with other OUT parameters.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "noConstantAssignment": {
           "description": "A CONSTANT variable passed to an output parameter of a procedure.",
           "anyOf": [

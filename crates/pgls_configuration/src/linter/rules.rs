@@ -457,6 +457,18 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
+        group: "correctness",
+        name: "noAutomaticVariableAssignment",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "performance",
+        name: "noCompositeOutParameter",
+        recommended: false,
+        severity: Severity::Information,
+    },
+    LinterRuleMetadata {
         group: "typecheck",
         name: "noConstantAssignment",
         recommended: true,
@@ -1073,6 +1085,14 @@ pub struct Rules {
     #[doc = "Multiple ALTER TABLE statements on the same table should be combined into a single statement."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multiple_alter_table: Option<RuleConfiguration<pgls_analyser::options::MultipleAlterTable>>,
+    #[doc = "Assignments to the variables that PL/pgSQL sets itself: the variable of an integer FOR loop, FOUND and the TG_ variables."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_automatic_variable_assignment:
+        Option<RuleConfiguration<pgls_analyser::options::NoAutomaticVariableAssignment>>,
+    #[doc = "Composite OUT parameters of a PL/pgSQL function or procedure with other OUT parameters."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_composite_out_parameter:
+        Option<RuleConfiguration<pgls_analyser::options::NoCompositeOutParameter>>,
     #[doc = "A CONSTANT variable passed to an output parameter of a procedure."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_constant_assignment:
@@ -1521,6 +1541,14 @@ impl Rules {
                 .map(RuleConfiguration::level),
             "multipleAlterTable" => self
                 .multiple_alter_table
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noAutomaticVariableAssignment" => self
+                .no_automatic_variable_assignment
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noCompositeOutParameter" => self
+                .no_composite_out_parameter
                 .as_ref()
                 .map(RuleConfiguration::level),
             "noConstantAssignment" => self
@@ -2007,6 +2035,14 @@ impl Rules {
                 .and_then(RuleConfiguration::get_options),
             "multipleAlterTable" => self
                 .multiple_alter_table
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noAutomaticVariableAssignment" => self
+                .no_automatic_variable_assignment
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noCompositeOutParameter" => self
+                .no_composite_out_parameter
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "noConstantAssignment" => self
