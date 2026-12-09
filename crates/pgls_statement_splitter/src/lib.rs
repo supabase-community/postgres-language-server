@@ -935,6 +935,26 @@ END;";
         }
     }
 
+    /// No expression holds a `SELECT` or `CREATE` outside parentheses, so one after a finished
+    /// statement ends an open `CASE` outside `BEGIN ATOMIC`. A `case` after a keyword that is a
+    /// name, e.g. the column `int` in `select#int case`, opened a block that took the statement
+    /// after it up to the next `;`. Found by the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn statement_keyword_ends_an_open_case() {
+        for (first, next) in [
+            ("select#int case", "SELECT ''"),
+            ("select before case from t", "select 1;"),
+            ("select before case", "create table t ();"),
+        ] {
+            Tester::from(format!("{first}\n{next}").as_str()).expect_statements(vec![first, next]);
+        }
+        Tester::from("select case when a in (select 1) then (select 2) end from t\nselect 1")
+            .expect_statements(vec![
+                "select case when a in (select 1) then (select 2) end from t",
+                "select 1",
+            ]);
+    }
+
     #[test]
     fn nested_case() {
         Tester::from(
