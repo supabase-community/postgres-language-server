@@ -53,6 +53,10 @@ export interface PullDiagnosticsResult {
    * The client's version of the document whose text the diagnostics are for. `None` if they don't depend on it: the path is ignored or no settings apply, or they are the database's.
    */
   version?: number;
+  /**
+   * Whether the settings use a database that the pull couldn't use, e.g. because it can't be reached: the diagnostics lack those that need its catalog.
+   */
+  without_database: boolean;
 }
 /**
  * Serializable representation for a [Diagnostic](super::Diagnostic).
