@@ -2,6 +2,7 @@ mod ast_impl;
 mod deparse;
 mod error;
 mod fingerprint;
+mod format_string;
 #[cfg(feature = "testing")]
 mod grammar;
 mod identifier;
@@ -24,6 +25,7 @@ pub use ast_impl::{AlterDomainKind, ConstraintSite, PLpgSqlExprSql};
 pub use deparse::*;
 pub use error::*;
 pub use fingerprint::*;
+pub use format_string::{FormatCheck, FormatError, FormatErrorKind, FormatString};
 #[cfg(feature = "testing")]
 pub use grammar::{LrParser, RuleCoverage, RuleSentence};
 pub use identifier::Identifier;

@@ -197,6 +197,19 @@ impl PlPgSqlCheckIssue {
             {
                 Some(category!("lint/noConstantAssignment"))
             }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/expr_walk.c#L483-L1000
+            "too few arguments for format()"
+            | "unterminated format() type specifier"
+            | "format specifies argument 0, but arguments are numbered from 1"
+            | "width argument position must be ended by \"$\""
+            | "number is out of range" => Some(category!("lint/invalidFormatString")),
+            message if message.starts_with("unrecognized format() type specifier ") => {
+                Some(category!("lint/invalidFormatString"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/expr_walk.c#L449
+            "unused parameters of function \"format\"" => {
+                Some(category!("lint/noUnusedFormatArguments"))
+            }
             _ => None,
         }
     }

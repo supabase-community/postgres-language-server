@@ -146,6 +146,7 @@ export type Category =
   | "lint/insertColumnMismatch"
   | "lint/invalidCast"
   | "lint/invalidDropTypeSignature"
+  | "lint/invalidFormatString"
   | "lint/invalidMerge"
   | "lint/invalidSelectInto"
   | "lint/lockTimeoutWarning"
@@ -162,6 +163,7 @@ export type Category =
   | "lint/noStackedDiagnosticsOutsideHandler"
   | "lint/noTransactionControlInFunction"
   | "lint/noUnreachableCode"
+  | "lint/noUnusedFormatArguments"
   | "lint/noWriteInStableFunction"
   | "lint/operatorTypeMismatch"
   | "lint/preferAssignment"
@@ -1464,6 +1466,10 @@ export interface LinterRules {
    */
   invalidDropTypeSignature?: RuleConfiguration_for_Null;
   /**
+   * A format() call whose format string Postgres rejects.
+   */
+  invalidFormatString?: RuleConfiguration_for_Null;
+  /**
    * A MERGE, or merge_action(), that Postgres rejects.
    */
   invalidMerge?: RuleConfiguration_for_Null;
@@ -1527,6 +1533,10 @@ export interface LinterRules {
    * Statements that control can never reach in a PL/pgSQL function or DO block.
    */
   noUnreachableCode?: RuleConfiguration_for_Null;
+  /**
+   * A format() call passes an argument that its format string never reads.
+   */
+  noUnusedFormatArguments?: RuleConfiguration_for_Null;
   /**
    * A statement that writes in a STABLE or IMMUTABLE PL/pgSQL function.
    */

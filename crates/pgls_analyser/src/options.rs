@@ -102,6 +102,8 @@ pub type InsertColumnMismatch =
     <lint::typecheck::insert_column_mismatch::InsertColumnMismatch as crate::LinterRule>::Options;
 pub type InvalidCast = <lint::typecheck::invalid_cast::InvalidCast as crate::LinterRule>::Options;
 pub type InvalidDropTypeSignature = < lint :: correctness :: invalid_drop_type_signature :: InvalidDropTypeSignature as crate :: LinterRule > :: Options ;
+pub type InvalidFormatString =
+    <lint::correctness::invalid_format_string::InvalidFormatString as crate::LinterRule>::Options;
 pub type InvalidMerge =
     <lint::typecheck::invalid_merge::InvalidMerge as crate::LinterRule>::Options;
 pub type InvalidSelectInto =
@@ -127,6 +129,7 @@ pub type NoStackedDiagnosticsOutsideHandler = < lint :: correctness :: no_stacke
 pub type NoTransactionControlInFunction = < lint :: correctness :: no_transaction_control_in_function :: NoTransactionControlInFunction as crate :: LinterRule > :: Options ;
 pub type NoUnreachableCode =
     <lint::correctness::no_unreachable_code::NoUnreachableCode as crate::LinterRule>::Options;
+pub type NoUnusedFormatArguments = < lint :: correctness :: no_unused_format_arguments :: NoUnusedFormatArguments as crate :: LinterRule > :: Options ;
 pub type NoWriteInStableFunction = < lint :: correctness :: no_write_in_stable_function :: NoWriteInStableFunction as crate :: LinterRule > :: Options ;
 pub type OperatorTypeMismatch =
     <lint::typecheck::operator_type_mismatch::OperatorTypeMismatch as crate::LinterRule>::Options;
