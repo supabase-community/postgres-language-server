@@ -211,7 +211,7 @@ struct Workspaces {
     /// text.
     fresh: [FxHashMap<String, Vec<String>>; 2],
     /// What the runs found, which a run refers to by its index.
-    results: Vec<Option<Vec<pgls_diagnostics::serde::Diagnostic>>>,
+    results: Vec<(Option<Vec<pgls_diagnostics::serde::Diagnostic>>, bool)>,
     /// The index of the result of a run of the exhaustive exploration, by what it depends on.
     analyses: FxHashMap<AnalysisKey, usize>,
 }
@@ -308,7 +308,7 @@ impl Workspaces {
         analyse: &Analyse,
         file: Option<&str>,
         linter: bool,
-    ) -> Option<Vec<pgls_diagnostics::serde::Diagnostic>> {
+    ) -> (Option<Vec<pgls_diagnostics::serde::Diagnostic>>, bool) {
         let (workspace, key) = &self.scratch;
         let path = PgLSPath::new(document_path(&analyse.uri));
         Self::set_linter(workspace, *key, linter);
@@ -368,10 +368,12 @@ impl Workspaces {
             match effect {
                 Effect::Analyse(analyse) => {
                     let key = Self::project_key(workspace, *project_key, &analyse.uri);
+                    let (diagnostics, without_database) = analyse.execute(&**workspace, key);
                     let analysed = Event::Analysed {
                         slot: analyse.slot,
                         run: analyse.run,
-                        diagnostics: analyse.execute(&**workspace, key),
+                        diagnostics,
+                        without_database,
                     };
                     core.step(Duration::ZERO, analysed, write, &mut next);
                     effects.extend(next.drain(..));
@@ -543,8 +545,9 @@ impl World {
                 slot,
                 run,
                 diagnostics,
+                without_database,
             } => format!(
-                "run {run} in slot {slot} found {:?}",
+                "run {run} in slot {slot} found {:?} without database {without_database}",
                 diagnostics.as_ref().map(Vec::len)
             ),
             Event::Sent => "sent".to_string(),
@@ -724,10 +727,12 @@ impl World {
             }
             Choice::Complete(index) => {
                 let (analyse, result) = self.runs.remove(index);
+                let (diagnostics, without_database) = workspaces.results[result.unwrap()].clone();
                 let event = Event::Analysed {
                     slot: analyse.slot,
                     run: analyse.run,
-                    diagnostics: workspaces.results[result.unwrap()].clone(),
+                    diagnostics,
+                    without_database,
                 };
                 self.step(event, workspaces);
             }

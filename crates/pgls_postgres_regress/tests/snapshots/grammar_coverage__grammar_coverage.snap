@@ -3,7 +3,7 @@ source: crates/pgls_postgres_regress/tests/grammar_coverage.rs
 expression: report
 ---
 39200 distinct regression statements use 2308 of 3435 rules and 6162 of 26163 pairs
-with the sentences of the rules and pairs that parse: 3420 of 3435 rules and 21945 of 26163 pairs
+with the sentences of the rules and pairs that parse: 3421 of 3435 rules and 22032 of 26163 pairs
 
 The rules the regression statements don't use:
 AexprConst: func_name '(' func_arg_list opt_sort_clause ')' Sconst | func_name PARAM | func_name '(' func_arg_list opt_sort_clause ')' PARAM | ConstTypename PARAM | ConstInterval PARAM opt_interval | ConstInterval '(' Iconst ')' PARAM
