@@ -155,6 +155,7 @@ One binary, `postgres-language-server`, runs both the CLI and the language serve
 - [requireIdleInTransactionTimeout](<https://pg-language-server.com/main/reference/rules/require-idle-in-transaction-timeout/index.md>)
 - [requireOperatorSchema](<https://pg-language-server.com/main/reference/rules/require-operator-schema/index.md>)
 - [requireRelationSchema](<https://pg-language-server.com/main/reference/rules/require-relation-schema/index.md>)
+- [requireReturn](<https://pg-language-server.com/main/reference/rules/require-return/index.md>)
 - [requireSelectInto](<https://pg-language-server.com/main/reference/rules/require-select-into/index.md>)
 - [requireSeparateConstraintValidation](<https://pg-language-server.com/main/reference/rules/require-separate-constraint-validation/index.md>)
 - [requireStatementTimeout](<https://pg-language-server.com/main/reference/rules/require-statement-timeout/index.md>)

@@ -475,6 +475,9 @@
         <loc>https://pg-language-server.com/main/reference/rules/require-relation-schema/</loc>
       </url>
       <url>
+        <loc>https://pg-language-server.com/main/reference/rules/require-return/</loc>
+      </url>
+      <url>
         <loc>https://pg-language-server.com/main/reference/rules/require-select-into/</loc>
       </url>
       <url>
