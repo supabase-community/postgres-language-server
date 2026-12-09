@@ -34,6 +34,8 @@ pub(crate) struct DocumentAnalysis {
     disabled_rules: Vec<RuleFilter<'static>>,
     /// The migration sections that are not linted: the down sections without `lintDown`.
     skipped_sections: Vec<TextRange>,
+    /// Whether it had the catalog of the database, for the rules that need one.
+    with_catalog: bool,
 }
 
 impl DocumentAnalysis {
@@ -46,6 +48,11 @@ impl DocumentAnalysis {
     #[cfg(feature = "db")]
     pub(crate) fn statement(&self, range: TextRange) -> Option<&pgls_analyser::StatementAnalysis> {
         self.result.statement(range)
+    }
+
+    /// Whether it had the catalog of the database.
+    pub(crate) fn with_catalog(&self) -> bool {
+        self.with_catalog
     }
 
     /// The suppressions of `doc`, the analysed document, with the scopes where the pragmas and
@@ -173,7 +180,8 @@ impl WorkspaceServer {
          * available. The catalog starts from the database schema and follows the DDL of the
          * file.
          */
-        let typecheck = settings.typecheck.enabled && snapshot.is_some();
+        let with_catalog = snapshot.is_some();
+        let typecheck = settings.typecheck.enabled && with_catalog;
         let search_path = match snapshot.as_deref() {
             Some(snapshot) => snapshot.expand_search_path(&settings.typecheck.search_path),
             None => settings.typecheck.search_path.clone(),
@@ -292,6 +300,7 @@ impl WorkspaceServer {
             syntax_diagnostics,
             disabled_rules,
             skipped_sections,
+            with_catalog,
         })
     }
 

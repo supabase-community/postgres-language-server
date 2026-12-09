@@ -457,25 +457,25 @@ jobs:
     strategy:
       # A failure on one platform or major doesn't cancel the others, so it shows where it fails.
       fail-fast: false
-      # `os` names the job, and branch protection requires "Test (ubuntu-22.04)", "Test (windows-2022)" and
-      # "Test (macos-15)" by name; `runner` is where it runs. Blacksmith has Windows Server 2025 only. Windows sets
-      # how long the run takes (~8 min), so Linux needs no more than 8 cores to finish before it. On 16 cores Windows
-      # takes ~6 min, but costs twice as much per minute.
+      # `os` names the job: branch protection requires "Test (ubuntu-24.04)", "Test (windows-2025)" and
+      # "Test (macos-15)" by name, so a new name needs the protection updated too. `runner` is where it runs. Windows
+      # sets how long the run takes (~8 min), so Linux needs no more than 8 cores to finish before it. On 16 cores
+      # Windows takes ~6 min, but costs twice as much per minute.
       matrix:
         include:
-          - os: windows-2022
+          - os: windows-2025
             runner: blacksmith-8vcpu-windows-2025
             postgres: 15
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
             runner: blacksmith-8vcpu-ubuntu-2404
             postgres: 15
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
             runner: blacksmith-8vcpu-ubuntu-2404
             postgres: 16
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
             runner: blacksmith-8vcpu-ubuntu-2404
             postgres: 17
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
             runner: blacksmith-8vcpu-ubuntu-2404
             postgres: 18
           - os: macos-15
