@@ -907,6 +907,21 @@ END;";
         }
     }
 
+    /// A `;` outside `BEGIN ATOMIC` ends the statement even in a `CASE`, as no expression holds a
+    /// `;`. A `case` after a keyword that is a name, e.g. `before`, or after `default` opened a
+    /// block that took the statements after it up to the next `end`, and so did a `CASE` still
+    /// being written.
+    #[test]
+    fn semicolon_ends_an_open_case() {
+        for (first, next) in [
+            ("select before case;", "select 1;"),
+            ("select default case;", "update t set a = 1;"),
+            ("select case when a\nselect 1;", "select 2;"),
+        ] {
+            Tester::from(format!("{first}\n{next}").as_str()).expect_statements(vec![first, next]);
+        }
+    }
+
     #[test]
     fn nested_case() {
         Tester::from(
