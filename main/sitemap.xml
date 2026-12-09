@@ -394,6 +394,15 @@
         <loc>https://pg-language-server.com/main/reference/rules/no-reraise-outside-handler/</loc>
       </url>
       <url>
+        <loc>https://pg-language-server.com/main/reference/rules/no-reserved-keyword-names/</loc>
+      </url>
+      <url>
+        <loc>https://pg-language-server.com/main/reference/rules/no-shadowed-parameters/</loc>
+      </url>
+      <url>
+        <loc>https://pg-language-server.com/main/reference/rules/no-shadowed-variables/</loc>
+      </url>
+      <url>
         <loc>https://pg-language-server.com/main/reference/rules/no-stacked-diagnostics-outside-handler/</loc>
       </url>
       <url>

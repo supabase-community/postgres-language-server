@@ -2028,6 +2028,21 @@
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/refcursor-name</a></td>
 </tr>
 <tr>
+<td><a href=".././rules/no-reserved-keyword-names/">noReservedKeywordNames</a></td>
+<td>A parameter, variable or label of a PL/pgSQL function or <code>DO</code> block whose name is a reserved keyword of SQL.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/reserved-keyword-param</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/reserved-keyword-variable</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/reserved-keyword-label</a></td>
+</tr>
+<tr>
+<td><a href=".././rules/no-shadowed-parameters/">noShadowedParameters</a></td>
+<td>A variable of a PL/pgSQL function that has the name of a parameter of the function.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/shadowed-parameter</a></td>
+</tr>
+<tr>
+<td><a href=".././rules/no-shadowed-variables/">noShadowedVariables</a></td>
+<td>A variable of a PL/pgSQL function or <code>DO</code> block that has the name of a variable of an enclosing block.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/shadowed-variable</a></td>
+</tr>
+<tr>
 <td><a href=".././rules/prefer-big-int/">preferBigInt</a></td>
 <td>Prefer BIGINT over smaller integer types.</td>
 <td><a href="https://squawkhq.com/docs/prefer-big-int">squawk/prefer-big-int</a></td>
