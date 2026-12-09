@@ -8,7 +8,7 @@ use pgls_tokenizer::NamePosition;
 use sqlx::pool::PoolConnection;
 pub use sqlx::postgres::PgSeverity;
 use sqlx::postgres::{PgDatabaseError, Postgres};
-use sqlx::{Executor, PgPool};
+use sqlx::{Executor, PgPool, SqlSafeStr};
 
 #[derive(Debug)]
 pub struct TypecheckParams<'a> {
@@ -66,10 +66,14 @@ pub async fn check_sql(
                 .iter()
                 .map(|schema| NamePosition::ColId.quote(schema))
                 .join(", ");
-            conn.execute(&*format!("SET search_path TO {schemas};"))
-                .await?;
+            conn.execute(sqlx::AssertSqlSafe(format!(
+                "SET search_path TO {schemas};"
+            )))
+            .await?;
         }
-        conn.prepare(sql).await.map(drop)
+        conn.prepare(sqlx::AssertSqlSafe(sql).into_sql_str())
+            .await
+            .map(drop)
     }
     .await;
 

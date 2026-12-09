@@ -385,7 +385,7 @@ impl Recording {
         };
         for schema in schemas {
             for statement in *schema {
-                pool.execute(*statement)
+                pool.execute(sqlx::AssertSqlSafe(*statement))
                     .await
                     .expect("make the recorded schema");
             }

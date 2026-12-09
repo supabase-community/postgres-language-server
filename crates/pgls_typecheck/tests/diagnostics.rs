@@ -36,7 +36,7 @@ impl TestSetup<'_> {
     async fn test(self) {
         if let Some(setup) = self.setup {
             self.test_db
-                .execute(setup)
+                .execute(sqlx::AssertSqlSafe(setup))
                 .await
                 .expect("Failed to setup test selfbase");
         }

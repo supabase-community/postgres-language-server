@@ -110,7 +110,7 @@ impl TestSetup<'_> {
 
         configure_pglinter_for_tests(self.test_db).await;
 
-        sqlx::raw_sql(self.setup)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(self.setup))
             .execute(self.test_db)
             .await
             .expect("Failed to setup test database");

@@ -335,10 +335,12 @@ pub async fn check(
         .await?;
 
     // create the function - this should always succeed
-    sqlx::query(&function.create_or_replace(params.sql))
-        .persistent(false)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(
+        function.create_or_replace(params.sql).into_owned(),
+    ))
+    .persistent(false)
+    .execute(&mut *tx)
+    .await?;
 
     // The names are bound as text and read by `regprocedure` and `regclass`, so that quoted
     // names work and no name ends up in the query.
@@ -346,9 +348,9 @@ pub async fn check(
     let extra = params.extra_arguments();
     let mut results: Vec<(String, Option<String>)> = Vec::new();
     if relations.is_empty() {
-        let result: Option<String> = sqlx::query_scalar(&format!(
+        let result: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "select {check_function}($1::regprocedure, format := 'json'{extra})"
-        ))
+        )))
         .bind(&signature)
         .persistent(false)
         .fetch_optional(&mut *tx)
@@ -357,9 +359,9 @@ pub async fn check(
         results.extend(result.map(|result| (result, None)));
     } else {
         for relation in relations {
-            let result: Option<String> = sqlx::query_scalar(&format!(
+            let result: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "select {check_function}($1::regprocedure, $2::regclass, format := 'json'{extra})"
-            ))
+            )))
             .bind(&signature)
             .bind(&relation)
             .persistent(false)
@@ -392,7 +394,7 @@ mod tests {
         create_fn_sql: &str,
     ) -> Result<(Vec<super::PlPgSqlCheckDiagnostic>, Vec<Option<String>>), Box<dyn std::error::Error>>
     {
-        test_db.execute(setup_sql).await?;
+        test_db.execute(sqlx::AssertSqlSafe(setup_sql)).await?;
 
         let ast = pgls_query::parse(create_fn_sql)?
             .into_root()
