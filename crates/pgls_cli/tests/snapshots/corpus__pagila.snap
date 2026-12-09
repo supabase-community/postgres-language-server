@@ -24,7 +24,8 @@ check:
   lint/requireTypeSchema: 176
   lint/runningStatementWhileHoldingAccessExclusive: 353
 format:
-  format: 511
+  would reformat: 511
+format errors: 0
 reformatted files: 5
   pagila-data.sql
   pagila-schema-jsonb.sql

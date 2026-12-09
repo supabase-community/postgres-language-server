@@ -41,6 +41,7 @@ nav:
       - Installation: installation.md
       - Quick Start: getting_started.md
       - Use in your IDE: guides/ide_setup.md
+      - Use with Coding Agents: guides/coding_agents.md
   - Configuration:
       - Configuration File: configuration.md
       - Database Connection: guides/configure_database.md
