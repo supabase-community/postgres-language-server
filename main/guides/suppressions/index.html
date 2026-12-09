@@ -632,6 +632,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#plpgsql_check-pragmas-and-options" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        plpgsql_check Pragmas and Options
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#backward-compatibility" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1402,6 +1413,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#plpgsql_check-pragmas-and-options" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        plpgsql_check Pragmas and Options
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#backward-compatibility" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1480,6 +1502,22 @@
 <span class="c1">-- pgls-ignore typecheck</span>
 <span class="k">alter</span><span class="w"> </span><span class="k">table</span><span class="w"> </span><span class="n">tasks</span><span class="w"> </span><span class="k">drop</span><span class="w"> </span><span class="k">column</span><span class="w"> </span><span class="n">created_at</span><span class="p">;</span>
 </code></pre></div>
+<h2 id="plpgsql_check-pragmas-and-options">plpgsql_check Pragmas and Options<a class="headerlink" href="#plpgsql_check-pragmas-and-options" title="Permanent link">&para;</a></h2>
+<p>Code written for <a href="https://github.com/okbob/plpgsql_check">plpgsql_check</a> keeps its switches: the rules that port a plpgsql_check check follow them like plpgsql_check does.</p>
+<div class="highlight"><pre><span></span><code><span class="k">create</span><span class="w"> </span><span class="k">function</span><span class="w"> </span><span class="n">f</span><span class="p">()</span><span class="w"> </span><span class="k">returns</span><span class="w"> </span><span class="nb">int</span><span class="w"> </span><span class="k">language</span><span class="w"> </span><span class="n">plpgsql</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="err">$$</span>
+<span class="k">begin</span>
+<span class="w">  </span><span class="n">perform</span><span class="w"> </span><span class="n">plpgsql_check_pragma</span><span class="p">(</span><span class="s1">'disable:extra_warnings'</span><span class="p">);</span>
+<span class="w">  </span><span class="k">return</span><span class="w"> </span><span class="mi">1</span><span class="p">;</span>
+<span class="w">  </span><span class="n">raise</span><span class="w"> </span><span class="n">notice</span><span class="w"> </span><span class="s1">'unreachable, but not reported'</span><span class="p">;</span>
+<span class="k">end</span>
+<span class="err">$$</span><span class="p">;</span>
+</code></pre></div>
+<ul>
+<li><code>PERFORM plpgsql_check_pragma('disable:&lt;switch&gt;')</code>, <code>'enable:&lt;switch&gt;'</code>, and <code>PERFORM 'PRAGMA:disable:&lt;switch&gt;'</code> hold from that statement to the end of its list of statements, like the end of its block or branch, or to the next pragma there. In the default of a variable, like <code>aux int := plpgsql_check_pragma('disable:extra_warnings')</code>, a pragma holds to the end of the variable's block.</li>
+<li><code>disable:check</code> suppresses all lint rules. <code>disable:other_warnings</code>, <code>extra_warnings</code>, <code>performance_warnings</code>, <code>security_warnings</code>, <code>extra_security_warnings</code> and <code>compatibility_warnings</code> suppress the rules that port a check of that class; their docs name the check under their sources.</li>
+<li><code>@plpgsql_check_options: extra_warnings = false, …</code> in a comment of the body suppresses the classes it turns off for the whole function. Options that turn a class on don't enable rules: the configuration does.</li>
+<li>Other pragmas, like <code>type:</code>, <code>table:</code> and <code>echo:</code>, and unknown ones are ignored.</li>
+</ul>
 <h2 id="backward-compatibility">Backward Compatibility<a class="headerlink" href="#backward-compatibility" title="Permanent link">&para;</a></h2>
 <p>Comments from before 0.27, like <code>lint/safety/banDropColumn</code>, and the <code>pgt-ignore</code> prefix still work, with a deprecation warning. See <a href="../upgrading_to_0_27/#suppression-comments">Upgrading to 0.27</a>.</p>
 <h2 id="notes">Notes<a class="headerlink" href="#notes" title="Permanent link">&para;</a></h2>
