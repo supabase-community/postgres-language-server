@@ -86,7 +86,7 @@ impl<'a> Query<'a> for WhereColumnMatch<'a> {
         let mut to_return = vec![];
 
         where_matches.for_each(|where_match| {
-            let Some(where_clause) = where_match.captures.first() else {
+            let Some(where_clause) = where_match.captures().first() else {
                 return;
             };
             let mut binary_cursor = tree_sitter::QueryCursor::new();
@@ -95,7 +95,7 @@ impl<'a> Query<'a> for WhereColumnMatch<'a> {
                 binary_cursor.matches(binary_expr_query, where_clause.node, stmt.as_bytes());
 
             binary_expr_matches.for_each(|m| {
-                if let [capture] = m.captures {
+                if let [capture] = m.captures() {
                     let capture = capture.node;
 
                     if let Some((_, alias, column)) = parts_of_reference_query(capture, stmt) {

@@ -43,9 +43,10 @@ use tower_lsp_server::ls_types::{
 use crate::LSPServer;
 use crate::activity::{Activity, Progress};
 
-#[cfg(test)]
 mod scheduler;
 pub mod simulation;
+
+pub use scheduler::faults::Walk;
 
 /// The client's side of a connection: it sends requests and notifications to the server.
 pub struct Server {
