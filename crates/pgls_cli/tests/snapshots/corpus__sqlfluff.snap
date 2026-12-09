@@ -84,8 +84,9 @@ check:
   lint/transactionNesting: 24
   syntax: 30
 format:
-  format: 2312
   syntax: 29
+  would reformat: 2312
+format errors: 0
 reformatted files: 226
   test/fixtures/dialects/postgres/alter_aggregate.sql
   test/fixtures/dialects/postgres/alter_collation.sql
