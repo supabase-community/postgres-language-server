@@ -9,6 +9,12 @@ aggregates.sql:1430 noUnusedParameters: int8
 aggregates.sql:1464 noUnusedParameters: x
 alter_table.sql:1683 noQueryInExpression: v_relfilenode := relfilenode FROM pg_class WHERE oid = p_tablename
 alter_table.sql:1685 noUnsafeDynamicSql: p_ddl
+alter_table.sql:3010 noConstantExecute: 'create table tab_part_attach_1 (a int)'
+alter_table.sql:3011 noConstantExecute: 'alter table tab_part_attach attach partition tab_part_attach_1 for values in (1)'
+create_index.sql:520 noConstantExecute: 'SELECT txid_current()'
+create_operator.sql:59 noConstantExecute: $e$ select 2 !=-- comment
+      1 $e$
+create_table.sql:700 noConstantExecute: 'create table tab_part_create_1 partition of tab_part_create for values in (1)'
 domain.sql:626 noUnusedVariables: v
 domain.sql:634 noUnreadVariables: v
 drop_if_exists.sql:287 noUnusedParameters: int
@@ -25,6 +31,7 @@ incremental_sort.sql:24 noUnsafeDynamicSql: query
 incremental_sort.sql:41 noUnsafeDynamicSql: query
 interval.sql:671 noUnsafeDynamicSql: expr
 join_hash.sql:46 noUnsafeDynamicSql: query
+matview.sql:240 noConstantExecute: 'DROP INDEX IF EXISTS mvtest_mvschema.mvtest_drop_idx'
 numerology.sql:85 noShadowedVariables: i
 object_address.sql:36 requireReturn: BEGIN
   an empty trigger function that the test attaches to list the trigger's address, and never fires
@@ -56,9 +63,17 @@ plpgsql.sql:2043 noUnreadVariables: c1
 plpgsql.sql:2069 noShadowedParameters: p1
 plpgsql.sql:2177 requireReturn: begin
   tests the error `control reached end of function without RETURN`
+plpgsql.sql:2203 noConstantExecute: 'select (row).* from (select row(10,1)::eifoo) s'
+plpgsql.sql:2209 noConstantExecute: 'select 1,2'
 plpgsql.sql:2202 noUnsafeDynamicSql: $1
 plpgsql.sql:2205 noUnsafeDynamicSql: $1
 plpgsql.sql:2207 noUnsafeDynamicSql: $1
+plpgsql.sql:2337 noConstantExecute: 'insert into foo values(5,6) returning *'
+plpgsql.sql:2347 noConstantExecute: 'insert into foo values(7,8),(9,10) returning *'
+plpgsql.sql:2389 noConstantExecute: 'select * from foo where f1 = 3'
+plpgsql.sql:2399 noConstantExecute: 'select * from foo where f1 = 0'
+plpgsql.sql:2409 noConstantExecute: 'select * from foo where f1 > 3'
+plpgsql.sql:2494 noConstantExecute: 'select * from foo where f1 > 3'
 plpgsql.sql:2544 noUnassignedOutParameters: out1
 plpgsql.sql:2543 noUnusedParameters: in1
 plpgsql.sql:2546 noUnusedVariables: in1
@@ -89,6 +104,8 @@ plpgsql.sql:2617 noShadowedParameters: f1
 plpgsql.sql:2625 noUnreadVariables: x
 plpgsql.sql:2647 noUnreadVariables: x
 plpgsql.sql:2648 noUnreadVariables: y
+plpgsql.sql:2768 noConstantExecute: 'select f1 from int4_tbl'
+plpgsql.sql:2785 noConstantExecute: 'select f1 from int4_tbl'
 plpgsql.sql:2844 noShadowedParameters: param1
 plpgsql.sql:2848 noShadowedParameters: param1
 plpgsql.sql:2848 noShadowedVariables: param1
@@ -99,21 +116,43 @@ plpgsql.sql:2989 noRefcursorName: 'fooled_ya'
 plpgsql.sql:3014 noUnreadVariables: r1
 plpgsql.sql:3017 noUnreadVariables: r2
 plpgsql.sql:3015 noShadowedVariables: c1
+plpgsql.sql:3042 noConstantExecute: 'select * from (values(10),(20)) f'
+plpgsql.sql:3060 noConstantExecute: 'select * from tabwithcols'
 plpgsql.sql:3347 noReraiseOutsideHandler: raise;
 plpgsql.sql:3410 noStackedDiagnosticsOutsideHandler: get stacked diagnostics
         _message = message_text,
         _detail = pg_exception_detail,
         _hint = pg_exception_hint;
+plpgsql.sql:3571 noConstantExecute: 'values(10),(20)'
+plpgsql.sql:3574 noConstantExecute: 'select * from (values(10),(20)) f(a) where false'
+plpgsql.sql:3596 noConstantExecute: 'select 10 into no_such_table'
 plpgsql.sql:3611 noUnreadVariables: v_var
 plpgsql.sql:3757 noUnreadVariables: x
 plpgsql.sql:3758 noUnreadVariables: x
+plpgsql.sql:3846 noConstantExecute: $ex$
+      do $$
+      declare x int = 0;
+      begin
+        x := 1 / x;
+      end;
+      $$;
+    $ex$
 plpgsql.sql:3891 noShadowedVariables: x
 plpgsql.sql:4292 noUnusedParameters: text
 plpgsql.sql:4373 noUnreadVariables: v_test
+plpgsql.sql:4425 noConstantExecute: $q$
+             EXPLAIN (TIMING off, COSTS off, VERBOSE on)
+             SELECT * FROM newtable
+           $q$
+plpgsql.sql:4462 noConstantExecute: $q$
+             EXPLAIN (TIMING off, COSTS off, VERBOSE on)
+             SELECT * FROM oldtable ot FULL JOIN newtable nt USING (id)
+           $q$
 plpgsql.sql:4511 noUnusedVariables: n
 plpgsql.sql:4532 noUnreadVariables: x
 polymorphism.sql:981 preferAssignment: select dfunc(a=>-- comment
       1) into r;
+sqljson_queryfuncs.sql:417 noConstantExecute: 'select 1 union all select 1'
 stats.sql:855 preferAssignment: SELECT (pg_stat_get_tuples_hot_updated('brin_hot'::regclass::oid) > 0) INTO updated;
 stats_ext.sql:248 noQueryInExpression: reltoastrelid::regclass FROM pg_class WHERE oid = 'tststats.t'::regclass
 transactions.sql:323 noQueryInExpression: max(a) from xacttest

@@ -155,6 +155,7 @@ export type Category =
   | "lint/noAutomaticVariableAssignment"
   | "lint/noCompositeOutParameter"
   | "lint/noConstantAssignment"
+  | "lint/noConstantExecute"
   | "lint/noCopyClientInFunction"
   | "lint/noIntoWithoutReturning"
   | "lint/noLabeledExpression"
@@ -168,10 +169,12 @@ export type Category =
   | "lint/noStackedDiagnosticsOutsideHandler"
   | "lint/noTransactionControlInFunction"
   | "lint/noUnassignedOutParameters"
+  | "lint/noUndefinedExecuteParameters"
   | "lint/noUnreachableCode"
   | "lint/noUnreadParameters"
   | "lint/noUnreadVariables"
   | "lint/noUnsafeDynamicSql"
+  | "lint/noUnusedExecuteParameters"
   | "lint/noUnusedFormatArguments"
   | "lint/noUnusedParameters"
   | "lint/noUnusedVariables"
@@ -1519,6 +1522,10 @@ export interface LinterRules {
    */
   noConstantAssignment?: RuleConfiguration_for_Null;
   /**
+   * A PL/pgSQL EXECUTE of a string constant without parameters, which can be a plain SQL statement.
+   */
+  noConstantExecute?: RuleConfiguration_for_Null;
+  /**
    * COPY FROM STDIN or COPY TO STDOUT in PL/pgSQL.
    */
   noCopyClientInFunction?: RuleConfiguration_for_Null;
@@ -1571,6 +1578,10 @@ export interface LinterRules {
    */
   noUnassignedOutParameters?: RuleConfiguration_for_Null;
   /**
+   * A $n in the SQL of a PL/pgSQL EXECUTE that its USING clause passes no value for.
+   */
+  noUndefinedExecuteParameters?: RuleConfiguration_for_Null;
+  /**
    * Statements that control can never reach in a PL/pgSQL function or DO block.
    */
   noUnreachableCode?: RuleConfiguration_for_Null;
@@ -1586,6 +1597,10 @@ export interface LinterRules {
    * A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoting it.
    */
   noUnsafeDynamicSql?: RuleConfiguration_for_Null;
+  /**
+   * A value of the USING clause of a PL/pgSQL EXECUTE that its SQL never reads.
+   */
+  noUnusedExecuteParameters?: RuleConfiguration_for_Null;
   /**
    * A format() call passes an argument that its format string never reads.
    */

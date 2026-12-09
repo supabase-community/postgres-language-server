@@ -31,6 +31,7 @@ check:
   lint/creatingEnum: 4
   lint/lockTimeoutWarning: 6
   lint/multipleAlterTable: 18
+  lint/noConstantExecute: 1
   lint/noUnusedParameters: 23
   lint/preferAssignment: 5
   lint/preferBigInt: 163

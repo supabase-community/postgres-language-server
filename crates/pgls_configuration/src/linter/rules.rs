@@ -475,6 +475,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
         severity: Severity::Error,
     },
     LinterRuleMetadata {
+        group: "performance",
+        name: "noConstantExecute",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
         group: "correctness",
         name: "noCopyClientInFunction",
         recommended: true,
@@ -554,6 +560,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     },
     LinterRuleMetadata {
         group: "correctness",
+        name: "noUndefinedExecuteParameters",
+        recommended: true,
+        severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
         name: "noUnreachableCode",
         recommended: true,
         severity: Severity::Warning,
@@ -573,6 +585,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     LinterRuleMetadata {
         group: "security",
         name: "noUnsafeDynamicSql",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noUnusedExecuteParameters",
         recommended: false,
         severity: Severity::Warning,
     },
@@ -1110,6 +1128,9 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_constant_assignment:
         Option<RuleConfiguration<pgls_analyser::options::NoConstantAssignment>>,
+    #[doc = "A PL/pgSQL EXECUTE of a string constant without parameters, which can be a plain SQL statement."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_constant_execute: Option<RuleConfiguration<pgls_analyser::options::NoConstantExecute>>,
     #[doc = "COPY FROM STDIN or COPY TO STDOUT in PL/pgSQL."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_copy_client_in_function:
@@ -1161,6 +1182,10 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unassigned_out_parameters:
         Option<RuleConfiguration<pgls_analyser::options::NoUnassignedOutParameters>>,
+    #[doc = "A $n in the SQL of a PL/pgSQL EXECUTE that its USING clause passes no value for."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_undefined_execute_parameters:
+        Option<RuleConfiguration<pgls_analyser::options::NoUndefinedExecuteParameters>>,
     #[doc = "Statements that control can never reach in a PL/pgSQL function or DO block."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unreachable_code: Option<RuleConfiguration<pgls_analyser::options::NoUnreachableCode>>,
@@ -1174,6 +1199,10 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unsafe_dynamic_sql:
         Option<RuleConfiguration<pgls_analyser::options::NoUnsafeDynamicSql>>,
+    #[doc = "A value of the USING clause of a PL/pgSQL EXECUTE that its SQL never reads."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unused_execute_parameters:
+        Option<RuleConfiguration<pgls_analyser::options::NoUnusedExecuteParameters>>,
     #[doc = "A format() call passes an argument that its format string never reads."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unused_format_arguments:
@@ -1576,6 +1605,10 @@ impl Rules {
                 .no_constant_assignment
                 .as_ref()
                 .map(RuleConfiguration::level),
+            "noConstantExecute" => self
+                .no_constant_execute
+                .as_ref()
+                .map(RuleConfiguration::level),
             "noCopyClientInFunction" => self
                 .no_copy_client_in_function
                 .as_ref()
@@ -1628,6 +1661,10 @@ impl Rules {
                 .no_unassigned_out_parameters
                 .as_ref()
                 .map(RuleConfiguration::level),
+            "noUndefinedExecuteParameters" => self
+                .no_undefined_execute_parameters
+                .as_ref()
+                .map(RuleConfiguration::level),
             "noUnreachableCode" => self
                 .no_unreachable_code
                 .as_ref()
@@ -1642,6 +1679,10 @@ impl Rules {
                 .map(RuleConfiguration::level),
             "noUnsafeDynamicSql" => self
                 .no_unsafe_dynamic_sql
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noUnusedExecuteParameters" => self
+                .no_unused_execute_parameters
                 .as_ref()
                 .map(RuleConfiguration::level),
             "noUnusedFormatArguments" => self
@@ -2078,6 +2119,10 @@ impl Rules {
                 .no_constant_assignment
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
+            "noConstantExecute" => self
+                .no_constant_execute
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
             "noCopyClientInFunction" => self
                 .no_copy_client_in_function
                 .as_ref()
@@ -2130,6 +2175,10 @@ impl Rules {
                 .no_unassigned_out_parameters
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
+            "noUndefinedExecuteParameters" => self
+                .no_undefined_execute_parameters
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
             "noUnreachableCode" => self
                 .no_unreachable_code
                 .as_ref()
@@ -2144,6 +2193,10 @@ impl Rules {
                 .and_then(RuleConfiguration::get_options),
             "noUnsafeDynamicSql" => self
                 .no_unsafe_dynamic_sql
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noUnusedExecuteParameters" => self
+                .no_unused_execute_parameters
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "noUnusedFormatArguments" => self

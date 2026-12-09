@@ -117,6 +117,8 @@ pub type NoAutomaticVariableAssignment = < lint :: correctness :: no_automatic_v
 pub type NoCompositeOutParameter = < lint :: performance :: no_composite_out_parameter :: NoCompositeOutParameter as crate :: LinterRule > :: Options ;
 pub type NoConstantAssignment =
     <lint::typecheck::no_constant_assignment::NoConstantAssignment as crate::LinterRule>::Options;
+pub type NoConstantExecute =
+    <lint::performance::no_constant_execute::NoConstantExecute as crate::LinterRule>::Options;
 pub type NoCopyClientInFunction = < lint :: correctness :: no_copy_client_in_function :: NoCopyClientInFunction as crate :: LinterRule > :: Options ;
 pub type NoIntoWithoutReturning = < lint :: correctness :: no_into_without_returning :: NoIntoWithoutReturning as crate :: LinterRule > :: Options ;
 pub type NoLabeledExpression =
@@ -136,6 +138,7 @@ pub type NoShadowedVariables =
 pub type NoStackedDiagnosticsOutsideHandler = < lint :: correctness :: no_stacked_diagnostics_outside_handler :: NoStackedDiagnosticsOutsideHandler as crate :: LinterRule > :: Options ;
 pub type NoTransactionControlInFunction = < lint :: correctness :: no_transaction_control_in_function :: NoTransactionControlInFunction as crate :: LinterRule > :: Options ;
 pub type NoUnassignedOutParameters = < lint :: correctness :: no_unassigned_out_parameters :: NoUnassignedOutParameters as crate :: LinterRule > :: Options ;
+pub type NoUndefinedExecuteParameters = < lint :: correctness :: no_undefined_execute_parameters :: NoUndefinedExecuteParameters as crate :: LinterRule > :: Options ;
 pub type NoUnreachableCode =
     <lint::correctness::no_unreachable_code::NoUnreachableCode as crate::LinterRule>::Options;
 pub type NoUnreadParameters =
@@ -144,6 +147,7 @@ pub type NoUnreadVariables =
     <lint::correctness::no_unread_variables::NoUnreadVariables as crate::LinterRule>::Options;
 pub type NoUnsafeDynamicSql =
     <lint::security::no_unsafe_dynamic_sql::NoUnsafeDynamicSql as crate::LinterRule>::Options;
+pub type NoUnusedExecuteParameters = < lint :: correctness :: no_unused_execute_parameters :: NoUnusedExecuteParameters as crate :: LinterRule > :: Options ;
 pub type NoUnusedFormatArguments = < lint :: correctness :: no_unused_format_arguments :: NoUnusedFormatArguments as crate :: LinterRule > :: Options ;
 pub type NoUnusedParameters =
     <lint::correctness::no_unused_parameters::NoUnusedParameters as crate::LinterRule>::Options;

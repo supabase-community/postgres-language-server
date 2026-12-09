@@ -35,9 +35,11 @@ Code that fails at runtime for reasons other than names or types.
 | [noStackedDiagnosticsOutsideHandler](./rules/no-stacked-diagnostics-outside-handler.md) ✅ | `GET STACKED DIAGNOSTICS` outside an exception handler. | [plpgsql_check/getdiag-outside-handler](https://github.com/okbob/plpgsql_check) |
 | [noTransactionControlInFunction](./rules/no-transaction-control-in-function.md) ✅ | Transaction control that PL/pgSQL rejects when it runs. | [plpgsql_check/commit-in-function](https://github.com/okbob/plpgsql_check), [plpgsql_check/commit-in-subtransaction](https://github.com/okbob/plpgsql_check), [plpgsql_check/sql-transaction-stmt](https://github.com/okbob/plpgsql_check) |
 | [noUnassignedOutParameters](./rules/no-unassigned-out-parameters.md) | `OUT` parameters of a PL/pgSQL function or procedure that its body never assigns. | [plpgsql_check/unmodified-out](https://github.com/okbob/plpgsql_check) |
+| [noUndefinedExecuteParameters](./rules/no-undefined-execute-parameters.md) ✅ | A `$n` in the SQL of a PL/pgSQL `EXECUTE` that its `USING` clause passes no value for. | [plpgsql_check/execute-missing-param](https://github.com/okbob/plpgsql_check) |
 | [noUnreachableCode](./rules/no-unreachable-code.md) ✅ | Statements that control can never reach in a PL/pgSQL function or `DO` block. | [plpgsql_check/unreachable-code](https://github.com/okbob/plpgsql_check) |
 | [noUnreadParameters](./rules/no-unread-parameters.md) | Parameters of a PL/pgSQL function or procedure that its body assigns but never reads. | [plpgsql_check/never-read-parameter](https://github.com/okbob/plpgsql_check) |
 | [noUnreadVariables](./rules/no-unread-variables.md) | Variables of a PL/pgSQL function or `DO` block that are assigned but never read. | [plpgsql_check/never-read-variable](https://github.com/okbob/plpgsql_check) |
+| [noUnusedExecuteParameters](./rules/no-unused-execute-parameters.md) | A value of the `USING` clause of a PL/pgSQL `EXECUTE` that its SQL never reads. | [plpgsql_check/execute-unused-using](https://github.com/okbob/plpgsql_check) |
 | [noUnusedFormatArguments](./rules/no-unused-format-arguments.md) | A `format()` call passes an argument that its format string never reads. | [plpgsql_check/format-unused-args](https://github.com/okbob/plpgsql_check) |
 | [noUnusedParameters](./rules/no-unused-parameters.md) | Parameters of a PL/pgSQL function or procedure that its body never uses. | [plpgsql_check/unused-parameter](https://github.com/okbob/plpgsql_check) |
 | [noUnusedVariables](./rules/no-unused-variables.md) | Variables that a PL/pgSQL function or `DO` block declares but never uses. | [plpgsql_check/unused-variable](https://github.com/okbob/plpgsql_check) |
@@ -96,6 +98,7 @@ Code that loses data or breaks existing clients.
 | Rule | Description | Source |
 | --- | --- | --- |
 | [noCompositeOutParameter](./rules/no-composite-out-parameter.md) | Composite `OUT` parameters of a PL/pgSQL function or procedure with other `OUT` parameters. | [plpgsql_check/composite-out-not-single](https://github.com/okbob/plpgsql_check) |
+| [noConstantExecute](./rules/no-constant-execute.md) | A PL/pgSQL `EXECUTE` of a string constant without parameters, which can be a plain SQL statement. | [plpgsql_check/execute-constant](https://github.com/okbob/plpgsql_check) |
 | [preferAssignment](./rules/prefer-assignment.md) | `SELECT expr INTO variable` without a `FROM` in a PL/pgSQL function or `DO` block, where an assignment `variable := expr` does the same. | [plpgsql_check/select-into-assign](https://github.com/okbob/plpgsql_check) |
 
 ## Safety

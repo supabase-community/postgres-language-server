@@ -1,5 +1,5 @@
 use crate::NodeEnum;
-use crate::protobuf::{PLpgSqlExpr, ScanToken, SelectStmt, Token};
+use crate::protobuf::{PLpgSqlExpr, ScanToken, SelectStmt, Token, a_const};
 
 /// The `parse_mode` of an expression that is a whole SQL statement, [`RAW_PARSE_DEFAULT`]. The
 /// others are expressions and assignments, like `x > 0` and `x := f(y)`.
@@ -55,6 +55,47 @@ impl PLpgSqlExpr {
         };
         match parsed.ok()?.into_root()? {
             NodeEnum::SelectStmt(select) => Some(*select),
+            _ => None,
+        }
+    }
+
+    /// The value of an expression that is a single string constant, like the SQL `select 1` of
+    /// `EXECUTE 'select 1'`, also an `E'...'`, `U&'...'` or dollar-quoted one, and one continued
+    /// on the next line. `None` for any other expression, like a concatenation, a cast or a call
+    /// of `format()`, whose value isn't certain before it runs.
+    ///
+    /// Cost: a scan and, for a string constant, a parse of the expression.
+    pub fn string_constant(&self) -> Option<String> {
+        let value = self.value()?;
+        let tokens: Vec<Token> = crate::scan(value)
+            .ok()?
+            .tokens
+            .iter()
+            .map(|token| token.token())
+            .filter(|token| !matches!(token, Token::SqlComment | Token::CComment))
+            .collect();
+        if !matches!(
+            tokens.as_slice(),
+            [Token::Sconst] | [Token::Usconst] | [Token::Usconst, Token::Uescape, Token::Sconst]
+        ) {
+            return None;
+        }
+        let NodeEnum::SelectStmt(select) =
+            crate::parse(&format!("SELECT {value}")).ok()?.into_root()?
+        else {
+            return None;
+        };
+        let [target] = select.target_list.as_slice() else {
+            return None;
+        };
+        let NodeEnum::ResTarget(target) = target.node.as_ref()? else {
+            return None;
+        };
+        match target.val.as_deref()?.node.as_ref()? {
+            NodeEnum::AConst(constant) => match constant.val.as_ref()? {
+                a_const::Val::Sval(string) => Some(string.sval.clone()),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -217,6 +258,46 @@ mod tests {
                 ("SELECT x", None),
                 // `RETURN x` returns the variable, without an expression.
                 ("x > 0", Some("x > 0")),
+            ]
+        );
+    }
+
+    #[test]
+    fn string_constants() {
+        let result = parse_plpgsql(
+            r"create function f(t text) returns void language plpgsql as $f$
+            begin
+              execute 'select ''a''';
+              execute E'select \'b\'';
+              execute U&'select !0063' uescape '!';
+              execute $q$select 'd'$q$;
+              execute 'select '
+                'e' /* continued */;
+              execute 'select ' || t;
+              execute 'select 1'::text;
+              execute format('select %L', t);
+              execute t;
+            end $f$",
+        )
+        .unwrap();
+        let function = result.function().unwrap();
+        let constants: Vec<_> = function
+            .statements()
+            .filter_map(|stmt| stmt.dynamic_query())
+            .map(|query| query.string_constant())
+            .collect();
+        assert_eq!(
+            constants,
+            [
+                Some("select 'a'".to_owned()),
+                Some("select 'b'".to_owned()),
+                Some("select c".to_owned()),
+                Some("select 'd'".to_owned()),
+                Some("select e".to_owned()),
+                None,
+                None,
+                None,
+                None,
             ]
         );
     }
