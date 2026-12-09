@@ -97,6 +97,7 @@ Code that loses data or breaks existing clients.
 | --- | --- | --- |
 | [noCompositeOutParameter](<https://pg-language-server.com/main/reference/rules/no-composite-out-parameter/index.md>) | Composite `OUT` parameters of a PL/pgSQL function or procedure with other `OUT` parameters. | [plpgsql\_check/composite-out-not-single](<https://github.com/okbob/plpgsql_check>) |
 | [noConstantExecute](<https://pg-language-server.com/main/reference/rules/no-constant-execute/index.md>) | A PL/pgSQL `EXECUTE` of a string constant without parameters, which can be a plain SQL statement. | [plpgsql\_check/execute-constant](<https://github.com/okbob/plpgsql_check>) |
+| [noImplicitAssignmentCast](<https://pg-language-server.com/main/reference/rules/no-implicit-assignment-cast/index.md>) | A value of a PL/pgSQL function or `DO` block that is converted to the type of the variable it is assigned to each time it runs. | [plpgsql\_check/assign-cast-perf](<https://github.com/okbob/plpgsql_check>) |
 | [preferAssignment](<https://pg-language-server.com/main/reference/rules/prefer-assignment/index.md>) | `SELECT expr INTO variable` without a `FROM` in a PL/pgSQL function or `DO` block, where an assignment `variable := expr` does the same. | [plpgsql\_check/select-into-assign](<https://github.com/okbob/plpgsql_check>) |
 
 ## Safety
@@ -175,11 +176,12 @@ Code that fails at runtime because of names or types.
 | Rule | Description | Source |
 | --- | --- | --- |
 | [ambiguousColumn](<https://pg-language-server.com/main/reference/rules/ambiguous-column/index.md>) ✅ 🔌 | An unqualified column name matches columns of more than one relation in scope. |  |
-| [assignmentTypeMismatch](<https://pg-language-server.com/main/reference/rules/assignment-type-mismatch/index.md>) ✅ 🔌 | An expression assigned to a column cannot be coerced to that column's type. |  |
+| [assignmentTypeMismatch](<https://pg-language-server.com/main/reference/rules/assignment-type-mismatch/index.md>) ✅ 🔌 | An expression assigned to a column or a PL/pgSQL variable cannot be coerced to its type. | [plpgsql\_check/assign-cast-no-assign](<https://github.com/okbob/plpgsql_check>), [plpgsql\_check/assign-cast-none](<https://github.com/okbob/plpgsql_check>), [plpgsql\_check/composite-to-scalar](<https://github.com/okbob/plpgsql_check>), [plpgsql\_check/scalar-to-composite](<https://github.com/okbob/plpgsql_check>) |
 | [functionArgumentMismatch](<https://pg-language-server.com/main/reference/rules/function-argument-mismatch/index.md>) ✅ 🔌 | A function name and argument count exist, but its argument types do not select exactly one overload, or `CALL` selects a function that isn't a procedure. |  |
 | [functionReturnTypeMismatch](<https://pg-language-server.com/main/reference/rules/function-return-type-mismatch/index.md>) ✅ 🔌 | The final statement of a SQL function doesn't return what the function is declared to return. |  |
 | [generatedColumnAssignment](<https://pg-language-server.com/main/reference/rules/generated-column-assignment/index.md>) ✅ 🔌 | An `INSERT` or `UPDATE` assigns a value to a generated column or a `GENERATED ALWAYS` identity column. |  |
 | [insertColumnMismatch](<https://pg-language-server.com/main/reference/rules/insert-column-mismatch/index.md>) ✅ 🔌 | An `INSERT` has a different number of target columns than values. |  |
+| [intoTargetMismatch](<https://pg-language-server.com/main/reference/rules/into-target-mismatch/index.md>) 🔌 | A query of a PL/pgSQL function or `DO` block returns more or fewer columns than the variables it is assigned to. | [plpgsql\_check/into-target-count](<https://github.com/okbob/plpgsql_check>) |
 | [invalidCast](<https://pg-language-server.com/main/reference/rules/invalid-cast/index.md>) ✅ 🔌 | An explicit cast is not permitted between the source and target types. |  |
 | [invalidMerge](<https://pg-language-server.com/main/reference/rules/invalid-merge/index.md>) ✅ 🔌 | A `MERGE`, or `merge_action()`, that Postgres rejects. |  |
 | [invalidSelectInto](<https://pg-language-server.com/main/reference/rules/invalid-select-into/index.md>) ✅ 🔌 | A `SELECT ... INTO` that Postgres rejects. |  |

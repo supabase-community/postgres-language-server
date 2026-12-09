@@ -1914,6 +1914,11 @@
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/execute-constant</a></td>
 </tr>
 <tr>
+<td><a href=".././rules/no-implicit-assignment-cast/">noImplicitAssignmentCast</a></td>
+<td>A value of a PL/pgSQL function or <code>DO</code> block that is converted to the type of the variable it is assigned to each time it runs.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/assign-cast-perf</a></td>
+</tr>
+<tr>
 <td><a href=".././rules/prefer-assignment/">preferAssignment</a></td>
 <td><code>SELECT expr INTO variable</code> without a <code>FROM</code> in a PL/pgSQL function or <code>DO</code> block, where an assignment <code>variable := expr</code> does the same.</td>
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/select-into-assign</a></td>
@@ -2217,8 +2222,8 @@
 </tr>
 <tr>
 <td><a href=".././rules/assignment-type-mismatch/">assignmentTypeMismatch</a> ✅ 🔌</td>
-<td>An expression assigned to a column cannot be coerced to that column's type.</td>
-<td></td>
+<td>An expression assigned to a column or a PL/pgSQL variable cannot be coerced to its type.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/assign-cast-no-assign</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/assign-cast-none</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/composite-to-scalar</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/scalar-to-composite</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/function-argument-mismatch/">functionArgumentMismatch</a> ✅ 🔌</td>
@@ -2239,6 +2244,11 @@
 <td><a href=".././rules/insert-column-mismatch/">insertColumnMismatch</a> ✅ 🔌</td>
 <td>An <code>INSERT</code> has a different number of target columns than values.</td>
 <td></td>
+</tr>
+<tr>
+<td><a href=".././rules/into-target-mismatch/">intoTargetMismatch</a> 🔌</td>
+<td>A query of a PL/pgSQL function or <code>DO</code> block returns more or fewer columns than the variables it is assigned to.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/into-target-count</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/invalid-cast/">invalidCast</a> ✅ 🔌</td>

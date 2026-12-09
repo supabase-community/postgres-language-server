@@ -1363,10 +1363,20 @@
 
 <h1 id="assignmenttypemismatch">assignmentTypeMismatch<a class="headerlink" href="#assignmenttypemismatch" title="Permanent link">&para;</a></h1>
 <p><strong>Group</strong> <a href="../../rules/#typecheck"><code>typecheck</code></a> · <strong>Recommended</strong> · <strong>Needs a database connection</strong> · <strong>Since</strong> <code>0.27.0</code><br />
-<strong>Diagnostic</strong> <code>lint/assignmentTypeMismatch</code> · <strong>Postgres error</strong> <code>42804</code></p>
+<strong>Diagnostic</strong> <code>lint/assignmentTypeMismatch</code> · <strong>Postgres error</strong> <code>42804</code>, <code>22P02</code></p>
+<p><strong>Sources</strong>: inspired by <a href="https://github.com/okbob/plpgsql_check"><code>plpgsql_check/assign-cast-no-assign</code></a>, <a href="https://github.com/okbob/plpgsql_check"><code>plpgsql_check/assign-cast-none</code></a>, <a href="https://github.com/okbob/plpgsql_check"><code>plpgsql_check/composite-to-scalar</code></a>, <a href="https://github.com/okbob/plpgsql_check"><code>plpgsql_check/scalar-to-composite</code></a></p>
 <h2 id="description">Description<a class="headerlink" href="#description" title="Permanent link">&para;</a></h2>
-<p>An expression assigned to a column cannot be coerced to that column's type.</p>
+<p>An expression assigned to a column or a PL/pgSQL variable cannot be coerced to its type.</p>
 <p>Postgres raises <code>42804 datatype_mismatch</code> for these statements.</p>
+<p>In a PL/pgSQL function or <code>DO</code> block, a value that has no assignment cast to the type of
+the variable it is assigned to is converted through its text: the output of its type,
+then the input of the variable's type (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L2783"><code>transformPLAssignStmt</code></a>,
+<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L7942"><code>get_cast_hashentry</code></a>). The rule reports the conversions whose text the input certainly
+rejects, which fail with <code>22P02 invalid_text_representation</code> when they run, for every
+value but <code>NULL</code>, like a <code>boolean</code>, a date or a <code>uuid</code> assigned to an <code>int</code>, a row or an
+array to a number or a <code>boolean</code>, and a number or a date to a row or an array. It checks
+assignments (<code>x := value</code>), the defaults of variables, and the variables of <code>INTO</code> and of
+a <code>FOR</code> loop over a query.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">create</span><span class="w"> </span><span class="k">table</span><span class="w"> </span><span class="n">typecheck_assignment</span><span class="w"> </span><span class="p">(</span><span class="n">qty</span><span class="w"> </span><span class="nb">integer</span><span class="p">);</span>
@@ -1383,9 +1393,42 @@
 
 <span class="w">  </span>i<span class="w"> </span>You<span class="w"> </span>will<span class="w"> </span>need<span class="w"> </span>to<span class="w"> </span>rewrite<span class="w"> </span>or<span class="w"> </span>cast<span class="w"> </span>the<span class="w"> </span>expression.
 </code></pre></div>
+<div class="highlight"><pre><span></span><code><span class="k">create</span><span class="w"> </span><span class="k">function</span><span class="w"> </span><span class="n">typecheck_flag</span><span class="p">(</span><span class="n">done</span><span class="w"> </span><span class="nb">boolean</span><span class="p">)</span><span class="w"> </span><span class="k">returns</span><span class="w"> </span><span class="nb">int</span><span class="w"> </span><span class="k">language</span><span class="w"> </span><span class="n">plpgsql</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="err">$$</span>
+<span class="k">declare</span>
+<span class="w">  </span><span class="n">n</span><span class="w"> </span><span class="nb">int</span><span class="p">;</span>
+<span class="k">begin</span>
+<span class="w">  </span><span class="n">n</span><span class="w"> </span><span class="p">:</span><span class="o">=</span><span class="w"> </span><span class="n">done</span><span class="p">;</span>
+<span class="w">  </span><span class="k">return</span><span class="w"> </span><span class="n">n</span><span class="p">;</span>
+<span class="k">end</span>
+<span class="err">$$</span><span class="p">;</span>
+</code></pre></div>
+<div class="highlight"><pre><span></span><code>code-block.sql:5:3<span class="w"> </span>lint/assignmentTypeMismatch<span class="w"> </span>━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+<span class="w">  </span>×<span class="w"> </span>Variable<span class="w"> </span>n<span class="w"> </span>is<span class="w"> </span>of<span class="w"> </span><span class="nb">type</span><span class="w"> </span>integer<span class="w"> </span>but<span class="w"> </span>the<span class="w"> </span>value<span class="w"> </span>is<span class="w"> </span>of<span class="w"> </span><span class="nb">type</span><span class="w"> </span>boolean.
+
+<span class="w">    </span><span class="m">3</span><span class="w"> </span>│<span class="w">   </span>n<span class="w"> </span>int<span class="p">;</span>
+<span class="w">    </span><span class="m">4</span><span class="w"> </span>│<span class="w"> </span>begin
+<span class="w">  </span>&gt;<span class="w"> </span><span class="m">5</span><span class="w"> </span>│<span class="w">   </span>n<span class="w"> </span>:<span class="o">=</span><span class="w"> </span><span class="k">done</span><span class="p">;</span>
+<span class="w">      </span>│<span class="w">   </span>^^^^^^^^^^
+<span class="w">    </span><span class="m">6</span><span class="w"> </span>│<span class="w">   </span><span class="k">return</span><span class="w"> </span>n<span class="p">;</span>
+<span class="w">    </span><span class="m">7</span><span class="w"> </span>│<span class="w"> </span>end
+
+<span class="w">  </span>i<span class="w"> </span>There<span class="w"> </span>is<span class="w"> </span>no<span class="w"> </span>assignment<span class="w"> </span>cast<span class="w"> </span>from<span class="w"> </span>boolean<span class="w"> </span>to<span class="w"> </span>integer,<span class="w"> </span>so<span class="w"> </span>PL/pgSQL<span class="w"> </span>converts<span class="w"> </span>the<span class="w"> </span>value<span class="w"> </span>through<span class="w"> </span>its<span class="w"> </span>text,<span class="w"> </span>which<span class="w"> </span>integer<span class="w"> </span>doesn<span class="err">'</span>t<span class="w"> </span>accept.<span class="w"> </span>It<span class="w"> </span>fails<span class="w"> </span>when<span class="w"> </span>it<span class="w"> </span>runs.
+
+<span class="w">  </span>i<span class="w"> </span>Convert<span class="w"> </span>the<span class="w"> </span>value<span class="w"> </span>explicitly,<span class="w"> </span>or<span class="w"> </span>change<span class="w"> </span>the<span class="w"> </span><span class="nb">type</span><span class="w"> </span>of<span class="w"> </span>the<span class="w"> </span>variable.
+</code></pre></div>
 <h3 id="valid">Valid<a class="headerlink" href="#valid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">create</span><span class="w"> </span><span class="k">table</span><span class="w"> </span><span class="n">typecheck_assignment</span><span class="w"> </span><span class="p">(</span><span class="n">qty</span><span class="w"> </span><span class="nb">integer</span><span class="p">);</span>
 <span class="k">insert</span><span class="w"> </span><span class="k">into</span><span class="w"> </span><span class="n">typecheck_assignment</span><span class="w"> </span><span class="k">values</span><span class="w"> </span><span class="p">(</span><span class="mi">1</span><span class="p">);</span>
+</code></pre></div>
+<div class="highlight"><pre><span></span><code><span class="k">create</span><span class="w"> </span><span class="k">function</span><span class="w"> </span><span class="n">typecheck_flag</span><span class="p">(</span><span class="n">done</span><span class="w"> </span><span class="nb">boolean</span><span class="p">)</span><span class="w"> </span><span class="k">returns</span><span class="w"> </span><span class="nb">int</span><span class="w"> </span><span class="k">language</span><span class="w"> </span><span class="n">plpgsql</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="err">$$</span>
+<span class="k">declare</span>
+<span class="w">  </span><span class="n">n</span><span class="w"> </span><span class="nb">int</span><span class="p">;</span>
+<span class="k">begin</span>
+<span class="w">  </span><span class="n">n</span><span class="w"> </span><span class="p">:</span><span class="o">=</span><span class="w"> </span><span class="k">case</span><span class="w"> </span><span class="k">when</span><span class="w"> </span><span class="n">done</span><span class="w"> </span><span class="k">then</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="mi">0</span><span class="w"> </span><span class="k">end</span><span class="p">;</span>
+<span class="w">  </span><span class="k">return</span><span class="w"> </span><span class="n">n</span><span class="p">;</span>
+<span class="k">end</span>
+<span class="err">$$</span><span class="p">;</span>
 </code></pre></div>
 <h2 id="how-to-configure">How to configure<a class="headerlink" href="#how-to-configure" title="Permanent link">&para;</a></h2>
 <div class="highlight"><pre><span></span><code><span class="p">{</span>
