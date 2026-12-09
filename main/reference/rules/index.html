@@ -1597,9 +1597,19 @@
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/commit-in-function</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/commit-in-subtransaction</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/sql-transaction-stmt</a></td>
 </tr>
 <tr>
+<td><a href=".././rules/no-unassigned-out-parameters/">noUnassignedOutParameters</a></td>
+<td><code>OUT</code> parameters of a PL/pgSQL function or procedure that its body never assigns.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/unmodified-out</a></td>
+</tr>
+<tr>
 <td><a href=".././rules/no-unreachable-code/">noUnreachableCode</a> ✅</td>
 <td>Statements that control can never reach in a PL/pgSQL function or <code>DO</code> block.</td>
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/unreachable-code</a></td>
+</tr>
+<tr>
+<td><a href=".././rules/no-unread-parameters/">noUnreadParameters</a></td>
+<td>Parameters of a PL/pgSQL function or procedure that its body assigns but never reads.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/never-read-parameter</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/no-unread-variables/">noUnreadVariables</a></td>
@@ -1610,6 +1620,11 @@
 <td><a href=".././rules/no-unused-format-arguments/">noUnusedFormatArguments</a></td>
 <td>A <code>format()</code> call passes an argument that its format string never reads.</td>
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/format-unused-args</a></td>
+</tr>
+<tr>
+<td><a href=".././rules/no-unused-parameters/">noUnusedParameters</a></td>
+<td>Parameters of a PL/pgSQL function or procedure that its body never uses.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/unused-parameter</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/no-unused-variables/">noUnusedVariables</a></td>

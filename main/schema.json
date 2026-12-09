@@ -1876,8 +1876,30 @@
             }
           ]
         },
+        "noUnassignedOutParameters": {
+          "description": "OUT parameters of a PL/pgSQL function or procedure that its body never assigns.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "noUnreachableCode": {
           "description": "Statements that control can never reach in a PL/pgSQL function or DO block.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noUnreadParameters": {
+          "description": "Parameters of a PL/pgSQL function or procedure that its body assigns but never reads.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
@@ -1900,6 +1922,17 @@
         },
         "noUnusedFormatArguments": {
           "description": "A format() call passes an argument that its format string never reads.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noUnusedParameters": {
+          "description": "Parameters of a PL/pgSQL function or procedure that its body never uses.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
