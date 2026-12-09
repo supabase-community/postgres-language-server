@@ -2,7 +2,7 @@
 source: crates/pgls_analyser/tests/postgres_regress.rs
 expression: "report(&version, &analysed, &rejected, &artefacts, &known_false_positives)"
 ---
-REL_16_15: 43812 statements and 1912 in function bodies, 1739 findings on statements Postgres rejected
+REL_16_15: 43812 statements and 1912 in function bodies, 1740 findings on statements Postgres rejected
 
 ambiguousColumn 42702: 6
 ambiguousColumn 42712: 2
@@ -10,7 +10,7 @@ ambiguousColumn 42P01: 1
 banDuplicateColumnAssignments 42601: 1
 banDuplicateColumnAssignments 42701: 2
 functionArgumentMismatch 42725: 5
-functionArgumentMismatch 42883: 4
+functionArgumentMismatch 42883: 5
 functionReturnTypeMismatch 42P13: 6
 generatedColumnAssignment 428C9: 13
 insertColumnMismatch 42601: 6
@@ -1173,6 +1173,7 @@ polymorphism.sql:607:1 42P01 unknownRelation
 polymorphism.sql:668:1 42883 unknownFunction
 polymorphism.sql:696:1 42883 functionArgumentMismatch
 polymorphism.sql:697:1 42883 functionArgumentMismatch
+polymorphism.sql:698:1 42883 functionArgumentMismatch
 polymorphism.sql:723:1 42883 unknownFunction
 polymorphism.sql:756:1 42725 functionArgumentMismatch
 polymorphism.sql:776:1 42725 functionArgumentMismatch
