@@ -17,7 +17,7 @@ use pgls_query::protobuf::{
     PLpgSqlResolveOption, PLpgSqlStmt, PLpgSqlTrigtype, PLpgSqlTypeType, PLpgSqlVar, ScanToken,
     Token, p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
 };
-use pgls_query::{Identifier, NodeEnum, QualifiedName};
+use pgls_query::{CASE_VARIABLE_PREFIX, Identifier, NodeEnum, QualifiedName};
 use pgls_query_ext::{
     function_body::EmbeddedStatement,
     plpgsql_body::{PlpgsqlBody, VariableLocation},
@@ -253,6 +253,27 @@ impl PlpgsqlScope {
     pub(crate) fn has_label(&self, label: &str) -> bool {
         self.blocks()
             .any(|block| block.label.as_deref() == Some(label))
+    }
+
+    /// The variables that an unqualified name at the expression can refer to, innermost block
+    /// first: of each name the innermost one, declared before the expression. Leaves out the
+    /// variable that a `CASE` compares its `WHEN` values with ([`make_case`]), which no name in
+    /// the body can refer to, and the names of `ALIAS FOR` declarations.
+    ///
+    /// Cost: O(variables of the enclosing blocks).
+    ///
+    /// [`make_case`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L4041
+    pub fn visible_variables(&self) -> Vec<&PlpgsqlVariable> {
+        let mut names = std::collections::HashSet::new();
+        self.blocks()
+            .flat_map(|block| &block.variables)
+            .filter_map(|&index| self.names.variables.get(index))
+            .filter(|variable| {
+                variable.dno < self.declared_before
+                    && !variable.name.starts_with(CASE_VARIABLE_PREFIX)
+                    && names.insert(variable.name.as_str())
+            })
+            .collect()
     }
 
     fn may_be_alias(&self, name: &str) -> bool {
