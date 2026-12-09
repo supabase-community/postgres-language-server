@@ -53,6 +53,9 @@ pub(crate) struct EventEmitter {
     trailing_comments: HashMap<i32, Vec<Comment>>,
     /// Comments waiting for the END of the CASE at this source location.
     comments_before_case_end: HashMap<i32, Vec<Comment>>,
+    /// Comments after the last token of a statement without a node with a location, waiting for
+    /// the terminator.
+    comments_ending_statement: Vec<Comment>,
     /// Line comments written after a list comma, waiting for the emitter to reach that comma.
     comments_after_separator: Vec<Comment>,
     /// `config.layout` as configured, while `with_layout` overrides it for part of a statement.
@@ -98,6 +101,7 @@ impl EventEmitter {
             leading_comments,
             trailing_comments,
             comments_before_case_end: HashMap::new(),
+            comments_ending_statement: Vec::new(),
             truncated_identifiers: HashMap::new(),
             node_locations: Vec::new(),
             comments_after_separator: Vec::new(),
@@ -114,6 +118,33 @@ impl EventEmitter {
             .comments_before_case_end
             .remove(&location)
             .unwrap_or_default();
+        self.emit_trailing_comments(comments);
+    }
+
+    /// Comments after the last token of a statement that has no node with a location.
+    pub(crate) fn set_comments_ending_statement(&mut self, comments: Vec<Comment>) {
+        self.comments_ending_statement = comments;
+    }
+
+    /// Emits and consumes the comments after the last token of the statement that no node took:
+    /// those of a statement without a node with a location, and those following its last node when
+    /// the printer writes that node without its comments, like the value of `set a = a -- why`.
+    /// Call it right after the statement, before its terminator.
+    pub(crate) fn take_comments_ending_statement(&mut self) {
+        let mut comments = std::mem::take(&mut self.comments_ending_statement);
+        if let Some(last) = self.node_locations.last()
+            && let Some(trailing) = self.trailing_comments.get_mut(last)
+        {
+            let (ending, rest): (Vec<_>, Vec<_>) = std::mem::take(trailing)
+                .into_iter()
+                .partition(|comment| comment.ends_statement);
+            if rest.is_empty() {
+                self.trailing_comments.remove(last);
+            } else {
+                *trailing = rest;
+            }
+            comments.extend(ending);
+        }
         self.emit_trailing_comments(comments);
     }
 
@@ -333,6 +364,7 @@ impl EventEmitter {
                 .values()
                 .map(Vec::len)
                 .sum::<usize>()
+            + self.comments_ending_statement.len()
             + self.comments_after_separator.len()
     }
 

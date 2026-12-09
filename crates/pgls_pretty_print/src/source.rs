@@ -18,6 +18,28 @@ impl<'a> Source<'a> {
         Self { sql, tokens }
     }
 
+    /// Where the statement ends: the end of its last token, and the start of the `;` after it, or
+    /// the end of `sql` when there is none. Comments between the two end the statement.
+    pub(crate) fn statement_end(&self) -> Option<(usize, usize)> {
+        let is_terminator = |token: &ScanToken| Token::try_from(token.token) == Ok(Token::Ascii59);
+        let last = self.tokens.iter().rposition(|token| {
+            !is_terminator(token)
+                && !matches!(
+                    Token::try_from(token.token),
+                    Ok(Token::SqlComment | Token::CComment)
+                )
+        })?;
+        let last_token_end = usize::from(self.tokens.get(last)?.range()?.end());
+        let terminator_start = self
+            .tokens
+            .iter()
+            .skip(last + 1)
+            .find(|token| is_terminator(token))
+            .and_then(ScanToken::range)
+            .map_or(self.sql.len(), |range| usize::from(range.start()));
+        Some((last_token_end, terminator_start))
+    }
+
     /// How many string constants of `sql` are empty, like `''`, `E''` or `$$$$`.
     pub(crate) fn empty_string_count(&self) -> usize {
         self.tokens
