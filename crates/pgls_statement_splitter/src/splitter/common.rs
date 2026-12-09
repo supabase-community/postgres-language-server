@@ -96,9 +96,34 @@ impl Splitter<'_> {
 
         let (mut atomic_depth, mut case_depth): (usize, usize) =
             if atomic { (1, 0) } else { (0, 1) };
+        // The parentheses open in a `CASE` outside `BEGIN ATOMIC`, which can hold a query.
+        let mut paren_depth: usize = 0;
 
         loop {
             match self.current() {
+                // No expression holds a `;`, so outside `BEGIN ATOMIC` it ends the statement even
+                // in a `CASE`, as in psql, which tracks `CASE` only in a `BEGIN` body. The `case`
+                // was a column label after a keyword, e.g. `select before case;`, or isn't
+                // finished.
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/fe_utils/psqlscan.l#L1077
+                SyntaxKind::SEMICOLON if !atomic => break,
+                // Nor does one hold the reserved `SELECT` or `CREATE` outside parentheses, as a
+                // query in an expression is in parentheses, other than as a label after `AS` or a
+                // `.`. If the statement up to it parses, the `case` was a column label, e.g. the
+                // `case` after the column `int` in `select#int case SELECT 1`, and the caller
+                // decides whether the keyword starts a statement. If not, the `CASE` isn't
+                // finished, e.g. `select case when select 2`, and stays one statement.
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L15557
+                SyntaxKind::SELECT_KW | SyntaxKind::CREATE_KW
+                    if !atomic
+                        && paren_depth == 0
+                        && !self.at_label()
+                        && self.after_finished_statement() =>
+                {
+                    break;
+                }
+                SyntaxKind::L_PAREN if !atomic => paren_depth += 1,
+                SyntaxKind::R_PAREN if !atomic => paren_depth = paren_depth.saturating_sub(1),
                 SyntaxKind::CASE_KW if self.opens_case() => case_depth += 1,
                 SyntaxKind::BEGIN_KW
                     if case_depth == 0
@@ -274,18 +299,19 @@ impl Splitter<'_> {
                             // whether it starts a statement after all. A keyword that needs an
                             // operand can also be a name that ends a finished statement, like the
                             // column label `when` in `select d when`.
-                            if self.at_operand() {
-                                if self.after_name_keyword() && self.after_finished_statement() {
-                                    self.unfinished_keywords.push(self.current_pos);
-                                } else {
-                                    self.operand_keywords.push(self.current_pos);
-                                }
+                            let operand = if self.at_operand() {
+                                !(self.after_name_keyword() && self.after_finished_statement())
                             } else if self.after_unfinished_statement() {
-                                self.unfinished_keywords.push(self.current_pos);
+                                false
                             } else {
                                 break;
+                            };
+                            if operand {
+                                self.operand_keywords.push(self.current_pos);
+                            } else {
+                                self.unfinished_keywords.push(self.current_pos);
                             }
-                            if !self.hold_back_statement_starts {
+                            if !self.hold_back.holds(operand) {
                                 break;
                             }
                             // Held back, it's a name, so it doesn't start the query of an
