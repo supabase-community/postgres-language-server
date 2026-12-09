@@ -122,7 +122,7 @@ impl<'a> Query<'a> for ReturningAliasMatch<'a> {
 
         while let Some(m) = matches.next() {
             let capture = |index| {
-                m.captures
+                m.captures()
                     .iter()
                     .find(|capture| Some(capture.index) == index)
                     .map(|capture| capture.node)
