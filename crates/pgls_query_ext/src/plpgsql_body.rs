@@ -383,6 +383,39 @@ impl<'a> PlpgsqlBody<'a> {
         Some(self.to_statement(token.range))
     }
 
+    /// The range in the statement of the head of the body: its first token that isn't a comment,
+    /// like `DECLARE` or `BEGIN`, and the comments before it. Where a finding about the whole
+    /// function goes: it starts on the line of the body's first token, like plpgsql_check's
+    /// findings without a statement. `None` if the body has no tokens.
+    ///
+    /// Takes O(comments before the head).
+    pub fn head(&self) -> Option<TextRange> {
+        let tokens = &self.split.tokens;
+        let first = tokens.first()?;
+        let head = tokens
+            .iter()
+            .find(|token| !token.is_comment())
+            .unwrap_or(first);
+        Some(self.to_statement(TextRange::new(first.range.start(), head.range.end())))
+    }
+
+    /// The range in the statement of the `END` of the body's block, where control reaches the end
+    /// of the function: the last `END` of the body, which only a label, a `;` and comments can
+    /// follow ([`pl_function`]). `None` if the body has none.
+    ///
+    /// Takes O(tokens after the `END`).
+    ///
+    /// [`pl_function`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L374
+    pub fn end(&self) -> Option<TextRange> {
+        let token = self
+            .split
+            .tokens
+            .iter()
+            .rev()
+            .find(|token| token.kind == SyntaxKind::END_KW)?;
+        Some(self.to_statement(token.range))
+    }
+
     /// The expression whose query is `query`, starting on line `lineno` or, before the next `;`,
     /// after it. `None` if there is none, or the line is not in the body. Its kind is
     /// [`EmbeddedKind::PlpgsqlExpression`]: a query alone doesn't tell whether it is a statement.
@@ -835,7 +868,7 @@ impl<'a> PlpgsqlBody<'a> {
             }
             statements.push(StatementLocation {
                 stmt,
-                range: piece.and_then(|piece| self.head(piece)),
+                range: piece.and_then(|piece| self.statement_head(piece)),
                 expressions: expressions
                     .into_iter()
                     .map(|expr| ExpressionLocation {
@@ -979,7 +1012,7 @@ impl<'a> PlpgsqlBody<'a> {
     /// The head of the statement at `piece`, as far as the statement itself tells: a block's
     /// `BEGIN`, the first token of a statement with a body, which its `THEN`, `LOOP` or test
     /// expression extends in [`Self::locate`], and any other statement up to its `;`.
-    fn head(&self, piece: usize) -> Option<TextRange> {
+    fn statement_head(&self, piece: usize) -> Option<TextRange> {
         let statement = self.split.pieces.get(piece)?;
         let range = match statement.kind {
             PlpgsqlPieceKind::Statement(PlpgsqlStatementKind::Block) => {
@@ -1765,6 +1798,48 @@ end'";
         let sql =
             "create function f() returns int language plpgsql as $body$ begin return 1; end $body$";
         assert_eq!(expressions(sql), [("SELECT 1".into(), "1".into())]);
+    }
+
+    #[test]
+    fn finds_the_end_of_the_block() {
+        // The `END` and what follows it.
+        for (sql, end) in [
+            (
+                "create function f() returns int language plpgsql as $$ begin if true then null; end if; end $$",
+                "end $$",
+            ),
+            (
+                "create function f() returns int language plpgsql as $$ <<b>> begin null; END b; -- end\n $$",
+                "END b; -- end\n $$",
+            ),
+            (
+                "do 'begin raise notice ''end''; end; /* end */'",
+                "end; /* end */'",
+            ),
+        ] {
+            let (body, _) = parse(sql);
+            let range = body.end().unwrap();
+            assert_eq!(&sql[range], &end[..3], "{sql}");
+            assert_eq!(&sql[usize::from(range.start())..], end, "{sql}");
+        }
+    }
+
+    #[test]
+    fn finds_the_head_of_the_body() {
+        for (sql, head) in [
+            (
+                "create function f() returns int language plpgsql as $$\n  begin return 1; end $$",
+                "begin",
+            ),
+            (
+                "create function f() returns int language plpgsql as $$ -- f\n declare a int; begin return a; end $$",
+                "-- f\n declare",
+            ),
+            ("do '/* x */ <<b>> begin null; end'", "/* x */ <<"),
+        ] {
+            let (body, _) = parse(sql);
+            assert_eq!(&sql[body.head().unwrap()], head, "{sql}");
+        }
     }
 
     #[test]

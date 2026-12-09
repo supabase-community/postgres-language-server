@@ -121,6 +121,7 @@ define_categories! {
     "lint/requireIdleInTransactionTimeout": "https://pg-language-server.com/latest/reference/rules/require-idle-in-transaction-timeout/",
     "lint/requireOperatorSchema": "https://pg-language-server.com/latest/reference/rules/require-operator-schema/",
     "lint/requireRelationSchema": "https://pg-language-server.com/latest/reference/rules/require-relation-schema/",
+    "lint/requireReturn": "https://pg-language-server.com/latest/reference/rules/require-return/",
     "lint/requireSelectInto": "https://pg-language-server.com/latest/reference/rules/require-select-into/",
     "lint/requireSeparateConstraintValidation": "https://pg-language-server.com/latest/reference/rules/require-separate-constraint-validation/",
     "lint/requireStatementTimeout": "https://pg-language-server.com/latest/reference/rules/require-statement-timeout/",

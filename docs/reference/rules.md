@@ -36,6 +36,7 @@ Code that fails at runtime for reasons other than names or types.
 | [noUnreachableCode](./rules/no-unreachable-code.md) ✅ | Statements that control can never reach in a PL/pgSQL function or `DO` block. | [plpgsql_check/unreachable-code](https://github.com/okbob/plpgsql_check) |
 | [noUnusedFormatArguments](./rules/no-unused-format-arguments.md) | A `format()` call passes an argument that its format string never reads. | [plpgsql_check/format-unused-args](https://github.com/okbob/plpgsql_check) |
 | [noWriteInStableFunction](./rules/no-write-in-stable-function.md) ✅ | A statement that writes in a `STABLE` or `IMMUTABLE` PL/pgSQL function. | [plpgsql_check/write-in-readonly](https://github.com/okbob/plpgsql_check) |
+| [requireReturn](./rules/require-return.md) ✅ | PL/pgSQL functions whose control reaches the end of the body without a `RETURN`. | [plpgsql_check/missing-return](https://github.com/okbob/plpgsql_check) |
 | [requireSelectInto](./rules/require-select-into.md) ✅ | A query in PL/pgSQL whose rows go nowhere. | [plpgsql_check/no-destination](https://github.com/okbob/plpgsql_check) |
 | [transactionNesting](./rules/transaction-nesting.md) | Detects problematic transaction nesting that could lead to unexpected behavior. | [squawk/transaction-nesting](https://squawkhq.com/docs/transaction-nesting) |
 

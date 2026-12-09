@@ -461,11 +461,46 @@ const PLPGSQL_FUNCTION_RULES: &[RuleFilter<'static>] = &[
     RuleFilter::Rule("correctness", "noIntoWithoutReturning"),
     RuleFilter::Rule("correctness", "noWriteInStableFunction"),
     RuleFilter::Rule("typecheck", "noConstantAssignment"),
+    RuleFilter::Rule("correctness", "requireReturn"),
+];
+
+/// Why the rules over whole PL/pgSQL functions are right where they report on Postgres'
+/// regression suite: the file, a text of the function, and the reason.
+const PLPGSQL_FUNCTION_FINDINGS: &[(&str, &str, &str)] = &[
+    (
+        "plpgsql",
+        "create function missing_return_expr()",
+        "tests the error `control reached end of function without RETURN`",
+    ),
+    (
+        "object_address",
+        "CREATE FUNCTION addr_nsp.trig()",
+        "an empty trigger function that the test attaches to list the trigger's address, and \
+         never fires",
+    ),
+    (
+        "triggers",
+        "create function my_trigger_function()",
+        "an empty trigger function for a trigger on a view that Postgres rejects",
+    ),
+    (
+        "triggers",
+        "create function trigger_nothing()",
+        "an empty trigger function that the test attaches to partitioned tables to check how \
+         triggers are created and dropped, and never fires",
+    ),
+    (
+        "triggers",
+        "create function trigger_parted_trigfunc()",
+        "an empty trigger function that the test leaves attached to an empty table for other \
+         tests, and never fires",
+    ),
 ];
 
 /// Runs the rules over whole PL/pgSQL functions on the functions and `DO` blocks Postgres
-/// accepted, on the newest version, and snapshots what they report, for review: each finding must
-/// be right. The analyser checks in debug builds that their spans are in their statement.
+/// accepted, on the newest version, and snapshots what they report with the reason from
+/// [`PLPGSQL_FUNCTION_FINDINGS`], for review: each finding must be right. The analyser checks in
+/// debug builds that their spans are in their statement.
 #[test]
 fn plpgsql_function_rules_on_accepted_functions() {
     let version = pgls_postgres_regress::versions()
@@ -487,6 +522,7 @@ fn plpgsql_function_rules_on_accepted_functions() {
             .iter()
             .filter(|stmt| stmt.function.is_none() && stmt.plpgsql_function().is_some())
             .count();
+        let ranges: Vec<TextRange> = stmts.iter().map(|stmt| stmt.range).collect();
         let diagnostics = analyser
             .analyse(AnalyserParams {
                 stmts,
@@ -499,12 +535,25 @@ fn plpgsql_function_rules_on_accepted_functions() {
         findings.extend(diagnostics.iter().map(|diagnostic| {
             let span = diagnostic.location().span.expect("findings have a span");
             let (line, _) = file.line_col_at(span.start());
-            format!(
+            let finding = format!(
                 "{}.sql:{line} {}: {}",
                 file.name,
                 diagnostic.get_category_name().trim_start_matches("lint/"),
                 &file.source[span]
-            )
+            );
+            let statement = ranges
+                .iter()
+                .find(|range| range.contains_range(span))
+                .map(|range| &file.source[*range])
+                .expect("findings are in a statement");
+            // The findings of the other rules were reviewed in the snapshot without a reason.
+            match PLPGSQL_FUNCTION_FINDINGS
+                .iter()
+                .find(|(name, function, _)| file.name == *name && statement.contains(function))
+            {
+                Some((_, _, reason)) => format!("{finding}\n  {reason}"),
+                None => finding,
+            }
         }));
     }
     insta::assert_snapshot!(

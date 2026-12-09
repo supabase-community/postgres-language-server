@@ -668,6 +668,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     },
     LinterRuleMetadata {
         group: "correctness",
+        name: "requireReturn",
+        recommended: true,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
         name: "requireSelectInto",
         recommended: true,
         severity: Severity::Error,
@@ -1147,6 +1153,9 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub require_relation_schema:
         Option<RuleConfiguration<pgls_analyser::options::RequireRelationSchema>>,
+    #[doc = "PL/pgSQL functions whose control reaches the end of the body without a RETURN."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_return: Option<RuleConfiguration<pgls_analyser::options::RequireReturn>>,
     #[doc = "A query in PL/pgSQL whose rows go nowhere."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub require_select_into: Option<RuleConfiguration<pgls_analyser::options::RequireSelectInto>>,
@@ -1560,6 +1569,7 @@ impl Rules {
                 .require_relation_schema
                 .as_ref()
                 .map(RuleConfiguration::level),
+            "requireReturn" => self.require_return.as_ref().map(RuleConfiguration::level),
             "requireSelectInto" => self
                 .require_select_into
                 .as_ref()
@@ -2029,6 +2039,10 @@ impl Rules {
                 .and_then(RuleConfiguration::get_options),
             "requireRelationSchema" => self
                 .require_relation_schema
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "requireReturn" => self
+                .require_return
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "requireSelectInto" => self

@@ -210,6 +210,10 @@ impl PlPgSqlCheckIssue {
             "unused parameters of function \"format\"" => {
                 Some(category!("lint/noUnusedFormatArguments"))
             }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_function.c#L698
+            "control reached end of function without RETURN" => {
+                Some(category!("lint/requireReturn"))
+            }
             _ => None,
         }
     }
@@ -672,6 +676,7 @@ mod tests {
         let result = PlPgSqlCheckResult {
             issues: vec![
                 issue("unreachable code"),
+                issue("control reached end of function without RETURN"),
                 issue("unused variable \"x\""),
                 issue("query \"a, b\" returned 2 columns"),
                 issue("assignment source returned 0 columns"),
@@ -689,6 +694,7 @@ mod tests {
             categories,
             [
                 "lint/noUnreachableCode",
+                "lint/requireReturn",
                 "plpgsql_check",
                 "lint/noMultiColumnExpression",
                 "plpgsql_check"
