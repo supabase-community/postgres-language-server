@@ -910,3 +910,28 @@ fn comments_between_publication_objects_stay_with_their_object() {
         assert_comment_tokens(sql, expected);
     }
 }
+
+/// A line comment on a line of its own was printed after the token before its node, `into -- y`,
+/// so on the next pass it followed that token and attached to the node before it. Two comments in
+/// a row then swapped places on every pass and the formatter gave up. Found by the sweep over the
+/// grammar positions with a comment at each token boundary.
+#[test]
+fn a_line_comment_on_a_line_of_its_own_stays_on_one() {
+    for sql in [
+        "select f(a) into -- x\n-- y\nb",
+        "select f(a)-- x\n-- y\n into b",
+        "update t set a[1] = -- x\n-- y\n1",
+        "select (a())[-- x\n-- y\n1]",
+        "select f((1)) over-- x\n-- y\n()",
+        "create table t (like -- x\n-- y\nu)",
+        "create publication p for table a, -- x\n-- y\nb",
+    ] {
+        for output in format_both_layouts(sql) {
+            assert!(output.contains("-- x"), "{sql:?} lost a comment:\n{output}");
+            assert!(
+                output.lines().any(|line| line.trim_start() == "-- y"),
+                "{sql:?} moved `-- y` off its line:\n{output}"
+            );
+        }
+    }
+}
