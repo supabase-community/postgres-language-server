@@ -176,6 +176,10 @@ impl SplitResult {
     /// The keywords after a token that needs an operand are tried as operands first: if each
     /// statement that holds one back parses once the range is cut at the other keywords, they
     /// are, e.g. the `insert` of `select e%insert into t` in `c select e%insert into t select`.
+    /// Otherwise the range is cut at them too, but only between the statement starts that both
+    /// ways share, where such a statement is: in `- insert into t select SELECT-insert into t
+    /// select`, the first `insert` starts a statement, and the second is a column of a `SELECT
+    /// INTO`.
     ///
     /// Cost: up to two split passes over the range, and a parse of the range and of each
     /// statement with a keyword after an operand.
@@ -190,31 +194,97 @@ impl SplitResult {
         }
         let offset = range.start();
         let fragment = Lexer::new(&sql[range]).lex();
-        let pass = split_pass(&fragment, blank_line_is_boundary, HoldBack::Operands);
-        let operands_parse = pass.ranges.len() > 1
-            && pass.ranges.iter().all(|piece| {
-                !pass.operand_keywords.any_in(*piece) || parses(&sql[*piece + offset])
-            });
-        let pass = if operands_parse {
-            pass
-        } else {
-            split_pass(&fragment, blank_line_is_boundary, HoldBack::Nothing)
-        };
-        // Each statement keyword the pass didn't hold back starts a statement.
-        let starts_statement = operands_parse
-            || pass.ranges.iter().any(|piece| {
-                pass.unfinished_keywords.start(*piece)
-                    || (pass.operand_keywords.start(*piece) && parses(&sql[*piece + offset]))
-            });
+        let held = split_pass(&fragment, blank_line_is_boundary, HoldBack::Operands);
+        let held_parses: Vec<bool> = held
+            .ranges
+            .iter()
+            .map(|piece| !held.operand_keywords.any_in(*piece) || parses(&sql[*piece + offset]))
+            .collect();
+        if held.ranges.len() > 1 && held_parses.iter().all(|&parses| parses) {
+            self.ranges
+                .extend(held.ranges.into_iter().map(|r| r + offset));
+            self.errors.extend(
+                held.errors
+                    .into_iter()
+                    .map(|err| SplitDiagnostic::new(err.msg, fragment.range(err.token) + offset)),
+            );
+            return true;
+        }
+        let cut = split_pass(&fragment, blank_line_is_boundary, HoldBack::Nothing);
+        // Both passes start a statement at the first token, and from a statement start they share
+        // they go on alike up to the next keyword after an operand. Between two such starts, the
+        // statements of the first pass are taken if each that holds back a keyword parses.
+        // Every step of the inner loop moves one of `held_end` and `cut_end` by one.
+        let mut ranges = Vec::with_capacity(cut.ranges.len());
+        let mut cut_stretches: Vec<TextRange> = Vec::new();
+        // More than one statement means a cut at a keyword after a statement that doesn't parse.
+        let mut starts_statement = held.ranges.len() > 1;
+        let (mut held_start, mut cut_start) = (0, 0);
+        while held_start < held.ranges.len() && cut_start < cut.ranges.len() {
+            let (mut held_end, mut cut_end) = (held_start + 1, cut_start + 1);
+            loop {
+                match (held.ranges.get(held_end), cut.ranges.get(cut_end)) {
+                    (Some(next_held), Some(next_cut)) if next_held.start() == next_cut.start() => {
+                        break;
+                    }
+                    (Some(next_held), Some(next_cut)) if next_held.start() < next_cut.start() => {
+                        held_end += 1
+                    }
+                    (Some(_), Some(_)) => cut_end += 1,
+                    _ => {
+                        (held_end, cut_end) = (held.ranges.len(), cut.ranges.len());
+                        break;
+                    }
+                }
+            }
+            if held_parses
+                .get(held_start..held_end)
+                .is_some_and(|stretch| stretch.iter().all(|&parses| parses))
+            {
+                let held_stretch = held.ranges.get(held_start..held_end).unwrap_or_default();
+                ranges.extend(held_stretch.iter().map(|&r| r + offset));
+            } else {
+                let cut_stretch = cut.ranges.get(cut_start..cut_end).unwrap_or_default();
+                // Each statement keyword the pass didn't hold back starts a statement.
+                starts_statement = starts_statement
+                    || cut_stretch.iter().any(|piece| {
+                        cut.unfinished_keywords.start(*piece)
+                            || (cut.operand_keywords.start(*piece) && parses(&sql[*piece + offset]))
+                    });
+                ranges.extend(cut_stretch.iter().map(|&r| r + offset));
+                if let Some(first) = cut_stretch.first() {
+                    let end = cut
+                        .ranges
+                        .get(cut_end)
+                        .map_or(TextSize::of(&sql[range]), |next| next.start());
+                    cut_stretches.push(TextRange::new(first.start(), end));
+                }
+            }
+            (held_start, cut_start) = (held_end, cut_end);
+        }
         if !starts_statement {
             return false;
         }
-        self.ranges
-            .extend(pass.ranges.into_iter().map(|r| r + offset));
+        let in_cut_stretch =
+            |span: &TextRange| cut_stretches.iter().any(|s| s.contains_range(*span));
+        let mut errors: Vec<(TextRange, String)> = held
+            .errors
+            .into_iter()
+            .map(|err| (fragment.range(err.token), err.msg))
+            .filter(|(span, _)| !in_cut_stretch(span))
+            .chain(
+                cut.errors
+                    .into_iter()
+                    .map(|err| (fragment.range(err.token), err.msg))
+                    .filter(|(span, _)| in_cut_stretch(span)),
+            )
+            .collect();
+        errors.sort_by_key(|(span, _)| span.start());
+        self.ranges.extend(ranges);
         self.errors.extend(
-            pass.errors
+            errors
                 .into_iter()
-                .map(|err| SplitDiagnostic::new(err.msg, fragment.range(err.token) + offset)),
+                .map(|(span, msg)| SplitDiagnostic::new(msg, span + offset)),
         );
         true
     }
@@ -934,6 +1004,26 @@ END;";
         ] {
             Tester::from(format!("{first}\n{next}").as_str()).expect_statements(vec![first, next]);
         }
+    }
+
+    /// No expression holds a `SELECT` or `CREATE` outside parentheses, so one after a finished
+    /// statement ends an open `CASE` outside `BEGIN ATOMIC`. A `case` after a keyword that is a
+    /// name, e.g. the column `int` in `select#int case`, opened a block that took the statement
+    /// after it up to the next `;`. Found by the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn statement_keyword_ends_an_open_case() {
+        for (first, next) in [
+            ("select#int case", "SELECT ''"),
+            ("select before case from t", "select 1;"),
+            ("select before case", "create table t ();"),
+        ] {
+            Tester::from(format!("{first}\n{next}").as_str()).expect_statements(vec![first, next]);
+        }
+        Tester::from("select case when a in (select 1) then (select 2) end from t\nselect 1")
+            .expect_statements(vec![
+                "select case when a in (select 1) then (select 2) end from t",
+                "select 1",
+            ]);
     }
 
     #[test]
@@ -2023,11 +2113,19 @@ VALUES
                 .expect_statements(vec![first, next])
                 .assert_no_errors();
         }
-        // Also after a statement that doesn't parse, where the `select`s start statements.
+        // Also after a statement that doesn't parse, where the `select`s start statements, even
+        // one whose `insert` after an operator starts a statement, which cut every statement
+        // there at its `insert`.
         for (before, first, next) in [
             ("c", "select e%insert into t", "select"),
             ("c\nselect", "select e%insert into t", "select"),
             ("c\nselect", "select e+insert into t", "select 1"),
+            ("-\ninsert into t select", "SELECT-insert into t", "select"),
+            (
+                "select -\ninsert into t values (1)",
+                "select x - insert into u",
+                "select 2",
+            ),
         ] {
             Tester::from(format!("{before}\n{first}\n{next}").as_str())
                 .expect_statements(before.lines().chain([first, next]).collect());
