@@ -9,6 +9,15 @@ pub enum Error {
     Decode(prost::DecodeError),
     #[error("Invalid statement: {0}")]
     Parse(String),
+    /// libpg_query's PL/pgSQL parser rejected a function body, see [`crate::parse_plpgsql`].
+    /// `lineno` is the line of the body that the context of the error names, `compilation of
+    /// PL/pgSQL function "f" near line 3`: the line of the statement that PL/pgSQL located last,
+    /// so the error is on it or after it.
+    #[error("Invalid statement: {message}")]
+    Plpgsql {
+        message: String,
+        lineno: Option<i32>,
+    },
     #[error("Error parsing JSON: {0}")]
     InvalidJson(String),
     #[error("Invalid pointer")]

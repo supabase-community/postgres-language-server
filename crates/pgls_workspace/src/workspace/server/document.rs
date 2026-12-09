@@ -1374,6 +1374,40 @@ $$;";
     }
 
     #[test]
+    fn plpgsql_syntax_errors_are_at_their_line() {
+        // The error is on line 3 of the body, counted from the line of its opening quote.
+        for (input, near) in [
+            (
+                "select 1;\ncreate function f() returns void language plpgsql as $$\nbegin\n  raise notice 'x' 'y';\nend $$;",
+                "'y'",
+            ),
+            (
+                "select 1;\r\ncreate function f() returns void language plpgsql as $body$\r\nbegin\r\n  raise notice 'x' 'y';\r\nend $body$;",
+                "'y'",
+            ),
+            (
+                "select 1;\ncreate function f() returns void language plpgsql as 'begin\n  null;\n  raise notice ''x'' ''y'';\nend';",
+                "''y''",
+            ),
+            (
+                "select 1;\ncreate function f() returns void language plpgsql as $$\nbegin null;\n  retur 1;\nend $$;",
+                "retur",
+            ),
+        ] {
+            let d = Document::new(input.to_string(), 1, &mut Generations::default());
+            let results = d.walk_inputs();
+            let diagnostic = results[1].syntax_error.as_ref().expect(input);
+            let span = diagnostic.location().span.expect("a span");
+            assert_eq!(&input[span], near, "{input}");
+            let index = LineIndex::new(input);
+            let body_start = TextSize::try_from(input.find(" as ").unwrap()).unwrap();
+            let body_line = index.line_col(body_start).unwrap().line;
+            let line = index.line_col(span.start()).unwrap().line;
+            assert_eq!(line - body_line + 1, 3, "{input}");
+        }
+    }
+
+    #[test]
     fn walk_input_of_a_valid_plpgsql_function() {
         let input = "
 CREATE FUNCTION valid_func()
