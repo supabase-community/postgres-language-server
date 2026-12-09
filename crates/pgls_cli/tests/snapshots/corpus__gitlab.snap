@@ -26,7 +26,8 @@ check:
   lint/requireTypeSchema: 5210
   lint/runningStatementWhileHoldingAccessExclusive: 3993
 format:
-  format: 15621
+  would reformat: 15621
+format errors: 0
 reformatted files: 1
   db/structure.sql
 crashes: 0
