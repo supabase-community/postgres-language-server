@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -5,27 +6,34 @@ use rustc_hash::FxHashMap;
 
 use crate::workspace::StatementId;
 
+thread_local! {
+    /// The parser of the thread. tree-sitter's `Parser` is neither `Send` nor `Sync` on wasm
+    /// in 0.27, so it can't be in the store, which the workspace shares between threads.
+    static PARSER: RefCell<tree_sitter::Parser> = RefCell::new(new_parser());
+}
+
+fn new_parser() -> tree_sitter::Parser {
+    let mut parser = tree_sitter::Parser::new();
+    #[expect(
+        clippy::expect_used,
+        reason = "only fails if the grammar was generated for an incompatible tree-sitter version, which the tests catch"
+    )]
+    parser
+        .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
+        .expect("Error loading sql language");
+    parser
+}
+
 /// The tree-sitter trees of the statements of a document. They are kept until the statement is
 /// no longer in the document, see [`TreeSitterStore::remove`].
 pub(super) struct TreeSitterStore {
     db: Mutex<FxHashMap<StatementId, Arc<tree_sitter::Tree>>>,
-    parser: Mutex<tree_sitter::Parser>,
 }
 
 impl TreeSitterStore {
     pub(super) fn new() -> TreeSitterStore {
-        let mut parser = tree_sitter::Parser::new();
-        #[expect(
-            clippy::expect_used,
-            reason = "only fails if the grammar was generated for an incompatible tree-sitter version, which the tests catch"
-        )]
-        parser
-            .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
-            .expect("Error loading sql language");
-
         TreeSitterStore {
             db: Mutex::default(),
-            parser: Mutex::new(parser),
         }
     }
 
@@ -71,17 +79,15 @@ impl TreeSitterStore {
         }
 
         // Cache miss - parse outside of cache lock to avoid deadlock
-        let mut parser = self.parser.lock();
         #[expect(
             clippy::expect_used,
-            reason = "parsing only fails without a language, which `new` sets, or on a timeout or cancellation, which are never set"
+            reason = "parsing only fails without a language, which `new_parser` sets, or on a timeout or cancellation, which are never set"
         )]
         let tree = Arc::new(
-            parser
-                .parse(statement.content(), None)
+            PARSER
+                .with_borrow_mut(|parser| parser.parse(statement.content(), None))
                 .expect("the parser has a language"),
         );
-        drop(parser);
 
         // Insert into cache
         {
@@ -102,6 +108,26 @@ impl TreeSitterStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_store_parses_on_several_threads() {
+        fn shared<T: Send + Sync>(_: &T) {}
+        let store = TreeSitterStore::new();
+        shared(&store);
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let store = &store;
+                scope.spawn(move || {
+                    for i in 0..50 {
+                        let id = StatementId::new(&format!("select {thread}, {i} from t;"));
+                        let tree = store.get_or_cache_tree(&id, || true);
+                        assert!(!tree.root_node().has_error());
+                    }
+                });
+            }
+        });
+        assert_eq!(store.len(), 200);
+    }
 
     #[test]
     fn dropping_trees_releases_the_map() {
