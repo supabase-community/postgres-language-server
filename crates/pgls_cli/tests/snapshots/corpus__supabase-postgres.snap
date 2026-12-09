@@ -55,7 +55,8 @@ check:
   lint/runningStatementWhileHoldingAccessExclusive: 25
   lint/transactionNesting: 116
 format:
-  format: 1490
+  would reformat: 1490
+format errors: 0
 reformatted files: 219
   migrations/db/init-scripts/00000000000000-initial-schema.sql
   migrations/db/init-scripts/00000000000001-auth-schema.sql
