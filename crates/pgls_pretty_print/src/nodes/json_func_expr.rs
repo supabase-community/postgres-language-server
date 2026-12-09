@@ -117,21 +117,13 @@ pub(super) fn emit_json_func_expr(e: &mut EventEmitter, n: &JsonFuncExpr) {
     // ON EMPTY clause; JSON_EXISTS has none.
     if !is_exists && let Some(ref on_empty) = n.on_empty {
         e.line(LineType::SoftOrSpace);
-        emit_json_behavior_keywords(e, on_empty);
-        e.space();
-        e.token(TokenKind::ON_KW);
-        e.space();
-        e.token(TokenKind::EMPTY_KW);
+        emit_json_behavior_clause(e, on_empty, JsonBehaviorClause::OnEmpty);
     }
 
     // ON ERROR clause
     if let Some(ref on_error) = n.on_error {
         e.line(LineType::SoftOrSpace);
-        emit_json_behavior_keywords(e, on_error);
-        e.space();
-        e.token(TokenKind::ON_KW);
-        e.space();
-        e.token(TokenKind::ERROR_KW);
+        emit_json_behavior_clause(e, on_error, JsonBehaviorClause::OnError);
     }
 
     e.indent_end();
