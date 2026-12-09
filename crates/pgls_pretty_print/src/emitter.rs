@@ -56,9 +56,6 @@ pub(crate) struct EventEmitter {
     /// Comments after the last token of a statement without a node with a location, waiting for
     /// the terminator.
     comments_ending_statement: Vec<Comment>,
-    /// Boolean operands need standalone line comments to start their own line, otherwise a
-    /// comment can join the preceding operand and drift on the next formatting pass.
-    leading_line_comments_require_break: bool,
     /// Line comments written after a list comma, waiting for the emitter to reach that comma.
     comments_after_separator: Vec<Comment>,
     /// `config.layout` as configured, while `with_layout` overrides it for part of a statement.
@@ -107,7 +104,6 @@ impl EventEmitter {
             comments_ending_statement: Vec::new(),
             truncated_identifiers: HashMap::new(),
             node_locations: Vec::new(),
-            leading_line_comments_require_break: false,
             comments_after_separator: Vec::new(),
         }
     }
@@ -251,7 +247,9 @@ impl EventEmitter {
         for comment in comments {
             let line_comment = comment.line_comment;
             let multiline = comment.text.contains('\n');
-            if line_comment && comment.own_line && self.leading_line_comments_require_break {
+            // A line comment written on a line of its own stays on one. Printed after a token,
+            // it would follow that token on the next pass and attach to the node before it.
+            if line_comment && comment.own_line {
                 self.force_current_line_break();
             }
             self.comment(comment.text, line_comment);
@@ -368,12 +366,6 @@ impl EventEmitter {
                 .sum::<usize>()
             + self.comments_ending_statement.len()
             + self.comments_after_separator.len()
-    }
-
-    pub(crate) fn with_leading_comment_line_break(&mut self, body: impl FnOnce(&mut EventEmitter)) {
-        let previous = std::mem::replace(&mut self.leading_line_comments_require_break, true);
-        body(self);
-        self.leading_line_comments_require_break = previous;
     }
 
     fn force_current_line_break(&mut self) {
