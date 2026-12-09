@@ -18,7 +18,6 @@ use pgls_configuration::{
 
 use pgls_catalog::Snapshot;
 use pgls_configuration::ConfigurationPathHint;
-#[cfg(target_os = "linux")]
 use pgls_diagnostics::{Diagnostic, Severity};
 use pgls_fs::{ConfigName, FileSystem, FindFiles, MemoryFileSystem, PgLSPath};
 use pgls_text_size::{TextRange, TextSize};
