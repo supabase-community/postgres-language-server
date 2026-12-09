@@ -822,9 +822,17 @@ export interface LinterRules {
    */
   noUnreachableCode?: RuleConfiguration_for_Null;
   /**
+   * Variables of a PL/pgSQL function or DO block that are assigned but never read.
+   */
+  noUnreadVariables?: RuleConfiguration_for_Null;
+  /**
    * A format() call passes an argument that its format string never reads.
    */
   noUnusedFormatArguments?: RuleConfiguration_for_Null;
+  /**
+   * Variables that a PL/pgSQL function or DO block declares but never uses.
+   */
+  noUnusedVariables?: RuleConfiguration_for_Null;
   /**
    * A statement that writes in a STABLE or IMMUTABLE PL/pgSQL function.
    */

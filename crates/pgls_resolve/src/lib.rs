@@ -31,6 +31,8 @@ pub use plpgsql::{
 };
 #[cfg(test)]
 mod plpgsql_tests;
+mod plpgsql_usage;
+pub use plpgsql_usage::PlpgsqlUsage;
 #[cfg(test)]
 mod reference_tests;
 mod resolver;

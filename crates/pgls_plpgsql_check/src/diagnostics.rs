@@ -228,8 +228,28 @@ impl PlPgSqlCheckIssue {
             _ if message.starts_with("name of ") && message.ends_with("\" is reserved keyword") => {
                 Some(category!("lint/noReservedKeywordNames"))
             }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/report.c#L231
+            _ if self.message_is("unused variable \"%s\"") => {
+                Some(category!("lint/noUnusedVariables"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/report.c#L259
+            _ if self.message_is("never read variable \"%s\"") => {
+                Some(category!("lint/noUnreadVariables"))
+            }
             _ => None,
         }
+    }
+
+    /// Whether the message is plpgsql_check's message `template` with a name in place of its
+    /// `%s`, like `unused variable "x"` of `unused variable "%s"`.
+    fn message_is(&self, template: &str) -> bool {
+        let Some((prefix, suffix)) = template.split_once("%s") else {
+            return self.message == template;
+        };
+        self.message
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+            .is_some_and(|name| !name.is_empty())
     }
 
     /// The range of the issue in the statement that holds `body`.
@@ -697,6 +717,7 @@ mod tests {
                 issue("parameter \"a\" is shadowed"),
                 issue("auto variable \"i\" shadows a previously defined variable"),
                 issue("name of label \"outer\" is reserved keyword"),
+                issue("variable \"x\" is unused"),
             ],
         };
         let sql = "create function f() returns int language plpgsql as $$begin\n return 1;\n return 2;\nend$$";
@@ -712,12 +733,13 @@ mod tests {
             [
                 "lint/noUnreachableCode",
                 "lint/requireReturn",
-                "plpgsql_check",
+                "lint/noUnusedVariables",
                 "lint/noMultiColumnExpression",
                 "plpgsql_check",
                 "lint/noShadowedParameters",
                 "lint/noShadowedVariables",
                 "lint/noReservedKeywordNames",
+                "plpgsql_check",
             ]
         );
     }
