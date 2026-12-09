@@ -12,6 +12,8 @@
 
 use std::sync::Arc;
 
+use pgls_catalog::typing::Type;
+use pgls_catalog::{Catalog, TypeKind};
 use pgls_query::protobuf::{
     CreateFunctionStmt, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlPromiseType, PLpgSqlResolveOption,
     PLpgSqlStmt, PLpgSqlTrigtype, PLpgSqlTypeType, PLpgSqlVar, p_lpg_sql_datum::Node as Datum,
@@ -142,6 +144,17 @@ impl PlpgsqlVariable {
             kind,
             declaration: None,
         }
+    }
+
+    /// The variable's type, if it is certain, see [`Self::type_name`].
+    pub fn type_in(&self, catalog: &Catalog, search_path: &[String]) -> Option<Type> {
+        let info = catalog
+            .type_(Some("pg_catalog"), self.type_name.as_deref()?, search_path)
+            .found()?;
+        if info.kind == Some(TypeKind::Pseudo) {
+            return None;
+        }
+        info.id.map(Type::Named)
     }
 }
 
@@ -527,6 +540,37 @@ impl FunctionContext {
                     _ => contexts.remove(&std::ptr::from_ref(expr)),
                 };
                 (embedded, context)
+            })
+            .collect()
+    }
+
+    /// The type of each datum of the PL/pgSQL function `function`, compiled from `stmt` (its
+    /// `CREATE FUNCTION`, `CREATE PROCEDURE` or `DO`), by `dno`: of its parameters, and of the
+    /// variables whose type is certain, see [`PlpgsqlVariable::type_name`]. `None` for the
+    /// others, like records and rows. Empty if `stmt` is none of these or a parameter can't be
+    /// read.
+    ///
+    /// Cost: a type lookup per parameter and variable.
+    pub fn plpgsql_datum_types(
+        stmt: &NodeEnum,
+        function: &PLpgSqlFunction,
+        catalog: &Catalog,
+        search_path: &[String],
+    ) -> Vec<Option<Type>> {
+        let Some((_, params)) = Self::plpgsql_signature(stmt) else {
+            return Vec::new();
+        };
+        function
+            .datums
+            .iter()
+            .enumerate()
+            .map(|(dno, datum)| match (params.get(dno), &datum.node) {
+                // The parameters are the first datums.
+                (Some(param), _) => param.type_in(catalog, search_path),
+                (None, Some(Datum::Var(var))) => {
+                    PlpgsqlVariable::of_var(dno, var).type_in(catalog, search_path)
+                }
+                (None, _) => None,
             })
             .collect()
     }

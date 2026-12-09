@@ -144,6 +144,7 @@ export type Category =
   | "lint/generatedColumnAssignment"
   | "lint/identifierTooLong"
   | "lint/insertColumnMismatch"
+  | "lint/intoTargetMismatch"
   | "lint/invalidCast"
   | "lint/invalidDropTypeSignature"
   | "lint/invalidFormatString"
@@ -157,6 +158,7 @@ export type Category =
   | "lint/noConstantAssignment"
   | "lint/noConstantExecute"
   | "lint/noCopyClientInFunction"
+  | "lint/noImplicitAssignmentCast"
   | "lint/noIntoWithoutReturning"
   | "lint/noLabeledExpression"
   | "lint/noMultiColumnExpression"
@@ -1246,7 +1248,7 @@ export interface LinterRules {
    */
   ambiguousColumn?: RuleConfiguration_for_Null;
   /**
-   * An expression assigned to a column cannot be coerced to that column's type.
+   * An expression assigned to a column or a PL/pgSQL variable cannot be coerced to its type.
    */
   assignmentTypeMismatch?: RuleConfiguration_for_Null;
   /**
@@ -1478,6 +1480,10 @@ export interface LinterRules {
    */
   insertColumnMismatch?: RuleConfiguration_for_Null;
   /**
+   * A query of a PL/pgSQL function or DO block returns more or fewer columns than the variables it is assigned to.
+   */
+  intoTargetMismatch?: RuleConfiguration_for_Null;
+  /**
    * An explicit cast is not permitted between the source and target types.
    */
   invalidCast?: RuleConfiguration_for_Null;
@@ -1529,6 +1535,10 @@ export interface LinterRules {
    * COPY FROM STDIN or COPY TO STDOUT in PL/pgSQL.
    */
   noCopyClientInFunction?: RuleConfiguration_for_Null;
+  /**
+   * A value of a PL/pgSQL function or DO block that is converted to the type of the variable it is assigned to each time it runs.
+   */
+  noImplicitAssignmentCast?: RuleConfiguration_for_Null;
   /**
    * INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING.
    */

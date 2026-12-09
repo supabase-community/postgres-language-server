@@ -100,6 +100,8 @@ pub type IdentifierTooLong =
     <lint::correctness::identifier_too_long::IdentifierTooLong as crate::LinterRule>::Options;
 pub type InsertColumnMismatch =
     <lint::typecheck::insert_column_mismatch::InsertColumnMismatch as crate::LinterRule>::Options;
+pub type IntoTargetMismatch =
+    <lint::typecheck::into_target_mismatch::IntoTargetMismatch as crate::LinterRule>::Options;
 pub type InvalidCast = <lint::typecheck::invalid_cast::InvalidCast as crate::LinterRule>::Options;
 pub type InvalidDropTypeSignature = < lint :: correctness :: invalid_drop_type_signature :: InvalidDropTypeSignature as crate :: LinterRule > :: Options ;
 pub type InvalidFormatString =
@@ -120,6 +122,7 @@ pub type NoConstantAssignment =
 pub type NoConstantExecute =
     <lint::performance::no_constant_execute::NoConstantExecute as crate::LinterRule>::Options;
 pub type NoCopyClientInFunction = < lint :: correctness :: no_copy_client_in_function :: NoCopyClientInFunction as crate :: LinterRule > :: Options ;
+pub type NoImplicitAssignmentCast = < lint :: performance :: no_implicit_assignment_cast :: NoImplicitAssignmentCast as crate :: LinterRule > :: Options ;
 pub type NoIntoWithoutReturning = < lint :: correctness :: no_into_without_returning :: NoIntoWithoutReturning as crate :: LinterRule > :: Options ;
 pub type NoLabeledExpression =
     <lint::correctness::no_labeled_expression::NoLabeledExpression as crate::LinterRule>::Options;

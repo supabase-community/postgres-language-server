@@ -288,6 +288,31 @@ impl PlPgSqlCheckIssue {
             {
                 Some(category!("lint/noUndefinedExecuteParameters"))
             }
+            // The hint tells a conversion that costs from one that may fail.
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/assign.c#L298
+            "target type is different type than source type" => match self.hint.as_deref() {
+                Some("Hidden casting can be a performance issue.") => {
+                    Some(category!("lint/noImplicitAssignmentCast"))
+                }
+                _ => Some(category!("lint/assignmentTypeMismatch")),
+            },
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L2654
+            "cannot assign scalar variable to composite target" => {
+                Some(category!("lint/assignmentTypeMismatch"))
+            }
+            // `cannot cast composite value of "%s" type to a scalar value of "%s" type`
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/assign.c#L275
+            _ if message.starts_with("cannot cast composite value of ") => {
+                Some(category!("lint/assignmentTypeMismatch"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L2682
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/assign.c#L655
+            "too few attributes for target variables"
+            | "too many attributes for target variables"
+            | "too few attributes for composite variable"
+            | "too many attributes for composite variable" => {
+                Some(category!("lint/intoTargetMismatch"))
+            }
             _ => None,
         }
     }
@@ -822,6 +847,60 @@ mod tests {
                 Some("lint/noUndefinedExecuteParameters"),
                 Some("lint/noUndefinedExecuteParameters"),
                 None
+            ]
+        );
+    }
+
+    /// plpgsql_check's warnings on assignments are the findings of two rules, by their hint.
+    #[test]
+    fn assignment_casts_are_relabelled_by_their_hint() {
+        let issue = |message: &str, hint: Option<&str>| PlPgSqlCheckIssue {
+            level: "warning".to_string(),
+            message: message.to_string(),
+            detail: None,
+            hint: hint.map(str::to_string),
+            statement: Some(Statement {
+                line_number: "2".to_string(),
+                text: "assignment".to_string(),
+            }),
+            query: None,
+            sql_state: Some("42804".to_string()),
+        };
+        let different = "target type is different type than source type";
+        let result = PlPgSqlCheckResult {
+            issues: vec![
+                issue(
+                    different,
+                    Some("Hidden casting can be a performance issue."),
+                ),
+                issue(
+                    different,
+                    Some(
+                        "The input expression type does not have an assignment cast to the target type.",
+                    ),
+                ),
+                issue(
+                    "cannot cast composite value of \"t\" type to a scalar value of \"integer\" type",
+                    None,
+                ),
+                issue("too few attributes for target variables", None),
+            ],
+        };
+        let sql = "create function f() returns int language plpgsql as $$declare x int;\nbegin x := 1;\n return x;\nend$$";
+        let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let body = PlpgsqlBody::of(&ast, sql).unwrap();
+        let categories: Vec<_> = result
+            .diagnostics(&body, None)
+            .iter()
+            .map(|diagnostic| diagnostic.category.name())
+            .collect();
+        assert_eq!(
+            categories,
+            [
+                "lint/noImplicitAssignmentCast",
+                "lint/assignmentTypeMismatch",
+                "lint/assignmentTypeMismatch",
+                "lint/intoTargetMismatch"
             ]
         );
     }

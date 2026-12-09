@@ -39,6 +39,20 @@ impl PLpgSqlExpr {
         self.assignment().map(|(_, value)| value)
     }
 
+    /// The statement that Postgres parses the expression as: a statement as it is, and the
+    /// value of an expression or assignment as a `SELECT`, see [`Self::value`]. `None` if it
+    /// doesn't parse.
+    ///
+    /// Cost: a parse of the query.
+    pub fn statement(&self) -> Option<NodeEnum> {
+        let parsed = if self.is_statement() {
+            crate::parse(&self.query)
+        } else {
+            crate::parse(&format!("SELECT {}", self.value()?))
+        };
+        parsed.ok()?.into_root()
+    }
+
     /// The `SELECT` that Postgres parses the expression as: for an expression, the select list
     /// of its value and any clause of a `SELECT` after it, like `FROM` ([`PLpgSQL_Expr`]), see
     /// [`Self::value`], and for a statement, its query if that is a `SELECT`. `None` for other
@@ -258,6 +272,36 @@ mod tests {
                 ("SELECT x", None),
                 // `RETURN x` returns the variable, without an expression.
                 ("x > 0", Some("x > 0")),
+            ]
+        );
+    }
+
+    /// Expressions and assignments parse as the `SELECT` of their value, statements as they are.
+    #[test]
+    fn statements_of_expressions() {
+        let result = parse_plpgsql(
+            "create function f(a int) returns int language plpgsql as $$
+            declare
+              x int := a + 1;
+            begin
+              x := x * 2;
+              insert into t values (x) returning x into x;
+              return x + 1;
+            end $$",
+        )
+        .unwrap();
+        let function = result.function().unwrap();
+        let statements: Vec<_> = function
+            .expressions()
+            .map(|expr| expr.statement().unwrap().deparse().unwrap())
+            .collect();
+        assert_eq!(
+            statements,
+            [
+                "SELECT a + 1",
+                "SELECT x * 2",
+                "INSERT INTO t VALUES (x) RETURNING x",
+                "SELECT x + 1"
             ]
         );
     }

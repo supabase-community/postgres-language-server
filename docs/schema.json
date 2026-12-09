@@ -1019,7 +1019,7 @@
           ]
         },
         "assignmentTypeMismatch": {
-          "description": "An expression assigned to a column cannot be coerced to that column's type.",
+          "description": "An expression assigned to a column or a PL/pgSQL variable cannot be coerced to its type.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
@@ -1656,6 +1656,17 @@
             }
           ]
         },
+        "intoTargetMismatch": {
+          "description": "A query of a PL/pgSQL function or DO block returns more or fewer columns than the variables it is assigned to.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "invalidCast": {
           "description": "An explicit cast is not permitted between the source and target types.",
           "anyOf": [
@@ -1790,6 +1801,17 @@
         },
         "noCopyClientInFunction": {
           "description": "COPY FROM STDIN or COPY TO STDOUT in PL/pgSQL.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noImplicitAssignmentCast": {
+          "description": "A value of a PL/pgSQL function or DO block that is converted to the type of the variable it is assigned to each time it runs.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"

@@ -207,7 +207,10 @@ fn check(catalog: &Arc<CatalogBase>, file: &File) -> Checked {
     ];
     let analyser = Analyser::new(AnalyserConfig {
         options: &options,
-        filter: AnalysisFilter::from_enabled_rules(&rules),
+        filter: AnalysisFilter {
+            disabled_rules: TYPECHECK_ADVICE_RULES,
+            ..AnalysisFilter::from_enabled_rules(&rules)
+        },
     });
     let Statements {
         stmts,
@@ -476,7 +479,13 @@ const PLPGSQL_FUNCTION_RULES: &[RuleFilter<'static>] = &[
     RuleFilter::Rule("correctness", "noUndefinedExecuteParameters"),
     RuleFilter::Rule("correctness", "noUnusedExecuteParameters"),
     RuleFilter::Rule("performance", "noConstantExecute"),
+    RuleFilter::Rule("typecheck", "intoTargetMismatch"),
+    RuleFilter::Rule("performance", "noImplicitAssignmentCast"),
 ];
+
+/// The typecheck rules of [`PLPGSQL_FUNCTION_RULES`], which report functions Postgres accepts.
+const TYPECHECK_ADVICE_RULES: &[RuleFilter<'static>] =
+    &[RuleFilter::Rule("typecheck", "intoTargetMismatch")];
 
 /// Why the rules over whole PL/pgSQL functions are right where they report on Postgres'
 /// regression suite: the file, a text of the function, and the reason.
@@ -543,6 +552,7 @@ fn plpgsql_function_rules_on_accepted_functions() {
                 unparsable,
                 catalog_base: Some(catalog.clone()),
                 search_path: vec!["public".into()],
+                typecheck: true,
                 ..Default::default()
             })
             .diagnostics;

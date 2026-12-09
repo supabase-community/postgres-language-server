@@ -30,6 +30,8 @@ guc.sql:264 noUnusedParameters: int
 incremental_sort.sql:24 noUnsafeDynamicSql: query
 incremental_sort.sql:41 noUnsafeDynamicSql: query
 interval.sql:671 noUnsafeDynamicSql: expr
+join_hash.sql:49 noImplicitAssignmentCast: original := hash_node->>'Original Hash Batches';
+join_hash.sql:50 noImplicitAssignmentCast: final := hash_node->>'Hash Batches';
 join_hash.sql:46 noUnsafeDynamicSql: query
 matview.sql:240 noConstantExecute: 'DROP INDEX IF EXISTS mvtest_mvschema.mvtest_drop_idx'
 numerology.sql:85 noShadowedVariables: i
@@ -104,6 +106,8 @@ plpgsql.sql:2617 noShadowedParameters: f1
 plpgsql.sql:2625 noUnreadVariables: x
 plpgsql.sql:2647 noUnreadVariables: x
 plpgsql.sql:2648 noUnreadVariables: y
+plpgsql.sql:2650 intoTargetMismatch: select 1 into x, y;
+plpgsql.sql:2652 intoTargetMismatch: select 1,2,3 into x, y;
 plpgsql.sql:2768 noConstantExecute: 'select f1 from int4_tbl'
 plpgsql.sql:2785 noConstantExecute: 'select f1 from int4_tbl'
 plpgsql.sql:2844 noShadowedParameters: param1
@@ -157,6 +161,7 @@ stats.sql:855 preferAssignment: SELECT (pg_stat_get_tuples_hot_updated('brin_hot
 stats_ext.sql:248 noQueryInExpression: reltoastrelid::regclass FROM pg_class WHERE oid = 'tststats.t'::regclass
 transactions.sql:323 noQueryInExpression: max(a) from xacttest
 transactions.sql:331 noQueryInExpression: max(a) from xacttest
+triggers.sql:356 noImplicitAssignmentCast: relid := TG_relid::regclass;
 triggers.sql:465 noUnusedVariables: rec
 triggers.sql:1214 requireReturn: begin
   an empty trigger function for a trigger on a view that Postgres rejects

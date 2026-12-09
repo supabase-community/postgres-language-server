@@ -410,6 +410,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     },
     LinterRuleMetadata {
         group: "typecheck",
+        name: "intoTargetMismatch",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "typecheck",
         name: "invalidCast",
         recommended: true,
         severity: Severity::Error,
@@ -485,6 +491,12 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
         name: "noCopyClientInFunction",
         recommended: true,
         severity: Severity::Error,
+    },
+    LinterRuleMetadata {
+        group: "performance",
+        name: "noImplicitAssignmentCast",
+        recommended: false,
+        severity: Severity::Warning,
     },
     LinterRuleMetadata {
         group: "correctness",
@@ -883,7 +895,7 @@ pub struct Rules {
     #[doc = "An unqualified column name matches columns of more than one relation in scope."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ambiguous_column: Option<RuleConfiguration<pgls_analyser::options::AmbiguousColumn>>,
-    #[doc = "An expression assigned to a column cannot be coerced to that column's type."]
+    #[doc = "An expression assigned to a column or a PL/pgSQL variable cannot be coerced to its type."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assignment_type_mismatch:
         Option<RuleConfiguration<pgls_analyser::options::AssignmentTypeMismatch>>,
@@ -1089,6 +1101,9 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub insert_column_mismatch:
         Option<RuleConfiguration<pgls_analyser::options::InsertColumnMismatch>>,
+    #[doc = "A query of a PL/pgSQL function or DO block returns more or fewer columns than the variables it is assigned to."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub into_target_mismatch: Option<RuleConfiguration<pgls_analyser::options::IntoTargetMismatch>>,
     #[doc = "An explicit cast is not permitted between the source and target types."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invalid_cast: Option<RuleConfiguration<pgls_analyser::options::InvalidCast>>,
@@ -1135,6 +1150,10 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_copy_client_in_function:
         Option<RuleConfiguration<pgls_analyser::options::NoCopyClientInFunction>>,
+    #[doc = "A value of a PL/pgSQL function or DO block that is converted to the type of the variable it is assigned to each time it runs."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_implicit_assignment_cast:
+        Option<RuleConfiguration<pgls_analyser::options::NoImplicitAssignmentCast>>,
     #[doc = "INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_into_without_returning:
@@ -1567,6 +1586,10 @@ impl Rules {
                 .insert_column_mismatch
                 .as_ref()
                 .map(RuleConfiguration::level),
+            "intoTargetMismatch" => self
+                .into_target_mismatch
+                .as_ref()
+                .map(RuleConfiguration::level),
             "invalidCast" => self.invalid_cast.as_ref().map(RuleConfiguration::level),
             "invalidDropTypeSignature" => self
                 .invalid_drop_type_signature
@@ -1611,6 +1634,10 @@ impl Rules {
                 .map(RuleConfiguration::level),
             "noCopyClientInFunction" => self
                 .no_copy_client_in_function
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noImplicitAssignmentCast" => self
+                .no_implicit_assignment_cast
                 .as_ref()
                 .map(RuleConfiguration::level),
             "noIntoWithoutReturning" => self
@@ -2075,6 +2102,10 @@ impl Rules {
                 .insert_column_mismatch
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
+            "intoTargetMismatch" => self
+                .into_target_mismatch
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
             "invalidCast" => self
                 .invalid_cast
                 .as_ref()
@@ -2125,6 +2156,10 @@ impl Rules {
                 .and_then(RuleConfiguration::get_options),
             "noCopyClientInFunction" => self
                 .no_copy_client_in_function
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noImplicitAssignmentCast" => self
+                .no_implicit_assignment_cast
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "noIntoWithoutReturning" => self

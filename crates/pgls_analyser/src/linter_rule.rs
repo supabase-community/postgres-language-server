@@ -48,6 +48,10 @@ pub enum RuleScope {
     /// Each PL/pgSQL function that a `CREATE FUNCTION` or `CREATE PROCEDURE` creates, and each
     /// PL/pgSQL `DO` block, once, with its parse tree: [`LinterRuleContext::plpgsql`].
     PlpgsqlFunction,
+    /// Each statement, like [`Self::Statement`], with [`LinterRuleContext::plpgsql`] set on those
+    /// of [`Self::PlpgsqlFunction`]: for a rule whose check of statements also covers PL/pgSQL
+    /// functions, like `assignmentTypeMismatch` for the assignments of their variables.
+    StatementAndPlpgsqlFunction,
 }
 
 /// Diagnostic object returned by a single linter rule
