@@ -99,6 +99,12 @@ impl Splitter<'_> {
 
         loop {
             match self.current() {
+                // No expression holds a `;`, so outside `BEGIN ATOMIC` it ends the statement even
+                // in a `CASE`, as in psql, which tracks `CASE` only in a `BEGIN` body. The `case`
+                // was a column label after a keyword, e.g. `select before case;`, or isn't
+                // finished.
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/fe_utils/psqlscan.l#L1077
+                SyntaxKind::SEMICOLON if !atomic => break,
                 SyntaxKind::CASE_KW if self.opens_case() => case_depth += 1,
                 SyntaxKind::BEGIN_KW
                     if case_depth == 0
