@@ -10,7 +10,6 @@ use crate::{
 };
 use pgls_query::Identifier;
 use pgls_text_size::TextSize;
-use tree_sitter::Language;
 
 mod ancestors;
 
@@ -179,7 +178,8 @@ pub struct TreesitterContext<'a> {
     pub is_invocation: bool,
     pub wrapping_statement_range: Option<tree_sitter::Range>,
 
-    pub possible_keywords_at_position: Vec<&'static str>,
+    /// The keywords the grammar accepts at the cursor, without their `keyword_` prefix.
+    pub possible_keywords_at_position: Vec<String>,
     pub previous_clause: Option<tree_sitter::Node<'a>>,
     pub current_clause: Option<tree_sitter::Node<'a>>,
 
@@ -195,7 +195,7 @@ pub struct TreesitterContext<'a> {
     hidden_merge_relation: Option<RelationName>,
     mentioned_columns: HashMap<Option<WrappingClause<'a>>, HashSet<MentionedColumn>>,
 
-    scope_tracker: ScopeTracker,
+    scope_tracker: ScopeTracker<'a>,
 }
 
 impl<'a> TreesitterContext<'a> {
@@ -583,11 +583,13 @@ impl<'a> TreesitterContext<'a> {
             _ => self.node_under_cursor.parse_state(),
         };
 
-        let language: Language = pgls_treesitter_grammar::LANGUAGE.into();
-        if let Some(mut lookahead_iterator) = language.lookahead_iterator(parse_state) {
+        // The tree's own language: its names are owned here, since the lookahead iterator lends
+        // them only while it lives.
+        if let Some(mut lookahead_iterator) = self.tree.language().lookahead_iterator(parse_state) {
             self.possible_keywords_at_position = lookahead_iterator
                 .iter_names()
                 .filter_map(|kw| kw.strip_prefix("keyword_"))
+                .map(str::to_owned)
                 .collect();
         }
     }
@@ -789,6 +791,23 @@ mod tests {
             .expect("Couldn't set language");
 
         parser.parse(input, None).expect("Unable to parse tree")
+    }
+
+    #[test]
+    fn possible_keywords_are_owned_and_have_no_prefix() {
+        let sql = "select * ";
+        let tree = get_tree(sql);
+        let keywords = TreesitterContext::new(TreeSitterContextParams {
+            position: u32::try_from(sql.len()).expect("short").into(),
+            text: sql,
+            tree: &tree,
+            server_version_num: None,
+        })
+        .possible_keywords_at_position;
+        // The names outlive the lookahead iterator and the tree they came from.
+        drop(tree);
+        assert!(keywords.iter().any(|kw| kw == "from"), "{keywords:?}");
+        assert!(keywords.iter().all(|kw| !kw.starts_with("keyword_")));
     }
 
     #[test]
@@ -1293,7 +1312,10 @@ mod tests {
                     server_version_num: None,
                 };
 
-                TreesitterContext::new(params).node_under_cursor.kind()
+                TreesitterContext::new(params)
+                    .node_under_cursor
+                    .kind()
+                    .to_owned()
             })
             .expect("spawns the test thread")
             .join()
