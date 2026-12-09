@@ -401,7 +401,22 @@ impl PlpgsqlScope {
             .collect()
     }
 
-    fn may_be_alias(&self, name: &str) -> bool {
+    /// The variables named `name` declared before the expression in the blocks around it,
+    /// innermost first: those that `name` may read, unqualified or qualified with the label of
+    /// their block, which can name a variable that an inner one shadows.
+    pub(crate) fn variables_named<'s>(
+        &'s self,
+        name: &'s str,
+    ) -> impl Iterator<Item = &'s PlpgsqlVariable> + 's {
+        self.blocks()
+            .flat_map(|block| &block.variables)
+            .filter_map(|&index| self.names.variables.get(index))
+            .filter(move |variable| variable.name == name && variable.dno < self.declared_before)
+    }
+
+    /// Whether `name` may be a name that an `ALIAS FOR` declaration gives to a variable, which
+    /// libpg_query's tree doesn't keep. Any name may be one without the body's text.
+    pub(crate) fn may_be_alias(&self, name: &str) -> bool {
         self.names
             .aliases
             .as_ref()

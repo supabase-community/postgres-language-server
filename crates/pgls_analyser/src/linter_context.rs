@@ -3,10 +3,11 @@ use std::cell::OnceCell;
 use pgls_analyse::{GroupCategory, RuleCategory, RuleGroup, RuleMetadata};
 use pgls_catalog::{Catalog, Session};
 use pgls_resolve::{
-    Finding, FunctionContext, PlpgsqlNames, PlpgsqlScopes, QueryOutput, Resolution,
+    Finding, FunctionContext, PlpgsqlNames, PlpgsqlScopes, PlpgsqlUsage, QueryOutput, Resolution,
     SearchPathLookup,
 };
 
+use pgls_query::Identifier;
 use pgls_query::protobuf::{
     PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, RangeVar, ScanToken, SelectStmt, Token,
 };
@@ -221,6 +222,7 @@ impl<'a> StatementContext<'a> {
             queries: OnceCell::new(),
             scopes: OnceCell::new(),
             selects: OnceCell::new(),
+            usage: OnceCell::new(),
         });
         self
     }
@@ -282,6 +284,7 @@ pub struct PlpgsqlFunctionContext<'a> {
     queries: OnceCell<Vec<Option<pgls_query::NodeEnum>>>,
     scopes: OnceCell<Option<PlpgsqlScopes<'a>>>,
     selects: OnceCell<Vec<Option<SelectStmt>>>,
+    usage: OnceCell<PlpgsqlUsage>,
 }
 
 impl<'a> PlpgsqlFunctionContext<'a> {
@@ -405,5 +408,57 @@ impl<'a> PlpgsqlFunctionContext<'a> {
         self.scopes
             .get_or_init(|| PlpgsqlNames::of(&self.stmt.root, self.function, &[]))
             .as_ref()
+    }
+
+    /// Which variables the function may read and which it assigns, by `dno`, see
+    /// [`PlpgsqlUsage`]. Without the names in scope at its expressions, any variable may be read.
+    ///
+    /// Cost: [`Self::expressions`], then one walk over the statements and a scan of each
+    /// expression, once.
+    pub fn usage(&self) -> &PlpgsqlUsage {
+        self.usage
+            .get_or_init(|| PlpgsqlUsage::of(self.function, self.expressions()))
+    }
+
+    /// Where the variable `dno` is declared, by its name, or else the body. `None` without the
+    /// text of the statement.
+    pub fn variable_range(&self, dno: usize) -> Option<TextRange> {
+        self.locations()
+            .and_then(|locations| locations.variables.get(dno)?.name)
+            .or_else(|| self.body_range())
+    }
+
+    /// Where the name of the parameter `index` of the `CREATE FUNCTION` or `CREATE PROCEDURE` is
+    /// in the statement, which `tokens` are of, or its first token if it has no name; else the
+    /// body. Its variable is the datum `index`: PL/pgSQL declares the parameters first, in order,
+    /// `OUT` and `TABLE` ones too ([`plpgsql_compile_callback`]).
+    ///
+    /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L167
+    pub fn parameter_range(
+        &self,
+        index: usize,
+        tokens: Option<StatementTokens<'_>>,
+    ) -> Option<TextRange> {
+        let name_range = || {
+            let pgls_query::NodeEnum::CreateFunctionStmt(create) = &*self.stmt.root else {
+                return None;
+            };
+            let Some(pgls_query::NodeEnum::FunctionParameter(parameter)) =
+                &create.parameters.get(index)?.node
+            else {
+                return None;
+            };
+            let tokens = tokens?;
+            // The parameter starts with its mode or its name.
+            let start = tokens.at(parameter.location)?;
+            if parameter.name.is_empty() {
+                return Some(tokens.range(start));
+            }
+            (start..start + 2)
+                .filter(|&token| tokens.kind(token).is_some())
+                .find(|&token| Identifier::new(tokens.text(token)).name() == parameter.name)
+                .map(|token| tokens.range(token))
+        };
+        name_range().or_else(|| self.body_range())
     }
 }

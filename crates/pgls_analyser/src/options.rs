@@ -135,7 +135,11 @@ pub type NoStackedDiagnosticsOutsideHandler = < lint :: correctness :: no_stacke
 pub type NoTransactionControlInFunction = < lint :: correctness :: no_transaction_control_in_function :: NoTransactionControlInFunction as crate :: LinterRule > :: Options ;
 pub type NoUnreachableCode =
     <lint::correctness::no_unreachable_code::NoUnreachableCode as crate::LinterRule>::Options;
+pub type NoUnreadVariables =
+    <lint::correctness::no_unread_variables::NoUnreadVariables as crate::LinterRule>::Options;
 pub type NoUnusedFormatArguments = < lint :: correctness :: no_unused_format_arguments :: NoUnusedFormatArguments as crate :: LinterRule > :: Options ;
+pub type NoUnusedVariables =
+    <lint::correctness::no_unused_variables::NoUnusedVariables as crate::LinterRule>::Options;
 pub type NoWriteInStableFunction = < lint :: correctness :: no_write_in_stable_function :: NoWriteInStableFunction as crate :: LinterRule > :: Options ;
 pub type OperatorTypeMismatch =
     <lint::typecheck::operator_type_mismatch::OperatorTypeMismatch as crate::LinterRule>::Options;

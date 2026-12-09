@@ -542,7 +542,19 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     },
     LinterRuleMetadata {
         group: "correctness",
+        name: "noUnreadVariables",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
         name: "noUnusedFormatArguments",
+        recommended: false,
+        severity: Severity::Warning,
+    },
+    LinterRuleMetadata {
+        group: "correctness",
+        name: "noUnusedVariables",
         recommended: false,
         severity: Severity::Warning,
     },
@@ -1097,10 +1109,16 @@ pub struct Rules {
     #[doc = "Statements that control can never reach in a PL/pgSQL function or DO block."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unreachable_code: Option<RuleConfiguration<pgls_analyser::options::NoUnreachableCode>>,
+    #[doc = "Variables of a PL/pgSQL function or DO block that are assigned but never read."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unread_variables: Option<RuleConfiguration<pgls_analyser::options::NoUnreadVariables>>,
     #[doc = "A format() call passes an argument that its format string never reads."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unused_format_arguments:
         Option<RuleConfiguration<pgls_analyser::options::NoUnusedFormatArguments>>,
+    #[doc = "Variables that a PL/pgSQL function or DO block declares but never uses."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_unused_variables: Option<RuleConfiguration<pgls_analyser::options::NoUnusedVariables>>,
     #[doc = "A statement that writes in a STABLE or IMMUTABLE PL/pgSQL function."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_write_in_stable_function:
@@ -1533,8 +1551,16 @@ impl Rules {
                 .no_unreachable_code
                 .as_ref()
                 .map(RuleConfiguration::level),
+            "noUnreadVariables" => self
+                .no_unread_variables
+                .as_ref()
+                .map(RuleConfiguration::level),
             "noUnusedFormatArguments" => self
                 .no_unused_format_arguments
+                .as_ref()
+                .map(RuleConfiguration::level),
+            "noUnusedVariables" => self
+                .no_unused_variables
                 .as_ref()
                 .map(RuleConfiguration::level),
             "noWriteInStableFunction" => self
@@ -1999,8 +2025,16 @@ impl Rules {
                 .no_unreachable_code
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
+            "noUnreadVariables" => self
+                .no_unread_variables
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
             "noUnusedFormatArguments" => self
                 .no_unused_format_arguments
+                .as_ref()
+                .and_then(RuleConfiguration::get_options),
+            "noUnusedVariables" => self
+                .no_unused_variables
                 .as_ref()
                 .and_then(RuleConfiguration::get_options),
             "noWriteInStableFunction" => self

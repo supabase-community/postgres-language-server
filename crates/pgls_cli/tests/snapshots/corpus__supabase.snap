@@ -29,6 +29,7 @@ check:
   lint/lockTimeoutWarning: 40
   lint/multipleAlterTable: 32
   lint/noShadowedParameters: 4
+  lint/noUnreadVariables: 4
   lint/preferAssignment: 4
   lint/preferBigInt: 7
   lint/preferIdentity: 8
