@@ -7,7 +7,7 @@
 use pgls_lexer::{KeywordCategory, Lexed, PlpgsqlKeyword, SyntaxKind};
 use pgls_text_size::{TextRange, TextSize};
 
-use super::{NEEDS_OPERAND, Splitter};
+use super::{HoldBack, NEEDS_OPERAND, Splitter};
 use crate::plpgsql::{
     PlpgsqlDeclaration, PlpgsqlDeclarationKind, PlpgsqlPiece, PlpgsqlPieceKind, PlpgsqlSplit,
     PlpgsqlStatementKind,
@@ -98,7 +98,7 @@ pub(crate) struct PlpgsqlSplitter<'a> {
 impl<'a> PlpgsqlSplitter<'a> {
     pub(crate) fn new(lexed: &'a Lexed<'a>, text: &'a str) -> Self {
         let mut splitter = Self {
-            p: Splitter::new(lexed, false, false),
+            p: Splitter::new(lexed, false, HoldBack::Nothing),
             text,
             pieces: Vec::new(),
             declarations: Vec::new(),
