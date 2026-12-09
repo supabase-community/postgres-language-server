@@ -1,63 +1,67 @@
+//! The configuration of the removed plpgsql_check integration. It is still parsed, so that the
+//! configurations that set it keep loading, and reported as deprecated, see
+//! [`PartialPlPgSqlCheckConfiguration::DEPRECATION`]. Remove it in the release after the one that
+//! deprecated it.
+
+#![allow(deprecated, reason = "the generated code reads the deprecated fields")]
+
 use bpaf::Bpaf;
 use pgls_configuration_macros::{Merge, Partial};
 use serde::{Deserialize, Serialize};
 
-/// The configuration for plpgsql_check.
+/// Deprecated and ignored: PL/pgSQL bodies are checked by the linter's rules, see
+/// docs/features/plpgsql.md.
 #[derive(Clone, Debug, Deserialize, Eq, Partial, PartialEq, Serialize)]
 #[partial(derive(Bpaf, Clone, Eq, PartialEq, Merge))]
 #[partial(cfg_attr(feature = "schema", derive(schemars::JsonSchema)))]
 #[partial(serde(rename_all = "camelCase", default, deny_unknown_fields))]
 pub struct PlPgSqlCheckConfiguration {
-    /// if `false`, it disables the feature and plpgsql_check won't be executed. `true` by default
-    #[partial(bpaf(hide))]
+    /// Deprecated and ignored. Turned the plpgsql_check integration on or off.
+    #[partial(bpaf(hide), deprecated)]
     pub enabled: bool,
 
-    /// Stop processing at the first error. `true` by default.
-    #[partial(bpaf(hide))]
+    /// Deprecated and ignored. Stopped plpgsql_check at the first error.
+    #[partial(bpaf(hide), deprecated)]
     pub fatal_errors: bool,
 
-    /// Show warnings about attribute count mismatches, variable overlaps, unused variables, and
-    /// unwanted casting. `true` by default.
-    #[partial(bpaf(hide))]
+    /// Deprecated and ignored. Showed plpgsql_check's other warnings.
+    #[partial(bpaf(hide), deprecated)]
     pub other_warnings: bool,
 
-    /// Show warnings regarding missing RETURN statements, shadowed variables, dead code, and
-    /// unused parameters. `true` by default.
-    #[partial(bpaf(hide))]
+    /// Deprecated and ignored. Showed plpgsql_check's extra warnings.
+    #[partial(bpaf(hide), deprecated)]
     pub extra_warnings: bool,
 
-    /// Flag performance issues like declared types with modifiers and implicit casts that may
-    /// prevent index usage. `false` by default.
-    #[partial(bpaf(hide))]
+    /// Deprecated and ignored. Showed plpgsql_check's performance warnings.
+    #[partial(bpaf(hide), deprecated)]
     pub performance_warnings: bool,
 
-    /// Identify potential SQL injection vulnerabilities in dynamic statements. `false` by default.
-    #[partial(bpaf(hide))]
+    /// Deprecated and ignored. Showed plpgsql_check's security warnings.
+    #[partial(bpaf(hide), deprecated)]
     pub security_warnings: bool,
 
-    /// Detect deprecated patterns like explicit cursor name assignments in refcursor variables.
-    /// `false` by default.
-    #[partial(bpaf(hide))]
+    /// Deprecated and ignored. Showed plpgsql_check's compatibility warnings.
+    #[partial(bpaf(hide), deprecated)]
     pub compatibility_warnings: bool,
 
-    /// Disable all warnings, overriding individual warning parameters. `false` by default.
-    #[partial(bpaf(hide))]
+    /// Deprecated and ignored. Turned all of plpgsql_check's warnings off.
+    #[partial(bpaf(hide), deprecated)]
     pub without_warnings: bool,
 
-    /// Enable all warnings, overriding individual warning parameters. `false` by default.
-    #[partial(bpaf(hide))]
+    /// Deprecated and ignored. Turned all of plpgsql_check's warnings on.
+    #[partial(bpaf(hide), deprecated)]
     pub all_warnings: bool,
 
-    /// Activate in-comment options embedded in function source code. `true` by default.
-    #[partial(bpaf(hide))]
+    /// Deprecated and ignored. Read plpgsql_check's in-comment options.
+    #[partial(bpaf(hide), deprecated)]
     pub use_incomment_options: bool,
 
-    /// Raise warnings when in-comment options are utilized. `false` by default.
-    #[partial(bpaf(hide))]
+    /// Deprecated and ignored. Warned about plpgsql_check's in-comment options.
+    #[partial(bpaf(hide), deprecated)]
     pub incomment_options_usage_warning: bool,
 
-    /// Permit variables holding constant values to be used like constants. `true` by default.
-    #[partial(bpaf(hide))]
+    /// Deprecated and ignored. Traced constant values in plpgsql_check.
+    #[partial(bpaf(hide), deprecated)]
     pub constant_tracing: bool,
 }
 
@@ -78,4 +82,10 @@ impl Default for PlPgSqlCheckConfiguration {
             constant_tracing: true,
         }
     }
+}
+
+impl PartialPlPgSqlCheckConfiguration {
+    /// What [`crate::PartialConfiguration::deprecations`] reports for a configuration that sets
+    /// `plpgsqlCheck`.
+    pub const DEPRECATION: &str = "`plpgsqlCheck` is deprecated and ignored: PL/pgSQL bodies are checked by the linter's rules (see docs/features/plpgsql.md).";
 }

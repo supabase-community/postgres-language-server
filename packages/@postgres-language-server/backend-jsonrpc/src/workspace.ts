@@ -17,7 +17,7 @@ export interface PullFileDiagnosticsParams {
 }
 export type RuleCategories = RuleCategory[];
 /**
- * Whether a diagnostics pull checks the statements against the database: EXPLAIN for the statements whose references all come unchanged from the database, and plpgsql_check for PL/pgSQL functions. The checks take a round trip per statement, seconds on long files, so the language server runs them when a file is opened or saved, and reuses their results while the user types.
+ * Whether a diagnostics pull checks the statements against the database: EXPLAIN for the statements whose references all come unchanged from the database. The checks take a round trip per statement, seconds on long files, so the language server runs them when a file is opened or saved, and reuses their results while the user types.
  */
 export type DatabaseChecks = "run" | "reuse";
 export type RuleCode = string;
@@ -785,7 +785,7 @@ export interface PartialConfiguration {
    */
   pglinter?: PartialPglinterConfiguration;
   /**
-   * The configuration for plpgsql_check
+   * Deprecated and ignored: PL/pgSQL bodies are checked by the linter's rules, see docs/features/plpgsql.md.
    */
   plpgsqlCheck?: PartialPlPgSqlCheckConfiguration;
   /**
@@ -1016,55 +1016,55 @@ export interface PartialPglinterConfiguration {
   rules?: PglinterRules;
 }
 /**
- * The configuration for plpgsql_check.
+ * Deprecated and ignored: PL/pgSQL bodies are checked by the linter's rules, see docs/features/plpgsql.md.
  */
 export interface PartialPlPgSqlCheckConfiguration {
   /**
-   * Enable all warnings, overriding individual warning parameters. `false` by default.
+   * Deprecated and ignored. Turned all of plpgsql_check's warnings on.
    */
   allWarnings?: boolean;
   /**
-   * Detect deprecated patterns like explicit cursor name assignments in refcursor variables. `false` by default.
+   * Deprecated and ignored. Showed plpgsql_check's compatibility warnings.
    */
   compatibilityWarnings?: boolean;
   /**
-   * Permit variables holding constant values to be used like constants. `true` by default.
+   * Deprecated and ignored. Traced constant values in plpgsql_check.
    */
   constantTracing?: boolean;
   /**
-   * if `false`, it disables the feature and plpgsql_check won't be executed. `true` by default
+   * Deprecated and ignored. Turned the plpgsql_check integration on or off.
    */
   enabled?: boolean;
   /**
-   * Show warnings regarding missing RETURN statements, shadowed variables, dead code, and unused parameters. `true` by default.
+   * Deprecated and ignored. Showed plpgsql_check's extra warnings.
    */
   extraWarnings?: boolean;
   /**
-   * Stop processing at the first error. `true` by default.
+   * Deprecated and ignored. Stopped plpgsql_check at the first error.
    */
   fatalErrors?: boolean;
   /**
-   * Raise warnings when in-comment options are utilized. `false` by default.
+   * Deprecated and ignored. Warned about plpgsql_check's in-comment options.
    */
   incommentOptionsUsageWarning?: boolean;
   /**
-   * Show warnings about attribute count mismatches, variable overlaps, unused variables, and unwanted casting. `true` by default.
+   * Deprecated and ignored. Showed plpgsql_check's other warnings.
    */
   otherWarnings?: boolean;
   /**
-   * Flag performance issues like declared types with modifiers and implicit casts that may prevent index usage. `false` by default.
+   * Deprecated and ignored. Showed plpgsql_check's performance warnings.
    */
   performanceWarnings?: boolean;
   /**
-   * Identify potential SQL injection vulnerabilities in dynamic statements. `false` by default.
+   * Deprecated and ignored. Showed plpgsql_check's security warnings.
    */
   securityWarnings?: boolean;
   /**
-   * Activate in-comment options embedded in function source code. `true` by default.
+   * Deprecated and ignored. Read plpgsql_check's in-comment options.
    */
   useIncommentOptions?: boolean;
   /**
-   * Disable all warnings, overriding individual warning parameters. `false` by default.
+   * Deprecated and ignored. Turned all of plpgsql_check's warnings off.
    */
   withoutWarnings?: boolean;
 }
