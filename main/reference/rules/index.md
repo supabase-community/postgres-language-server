@@ -22,6 +22,7 @@ Code that fails at runtime for reasons other than names or types.
 | [banUncommittedTransaction](<https://pg-language-server.com/main/reference/rules/ban-uncommitted-transaction/index.md>) ✅ 🛠 🔧 | A transaction is started but never committed or rolled back. | [squawk/ban-uncommitted-transaction](<https://squawkhq.com/docs/ban-uncommitted-transaction>) |
 | [identifierTooLong](<https://pg-language-server.com/main/reference/rules/identifier-too-long/index.md>) ✅ 🔧 | Identifiers longer than 63 bytes are silently truncated. | [squawk/identifier-too-long](<https://squawkhq.com/docs/identifier-too-long>) |
 | [invalidDropTypeSignature](<https://pg-language-server.com/main/reference/rules/invalid-drop-type-signature/index.md>) ✅ | `DROP TYPE` and `DROP DOMAIN` don't take a parameter list. |  |
+| [noUnreachableCode](<https://pg-language-server.com/main/reference/rules/no-unreachable-code/index.md>) ✅ | Statements that control can never reach in a PL/pgSQL function or `DO` block. | [plpgsql\_check/unreachable-code](<https://github.com/okbob/plpgsql_check>) |
 | [transactionNesting](<https://pg-language-server.com/main/reference/rules/transaction-nesting/index.md>) | Detects problematic transaction nesting that could lead to unexpected behavior. | [squawk/transaction-nesting](<https://squawkhq.com/docs/transaction-nesting>) |
 
 ## Destructive

@@ -119,6 +119,7 @@ One binary, `postgres-language-server`, runs both the CLI and the language serve
 - [lockTimeoutWarning](<https://pg-language-server.com/main/reference/rules/lock-timeout-warning/index.md>)
 - [missingFromClauseEntry](<https://pg-language-server.com/main/reference/rules/missing-from-clause-entry/index.md>)
 - [multipleAlterTable](<https://pg-language-server.com/main/reference/rules/multiple-alter-table/index.md>)
+- [noUnreachableCode](<https://pg-language-server.com/main/reference/rules/no-unreachable-code/index.md>)
 - [operatorTypeMismatch](<https://pg-language-server.com/main/reference/rules/operator-type-mismatch/index.md>)
 - [preferBigInt](<https://pg-language-server.com/main/reference/rules/prefer-big-int/index.md>)
 - [preferIdentity](<https://pg-language-server.com/main/reference/rules/prefer-identity/index.md>)

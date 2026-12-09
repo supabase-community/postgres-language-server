@@ -367,6 +367,9 @@
         <loc>https://pg-language-server.com/main/reference/rules/multiple-alter-table/</loc>
       </url>
       <url>
+        <loc>https://pg-language-server.com/main/reference/rules/no-unreachable-code/</loc>
+      </url>
+      <url>
         <loc>https://pg-language-server.com/main/reference/rules/operator-type-mismatch/</loc>
       </url>
       <url>

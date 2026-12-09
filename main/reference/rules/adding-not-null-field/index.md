@@ -34,7 +34,7 @@ code-block.sql:1:1 lint/addingNotNullField ━━━━━━━━━━━━�
 
   i This operation requires an ACCESS EXCLUSIVE lock and a full table scan to verify all rows.
 
-  i On PostgreSQL 12+, a validated CHECK (column IS NOT NULL) constraint lets PostgreSQL skip the scan.
+  i Add the constraint with ADD CONSTRAINT ... NOT NULL ... NOT VALID, then VALIDATE it in a separate transaction.
 ```
 
 ```
