@@ -379,6 +379,9 @@
         <loc>https://pg-language-server.com/main/reference/rules/no-constant-assignment/</loc>
       </url>
       <url>
+        <loc>https://pg-language-server.com/main/reference/rules/no-constant-execute/</loc>
+      </url>
+      <url>
         <loc>https://pg-language-server.com/main/reference/rules/no-copy-client-in-function/</loc>
       </url>
       <url>
@@ -418,6 +421,9 @@
         <loc>https://pg-language-server.com/main/reference/rules/no-unassigned-out-parameters/</loc>
       </url>
       <url>
+        <loc>https://pg-language-server.com/main/reference/rules/no-undefined-execute-parameters/</loc>
+      </url>
+      <url>
         <loc>https://pg-language-server.com/main/reference/rules/no-unreachable-code/</loc>
       </url>
       <url>
@@ -428,6 +434,9 @@
       </url>
       <url>
         <loc>https://pg-language-server.com/main/reference/rules/no-unsafe-dynamic-sql/</loc>
+      </url>
+      <url>
+        <loc>https://pg-language-server.com/main/reference/rules/no-unused-execute-parameters/</loc>
       </url>
       <url>
         <loc>https://pg-language-server.com/main/reference/rules/no-unused-format-arguments/</loc>

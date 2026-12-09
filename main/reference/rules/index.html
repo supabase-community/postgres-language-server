@@ -1629,6 +1629,11 @@
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/unmodified-out</a></td>
 </tr>
 <tr>
+<td><a href=".././rules/no-undefined-execute-parameters/">noUndefinedExecuteParameters</a> ✅</td>
+<td>A <code>$n</code> in the SQL of a PL/pgSQL <code>EXECUTE</code> that its <code>USING</code> clause passes no value for.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/execute-missing-param</a></td>
+</tr>
+<tr>
 <td><a href=".././rules/no-unreachable-code/">noUnreachableCode</a> ✅</td>
 <td>Statements that control can never reach in a PL/pgSQL function or <code>DO</code> block.</td>
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/unreachable-code</a></td>
@@ -1642,6 +1647,11 @@
 <td><a href=".././rules/no-unread-variables/">noUnreadVariables</a></td>
 <td>Variables of a PL/pgSQL function or <code>DO</code> block that are assigned but never read.</td>
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/never-read-variable</a></td>
+</tr>
+<tr>
+<td><a href=".././rules/no-unused-execute-parameters/">noUnusedExecuteParameters</a></td>
+<td>A value of the <code>USING</code> clause of a PL/pgSQL <code>EXECUTE</code> that its SQL never reads.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/execute-unused-using</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/no-unused-format-arguments/">noUnusedFormatArguments</a></td>
@@ -1897,6 +1907,11 @@
 <td><a href=".././rules/no-composite-out-parameter/">noCompositeOutParameter</a></td>
 <td>Composite <code>OUT</code> parameters of a PL/pgSQL function or procedure with other <code>OUT</code> parameters.</td>
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/composite-out-not-single</a></td>
+</tr>
+<tr>
+<td><a href=".././rules/no-constant-execute/">noConstantExecute</a></td>
+<td>A PL/pgSQL <code>EXECUTE</code> of a string constant without parameters, which can be a plain SQL statement.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/execute-constant</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/prefer-assignment/">preferAssignment</a></td>

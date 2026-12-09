@@ -1777,6 +1777,17 @@
             }
           ]
         },
+        "noConstantExecute": {
+          "description": "A PL/pgSQL EXECUTE of a string constant without parameters, which can be a plain SQL statement.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "noCopyClientInFunction": {
           "description": "COPY FROM STDIN or COPY TO STDOUT in PL/pgSQL.",
           "anyOf": [
@@ -1920,6 +1931,17 @@
             }
           ]
         },
+        "noUndefinedExecuteParameters": {
+          "description": "A $n in the SQL of a PL/pgSQL EXECUTE that its USING clause passes no value for.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "noUnreachableCode": {
           "description": "Statements that control can never reach in a PL/pgSQL function or DO block.",
           "anyOf": [
@@ -1955,6 +1977,17 @@
         },
         "noUnsafeDynamicSql": {
           "description": "A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoting it.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "noUnusedExecuteParameters": {
+          "description": "A value of the USING clause of a PL/pgSQL EXECUTE that its SQL never reads.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
