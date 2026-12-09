@@ -1,4 +1,4 @@
-use super::TRIVIA_TOKENS;
+use super::{TRIVIA_TOKENS, is_col_id};
 use pgls_lexer::SyntaxKind;
 
 use super::{
@@ -330,18 +330,26 @@ impl Splitter<'_> {
                             within[1] = SyntaxKind::INSERT_KW;
                         }
                     }
-                    // The query of `INSERT INTO` starts at its first `SELECT`, `WITH`, `VALUES` or
-                    // `DEFAULT VALUES`. The rest is in that query, where a statement keyword after
-                    // a finished statement starts one.
+                    // The query of `INSERT INTO` starts at its first `SELECT`, `WITH`, `VALUES`,
+                    // `DEFAULT VALUES` or `TABLE` before the relation, `TABLE [ONLY] name`, unless
+                    // that keyword is a name after a `.`, e.g. `INSERT INTO s.table`. The rest is
+                    // in that query, where a statement keyword after a finished statement starts
+                    // one.
                     // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12269
+                    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12970
                     if within.contains(&SyntaxKind::INSERT_KW)
-                        && matches!(
-                            kind,
+                        && match kind {
                             SyntaxKind::SELECT_KW
-                                | SyntaxKind::WITH_KW
-                                | SyntaxKind::VALUES_KW
-                                | SyntaxKind::DEFAULT_KW
-                        )
+                            | SyntaxKind::WITH_KW
+                            | SyntaxKind::VALUES_KW
+                            | SyntaxKind::DEFAULT_KW => true,
+                            SyntaxKind::TABLE_KW => {
+                                let next = self.look_ahead();
+                                next == SyntaxKind::ONLY_KW || is_col_id(next)
+                            }
+                            _ => false,
+                        }
+                        && !self.at_label()
                     {
                         within = within.map(Self::insert_query);
                         if kind == SyntaxKind::WITH_KW {
