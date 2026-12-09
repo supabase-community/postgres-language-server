@@ -304,31 +304,6 @@ jobs:
       - name: Check
         run: cargo test -p pgls_resolve --lib -- --ignored --exact differential_tests::all_generated_calls_agree_with_postgres --nocapture
 
-  # The corpora the fuzz jobs found on GitHub's runners are in GitHub's Actions cache, which Blacksmith's runners can't
-  # read: there, the cache actions use Blacksmith's. This hands each one over as an artifact once, for the first run
-  # on Blacksmith. Remove it, and the step that downloads it, once a nightly run on main has saved the corpora.
-  github-corpus:
-    name: Corpus ${{ matrix.target }} from GitHub
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    strategy:
-      matrix:
-        target: [splitter_vs_parser, formatter_roundtrip, lexer_vs_scan, lsp_messages, lsp_sessions]
-    steps:
-      - name: Restore the corpus
-        uses: actions/cache/restore@v5
-        with:
-          path: fuzz/corpus/${{ matrix.target }}
-          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
-          restore-keys: fuzz-corpus-${{ matrix.target }}-
-      - name: Upload the corpus
-        uses: actions/upload-artifact@v4
-        with:
-          name: github-corpus-${{ matrix.target }}
-          path: fuzz/corpus/${{ matrix.target }}
-          if-no-files-found: ignore
-          retention-days: 1
-
   # Runs each target of fuzz/ for its seconds with debug assertions, seeded from the regression SQL
   # and the corpus sources, and with AddressSanitizer in libpg_query and the tree-sitter grammar
   # (fuzz/asan-cc). The corpus a run finds is kept in the Actions cache for the next one; a crash
@@ -336,7 +311,7 @@ jobs:
   # cached corpus (-runs=0), so it fails on a known input but leaves new finds to the nightly run.
   fuzz:
     name: Fuzz ${{ matrix.target }}
-    needs: [corpus-sources, github-corpus]
+    needs: corpus-sources
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 60
     # AddressSanitizer keeps the stack of every allocation and free, 30 frames by default, and
@@ -397,16 +372,6 @@ jobs:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
           restore-keys: fuzz-corpus-${{ matrix.target }}-
-      - name: Check for a corpus
-        id: corpus
-        run: echo "missing=$([ -d fuzz/corpus/${{ matrix.target }} ] && echo false || echo true)" >> "$GITHUB_OUTPUT"
-      - name: Download the corpus from GitHub
-        if: steps.corpus.outputs.missing == 'true'
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: github-corpus-${{ matrix.target }}
-          path: fuzz/corpus/${{ matrix.target }}
       - name: Restore the corpus sources
         uses: actions/cache/restore@v5
         with:
