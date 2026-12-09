@@ -137,6 +137,7 @@ Security issues in new DDL.
 
 | Rule | Description | Source |
 | --- | --- | --- |
+| [noUnsafeDynamicSql](<https://pg-language-server.com/main/reference/rules/no-unsafe-dynamic-sql/index.md>) | A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoting it. | [plpgsql\_check/sql-injection](<https://github.com/okbob/plpgsql_check>) |
 | [requireFunctionSearchPath](<https://pg-language-server.com/main/reference/rules/require-function-search-path/index.md>) | A SQL or PL/pgSQL function or procedure without a safe `search_path` of its own. | [plpgsql\_check/no-search-path](<https://github.com/okbob/plpgsql_check>), [plpgsql\_check/search-path-catalog-first](<https://github.com/okbob/plpgsql_check>), [plpgsql\_check/search-path-pg-temp](<https://github.com/okbob/plpgsql_check>) |
 
 ## Style

@@ -427,6 +427,9 @@
         <loc>https://pg-language-server.com/main/reference/rules/no-unread-variables/</loc>
       </url>
       <url>
+        <loc>https://pg-language-server.com/main/reference/rules/no-unsafe-dynamic-sql/</loc>
+      </url>
+      <url>
         <loc>https://pg-language-server.com/main/reference/rules/no-unused-format-arguments/</loc>
       </url>
       <url>

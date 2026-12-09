@@ -139,6 +139,7 @@ One binary, `postgres-language-server`, runs both the CLI and the language serve
 - [noUnreachableCode](<https://pg-language-server.com/main/reference/rules/no-unreachable-code/index.md>)
 - [noUnreadParameters](<https://pg-language-server.com/main/reference/rules/no-unread-parameters/index.md>)
 - [noUnreadVariables](<https://pg-language-server.com/main/reference/rules/no-unread-variables/index.md>)
+- [noUnsafeDynamicSql](<https://pg-language-server.com/main/reference/rules/no-unsafe-dynamic-sql/index.md>)
 - [noUnusedFormatArguments](<https://pg-language-server.com/main/reference/rules/no-unused-format-arguments/index.md>)
 - [noUnusedParameters](<https://pg-language-server.com/main/reference/rules/no-unused-parameters/index.md>)
 - [noUnusedVariables](<https://pg-language-server.com/main/reference/rules/no-unused-variables/index.md>)

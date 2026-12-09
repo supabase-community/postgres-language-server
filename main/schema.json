@@ -1953,6 +1953,17 @@
             }
           ]
         },
+        "noUnsafeDynamicSql": {
+          "description": "A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoting it.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "noUnusedFormatArguments": {
           "description": "A format() call passes an argument that its format string never reads.",
           "anyOf": [
