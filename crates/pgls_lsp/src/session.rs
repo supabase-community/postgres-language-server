@@ -644,12 +644,14 @@ impl Session {
             .await
             .unwrap_or_else(|err| {
                 error!("A diagnostics run failed: {err}");
-                None
+                (None, false)
             });
+        let (diagnostics, without_database) = diagnostics;
         let analysed = Event::Analysed {
             slot,
             run,
             diagnostics,
+            without_database,
         };
         self.send(analysed.into()).await;
     }
