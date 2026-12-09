@@ -39,7 +39,6 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use pgls_configuration::database::PartialDatabaseConfiguration;
-use pgls_configuration::plpgsql_check::PartialPlPgSqlCheckConfiguration;
 use pgls_configuration::typecheck::PartialTypecheckConfiguration;
 use pgls_configuration::{PartialConfiguration, PartialLinterConfiguration};
 use pgls_fs::PgLSPath;
@@ -67,13 +66,9 @@ use crate::testing::simulation::{SNIPPETS, STATEMENTS};
 /// What the simulated databases answer, recorded by `record_the_simulated_database`.
 const RECORDING: &[u8] = include_bytes!("faults.json.gz");
 
-/// The schemas the simulated databases can have: a fresh database with plpgsql_check, and one
-/// with the table of the statements, made by running each one's statements after those of the
-/// ones before.
-const SCHEMAS: [&[&str]; 2] = [
-    &["create extension if not exists plpgsql_check;"],
-    &["create table t (id int primary key, name text);"],
-];
+/// The schemas the simulated databases can have: a fresh database, and one with the table of the
+/// statements, made by running each one's statements after those of the ones before.
+const SCHEMAS: [&[&str]; 2] = [&[], &["create table t (id int primary key, name text);"]];
 
 /// The statements that change a schema into another when the walk executes them, see
 /// [`Recording::record`].
@@ -83,11 +78,10 @@ const EXECUTIONS: [(usize, &str, usize); 2] = [
 ];
 
 /// Statements whose checks against the database find something: typecheck errors, which the
-/// table makes, and a PL/pgSQL body that plpgsql_check reports.
+/// table makes.
 const DATABASE_STATEMENTS: &[&str] = &[
     "insert into t values ('x', 'y');\n",
     "select id from t group by name;\n",
-    "create function g() returns int language plpgsql as $$ begin return x; end $$;\n",
 ];
 
 /// The names of the simulated databases.
@@ -108,7 +102,7 @@ struct Settings {
     /// The index of the database in [`DATABASES`], if the connection is enabled.
     database: Option<usize>,
     linter: bool,
-    /// Whether the typecheck and plpgsql_check run.
+    /// Whether the typecheck runs.
     checks: bool,
 }
 
@@ -167,10 +161,6 @@ impl Settings {
             ..Default::default()
         });
         configuration.typecheck = Some(PartialTypecheckConfiguration {
-            enabled: Some(self.checks),
-            ..Default::default()
-        });
-        configuration.plpgsql_check = Some(PartialPlPgSqlCheckConfiguration {
             enabled: Some(self.checks),
             ..Default::default()
         });

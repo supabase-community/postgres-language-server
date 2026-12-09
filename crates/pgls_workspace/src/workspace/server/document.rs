@@ -765,32 +765,6 @@ impl Document {
         self.cache.tree(&stmt.id, self.generation)
     }
 
-    /// The range of the top-level statement that contains `offset`, and the body of the
-    /// PL/pgSQL function it creates, if it creates one, see [`DocumentCache::plpgsql`].
-    ///
-    /// Cost: O(log statements) to find it; the body is cached.
-    ///
-    /// [`DocumentCache::plpgsql`]: super::document_cache::DocumentCache::plpgsql
-    #[cfg(feature = "db")]
-    pub(crate) fn plpgsql_body_at(
-        &self,
-        offset: TextSize,
-    ) -> Option<(TextRange, Arc<PlpgsqlBody>)> {
-        let ranges = &self.split.ranges;
-        let range = *ranges
-            .get(
-                ranges
-                    .partition_point(|range| range.start() <= offset)
-                    .checked_sub(1)?,
-            )
-            .filter(|range| range.contains_inclusive(offset))?;
-        let text = self.text().get(std::ops::Range::<usize>::from(range))?;
-        let body = self
-            .cache
-            .plpgsql(&StatementId::new(text), self.generation)?;
-        Some((range, body))
-    }
-
     /// Where the variables of the PL/pgSQL function that the top-level statement `stmt` creates
     /// are declared in the document, and where the statements that keep their numbers name
     /// them, like `RETURN x` and the targets of assignments and `INTO`, see

@@ -27,7 +27,6 @@ use pgls_configuration::{
         MigrationTool, MigrationVersion, MigrationsConfiguration, PartialMigrationsConfiguration,
     },
     pglinter::PglinterConfiguration,
-    plpgsql_check::PlPgSqlCheckConfiguration,
     semantic_tokens::SemanticTokensConfiguration,
     splinter::SplinterConfiguration,
     templating::{Template, TemplatingConfiguration},
@@ -258,9 +257,6 @@ pub struct Settings {
     /// Type checking settings for the workspace
     pub typecheck: TypecheckSettings,
 
-    /// plpgsql_check settings for the workspace
-    pub plpgsql_check: PlPgSqlCheckSettings,
-
     /// Migrations settings
     pub migrations: Option<MigrationSettings>,
 
@@ -326,12 +322,6 @@ impl Settings {
         // typecheck part
         if let Some(typecheck) = configuration.typecheck {
             self.typecheck = to_typecheck_settings(TypecheckConfiguration::from(typecheck));
-        }
-
-        // plpgsql_check part
-        if let Some(plpgsql_check) = configuration.plpgsql_check {
-            self.plpgsql_check =
-                to_plpgsql_check_settings(PlPgSqlCheckConfiguration::from(plpgsql_check));
         }
 
         // inlay hints part
@@ -471,23 +461,6 @@ fn to_typecheck_settings(conf: TypecheckConfiguration) -> TypecheckSettings {
     TypecheckSettings {
         search_path: conf.search_path.into_iter().collect(),
         enabled: conf.enabled,
-    }
-}
-
-fn to_plpgsql_check_settings(conf: PlPgSqlCheckConfiguration) -> PlPgSqlCheckSettings {
-    PlPgSqlCheckSettings {
-        enabled: conf.enabled,
-        fatal_errors: conf.fatal_errors,
-        other_warnings: conf.other_warnings,
-        extra_warnings: conf.extra_warnings,
-        performance_warnings: conf.performance_warnings,
-        security_warnings: conf.security_warnings,
-        compatibility_warnings: conf.compatibility_warnings,
-        without_warnings: conf.without_warnings,
-        all_warnings: conf.all_warnings,
-        use_incomment_options: conf.use_incomment_options,
-        incomment_options_usage_warning: conf.incomment_options_usage_warning,
-        constant_tracing: conf.constant_tracing,
     }
 }
 
@@ -802,42 +775,6 @@ pub struct SemanticTokensSettings {
 impl Default for SemanticTokensSettings {
     fn default() -> Self {
         Self { enabled: true }
-    }
-}
-
-/// plpgsql_check settings for the entire workspace
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlPgSqlCheckSettings {
-    pub enabled: bool,
-    pub fatal_errors: bool,
-    pub other_warnings: bool,
-    pub extra_warnings: bool,
-    pub performance_warnings: bool,
-    pub security_warnings: bool,
-    pub compatibility_warnings: bool,
-    pub without_warnings: bool,
-    pub all_warnings: bool,
-    pub use_incomment_options: bool,
-    pub incomment_options_usage_warning: bool,
-    pub constant_tracing: bool,
-}
-
-impl Default for PlPgSqlCheckSettings {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            fatal_errors: true,
-            other_warnings: true,
-            extra_warnings: true,
-            performance_warnings: false,
-            security_warnings: false,
-            compatibility_warnings: false,
-            without_warnings: false,
-            all_warnings: false,
-            use_incomment_options: true,
-            incomment_options_usage_warning: false,
-            constant_tracing: true,
-        }
     }
 }
 

@@ -19,7 +19,6 @@ use pgls_configuration::PartialConfiguration;
 use pgls_configuration::StringSet;
 use pgls_configuration::database::PartialDatabaseConfiguration;
 use pgls_configuration::migrations::{MigrationTool, PartialMigrationsConfiguration};
-use pgls_configuration::plpgsql_check::PartialPlPgSqlCheckConfiguration;
 use pgls_configuration::{PartialLinterConfiguration, PartialTypecheckConfiguration};
 use pgls_fs::{ConfigName, MemoryFileSystem, OsFileSystem};
 use pgls_lsp::DebounceDurations;
@@ -1058,125 +1057,6 @@ async fn test_semantic_tokens(test_db: PgPool) -> Result<()> {
     Ok(())
 }
 
-/// The checks against the database run when a document is opened or saved, on the statements
-/// whose result can have changed since. A change reuses what they found for the statements it
-/// didn't touch, without querying the database.
-#[cfg(target_os = "linux")]
-#[pgls_test_utils::db_test]
-async fn database_checks_run_on_open_and_save(test_db: PgPool) -> Result<()> {
-    const FUNCTION: &str = "create function public.f1() returns int language plpgsql as $$
-begin
-    return missing_var;
-end;
-$$;
-";
-    let is_plpgsql_check = |diagnostic: &lsp::Diagnostic| {
-        matches!(
-            &diagnostic.code,
-            Some(lsp::NumberOrString::String(code)) if code == "plpgsql_check"
-        )
-    };
-
-    test_db
-        .execute("create extension if not exists plpgsql_check;")
-        .await
-        .expect("Failed to setup test database");
-
-    let factory = ServerFactory::default();
-    let mut fs = MemoryFileSystem::default();
-    let mut conf = PartialConfiguration::init();
-    conf.merge_with(PartialConfiguration {
-        db: Some(PartialDatabaseConfiguration {
-            database: Some(
-                test_db
-                    .connect_options()
-                    .get_database()
-                    .unwrap()
-                    .to_string(),
-            ),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    fs.insert(
-        Server::uri("postgres-language-server.jsonc")
-            .to_file_path()
-            .unwrap()
-            .into_owned(),
-        serde_json::to_string_pretty(&conf).unwrap(),
-    );
-
-    let (service, client) = factory
-        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
-        .into_inner();
-    let (stream, sink) = client.split();
-    let mut server = Server::new(service);
-    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(Client::run(stream, sink, sender));
-
-    server.initialize().await?;
-    server.initialized().await?;
-    server.load_configuration().await?;
-
-    server.open_document(FUNCTION).await?;
-    assert!(
-        wait_for_diagnostics(&mut receiver, 0)
-            .await?
-            .diagnostics
-            .iter()
-            .any(is_plpgsql_check),
-        "opening the document checks it against the database"
-    );
-
-    drain_notifications(&mut receiver);
-    server
-        .replace_document(1, format!("select 1;\n{FUNCTION}"))
-        .await?;
-    let changed = wait_for_diagnostics(&mut receiver, 1).await?;
-    let reused: Vec<_> = changed
-        .diagnostics
-        .iter()
-        .filter(|diagnostic| is_plpgsql_check(diagnostic))
-        .collect();
-    assert_eq!(reused.len(), 1, "a change reuses the result: {changed:?}");
-    // The statement moved down by a line.
-    assert_eq!(reused[0].range.start.line, 3, "{reused:?}");
-
-    // The edited function has no result until the document is saved.
-    drain_notifications(&mut receiver);
-    server
-        .replace_document(
-            2,
-            format!(
-                "select 1;\n{}",
-                FUNCTION.replace("missing_var", "other_var")
-            ),
-        )
-        .await?;
-    let edited = wait_for_diagnostics(&mut receiver, 2).await?;
-    assert!(
-        !edited.diagnostics.iter().any(is_plpgsql_check),
-        "an edited function has no result until the next check: {edited:?}"
-    );
-
-    drain_notifications(&mut receiver);
-    server.save_document().await?;
-    let saved = wait_for_diagnostics(&mut receiver, 2).await?;
-    assert!(
-        saved
-            .diagnostics
-            .iter()
-            .any(|diagnostic| is_plpgsql_check(diagnostic)
-                && diagnostic.message.contains("other_var")),
-        "saving the document checks the edited function against the database: {saved:?}"
-    );
-
-    server.shutdown().await?;
-    reader.abort();
-
-    Ok(())
-}
-
 /// A request that the client cancels while the server works on it answers `RequestCancelled`,
 /// and the server answers the next requests.
 #[pgls_test_utils::db_test]
@@ -1208,10 +1088,6 @@ async fn cancelled_requests_answer_request_cancelled(test_db: PgPool) -> Result<
             ..Default::default()
         }),
         typecheck: Some(PartialTypecheckConfiguration {
-            enabled: Some(false),
-            ..Default::default()
-        }),
-        plpgsql_check: Some(PartialPlPgSqlCheckConfiguration {
             enabled: Some(false),
             ..Default::default()
         }),

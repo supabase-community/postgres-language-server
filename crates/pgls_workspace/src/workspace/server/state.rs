@@ -91,8 +91,7 @@ pub(super) enum Effect {
     /// Close the pools of the connection of `key`: no settings use it, or it was idle.
     #[cfg(feature = "db")]
     DropConnection { key: ConnectionKey },
-    /// Check the document at `path` of `generation` against the database (typecheck and
-    /// plpgsql_check), and step [`Event::DatabaseChecked`]. The checks stop starting statements
+    /// Check the document at `path` of `generation` against the database (typecheck), and step [`Event::DatabaseChecked`]. The checks stop starting statements
     /// once the document changed.
     #[cfg(feature = "db")]
     CheckDatabase { path: PgLSPath, generation: u64 },
@@ -310,7 +309,8 @@ impl WorkspaceState {
                 .hash(state);
             std::mem::discriminant(&doc.migration_tool()).hash(state);
             let results = doc.database_results().reuse(doc.top_level_statements());
-            (results.plpgsql_checked, results.unchecked).hash(state);
+            let spans: Vec<_> = results.diagnostics.iter().map(|d| d.span()).collect();
+            (spans, results.unchecked).hash(state);
         }
         self.catalogs.fingerprint(state, loads);
     }
@@ -697,14 +697,14 @@ mod tests {
             effects
         };
         let checked = |state: &mut WorkspaceState, generation: u64| {
-            // plpgsql_check checked `select a;`.
+            // A diagnostic over `select a;`.
             let results = DatabaseResults::new([(
                 StatementId::new("select a;"),
                 TextRange::new(0.into(), 9.into()),
-                StatementDatabaseResult {
-                    diagnostics: Vec::new(),
-                    plpgsql_checked: true,
-                },
+                StatementDatabaseResult::checked_with_diagnostic(TextRange::new(
+                    0.into(),
+                    9.into(),
+                )),
             )]);
             let checked = Event::DatabaseChecked {
                 path: path.clone(),
@@ -716,7 +716,10 @@ mod tests {
         let reused = |doc: &Document| {
             doc.database_results()
                 .reuse(doc.top_level_statements())
-                .plpgsql_checked
+                .diagnostics
+                .iter()
+                .filter_map(|diagnostic| diagnostic.span())
+                .collect::<Vec<_>>()
         };
         let edit = |state: &mut WorkspaceState, content: &str, version: i32| {
             for stale in state

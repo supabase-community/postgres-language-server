@@ -20,10 +20,9 @@ pub struct PullFileDiagnosticsParams {
 }
 
 /// Whether a diagnostics pull checks the statements against the database: EXPLAIN for the
-/// statements whose references all come unchanged from the database, and plpgsql_check for
-/// PL/pgSQL functions. The checks take a round trip per statement, seconds on long files, so the
-/// language server runs them when a file is opened or saved, and reuses their results while the
-/// user types.
+/// statements whose references all come unchanged from the database. The checks take a round
+/// trip per statement, seconds on long files, so the language server runs them when a file is
+/// opened or saved, and reuses their results while the user types.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
