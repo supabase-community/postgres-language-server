@@ -2691,6 +2691,7 @@ dependencies = [
  "pgls_pretty_print",
  "pgls_pretty_print_codegen",
  "pgls_query",
+ "pgls_query_ext",
  "pgls_statement_splitter",
  "pgls_text_size",
  "pgls_tokenizer",

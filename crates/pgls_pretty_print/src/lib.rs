@@ -11,7 +11,8 @@ mod source;
 use std::collections::{HashMap, HashSet};
 
 use pgls_query::NodeEnum;
-use pgls_statement_splitter::plpgsql::{PlpgsqlPieceKind, PlpgsqlSplit};
+use pgls_query_ext::plpgsql_body::PlpgsqlBody;
+use pgls_statement_splitter::plpgsql::PlpgsqlPieceKind;
 use thiserror::Error;
 
 pub(crate) use crate::codegen::token_kind::TokenKind;
@@ -157,7 +158,8 @@ impl FormatConfig {
         ast: &NodeEnum,
         sql: &str,
     ) -> Result<Option<String>, PlpgsqlRefusal> {
-        let body = format_plpgsql_body(ast, sql, self)?;
+        let written = PlpgsqlBody::of(ast, sql).ok_or(PlpgsqlRefusal::NotPlpgsql)?;
+        let body = format_plpgsql_body(ast, &written, self)?;
         let mut formatted = ast.clone();
         *formatted
             .string_body_mut()
@@ -165,7 +167,9 @@ impl FormatConfig {
         let again = format_statement_unchecked(&formatted, self)
             .map_err(|e| e.to_string())
             .and_then(|output| {
-                format_plpgsql_body(&formatted, &output, self).map_err(|e| e.to_string())
+                let again = PlpgsqlBody::of(&formatted, &output)
+                    .ok_or_else(|| PlpgsqlRefusal::NotPlpgsql.to_string())?;
+                format_plpgsql_body(&formatted, &again, self).map_err(|e| e.to_string())
             });
         Ok(match again {
             Ok(again) if again == body => None,
@@ -178,9 +182,9 @@ impl FormatConfig {
 
 /// The statements of a text as the round trip of the formatter compares them: normalized, see
 /// [`normalize_ast`], with the body of a function that parses as SQL in its deparsed form, and a
-/// PL/pgSQL body that compiles as its function, see [`normalize::NormalizedPlpgsqlFunction`],
-/// since the formatter reformats both. Two texts with the same statements are the same program to
-/// Postgres, which tests of a file's formatting check.
+/// PL/pgSQL body that compiles ([`PlpgsqlBody::function`]) as its function, see
+/// [`normalize::NormalizedPlpgsqlFunction`], since the formatter reformats both. Two texts with
+/// the same statements are the same program to Postgres, which tests of a file's formatting check.
 #[cfg(feature = "testing")]
 #[derive(Debug, Clone, PartialEq)]
 pub struct NormalizedStatements(Vec<(NodeEnum, Option<normalize::NormalizedPlpgsqlFunction>)>);
@@ -206,9 +210,9 @@ impl NormalizedStatements {
                 .map(|(statement, text)| {
                     let mut statement = statement.clone();
                     let plpgsql = text
-                        .and_then(|text| pgls_query::parse_plpgsql(text).ok())
-                        .and_then(|parsed| {
-                            Some(normalize::normalize_plpgsql_function(parsed.function()?))
+                        .and_then(|text| PlpgsqlBody::of(&statement, text))
+                        .and_then(|body| {
+                            Some(normalize::normalize_plpgsql_function(body.function()?))
                         });
                     if plpgsql.is_some() {
                         // The body compiles: its function stands for its text.
@@ -418,7 +422,8 @@ pub enum PlpgsqlRefusal {
     /// The statement has no PL/pgSQL body: another language, or no string body.
     #[error("the statement has no PL/pgSQL body")]
     NotPlpgsql,
-    /// libpg_query doesn't compile the body, also when it only fails for want of a catalog.
+    /// libpg_query doesn't compile the body, also with variables of unknown type, and also when it
+    /// only fails for want of a catalog, see [`PlpgsqlBody::compiled`].
     #[error("the body doesn't compile")]
     Compile,
     /// The body has more statements than [`PLPGSQL_STATEMENTS_MAX`].
@@ -439,31 +444,35 @@ pub enum PlpgsqlRefusal {
     RoundTrip,
 }
 
-/// Formats the PL/pgSQL body of `ast`, a `CREATE FUNCTION` or `DO` statement whose text is `sql`.
-/// Returns the formatted body, which formats to itself, or why it stays as written.
+/// Formats `body`, the PL/pgSQL body of `ast`, a `CREATE FUNCTION` or `DO` statement, split and
+/// compiled ([`PlpgsqlBody::of`]), like the linter reads it. Returns the formatted body, which
+/// formats to itself, or why it stays as written.
 ///
-/// The body is compiled before and after formatting, and the two functions are compared without
-/// their lines and with their SQL normalized like [`format_statement`] compares a
-/// statement. The type, the collation and the cursor arguments of a declaration are written as
-/// in the body's [`PlpgsqlSplit`]. Its cost is linear in the size of the body: the compiles, the
-/// split of the body, a scan of each of its expressions, and the parses and the printing of its
-/// SQL.
+/// The formatted statement is compiled like `body` and the two functions are compared without
+/// their lines and with their SQL normalized like [`format_statement`] compares a statement. The
+/// type, the collation and the cursor arguments of a declaration are written as in the body's
+/// split. Its cost is linear in the size of the body: a scan of each of its expressions, the
+/// parses and the printing of its SQL, and the scan, split and compile of the formatted
+/// statement. `body` isn't split or compiled again.
 pub fn format_plpgsql_body(
     ast: &NodeEnum,
-    sql: &str,
+    body: &PlpgsqlBody,
     config: &FormatConfig,
 ) -> Result<String, PlpgsqlRefusal> {
-    let body = ast.string_body().ok_or(PlpgsqlRefusal::NotPlpgsql)?;
-    let parsed = pgls_query::parse_plpgsql(sql).map_err(|_| PlpgsqlRefusal::Compile)?;
-    let function = parsed
-        .function()
-        .filter(|function| function.action.is_some())
-        .ok_or(PlpgsqlRefusal::NotPlpgsql)?;
+    debug_assert_eq!(
+        ast.string_body(),
+        Some(body.value()),
+        "the body is that of the statement"
+    );
+    let function = body.function().ok_or(PlpgsqlRefusal::Compile)?;
+    if function.action.is_none() {
+        return Err(PlpgsqlRefusal::NotPlpgsql);
+    }
     if function.nstatements > PLPGSQL_STATEMENTS_MAX {
         return Err(PlpgsqlRefusal::TooManyStatements);
     }
 
-    let split = PlpgsqlSplit::new(body);
+    let (split, text) = (body.split(), body.value());
     // Compiler options come before the block.
     // https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L381
     if split
@@ -478,7 +487,7 @@ pub fn format_plpgsql_body(
     for token in split.tokens.iter().filter(|token| token.is_comment()) {
         *comments
             .entry(
-                body.get(std::ops::Range::<usize>::from(token.range))
+                text.get(std::ops::Range::<usize>::from(token.range))
                     .unwrap_or_default(),
             )
             .or_default() += 1;
@@ -503,11 +512,11 @@ pub fn format_plpgsql_body(
     }
 
     let declarations = split
-        .declarations_by_dno(body, function)
+        .declarations_by_dno(text, function)
         .ok_or(PlpgsqlRefusal::Declaration)?;
     let mut emitter =
         emitter::EventEmitter::with_comments(config.clone(), HashMap::new(), HashMap::new());
-    emitter.set_plpgsql_function(function, body, split, declarations);
+    emitter.set_plpgsql_body(body, declarations);
     nodes::emit_plpgsql_function(&mut emitter, function);
     let mut formatted = String::new();
     // Rendering into a `String` doesn't fail.
@@ -515,14 +524,16 @@ pub fn format_plpgsql_body(
         .render(emitter.events)
         .map_err(|_| PlpgsqlRefusal::RoundTrip)?;
 
-    let mut output = ast.clone();
-    *output.string_body_mut().ok_or(PlpgsqlRefusal::NotPlpgsql)? = format!("\n{formatted}\n");
+    let mut output_ast = ast.clone();
+    *output_ast
+        .string_body_mut()
+        .ok_or(PlpgsqlRefusal::NotPlpgsql)? = format!("\n{formatted}\n");
     // libpg_query's deparser loses the quotes of a parameter name, so the printer writes the
     // statement.
-    let output = crate::format_statement_unchecked(&output, config)
+    let output = crate::format_statement_unchecked(&output_ast, config)
         .map_err(|_| PlpgsqlRefusal::RoundTrip)?;
-    let reparsed = pgls_query::parse_plpgsql(&output).map_err(|_| PlpgsqlRefusal::RoundTrip)?;
-    let same = reparsed.function().is_some_and(|reformatted| {
+    let reformatted = PlpgsqlBody::of(&output_ast, &output).ok_or(PlpgsqlRefusal::RoundTrip)?;
+    let same = reformatted.function().is_some_and(|reformatted| {
         normalize::normalize_plpgsql_function(function)
             == normalize::normalize_plpgsql_function(reformatted)
     });

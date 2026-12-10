@@ -15,6 +15,7 @@ version              = "0.0.0"
 pgls_lexer                          = { workspace = true, optional = true }
 pgls_pretty_print_codegen.workspace = true
 pgls_query.workspace                = true
+pgls_query_ext.workspace            = true
 pgls_statement_splitter.workspace   = true
 pgls_text_size.workspace            = true
 pgls_tokenizer.workspace            = true

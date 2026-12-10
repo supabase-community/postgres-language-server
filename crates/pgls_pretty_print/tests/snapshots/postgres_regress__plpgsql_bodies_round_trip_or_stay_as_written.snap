@@ -2,8 +2,7 @@
 source: crates/pgls_pretty_print/tests/postgres_regress.rs
 expression: summary
 ---
- 1695 formatted
-   20 left as written: the body doesn't compile
+ 1715 formatted
   203 left as written: the body has a comment outside its SQL
    16 left as written: the body has a declaration that can't be read
     8 left as written: the body sets a compiler option

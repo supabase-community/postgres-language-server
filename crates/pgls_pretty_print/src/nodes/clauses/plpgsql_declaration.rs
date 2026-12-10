@@ -19,7 +19,10 @@ struct Word {
 impl Word {
     /// The tokens in `range` of the PL/pgSQL body that `e` emits, without comments.
     fn read(e: &EventEmitter, range: TextRange) -> Vec<Word> {
-        let (body, split) = e.plpgsql_body();
+        let Some(body) = e.plpgsql_body() else {
+            return Vec::new();
+        };
+        let (split, body) = (body.split(), body.value());
         split
             .tokens
             .get(split.token_index(range.start())..)
