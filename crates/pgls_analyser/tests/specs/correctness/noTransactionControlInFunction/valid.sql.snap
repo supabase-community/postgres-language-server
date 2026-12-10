@@ -23,8 +23,9 @@ begin
       commit;
     end;
   end;
-  -- Dynamic SQL isn't checked.
-  execute 'savepoint s';
+  -- Only constant dynamic SQL is checked.
+  execute 'savepoint ' || 's';
+  execute 'select 1';
   set transaction isolation level serializable;
 end
 $$;

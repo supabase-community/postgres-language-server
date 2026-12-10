@@ -725,6 +725,19 @@ impl FunctionContext {
         PlpgsqlNames::of(stmt, body, locations).map(|scopes| scopes.expressions)
     }
 
+    /// The context of the dynamic SQL that the PL/pgSQL function of `self`, the context of one
+    /// of its expressions, runs, like `select 1` in `EXECUTE 'select 1'`: none of the function's
+    /// names or parameters, see [`EmbeddedKind::PlpgsqlDynamicStatement`].
+    pub fn dynamic_sql(&self) -> FunctionContext {
+        FunctionContext {
+            function_name: self.function_name.clone(),
+            params: Vec::new(),
+            plpgsql: Some(PlpgsqlScope::without_names()),
+            // The function runs the dynamic SQL, with its volatility.
+            volatility: self.volatility,
+        }
+    }
+
     /// The context with `row` as the type of `NEW` and `OLD` of a trigger function: the row
     /// type of the table of the triggers that run it, which only the statements of the file and
     /// the database's triggers tell.
@@ -764,13 +777,7 @@ impl FunctionContext {
                 .into_iter()
                 .map(|(expr, context)| (std::ptr::from_ref(expr), context))
                 .collect();
-        let dynamic = contexts.values().next().map(|context| FunctionContext {
-            function_name: context.function_name.clone(),
-            params: Vec::new(),
-            plpgsql: Some(PlpgsqlScope::without_names()),
-            // The function runs the dynamic SQL, with its volatility.
-            volatility: context.volatility,
-        });
+        let dynamic = contexts.values().next().map(Self::dynamic_sql);
         let mut embedded = locations.into_embedded().into_iter().peekable();
         std::iter::from_fn(|| {
             let (expr, statement) = embedded.next()?;
