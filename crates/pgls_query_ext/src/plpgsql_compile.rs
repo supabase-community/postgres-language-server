@@ -128,8 +128,7 @@ impl PlpgsqlCompiled {
     /// Whether libpg_query reports `error` on a function that may be valid, because it compiles
     /// it without a catalog: [`Error::needs_catalog`], or an error about a record variable
     /// ([`Error::record_variable`]) whose variable isn't certainly a record, see
-    /// [`FunctionVariables::any_record`]. Only for a `CREATE FUNCTION` statement; such an error in
-    /// a `DO` block is a false positive.
+    /// [`FunctionVariables::any_record`].
     fn is_false_positive_without_catalog(
         stmt: &NodeEnum,
         body: &str,
@@ -153,24 +152,25 @@ impl PlpgsqlCompiled {
 }
 
 impl<'b> FunctionVariables<'b> {
-    /// The variables of the function that `stmt` creates, whose body is `body`, split into
-    /// `split`. `None` if it isn't a `CREATE FUNCTION` statement.
+    /// The variables of the function that `stmt` creates, or of the `DO` block it is, which has
+    /// no parameters, whose body is `body`, split into `split`. `None` for other statements.
     fn of(stmt: &NodeEnum, body: &'b str, split: &'b PlpgsqlSplit) -> Option<Self> {
-        let NodeEnum::CreateFunctionStmt(create_fn) = stmt else {
-            return None;
+        let parameters = match stmt {
+            NodeEnum::CreateFunctionStmt(create_fn) => create_fn
+                .parameters
+                .iter()
+                .filter_map(|parameter| match parameter.node.as_ref()? {
+                    NodeEnum::FunctionParameter(parameter) => Some(parameter),
+                    _ => None,
+                })
+                .map(|parameter| {
+                    let is_record = parameter.arg_type.as_ref().is_some_and(TypeName::is_record);
+                    (parameter.name.clone(), is_record)
+                })
+                .collect(),
+            NodeEnum::DoStmt(_) => Vec::new(),
+            _ => return None,
         };
-        let parameters = create_fn
-            .parameters
-            .iter()
-            .filter_map(|parameter| match parameter.node.as_ref()? {
-                NodeEnum::FunctionParameter(parameter) => Some(parameter),
-                _ => None,
-            })
-            .map(|parameter| {
-                let is_record = parameter.arg_type.as_ref().is_some_and(TypeName::is_record);
-                (parameter.name.clone(), is_record)
-            })
-            .collect();
         Some(Self {
             parameters,
             body,
@@ -481,6 +481,7 @@ mod tests {
             "create function f(m mood) returns void language plpgsql as $$ declare x int; begin select 'sad', 1 into m, x; end $$",
             // `m` may be the enum, which only the scopes tell.
             "create function f() returns void language plpgsql as $$ declare m mood; x int; begin select 'sad', 1 into m, x; declare m record; begin end; end $$",
+            "do $$ declare m mood; x int; begin select 'sad', 1 into m, x; end $$",
         ] {
             let compiled = compile(input);
             assert!(
@@ -498,6 +499,7 @@ mod tests {
             "create function f() returns void language plpgsql as $$ declare r pg_catalog.record; x int; begin select 1, 2 into strict r, x; end $$",
             "create function f(r record) returns void language plpgsql as $$ declare x int; begin select 1, 2 into r, x; end $$",
             "create function f() returns void language plpgsql as $$ declare r record; begin get diagnostics r = row_count; end $$",
+            "do $$ declare r record; x int; begin select 1, 2 into r, x; end $$",
         ] {
             let compiled = compile(input);
             assert!(
