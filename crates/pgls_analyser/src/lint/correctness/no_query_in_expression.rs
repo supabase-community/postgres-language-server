@@ -63,24 +63,20 @@ impl LinterRule for NoQueryInExpression {
         let Some(plpgsql) = ctx.plpgsql() else {
             return Vec::new();
         };
-        let expressions = plpgsql.function().expressions().zip(plpgsql.selects());
         let mut diagnostics = Vec::new();
-        for (expr, select) in expressions {
-            let Some(select) = select else {
-                continue;
-            };
-            let Some(clause) = select.query_clause() else {
+        for select in plpgsql.selects() {
+            let Some(clause) = select.select.query_clause() else {
                 continue;
             };
             // Postgres rejects an expression without a column or with several, which
             // `noMultiColumnExpression` reports.
-            if select.target_list.is_empty() || select.columns_min() > 1 {
+            if select.select.target_list.is_empty() || select.select.columns_min() > 1 {
                 continue;
             }
             diagnostics.push(
                 LinterDiagnostic::new(
                     rule_category!(),
-                    plpgsql.expression_range(expr),
+                    plpgsql.select_range(select),
                     markup! {
                         "This expression is a query with a "<Emphasis>{clause}</Emphasis>" clause."
                     },

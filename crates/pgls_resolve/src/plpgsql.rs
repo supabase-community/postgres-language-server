@@ -516,10 +516,13 @@ impl FunctionContext {
     /// The statements and expressions of `body`, the PL/pgSQL body of `stmt`, where
     /// [`PlpgsqlBody::locate`] found them, in source order, each with the names in scope at it,
     /// see [`Self::plpgsql`]. Expressions that aren't statements are `SELECT`s of their value, see
-    /// [`EmbeddedStatement::into_select`]. The statements of constant dynamic SQL see none of the
+    /// [`EmbeddedStatement::into_select`], and so is each argument of a cursor, see
+    /// [`StatementLocation::arguments`]. The statements of constant dynamic SQL see none of the
     /// function's names or parameters, see [`EmbeddedKind::PlpgsqlDynamicStatement`]. The context
     /// is `None` where [`Self::plpgsql`] can't read the function. Empty if the body doesn't
     /// compile.
+    ///
+    /// [`StatementLocation::arguments`]: pgls_query_ext::plpgsql_body::StatementLocation::arguments
     ///
     /// Cost: O(body) to locate the expressions, and [`Self::plpgsql`].
     pub fn plpgsql_statements(
@@ -543,17 +546,24 @@ impl FunctionContext {
             // The function runs the dynamic SQL, with its volatility.
             volatility: context.volatility,
         });
-        locations
-            .into_embedded()
-            .into_iter()
-            .map(|(expr, embedded)| {
-                let context = match embedded.kind {
-                    EmbeddedKind::PlpgsqlDynamicStatement => dynamic.clone(),
-                    _ => contexts.remove(&std::ptr::from_ref(expr)),
-                };
-                (embedded, context)
-            })
-            .collect()
+        let mut embedded = locations.into_embedded().into_iter().peekable();
+        std::iter::from_fn(|| {
+            let (expr, statement) = embedded.next()?;
+            let address = std::ptr::from_ref(expr);
+            let context = match statement.kind {
+                EmbeddedKind::PlpgsqlDynamicStatement => dynamic.clone(),
+                // The arguments of a cursor share their expression, and come one after another.
+                _ if embedded
+                    .peek()
+                    .is_some_and(|(next, _)| std::ptr::eq(*next, expr)) =>
+                {
+                    contexts.get(&address).cloned()
+                }
+                _ => contexts.remove(&address),
+            };
+            Some((statement, context))
+        })
+        .collect()
     }
 
     /// The type of each datum of the PL/pgSQL function `function`, compiled from `stmt` (its
