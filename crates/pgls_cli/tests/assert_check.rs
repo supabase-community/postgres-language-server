@@ -1794,6 +1794,22 @@ fn removed_section_markers_fail_with_their_replacement() {
     );
 }
 
+/// A flag that 1.0 removed fails the run, with an error that names its replacement.
+#[test]
+fn removed_section_markers_flag_fails_with_its_replacement() {
+    let content = "select 1;\n";
+    let (_, output) = check_file(
+        "removed-section-markers-flag",
+        "",
+        &["--section-markers", "dbmate"],
+        content,
+    );
+    assert!(
+        output.contains("`--section-markers` was removed in 1.0. Use `--migration-tool` instead."),
+        "{output}"
+    );
+}
+
 #[test]
 fn check_fix_without_section_markers_needs_unsafe() {
     // Without section markers, we don't know whether the migration tool runs the file in a
