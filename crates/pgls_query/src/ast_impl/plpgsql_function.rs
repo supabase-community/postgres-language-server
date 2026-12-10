@@ -271,14 +271,10 @@ impl PLpgSqlFunction {
         {
             return Some(format!("line {lineno} of a body of {lines} lines"));
         }
-        // Empty for Postgres, whose whitespace is `space [ \t\n\r\f\v]`, not Unicode's: a
-        // non-ASCII character like `\u{85}` is part of an identifier.
-        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L208
-        if let Some(expr) = self.expressions().find(|expr| {
-            expr.query
-                .chars()
-                .all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'))
-        }) {
+        if let Some(expr) = self
+            .expressions()
+            .find(|expr| expr.query.trim_matches(crate::Whitespace::CHARS).is_empty())
+        {
             return Some(format!("an empty expression: {expr:?}"));
         }
         for statement in self.statements() {
