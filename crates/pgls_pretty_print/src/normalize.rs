@@ -1,8 +1,8 @@
 //! AST normalization for semantic comparison.
 //!
 //! This module provides functions to normalize ASTs so that semantically equivalent
-//! but syntactically different forms compare as equal. This is used during beta
-//! to verify that formatting preserves semantics.
+//! but syntactically different forms compare as equal. This is used to verify
+//! that formatting preserves semantics.
 //!
 //! The normalization functions handle cases like:
 //! - Clearing location fields (which differ between original and reparsed ASTs)
