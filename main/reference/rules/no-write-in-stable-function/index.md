@@ -16,6 +16,8 @@ A `STABLE` or `IMMUTABLE` function promises not to change the database, so PL/pg
 - a `SELECT ... FOR UPDATE` or `FOR SHARE` that locks rows of a table,
 - any other statement that isn't a query, like `CREATE`, `SET`, `LOCK` or `CALL`.
 
+The volatility is the one the file leaves the function with: an `ALTER FUNCTION` after it, matched by name and argument types, changes it too, and a `CREATE OR REPLACE` after it replaces the function, so only that statement is checked.
+
 Postgres accepts the function, so the mistake only shows when the statement runs. Dynamic SQL, like `EXECUTE 'INSERT ...'`, and the functions that the statements call aren't checked.
 
 ## Examples
