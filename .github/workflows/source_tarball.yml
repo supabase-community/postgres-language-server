@@ -28,13 +28,10 @@ permissions:
 
 jobs:
   source_tarball:
-    name: Build & Check Source Tarball
-    # libpg_query uses `strlcpy` from glibc 2.38+ (Homebrew patches it out on older systems).
+    name: Build Source Tarball
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
     env:
       NAME: postgres-language-server-${{ inputs.version || '0.0.0' }}
-      VERSION: ${{ inputs.version || '0.0.0' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,15 +51,58 @@ jobs:
           ls -l "$NAME-src.tar.gz"
           sha256sum "$NAME-src.tar.gz" | tee -a "$GITHUB_STEP_SUMMARY"
 
+      - name: Upload the tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-tarball
+          path: ${{ env.NAME }}-src.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
+  # Most Homebrew users are on macOS, where the CLI links a dylib.
+  check:
+    name: Check Source Tarball (${{ matrix.os }})
+    needs: source_tarball
+    strategy:
+      fail-fast: false
+      matrix:
+        # On Linux, libpg_query uses `strlcpy` from glibc 2.38+ (Homebrew patches it out on older
+        # systems).
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      NAME: postgres-language-server-${{ inputs.version || '0.0.0' }}
+      VERSION: ${{ inputs.version || '0.0.0' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: source-tarball
+          path: ${{ runner.temp }}
+
+      # Into the workspace, so the steps below read the tarball's toolchain and versions.
       - name: Extract the tarball
-        run: tar -xzf "$NAME-src.tar.gz" -C "$RUNNER_TEMP"
+        run: tar -xzf "$RUNNER_TEMP/$NAME-src.tar.gz" --strip-components=1
 
       # Like Homebrew's libpg_query formula, from the tarball's own submodule.
       - name: Install libpg_query
-        working-directory: ${{ runner.temp }}/${{ env.NAME }}/crates/pgls_query/vendor/libpg_query
+        working-directory: crates/pgls_query/vendor/libpg_query
         run: |
-          make -j"$(nproc)"
+          make -j"$(getconf _NPROCESSORS_ONLN)"
           make install prefix="$RUNNER_TEMP/libpg_query"
+        env:
+          # Room for the longer install name set below, which Homebrew's compiler shim leaves too.
+          LDFLAGS: ${{ runner.os == 'macOS' && '-Wl,-headerpad_max_install_names' || '' }}
+
+      # The dylib's install name is a bare file name; Homebrew sets it to the absolute path and
+      # signs the dylib again, so the CLI finds it without `DYLD_LIBRARY_PATH`.
+      - name: Set the install name of libpg_query
+        if: runner.os == 'macOS'
+        run: |
+          dylib="$(realpath "$RUNNER_TEMP/libpg_query/lib/libpg_query.dylib")"
+          install_name_tool -id "$RUNNER_TEMP/libpg_query/lib/$(otool -D "$dylib" | tail -1)" "$dylib"
+          codesign --force --sign - "$dylib"
+          otool -D "$dylib"
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
@@ -77,11 +117,9 @@ jobs:
         run: command -v tree-sitter || cargo install tree-sitter-cli --version "$(cat .tree-sitter-cli-version)" --locked
 
       - name: Fetch dependencies
-        working-directory: ${{ runner.temp }}/${{ env.NAME }}
         run: cargo fetch --locked
 
       - name: Build offline
-        working-directory: ${{ runner.temp }}/${{ env.NAME }}
         run: cargo install --locked --path crates/pgls_cli --root "$RUNNER_TEMP/pgls"
         env:
           CARGO_NET_OFFLINE: "true"
@@ -101,11 +139,3 @@ jobs:
           pgls/bin/postgres-language-server --version | tee /dev/stderr | grep -qF "$VERSION"
         env:
           LD_LIBRARY_PATH: ${{ runner.temp }}/libpg_query/lib
-
-      - name: Upload the tarball
-        uses: actions/upload-artifact@v4
-        with:
-          name: source-tarball
-          path: ${{ env.NAME }}-src.tar.gz
-          compression-level: 0
-          if-no-files-found: error
