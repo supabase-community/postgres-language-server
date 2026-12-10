@@ -6,7 +6,7 @@ Processed 2 files in <duration>.
 Found 4 errors.
 Found 1 warning.
 Found 1 info.
-<project>/migrations/0001_init.sql migrate ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+<project>/migrations/0001_init.sql migrate ━━━
 
   × Suppression comments could be migrated using `--write`
   
@@ -16,7 +16,7 @@ Found 1 info.
     3 3 │   create function f() returns void as $$
   
 
-<project>/migrations/0001_init.sql:5:3 migrate ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+<project>/migrations/0001_init.sql:5:3 migrate ━━━
 
   ! `plpgsql_check` was removed in 1.0, and only you know which rule replaces it here. Suppress the rule that reports the finding instead, like `-- pgls-ignore noUnusedVariables`.
   
@@ -28,7 +28,7 @@ Found 1 info.
     7 │ end;
   
 
-<project>/nested/0002.sql migrate ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+<project>/nested/0002.sql migrate ━━━
 
   × Suppression comments could be migrated using `--write`
   
@@ -39,7 +39,7 @@ Found 1 info.
     4 4 │   
   
 
-<project>/nested/postgrestools.jsonc migrate ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+<project>/nested/postgrestools.jsonc migrate ━━━
 
   × The configuration file could be renamed to `postgres-language-server.jsonc` and migrated using `--write`
   
@@ -51,7 +51,7 @@ Found 1 info.
     5 5 │   
   
 
-<project>/postgrestools.jsonc migrate ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+<project>/postgrestools.jsonc migrate ━━━
 
   × The configuration file could be renamed to `postgres-language-server.jsonc` and migrated using `--write`
   
@@ -77,11 +77,11 @@ Found 1 info.
     14 12 │   
   
 
-migrate ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+migrate ━━━
 
   i `migrate` doesn't rewrite the scripts that run the CLI. 1.0 removed the flags `--section-markers` (use `--migration-tool`), `--search_path` (use `--search-path`), `--conn_timeout_secs` (use `--conn-timeout-secs`), `--allow_statement_executions_against` (use `--allow-statement-executions-against`); they fail with an error that names their replacement.
   
 
-migrate ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+migrate ━━━
 
   × Some errors were emitted while running checks.
