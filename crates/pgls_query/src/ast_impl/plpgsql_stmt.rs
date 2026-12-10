@@ -1,4 +1,7 @@
-use crate::protobuf::{PLpgSqlExpr, PLpgSqlStmt, PLpgSqlStmtRaise, p_lpg_sql_stmt::Node};
+use crate::protobuf::{
+    Boolean, Integer, PLpgSqlExpr, PLpgSqlStmt, PLpgSqlStmtFori, PLpgSqlStmtRaise,
+    PLpgSqlStmtWhile, a_const, p_lpg_sql_stmt::Node,
+};
 
 impl PLpgSqlStmt {
     /// The label that this block or loop declares, like `outer` in `<<outer>> LOOP`. `None` for
@@ -326,6 +329,46 @@ impl PLpgSqlStmtRaise {
     /// report a message.
     pub fn raises_error(&self) -> bool {
         self.elog_level >= Self::ERROR_LEVEL
+    }
+}
+
+impl PLpgSqlStmtWhile {
+    /// Whether the loop only ends by an `EXIT`, like a `LOOP`: its condition is the constant
+    /// `true` ([`exec_stmt_while`]).
+    ///
+    /// Cost: a parse of the condition.
+    ///
+    /// [`exec_stmt_while`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2665
+    pub fn is_endless(&self) -> bool {
+        matches!(
+            self.cond.as_ref().and_then(PLpgSqlExpr::constant),
+            Some(a_const::Val::Boolval(Boolean { boolval: true }))
+        )
+    }
+}
+
+impl PLpgSqlStmtFori {
+    /// Whether the loop runs its body at least once, unless it raises an error: its bounds are
+    /// integer constants and the lower one is at most the upper one, or with `REVERSE` at least
+    /// ([`exec_stmt_fori`]).
+    ///
+    /// Cost: a parse of each bound.
+    ///
+    /// [`exec_stmt_fori`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2776
+    pub fn runs_body(&self) -> bool {
+        let bound = |bound: Option<&PLpgSqlExpr>| match bound?.constant()? {
+            a_const::Val::Ival(Integer { ival }) => Some(ival),
+            _ => None,
+        };
+        let (Some(lower), Some(upper)) = (bound(self.lower.as_ref()), bound(self.upper.as_ref()))
+        else {
+            return false;
+        };
+        if self.reverse != 0 {
+            lower >= upper
+        } else {
+            lower <= upper
+        }
     }
 }
 

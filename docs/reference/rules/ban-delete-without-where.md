@@ -1,7 +1,7 @@
 # banDeleteWithoutWhere
 
 **Group** [`destructive`](../rules.md#destructive) · **Recommended** · **Since** `0.25.0`  
-**Diagnostic** `lint/banDeleteWithoutWhere` · **Postgres error** `WHERE`
+**Diagnostic** `lint/banDeleteWithoutWhere`
 
 **Sources**: inspired by [`pgfence/delete-without-where`](https://github.com/flvmnt/pgfence)
 

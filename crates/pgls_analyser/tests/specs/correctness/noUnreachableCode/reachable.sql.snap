@@ -11,11 +11,11 @@ begin
   if a > 0 then
     return 1;
   end if;
-  -- Loops other than LOOP may run zero times.
+  -- WHILE and FOR loops may run zero times, unless their condition or bounds are constants.
   while a < 0 loop
     return 2;
   end loop;
-  for i in 1..10 loop
+  for i in 1..a loop
     return i;
   end loop;
   -- An EXIT ends the LOOP.
