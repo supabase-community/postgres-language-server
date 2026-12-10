@@ -13,7 +13,7 @@ use crate::protobuf::{self, PLpgSqlFunction};
 /// statements and expressions are kept as text, see [`protobuf::PLpgSqlExpr`].
 ///
 /// libpg_query has no catalog, so it fails on some functions that Postgres accepts, see
-/// [`Error::needs_catalog`] and [`Error::record_variable`]. `pgls_query_ext`'s `PlpgsqlSource`
+/// [`Error::needs_catalog`] and [`Error::record_variable`]. `pgls_query_ext`'s `PlpgsqlCompiled`
 /// compiles such functions again with variables of unknown type, and tells which of its errors
 /// are false.
 ///

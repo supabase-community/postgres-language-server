@@ -77,7 +77,7 @@ struct PlPgSqlFunction<'a> {
     schema: Option<&'a str>,
     name: &'a str,
     /// The body, which plpgsql_check's lines and positions are in.
-    body: PlpgsqlBody<'a>,
+    body: PlpgsqlBody,
     /// The schema of the plpgsql_check extension, whose functions check this one.
     extension_schema: Option<&'a str>,
 }

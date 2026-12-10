@@ -6,7 +6,7 @@ use pgls_lexer::SyntaxKind;
 use pgls_pretty_print::Terminator;
 use pgls_query_ext::{
     diagnostics::SyntaxDiagnostic,
-    function_body::{EmbeddedKind, OffsetMap, function_body_location},
+    function_body::{EmbeddedKind, OffsetMap},
     plpgsql_body::{PlpgsqlBody, UncompiledStatement},
 };
 use pgls_statement_splitter::{SplitResult, TextChange};
@@ -671,56 +671,41 @@ impl Document {
     /// [`PlpgsqlBody::uncompiled_at`]. Only completions see it, and its tree isn't cached: its
     /// text changes with every keystroke, and nothing removes it from the cache.
     ///
-    /// Cost: a scan of `stmt` to find its body. If it doesn't compile, a split of the body and a
-    /// tree-sitter parse of the statement at `position`.
+    /// Cost: the cached body of `stmt`. If it doesn't compile, a tree-sitter parse of the
+    /// statement at `position`.
     pub(crate) fn completion_statement(
         &self,
         stmt: DocumentStatement,
         position: TextSize,
     ) -> Option<(DocumentStatement, Arc<tree_sitter::Tree>)> {
-        let compiles = if stmt.is_embedded() {
+        let body = if stmt.is_embedded() {
             None
         } else {
-            match self.cache.plpgsql_parse(&stmt.id, self.generation) {
-                Some(Ok(Some(_))) => Some(true),
-                Some(Ok(None) | Err(_)) => Some(false),
-                None => None,
-            }
+            self.cache
+                .plpgsql(&stmt.id, self.generation)
+                .filter(|body| (body.range() + stmt.range.start()).contains_inclusive(position))
         };
-        let Some(compiles) = compiles else {
+        let Some(body) = body else {
             let tree = self.tree(&stmt);
             return Some((stmt, tree));
         };
-        let parsed = self.parse(&stmt);
-        let sql = self.sql(&stmt);
-        let in_body = |body: TextRange| (body + stmt.range.start()).contains_inclusive(position);
-        match parsed.as_ref().as_deref() {
-            Ok(pgls_query::NodeEnum::CreateFunctionStmt(create_fn)) if compiles => {
-                if function_body_location(create_fn, sql).is_some_and(|(body, _)| in_body(body)) {
-                    return None;
-                }
-            }
-            Ok(ast) => {
-                if let Some(body) = PlpgsqlBody::of(ast, sql).filter(|body| in_body(body.range())) {
-                    let UncompiledStatement { statement, blocks } =
-                        body.uncompiled_at(position - stmt.range.start())?;
-                    let function =
-                        pgls_resolve::FunctionContext::uncompiled_plpgsql(ast, &body, blocks);
-                    let uncompiled = DocumentStatement {
-                        id: stmt.id.create_child(&statement.sql),
-                        range: statement.range + stmt.range.start(),
-                        offsets: statement.offsets,
-                        kind: Some(statement.kind),
-                        function: function.map(Arc::new),
-                    };
-                    let tree = self.cache.uncached_tree(&uncompiled.id);
-                    return Some((uncompiled, tree));
-                }
-            }
-            Err(_) => {}
+        if body.function().is_some() {
+            return None;
         }
-        let tree = self.tree(&stmt);
-        Some((stmt, tree))
+        let parsed = self.parse(&stmt);
+        let ast = parsed.as_ref().as_ref().ok()?;
+        let UncompiledStatement { statement, blocks } =
+            body.uncompiled_at(position - stmt.range.start())?;
+        let function = pgls_resolve::FunctionContext::uncompiled_plpgsql(ast, &body, blocks);
+        let uncompiled = DocumentStatement {
+            id: stmt.id.create_child(&statement.sql),
+            range: statement.range + stmt.range.start(),
+            offsets: statement.offsets,
+            kind: Some(statement.kind),
+            function: function.map(Arc::new),
+        };
+        let tree = self.cache.uncached_tree(&uncompiled.id);
+        Some((uncompiled, tree))
     }
 
     /// The first statement with the id `id`. Only the top-level statement that it is or that it
@@ -780,20 +765,17 @@ impl Document {
         self.cache.tree(&stmt.id, self.generation)
     }
 
-    /// The range of the top-level statement that contains `offset`, the PL/pgSQL body of the
-    /// function or `DO` block it is, if it is one, and its cached parse tree, if libpg_query
-    /// parsed it.
+    /// The range of the top-level statement that contains `offset`, and the body of the
+    /// PL/pgSQL function it creates, if it creates one, see [`DocumentCache::plpgsql`].
     ///
-    /// Cost: O(log statements) to find it, and a scan of the statement for the body.
+    /// Cost: O(log statements) to find it; the body is cached.
+    ///
+    /// [`DocumentCache::plpgsql`]: super::document_cache::DocumentCache::plpgsql
     #[cfg(feature = "db")]
     pub(crate) fn plpgsql_body_at(
         &self,
         offset: TextSize,
-    ) -> Option<(
-        TextRange,
-        PlpgsqlBody<'_>,
-        Option<Arc<pgls_query::protobuf::PLpgSqlFunction>>,
-    )> {
+    ) -> Option<(TextRange, Arc<PlpgsqlBody>)> {
         let ranges = &self.split.ranges;
         let range = *ranges
             .get(
@@ -803,14 +785,10 @@ impl Document {
             )
             .filter(|range| range.contains_inclusive(offset))?;
         let text = self.text().get(std::ops::Range::<usize>::from(range))?;
-        let id = StatementId::new(text);
-        let ast = self.cache.parse(&id, self.generation);
-        let body = PlpgsqlBody::of(ast.as_ref().as_ref().ok()?, text)?;
-        let function = self
+        let body = self
             .cache
-            .plpgsql_parse(&id, self.generation)
-            .and_then(|parsed| parsed.ok().flatten());
-        Some((range, body, function))
+            .plpgsql(&StatementId::new(text), self.generation)?;
+        Some((range, body))
     }
 
     /// Where the variables of the PL/pgSQL function that the top-level statement `stmt` creates
@@ -819,21 +797,19 @@ impl Document {
     /// [`PlpgsqlVariables`]. `None` if `stmt` doesn't create a PL/pgSQL function or its body
     /// doesn't compile.
     ///
-    /// Cost: O(statement), to scan it and locate the statements of the body, see
-    /// [`PlpgsqlBody::locate`].
+    /// Cost: O(statement), to scan it for the parameters and locate the statements of the body,
+    /// see [`PlpgsqlBody::locate`]. The body is cached.
     pub(crate) fn plpgsql_variables(&self, stmt: &DocumentStatement) -> Option<PlpgsqlVariables> {
-        let Some(Ok(Some(function))) = self.cache.plpgsql_parse(&stmt.id, self.generation) else {
-            return None;
-        };
+        let body = self.cache.plpgsql(&stmt.id, self.generation)?;
+        let function = body.function()?;
         let parsed = self.parse(stmt);
         let ast = parsed.as_ref().as_ref().ok()?;
         let pgls_query::NodeEnum::CreateFunctionStmt(create_fn) = ast.as_ref() else {
             return None;
         };
-        let body = PlpgsqlBody::of(ast, self.sql(stmt))?;
         // The parameters are the first datums.
-        let parameters = body.parameter_names(create_fn);
-        let locations = body.locate(&function);
+        let parameters = body.parameter_names(create_fn, self.sql(stmt));
+        let locations = body.locate(function);
         let declarations = locations
             .variables
             .iter()
@@ -849,7 +825,7 @@ impl Document {
         let named = locations
             .statements
             .iter()
-            .flat_map(|location| body.named_variables(location, &function))
+            .flat_map(|location| body.named_variables(location, function))
             .map(|(dno, range)| (stmt.document_range(range), dno))
             .collect();
         Some(PlpgsqlVariables {
@@ -882,14 +858,11 @@ impl Document {
         }
         let maybe_node = self.cache.parse(&id, self.generation);
 
-        let mut plpgsql_function = None;
+        let mut plpgsql_body = None;
         let (ast_option, syntax_error) = match &*maybe_node {
             Ok(node) => {
-                let plpgsql_result = self.cache.plpgsql_parse(&id, self.generation);
-                if let Some(Ok(function)) = &plpgsql_result {
-                    plpgsql_function.clone_from(function);
-                }
-                if let Some(Err(diag)) = plpgsql_result {
+                plpgsql_body = self.cache.plpgsql(&id, self.generation);
+                if let Some(diag) = plpgsql_body.as_deref().and_then(PlpgsqlBody::syntax_error) {
                     // offset the pgpsql diagnostic from the parent statement start
                     let span = diag.location().span.map(|sp| sp + range.start());
                     (Some(node.clone()), Some(diag.span(span.unwrap_or(range))))
@@ -933,7 +906,7 @@ impl Document {
                     ..AnalysableStatement::new(root, range).with_sql(id.content())
                 }
                 .with_function(function.as_deref().cloned())
-                .with_plpgsql(plpgsql_function)
+                .with_plpgsql(plpgsql_body)
                 .with_identifier_parameters(conversion.has_identifier_parameters)
                 // psql fills in the string of a `:'name'` when it runs the statement.
                 // Two arguments of a template that got the same placeholder are one parameter.

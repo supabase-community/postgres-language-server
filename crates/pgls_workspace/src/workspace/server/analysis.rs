@@ -75,14 +75,13 @@ impl DocumentAnalysis {
         let Some(span) = diagnostic.location().span else {
             return true;
         };
-        let Some((range, body, function)) = doc.plpgsql_body_at(span.start()) else {
+        let Some((range, body)) = doc.plpgsql_body_at(span.start()) else {
             return true;
         };
         let Some(span) = span.checked_sub(range.start()) else {
             return true;
         };
-        let sites =
-            pgls_plpgsql_check::RuleSites::of(span, &body, function.as_deref(), range.len());
+        let sites = pgls_plpgsql_check::RuleSites::of(span, &body, body.function(), range.len());
         !self.result.diagnostics.iter().any(|finding| {
             use pgls_diagnostics::Diagnostic;
             finding.category() == Some(category)

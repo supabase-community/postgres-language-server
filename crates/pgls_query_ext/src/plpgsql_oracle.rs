@@ -1,13 +1,14 @@
-//! The oracle of [`PlpgsqlSource::parse`] over real-world SQL, for Postgres' regression suites
+//! The oracle of [`PlpgsqlCompiled::of`] over real-world SQL, for Postgres' regression suites
 //! (`pgls_postgres_regress`) and the corpus check of `pgls_cli`.
 
 use std::fmt;
 
 use pgls_query::{Error, NodeEnum, parse};
 
-use crate::plpgsql_source::PlpgsqlSource;
+use crate::plpgsql_body::PlpgsqlBody;
+use crate::plpgsql_compile::PlpgsqlCompiled;
 
-/// How [`PlpgsqlSource::parse`] reads a PL/pgSQL function or `DO` block, like the workspace.
+/// How [`PlpgsqlCompiled::of`] reads a PL/pgSQL function or `DO` block, like the workspace.
 #[derive(Debug)]
 pub enum PlpgsqlOutcome {
     /// It parses, and the tree fits the body, see [`PLpgSqlFunction::tree_problem`].
@@ -15,7 +16,7 @@ pub enum PlpgsqlOutcome {
     /// [`PLpgSqlFunction::tree_problem`]: pgls_query::protobuf::PLpgSqlFunction::tree_problem
     Parsed,
     /// It fails with an error that the workspace doesn't report, because the function may be
-    /// valid, see [`PlpgsqlSource::is_false_positive_without_catalog`].
+    /// valid, see [`PlpgsqlCompiled::RejectedWithoutCatalog`].
     FailedWithoutCatalog(Error),
     /// It fails with an error that the workspace reports as a syntax error of the body.
     Failed(Error),
@@ -37,9 +38,10 @@ impl fmt::Display for PlpgsqlOutcome {
 }
 
 impl PlpgsqlOutcome {
-    /// How [`PlpgsqlSource::parse`] reads `statement`, if it is one `CREATE FUNCTION` or
+    /// How [`PlpgsqlCompiled::of`] reads `statement`, if it is one `CREATE FUNCTION` or
     /// `CREATE PROCEDURE` in `LANGUAGE plpgsql` with a string body, or one `DO` block in
-    /// PL/pgSQL. `None` for any other statement, and for one that doesn't parse as SQL. Like
+    /// PL/pgSQL. `None` for any other statement, for one that doesn't parse as SQL, and where
+    /// the body isn't found, see [`PlpgsqlBody::of`]. Like
     /// libpg_query and Postgres, the language name is compared case-sensitively, after the grammar
     /// downcased it.
     pub fn of(statement: &str) -> Option<Self> {
@@ -54,24 +56,17 @@ impl PlpgsqlOutcome {
         if language != Some("plpgsql") {
             return None;
         }
-        let body = root.string_body()?;
-        let source = PlpgsqlSource::new(statement);
-        let result = match source.parse() {
-            Ok(result) => result,
-            Err(error) if source.is_false_positive_without_catalog(&error) => {
-                return Some(PlpgsqlOutcome::FailedWithoutCatalog(error));
+        let body = PlpgsqlBody::of(root, statement)?;
+        Some(match body.into_compiled() {
+            PlpgsqlCompiled::Function(function) => match function.tree_problem(root.string_body()?)
+            {
+                Some(problem) => PlpgsqlOutcome::BadTree(problem),
+                None => PlpgsqlOutcome::Parsed,
+            },
+            PlpgsqlCompiled::RejectedWithoutCatalog(error) => {
+                PlpgsqlOutcome::FailedWithoutCatalog(error)
             }
-            Err(error) => return Some(PlpgsqlOutcome::Failed(error)),
-        };
-        let Some(function) = result.function() else {
-            return Some(PlpgsqlOutcome::BadTree(format!(
-                "{} functions",
-                result.functions().len()
-            )));
-        };
-        Some(match function.tree_problem(body) {
-            Some(problem) => PlpgsqlOutcome::BadTree(problem),
-            None => PlpgsqlOutcome::Parsed,
+            PlpgsqlCompiled::Rejected(error) => PlpgsqlOutcome::Failed(error),
         })
     }
 }
@@ -104,7 +99,7 @@ mod tests {
                 "do language plpgsql $$ begin retur 1; end $$",
                 r#"failed: Invalid statement: syntax error at or near "retur""#,
             ),
-            // libpg_query compiles a type it doesn't know after replacing it, see `PlpgsqlSource::parse`.
+            // libpg_query compiles a type it doesn't know after replacing it, see `PlpgsqlCompiled::of`.
             (
                 "create procedure p(x my_type[]) language plpgsql as $$ begin end $$",
                 "parsed",

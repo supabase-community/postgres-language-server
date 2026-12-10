@@ -37,10 +37,12 @@ use pgls_statement_splitter::plpgsql::{
 };
 use pgls_text_size::{TextRange, TextSize};
 
+use crate::diagnostics::SyntaxDiagnostic;
 use crate::function_body::{
     EmbeddedKind, EmbeddedStatement, Escape, Language, OffsetMap, StringBody, string_body,
     string_constant, tokens,
 };
+use crate::plpgsql_compile::PlpgsqlCompiled;
 
 /// The most statements of a tree that [`PlpgsqlBody::locate`] pairs with the body. Postgres
 /// stores the number of a statement in 32 bits, and a body of millions of statements takes it
@@ -52,11 +54,11 @@ const STATEMENTS_MAX: usize = 10_000_000;
 /// it or in one of the next few expressions of the same statement, like the branches of an `IF`.
 const ERROR_PIECES_MAX: usize = 8;
 
-/// The body of a PL/pgSQL function or `DO` block in the text of the statement that holds it.
-#[derive(Debug, Clone)]
-pub struct PlpgsqlBody<'a> {
-    /// The text of the statement.
-    sql: &'a str,
+/// The body of a PL/pgSQL function or `DO` block in the text of the statement that holds it,
+/// split into its pieces, and what libpg_query's PL/pgSQL compiler makes of it: everything that
+/// is read of a body without a catalog, read once per text of the statement, see [`Self::of`].
+#[derive(Debug)]
+pub struct PlpgsqlBody {
     /// The value of the string constant, which PL/pgSQL compiles.
     value: String,
     /// Where the string constant's text is in the statement.
@@ -68,6 +70,8 @@ pub struct PlpgsqlBody<'a> {
     /// The offset in `value` of the start of each line, line 1 first. PL/pgSQL counts lines at
     /// `\n` only, unlike [`pgls_line_index`], which also breaks them at a lone `\r`.
     line_starts: Vec<TextSize>,
+    /// The parse tree of the function, or why libpg_query doesn't compile it.
+    compiled: PlpgsqlCompiled,
 }
 
 /// Where the statements, expressions and variables of a PL/pgSQL function are in the statement
@@ -276,13 +280,15 @@ impl EmbeddedKind {
     }
 }
 
-impl<'a> PlpgsqlBody<'a> {
+impl PlpgsqlBody {
     /// The body of the PL/pgSQL function that `stmt` creates, or of the PL/pgSQL `DO` block
-    /// `stmt` is, split into its pieces. `sql` is the text of `stmt`. `None` for other
-    /// statements, and if the body can't be found in `sql`, like a string with an invalid escape.
+    /// `stmt` is, split into its pieces, and compiled, see [`PlpgsqlCompiled::of`]. `sql` is the
+    /// text of `stmt`. `None` for other statements, and if the body can't be found in `sql`, like
+    /// a string with an invalid escape.
     ///
-    /// Takes O(statement): it is scanned once, and the body split once, see [`PlpgsqlSplit`].
-    pub fn of(stmt: &NodeEnum, sql: &'a str) -> Option<Self> {
+    /// Takes O(statement): it is scanned once, the body split once, see [`PlpgsqlSplit`], and
+    /// the statement compiled once, twice for a type that libpg_query doesn't know.
+    pub fn of(stmt: &NodeEnum, sql: &str) -> Option<Self> {
         if Language::of_statement(stmt) != Some(Language::PlPgSql) {
             return None;
         }
@@ -309,14 +315,46 @@ impl<'a> PlpgsqlBody<'a> {
             usize::from(range.end()) <= sql.len(),
             "the body is in the statement"
         );
+        let compiled = PlpgsqlCompiled::of(stmt, sql, &value, &split);
         Some(Self {
-            sql,
             value,
             range,
             offsets,
             split,
             line_starts,
+            compiled,
         })
+    }
+
+    /// What libpg_query's PL/pgSQL compiler makes of the statement.
+    pub fn compiled(&self) -> &PlpgsqlCompiled {
+        &self.compiled
+    }
+
+    /// [`Self::compiled`], taken out of the body.
+    pub fn into_compiled(self) -> PlpgsqlCompiled {
+        self.compiled
+    }
+
+    /// The parse tree of the function, if libpg_query compiles it.
+    pub fn function(&self) -> Option<&PLpgSqlFunction> {
+        match &self.compiled {
+            PlpgsqlCompiled::Function(function) => Some(function.as_ref()),
+            PlpgsqlCompiled::RejectedWithoutCatalog(_) | PlpgsqlCompiled::Rejected(_) => None,
+        }
+    }
+
+    /// Why Postgres rejects the body too, at the token that libpg_query names, see
+    /// [`Self::error_range`], or else over the body. `None` if it compiles, or libpg_query
+    /// rejects it only because it compiles without a catalog.
+    ///
+    /// Takes O(body), for a body that Postgres rejects.
+    pub fn syntax_error(&self) -> Option<SyntaxDiagnostic> {
+        let PlpgsqlCompiled::Rejected(error) = &self.compiled else {
+            return None;
+        };
+        let range = self.error_range(error).unwrap_or(self.range);
+        Some(SyntaxDiagnostic::new(error.to_string(), Some(range)))
     }
 
     /// Where the string constant of the body is in the statement.
@@ -406,10 +444,8 @@ impl<'a> PlpgsqlBody<'a> {
     pub fn to_statement(&self, range: TextRange) -> TextRange {
         let range = self.offsets.range_to_source(range) + self.range.start();
         debug_assert!(
-            self.range.contains_range(range)
-                && self.sql.is_char_boundary(range.start().into())
-                && self.sql.is_char_boundary(range.end().into()),
-            "{range:?} is in the body {:?} and on character boundaries",
+            self.range.contains_range(range),
+            "{range:?} is in the body {:?}",
             self.range
         );
         range
@@ -607,11 +643,15 @@ impl<'a> PlpgsqlBody<'a> {
     /// parameter without a name. A parameter's location is that of its first token, its mode or
     /// its name, so the name is one of its first two tokens.
     ///
-    /// Takes O(statement): it scans the statement again.
+    /// Takes O(statement): it scans `sql`, the text of the statement, again.
     ///
     /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L262
-    pub fn parameter_names(&self, create_fn: &CreateFunctionStmt) -> Vec<Option<TextRange>> {
-        let tokens = tokens(self.sql).unwrap_or_default();
+    pub fn parameter_names(
+        &self,
+        create_fn: &CreateFunctionStmt,
+        sql: &str,
+    ) -> Vec<Option<TextRange>> {
+        let tokens = tokens(sql).unwrap_or_default();
         create_fn
             .parameters
             .iter()
@@ -625,7 +665,7 @@ impl<'a> PlpgsqlBody<'a> {
                 });
                 let candidates = tokens.get(first..)?.iter().take(2);
                 candidates
-                    .filter_map(|token| Some((token.range()?, token.text(self.sql)?)))
+                    .filter_map(|token| Some((token.range()?, token.text(sql)?)))
                     .find(|(_, text)| {
                         !param.name.is_empty() && Identifier::new(text).name() == param.name
                     })
@@ -1570,7 +1610,7 @@ impl<'a> PlpgsqlBody<'a> {
     }
 }
 
-impl PlpgsqlBody<'_> {
+impl PlpgsqlBody {
     /// The statement or expression at `offset` of the statement, in a body that libpg_query
     /// doesn't compile, like while a statement is typed, and the variables declared before it,
     /// read from the pieces of its split, see [`PlpgsqlSplit`]. The piece at `offset` is a query, read
@@ -1700,7 +1740,7 @@ impl PlpgsqlBody<'_> {
 }
 
 #[cfg(feature = "testing")]
-impl PlpgsqlBody<'_> {
+impl PlpgsqlBody {
     /// The expressions of `locations` whose text in the body isn't their query, each with the
     /// text: the oracle of [`Self::locate`]. The text of an expression is its query, except for
     /// the parts that PL/pgSQL rewrites, see the module documentation.
@@ -1774,13 +1814,10 @@ mod tests {
     use super::{PlpgsqlBody, PlpgsqlLocations};
 
     /// The body of the one statement of `sql`, and the parse tree of its function.
-    fn parse(sql: &str) -> (PlpgsqlBody<'_>, pgls_query::protobuf::PLpgSqlFunction) {
+    fn parse(sql: &str) -> (PlpgsqlBody, pgls_query::protobuf::PLpgSqlFunction) {
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let body = PlpgsqlBody::of(&ast, sql).expect("a PL/pgSQL body");
-        let function = pgls_query::parse_plpgsql(sql)
-            .unwrap()
-            .into_functions()
-            .remove(0);
+        let function = body.function().expect("a function that compiles").clone();
         (body, function)
     }
 
@@ -2427,7 +2464,7 @@ returns record language plpgsql as $$ begin end $$";
             panic!("{ast:?}");
         };
         let names: Vec<_> = body
-            .parameter_names(create_fn)
+            .parameter_names(create_fn, sql)
             .into_iter()
             .map(|range| range.map(|range| &sql[range]))
             .collect();

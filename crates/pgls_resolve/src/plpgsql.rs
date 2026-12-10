@@ -197,29 +197,24 @@ pub struct PlpgsqlScopes<'f> {
 }
 
 impl PlpgsqlNames {
-    /// The names of the PL/pgSQL function `function`, compiled from `stmt`, with the scope of
-    /// each of its expressions, see [`FunctionContext::plpgsql`], whose `locations` it takes. `None`
-    /// if `stmt` is no `CREATE FUNCTION`, `CREATE PROCEDURE` or `DO`, or a parameter can't be read.
+    /// The names of the PL/pgSQL function of `body`, the body of `stmt`, with the scope of each
+    /// of its expressions, see [`FunctionContext::plpgsql`], whose `locations` it takes. `None` if
+    /// `stmt` is no `CREATE FUNCTION`, `CREATE PROCEDURE` or `DO`, the body doesn't compile, or a
+    /// parameter can't be read.
     pub fn of<'f>(
         stmt: &NodeEnum,
-        function: &'f PLpgSqlFunction,
+        body: &'f PlpgsqlBody,
         locations: &[VariableLocation<'_>],
     ) -> Option<PlpgsqlScopes<'f>> {
-        let body = stmt.string_body();
-        let split = body.map(PlpgsqlSplit::new);
-        Self::of_split(stmt, function, split.as_ref().zip(body), locations)
-    }
-
-    /// [`Self::of`], with the split of the body and the body.
-    fn of_split<'f>(
-        stmt: &NodeEnum,
-        function: &'f PLpgSqlFunction,
-        body: Option<(&PlpgsqlSplit, &str)>,
-        locations: &[VariableLocation<'_>],
-    ) -> Option<PlpgsqlScopes<'f>> {
+        let function = body.function()?;
         let (function_name, params, volatility) = FunctionContext::plpgsql_signature(stmt)?;
-        let (names, scopes) =
-            PlpgsqlNamesBuilder::build(function, &function_name, params.len(), body, locations);
+        let (names, scopes) = PlpgsqlNamesBuilder::build(
+            function,
+            &function_name,
+            params.len(),
+            Some((body.split(), body.value())),
+            locations,
+        );
         let names = Arc::new(names);
         let expressions = scopes
             .into_iter()
@@ -491,10 +486,10 @@ impl PlpgsqlScope {
 }
 
 impl FunctionContext {
-    /// The PL/pgSQL function `function`, compiled from `stmt` (its `CREATE FUNCTION`,
+    /// The PL/pgSQL function of `body`, the body of `stmt` (its `CREATE FUNCTION`,
     /// `CREATE PROCEDURE` or `DO`), with the names in scope at each of its expressions: one
     /// context per expression of [`PLpgSqlFunction::expressions`], in that order. `None` if `stmt`
-    /// is none of these or a parameter can't be read.
+    /// is none of these, the body doesn't compile, or a parameter can't be read.
     ///
     /// Every parameter is in scope, `OUT` and `TABLE` ones too, by name and as `$n`, counted over
     /// all of them ([`plpgsql_compile_callback`]). So are the variables of the enclosing blocks
@@ -505,57 +500,42 @@ impl FunctionContext {
     /// `locations` are where the datums of `function` are declared in `stmt`'s text, by `dno`,
     /// see [`PlpgsqlBody::locate`]; empty if they weren't located.
     ///
-    /// Cost: one walk over the statements, and a split of the body for `ALIAS FOR` and
-    /// `#variable_conflict` ([`PlpgsqlSplit`]); the contexts share the names, so each costs a copy
-    /// of the parameters.
+    /// Cost: one walk over the statements, and a pass over the split of the body for `ALIAS FOR`
+    /// and `#variable_conflict` ([`PlpgsqlSplit`]); the contexts share the names, so each costs a
+    /// copy of the parameters.
     ///
     /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L262
     pub fn plpgsql<'f>(
         stmt: &NodeEnum,
-        function: &'f PLpgSqlFunction,
+        body: &'f PlpgsqlBody,
         locations: &[VariableLocation<'_>],
     ) -> Option<Vec<(&'f PLpgSqlExpr, FunctionContext)>> {
-        PlpgsqlNames::of(stmt, function, locations).map(|scopes| scopes.expressions)
+        PlpgsqlNames::of(stmt, body, locations).map(|scopes| scopes.expressions)
     }
 
-    /// [`Self::plpgsql`], with the split of the body and the body.
-    fn plpgsql_with<'f>(
-        stmt: &NodeEnum,
-        function: &'f PLpgSqlFunction,
-        body: Option<(&PlpgsqlSplit, &str)>,
-        locations: &[VariableLocation<'_>],
-    ) -> Option<Vec<(&'f PLpgSqlExpr, FunctionContext)>> {
-        PlpgsqlNames::of_split(stmt, function, body, locations).map(|scopes| scopes.expressions)
-    }
-
-    /// The statements and expressions of the PL/pgSQL body of `stmt`, whose text is `sql` and
-    /// whose compiled body is `function`, where [`PlpgsqlBody::locate`] found them, in source
-    /// order, each with the names in scope at it, see [`Self::plpgsql`]. Expressions that aren't
-    /// statements are `SELECT`s of their value, see [`EmbeddedStatement::into_select`]. The
-    /// statements of constant dynamic SQL see none of the function's names or parameters, see
-    /// [`EmbeddedKind::PlpgsqlDynamicStatement`]. The context is `None` where [`Self::plpgsql`]
-    /// can't read the function.
+    /// The statements and expressions of `body`, the PL/pgSQL body of `stmt`, where
+    /// [`PlpgsqlBody::locate`] found them, in source order, each with the names in scope at it,
+    /// see [`Self::plpgsql`]. Expressions that aren't statements are `SELECT`s of their value, see
+    /// [`EmbeddedStatement::into_select`]. The statements of constant dynamic SQL see none of the
+    /// function's names or parameters, see [`EmbeddedKind::PlpgsqlDynamicStatement`]. The context
+    /// is `None` where [`Self::plpgsql`] can't read the function. Empty if the body doesn't
+    /// compile.
     ///
-    /// Cost: O(body) to locate the expressions, and [`Self::plpgsql`] on the same split.
+    /// Cost: O(body) to locate the expressions, and [`Self::plpgsql`].
     pub fn plpgsql_statements(
         stmt: &NodeEnum,
-        sql: &str,
-        function: &PLpgSqlFunction,
+        body: &PlpgsqlBody,
     ) -> Vec<(EmbeddedStatement, Option<FunctionContext>)> {
-        let Some(body) = PlpgsqlBody::of(stmt, sql) else {
+        let Some(function) = body.function() else {
             return Vec::new();
         };
         let locations = body.locate(function);
-        let mut contexts: FxHashMap<*const PLpgSqlExpr, FunctionContext> = Self::plpgsql_with(
-            stmt,
-            function,
-            Some((body.split(), body.value())),
-            &locations.variables,
-        )
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(expr, context)| (std::ptr::from_ref(expr), context))
-        .collect();
+        let mut contexts: FxHashMap<*const PLpgSqlExpr, FunctionContext> =
+            Self::plpgsql(stmt, body, &locations.variables)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(expr, context)| (std::ptr::from_ref(expr), context))
+                .collect();
         let dynamic = contexts.values().next().map(|context| FunctionContext {
             function_name: context.function_name.clone(),
             params: Vec::new(),

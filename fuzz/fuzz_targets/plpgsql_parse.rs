@@ -17,7 +17,7 @@
 use libfuzzer_sys::fuzz_target;
 use pgls_fuzz::{Skip, Skips};
 use pgls_query::protobuf::{PLpgSqlFunction, PLpgSqlStmt};
-use pgls_query_ext::plpgsql_source::PlpgsqlSource;
+use pgls_query_ext::plpgsql_body::PlpgsqlBody;
 
 /// Longer inputs mostly cost time; PL/pgSQL's grammar is local.
 const INPUT_LEN_MAX: usize = 3000;
@@ -96,9 +96,14 @@ impl Body<'_> {
         };
         let parsed = match pgls_query::parse_plpgsql(&sql) {
             Ok(parsed) => parsed,
-            Err(error) => {
-                // Any message is classified.
-                PlpgsqlSource::new(&sql).is_false_positive_without_catalog(&error);
+            Err(_) => {
+                // Any message is classified, see `PlpgsqlCompiled::of`.
+                if let Some(ast) = pgls_query::parse(&sql)
+                    .ok()
+                    .and_then(|parsed| parsed.into_root())
+                {
+                    let _classified = PlpgsqlBody::of(&ast, &sql);
+                }
                 return None;
             }
         };

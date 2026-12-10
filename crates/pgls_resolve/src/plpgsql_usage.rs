@@ -280,19 +280,19 @@ impl PlpgsqlUsage {
 
 #[cfg(test)]
 mod tests {
+    use pgls_query_ext::plpgsql_body::PlpgsqlBody;
+
     use super::PlpgsqlUsage;
     use crate::FunctionContext;
 
     /// The names of the declared variables of the one function of `sql` that the body may read,
     /// and of those it assigns.
     fn usage(sql: &str) -> (Vec<String>, Vec<String>) {
-        let function = pgls_query::parse_plpgsql(sql)
-            .unwrap()
-            .into_functions()
-            .remove(0);
         let stmt = pgls_query::parse(sql).unwrap().into_root().unwrap();
-        let expressions = FunctionContext::plpgsql(&stmt, &function, &[]).unwrap();
-        let usage = PlpgsqlUsage::of(&function, &expressions);
+        let body = PlpgsqlBody::of(&stmt, sql).unwrap();
+        let function = body.function().unwrap();
+        let expressions = FunctionContext::plpgsql(&stmt, &body, &[]).unwrap();
+        let usage = PlpgsqlUsage::of(function, &expressions);
         let names = |used: &dyn Fn(usize) -> bool| {
             function
                 .datums
@@ -455,13 +455,11 @@ mod tests {
             begin
               call q(a);
             end $$";
-        let function = pgls_query::parse_plpgsql(sql)
-            .unwrap()
-            .into_functions()
-            .remove(0);
         let stmt = pgls_query::parse(sql).unwrap().into_root().unwrap();
-        let expressions = FunctionContext::plpgsql(&stmt, &function, &[]).unwrap();
-        let usage = PlpgsqlUsage::of(&function, &expressions);
+        let body = PlpgsqlBody::of(&stmt, sql).unwrap();
+        let function = body.function().unwrap();
+        let expressions = FunctionContext::plpgsql(&stmt, &body, &[]).unwrap();
+        let usage = PlpgsqlUsage::of(function, &expressions);
         assert!(!usage.is_assigned(0) && usage.may_be_assigned(0));
         assert!(!usage.may_be_assigned(1));
     }

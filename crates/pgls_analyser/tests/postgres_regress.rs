@@ -587,7 +587,12 @@ fn plpgsql_function_rules_on_accepted_functions() {
         } = Statements::accepted(&file);
         functions += stmts
             .iter()
-            .filter(|stmt| stmt.function.is_none() && stmt.plpgsql_function().is_some())
+            .filter(|stmt| {
+                stmt.function.is_none()
+                    && stmt
+                        .plpgsql_body()
+                        .is_some_and(|body| body.function().is_some())
+            })
             .count();
         let ranges: Vec<TextRange> = stmts.iter().map(|stmt| stmt.range).collect();
         let diagnostics = analyser
@@ -651,7 +656,7 @@ mod plpgsql_check_oracle {
     use pgls_diagnostics::{Diagnostic, PrintDescription};
     use pgls_plpgsql_check::{PlPgSqlCheckDiagnostic, PlPgSqlCheckParams, RuleSites};
     use pgls_postgres_regress::{File, Verdict, Version};
-    use pgls_query::{NodeEnum, protobuf::PLpgSqlFunction};
+    use pgls_query::NodeEnum;
     use pgls_query_ext::{function_body::Language, plpgsql_body::PlpgsqlBody};
     use pgls_text_size::{TextRange, TextSize};
     use sqlx::{Acquire, PgConnection, PgPool};
@@ -789,9 +794,8 @@ mod plpgsql_check_oracle {
     /// A PL/pgSQL function that a file creates, with what plpgsql_check found in it.
     struct CheckedFunction {
         range: TextRange,
-        root: NodeEnum,
-        /// libpg_query's tree of the function, if it parses.
-        function: Option<Arc<PLpgSqlFunction>>,
+        /// The body, with libpg_query's tree of the function if it parses.
+        body: Option<Arc<PlpgsqlBody>>,
         diagnostics: Vec<PlPgSqlCheckDiagnostic>,
     }
 
@@ -1059,13 +1063,12 @@ mod plpgsql_check_oracle {
                     let sql = &file.source[range];
                     match self.check_function(&mut tx, sql, &root).await {
                         Ok(Some(diagnostics)) => {
-                            let function = AnalysableStatement::new(root.clone(), range)
+                            let body = AnalysableStatement::new(root, range)
                                 .with_sql(sql)
-                                .plpgsql_function();
+                                .plpgsql_body();
                             checked.push(CheckedFunction {
                                 range,
-                                root,
-                                function,
+                                body,
                                 diagnostics,
                             });
                         }
@@ -1163,7 +1166,10 @@ mod plpgsql_check_oracle {
         ) {
             let range = function.range;
             let sql = &file.source[range];
-            let body = PlpgsqlBody::of(&function.root, sql).expect("a checked function has a body");
+            let body = function
+                .body
+                .as_deref()
+                .expect("a checked function has a body");
             // The rules' findings in the function, relative to it.
             let mut findings = diagnostics
                 .iter()
@@ -1210,9 +1216,9 @@ mod plpgsql_check_oracle {
                     ));
                     continue;
                 };
-                let sites = diagnostic.span.map(|span| {
-                    RuleSites::of(span, &body, function.function.as_deref(), range.len())
-                });
+                let sites = diagnostic
+                    .span
+                    .map(|span| RuleSites::of(span, body, body.function(), range.len()));
                 let rules = if message == MESSAGE_WITH_RULE_IN_HINT {
                     RULES_OF_MESSAGE_WITH_RULE_IN_HINT
                 } else {

@@ -19,8 +19,7 @@ use std::fmt::Write;
 
 use pgls_postgres_regress::{File, Statement, Verdict};
 use pgls_query_ext::plpgsql_body::PlpgsqlBody;
-use pgls_query_ext::plpgsql_source::PlpgsqlSource;
-use pgls_statement_splitter::plpgsql::PlpgsqlSplit;
+use pgls_query_ext::plpgsql_compile::PlpgsqlCompiled;
 
 /// How many characters of a query the report shows.
 const REPORTED_CHARS_MAX: usize = 60;
@@ -54,18 +53,13 @@ impl Report {
         };
         let (line, _) = file.line_col(statement);
         let at = format!("{}:{line}", file.name);
-        let source = PlpgsqlSource::new(sql);
-        let parsed = match source.parse() {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                if source.is_false_positive_without_catalog(&error) {
-                    self.without_catalog.push(format!("{at}: {error}"));
-                }
+        let function = match body.compiled() {
+            PlpgsqlCompiled::Function(function) => function,
+            PlpgsqlCompiled::RejectedWithoutCatalog(error) => {
+                self.without_catalog.push(format!("{at}: {error}"));
                 return;
             }
-        };
-        let Some(function) = parsed.function() else {
-            return;
+            PlpgsqlCompiled::Rejected(_) => return,
         };
         let locations = body.locate(function);
         self.bodies += 1;
@@ -169,13 +163,10 @@ impl SplitReport {
         let Some(body) = PlpgsqlBody::of(&root, sql) else {
             return;
         };
-        let Ok(parsed) = PlpgsqlSource::new(sql).parse() else {
+        let Some(function) = body.function() else {
             return;
         };
-        let Some(function) = parsed.function() else {
-            return;
-        };
-        let split = PlpgsqlSplit::new(body.value());
+        let split = body.split();
         self.bodies += 1;
         self.pieces += split.pieces.len();
         self.declarations += split.declarations.len();
