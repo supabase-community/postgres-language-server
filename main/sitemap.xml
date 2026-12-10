@@ -484,6 +484,9 @@
         <loc>https://pg-language-server.com/main/reference/rules/prefer-jsonb/</loc>
       </url>
       <url>
+        <loc>https://pg-language-server.com/main/reference/rules/prefer-lower-volatility/</loc>
+      </url>
+      <url>
         <loc>https://pg-language-server.com/main/reference/rules/prefer-robust-stmts/</loc>
       </url>
       <url>
@@ -575,5 +578,8 @@
       </url>
       <url>
         <loc>https://pg-language-server.com/main/reference/rules/unknown-type/</loc>
+      </url>
+      <url>
+        <loc>https://pg-language-server.com/main/reference/rules/volatility-mismatch/</loc>
       </url>
 </urlset>

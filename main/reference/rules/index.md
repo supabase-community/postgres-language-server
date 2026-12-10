@@ -100,6 +100,7 @@ Code that loses data or breaks existing clients.
 | [noConstantExecute](<https://pg-language-server.com/main/reference/rules/no-constant-execute/index.md>) | A PL/pgSQL `EXECUTE` of a string constant without parameters, which can be a plain SQL statement. | [plpgsql\_check/execute-constant](<https://github.com/okbob/plpgsql_check>) |
 | [noImplicitAssignmentCast](<https://pg-language-server.com/main/reference/rules/no-implicit-assignment-cast/index.md>) | A value of a PL/pgSQL function or `DO` block that is converted to the type of the variable it is assigned to each time it runs. | [plpgsql\_check/assign-cast-perf](<https://github.com/okbob/plpgsql_check>) |
 | [preferAssignment](<https://pg-language-server.com/main/reference/rules/prefer-assignment/index.md>) | `SELECT expr INTO variable` without a `FROM` in a PL/pgSQL function or `DO` block, where an assignment `variable := expr` does the same. | [plpgsql\_check/select-into-assign](<https://github.com/okbob/plpgsql_check>) |
+| [preferLowerVolatility](<https://pg-language-server.com/main/reference/rules/prefer-lower-volatility/index.md>) | A `VOLATILE` PL/pgSQL function that could be declared `STABLE`. | [plpgsql\_check/volatility-too-high](<https://github.com/okbob/plpgsql_check>) |
 
 ## Safety
 
@@ -197,6 +198,7 @@ Code that fails at runtime because of names or types.
 | [unknownRelation](<https://pg-language-server.com/main/reference/rules/unknown-relation/index.md>) ✅ 🔌 | A table, view, or materialized view does not exist. |  |
 | [unknownSchema](<https://pg-language-server.com/main/reference/rules/unknown-schema/index.md>) ✅ 🔌 | A schema does not exist. |  |
 | [unknownType](<https://pg-language-server.com/main/reference/rules/unknown-type/index.md>) ✅ 🔌 | A type does not exist. |  |
+| [volatilityMismatch](<https://pg-language-server.com/main/reference/rules/volatility-mismatch/index.md>) 🔌 | A query in an `IMMUTABLE` or `STABLE` function that is more volatile than the function. | [plpgsql\_check/volatility-too-low](<https://github.com/okbob/plpgsql_check>) |
 
 ## Related work
 
