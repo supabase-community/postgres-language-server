@@ -1,5 +1,6 @@
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, RuleScope};
 use pgls_analyse::{RuleSource, declare_lint_rule};
+use pgls_catalog::Behavior;
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
 use pgls_query::{NodeEnum, protobuf::SelectStmt};
@@ -16,6 +17,10 @@ declare_lint_rule! {
     /// - a `SELECT` with a data-modifying `WITH`,
     /// - a `SELECT ... FOR UPDATE` or `FOR SHARE` that locks rows of a table,
     /// - any other statement that isn't a query, like `CREATE`, `SET`, `LOCK` or `CALL`.
+    ///
+    /// The volatility is the one the file leaves the function with: an `ALTER FUNCTION` after it,
+    /// matched by name and argument types, changes it too, and a `CREATE OR REPLACE` after it
+    /// replaces the function, so only that statement is checked.
     ///
     /// Postgres accepts the function, so the mistake only shows when the statement runs. Dynamic
     /// SQL, like `EXECUTE 'INSERT ...'`, and the functions that the statements call aren't
@@ -67,39 +72,55 @@ impl LinterRule for NoWriteInStableFunction {
         let NodeEnum::CreateFunctionStmt(create) = ctx.stmt() else {
             return Vec::new();
         };
-        // Procedures and `DO` blocks are volatile.
-        let Some(volatility) = (match create.option_value("volatility") {
-            Some("stable") => Some("STABLE"),
-            Some("immutable") => Some("IMMUTABLE"),
-            _ => None,
-        }) else {
-            return Vec::new();
-        };
         let Some(plpgsql) = ctx.plpgsql() else {
             return Vec::new();
         };
-        let queries = plpgsql.queries();
-        let mut diagnostics = Vec::new();
-        for (index, query) in queries.iter().enumerate() {
-            let what = match query {
-                None => continue,
-                Some(NodeEnum::InsertStmt(_)) => "INSERT",
-                Some(NodeEnum::UpdateStmt(_)) => "UPDATE",
-                Some(NodeEnum::DeleteStmt(_)) => "DELETE",
-                Some(NodeEnum::MergeStmt(_)) => "MERGE",
-                Some(NodeEnum::SelectStmt(select)) => {
-                    if Self::has_data_modifying_cte(select) {
-                        "A SELECT with a data-modifying WITH"
-                    } else if Self::locks_rows(select) {
-                        "A SELECT that locks rows"
-                    } else {
-                        continue;
+        let writes: Vec<(usize, &str)> = plpgsql
+            .queries()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, query)| {
+                let what = match query.as_ref()? {
+                    NodeEnum::InsertStmt(_) => "INSERT",
+                    NodeEnum::UpdateStmt(_) => "UPDATE",
+                    NodeEnum::DeleteStmt(_) => "DELETE",
+                    NodeEnum::MergeStmt(_) => "MERGE",
+                    NodeEnum::SelectStmt(select) => {
+                        if Self::has_data_modifying_cte(select) {
+                            "A SELECT with a data-modifying WITH"
+                        } else if Self::locks_rows(select) {
+                            "A SELECT that locks rows"
+                        } else {
+                            return None;
+                        }
                     }
-                }
-                // Postgres treats every statement that isn't a query as one that writes.
-                Some(_) => "A statement that isn't a query",
-            };
-            diagnostics.push(
+                    // Postgres treats every statement that isn't a query as one that writes.
+                    _ => "A statement that isn't a query",
+                };
+                Some((index, what))
+            })
+            .collect();
+        if writes.is_empty() {
+            return Vec::new();
+        }
+        // A later `ALTER FUNCTION` changes the volatility; a later `CREATE OR REPLACE` replaces
+        // it.
+        let Some(later) = ctx.later_function_actions(create) else {
+            return Vec::new();
+        };
+        // Procedures and `DO` blocks are volatile.
+        let volatility = later
+            .iter()
+            .rev()
+            .chain([&create.options.as_slice()])
+            .find_map(|options| Behavior::of_options(options));
+        let Some(volatility @ (Behavior::Stable | Behavior::Immutable)) = volatility else {
+            return Vec::new();
+        };
+        let volatility = volatility.keyword();
+        writes
+            .into_iter()
+            .map(|(index, what)| {
                 LinterDiagnostic::new(
                     rule_category!(),
                     plpgsql.statement_range(index),
@@ -109,10 +130,9 @@ impl LinterRule for NoWriteInStableFunction {
                     None,
                     "PL/pgSQL runs the statements of a STABLE or IMMUTABLE function read-only, and fails when it runs one that writes.",
                 )
-                .note("Declare the function VOLATILE, or move the statement out of it."),
-            );
-        }
-        diagnostics
+                .note("Declare the function VOLATILE, or move the statement out of it.")
+            })
+            .collect()
     }
 }
 
