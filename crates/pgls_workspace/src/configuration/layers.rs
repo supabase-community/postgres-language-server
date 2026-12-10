@@ -73,7 +73,7 @@ impl ConfigurationLayers {
 ///   The one case where that matters in practice is the connection string handled below, which
 ///   wins over the connection options that an override sets.
 /// * `Merge for StringSet` *unions* the two sets, so entries of a lower layer survive — and for an
-///   ordered list such as `typecheck.searchPath` they even come first. Every set the override
+///   ordered list such as `db.searchPath` they even come first. Every set the override
 ///   specifies therefore replaces the one below it, by clearing the base set before merging.
 fn apply_override(base: &mut PartialConfiguration, override_layer: &PartialConfiguration) {
     // Clears the base sets that `override_layer` specifies, so the merge below replaces them
@@ -99,8 +99,7 @@ fn apply_override(base: &mut PartialConfiguration, override_layer: &PartialConfi
     replace_string_sets!(format: include, ignore);
     replace_string_sets!(templating: include, ignore);
     replace_string_sets!(splinter: ignore);
-    replace_string_sets!(typecheck: search_path);
-    replace_string_sets!(db: allow_statement_executions_against);
+    replace_string_sets!(db: allow_statement_executions_against, search_path);
 
     // `db.connectionString` takes precedence over the individual connection fields and even
     // derives host, port, username and database from them (see `DatabaseSettings::from`), so a
@@ -216,13 +215,11 @@ mod tests {
     fn override_search_path_replaces_and_preserves_order() {
         let merged = layers(
             None,
-            Some(json!({"typecheck":{"searchPath":["client_b", "client_a"]}})),
+            Some(json!({"db":{"searchPath":["client_b", "client_a"]}})),
         )
-        .apply(parse(
-            json!({"typecheck":{"searchPath":["file", "common"]}}),
-        ));
+        .apply(parse(json!({"db":{"searchPath":["file", "common"]}})));
         let actual: Vec<_> = merged
-            .typecheck
+            .db
             .unwrap()
             .search_path
             .unwrap()

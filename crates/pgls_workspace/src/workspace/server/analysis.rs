@@ -177,8 +177,8 @@ impl WorkspaceServer {
         let with_catalog = snapshot.is_some();
         let typecheck = settings.typecheck.enabled && with_catalog;
         let search_path = match snapshot.as_deref() {
-            Some(snapshot) => snapshot.expand_search_path(&settings.typecheck.search_path),
-            None => settings.typecheck.search_path.clone(),
+            Some(snapshot) => snapshot.expand_search_path(&settings.db.search_path),
+            None => settings.db.search_path.clone(),
         };
         let catalog_base = snapshot
             .as_ref()

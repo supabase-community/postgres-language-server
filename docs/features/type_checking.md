@@ -41,17 +41,17 @@ The `typecheck` rules are configured like any other linter rule or group:
 
 `typecheck.enabled: false` turns type checking off entirely.
 
-You can configure the schemas included in the search path for type checking:
+You can configure the schemas included in the search path with `db.searchPath`:
 
 ```json
 {
-  "typecheck": {
+  "db": {
     "searchPath": ["public", "app_*", "auth"]
   }
 }
 ```
 
-The `searchPath` supports:
+It was `typecheck.searchPath` before 1.0. `db.searchPath` supports:
 
 - Exact schema names (e.g., `"public"`)
 - Glob patterns (e.g., `"app_*"` to match `app_users`, `app_products`, etc.)
