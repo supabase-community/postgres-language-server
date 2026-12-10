@@ -747,7 +747,7 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     LinterRuleMetadata {
         group: "safety",
         name: "requireConcurrentIndexCreation",
-        recommended: false,
+        recommended: true,
         severity: Severity::Warning,
     },
     LinterRuleMetadata {
@@ -1227,7 +1227,7 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_reraise_outside_handler:
         Option<RuleConfiguration<pgls_analyser::options::NoReraiseOutsideHandler>>,
-    #[doc = "A parameter, variable or label of a PL/pgSQL function or DO block whose name is a reserved keyword of SQL."]
+    #[doc = "A parameter, variable, alias or label of a PL/pgSQL function or DO block whose name is a reserved keyword of SQL."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_reserved_keyword_names:
         Option<RuleConfiguration<pgls_analyser::options::NoReservedKeywordNames>>,

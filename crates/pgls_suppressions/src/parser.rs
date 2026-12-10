@@ -334,7 +334,7 @@ SELECT 1;
         );
         assert_eq!(
             suppressions.file_suppressions[1].rule_specifier,
-            RuleSpecifier::Category("typecheck".to_string())
+            RuleSpecifier::Group("lint".to_string(), "typecheck".to_string())
         );
 
         assert_eq!(
@@ -480,7 +480,7 @@ SELECT 1;
         );
         assert_eq!(
             suppressions.file_suppressions[1].rule_specifier,
-            RuleSpecifier::Category("typecheck".to_string())
+            RuleSpecifier::Group("lint".to_string(), "typecheck".to_string())
         );
     }
 

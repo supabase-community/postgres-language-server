@@ -49,11 +49,11 @@ pub(super) fn infer_column_ref(
                 }
             }
             // `label.variable` or `record.field` in PL/pgSQL.
-            [table, _]
+            [table, column]
                 if r.is_plpgsql_qualifier(table)
                     && r.variable_conflict() != VariableConflict::UseColumn =>
             {
-                None
+                r.plpgsql_field_type(table, column)
             }
             [table, column] => {
                 find_item(r.levels(), table).and_then(|item| item.type_of(column).flatten())

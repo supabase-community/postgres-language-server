@@ -1,0 +1,13 @@
+---
+source: crates/pgls_configuration/tests/migration.rs
+expression: snapshot
+---
+{
+  "linter": {
+    "rules": {
+      "banDropColumn": "off", /* Until the backfill is done. */
+      "recommended": true,
+      "all": false
+    }
+  }
+}

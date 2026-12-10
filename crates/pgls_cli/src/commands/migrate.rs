@@ -4,15 +4,18 @@ use crate::diagnostics::MigrateDiagnostic;
 use crate::execute::run_files;
 use crate::{CliDiagnostic, CliSession, ExecutionConfig, ExecutionMode, VcsIntegration};
 use pgls_configuration::ConfigurationMigration;
+use pgls_configuration::PartialConfiguration;
 use pgls_configuration::removed::RemovedFlag;
 use pgls_diagnostics::{Error, category};
 use pgls_fs::{
     AutoSearchResult, ConfigName, File, FileSystem, FindFiles, FoundFiles, OpenOptions,
-    TraversalScope,
+    SKIPPED_DIRECTORIES, TraversalScope, normalize_path,
 };
 use pgls_workspace::DynRef;
-use pgls_workspace::configuration::{find_nested_configurations, parse_configuration};
-use std::collections::BTreeMap;
+use pgls_workspace::configuration::{
+    PartialConfigurationExt, find_nested_configurations, parse_configuration,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -43,7 +46,7 @@ pub(crate) fn migrate(
     }
     let migrates_configuration = configurations.changed;
     let mut diagnostics = configurations.diagnostics;
-    if !args.write {
+    if !configurations.files.is_empty() {
         // The SQL files are found with the rewritten settings, which aren't written yet.
         let fs = std::mem::replace(
             &mut session.app.fs,
@@ -112,11 +115,24 @@ pub(crate) fn migrate(
     exit_result
 }
 
+/// How many configuration files `migrate` reads through `extends`. A project extends a few; the
+/// walk skips the files it has read, so this only stops a project that extends very many.
+const EXTENDED_FILES_MAX: usize = 100;
+
 /// What `migrate` does to the configuration files of the project.
 struct ConfigurationRewrites {
-    /// The content of each rewritten configuration file by its path after the rewrite, and
-    /// `None` for the path of a file that the rewrite renames.
+    /// The folder of the configuration file that applies to the working directory, or the
+    /// working directory. `--write` only writes the configuration files in it.
+    project: PathBuf,
+    /// The content of each configuration file that is rewritten but not written, by its path after
+    /// the rewrite, and `None` for the path of a file that the rewrite renames.
     files: BTreeMap<PathBuf, Option<String>>,
+    /// The configuration files that the rewrite renames, by their path before.
+    renamed: BTreeSet<PathBuf>,
+    /// What `--write` writes once every file is rewritten: the path of each configuration file
+    /// in the project, its path after the rewrite and its content, `None` if only its name
+    /// changes.
+    writes: Vec<(PathBuf, PathBuf, Option<String>)>,
     /// The changes without `--write`, and what `migrate` can't rewrite.
     diagnostics: Vec<Error>,
     /// Whether a file uses a removed name or setting.
@@ -125,9 +141,23 @@ struct ConfigurationRewrites {
     failed: bool,
 }
 
+/// A configuration file that `migrate` rewrites.
+struct FoundConfiguration {
+    path: PathBuf,
+    /// Where the packages in its `extends` are resolved from, like when it is loaded.
+    package_resolution_base_path: PathBuf,
+    /// Whether it was found through `extends`, which names it by its path, so that it keeps its
+    /// name.
+    is_extended: bool,
+}
+
 impl ConfigurationRewrites {
     /// Rewrites the configuration files that apply to `paths`, or the working directory: the one
-    /// that the other commands use, and those below. Writes them with `write`.
+    /// that the other commands use, those below, the user configuration and the files they
+    /// extend. With `write`, writes those in the project.
+    ///
+    /// Cost: a read and a rewrite per configuration file, at most [EXTENDED_FILES_MAX] of them
+    /// through `extends`.
     fn new(
         fs: &DynRef<'_, dyn FileSystem>,
         cli_options: &CliOptions,
@@ -135,39 +165,140 @@ impl ConfigurationRewrites {
         write: bool,
     ) -> Result<Self, CliDiagnostic> {
         let mut rewrites = Self {
+            project: PathBuf::new(),
             files: BTreeMap::new(),
+            renamed: BTreeSet::new(),
+            writes: Vec::new(),
             diagnostics: Vec::new(),
             changed: false,
             failed: false,
         };
-        for path in rewrites.find(fs, cli_options, paths) {
-            rewrites.rewrite(fs, &path, write)?;
+        let found = rewrites.find(fs, cli_options, paths);
+        let mut read: BTreeSet<PathBuf> = found.iter().map(|file| file.path.clone()).collect();
+        // The files whose `extends` are still to be followed, after the files that were found,
+        // so that the files they rename are known.
+        let mut extending = VecDeque::new();
+        for file in found {
+            if let Some(configuration) = rewrites.rewrite(fs, &file, write)? {
+                extending.push_back((file, configuration));
+            }
+        }
+        let mut extended_files = 0;
+        'walk: while let Some((file, configuration)) = extending.pop_front() {
+            let extends = configuration.extends_paths(
+                fs,
+                file.path.parent().unwrap_or(Path::new("")),
+                &file.package_resolution_base_path,
+            );
+            let extends = match extends {
+                Ok(extends) => extends,
+                Err(error) => {
+                    rewrites.diagnostics.push(Error::from(error));
+                    continue;
+                }
+            };
+            for path in extends {
+                if rewrites.renamed.contains(&path) {
+                    rewrites.failed = true;
+                    rewrites.diagnostics.push(Error::from(MigrateDiagnostic {
+                        severity: pgls_diagnostics::Severity::Error,
+                        ..MigrateDiagnostic::manual(
+                            Some(&file.path.display().to_string()),
+                            format!(
+                                "`extends` names {}, which `migrate` renames to `{}`. Change \
+                                 the entry to the new name, and run `migrate` again.",
+                                path.display(),
+                                ConfigName::pgls_jsonc()
+                            ),
+                        )
+                    }));
+                    continue;
+                }
+                if !read.insert(path.clone()) {
+                    continue;
+                }
+                if extended_files >= EXTENDED_FILES_MAX {
+                    let message = format!(
+                        "The configuration files extend more than {EXTENDED_FILES_MAX} files, so \
+                         `migrate` stopped before this one."
+                    );
+                    let file_name = path.display().to_string();
+                    rewrites
+                        .diagnostics
+                        .push(Error::from(MigrateDiagnostic::manual(
+                            Some(&file_name),
+                            message,
+                        )));
+                    break 'walk;
+                }
+                extended_files += 1;
+                let extended = FoundConfiguration {
+                    package_resolution_base_path: path
+                        .parent()
+                        .unwrap_or(Path::new(""))
+                        .to_path_buf(),
+                    path,
+                    is_extended: true,
+                };
+                if let Some(configuration) = rewrites.rewrite(fs, &extended, write)? {
+                    extending.push_back((extended, configuration));
+                }
+            }
+        }
+        if !rewrites.failed {
+            rewrites.write(fs)?;
         }
         Ok(rewrites)
     }
 
+    /// Writes the configuration files that `--write` rewrites in the project.
+    fn write(&self, fs: &DynRef<'_, dyn FileSystem>) -> Result<(), CliDiagnostic> {
+        for (path, target, content) in &self.writes {
+            if path != target {
+                std::fs::rename(path, target).map_err(CliDiagnostic::io_error)?;
+            }
+            if let Some(content) = content {
+                let mut file = fs
+                    .open_with_options(target, OpenOptions::default().write(true))
+                    .map_err(CliDiagnostic::io_error)?;
+                file.set_content(content.as_bytes())
+                    .map_err(CliDiagnostic::io_error)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The configuration files with either name, in the folders of the configuration file that
     /// applies to the working directory or `--config-path` and of those that apply below it, like
-    /// the nested configuration files of the other commands.
+    /// the nested configuration files of the other commands, and the user configuration. Sets
+    /// the project folder.
     fn find(
         &mut self,
         fs: &DynRef<'_, dyn FileSystem>,
         cli_options: &CliOptions,
         paths: &[OsString],
-    ) -> Vec<PathBuf> {
+    ) -> Vec<FoundConfiguration> {
         let working_directory = fs.working_directory().unwrap_or_default();
         let directory = match cli_options.config_path.as_deref().map(Path::new) {
             Some(path) if fs.path_is_file(&working_directory.join(path)) => {
-                return vec![working_directory.join(path)];
+                let path = normalize_path(&working_directory.join(path));
+                self.project = path.parent().unwrap_or(Path::new("")).to_path_buf();
+                return vec![FoundConfiguration {
+                    path,
+                    package_resolution_base_path: working_directory,
+                    is_extended: false,
+                }];
             }
             Some(directory) => working_directory.join(directory),
-            None => working_directory,
+            None => working_directory.clone(),
         };
+        self.project = normalize_path(&directory);
         let mut directories = Vec::new();
         if let Ok(Some(AutoSearchResult { file_path, .. })) =
             fs.auto_search(&directory, &ConfigName::file_names(), false)
             && let Some(parent) = file_path.parent()
         {
+            self.project = normalize_path(parent);
             directories.push(parent.to_path_buf());
         }
         if cli_options.config_path.is_none() {
@@ -184,31 +315,78 @@ impl ConfigurationRewrites {
         }
         directories.sort();
         directories.dedup();
-        directories
-            .iter()
-            .flat_map(|directory| {
+        let mut found = Vec::new();
+        for directory in directories {
+            let directory = normalize_path(&directory);
+            // Nested configuration files resolve packages from their folder.
+            let package_resolution_base_path = if directory == self.project {
+                working_directory.clone()
+            } else {
+                directory.clone()
+            };
+            found.extend(
                 ConfigName::file_names()
                     .into_iter()
                     .map(|name| directory.join(name))
-            })
-            .filter(|path| fs.path_is_file(path))
-            .collect()
+                    .filter(|path| fs.path_is_file(path))
+                    .map(|path| FoundConfiguration {
+                        path,
+                        package_resolution_base_path: package_resolution_base_path.clone(),
+                        is_extended: false,
+                    }),
+            );
+        }
+        // The user configuration applies to the projects without a configuration file.
+        if cli_options.config_path.is_none() {
+            for directory in fs.user_config_directories() {
+                let path = normalize_path(&directory.join(ConfigName::pgls_jsonc()));
+                if fs.path_is_file(&path) && !found.iter().any(|file| file.path == path) {
+                    found.push(FoundConfiguration {
+                        path,
+                        package_resolution_base_path: working_directory.clone(),
+                        is_extended: false,
+                    });
+                }
+            }
+        }
+        found
     }
 
-    /// Rewrites the configuration file at `path`, renamed to the current name. A file that can't
-    /// be rewritten, or whose rewrite doesn't load, is reported and left as it is.
+    /// Whether `path` is in the project and not in a folder like `node_modules`, so that
+    /// `--write` writes it. The files outside it may be shared with other projects, which may
+    /// still use a release before 1.0.
+    fn is_in_project(&self, path: &Path) -> bool {
+        path.strip_prefix(&self.project).is_ok_and(|relative| {
+            !relative.iter().any(|component| {
+                component
+                    .to_str()
+                    .is_some_and(|name| SKIPPED_DIRECTORIES.contains(&name))
+            })
+        })
+    }
+
+    /// Rewrites a configuration file, renamed to the current name unless `extends` names it.
+    /// With `write`, [Self::write] writes it if it is in the project, and else it is reported. A file that can't be
+    /// rewritten, or whose rewrite doesn't load, is reported and left as it is. Returns the
+    /// rewrite, if it loads.
     fn rewrite(
         &mut self,
         fs: &DynRef<'_, dyn FileSystem>,
-        path: &Path,
+        file: &FoundConfiguration,
         write: bool,
-    ) -> Result<(), CliDiagnostic> {
+    ) -> Result<Option<PartialConfiguration>, CliDiagnostic> {
+        let path = file.path.as_path();
         let name = path.display().to_string();
-        let is_removed_name = path
-            .file_name()
-            .and_then(|file_name| file_name.to_str())
-            .is_some_and(ConfigName::is_removed);
-        let target = path.with_file_name(ConfigName::pgls_jsonc());
+        let is_removed_name = !file.is_extended
+            && path
+                .file_name()
+                .and_then(|file_name| file_name.to_str())
+                .is_some_and(ConfigName::is_removed);
+        let target = if is_removed_name {
+            path.with_file_name(ConfigName::pgls_jsonc())
+        } else {
+            path.to_path_buf()
+        };
         if is_removed_name && fs.path_exists(&target) {
             self.diagnostics.push(Error::from(MigrateDiagnostic::manual(
                 Some(&name),
@@ -221,7 +399,7 @@ impl ConfigurationRewrites {
                     ConfigName::removed_jsonc(),
                 ),
             )));
-            return Ok(());
+            return Ok(None);
         }
 
         let content = match fs.read_file_from_path(&path.to_path_buf()) {
@@ -229,7 +407,7 @@ impl ConfigurationRewrites {
             Err(error) => {
                 self.failed = true;
                 self.diagnostics.push(Error::from(error));
-                return Ok(());
+                return Ok(None);
             }
         };
         let migration = match ConfigurationMigration::new(&content) {
@@ -243,39 +421,45 @@ impl ConfigurationRewrites {
                         format!("The configuration file can't be migrated: {error}"),
                     )
                 }));
-                return Ok(());
+                return Ok(None);
             }
         };
-        if let Err(error) = parse_configuration(&migration.content, Some(&target)) {
-            self.failed = true;
-            self.diagnostics.push(Error::from(error));
-            return Ok(());
-        }
+        let configuration = match parse_configuration(&migration.content, Some(&target)) {
+            Ok(configuration) => configuration,
+            Err(error) => {
+                self.failed = true;
+                self.diagnostics.push(Error::from(error));
+                return Ok(None);
+            }
+        };
         if !is_removed_name && migration.content == content {
-            return Ok(());
+            return Ok(Some(configuration));
         }
         self.changed = true;
+        if is_removed_name {
+            self.renamed.insert(path.to_path_buf());
+        }
+        let is_in_project = self.is_in_project(path);
 
         let target_name = target.display().to_string();
         for note in migration.notes {
             self.diagnostics
                 .push(Error::from(MigrateDiagnostic::note(&target_name, note)));
         }
-        if write {
-            if is_removed_name {
-                std::fs::rename(path, &target).map_err(CliDiagnostic::io_error)?;
-            }
-            if migration.content != content {
-                let mut file = fs
-                    .open_with_options(&target, OpenOptions::default().write(true))
-                    .map_err(CliDiagnostic::io_error)?;
-                file.set_content(migration.content.as_bytes())
-                    .map_err(CliDiagnostic::io_error)?;
-            }
-            return Ok(());
+        if write && is_in_project {
+            let changed = (migration.content != content).then_some(migration.content);
+            self.writes.push((path.to_path_buf(), target, changed));
+            return Ok(Some(configuration));
         }
 
-        let message = if is_removed_name {
+        let message = if !is_in_project {
+            format!(
+                "The configuration file is outside the project, so `migrate` doesn't write it: \
+                 other projects may use it with a release before 1.0. Migrate it where it is \
+                 maintained, or with `postgres-language-server migrate --write --config-path \
+                 {name}`"
+            )
+        } else if is_removed_name {
             format!(
                 "The configuration file could be renamed to `{}` and migrated using `--write`",
                 ConfigName::pgls_jsonc()
@@ -293,7 +477,7 @@ impl ConfigurationRewrites {
             self.files.insert(path.to_path_buf(), None);
         }
         self.files.insert(target, Some(migration.content));
-        Ok(())
+        Ok(Some(configuration))
     }
 }
 
