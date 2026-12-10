@@ -1,7 +1,8 @@
-use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, RuleScope};
+use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, PlpgsqlDynamicQuery, RuleScope};
 use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
+use pgls_query::NodeEnum;
 
 declare_lint_rule! {
     /// A PL/pgSQL `EXECUTE` of a string constant without parameters, which can be a plain SQL statement.
@@ -14,7 +15,8 @@ declare_lint_rule! {
     ///
     /// Keep `EXECUTE` where its SQL names a column or a table like a variable of the function,
     /// which a plain statement would read as the variable, or where the SQL must be planned again
-    /// at each run.
+    /// at each run. A `SELECT INTO` isn't reported: as a plain statement, it stores the row in
+    /// variables instead of creating a table.
     ///
     /// [`exec_stmt_dynexecute`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4440
     /// [`exec_prepare_plan`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4173
@@ -66,6 +68,15 @@ impl LinterRule for NoConstantExecute {
             };
             // The statements that PL/pgSQL adds are on line 0.
             if stmt.lineno() <= 0 || !stmt.dynamic_sql_parameters().is_some_and(|n| n.is_empty()) {
+                continue;
+            }
+            // A plain `SELECT INTO` stores the row in variables instead of creating a table.
+            let creates_table = |query: &PlpgsqlDynamicQuery| matches!(&query.root, NodeEnum::SelectStmt(select) if select.into_clause_of_query().is_some());
+            if plpgsql
+                .dynamic_queries()
+                .get(index)
+                .is_some_and(|queries| queries.iter().any(creates_table))
+            {
                 continue;
             }
             let location = plpgsql

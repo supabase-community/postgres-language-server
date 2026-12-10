@@ -6,7 +6,7 @@ use pgls_query::{NodeEnum, protobuf::p_lpg_sql_stmt::Node};
 use pgls_text_size::TextRange;
 
 declare_lint_rule! {
-    /// `INTO` on an `INSERT`, `UPDATE`, `DELETE` or `MERGE` without `RETURNING`, or `RETURN QUERY` or a cursor over a statement that returns no rows.
+    /// `INTO` on an `INSERT`, `UPDATE`, `DELETE` or `MERGE` without `RETURNING`, `RETURN QUERY` or a cursor over a statement that returns no rows, or `EXECUTE` of a `SELECT INTO`.
     ///
     /// In PL/pgSQL, `INTO` stores the first row that a statement returns in variables. An
     /// `INSERT`, `UPDATE`, `DELETE` or `MERGE` only returns rows with `RETURNING`, so with `INTO`
@@ -26,6 +26,17 @@ declare_lint_rule! {
     /// does `INTO` on the constant string of an `EXECUTE`
     /// ([`exec_stmt_dynexecute`](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4553)).
     /// The query of a bound cursor is checked where an `OPEN` or a `FOR` loop opens the cursor.
+    ///
+    /// Transaction commands and `COPY` return no rows either, so a cursor and `RETURN QUERY`
+    /// can't run them, and a cursor can't be opened over a constant string with several
+    /// statements ("cannot open multi-query plan as cursor"). `RETURN QUERY EXECUTE` runs each
+    /// statement of the string, which must all return rows, and the `INTO` of an `EXECUTE` takes
+    /// the rows of the last one.
+    ///
+    /// `EXECUTE` fails on a `SELECT INTO` as the last statement of the string, which sets its
+    /// result: "EXECUTE of SELECT ... INTO is not implemented"
+    /// ([`exec_stmt_dynexecute`](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4505)).
+    /// Use `EXECUTE ... INTO` to store the row in variables, or `CREATE TABLE ... AS`.
     ///
     /// To count the rows that the statement changed, use `GET DIAGNOSTICS ... = ROW_COUNT`.
     ///
@@ -79,51 +90,19 @@ impl LinterRule for NoIntoWithoutReturning {
             .function()
             .statements()
             .enumerate()
-            .filter_map(|(index, stmt)| {
-                let cursor = match &stmt.node {
-                    Some(Node::StmtExecsql(execsql)) if execsql.into => None,
-                    Some(Node::StmtDynexecute(execute)) if execute.into => None,
-                    Some(Node::StmtReturnQuery(_)) => {
-                        return Self::return_query_without_rows(plpgsql, index);
-                    }
-                    Some(Node::StmtOpen(_)) => Some("OPEN"),
-                    Some(Node::StmtFors(_) | Node::StmtForc(_) | Node::StmtDynfors(_)) => {
-                        Some("FOR loop")
-                    }
-                    _ => return None,
-                };
-                let (command, range) = Self::query_without_rows(plpgsql, index)?;
-                if let Some(cursor) = cursor {
-                    return Some(
-                        LinterDiagnostic::new(
-                            rule_category!(),
-                            range,
-                            markup! { "This "{cursor}" opens a cursor over a statement that returns no rows." },
-                        )
-                        .detail(
-                            None,
-                            format!("Postgres fails with \"cannot open {command} query as cursor\" when it runs it."),
-                        )
-                        .note("Add RETURNING with the values to loop over, or run the statement on its own."),
-                    );
+            .filter_map(|(index, stmt)| match &stmt.node {
+                Some(Node::StmtExecsql(execsql)) if execsql.into => {
+                    Self::into_without_rows(plpgsql, index)
                 }
-                // PL/pgSQL takes the `INTO` of a `SELECT`, and `EXECUTE` fails on a `SELECT INTO`
-                // for another reason.
-                if command == "SELECT INTO" {
-                    return None;
+                Some(Node::StmtDynexecute(execute)) => {
+                    Self::execute_without_rows(plpgsql, index, execute.into)
                 }
-                Some(
-                    LinterDiagnostic::new(
-                        rule_category!(),
-                        range,
-                        markup! { "This "{command}" has INTO but no RETURNING." },
-                    )
-                    .detail(
-                        None,
-                        "Without RETURNING it returns no rows, so PL/pgSQL fails when it runs it.",
-                    )
-                    .note("Add RETURNING with the values to store, or use GET DIAGNOSTICS for the number of rows."),
-                )
+                Some(Node::StmtReturnQuery(_)) => Self::return_query_without_rows(plpgsql, index),
+                Some(Node::StmtOpen(_)) => Self::cursor_without_rows(plpgsql, index, "OPEN"),
+                Some(Node::StmtFors(_) | Node::StmtForc(_) | Node::StmtDynfors(_)) => {
+                    Self::cursor_without_rows(plpgsql, index, "FOR loop")
+                }
+                _ => None,
             })
             .collect()
     }
@@ -134,7 +113,7 @@ impl NoIntoWithoutReturning {
     /// `DELETE` or `MERGE` without `RETURNING`.
     fn command_without_rows(root: &NodeEnum) -> Option<&'static str> {
         let (command, returning) = match root {
-            NodeEnum::SelectStmt(select) if select.into_clause.is_some() => {
+            NodeEnum::SelectStmt(select) if select.into_clause_of_query().is_some() => {
                 return Some("SELECT INTO");
             }
             NodeEnum::InsertStmt(stmt) => ("INSERT", &stmt.returning_clause),
@@ -146,33 +125,165 @@ impl NoIntoWithoutReturning {
         returning.is_none().then_some(command)
     }
 
-    /// The command of the statement that the statement at `index` of the function runs, if it
-    /// returns no rows, see [`Self::command_without_rows`], with where to report it: its query,
-    /// [`PlpgsqlFunctionContext::queries`], at the statement, or else its constant dynamic SQL,
-    /// [`PlpgsqlFunctionContext::dynamic_query`], in the string.
-    fn query_without_rows(
-        plpgsql: &PlpgsqlFunctionContext<'_>,
+    /// The command of a statement that a cursor or `RETURN QUERY` can't run: one of
+    /// [`Self::command_without_rows`], a transaction command or a `COPY`, which have no result
+    /// either ([`UtilityReturnsTuples`]).
+    ///
+    /// [`UtilityReturnsTuples`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/tcop/utility.c#L2044
+    fn command_without_tuples(root: &NodeEnum) -> Option<&'static str> {
+        match root {
+            NodeEnum::TransactionStmt(stmt) => stmt.command_tag(),
+            NodeEnum::CopyStmt(_) => Some("COPY"),
+            _ => Self::command_without_rows(root),
+        }
+    }
+
+    /// The SQL statement that the statement at `index` of the function runs,
+    /// [`PlpgsqlFunctionContext::queries`], with where to report it: the statement, or else the
+    /// single statement of its constant dynamic SQL, [`PlpgsqlFunctionContext::dynamic_query`],
+    /// in the string.
+    fn query<'p>(
+        plpgsql: &'p PlpgsqlFunctionContext<'_>,
         index: usize,
-    ) -> Option<(&'static str, Option<TextRange>)> {
+    ) -> Option<(&'p NodeEnum, Option<TextRange>)> {
         match plpgsql.queries().get(index).and_then(Option::as_ref) {
-            Some(root) => Some((
-                Self::command_without_rows(root)?,
-                plpgsql.statement_range(index),
-            )),
+            Some(root) => Some((root, plpgsql.statement_range(index))),
             None => {
                 let query = plpgsql.dynamic_query(index)?;
-                Some((Self::command_without_rows(&query.root)?, Some(query.range)))
+                Some((&query.root, Some(query.range)))
             }
         }
     }
 
-    /// The finding of a `RETURN QUERY` of a statement that returns no rows, or of a
-    /// `RETURN QUERY EXECUTE` of a string constant that is one.
+    /// The finding of the statement of an `INTO` that returns no rows. PL/pgSQL takes the `INTO`
+    /// of a `SELECT`.
+    fn into_without_rows(
+        plpgsql: &PlpgsqlFunctionContext<'_>,
+        index: usize,
+    ) -> Option<LinterDiagnostic> {
+        let (root, range) = Self::query(plpgsql, index)?;
+        match Self::command_without_rows(root)? {
+            "SELECT INTO" => None,
+            command => Some(Self::into_diagnostic(command, range)),
+        }
+    }
+
+    /// The finding of an `EXECUTE` of a constant string whose last statement, which sets its
+    /// result ([`_SPI_execute_plan`]), is a `SELECT INTO`, or returns no rows for its `INTO`
+    /// ([`exec_stmt_dynexecute`]).
+    ///
+    /// [`_SPI_execute_plan`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L2773
+    /// [`exec_stmt_dynexecute`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4505
+    fn execute_without_rows(
+        plpgsql: &PlpgsqlFunctionContext<'_>,
+        index: usize,
+        into: bool,
+    ) -> Option<LinterDiagnostic> {
+        let last = plpgsql.dynamic_queries().get(index)?.last()?;
+        match Self::command_without_rows(&last.root)? {
+            "SELECT INTO" => Some(
+                LinterDiagnostic::new(
+                    rule_category!(),
+                    Some(last.range),
+                    markup! { "EXECUTE can't run a SELECT INTO." },
+                )
+                .detail(
+                    None,
+                    "Postgres fails with \"EXECUTE of SELECT ... INTO is not implemented\" when it runs it.",
+                )
+                .note("Use EXECUTE ... INTO to store the row in variables, or CREATE TABLE ... AS to create a table."),
+            ),
+            command if into => Some(Self::into_diagnostic(command, Some(last.range))),
+            _ => None,
+        }
+    }
+
+    fn into_diagnostic(command: &str, range: Option<TextRange>) -> LinterDiagnostic {
+        LinterDiagnostic::new(
+            rule_category!(),
+            range,
+            markup! { "This "{command}" has INTO but no RETURNING." },
+        )
+        .detail(
+            None,
+            "Without RETURNING it returns no rows, so PL/pgSQL fails when it runs it.",
+        )
+        .note("Add RETURNING with the values to store, or use GET DIAGNOSTICS for the number of rows.")
+    }
+
+    /// The finding of an `OPEN` or a `FOR` loop, `cursor`, over a statement that a cursor can't
+    /// run, see [`Self::command_without_tuples`], or over constant dynamic SQL with several
+    /// statements ([`SPI_cursor_open_internal`]).
+    ///
+    /// [`SPI_cursor_open_internal`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L1594
+    fn cursor_without_rows(
+        plpgsql: &PlpgsqlFunctionContext<'_>,
+        index: usize,
+        cursor: &str,
+    ) -> Option<LinterDiagnostic> {
+        if let Some([first, .., last]) = plpgsql.dynamic_queries().get(index).map(Vec::as_slice) {
+            return Some(
+                LinterDiagnostic::new(
+                    rule_category!(),
+                    Some(first.range.cover(last.range)),
+                    markup! { "This "{cursor}" opens a cursor over several statements." },
+                )
+                .detail(
+                    None,
+                    "Postgres fails with \"cannot open multi-query plan as cursor\" when it runs it.",
+                )
+                .note("Open the cursor over a single query, and run the other statements on their own."),
+            );
+        }
+        let (root, range) = Self::query(plpgsql, index)?;
+        let command = Self::command_without_tuples(root)?;
+        let note = match command {
+            "INSERT" | "UPDATE" | "DELETE" | "MERGE" => {
+                "Add RETURNING with the values to loop over, or run the statement on its own."
+            }
+            _ => "Open the cursor over a query, and run the statement on its own.",
+        };
+        Some(
+            LinterDiagnostic::new(
+                rule_category!(),
+                range,
+                markup! { "This "{cursor}" opens a cursor over a statement that returns no rows." },
+            )
+            .detail(
+                None,
+                format!(
+                    "Postgres fails with \"cannot open {command} query as cursor\" when it runs it."
+                ),
+            )
+            .note(note),
+        )
+    }
+
+    /// The finding of a `RETURN QUERY` of a statement that returns no rows, see
+    /// [`Self::command_without_tuples`], or of a `RETURN QUERY EXECUTE` of a string constant with
+    /// one: Postgres needs rows from each of its statements ([`_SPI_execute_plan`]).
+    ///
+    /// [`_SPI_execute_plan`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L2552
     fn return_query_without_rows(
         plpgsql: &PlpgsqlFunctionContext<'_>,
         index: usize,
     ) -> Option<LinterDiagnostic> {
-        let (command, range) = Self::query_without_rows(plpgsql, index)?;
+        let (command, range) = match plpgsql.queries().get(index).and_then(Option::as_ref) {
+            Some(root) => (
+                Self::command_without_tuples(root)?,
+                plpgsql.statement_range(index),
+            ),
+            None => plpgsql
+                .dynamic_queries()
+                .get(index)?
+                .iter()
+                .find_map(|query| {
+                    Some((
+                        Self::command_without_tuples(&query.root)?,
+                        Some(query.range),
+                    ))
+                })?,
+        };
         Some(
             LinterDiagnostic::new(
                 rule_category!(),
@@ -185,5 +296,34 @@ impl NoIntoWithoutReturning {
             )
             .note("Return the rows of a query, and run the statement on its own."),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn spans(sql: &str) -> Vec<String> {
+        crate::spanned_texts("correctness", "noIntoWithoutReturning", sql)
+    }
+
+    /// A cursor over several statements is reported on all of them, a `SELECT INTO` and the
+    /// statement of an `INTO` on the last one.
+    #[test]
+    fn points_at_the_statements_in_the_string() {
+        assert_eq!(
+            spans(
+                "create function f() returns void language plpgsql as $$
+                declare c refcursor; r record;
+                begin
+                  open c for execute 'select 1; select 2';
+                  execute 'select 1; select 2 into t';
+                  execute 'select 1; insert into t values (1)' into r;
+                end $$"
+            ),
+            [
+                "select 1; select 2",
+                "select 2 into t",
+                "insert into t values (1)"
+            ]
+        );
     }
 }

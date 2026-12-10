@@ -211,7 +211,6 @@ plpgsql.sql:3571 noConstantExecute: 'values(10),(20)'
 plpgsql.sql:3574 noConstantExecute: 'select * from (values(10),(20)) f(a) where false'
 plpgsql.sql:3587 noIntoWithoutReturning: return query select 10 into no_such_table;
 plpgsql.sql:3596 noIntoWithoutReturning: select 10 into no_such_table
-plpgsql.sql:3596 noConstantExecute: 'select 10 into no_such_table'
 plpgsql.sql:3611 noUnreadVariables: v_var
 plpgsql.sql:3632 preferLowerVolatility: LANGUAGE
 plpgsql.sql:3656 preferLowerVolatility: LANGUAGE

@@ -16,7 +16,8 @@ as a plain statement, which is also checked and type-checked like the rest of th
 
 Keep `EXECUTE` where its SQL names a column or a table like a variable of the function,
 which a plain statement would read as the variable, or where the SQL must be planned again
-at each run.
+at each run. A `SELECT INTO` isn't reported: as a plain statement, it stores the row in
+variables instead of creating a table.
 
 ## Examples
 
