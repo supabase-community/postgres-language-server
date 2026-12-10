@@ -14,8 +14,7 @@ describe("Transport Layer", () => {
     let onData = null;
     const socket = {
       on(event, fn) {
-        expect(event).toBe("data");
-        onData = fn;
+        if (event === "data") onData = fn;
       },
       write: mock(),
       destroy: mock(),
@@ -53,8 +52,7 @@ describe("Transport Layer", () => {
     let onData = null;
     const socket = {
       on(event, fn) {
-        expect(event).toBe("data");
-        onData = fn;
+        if (event === "data") onData = fn;
       },
       write: mock(),
       destroy: mock(),
@@ -74,8 +72,7 @@ describe("Transport Layer", () => {
     let onData = null;
     const socket = {
       on(event, fn) {
-        expect(event).toBe("data");
-        onData = fn;
+        if (event === "data") onData = fn;
       },
       write: mock(),
       destroy: mock(),
@@ -95,8 +92,7 @@ describe("Transport Layer", () => {
     let onData = null;
     const socket = {
       on(event, fn) {
-        expect(event).toBe("data");
-        onData = fn;
+        if (event === "data") onData = fn;
       },
       write: mock(),
       destroy: mock(),
@@ -116,8 +112,7 @@ describe("Transport Layer", () => {
     let onData = null;
     const socket = {
       on(event, fn) {
-        expect(event).toBe("data");
-        onData = fn;
+        if (event === "data") onData = fn;
       },
       write: mock(),
       destroy: mock(),
@@ -137,8 +132,7 @@ describe("Transport Layer", () => {
     let onData = null;
     const socket = {
       on(event, fn) {
-        expect(event).toBe("data");
-        onData = fn;
+        if (event === "data") onData = fn;
       },
       write: mock(),
       destroy: mock(),
@@ -152,5 +146,25 @@ describe("Transport Layer", () => {
 
     transport.destroy();
     expect(socket.destroy).toHaveBeenCalledOnce();
+  });
+
+  it("should reject pending requests when the socket closes", async () => {
+    const listeners = {};
+    const socket = {
+      on(event, fn) {
+        listeners[event] = fn;
+      },
+      write: mock(),
+      destroy: mock(),
+    };
+
+    const transport = new Transport(socket);
+
+    const pending = transport.request("method", "params");
+    listeners.error(new Error("read ECONNRESET"));
+    listeners.close(true);
+
+    await expect(pending).rejects.toThrow("read ECONNRESET");
+    await expect(transport.request("method", "params")).rejects.toThrow("read ECONNRESET");
   });
 });
