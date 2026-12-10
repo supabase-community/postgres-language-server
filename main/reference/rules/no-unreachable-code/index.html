@@ -1396,11 +1396,12 @@
 <p>Statements that control can never reach in a PL/pgSQL function or <code>DO</code> block.</p>
 <p>Control leaves a list of statements at a <code>RETURN</code>, a <code>RAISE</code> of level <code>EXCEPTION</code>, an
 <code>EXIT</code> or <code>CONTINUE</code> without <code>WHEN</code>, an <code>IF</code> or <code>CASE</code> all of whose branches leave, and a
-<code>LOOP</code> that no <code>EXIT</code> ends. The statements after it never run, which is often a misplaced
-<code>RETURN</code> or a forgotten condition.</p>
+<code>LOOP</code> or <code>WHILE true</code> that no <code>EXIT</code> ends. The statements after it never run, which is
+often a misplaced <code>RETURN</code> or a forgotten condition.</p>
 <p>The rule reports the first statement of each piece of unreachable code, and only code that
 no path reaches, whatever the values of the conditions: a <code>WHILE</code> or <code>FOR</code> loop may run
-zero times, and an exception handler may run after any statement of its block.
+zero times unless its condition is <code>true</code> or its bounds are constants that make it run,
+and an exception handler may run after any statement of its block.
 The pragmas of plpgsql_check, like <code>PERFORM plpgsql_check_pragma('disable:check')</code>, are
 not reported.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
