@@ -27,11 +27,6 @@ pub trait LinterRule: RuleMeta + Sized {
     /// them.
     const READS_REFERENCES: CollectReferences = CollectReferences::None;
 
-    /// Whether the rule reports an error that Postgres also raises when it prepares the
-    /// statement, without a position. The database check doesn't report Postgres' error again
-    /// for a statement the rule reported, see [`crate::StatementAnalysis`].
-    const REPORTS_DATABASE_ERROR: bool = false;
-
     /// What the rule runs on: each statement, or each PL/pgSQL function.
     const SCOPE: RuleScope = RuleScope::Statement;
 

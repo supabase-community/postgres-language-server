@@ -62,7 +62,6 @@ pub(super) fn resolve_range_var(r: &mut Resolver, n: &RangeVar) -> Item {
     let mut item = resolve_target_relation(r, n);
     // A transition table hides the relation of the same name, with other columns.
     if is_unqualified && item.columns.is_some() && r.may_be_transition_table(None) {
-        r.depends_on_file();
         item.columns = None;
         item.types_known = false;
         item.source = None;
@@ -113,7 +112,6 @@ pub(super) fn lookup_relation(r: &mut Resolver, n: &RangeVar) -> ResolvedRelatio
     let name = QualifiedName::of_range_var(n);
     // Postgres only accepts the current database, which we don't know.
     if name.catalog.is_some() {
-        r.depends_on_file();
         return unknown;
     }
     let schema = name.schema;
@@ -128,7 +126,6 @@ pub(super) fn lookup_relation(r: &mut Resolver, n: &RangeVar) -> ResolvedRelatio
     record_relation(r, n, temporary);
     match relation {
         Lookup::Found(relation) => {
-            r.uses(relation.origin);
             let mut source = None;
             if r.collects_references() {
                 source = relation.columns.as_ref().map(|columns| {
@@ -167,10 +164,7 @@ pub(super) fn lookup_relation(r: &mut Resolver, n: &RangeVar) -> ResolvedRelatio
                 source,
             }
         }
-        Lookup::Missing if r.may_be_transition_table(schema) => {
-            r.depends_on_file();
-            unknown
-        }
+        Lookup::Missing if r.may_be_transition_table(schema) => unknown,
         Lookup::Missing => {
             r.report(
                 FindingKind::UnknownRelation {
@@ -181,9 +175,6 @@ pub(super) fn lookup_relation(r: &mut Resolver, n: &RangeVar) -> ResolvedRelatio
             );
             unknown
         }
-        Lookup::Unknown => {
-            r.depends_on_file();
-            unknown
-        }
+        Lookup::Unknown => unknown,
     }
 }

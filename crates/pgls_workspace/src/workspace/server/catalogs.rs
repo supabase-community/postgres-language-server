@@ -12,7 +12,7 @@ use super::{
 };
 #[cfg(feature = "db")]
 use crate::diagnostics::DatabaseConnectionError;
-use crate::workspace::SchemaCacheScope;
+use crate::workspace::SnapshotScope;
 
 /// How long the catalog of a connection may stay unused before it is dropped. A catalog of a
 /// large database takes megabytes (see the snapshot memory test), and one that nobody looks at
@@ -202,11 +202,11 @@ impl Catalogs {
 
     /// Drops the catalogs of `scope`. A load in flight finishes, but doesn't install what it
     /// loaded.
-    pub(super) fn invalidate(&mut self, scope: SchemaCacheScope) {
+    pub(super) fn invalidate(&mut self, scope: SnapshotScope) {
         // DB completions take precedence when a connection is available, so clearing the JSON
         // schema with the others keeps the behavior consistent. Without a database there are no
         // others to clear.
-        if scope == SchemaCacheScope::All || cfg!(not(feature = "db")) {
+        if scope == SnapshotScope::All || cfg!(not(feature = "db")) {
             self.json = None;
         }
         #[cfg(feature = "db")]
@@ -651,7 +651,7 @@ mod tests {
     use crate::{
         diagnostics::DatabaseConnectionError,
         settings::DatabaseSettings,
-        workspace::{ProjectKey, SchemaCacheScope, UpdateSettingsParams},
+        workspace::{ProjectKey, SnapshotScope, UpdateSettingsParams},
     };
 
     const START: Duration = Duration::ZERO;
@@ -936,7 +936,7 @@ mod tests {
         let changes = [
             Event::SchemaMayHaveChanged { key: key() },
             Event::InvalidateCatalog {
-                scope: SchemaCacheScope::Connections,
+                scope: SnapshotScope::Connections,
             },
         ];
         for change in changes {
