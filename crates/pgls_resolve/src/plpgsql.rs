@@ -13,11 +13,11 @@
 use std::sync::Arc;
 
 use pgls_catalog::typing::{Type, TypeId, normalize_type_name};
-use pgls_catalog::{Behavior, Catalog, TypeKind};
+use pgls_catalog::{Behavior, Catalog, TypeInfo, TypeKind};
 use pgls_query::protobuf::{
     CreateFunctionStmt, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlPromiseType, PLpgSqlResolveOption,
-    PLpgSqlStmt, PLpgSqlTrigtype, PLpgSqlTypeType, PLpgSqlVar, p_lpg_sql_datum::Node as Datum,
-    p_lpg_sql_stmt::Node as Stmt,
+    PLpgSqlStmt, PLpgSqlTrigtype, PLpgSqlTypeType, PLpgSqlVar, TypeName,
+    p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
 };
 use pgls_query::{CASE_VARIABLE_PREFIX, Identifier, NodeEnum, QualifiedName};
 use pgls_query_ext::{
@@ -91,6 +91,12 @@ pub struct PlpgsqlVariable {
     /// [`VariableLocation::name`]. `None` for the variables PL/pgSQL declares itself, and if the
     /// body wasn't located.
     pub declaration: Option<TextRange>,
+    /// The schema and name of the type that [`Self::declared_type`] names, which may be a
+    /// composite type: the type, like `users`, or the relation of `%ROWTYPE`, like `users` of
+    /// `users%rowtype`. Parsed once, where the variable is declared. `None` for the types
+    /// that are no composite type, like those of [`Self::type_name`] or `record`, and arrays
+    /// and `%TYPE`. See [`Self::row_type`].
+    row_type_name: Option<(Option<String>, String)>,
 }
 
 /// What declares a variable of a PL/pgSQL function.
@@ -143,6 +149,7 @@ impl PlpgsqlVariable {
             record: false,
             kind,
             declaration: None,
+            row_type_name: None,
         }
     }
 
@@ -155,6 +162,42 @@ impl PlpgsqlVariable {
             return None;
         }
         info.id.map(Type::Named)
+    }
+
+    /// The composite type of the variable, if the declaration names one that the catalog
+    /// knows: a composite type, like `v users`, or the row type of a relation, like
+    /// `v users%rowtype` ([`plpgsql_parse_wordrowtype`]). PL/pgSQL compiles both as a record of
+    /// that type. `None` for `record`, `NEW` and `OLD`, and any other type.
+    ///
+    /// Cost: a type lookup of [`Self::row_type_name`].
+    ///
+    /// [`plpgsql_parse_wordrowtype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1667
+    pub(crate) fn row_type(&self, catalog: &Catalog, search_path: &[String]) -> Option<TypeInfo> {
+        let (schema, name) = self.row_type_name.as_ref()?;
+        catalog
+            .type_(schema.as_deref(), name, search_path)
+            .found()
+            .filter(|info| info.kind == Some(TypeKind::Composite))
+    }
+
+    /// The schema and name of the type that the declared type names, see
+    /// [`Self::row_type_name`]. A relation shares its name with its row type.
+    ///
+    /// Cost: a parse of the declared type, unless its type is certain.
+    fn declared_row_type_name(&self) -> Option<(Option<String>, String)> {
+        let declared = self.declared_type.as_deref()?;
+        if self.type_name.is_some() || declared.eq_ignore_ascii_case("record") {
+            return None;
+        }
+        let declared = match declared.rsplit_once('%') {
+            Some((relation, suffix)) if suffix.trim().eq_ignore_ascii_case("rowtype") => {
+                relation.trim()
+            }
+            _ => declared,
+        };
+        let type_name = FunctionContext::parse_declared_type(declared)?;
+        let name = QualifiedName::of(&type_name.names)?;
+        Some((name.schema.map(str::to_owned), name.name.to_owned()))
     }
 }
 
@@ -226,6 +269,7 @@ impl PlpgsqlNames {
                         names: names.clone(),
                         block,
                         declared_before,
+                        trigger_row: None,
                     }),
                     volatility,
                 };
@@ -337,6 +381,9 @@ pub struct PlpgsqlScope {
     /// Only variables with a lower `dno` are declared before the expression: the default value
     /// of a variable only sees the variables declared before it in its block.
     declared_before: usize,
+    /// The row type of `NEW` and `OLD`, if the caller knows the table of the triggers that run
+    /// the function, see [`FunctionContext::with_trigger_row`].
+    trigger_row: Option<TypeId>,
 }
 
 /// What a name in a PL/pgSQL expression can mean besides a column.
@@ -365,6 +412,7 @@ impl PlpgsqlScope {
             }),
             block: 0,
             declared_before: 0,
+            trigger_row: None,
         }
     }
 
@@ -483,6 +531,23 @@ impl PlpgsqlScope {
     pub(crate) fn variable(&self, index: usize) -> Option<&PlpgsqlVariable> {
         self.names.variables.get(index)
     }
+
+    /// The composite type of the record variable at `index`, if it is certain: `NEW` and `OLD`
+    /// have the row type of the table of the triggers, if the caller knows it, the others the
+    /// type their declaration names, see [`PlpgsqlVariable::row_type`].
+    pub(crate) fn row_type(
+        &self,
+        index: usize,
+        catalog: &Catalog,
+        search_path: &[String],
+    ) -> Option<TypeInfo> {
+        let variable = self.variable(index)?;
+        // The only records that PL/pgSQL declares itself.
+        if variable.kind == PlpgsqlVariableKind::Special && variable.record {
+            return catalog.type_by_id(self.trigger_row.as_ref()?).found();
+        }
+        variable.row_type(catalog, search_path)
+    }
 }
 
 impl FunctionContext {
@@ -500,9 +565,10 @@ impl FunctionContext {
     /// `locations` are where the datums of `function` are declared in `stmt`'s text, by `dno`,
     /// see [`PlpgsqlBody::locate`]; empty if they weren't located.
     ///
-    /// Cost: one walk over the statements, and a pass over the split of the body for `ALIAS FOR`
-    /// and `#variable_conflict` ([`PlpgsqlSplit`]); the contexts share the names, so each costs a
-    /// copy of the parameters.
+    /// Cost: one walk over the statements, a pass over the split of the body for `ALIAS FOR`
+    /// and `#variable_conflict` ([`PlpgsqlSplit`]), and a parse of the declared type of each
+    /// variable whose type libpg_query doesn't know, see [`PlpgsqlVariable::row_type`]; the
+    /// contexts share the names, so each costs a copy of the parameters.
     ///
     /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L262
     pub fn plpgsql<'f>(
@@ -511,6 +577,19 @@ impl FunctionContext {
         locations: &[VariableLocation<'_>],
     ) -> Option<Vec<(&'f PLpgSqlExpr, FunctionContext)>> {
         PlpgsqlNames::of(stmt, body, locations).map(|scopes| scopes.expressions)
+    }
+
+    /// The context with `row` as the type of `NEW` and `OLD` of a trigger function: the row
+    /// type of the table of the triggers that run it, which only the statements of the file and
+    /// the database's triggers tell.
+    ///
+    /// Cost: a copy of the parameters.
+    pub fn with_trigger_row(&self, row: TypeId) -> Self {
+        let mut context = self.clone();
+        if let Some(scope) = &mut context.plpgsql {
+            scope.trigger_row = Some(row);
+        }
+        context
     }
 
     /// The statements and expressions of `body`, the PL/pgSQL body of `stmt`, where
@@ -618,29 +697,33 @@ impl FunctionContext {
         catalog: &Catalog,
         search_path: &[String],
     ) -> Option<(TypeId, Option<TypeKind>)> {
+        let type_name = Self::parse_declared_type(declared)?;
+        let id = normalize_type_name(catalog, &type_name, search_path).0?;
+        let kind = catalog.type_by_id(&id).found()?.kind;
+        Some((id, kind))
+    }
+
+    /// `declared`, the type of a variable as written, parsed. `None` for `%TYPE` and
+    /// `%ROWTYPE`, arrays, and text that isn't a type.
+    fn parse_declared_type(declared: &str) -> Option<TypeName> {
         if declared.contains(['%', '[']) {
             return None;
         }
         let root = pgls_query::parse(&format!("select null::{declared}"))
             .ok()?
             .into_root()?;
-        let NodeEnum::SelectStmt(select) = &root else {
+        let NodeEnum::SelectStmt(select) = root else {
             return None;
         };
-        let target = match select.target_list.first()?.node.as_ref()? {
-            NodeEnum::ResTarget(target) => target.val.as_deref()?.node.as_ref()?,
+        let target = match select.target_list.into_iter().next()?.node? {
+            NodeEnum::ResTarget(target) => target.val?.node?,
             _ => return None,
         };
         let NodeEnum::TypeCast(cast) = target else {
             return None;
         };
-        let type_name = cast.type_name.as_ref()?;
-        if !type_name.array_bounds.is_empty() {
-            return None;
-        }
-        let id = normalize_type_name(catalog, type_name, search_path).0?;
-        let kind = catalog.type_by_id(&id).found()?.kind;
-        Some((id, kind))
+        cast.type_name
+            .filter(|type_name| type_name.array_bounds.is_empty())
     }
 
     /// The PL/pgSQL function of `stmt`, whose body `body` doesn't compile, with the names in scope
@@ -667,6 +750,7 @@ impl FunctionContext {
             record: false,
             kind: PlpgsqlVariableKind::Special,
             declaration: None,
+            row_type_name: None,
         }];
         let mut scopes = vec![Block {
             parent: None,
@@ -694,6 +778,7 @@ impl FunctionContext {
                     record: false,
                     kind,
                     declaration: None,
+                    row_type_name: None,
                 });
             }
             scopes.push(Block {
@@ -719,6 +804,7 @@ impl FunctionContext {
                 names: Arc::new(names),
                 block,
                 declared_before: usize::MAX,
+                trigger_row: None,
             }),
             volatility,
         })
@@ -794,6 +880,7 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
                     record: true,
                     kind: PlpgsqlVariableKind::Variable,
                     declaration: None,
+                    row_type_name: None,
                 }),
                 // Rows are the targets of `INTO` lists, of `OUT` parameters and the arguments
                 // of cursors, never in scope by name. Fields are reached through their record.
@@ -803,6 +890,7 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
                 if let Some(location) = locations.get(dno) {
                     variable.declaration = location.name;
                     variable.declared_type.clone_from(&location.declared_type);
+                    variable.row_type_name = variable.declared_row_type_name();
                 }
                 variables.push(variable);
                 variables.len() - 1
