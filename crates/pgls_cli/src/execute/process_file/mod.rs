@@ -1,11 +1,13 @@
 mod check;
 mod format;
+mod migrate;
 pub(crate) mod workspace_file;
 
 use crate::execute::config::ExecutionMode;
 use crate::execute::walk::TraversalOptions;
 use check::check_file;
 use format::format_file;
+use migrate::migrate_file;
 use pgls_diagnostics::Error;
 use pgls_fs::PgLSPath;
 
@@ -68,6 +70,7 @@ pub(crate) fn process_file(ctx: &TraversalOptions, pgls_path: &PgLSPath) -> File
         match ctx.config.mode {
             ExecutionMode::Check { .. } => check_file(ctx, pgls_path.as_path()),
             ExecutionMode::Format { .. } => format_file(ctx, pgls_path.as_path()),
+            ExecutionMode::Migrate { .. } => migrate_file(ctx, pgls_path.as_path()),
         }
     })
 }

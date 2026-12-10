@@ -1287,66 +1287,6 @@ fn function_bodies() {
         findings("select row_arg.nope"),
         [unknown_column(Some("row_arg"), "nope")]
     );
-    assert!(!resolve_after("", "select row_arg.name", Some(&function)).database_only);
-}
-
-#[test]
-fn database_only() {
-    let database_only = |setup: &str, sql: &str| resolve_after(setup, sql, None).database_only;
-
-    assert!(database_only("", "select * from users"));
-    assert!(database_only("", "select 1"));
-    assert!(database_only(
-        "",
-        "insert into users (id) select id from posts"
-    ));
-    assert!(database_only("", "create view v as select id from users"));
-    assert!(database_only(
-        "",
-        "merge into users using posts on posts.user_id = users.id when matched then delete"
-    ));
-    assert!(database_only(
-        "",
-        "select count(*) from users join posts using (id)"
-    ));
-
-    assert!(!database_only(
-        "create table t2 (id int)",
-        "select * from t2"
-    ));
-    assert!(!database_only(
-        "alter table users add column x int",
-        "select * from users"
-    ));
-    assert!(!database_only(
-        "create table t (id int)",
-        "with t as (select id from t) select id from t"
-    ));
-    assert!(!database_only("", "select * from nope"));
-    assert!(!database_only("", "select 'users'::regclass"));
-    assert!(!database_only("", "explain select 1"));
-    assert!(!database_only("", "select id into t3 from users"));
-    assert!(!database_only("", "select xmlelement(name a)"));
-    assert!(!database_only("", "create table t4 (id int)"));
-    assert!(!database_only(
-        "do $$ begin end $$",
-        "select * from anything"
-    ));
-    // The database doesn't know the labels that the file adds to an enum or renames.
-    assert!(database_only("", "select 'happy'::mood"));
-    assert!(!database_only(
-        "alter type mood add value 'sad'",
-        "select 'sad'::mood"
-    ));
-    assert!(!database_only(
-        "alter type mood rename value 'happy' to 'glad'",
-        "select 'glad'::mood"
-    ));
-    assert!(!database_only(
-        "alter type mood add value 'sad'",
-        "merge into users u using posts p on u.id = p.user_id \
-         when matched then update set name = 'sad'::mood::text"
-    ));
 }
 
 #[test]

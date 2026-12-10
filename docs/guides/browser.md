@@ -148,4 +148,4 @@ await languageClient.sendNotification("pgls/setSchema", { schema });
 client.notification("pgls/setSchema", { schema });
 ```
 
-The `pgls/clearSchema` notification removes the schema again. The TypeScript type of the schema is exported as `SchemaCache` from `@postgres-language-server/wasm`.
+The `pgls/clearSchema` notification removes the schema again. The TypeScript type of the schema is exported as `Snapshot` from `@postgres-language-server/wasm`.

@@ -67,6 +67,7 @@ nav:
       - Database Linter Rules: reference/database_rules.md
       - Environment Variables: reference/env_variables.md
       - Editor Integration API: reference/editor_integration.md
+      - Upgrading to 1.0: guides/upgrading_to_1_0.md
       - Upgrading to 0.27: guides/upgrading_to_0_27.md
 
 plugins:
@@ -114,6 +115,7 @@ plugins:
           - reference/database_rules.md: All database lint rules
           - reference/env_variables.md
           - reference/editor_integration.md
+          - guides/upgrading_to_1_0.md: Run `migrate`, and every name 1.0 removed with its replacement
           - guides/upgrading_to_0_27.md
         # One page per rule. llmstxt.org marks this section as skippable.
         Optional:
