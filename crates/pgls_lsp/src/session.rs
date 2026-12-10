@@ -54,9 +54,6 @@ pub struct DebounceDurations {
     /// If another change arrives within the window the previous task is cancelled
     /// and the timer resets, so only one analysis run fires per burst.
     pub diagnostics: Duration,
-    /// Debounce delay for the checks against the database after `textDocument/didSave`, so that
-    /// a burst of saves, e.g. by an editor that saves automatically, runs them once.
-    pub database_checks: Duration,
     /// How long the server waits after a configuration file changed before it reloads the
     /// configuration, so that a burst of changes causes one reload.
     pub configuration_reload: Duration,
@@ -66,7 +63,6 @@ impl Default for DebounceDurations {
     fn default() -> Self {
         Self {
             diagnostics: Duration::from_millis(300),
-            database_checks: Duration::from_millis(500),
             configuration_reload: Duration::from_millis(200),
         }
     }

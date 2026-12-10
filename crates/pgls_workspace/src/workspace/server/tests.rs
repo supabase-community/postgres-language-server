@@ -16,7 +16,6 @@ use pgls_configuration::{
     splinter::PartialSplinterConfiguration,
 };
 
-use pgls_catalog::Snapshot;
 use pgls_configuration::ConfigurationPathHint;
 use pgls_diagnostics::{Diagnostic, Severity};
 use pgls_fs::{ConfigName, FileSystem, FindFiles, MemoryFileSystem, PgLSPath};
@@ -37,7 +36,7 @@ use crate::{
         EXECUTE_STATEMENT_MAX_VALUE_SIZE, ExecuteStatementError, ExecuteStatementParams,
         ExecuteStatementResult, FixFileMode, FixFileParams, RangeEdit, RefactorKind,
     },
-    features::diagnostics::{DatabaseChecks, PullDatabaseDiagnosticsParams},
+    features::diagnostics::PullDatabaseDiagnosticsParams,
     features::format::PullFileFormattingParams,
     features::goto_definition::GoToDefinitionParams,
     features::inlay_hints::{InlayHint, InlayHintKind, PullInlayHintsParams},
@@ -50,10 +49,8 @@ use crate::{
         RegisterProjectFolderParams, StatementId, UnregisterProjectFolderParams,
         UpdateNestedSettingsParams, UpdateSettingsParams,
         server::{
-            BackoffDurations, Clock, WorkspaceServer,
-            catalogs::CatalogStatus,
+            BackoffDurations, Clock, WorkspaceServer, catalogs::CatalogStatus,
             connection_key::ConnectionKey,
-            state::{Effect, Event},
         },
     },
 };
@@ -106,7 +103,6 @@ fn pulled_diagnostics_are_for_the_version_of_the_document() {
                 max_diagnostics: 100,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Run,
             })
             .expect("Unable to pull diagnostics")
     };
@@ -208,7 +204,6 @@ async fn test_diagnostics(test_db: PgPool) {
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics;
@@ -255,7 +250,6 @@ fn test_suppresses_multiline_alter_table_drop_column() {
             max_diagnostics: 100,
             only: vec!["banDropColumn".parse().unwrap()],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics;
@@ -293,7 +287,6 @@ fn a_panic_while_the_workspace_is_locked_does_not_break_it() {
             max_diagnostics: 100,
             only: vec!["banDropColumn".parse().unwrap()],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics;
@@ -338,7 +331,6 @@ fn migration_diagnostics(
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics;
@@ -458,7 +450,6 @@ fn marker_diagnostics(
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics
@@ -605,7 +596,6 @@ ALTER TABLE users DROP COLUMN deprecated_field;"#;
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics;
@@ -707,7 +697,6 @@ end $$;
             max_diagnostics: 100,
             only: vec!["noUnreachableCode".parse().unwrap()],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics;
@@ -792,7 +781,6 @@ fn test_unreachable_database_diagnostics_keep_static_results_and_back_off() {
                 max_diagnostics: 100,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Run,
             })
             .expect("Unable to pull diagnostics")
             .diagnostics;
@@ -903,7 +891,6 @@ fn a_pull_says_that_it_ran_without_the_database() {
                 max_diagnostics: 100,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Run,
             })
             .expect("Unable to pull diagnostics")
     };
@@ -920,85 +907,6 @@ fn a_pull_says_that_it_ran_without_the_database() {
         ..Default::default()
     });
     assert!(!disabled.without_database);
-}
-
-/// A connection that fails while the database checks run, after its catalog loaded, is backed
-/// off like one that fails while the catalog loads.
-#[test]
-fn connection_failures_of_the_database_checks_start_the_backoff() {
-    // A port that refuses connections.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut conf = PartialConfiguration::init();
-    conf.merge_with(PartialConfiguration {
-        db: Some(PartialDatabaseConfiguration {
-            connection_string: Some(format!(
-                "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
-            )),
-            conn_timeout_secs: Some(1),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    let (workspace, project_key) =
-        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
-    let db = workspace
-        .settings()
-        .get_settings(project_key)
-        .unwrap()
-        .db
-        .clone();
-    let key = ConnectionKey::from(&db);
-    {
-        // The catalog is loaded, so only the checks connect.
-        let mut state = workspace.state.lock();
-        let mut effects = Vec::new();
-        let connect = Event::Connect {
-            key: key.clone(),
-            fingerprint: ConnectionKey::fingerprint(&db),
-            catalog: true,
-        };
-        state.step(Duration::ZERO, connect, &mut effects);
-        let [Effect::LoadCatalog { load, .. }] = effects[..] else {
-            panic!("{effects:?}");
-        };
-        let loaded = Event::CatalogLoaded {
-            key: key.clone(),
-            load,
-            result: Ok(Arc::new(Snapshot::default())),
-        };
-        state.step(Duration::ZERO, loaded, &mut Vec::new());
-    }
-
-    let path = PgLSPath::new("test.sql");
-    workspace
-        .open_file(OpenFileParams {
-            project_key,
-            path: path.clone(),
-            content: "select 1;".into(),
-            version: 1,
-        })
-        .expect("Unable to open test file");
-    workspace
-        .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
-            project_key,
-            path,
-            categories: RuleCategories::all(),
-            max_diagnostics: 100,
-            only: vec![],
-            skip: vec![],
-            database_checks: DatabaseChecks::Run,
-        })
-        .expect("Unable to pull diagnostics");
-
-    let status = workspace.state.lock().catalog(&key, workspace.now());
-    assert!(
-        matches!(status, CatalogStatus::Unavailable(_)),
-        "{status:?}"
-    );
 }
 
 #[pgls_test_utils::db_test]
@@ -1043,7 +951,6 @@ async fn test_syntax_error(test_db: PgPool) {
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics;
@@ -1084,7 +991,6 @@ async fn named_parameter_normalization_preserves_syntax_diagnostic_offsets() {
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics;
@@ -1148,7 +1054,6 @@ ordinality;
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics;
@@ -1240,7 +1145,6 @@ async fn format_restores_psql_string_variables_and_defined_tests() {
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics;
@@ -1393,7 +1297,6 @@ async fn correctly_ignores_files() {
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         });
 
     assert!(
@@ -1443,7 +1346,6 @@ fn pull_diagnostics_of(
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics
@@ -1636,7 +1538,6 @@ async fn test_plpgsql_assign_composite_types(test_db: PgPool) {
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics;
@@ -1697,349 +1598,11 @@ select * from users where id = :'four';"#;
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics;
 
     assert_eq!(diagnostics.len(), 0, "Expected no diagnostic");
-}
-
-/// A pull with `DatabaseChecks::Reuse` doesn't query the database. It reports what the last run
-/// found for the statements whose text is unchanged, where they are now, and nothing for an
-/// edited statement until the next run.
-#[pgls_test_utils::db_test]
-async fn test_database_checks_reuse_the_results_of_unchanged_statements(test_db: PgPool) {
-    test_db
-        .execute("create table public.reused_items (id int primary key);")
-        .await
-        .expect("setup sql failed");
-    let mut conf = PartialConfiguration::init();
-    conf.merge_with(PartialConfiguration {
-        db: Some(PartialDatabaseConfiguration {
-            database: Some(
-                test_db
-                    .connect_options()
-                    .get_database()
-                    .unwrap()
-                    .to_string(),
-            ),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    let (workspace, project_key) =
-        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
-    let path = PgLSPath::new("test.sql");
-    // Only EXPLAIN finds that the value isn't an integer: the static typecheck doesn't.
-    let query = |value: &str| format!("select id from public.reused_items where id = '{value}';\n");
-    // The text of each database typecheck diagnostic of `content`, the open content of `path`.
-    let findings = |content: &str, database_checks| {
-        workspace
-            .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
-                project_key,
-                path: path.clone(),
-                categories: RuleCategories::all(),
-                max_diagnostics: 100,
-                only: vec![],
-                skip: vec![],
-                database_checks,
-            })
-            .expect("Unable to pull diagnostics")
-            .diagnostics
-            .iter()
-            .filter(|d| d.category().is_some_and(|c| c.name() == "typecheck"))
-            .map(|d| {
-                let span = d.location().span.expect("a span");
-                (
-                    content[std::ops::Range::<usize>::from(span)].to_string(),
-                    d.description_text().to_string(),
-                )
-            })
-            .collect::<Vec<_>>()
-    };
-    let change = |content: &str, version| {
-        workspace
-            .change_file(crate::workspace::ChangeFileParams {
-                project_key,
-                path: path.clone(),
-                version,
-                content: content.to_string(),
-            })
-            .expect("Unable to change the file");
-    };
-
-    let content = query("missing_one");
-    workspace
-        .open_file(OpenFileParams {
-            project_key,
-            path: path.clone(),
-            content: content.clone(),
-            version: 1,
-        })
-        .expect("Unable to open test file");
-    let found = findings(&content, DatabaseChecks::Run);
-    assert_eq!(found.len(), 1, "{found:?}");
-    assert!(found[0].1.contains("missing_one"), "{found:?}");
-
-    // A statement before it moves the result.
-    let content = format!("select 1;\n{}", query("missing_one"));
-    change(&content, 2);
-    assert_eq!(findings(&content, DatabaseChecks::Reuse), found);
-
-    // The edited statement has no result until the next run.
-    let content = format!("select 1;\n{}", query("missing_two"));
-    change(&content, 3);
-    assert_eq!(findings(&content, DatabaseChecks::Reuse), Vec::new());
-    let found = findings(&content, DatabaseChecks::Run);
-    assert_eq!(found.len(), 1, "{found:?}");
-    assert!(found[0].1.contains("missing_two"), "{found:?}");
-
-    // Once the value is valid in the database, a pull that reuses the results doesn't query the
-    // database and still reports it. A run finds nothing, and so does a reuse after it.
-    test_db
-        .execute("alter table public.reused_items alter column id type text;")
-        .await
-        .expect("Unable to alter the table");
-    assert_eq!(findings(&content, DatabaseChecks::Reuse), found);
-    assert_eq!(findings(&content, DatabaseChecks::Run), Vec::new());
-    assert_eq!(findings(&content, DatabaseChecks::Reuse), Vec::new());
-}
-
-/// A database-check suppression of a statement that changed since the last run of the checks
-/// isn't reported as unused while the statement has no result: whether it's used is only known
-/// at the next run. A lint suppression is still reported.
-#[pgls_test_utils::db_test]
-async fn test_reuse_defers_unused_database_suppressions(test_db: PgPool) {
-    test_db
-        .execute("create table public.review_items (id int primary key);")
-        .await
-        .expect("setup sql failed");
-    let mut conf = PartialConfiguration::init();
-    conf.merge_with(PartialConfiguration {
-        db: Some(PartialDatabaseConfiguration {
-            database: Some(
-                test_db
-                    .connect_options()
-                    .get_database()
-                    .unwrap()
-                    .to_string(),
-            ),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    let (workspace, project_key) =
-        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
-    let path = PgLSPath::new("test.sql");
-    let content = |value: &str, number: u32| {
-        format!(
-            "-- pgls-ignore typecheck: known invalid value\nselect id from public.review_items where id = '{value}';\n-- pgls-ignore banDropColumn\nselect {number};\n"
-        )
-    };
-    // The suppressions that are reported as unused, by the rule they name, and the other
-    // diagnostics.
-    let pull = |content: &str, database_checks| {
-        let diagnostics = workspace
-            .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
-                project_key,
-                path: path.clone(),
-                categories: RuleCategories::all(),
-                max_diagnostics: 100,
-                only: vec![],
-                skip: vec![],
-                database_checks,
-            })
-            .expect("Unable to pull diagnostics")
-            .diagnostics;
-        diagnostics
-            .iter()
-            .map(|d| {
-                let span = d.location().span.expect("a span");
-                let text = &content[std::ops::Range::<usize>::from(span)];
-                if d.description_text() == "This suppression has no effect." {
-                    let rule = text
-                        .split_whitespace()
-                        .skip_while(|word| *word != "pgls-ignore")
-                        .nth(1)
-                        .unwrap_or(text);
-                    format!("unused {}", rule.trim_end_matches(':'))
-                } else {
-                    format!("{d:?}")
-                }
-            })
-            .collect::<Vec<_>>()
-    };
-
-    let first = content("bad_value", 1);
-    workspace
-        .open_file(OpenFileParams {
-            project_key,
-            path: path.clone(),
-            content: first.clone(),
-            version: 1,
-        })
-        .expect("Unable to open test file");
-    assert_eq!(pull(&first, DatabaseChecks::Run), ["unused banDropColumn"]);
-
-    // Both statements changed. The database checks haven't seen the first one yet.
-    let second = content("other_bad_value", 2);
-    workspace
-        .change_file(crate::workspace::ChangeFileParams {
-            project_key,
-            path: path.clone(),
-            version: 2,
-            content: second.clone(),
-        })
-        .expect("Unable to change the file");
-    assert_eq!(
-        pull(&second, DatabaseChecks::Reuse),
-        ["unused banDropColumn"]
-    );
-    assert_eq!(pull(&second, DatabaseChecks::Run), ["unused banDropColumn"]);
-}
-
-/// With `lintDown: false`, the Down section isn't checked against the database. The same
-/// invalid statement in the Up section is still reported, also when the Down section repeats it.
-#[pgls_test_utils::db_test]
-async fn test_database_checks_report_up_when_down_repeats_the_statement(test_db: PgPool) {
-    test_db
-        .execute("create table public.migrated_items (id int primary key);")
-        .await
-        .expect("setup sql failed");
-    let mut conf = PartialConfiguration::init();
-    conf.merge_with(PartialConfiguration {
-        db: Some(PartialDatabaseConfiguration {
-            database: Some(
-                test_db
-                    .connect_options()
-                    .get_database()
-                    .unwrap()
-                    .to_string(),
-            ),
-            ..Default::default()
-        }),
-        migrations: Some(PartialMigrationsConfiguration {
-            tool: Some(MigrationTool::Goose),
-            lint_down: Some(false),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    let (workspace, project_key) =
-        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
-    let path = PgLSPath::new("20250301120000_migration.sql");
-    // Only EXPLAIN finds that the value isn't an integer: the static typecheck doesn't.
-    let query = "select id from public.migrated_items where id = 'missing_one';\n";
-    let content = format!("-- +goose Up\n{query}\n-- +goose Down\n{query}");
-    workspace
-        .open_file(OpenFileParams {
-            project_key,
-            path: path.clone(),
-            content: content.clone(),
-            version: 1,
-        })
-        .expect("Unable to open test file");
-
-    for database_checks in [DatabaseChecks::Run, DatabaseChecks::Reuse] {
-        let spans: Vec<_> = workspace
-            .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
-                project_key,
-                path: path.clone(),
-                categories: RuleCategories::all(),
-                max_diagnostics: 100,
-                only: vec![],
-                skip: vec![],
-                database_checks,
-            })
-            .expect("Unable to pull diagnostics")
-            .diagnostics
-            .iter()
-            .filter(|d| d.category().is_some_and(|c| c.name() == "typecheck"))
-            .map(|d| d.location().span.expect("a span"))
-            .collect();
-        assert_eq!(spans.len(), 1, "{database_checks:?}: {spans:?}");
-        // In the Up section.
-        assert!(
-            usize::from(spans[0].end()) < content.find("-- +goose Down").unwrap(),
-            "{database_checks:?}: {spans:?}"
-        );
-    }
-}
-
-/// A statement that an edit moved into a Down section without `lintDown` isn't reported from the
-/// last run, as in a run.
-#[pgls_test_utils::db_test]
-async fn test_reuse_applies_the_current_migration_sections(test_db: PgPool) {
-    test_db
-        .execute("create table public.moved_items (id int primary key);")
-        .await
-        .expect("setup sql failed");
-    let mut conf = PartialConfiguration::init();
-    conf.merge_with(PartialConfiguration {
-        db: Some(PartialDatabaseConfiguration {
-            database: Some(
-                test_db
-                    .connect_options()
-                    .get_database()
-                    .unwrap()
-                    .to_string(),
-            ),
-            ..Default::default()
-        }),
-        migrations: Some(PartialMigrationsConfiguration {
-            tool: Some(MigrationTool::Goose),
-            lint_down: Some(false),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    let (workspace, project_key) =
-        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
-    let path = PgLSPath::new("20250301120000_migration.sql");
-    // Only EXPLAIN finds that the value isn't an integer: the static typecheck doesn't.
-    let query = "select id from public.moved_items where id = 'missing_one';\n";
-    let categories = |database_checks| {
-        let mut categories: Vec<String> = workspace
-            .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
-                project_key,
-                path: path.clone(),
-                categories: RuleCategories::all(),
-                max_diagnostics: 100,
-                only: vec![],
-                skip: vec![],
-                database_checks,
-            })
-            .expect("Unable to pull diagnostics")
-            .diagnostics
-            .iter()
-            .filter_map(|d| d.category().map(|c| c.name().to_string()))
-            .collect();
-        categories.sort();
-        categories
-    };
-
-    workspace
-        .open_file(OpenFileParams {
-            project_key,
-            path: path.clone(),
-            content: format!("-- +goose Up\nselect 1;\n{query}"),
-            version: 1,
-        })
-        .expect("Unable to open test file");
-    assert_eq!(categories(DatabaseChecks::Run), ["typecheck"]);
-
-    workspace
-        .change_file(crate::workspace::ChangeFileParams {
-            project_key,
-            path: path.clone(),
-            version: 2,
-            content: format!("-- +goose Up\nselect 1;\n-- +goose Down\n{query}"),
-        })
-        .expect("Unable to change the file");
-    let reused = categories(DatabaseChecks::Reuse);
-    assert_eq!(reused, categories(DatabaseChecks::Run));
-    assert_eq!(reused, Vec::<String>::new());
 }
 
 #[pgls_test_utils::db_test]
@@ -2091,7 +1654,6 @@ async fn test_disable_typecheck(test_db: PgPool) {
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics;
@@ -2125,7 +1687,6 @@ async fn test_disable_typecheck(test_db: PgPool) {
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics;
@@ -2178,7 +1739,6 @@ async fn test_create_as_typecheck_diagnostic_offsets(test_db: PgPool) {
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics;
@@ -2263,7 +1823,6 @@ SELECT missing_column FROM named_parameter_typecheck_users;
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics;
@@ -2330,7 +1889,6 @@ fn typecheck_diagnostics(
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics
@@ -2522,7 +2080,6 @@ FOR NO KEY UPDATE;
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics;
@@ -3012,7 +2569,6 @@ async fn test_cstyle_comments(test_db: PgPool) {
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics;
@@ -3075,7 +2631,6 @@ async fn test_search_path_configuration(test_db: PgPool) {
                 max_diagnostics: 100,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Run,
             })
             .expect("Unable to pull diagnostics")
             .diagnostics;
@@ -3124,7 +2679,6 @@ async fn test_search_path_configuration(test_db: PgPool) {
                 max_diagnostics: 100,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Run,
             })
             .expect("Unable to pull diagnostics")
             .diagnostics;
@@ -3706,13 +3260,12 @@ async fn completions_see_the_ddl_before_the_statement(test_db: PgPool) {
     assert_eq!(cte_columns, ["session_token"]);
 }
 
-/// Whether the diagnostic comes from a rule of the `typecheck` group or from the database.
+/// Whether the diagnostic comes from a rule of the `typecheck` group.
 fn is_typecheck(diagnostic: &pgls_diagnostics::serde::Diagnostic) -> bool {
     diagnostic.category().is_some_and(|category| {
-        category.name() == "typecheck"
-            || category.name().strip_prefix("lint/").is_some_and(|rule| {
-                pgls_analyser::METADATA.group_of(rule) == Some(pgls_analyser::TYPECHECK_GROUP)
-            })
+        category.name().strip_prefix("lint/").is_some_and(|rule| {
+            pgls_analyser::METADATA.group_of(rule) == Some(pgls_analyser::TYPECHECK_GROUP)
+        })
     })
 }
 
@@ -4419,7 +3972,6 @@ async fn executed_ddl_refreshes_the_snapshot(test_db: PgPool) {
                 max_diagnostics: 100,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Run,
             })
             .expect("Unable to pull diagnostics")
             .diagnostics
@@ -4617,7 +4169,6 @@ fn document_caches_stay_within_the_budget() {
                 max_diagnostics: 100,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Run,
             })
             .expect("Unable to pull diagnostics")
             .diagnostics
@@ -4679,7 +4230,6 @@ fn executing_a_statement_charges_the_document_caches() {
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics");
     assert_eq!(
@@ -4758,7 +4308,6 @@ fn code_actions_reuse_the_analysis() {
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics");
     let analysis = cached().expect("the analysis of the diagnostics");
@@ -4884,7 +4433,6 @@ fn test_fix_file_keeps_the_caches_of_the_open_document() {
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics");
     let before = workspace.document_cache_stats(&path).unwrap();
@@ -6168,7 +5716,6 @@ fn suppress(content: &str, cursor: usize, rule: &str) -> (RangeEdit, usize) {
             max_diagnostics: 100,
             only: vec![rule.parse().unwrap()],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics
@@ -6398,7 +5945,6 @@ impl TestProject {
                 max_diagnostics: 100,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Run,
             })
             .expect("Unable to pull diagnostics")
             .diagnostics
@@ -7244,34 +6790,6 @@ async fn the_connection_of_a_removed_configuration_is_dropped(test_db: PgPool) {
     }
 }
 
-#[test]
-fn database_spans_must_fit_the_statement() {
-    use super::database_span;
-
-    let at = |offset: u32| TextSize::from(offset);
-    let statement = "select 'é' from t";
-    let range = TextRange::new(at(100), at(100) + TextSize::of(statement));
-    // `'é'` is at 7..11.
-    assert_eq!(
-        database_span(Some(TextRange::new(at(7), at(11))), statement, range),
-        TextRange::new(at(107), at(111))
-    );
-    assert_eq!(database_span(None, statement, range), range);
-    // Inside `é`, also empty, or after the end of the statement.
-    assert_eq!(
-        database_span(Some(TextRange::new(at(9), at(11))), statement, range),
-        range
-    );
-    assert_eq!(
-        database_span(Some(TextRange::new(at(9), at(9))), statement, range),
-        range
-    );
-    assert_eq!(
-        database_span(Some(TextRange::new(at(15), at(40))), statement, range),
-        range
-    );
-}
-
 #[pgls_test_utils::db_test]
 async fn test_inlay_hints_parameter_names_setting(test_db: PgPool) {
     let path = PgLSPath::new("test.sql");
@@ -7445,7 +6963,6 @@ async fn test_sql_function_bodies(test_db: PgPool) {
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .expect("Unable to pull diagnostics")
         .diagnostics;
@@ -7525,7 +7042,6 @@ fn test_goose_envsub_follows_settings_changes() {
                 max_diagnostics: 100,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Run,
             })
             .expect("Unable to pull diagnostics")
             .diagnostics
@@ -7710,11 +7226,7 @@ fn named_parameter_in_a_join_condition_is_a_value() {
 }
 
 #[test]
-fn test_goose_envsub_expansion_in_a_string_is_not_typechecked() {
-    // goose runs `select '5'::int;` with `N=5`, so only the second statement is an error.
-    let categories = goose_envsub_diagnostics("select '${N}'::int;\nselect 'abc'::int;");
-    assert_eq!(categories, ["typecheck"]);
-
+fn test_goose_envsub_expansion_in_a_default_keeps_the_table() {
     // The table is still created for the statements after it.
     let categories = goose_envsub_diagnostics(
         "create table events (id int default '${ID}');\nselect missing from events;",
@@ -7771,7 +7283,6 @@ impl TemplateFile {
                 max_diagnostics: 100,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Run,
             })
             .expect("Unable to pull diagnostics")
             .diagnostics
@@ -7829,8 +7340,7 @@ fn go_printf_templates_are_analysed_around_their_directives() {
         "queries.sql",
         content,
     );
-    // The statements with a value placeholder are still checked against the catalog and
-    // typechecked.
+    // The statements with a value placeholder are still checked against the catalog.
     assert_eq!(
         file.diagnostics(),
         [
@@ -7840,7 +7350,6 @@ fn go_printf_templates_are_analysed_around_their_directives() {
             ),
             ("lint/unknownColumn".to_string(), "missing".to_string()),
             ("syntax".to_string(), "select %d frm t;".to_string()),
-            ("typecheck".to_string(), "'abc'".to_string()),
         ]
     );
     // Without the setting, the directives are syntax errors.
@@ -7997,7 +7506,6 @@ fn ambiguous_template_placeholders_are_reported_on_the_directive() {
             max_diagnostics: 100,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .unwrap()
         .diagnostics[0]
@@ -8006,47 +7514,6 @@ fn ambiguous_template_placeholders_are_reported_on_the_directive() {
     assert_eq!(
         message,
         "A template placeholder directly after `a` can't be read: write `AS` before an alias; a placeholder can stand for a name or a value, not a SQL clause."
-    );
-}
-
-#[test]
-fn distinct_template_arguments_are_distinct_parameters() {
-    let check = |configuration: &str, sql: &str| {
-        TemplateFile::open(configuration, "queries.sql", sql).categories()
-    };
-    let go = r#"{ "templating": { "syntax": "go-printf" } }"#;
-    // As one parameter, `lower` would make it text, and `abs` of text doesn't exist.
-    assert_eq!(check("{}", "select lower($x), abs($x);"), ["typecheck"]);
-    // Two `%v` or `{}` take two arguments.
-    assert_eq!(
-        check(go, "select lower(%v), abs(%v);"),
-        Vec::<String>::new()
-    );
-    assert_eq!(
-        check(
-            r#"{ "templating": { "syntax": "rust-fmt" } }"#,
-            "select lower({}), abs({});"
-        ),
-        Vec::<String>::new()
-    );
-    // The same argument twice is one parameter.
-    assert_eq!(check(go, "select lower(%[1]v), abs(%[1]v);"), ["typecheck"]);
-    assert_eq!(
-        check(
-            r#"{ "templating": { "syntax": "rust-fmt" } }"#,
-            "select lower({name}), abs({name});"
-        ),
-        ["typecheck"]
-    );
-    // The first and the 54th argument get the same placeholder, so the statement isn't
-    // typechecked. With `%v`, the conversion already reads a tenth parameter, `$10`, as a name,
-    // since it doesn't fit, but `%-5v` has room for it.
-    assert_eq!(
-        check(
-            go,
-            &format!("select lower(%-5v),{} abs(%-5v);", " %-5v,".repeat(52))
-        ),
-        Vec::<String>::new()
     );
 }
 
@@ -8068,8 +7535,6 @@ fn a_placeholder_after_a_type_name_is_not_a_typed_literal() {
         check("{}", "select at :x;\nselect a :x;\nselect timestamp :x;\n"),
         Vec::<String>::new()
     );
-    // Postgres rejects a parameter there.
-    assert_eq!(check("{}", "select int $1;\n"), ["typecheck"]);
 }
 
 #[test]
@@ -8151,7 +7616,6 @@ async fn lint_hover_and_completions_see_the_same_catalog(test_db: PgPool) {
                 max_diagnostics: 100,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Run,
             })
             .expect("Unable to pull diagnostics")
             .diagnostics
@@ -8757,7 +8221,6 @@ async fn test_cancelled_analysis_stops() {
                 max_diagnostics: 1_000,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Run,
             })
             .expect("Unable to pull diagnostics")
             .diagnostics
@@ -8821,7 +8284,6 @@ fn test_edit_during_analysis_does_not_wait_for_it() {
                 max_diagnostics: 1_000,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Run,
             })
             .expect("Unable to pull diagnostics")
             .diagnostics
@@ -9024,64 +8486,6 @@ fn requests_on_a_reopened_document_are_outdated() {
     assert!(workspace.is_outdated(&path, &doc));
 }
 
-/// A cancelled diagnostics request whose analysis is cached doesn't check the statements against
-/// the database.
-#[pgls_test_utils::db_test]
-async fn test_cancelled_database_diagnostics_stop(test_db: PgPool) {
-    test_db
-        .execute("create table cancelled_items (id int);")
-        .await
-        .expect("setup sql failed");
-    let mut conf = PartialConfiguration::init();
-    conf.merge_with(PartialConfiguration {
-        db: Some(PartialDatabaseConfiguration {
-            database: Some(
-                test_db
-                    .connect_options()
-                    .get_database()
-                    .unwrap()
-                    .to_string(),
-            ),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    let (workspace, project_key) =
-        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
-    let path = PgLSPath::new("test.sql");
-    workspace
-        .open_file(OpenFileParams {
-            project_key,
-            path: path.clone(),
-            content: "select id from cancelled_items where id = 'not a number';\n".repeat(20),
-            version: 1,
-        })
-        .expect("Unable to open test file");
-    let diagnostics = || {
-        workspace
-            .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
-                project_key,
-                path: path.clone(),
-                categories: RuleCategories::all(),
-                max_diagnostics: 1_000,
-                only: vec![],
-                skip: vec![],
-                database_checks: DatabaseChecks::Run,
-            })
-            .expect("Unable to pull diagnostics")
-            .diagnostics
-            .len()
-    };
-
-    // EXPLAIN reports the invalid integer of each statement.
-    assert_eq!(diagnostics(), 20);
-    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    assert_eq!(
-        crate::cancellation::with_cancellation(cancelled, diagnostics),
-        0
-    );
-}
-
 /// A cancelled formatting request stops formatting, and the next one formats the document.
 #[tokio::test]
 async fn test_cancelled_formatting_stops() {
@@ -9159,7 +8563,6 @@ fn diagnostic_categories(
             max_diagnostics: 100,
             only: vec!["banDropColumn".parse().unwrap()],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .unwrap()
         .diagnostics
@@ -9245,7 +8648,6 @@ fn files_larger_than_max_size_are_not_checked() {
                 max_diagnostics: 100,
                 only: vec!["banDropColumn".parse().unwrap()],
                 skip: vec![],
-                database_checks: DatabaseChecks::Run,
             })
             .unwrap()
             .diagnostics
@@ -9353,7 +8755,6 @@ fn max_diagnostics_keeps_the_most_severe_diagnostics() {
                 max_diagnostics,
                 only: vec!["banDropColumn".parse().unwrap()],
                 skip: vec![],
-                database_checks: DatabaseChecks::Run,
             })
             .unwrap()
     };
@@ -9385,152 +8786,6 @@ fn max_diagnostics_keeps_the_most_severe_diagnostics() {
     let none = pull(0);
     assert!(none.diagnostics.is_empty());
     assert_eq!(none.skipped_diagnostics, 4);
-}
-
-/// A settings update that arrives while a diagnostics pull waits on the database doesn't hold up
-/// the requests after it. The pull used to keep the settings locked while it checked, and the
-/// lock is task-fair: the waiting update blocked every request that reads the settings, edits
-/// included, until the database answered.
-#[pgls_test_utils::db_test]
-async fn test_settings_update_during_database_checks_does_not_block_requests(test_db: PgPool) {
-    test_db
-        .execute("create table public.locked (id int);")
-        .await
-        .expect("Unable to set up the database");
-    let mut conf = PartialConfiguration::init();
-    conf.merge_with(PartialConfiguration {
-        db: Some(PartialDatabaseConfiguration {
-            database: Some(
-                test_db
-                    .connect_options()
-                    .get_database()
-                    .unwrap()
-                    .to_string(),
-            ),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    let (workspace, project_key) =
-        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
-    let workspace = Arc::new(workspace);
-    let path = PgLSPath::new("test.sql");
-    let content = "select id from public.locked;";
-    workspace
-        .open_file(OpenFileParams {
-            project_key,
-            path: path.clone(),
-            content: content.into(),
-            version: 1,
-        })
-        .expect("Unable to open test file");
-    let pull = {
-        let workspace = Arc::clone(&workspace);
-        let path = path.clone();
-        move || {
-            workspace.pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
-                project_key,
-                path: path.clone(),
-                categories: RuleCategories::all(),
-                max_diagnostics: 100,
-                only: vec![],
-                skip: vec![],
-                database_checks: DatabaseChecks::Run,
-            })
-        }
-    };
-    // Loads the snapshot, so that the next pull only waits for the typecheck of the statement.
-    let slow_pull = pull.clone();
-    pull().expect("Unable to pull diagnostics");
-
-    // The typecheck of the statement waits for this lock.
-    let mut lock = test_db.begin().await.expect("Unable to begin");
-    lock.execute("lock table public.locked in access exclusive mode;")
-        .await
-        .expect("Unable to lock the table");
-    let slow_pull = tokio::task::spawn_blocking(slow_pull);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let waiting: bool = sqlx::query_scalar(
-                "select exists (select 1 from pg_locks where relation = 'public.locked'::regclass and not granted)",
-            )
-            .fetch_one(&test_db)
-            .await
-            .expect("Unable to read the locks");
-            if waiting {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the pull didn't wait for the lock");
-
-    let update = tokio::task::spawn_blocking({
-        let workspace = Arc::clone(&workspace);
-        move || {
-            workspace.update_settings(UpdateSettingsParams {
-                project_key,
-                configuration: PartialConfiguration {
-                    splinter: Some(pgls_configuration::splinter::PartialSplinterConfiguration {
-                        enabled: Some(false),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                gitignore_matches: vec![],
-                vcs_base_path: None,
-                workspace_directory: None,
-                replace: false,
-            })
-        }
-    });
-    // Long enough for the update to wait for the settings, if the pull still held them.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let requests = tokio::task::spawn_blocking({
-        let workspace = Arc::clone(&workspace);
-        let path = path.clone();
-        move || {
-            workspace
-                .change_file(crate::workspace::ChangeFileParams {
-                    project_key,
-                    path: path.clone(),
-                    version: 2,
-                    content: format!("{content}\n"),
-                })
-                .expect("Unable to change the file");
-            workspace
-                .on_hover(OnHoverParams {
-                    generation: None,
-                    project_key,
-                    path,
-                    position: TextSize::from(7),
-                })
-                .expect("Unable to hover");
-        }
-    });
-    let answered = tokio::time::timeout(Duration::from_secs(5), requests).await;
-    let still_waiting = !slow_pull.is_finished();
-
-    // Let the pull finish in any case.
-    lock.rollback().await.expect("Unable to release the lock");
-    slow_pull
-        .await
-        .expect("The pull panicked")
-        .expect("Unable to pull diagnostics");
-    update
-        .await
-        .expect("The update panicked")
-        .expect("Unable to update the settings");
-
-    assert!(
-        answered.is_ok(),
-        "the change and the hover waited for the database checks"
-    );
-    assert!(
-        still_waiting,
-        "the pull should still have waited for the lock"
-    );
 }
 
 impl WorkspaceServer {

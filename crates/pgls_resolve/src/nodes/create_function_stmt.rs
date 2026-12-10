@@ -116,9 +116,6 @@ impl ResultShape {
 }
 
 pub(super) fn resolve_create_function_stmt(r: &mut Resolver, n: &CreateFunctionStmt) {
-    // Statements of the file never come unchanged from the database.
-    r.depends_on_file();
-
     if n.is_procedure || Language::of(n) != Some(Language::Sql) {
         return;
     }
