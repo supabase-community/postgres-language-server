@@ -2,10 +2,11 @@
 
 use std::cell::OnceCell;
 
-use pgls_catalog::{Catalog, Session};
+use pgls_catalog::typing::TypeId;
+use pgls_catalog::{Catalog, RelationInfo, Session, TriggerAffected, TypeKind};
 use pgls_query::{
     NodeEnum, QualifiedName,
-    protobuf::{AlterTableType, CreateTrigStmt},
+    protobuf::{AlterTableType, CreateTrigStmt, RangeVar},
 };
 use pgls_resolve::{FunctionContext, Resolution, ResolveParams, resolve};
 use pgls_text_size::TextSize;
@@ -219,7 +220,17 @@ impl<'a> AnalysedFileContext<'a> {
                 .body
                 .as_ref()
                 .and_then(|body| body.transition_tables.as_deref());
-            let function = function.map(|function| (function, transition_tables));
+            // `NEW` and `OLD` are rows of the table of the function's triggers.
+            let with_trigger_row = self
+                .body
+                .as_ref()
+                .and_then(|body| body.trigger_row.clone())
+                .zip(function)
+                .map(|(row, function)| function.with_trigger_row(row));
+            let function = with_trigger_row
+                .as_ref()
+                .or(function)
+                .map(|function| (function, transition_tables));
             let mut resolution =
                 self.resolve_with(&stmt.root, self.catalog(), function, sql, references);
             if stmt.is_plpgsql() && !resolution.findings.is_empty() {
@@ -301,6 +312,87 @@ impl<'a> AnalysedFileContext<'a> {
         Some(names)
     }
 
+    /// The table that the triggers that run the trigger function `function` are on, if it is one
+    /// for all of them and each fires for each row, so that `NEW` and `OLD` are rows of the
+    /// table, like plpgsql_check checks a trigger function with the table of its trigger. The
+    /// triggers are the `CREATE TRIGGER` statements of the file that run a function of this
+    /// name, before or after the function, see [`Self::triggers_of`], and those of the database.
+    /// The table is as the current statement sees it. `None` if no trigger runs the function, if
+    /// one fires for each statement or is on another table, or if a later statement of the file
+    /// creates, alters or drops a table of the name, which may change the row the function gets
+    /// when the trigger fires.
+    ///
+    /// Cost: [`Self::triggers_of`], a pass over the triggers of the database, a relation lookup
+    /// per trigger, and a pass over the later statements.
+    pub fn trigger_relation(&self, function: &str) -> Option<RelationInfo> {
+        let search_path = self.session.search_path();
+        let catalog = self.catalog();
+        // The tables, by schema and name, and whether every trigger fires for each row.
+        let mut tables: Vec<(Option<String>, String)> = Vec::new();
+        let mut every_row = true;
+        for trigger in self.triggers_of(function) {
+            let relation = trigger.relation.as_ref()?;
+            let name = QualifiedName::of_range_var(relation);
+            every_row &= trigger.row;
+            tables.push((name.schema.map(str::to_owned), name.name.to_owned()));
+        }
+        for trigger in catalog.snapshot_triggers_of(function) {
+            every_row &= trigger.affected == TriggerAffected::Row;
+            tables.push((
+                Some(trigger.table_schema.clone()),
+                trigger.table_name.clone(),
+            ));
+        }
+        if !every_row {
+            return None;
+        }
+        let mut relations = tables.iter().map(|(schema, name)| {
+            catalog
+                .relation(schema.as_deref(), name, search_path)
+                .found()
+        });
+        let first = relations.next()??;
+        let one_table = relations.all(|relation| {
+            relation.is_some_and(|relation| {
+                relation.schema == first.schema && relation.name == first.name
+            })
+        });
+        let changed_later = self.later_stmts().iter().any(|stmt| {
+            let named = |relation: Option<&RangeVar>| {
+                relation.is_some_and(|relation| relation.relname == first.name)
+            };
+            match stmt {
+                NodeEnum::CreateStmt(create) => named(create.relation.as_ref()),
+                NodeEnum::AlterTableStmt(alter) => named(alter.relation.as_ref()),
+                NodeEnum::RenameStmt(rename) => named(rename.relation.as_ref()),
+                NodeEnum::DropStmt(_) => stmt.iter().any(|node| {
+                    matches!(node, pgls_query::NodeRef::String(name) if name.sval == first.name)
+                }),
+                _ => false,
+            }
+        });
+        (one_table && !changed_later).then_some(first)
+    }
+
+    /// The row type of [`Self::trigger_relation`]: the type of `NEW` and `OLD` of the trigger
+    /// function `function`.
+    ///
+    /// Cost: [`Self::trigger_relation`] and a type lookup.
+    pub fn trigger_row(&self, function: &str) -> Option<TypeId> {
+        let relation = self.trigger_relation(function)?;
+        let info = self
+            .catalog()
+            .type_(
+                Some(&relation.schema),
+                &relation.name,
+                self.session.search_path(),
+            )
+            .found()?;
+        (info.kind == Some(TypeKind::Composite))
+            .then_some(info.id)
+            .flatten()
+    }
+
     /// The `CREATE TRIGGER` statements of the file, or of its section, that execute a function
     /// named `function`, in any schema, before and after the current statement: a trigger
     /// function runs from the triggers created after it too.
@@ -379,11 +471,19 @@ impl<'a> AnalysedFileContext<'a> {
     /// `stmt`, the current statement, is one of the PL/pgSQL body of `function`: the first one
     /// the walk visits sets up what the statements of the body share of the function.
     ///
-    /// Cost: [`Self::transition_tables`] at the first statement of the body.
+    /// Cost: [`Self::transition_tables`] and, for a trigger function, [`Self::trigger_row`], at
+    /// the first statement of the body.
     pub fn begin_body(&mut self, function: &FunctionContext) {
         if self.body.is_none() {
+            let dml_trigger = function
+                .plpgsql
+                .as_ref()
+                .is_some_and(|scope| scope.names.dml_trigger);
             self.body = Some(BodyFunction {
                 transition_tables: self.transition_tables(function),
+                trigger_row: dml_trigger
+                    .then(|| self.trigger_row(&function.function_name))
+                    .flatten(),
             });
         }
     }
@@ -427,6 +527,9 @@ struct BodyFunction {
     /// The names of the transition tables of the triggers that run the function, see
     /// [`AnalysedFileContext::transition_tables`].
     transition_tables: Option<Vec<String>>,
+    /// The type of `NEW` and `OLD`, if the function is a trigger function whose triggers are on
+    /// one table, see [`AnalysedFileContext::trigger_row`].
+    trigger_row: Option<TypeId>,
 }
 
 /// Whether `stmt` creates a relation whose columns are the output columns of its query.
