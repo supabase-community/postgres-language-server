@@ -28,7 +28,7 @@ async fn test_hover_at_cursor_on(
 ) {
     if let Some(setup) = setup {
         test_db
-            .execute(setup)
+            .execute(sqlx::AssertSqlSafe(setup))
             .await
             .expect("Failed to setup test database");
     }

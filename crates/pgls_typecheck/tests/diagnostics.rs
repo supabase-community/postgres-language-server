@@ -36,7 +36,7 @@ impl TestSetup<'_> {
     async fn test(self) {
         if let Some(setup) = self.setup {
             self.test_db
-                .execute(setup)
+                .execute(sqlx::AssertSqlSafe(setup))
                 .await
                 .expect("Failed to setup test selfbase");
         }
@@ -312,6 +312,18 @@ async fn duplicate_assignments_are_reported_once(test_db: PgPool) {
             .is_some_and(|message| message.contains("i.nope")),
         "{other:?}"
     );
+}
+
+/// sqlx can't describe a multirange output type, which a statement that Postgres accepts may
+/// return.
+#[pgls_test_utils::db_test]
+async fn multirange_results_are_accepted(test_db: PgPool) {
+    for sql in [
+        "select nummultirange(numrange(1, 2))",
+        "select datemultirange()",
+    ] {
+        assert_eq!(check(&test_db, sql, false).await, None, "{sql}");
+    }
 }
 
 /// The message of the error of `sql`, if any.

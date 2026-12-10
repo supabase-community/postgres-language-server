@@ -65,7 +65,7 @@ struct TestSetup<'a> {
 impl TestSetup<'_> {
     async fn test(self) {
         // Run setup SQL
-        sqlx::raw_sql(self.setup)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(self.setup))
             .execute(self.test_db)
             .await
             .expect("Failed to setup test database");

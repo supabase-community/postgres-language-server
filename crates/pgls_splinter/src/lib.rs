@@ -129,7 +129,7 @@ pub async fn run_splinter(
         .execute(&mut *tx)
         .await?;
 
-    let results = sqlx::query_as::<_, SplinterQueryResult>(&combined_sql)
+    let results = sqlx::query_as::<_, SplinterQueryResult>(sqlx::AssertSqlSafe(combined_sql))
         .fetch_all(&mut *tx)
         .await?;
 

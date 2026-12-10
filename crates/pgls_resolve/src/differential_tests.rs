@@ -19,7 +19,7 @@
 use std::sync::Arc;
 
 use pgls_query::protobuf;
-use sqlx::{Column, Executor, PgPool, Statement};
+use sqlx::{Column, Executor, PgPool, SqlSafeStr, Statement};
 
 use super::{FindingKind, ResolveParams, query_columns, resolve};
 use pgls_catalog::typing::{Decision, Type, TypeId};
@@ -656,7 +656,7 @@ async fn postgres(pool: &PgPool, sql: &str) -> Result<Vec<Option<u32>>, String> 
     if sql.starts_with("create") {
         let mut transaction = pool.begin().await.unwrap();
         let result = transaction
-            .execute(sql)
+            .execute(sqlx::AssertSqlSafe(sql))
             .await
             .map(|_| Vec::new())
             .map_err(code);
@@ -664,7 +664,15 @@ async fn postgres(pool: &PgPool, sql: &str) -> Result<Vec<Option<u32>>, String> 
         return result;
     }
     // Parse and Describe only: `describe` also plans the statement, which folds constants.
-    let statement = pool.prepare(sql).await.map_err(code)?;
+    let statement = match pool.prepare(sqlx::AssertSqlSafe(sql).into_sql_str()).await {
+        Ok(statement) => statement,
+        // Postgres accepted the statement; sqlx then fails to read the `typtype` of a multirange
+        // output type ([`TypType`]), so its columns go undescribed.
+        //
+        // [`TypType`]: https://github.com/launchbadge/sqlx/blob/v0.9.1/sqlx-postgres/src/connection/resolve.rs#L625
+        Err(sqlx::Error::ColumnDecode { .. }) => return Ok(Vec::new()),
+        Err(error) => return Err(code(error)),
+    };
     Ok(statement
         .columns()
         .iter()
@@ -939,7 +947,9 @@ async fn check_cases(pool: &PgPool, setup: &str, cases: &[(&str, Expect)]) {
         Snapshot::load(pool).await.unwrap(),
     )));
     let setup = format!("{SETUP}{setup}");
-    pool.execute(setup.as_str()).await.unwrap();
+    pool.execute(sqlx::AssertSqlSafe(setup.as_str()))
+        .await
+        .unwrap();
     let after = Arc::new(CatalogBase::new(Arc::new(
         Snapshot::load(pool).await.unwrap(),
     )));

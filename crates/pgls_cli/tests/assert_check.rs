@@ -530,13 +530,13 @@ async fn check_reads_the_password_from_pgpassfile(test_db: PgPool) {
     let port = opts.get_port().to_string();
     let database = opts.get_database().unwrap_or("postgres").to_string();
     let role = format!("pgls_pgpass_{}", std::process::id());
-    sqlx::query(&format!("drop role if exists {role}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("drop role if exists {role}")))
         .execute(&test_db)
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "create role {role} login password 'pgpass:secret'"
-    ))
+    )))
     .execute(&test_db)
     .await
     .unwrap();
@@ -565,7 +565,7 @@ async fn check_reads_the_password_from_pgpassfile(test_db: PgPool) {
     );
 
     std::fs::remove_file(&passfile).unwrap();
-    sqlx::query(&format!("drop role {role}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("drop role {role}")))
         .execute(&test_db)
         .await
         .unwrap();

@@ -371,7 +371,7 @@ fn is_database_backed(diagnostic: &lsp::Diagnostic) -> bool {
 /// Drops every notification that is already queued, so that a later assertion cannot be satisfied
 /// by a stale one.
 fn drain_notifications(receiver: &mut Receiver<ServerNotification>) {
-    while let Ok(Some(_)) = receiver.try_next() {}
+    while receiver.try_recv().is_ok() {}
 }
 
 /// Waits for the diagnostics of the given document version.
@@ -725,15 +725,12 @@ async fn hover_reports_why_the_schema_could_not_be_loaded(test_db: PgPool) -> Re
         .unwrap()
         .to_string();
     test_db
-        .execute(
-            format!(
-                r#"
+        .execute(sqlx::AssertSqlSafe(format!(
+            r#"
                 revoke select on pg_catalog.pg_proc from public;
                 alter database "{database}" set role = 'test_login';
                 "#
-            )
-            .as_str(),
-        )
+        )))
         .await?;
 
     let (mut server, reader) = server_with_database(
