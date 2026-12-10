@@ -5,7 +5,8 @@
 //! An expression found where its text isn't its query fails the test (`PlpgsqlBody::misplaced`).
 //! The statements and expressions that aren't found, and the statements and declarations that the
 //! splitter doesn't split like the tree has them (`PlpgsqlSplit::tree_differences`), are
-//! snapshotted per version, so that a change shows up in review.
+//! snapshotted per version, so that a change shows up in review, and so are the bodies that
+//! libpg_query can't parse without a catalog.
 
 #![allow(
     clippy::unwrap_used,
@@ -18,7 +19,7 @@ use std::fmt::Write;
 
 use pgls_postgres_regress::{File, Statement, Verdict};
 use pgls_query_ext::plpgsql_body::PlpgsqlBody;
-use pgls_statement_splitter::plpgsql::PlpgsqlSplit;
+use pgls_query_ext::plpgsql_compile::PlpgsqlCompiled;
 
 /// How many characters of a query the report shows.
 const REPORTED_CHARS_MAX: usize = 60;
@@ -31,6 +32,8 @@ struct Report {
     expressions: usize,
     /// The statements and expressions that weren't found, one line each.
     unlocated: Vec<String>,
+    /// The bodies that libpg_query can't parse without a catalog, one line each.
+    without_catalog: Vec<String>,
     /// The expressions found where their text isn't their query.
     misplaced: Vec<String>,
 }
@@ -48,16 +51,18 @@ impl Report {
         let Some(body) = PlpgsqlBody::of(&root, sql) else {
             return;
         };
-        let Ok(parsed) = pgls_query::parse_plpgsql(sql) else {
-            return;
-        };
-        let Some(function) = parsed.function() else {
-            return;
+        let (line, _) = file.line_col(statement);
+        let at = format!("{}:{line}", file.name);
+        let function = match body.compiled() {
+            PlpgsqlCompiled::Function(function) => function,
+            PlpgsqlCompiled::RejectedWithoutCatalog(error) => {
+                self.without_catalog.push(format!("{at}: {error}"));
+                return;
+            }
+            PlpgsqlCompiled::Rejected(_) => return,
         };
         let locations = body.locate(function);
         self.bodies += 1;
-        let (line, _) = file.line_col(statement);
-        let at = format!("{}:{line}", file.name);
         for (query, text) in body.misplaced(&locations) {
             self.misplaced
                 .push(format!("{at}: {query:?} found at {text:?}"));
@@ -119,14 +124,15 @@ fn plpgsql_bodies_are_located() {
         let mut snapshot = String::new();
         writeln!(
             snapshot,
-            "{} bodies, {} statements, {} expressions, {} not located",
+            "{} bodies, {} statements, {} expressions, {} not located, {} not parsed without a catalog",
             report.bodies,
             report.statements,
             report.expressions,
-            report.unlocated.len()
+            report.unlocated.len(),
+            report.without_catalog.len()
         )
         .unwrap();
-        for line in &report.unlocated {
+        for line in report.unlocated.iter().chain(&report.without_catalog) {
             writeln!(snapshot, "{line}").unwrap();
         }
         insta::assert_snapshot!(format!("plpgsql_locations_{}", version.major), snapshot);
@@ -157,13 +163,10 @@ impl SplitReport {
         let Some(body) = PlpgsqlBody::of(&root, sql) else {
             return;
         };
-        let Ok(parsed) = pgls_query::parse_plpgsql(sql) else {
+        let Some(function) = body.function() else {
             return;
         };
-        let Some(function) = parsed.function() else {
-            return;
-        };
-        let split = PlpgsqlSplit::new(body.value());
+        let split = body.split();
         self.bodies += 1;
         self.pieces += split.pieces.len();
         self.declarations += split.declarations.len();

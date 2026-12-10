@@ -1,15 +1,20 @@
 use std::cell::OnceCell;
 
 use pgls_analyse::{GroupCategory, RuleCategory, RuleGroup, RuleMetadata};
-use pgls_catalog::{Catalog, Session};
+use pgls_catalog::typing::{Decision, Type, TypeId, type_is_rowtype};
+use pgls_catalog::{Catalog, RelationInfo, Session};
+use pgls_query::{NodeEnum, QualifiedName};
 use pgls_resolve::{
-    Finding, FunctionContext, PlpgsqlNames, PlpgsqlScopes, PlpgsqlUsage, QueryOutput, Resolution,
-    SearchPathLookup,
+    DeclaredResult, Finding, FunctionContext, PlpgsqlNames, PlpgsqlScopes, PlpgsqlUsage,
+    QueryOutput, Reference, Resolution, ResolveParams, ResultShape, SearchPathLookup,
 };
+use rustc_hash::FxHashMap;
 
 use pgls_query::Identifier;
 use pgls_query::protobuf::{
-    PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, RangeVar, ScanToken, SelectStmt, Token,
+    AConst, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlRowField, PLpgSqlStmt, PLpgSqlTrigtype, RangeVar,
+    ScanToken, SelectStmt, Token, TypeName, p_lpg_sql_datum::Node as Datum,
+    p_lpg_sql_stmt::Node as Stmt,
 };
 use pgls_query_ext::plpgsql_body::{PlpgsqlBody, PlpgsqlLocations};
 use pgls_query_ext::plpgsql_flow::PlpgsqlFlow;
@@ -125,6 +130,21 @@ where
         self.statement.lookups(self.file_context)
     }
 
+    /// The names of the current statement that resolve to exactly one object, see
+    /// [`Resolution::references`]. Empty without a database snapshot, like
+    /// [`Self::resolution`].
+    ///
+    /// Empty unless the rule sets [`LinterRule::READS_REFERENCES`] for the statement.
+    pub fn references(&self) -> &[Reference] {
+        debug_assert!(
+            R::READS_REFERENCES != crate::CollectReferences::None,
+            "rule {} reads references without READS_REFERENCES",
+            R::METADATA.name
+        );
+        self.resolution()
+            .map_or(&[], |resolution| resolution.references.as_slice())
+    }
+
     /// The output of the current statement's query, see [`Resolution::output`]. Unlike
     /// [`Self::resolution`], also without a database snapshot, where the catalog knows the
     /// objects that the file creates. The statement is resolved on the first call.
@@ -142,7 +162,7 @@ where
     /// The PL/pgSQL function that the current statement creates, or the `DO` block it is, with
     /// the analyses that the rules over whole functions share. Set for the rules with
     /// [`RuleScope::PlpgsqlFunction`](crate::RuleScope::PlpgsqlFunction), which only run where
-    /// it is.
+    /// it is, and [`RuleScope::StatementAndPlpgsqlFunction`](crate::RuleScope::StatementAndPlpgsqlFunction).
     pub fn plpgsql(&self) -> Option<&PlpgsqlFunctionContext<'a>> {
         self.statement.plpgsql.as_ref()
     }
@@ -210,20 +230,16 @@ impl<'a> StatementContext<'a> {
         }
     }
 
-    /// Sets the parse tree of the PL/pgSQL function that the statement creates or is, see
-    /// [`AnalysableStatement::plpgsql_function`].
-    pub fn with_plpgsql(mut self, function: Option<&'a PLpgSqlFunction>) -> Self {
-        self.plpgsql = function.map(|function| PlpgsqlFunctionContext {
-            stmt: self.stmt,
-            function,
-            body: OnceCell::new(),
-            locations: OnceCell::new(),
-            flow: OnceCell::new(),
-            queries: OnceCell::new(),
-            scopes: OnceCell::new(),
-            selects: OnceCell::new(),
-            usage: OnceCell::new(),
-        });
+    /// Sets the body of the PL/pgSQL function that the statement creates or is, see
+    /// [`AnalysableStatement::plpgsql_body`], and the statements of its body, see
+    /// [`AnalysableStatement::body_statements`]. Unset where the body doesn't compile.
+    pub fn with_plpgsql(
+        mut self,
+        body: Option<&'a PlpgsqlBody>,
+        body_statements: &'a [AnalysableStatement],
+    ) -> Self {
+        self.plpgsql =
+            body.and_then(|body| PlpgsqlFunctionContext::new(self.stmt, body, body_statements));
         self
     }
 
@@ -277,28 +293,176 @@ impl<'a> StatementContext<'a> {
 /// The ranges are relative to the statement, like the spans of diagnostics.
 pub struct PlpgsqlFunctionContext<'a> {
     stmt: &'a AnalysableStatement,
+    body: &'a PlpgsqlBody,
     function: &'a PLpgSqlFunction,
-    body: OnceCell<Option<PlpgsqlBody<'a>>>,
+    body_statements: &'a [AnalysableStatement],
     locations: OnceCell<Option<PlpgsqlLocations<'a>>>,
     flow: OnceCell<PlpgsqlFlow>,
     queries: OnceCell<Vec<Option<pgls_query::NodeEnum>>>,
     scopes: OnceCell<Option<PlpgsqlScopes<'a>>>,
     selects: OnceCell<Vec<Option<SelectStmt>>>,
     usage: OnceCell<PlpgsqlUsage>,
+    /// The index of each expression in [`Self::expressions`], by its address.
+    expression_indices: OnceCell<FxHashMap<*const PLpgSqlExpr, usize>>,
+    /// Each expression of [`Self::expressions`], resolved on first use, see [`Self::resolved`].
+    resolved: OnceCell<Vec<OnceCell<Option<ResolvedExpression>>>>,
+    datum_types: OnceCell<Vec<Option<Type>>>,
+    result: OnceCell<Option<ResultShape>>,
+}
+
+/// A statement of a PL/pgSQL function that assigns the rows of a query to a list of variables,
+/// see [`PlpgsqlFunctionContext::row_targets`].
+pub struct PlpgsqlRowTarget<'a> {
+    /// The index of the statement in [`PLpgSqlFunction::statements`].
+    pub statement: usize,
+    /// The variables, in order.
+    pub fields: &'a [PLpgSqlRowField],
+    /// What the query returns.
+    pub output: &'a QueryOutput,
+}
+
+/// A value that a PL/pgSQL function assigns to a variable or returns, see
+/// [`PlpgsqlFunctionContext::assignments`].
+pub struct PlpgsqlAssignment {
+    /// Where the assignment is: its statement, or the variable's default.
+    pub range: Option<TextRange>,
+    pub target: PlpgsqlTarget,
+    /// The type of the variable or of the result.
+    pub target_type: TypeId,
+    /// The type of the value.
+    pub source: Type,
+    /// Whether the value is a constant, whose cast the planner folds, see
+    /// [`ResolvedExpression::is_constant`]. The columns of a query are cast when the statement
+    /// runs.
+    pub constant: bool,
+}
+
+/// What a PL/pgSQL function assigns a value to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlpgsqlTarget {
+    /// The variable with this `dno`.
+    Variable(usize),
+    /// The result of the function, or a row of a `SETOF` function: `RETURN` and `RETURN NEXT`.
+    Result,
+}
+
+/// A value that a `RETURN` or `RETURN NEXT` of a PL/pgSQL function returns, see
+/// [`PlpgsqlFunctionContext::returns`].
+pub struct PlpgsqlReturn<'a> {
+    /// The index of the statement in [`PLpgSqlFunction::statements`].
+    pub statement: usize,
+    /// Whether it is a `RETURN NEXT`, which adds a row to the result of a `SETOF` function.
+    pub next: bool,
+    pub value: PlpgsqlReturnValue<'a>,
+}
+
+/// What a `RETURN` returns, see [`PlpgsqlReturn`].
+pub enum PlpgsqlReturnValue<'a> {
+    /// A variable by its `dno`, like `RETURN total`, which PL/pgSQL returns without an expression.
+    Variable(usize),
+    Expression(&'a ResolvedExpression),
+}
+
+/// An expression of a PL/pgSQL function, parsed and resolved, see
+/// [`PlpgsqlFunctionContext::resolved`].
+pub struct ResolvedExpression {
+    /// The statement that Postgres parses the expression as, see [`PLpgSqlExpr::statement`].
+    pub statement: NodeEnum,
+    /// What its query returns, see [`Resolution::output`].
+    pub output: Option<QueryOutput>,
+}
+
+impl ResolvedExpression {
+    /// The type of the value of an expression that isn't a statement, if it is certain: of its
+    /// only column.
+    pub fn value_type(&self) -> Option<&Type> {
+        let [target] = self.output.as_ref()?.targets.as_slice() else {
+            return None;
+        };
+        match target.columns.as_deref()? {
+            [column] => column.ty.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Whether the value is a constant, like `1` or `'a'::text`, whose casts the planner folds
+    /// ([`eval_const_expressions`]).
+    ///
+    /// [`eval_const_expressions`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/util/clauses.c#L2279
+    pub fn is_constant(&self) -> bool {
+        self.constant().is_some()
+    }
+
+    /// Whether the value is `NULL`, maybe with a cast, which PL/pgSQL assigns and returns
+    /// without converting it.
+    pub fn is_null(&self) -> bool {
+        self.constant().is_some_and(|constant| constant.isnull)
+    }
+
+    /// The constant that the value is, without its cast.
+    fn constant(&self) -> Option<&AConst> {
+        let NodeEnum::SelectStmt(select) = &self.statement else {
+            return None;
+        };
+        let [target] = select.target_list.as_slice() else {
+            return None;
+        };
+        let Some(NodeEnum::ResTarget(target)) = &target.node else {
+            return None;
+        };
+        let mut value = target.val.as_deref()?.node.as_ref()?;
+        if let NodeEnum::TypeCast(cast) = value {
+            value = cast.arg.as_deref()?.node.as_ref()?;
+        }
+        match value {
+            NodeEnum::AConst(constant) => Some(constant),
+            _ => None,
+        }
+    }
 }
 
 impl<'a> PlpgsqlFunctionContext<'a> {
+    /// The function of `body`, the body of the function that `stmt` creates or is, with the
+    /// statements of its body, see [`AnalysableStatement::body_statements`], before any
+    /// analysis. `None` if the body doesn't compile.
+    pub(crate) fn new(
+        stmt: &'a AnalysableStatement,
+        body: &'a PlpgsqlBody,
+        body_statements: &'a [AnalysableStatement],
+    ) -> Option<Self> {
+        Some(Self {
+            stmt,
+            body,
+            function: body.function()?,
+            body_statements,
+            locations: OnceCell::new(),
+            flow: OnceCell::new(),
+            queries: OnceCell::new(),
+            scopes: OnceCell::new(),
+            selects: OnceCell::new(),
+            usage: OnceCell::new(),
+            expression_indices: OnceCell::new(),
+            resolved: OnceCell::new(),
+            datum_types: OnceCell::new(),
+            result: OnceCell::new(),
+        })
+    }
+
     /// libpg_query's parse tree of the function, see [`pgls_query::parse_plpgsql`].
     pub fn function(&self) -> &'a PLpgSqlFunction {
         self.function
     }
 
-    /// The body in the text of the statement. `None` without the text, or where it can't be
-    /// found or scanned, see [`PlpgsqlBody::of`].
-    pub fn body(&self) -> Option<&PlpgsqlBody<'a>> {
-        self.body
-            .get_or_init(|| PlpgsqlBody::of(&self.stmt.root, self.stmt.sql.as_deref()?))
-            .as_ref()
+    /// The statements and expressions of the body as the analyser lints them, already parsed,
+    /// see [`AnalysableStatement::body_statements`]. Empty where the caller passed none, like
+    /// for a `DO` block.
+    pub fn body_statements(&self) -> &'a [AnalysableStatement] {
+        self.body_statements
+    }
+
+    /// The body in the text of the statement, which the function is compiled from. Always set.
+    pub fn body(&self) -> Option<&'a PlpgsqlBody> {
+        Some(self.body)
     }
 
     /// Where the body is in the statement: where a rule reports what has no location of its own.
@@ -406,7 +570,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
 
     fn scopes(&self) -> Option<&PlpgsqlScopes<'a>> {
         self.scopes
-            .get_or_init(|| PlpgsqlNames::of(&self.stmt.root, self.function, &[]))
+            .get_or_init(|| PlpgsqlNames::of(&self.stmt.root, self.body, &[]))
             .as_ref()
     }
 
@@ -460,5 +624,493 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                 .map(|token| tokens.range(token))
         };
         name_range().or_else(|| self.body_range())
+    }
+
+    /// `expr`, an expression of the function, parsed and resolved against the catalog before
+    /// the statement, with the names in scope at it. `None` where it doesn't parse, and if the
+    /// function's parameters can't be read.
+    ///
+    /// Cost: a parse and a resolution of the expression, once.
+    pub fn resolved(
+        &self,
+        expr: &PLpgSqlExpr,
+        file_context: &AnalysedFileContext,
+    ) -> Option<&ResolvedExpression> {
+        let expressions = self.expressions();
+        let index = self.expression_index(expr)?;
+        self.resolved
+            .get_or_init(|| expressions.iter().map(|_| OnceCell::new()).collect())
+            .get(index)?
+            .get_or_init(|| {
+                let (expr, function) = expressions.get(index)?;
+                let statement = expr.statement()?;
+                let output = pgls_resolve::resolve(ResolveParams {
+                    stmt: &statement,
+                    catalog: file_context.catalog(),
+                    search_path: file_context.session().search_path(),
+                    function: Some(function),
+                    sql: None,
+                    collect_references: false,
+                    collect_lookups: false,
+                })
+                .output;
+                Some(ResolvedExpression { statement, output })
+            })
+            .as_ref()
+    }
+
+    /// The names in scope at `expr`, an expression of the function, see [`Self::expressions`].
+    pub fn scope(&self, expr: &PLpgSqlExpr) -> Option<&FunctionContext> {
+        let index = self.expression_index(expr)?;
+        self.expressions().get(index).map(|(_, scope)| scope)
+    }
+
+    /// The index of `expr` in [`Self::expressions`].
+    fn expression_index(&self, expr: &PLpgSqlExpr) -> Option<usize> {
+        self.expression_indices
+            .get_or_init(|| {
+                self.expressions()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (expr, _))| (std::ptr::from_ref(*expr), index))
+                    .collect()
+            })
+            .get(&std::ptr::from_ref(expr))
+            .copied()
+    }
+
+    /// The statements that assign the rows of a query to a list of variables: `INTO` of a SQL
+    /// statement and the targets of a `FOR` loop over a query. A single record target takes the
+    /// whole row, and isn't one.
+    ///
+    /// Cost: [`Self::resolved`] of the query of each such statement.
+    pub fn row_targets(&self, file_context: &AnalysedFileContext) -> Vec<PlpgsqlRowTarget<'_>> {
+        let function = self.function;
+        function
+            .statements()
+            .enumerate()
+            .filter_map(|(statement, stmt)| {
+                let (target, query) = match stmt.node.as_ref()? {
+                    Stmt::StmtExecsql(execsql) if execsql.into => {
+                        (execsql.target_dno, execsql.sqlstmt.as_ref()?)
+                    }
+                    Stmt::StmtFors(fors) => (fors.var_dno, fors.query.as_ref()?),
+                    _ => return None,
+                };
+                let datum = function.datums.get(usize::try_from(target).ok()?)?;
+                let Some(Datum::Row(row)) = &datum.node else {
+                    return None;
+                };
+                // Postgres compiles a single variable of a composite type as a record, which
+                // takes the whole row. libpg_query compiles one whose type it doesn't know, like
+                // `t%ROWTYPE`, as a list of one variable.
+                if let [field] = row.fields.as_slice()
+                    && !self.is_scalar(field.varno, file_context)
+                {
+                    return None;
+                }
+                let output = self.resolved(query, file_context)?.output.as_ref()?;
+                Some(PlpgsqlRowTarget {
+                    statement,
+                    fields: &row.fields,
+                    output,
+                })
+            })
+            .collect()
+    }
+
+    /// The values that the function assigns to variables whose type is certain, and returns as
+    /// a result of a certain scalar type, where the value's type is certain too: assignments
+    /// `x := value`, the defaults of variables, the columns of [`Self::row_targets`], and
+    /// [`Self::returns`]. Not those to an element of an array or a field of a record, nor `NULL`,
+    /// which PL/pgSQL doesn't convert.
+    ///
+    /// Cost: [`Self::resolved`] of each such value.
+    pub fn assignments(&self, file_context: &AnalysedFileContext) -> Vec<PlpgsqlAssignment> {
+        let function = self.function;
+        let types = self.datum_types(file_context);
+        let locations = self.locations();
+        let catalog = file_context.catalog();
+        // The `dno` and the type of a variable whose type is certain, or of a field of a record
+        // whose type is, like `r.total`.
+        let typed = |varno: i32| {
+            let dno = usize::try_from(varno).ok()?;
+            if let Some(Datum::Recfield(field)) = &function.datums.get(dno)?.node {
+                let parent = usize::try_from(field.recparentno).ok()?;
+                let Some(Type::Named(record)) = types.get(parent)? else {
+                    return None;
+                };
+                let attributes = catalog.type_by_id(record).found()?.attributes?;
+                let attribute = attributes
+                    .iter()
+                    .find(|attribute| attribute.name == field.fieldname)?;
+                return match &attribute.ty {
+                    Some(Type::Named(id)) => Some((dno, id.clone())),
+                    _ => None,
+                };
+            }
+            match types.get(dno)? {
+                Some(Type::Named(id)) => Some((dno, id.clone())),
+                _ => None,
+            }
+        };
+        let value = |expr: &PLpgSqlExpr| {
+            let value = self.resolved(expr, file_context)?;
+            let source = value.value_type()?.clone();
+            (!value.is_null()).then(|| (source, value.is_constant()))
+        };
+        let mut assignments = Vec::new();
+        for (dno, datum) in function.datums.iter().enumerate() {
+            let Some(Datum::Var(var)) = &datum.node else {
+                continue;
+            };
+            let (Some((dno, target_type)), Some((source, constant))) = (
+                i32::try_from(dno).ok().and_then(typed),
+                var.default_val.as_ref().and_then(value),
+            ) else {
+                continue;
+            };
+            let variable = locations.and_then(|locations| locations.variables.get(dno));
+            let range = variable.and_then(|variable| {
+                let expression = variable.expressions.first()?.statement.as_ref();
+                expression
+                    .map(|expression| expression.range)
+                    .or(variable.name)
+            });
+            assignments.push(PlpgsqlAssignment {
+                range: range.or_else(|| self.body_range()),
+                target: PlpgsqlTarget::Variable(dno),
+                target_type,
+                source,
+                constant,
+            });
+        }
+        for (index, stmt) in function.statements().enumerate() {
+            let Some(Stmt::StmtAssign(assign)) = &stmt.node else {
+                continue;
+            };
+            let (Some((dno, target_type)), Some(expr)) = (typed(assign.varno), &assign.expr) else {
+                continue;
+            };
+            // An element of an array, like `a[1] := 2`, has the type of the array's elements.
+            if expr
+                .assignment()
+                .is_none_or(|(target, _)| target.contains('['))
+            {
+                continue;
+            }
+            let Some((source, constant)) = value(expr) else {
+                continue;
+            };
+            assignments.push(PlpgsqlAssignment {
+                range: self.statement_range(index),
+                target: PlpgsqlTarget::Variable(dno),
+                target_type,
+                source,
+                constant,
+            });
+        }
+        for row in self.row_targets(file_context) {
+            let Some(columns) = row.output.columns() else {
+                continue;
+            };
+            for (field, column) in row.fields.iter().zip(columns) {
+                let (Some((dno, target_type)), Some(source)) = (typed(field.varno), column.ty)
+                else {
+                    continue;
+                };
+                assignments.push(PlpgsqlAssignment {
+                    range: self.statement_range(row.statement),
+                    target: PlpgsqlTarget::Variable(dno),
+                    target_type,
+                    source,
+                    constant: false,
+                });
+            }
+        }
+        // PL/pgSQL casts the value of a `RETURN` to the result type when the function returns
+        // ([`plpgsql_exec_function`]), and that of a `RETURN NEXT` when it runs.
+        //
+        // [`plpgsql_exec_function`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L754
+        if let Some(ResultShape::Scalar(Some(target_type))) = self.result(file_context) {
+            for returned in self.returns(file_context) {
+                let source = match returned.value {
+                    PlpgsqlReturnValue::Variable(dno) => {
+                        let Some(Some(source)) = types.get(dno) else {
+                            continue;
+                        };
+                        source.clone()
+                    }
+                    PlpgsqlReturnValue::Expression(value) => {
+                        let Some(source) = value.value_type().filter(|_| !value.is_null()) else {
+                            continue;
+                        };
+                        source.clone()
+                    }
+                };
+                assignments.push(PlpgsqlAssignment {
+                    range: self.statement_range(returned.statement),
+                    target: PlpgsqlTarget::Result,
+                    target_type: target_type.clone(),
+                    source,
+                    constant: false,
+                });
+            }
+        }
+        assignments
+    }
+
+    /// The values that the `RETURN`s of a function that isn't `SETOF` return, and those that the
+    /// `RETURN NEXT`s of a `SETOF` function add. Not those of a `DO` block or a procedure, which
+    /// return nothing.
+    ///
+    /// Cost: [`Self::resolved`] of each returned expression.
+    pub fn returns(&self, file_context: &AnalysedFileContext) -> Vec<PlpgsqlReturn<'_>> {
+        let function = self.function;
+        if !matches!(&*self.stmt.root, NodeEnum::CreateFunctionStmt(n) if !n.is_procedure) {
+            return Vec::new();
+        }
+        function
+            .statements()
+            .enumerate()
+            .filter_map(|(statement, stmt)| {
+                let (expr, retvarno, next) = match stmt.node.as_ref()? {
+                    Stmt::StmtReturn(ret) if !function.fn_retset => {
+                        (ret.expr.as_ref(), ret.retvarno, false)
+                    }
+                    Stmt::StmtReturnNext(ret) if function.fn_retset => {
+                        (ret.expr.as_ref(), ret.retvarno, true)
+                    }
+                    _ => return None,
+                };
+                let value = match (usize::try_from(retvarno), expr) {
+                    (Ok(dno), _) => PlpgsqlReturnValue::Variable(dno),
+                    (Err(_), Some(expr)) => {
+                        PlpgsqlReturnValue::Expression(self.resolved(expr, file_context)?)
+                    }
+                    (Err(_), None) => return None,
+                };
+                Some(PlpgsqlReturn {
+                    statement,
+                    next,
+                    value,
+                })
+            })
+            .collect()
+    }
+
+    /// The type of the row that the variable `dno`, declared `record`, holds at the statement
+    /// `statement`: that of the row of an assignment `dno := row` before it in the same list of
+    /// statements, if no statement between them assigns the record or a field of it. A variable
+    /// declared `record` takes the type of the row assigned to it ([`exec_assign_value`],
+    /// [`exec_move_row_from_datum`]); control reaches a statement of a list only through the
+    /// statements before it. `None` for other variables, an unreachable statement, and a value
+    /// that isn't a row of a certain type.
+    ///
+    /// Cost: O(statements of the function), to index them and to walk back from `statement` to
+    /// the assignment, and [`Self::resolved`] of the assignment.
+    ///
+    /// [`exec_assign_value`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L5185
+    /// [`exec_move_row_from_datum`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L7577
+    pub fn record_type_at(
+        &self,
+        dno: usize,
+        statement: usize,
+        file_context: &AnalysedFileContext,
+    ) -> Option<Type> {
+        let datums = &self.function.datums;
+        let Some(Datum::Rec(_)) = &datums.get(dno)?.node else {
+            return None;
+        };
+        let declared = self
+            .locations()?
+            .variables
+            .get(dno)?
+            .declared_type
+            .as_deref()?;
+        if !TypeName::parse(declared).is_some_and(|ty| ty.is_record()) {
+            return None;
+        }
+        let flow = &self.flow().statements;
+        if !flow.get(statement)?.reachable {
+            return None;
+        }
+        let statements: Vec<&PLpgSqlStmt> = self.function.statements().collect();
+        let mut current = statement;
+        let assign = loop {
+            current = flow.get(current)?.previous?;
+            if let Some(Stmt::StmtAssign(assign)) = &statements.get(current)?.node
+                && usize::try_from(assign.varno).ok() == Some(dno)
+            {
+                break assign;
+            }
+        };
+        // The statements between them are those of the list and the statements nested in them.
+        let assigns_record = |stmt: &&PLpgSqlStmt| {
+            stmt.targets().into_iter().any(|target| {
+                target == dno
+                    || datums
+                        .get(target)
+                        .is_some_and(|datum| datum.members().contains(&dno))
+            })
+        };
+        if statements
+            .get(current + 1..statement)?
+            .iter()
+            .any(assigns_record)
+        {
+            return None;
+        }
+        let value = self.resolved(assign.expr.as_ref()?, file_context)?;
+        let ty = value.value_type().filter(|_| !value.is_null())?;
+        (type_is_rowtype(file_context.catalog(), ty) == Decision::Known(true)).then(|| ty.clone())
+    }
+
+    /// The columns of the result of the function, or of each row of a `SETOF` function, if they
+    /// are certain. `None` for a `DO` block, a procedure, and a function returning `void` or a
+    /// pseudo-type like `record` or `trigger`.
+    pub fn result(&self, file_context: &AnalysedFileContext) -> Option<&ResultShape> {
+        self.result
+            .get_or_init(|| {
+                let NodeEnum::CreateFunctionStmt(n) = &*self.stmt.root else {
+                    return None;
+                };
+                if n.is_procedure {
+                    return None;
+                }
+                let declared = DeclaredResult::of(
+                    n,
+                    file_context.catalog(),
+                    file_context.session().search_path(),
+                )?;
+                match declared {
+                    DeclaredResult::Value { shape, .. } => shape,
+                    DeclaredResult::Void => None,
+                }
+            })
+            .as_ref()
+    }
+
+    /// Whether the datum `dno` is a variable of a type that is certainly not composite.
+    fn is_scalar(&self, dno: i32, file_context: &AnalysedFileContext) -> bool {
+        let Some(Some(ty)) = usize::try_from(dno)
+            .ok()
+            .and_then(|dno| self.datum_types(file_context).get(dno))
+        else {
+            return false;
+        };
+        type_is_rowtype(file_context.catalog(), ty) == Decision::Known(false)
+    }
+
+    /// The type of each datum of the function by `dno`, where it is certain, see
+    /// [`FunctionContext::plpgsql_datum_types`]. `NEW` and `OLD` of a trigger function have the
+    /// row type of the table of its triggers, see [`Self::trigger_relation`].
+    ///
+    /// Cost: a type lookup per parameter and variable, and [`Self::trigger_relation`], once.
+    pub fn datum_types(&self, file_context: &AnalysedFileContext) -> &[Option<Type>] {
+        self.datum_types.get_or_init(|| {
+            let catalog = file_context.catalog();
+            let search_path = file_context.session().search_path();
+            let mut types = FunctionContext::plpgsql_datum_types(
+                &self.stmt.root,
+                self.function,
+                self.locations()
+                    .map_or(&[][..], |locations| locations.variables.as_slice()),
+                catalog,
+                search_path,
+            );
+            let row_type = self.trigger_relation(file_context).and_then(|relation| {
+                let info = catalog
+                    .type_(Some(&relation.schema), &relation.name, search_path)
+                    .found()?;
+                (info.kind == Some(pgls_catalog::TypeKind::Composite)).then_some(info.id?)
+            });
+            if let Some(row_type) = row_type {
+                for dno in [self.function.new_varno, self.function.old_varno] {
+                    if let Some(ty) = usize::try_from(dno).ok().and_then(|dno| types.get_mut(dno)) {
+                        *ty = Some(Type::Named(row_type.clone()));
+                    }
+                }
+            }
+            types
+        })
+    }
+
+    /// The table that the triggers that run this trigger function are on, if it is one for all
+    /// of them and each fires for each row, so that `NEW` and `OLD` are rows of the table, like
+    /// plpgsql_check checks a trigger function with the table of its trigger. The triggers are
+    /// the `CREATE TRIGGER` statements of the file that run a function of this name, before or
+    /// after the function, and those of the database. The table is as the function sees it when
+    /// it is created. `None` for a function that isn't a trigger function for `INSERT`, `UPDATE`
+    /// and `DELETE`, if no trigger runs it, if one fires for each statement or is on another
+    /// table, or if a later statement of the file creates, alters or drops a table of the name,
+    /// which may change the row the function gets when the trigger fires.
+    ///
+    /// Cost: a pass over the statements of the file and the triggers of the database.
+    pub fn trigger_relation(&self, file_context: &AnalysedFileContext) -> Option<RelationInfo> {
+        if self.function.fn_is_trigger() != PLpgSqlTrigtype::PlpgsqlDmlTrigger {
+            return None;
+        }
+        let NodeEnum::CreateFunctionStmt(create) = &*self.stmt.root else {
+            return None;
+        };
+        let function = QualifiedName::of(&create.funcname)?;
+        let search_path = file_context.session().search_path();
+        let catalog = file_context.catalog();
+        // The tables, by schema and name, and whether every trigger fires for each row.
+        let mut tables: Vec<(Option<String>, String)> = Vec::new();
+        let mut every_row = true;
+        let stmts = file_context
+            .previous_stmts()
+            .iter()
+            .chain(file_context.later_stmts());
+        for stmt in stmts {
+            let NodeEnum::CreateTrigStmt(trigger) = stmt else {
+                continue;
+            };
+            if QualifiedName::of(&trigger.funcname).is_none_or(|name| name.name != function.name) {
+                continue;
+            }
+            let relation = trigger.relation.as_ref()?;
+            let name = QualifiedName::of_range_var(relation);
+            every_row &= trigger.row;
+            tables.push((name.schema.map(str::to_owned), name.name.to_owned()));
+        }
+        for trigger in catalog.snapshot_triggers_of(function.name) {
+            every_row &= trigger.affected == pgls_catalog::TriggerAffected::Row;
+            tables.push((
+                Some(trigger.table_schema.clone()),
+                trigger.table_name.clone(),
+            ));
+        }
+        if !every_row {
+            return None;
+        }
+        let mut relations = tables.iter().map(|(schema, name)| {
+            catalog
+                .relation(schema.as_deref(), name, search_path)
+                .found()
+        });
+        let first = relations.next()??;
+        let one_table = relations.all(|relation| {
+            relation.is_some_and(|relation| {
+                relation.schema == first.schema && relation.name == first.name
+            })
+        });
+        let changed_later = file_context.later_stmts().iter().any(|stmt| {
+            let named = |relation: Option<&RangeVar>| {
+                relation.is_some_and(|relation| relation.relname == first.name)
+            };
+            match stmt {
+                NodeEnum::CreateStmt(create) => named(create.relation.as_ref()),
+                NodeEnum::AlterTableStmt(alter) => named(alter.relation.as_ref()),
+                NodeEnum::RenameStmt(rename) => named(rename.relation.as_ref()),
+                NodeEnum::DropStmt(_) => stmt.iter().any(|node| {
+                    matches!(node, pgls_query::NodeRef::String(name) if name.sval == first.name)
+                }),
+                _ => false,
+            }
+        });
+        (one_table && !changed_later).then_some(first)
     }
 }

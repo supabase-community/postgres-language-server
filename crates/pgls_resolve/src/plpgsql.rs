@@ -12,6 +12,8 @@
 
 use std::sync::Arc;
 
+use pgls_catalog::typing::{Type, TypeId, normalize_type_name};
+use pgls_catalog::{Behavior, Catalog, TypeKind};
 use pgls_query::protobuf::{
     CreateFunctionStmt, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlPromiseType, PLpgSqlResolveOption,
     PLpgSqlStmt, PLpgSqlTrigtype, PLpgSqlTypeType, PLpgSqlVar, p_lpg_sql_datum::Node as Datum,
@@ -19,7 +21,7 @@ use pgls_query::protobuf::{
 };
 use pgls_query::{CASE_VARIABLE_PREFIX, Identifier, NodeEnum, QualifiedName};
 use pgls_query_ext::{
-    function_body::EmbeddedStatement,
+    function_body::{EmbeddedKind, EmbeddedStatement},
     plpgsql_body::{DeclaredVariable, PlpgsqlBody, VariableLocation},
 };
 use pgls_statement_splitter::plpgsql::{PlpgsqlDeclarationKind, PlpgsqlPieceKind, PlpgsqlSplit};
@@ -143,6 +145,17 @@ impl PlpgsqlVariable {
             declaration: None,
         }
     }
+
+    /// The variable's type, if it is certain, see [`Self::type_name`].
+    pub fn type_in(&self, catalog: &Catalog, search_path: &[String]) -> Option<Type> {
+        let info = catalog
+            .type_(Some("pg_catalog"), self.type_name.as_deref()?, search_path)
+            .found()?;
+        if info.kind == Some(TypeKind::Pseudo) {
+            return None;
+        }
+        info.id.map(Type::Named)
+    }
 }
 
 /// The names that a PL/pgSQL function declares, shared by the scopes of its expressions.
@@ -155,12 +168,23 @@ pub struct PlpgsqlNames {
     blocks: Vec<Block>,
     /// The names that `ALIAS FOR` declarations give to variables, which libpg_query's tree
     /// doesn't keep. `None` without the body's text, so that any name may be one.
-    aliases: Option<Vec<String>>,
+    aliases: Option<Vec<PlpgsqlAlias>>,
     /// What the body's `#variable_conflict` option sets, if it has one. Otherwise the
     /// `plpgsql.variable_conflict` setting applies.
     pub variable_conflict: Option<VariableConflict>,
     /// Whether the function is a trigger function for `INSERT`, `UPDATE` and `DELETE`.
     pub dml_trigger: bool,
+}
+
+/// A `name ALIAS FOR target` declaration ([`decl_aliasitem`]).
+///
+/// [`decl_aliasitem`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L618
+#[derive(Debug, PartialEq, Eq)]
+struct PlpgsqlAlias {
+    name: String,
+    /// The last name of the target, like `x` of `outer.x`, or a parameter `$n`. `None` if the
+    /// declaration has no target.
+    target: Option<String>,
 }
 
 /// The names of a PL/pgSQL function and the scope of each of its expressions, see
@@ -173,29 +197,24 @@ pub struct PlpgsqlScopes<'f> {
 }
 
 impl PlpgsqlNames {
-    /// The names of the PL/pgSQL function `function`, compiled from `stmt`, with the scope of
-    /// each of its expressions, see [`FunctionContext::plpgsql`], whose `locations` it takes. `None`
-    /// if `stmt` is no `CREATE FUNCTION`, `CREATE PROCEDURE` or `DO`, or a parameter can't be read.
+    /// The names of the PL/pgSQL function of `body`, the body of `stmt`, with the scope of each
+    /// of its expressions, see [`FunctionContext::plpgsql`], whose `locations` it takes. `None` if
+    /// `stmt` is no `CREATE FUNCTION`, `CREATE PROCEDURE` or `DO`, the body doesn't compile, or a
+    /// parameter can't be read.
     pub fn of<'f>(
         stmt: &NodeEnum,
-        function: &'f PLpgSqlFunction,
+        body: &'f PlpgsqlBody,
         locations: &[VariableLocation<'_>],
     ) -> Option<PlpgsqlScopes<'f>> {
-        let body = stmt.string_body();
-        let split = body.map(PlpgsqlSplit::new);
-        Self::of_split(stmt, function, split.as_ref().zip(body), locations)
-    }
-
-    /// [`Self::of`], with the split of the body and the body.
-    fn of_split<'f>(
-        stmt: &NodeEnum,
-        function: &'f PLpgSqlFunction,
-        body: Option<(&PlpgsqlSplit, &str)>,
-        locations: &[VariableLocation<'_>],
-    ) -> Option<PlpgsqlScopes<'f>> {
-        let (function_name, params) = FunctionContext::plpgsql_signature(stmt)?;
-        let (names, scopes) =
-            PlpgsqlNamesBuilder::build(function, &function_name, params.len(), body, locations);
+        let function = body.function()?;
+        let (function_name, params, volatility) = FunctionContext::plpgsql_signature(stmt)?;
+        let (names, scopes) = PlpgsqlNamesBuilder::build(
+            function,
+            &function_name,
+            params.len(),
+            Some((body.split(), body.value())),
+            locations,
+        );
         let names = Arc::new(names);
         let expressions = scopes
             .into_iter()
@@ -208,6 +227,7 @@ impl PlpgsqlNames {
                         block,
                         declared_before,
                     }),
+                    volatility,
                 };
                 (expr, context)
             })
@@ -329,6 +349,25 @@ pub(crate) enum PlpgsqlName {
 }
 
 impl PlpgsqlScope {
+    /// The scope of the dynamic SQL of a PL/pgSQL function, like `select 1` in
+    /// `EXECUTE 'select 1'`, which Postgres parses when the statement runs, without the names of
+    /// the function ([`exec_dynquery_with_params`]).
+    ///
+    /// [`exec_dynquery_with_params`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L8959
+    fn without_names() -> Self {
+        Self {
+            names: Arc::new(PlpgsqlNames {
+                variables: Vec::new(),
+                blocks: Vec::new(),
+                aliases: Some(Vec::new()),
+                variable_conflict: None,
+                dml_trigger: false,
+            }),
+            block: 0,
+            declared_before: 0,
+        }
+    }
+
     /// The blocks around the expression, innermost first.
     fn blocks(&self) -> impl Iterator<Item = &Block> {
         self.names.enclosing(self.block).map(|(_, block)| block)
@@ -420,7 +459,25 @@ impl PlpgsqlScope {
         self.names
             .aliases
             .as_ref()
-            .is_none_or(|aliases| aliases.iter().any(|alias| alias == name))
+            .is_none_or(|aliases| aliases.iter().any(|alias| alias.name == name))
+    }
+
+    /// The name that the alias `name` stands for, like `x` of `a ALIAS FOR outer.x`, or `$1`,
+    /// following an alias of an alias. `None` if `name` may be an alias of a name that isn't
+    /// known, or isn't one. The target may be any variable of that name in scope at the alias.
+    pub(crate) fn alias_target<'s>(&'s self, name: &'s str) -> Option<&'s str> {
+        let aliases = self.names.aliases.as_ref()?;
+        let mut name = name;
+        // Each step follows one alias, so more steps than aliases is a cycle.
+        for _ in 0..=aliases.len() {
+            let alias = aliases.iter().find(|alias| alias.name == name)?;
+            let target = alias.target.as_deref()?;
+            if !aliases.iter().any(|alias| alias.name == target) {
+                return Some(target);
+            }
+            name = target;
+        }
+        None
     }
 
     pub(crate) fn variable(&self, index: usize) -> Option<&PlpgsqlVariable> {
@@ -429,10 +486,10 @@ impl PlpgsqlScope {
 }
 
 impl FunctionContext {
-    /// The PL/pgSQL function `function`, compiled from `stmt` (its `CREATE FUNCTION`,
+    /// The PL/pgSQL function of `body`, the body of `stmt` (its `CREATE FUNCTION`,
     /// `CREATE PROCEDURE` or `DO`), with the names in scope at each of its expressions: one
     /// context per expression of [`PLpgSqlFunction::expressions`], in that order. `None` if `stmt`
-    /// is none of these or a parameter can't be read.
+    /// is none of these, the body doesn't compile, or a parameter can't be read.
     ///
     /// Every parameter is in scope, `OUT` and `TABLE` ones too, by name and as `$n`, counted over
     /// all of them ([`plpgsql_compile_callback`]). So are the variables of the enclosing blocks
@@ -443,60 +500,147 @@ impl FunctionContext {
     /// `locations` are where the datums of `function` are declared in `stmt`'s text, by `dno`,
     /// see [`PlpgsqlBody::locate`]; empty if they weren't located.
     ///
-    /// Cost: one walk over the statements, and a split of the body for `ALIAS FOR` and
-    /// `#variable_conflict` ([`PlpgsqlSplit`]); the contexts share the names, so each costs a copy
-    /// of the parameters.
+    /// Cost: one walk over the statements, and a pass over the split of the body for `ALIAS FOR`
+    /// and `#variable_conflict` ([`PlpgsqlSplit`]); the contexts share the names, so each costs a
+    /// copy of the parameters.
     ///
     /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L262
     pub fn plpgsql<'f>(
         stmt: &NodeEnum,
-        function: &'f PLpgSqlFunction,
+        body: &'f PlpgsqlBody,
         locations: &[VariableLocation<'_>],
     ) -> Option<Vec<(&'f PLpgSqlExpr, FunctionContext)>> {
-        PlpgsqlNames::of(stmt, function, locations).map(|scopes| scopes.expressions)
+        PlpgsqlNames::of(stmt, body, locations).map(|scopes| scopes.expressions)
     }
 
-    /// [`Self::plpgsql`], with the split of the body and the body.
-    fn plpgsql_with<'f>(
-        stmt: &NodeEnum,
-        function: &'f PLpgSqlFunction,
-        body: Option<(&PlpgsqlSplit, &str)>,
-        locations: &[VariableLocation<'_>],
-    ) -> Option<Vec<(&'f PLpgSqlExpr, FunctionContext)>> {
-        PlpgsqlNames::of_split(stmt, function, body, locations).map(|scopes| scopes.expressions)
-    }
-
-    /// The statements and expressions of the PL/pgSQL body of `stmt`, whose text is `sql` and
-    /// whose compiled body is `function`, where [`PlpgsqlBody::locate`] found them, in source
-    /// order, each with the names in scope at it, see [`Self::plpgsql`]. Expressions that aren't
-    /// statements are `SELECT`s of their value, see [`EmbeddedStatement::into_select`]. The
-    /// context is `None` where [`Self::plpgsql`] can't read the function.
+    /// The statements and expressions of `body`, the PL/pgSQL body of `stmt`, where
+    /// [`PlpgsqlBody::locate`] found them, in source order, each with the names in scope at it,
+    /// see [`Self::plpgsql`]. Expressions that aren't statements are `SELECT`s of their value, see
+    /// [`EmbeddedStatement::into_select`]. The statements of constant dynamic SQL see none of the
+    /// function's names or parameters, see [`EmbeddedKind::PlpgsqlDynamicStatement`]. The context
+    /// is `None` where [`Self::plpgsql`] can't read the function. Empty if the body doesn't
+    /// compile.
     ///
-    /// Cost: O(body) to locate the expressions, and [`Self::plpgsql`] on the same split.
+    /// Cost: O(body) to locate the expressions, and [`Self::plpgsql`].
     pub fn plpgsql_statements(
         stmt: &NodeEnum,
-        sql: &str,
-        function: &PLpgSqlFunction,
+        body: &PlpgsqlBody,
     ) -> Vec<(EmbeddedStatement, Option<FunctionContext>)> {
-        let Some(body) = PlpgsqlBody::of(stmt, sql) else {
+        let Some(function) = body.function() else {
             return Vec::new();
         };
         let locations = body.locate(function);
-        let mut contexts: FxHashMap<*const PLpgSqlExpr, FunctionContext> = Self::plpgsql_with(
-            stmt,
-            function,
-            Some((body.split(), body.value())),
-            &locations.variables,
-        )
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(expr, context)| (std::ptr::from_ref(expr), context))
-        .collect();
+        let mut contexts: FxHashMap<*const PLpgSqlExpr, FunctionContext> =
+            Self::plpgsql(stmt, body, &locations.variables)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(expr, context)| (std::ptr::from_ref(expr), context))
+                .collect();
+        let dynamic = contexts.values().next().map(|context| FunctionContext {
+            function_name: context.function_name.clone(),
+            params: Vec::new(),
+            plpgsql: Some(PlpgsqlScope::without_names()),
+            // The function runs the dynamic SQL, with its volatility.
+            volatility: context.volatility,
+        });
         locations
             .into_embedded()
             .into_iter()
-            .map(|(expr, embedded)| (embedded, contexts.remove(&std::ptr::from_ref(expr))))
+            .map(|(expr, embedded)| {
+                let context = match embedded.kind {
+                    EmbeddedKind::PlpgsqlDynamicStatement => dynamic.clone(),
+                    _ => contexts.remove(&std::ptr::from_ref(expr)),
+                };
+                (embedded, context)
+            })
             .collect()
+    }
+
+    /// The type of each datum of the PL/pgSQL function `function`, compiled from `stmt` (its
+    /// `CREATE FUNCTION`, `CREATE PROCEDURE` or `DO`), by `dno`: of its parameters, of the
+    /// variables whose type is certain, see [`PlpgsqlVariable::type_name`], of the variables
+    /// declared with a type that libpg_query doesn't know, like a domain, by its name, and of the
+    /// records declared with a composite type by its name, like `v users`, which PL/pgSQL
+    /// compiles as a record of that type ([`build_datatype`]). `locations` are where the datums are declared,
+    /// by `dno`, see [`PlpgsqlBody::locate`]; without them, records have no type. `None` for the
+    /// others, like `record`, `%ROWTYPE` and rows. Empty if `stmt` is none of these or a
+    /// parameter can't be read.
+    ///
+    /// Cost: a type lookup per parameter and variable, and a parse of the type of each record.
+    ///
+    /// [`build_datatype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L2068
+    pub fn plpgsql_datum_types(
+        stmt: &NodeEnum,
+        function: &PLpgSqlFunction,
+        locations: &[VariableLocation<'_>],
+        catalog: &Catalog,
+        search_path: &[String],
+    ) -> Vec<Option<Type>> {
+        let Some((_, params, _)) = Self::plpgsql_signature(stmt) else {
+            return Vec::new();
+        };
+        function
+            .datums
+            .iter()
+            .enumerate()
+            .map(|(dno, datum)| match (params.get(dno), &datum.node) {
+                // The parameters are the first datums.
+                (Some(param), _) => param.type_in(catalog, search_path),
+                (None, Some(Datum::Var(var))) => {
+                    PlpgsqlVariable::of_var(dno, var)
+                        .type_in(catalog, search_path)
+                        .or_else(|| {
+                            // A type outside `pg_catalog`, which libpg_query doesn't know.
+                            let declared = locations.get(dno)?.declared_type.as_deref()?;
+                            let (id, kind) = Self::declared_type(declared, catalog, search_path)?;
+                            (var.datatype.as_ref()?.typoid == 0
+                                && !matches!(kind, Some(TypeKind::Composite | TypeKind::Pseudo)))
+                            .then_some(Type::Named(id))
+                        })
+                }
+                // libpg_query compiles an unqualified type it doesn't know as `record`, like a
+                // domain of the file: the type as written tells.
+                (None, Some(Datum::Rec(_))) => {
+                    let declared = locations.get(dno)?.declared_type.as_deref()?;
+                    let (id, kind) = Self::declared_type(declared, catalog, search_path)?;
+                    (kind.is_some() && kind != Some(TypeKind::Pseudo)).then_some(Type::Named(id))
+                }
+                (None, _) => None,
+            })
+            .collect()
+    }
+
+    /// The type that `declared`, the type of a variable as written, names, like `users` or
+    /// `public.pos_int`, with its kind. `None` for `%TYPE` and `%ROWTYPE`, arrays, and names that
+    /// aren't certain.
+    fn declared_type(
+        declared: &str,
+        catalog: &Catalog,
+        search_path: &[String],
+    ) -> Option<(TypeId, Option<TypeKind>)> {
+        if declared.contains(['%', '[']) {
+            return None;
+        }
+        let root = pgls_query::parse(&format!("select null::{declared}"))
+            .ok()?
+            .into_root()?;
+        let NodeEnum::SelectStmt(select) = &root else {
+            return None;
+        };
+        let target = match select.target_list.first()?.node.as_ref()? {
+            NodeEnum::ResTarget(target) => target.val.as_deref()?.node.as_ref()?,
+            _ => return None,
+        };
+        let NodeEnum::TypeCast(cast) = target else {
+            return None;
+        };
+        let type_name = cast.type_name.as_ref()?;
+        if !type_name.array_bounds.is_empty() {
+            return None;
+        }
+        let id = normalize_type_name(catalog, type_name, search_path).0?;
+        let kind = catalog.type_by_id(&id).found()?.kind;
+        Some((id, kind))
     }
 
     /// The PL/pgSQL function of `stmt`, whose body `body` doesn't compile, with the names in scope
@@ -513,7 +657,7 @@ impl FunctionContext {
         body: &PlpgsqlBody,
         blocks: Vec<Vec<DeclaredVariable>>,
     ) -> Option<FunctionContext> {
-        let (function_name, params) = Self::plpgsql_signature(stmt)?;
+        let (function_name, params, volatility) = Self::plpgsql_signature(stmt)?;
         let mut variables = vec![PlpgsqlVariable {
             name: "found".to_owned(),
             lineno: 0,
@@ -576,12 +720,16 @@ impl FunctionContext {
                 block,
                 declared_before: usize::MAX,
             }),
+            volatility,
         })
     }
 
-    /// The name and the parameters of the PL/pgSQL function of `stmt`: its `CREATE FUNCTION`,
-    /// `CREATE PROCEDURE` or `DO`. `None` for other statements, or if a parameter can't be read.
-    fn plpgsql_signature(stmt: &NodeEnum) -> Option<(String, Vec<FunctionParam>)> {
+    /// The name, the parameters and the volatility (see [`FunctionContext::volatility`]) of the
+    /// PL/pgSQL function of `stmt`: its `CREATE FUNCTION`, `CREATE PROCEDURE` or `DO`. `None` for
+    /// other statements, or if a parameter can't be read.
+    fn plpgsql_signature(
+        stmt: &NodeEnum,
+    ) -> Option<(String, Vec<FunctionParam>, Option<Behavior>)> {
         match stmt {
             NodeEnum::CreateFunctionStmt(n) => {
                 let params = n
@@ -592,9 +740,9 @@ impl FunctionContext {
                         _ => None,
                     })
                     .collect::<Option<Vec<_>>>()?;
-                Some((Self::name_of(n)?, params))
+                Some((Self::name_of(n)?, params, Self::volatility_of(n)))
             }
-            NodeEnum::DoStmt(_) => Some((DO_BLOCK_LABEL.to_owned(), Vec::new())),
+            NodeEnum::DoStmt(_) => Some((DO_BLOCK_LABEL.to_owned(), Vec::new(), None)),
             _ => None,
         }
     }
@@ -951,14 +1099,31 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
     /// declare ([`decl_aliasitem`]).
     ///
     /// [`decl_aliasitem`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L618
-    fn aliases(split: &PlpgsqlSplit, body: &str) -> Vec<String> {
+    fn aliases(split: &PlpgsqlSplit, body: &str) -> Vec<PlpgsqlAlias> {
         split
             .declarations
             .iter()
             .filter(|declaration| declaration.kind == PlpgsqlDeclarationKind::Alias)
             .filter_map(|declaration| {
                 let name = body.get(std::ops::Range::<usize>::from(declaration.name))?;
-                Some(Identifier::new(name).name())
+                // The last token of the target is its last name or the parameter.
+                let target = declaration.alias_for.and_then(|target| {
+                    let tokens = split.tokens.get(split.token_index(target.start())..)?;
+                    let last = tokens
+                        .iter()
+                        .take_while(|token| token.range.end() <= target.end())
+                        .last()?;
+                    let text = body.get(std::ops::Range::<usize>::from(last.range))?;
+                    if last.is_word() {
+                        Some(Identifier::new(text).name())
+                    } else {
+                        text.starts_with('$').then(|| text.to_owned())
+                    }
+                });
+                Some(PlpgsqlAlias {
+                    name: Identifier::new(name).name(),
+                    target,
+                })
             })
             .collect()
     }

@@ -32,7 +32,7 @@
 
 use pgls_line_index::LineIndex;
 use pgls_pretty_print::FormatConfig;
-use pgls_query::PlpgsqlOutcome;
+use pgls_query_ext::plpgsql_oracle::PlpgsqlOutcome;
 use pgls_text_size::TextSize;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -636,7 +636,9 @@ impl Summary {
                     }
                 }
             }
-            let split = catch_unwind(AssertUnwindSafe(|| split.parser_difference(&sql)));
+            let split = catch_unwind(AssertUnwindSafe(|| {
+                split.parser_difference(&sql, pgls_pretty_print::normalize_ast)
+            }));
             if let Some(offset) = split.unwrap_or(Some(TextSize::from(0))) {
                 self.oracles.split.push(at(offset));
             }

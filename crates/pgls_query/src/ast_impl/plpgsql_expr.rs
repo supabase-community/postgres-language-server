@@ -1,5 +1,5 @@
 use crate::NodeEnum;
-use crate::protobuf::{PLpgSqlExpr, ScanToken, SelectStmt, Token};
+use crate::protobuf::{PLpgSqlExpr, ScanToken, SelectStmt, Token, a_const};
 
 /// The `parse_mode` of an expression that is a whole SQL statement, [`RAW_PARSE_DEFAULT`]. The
 /// others are expressions and assignments, like `x > 0` and `x := f(y)`.
@@ -39,6 +39,20 @@ impl PLpgSqlExpr {
         self.assignment().map(|(_, value)| value)
     }
 
+    /// The statement that Postgres parses the expression as: a statement as it is, and the
+    /// value of an expression or assignment as a `SELECT`, see [`Self::value`]. `None` if it
+    /// doesn't parse.
+    ///
+    /// Cost: a parse of the query.
+    pub fn statement(&self) -> Option<NodeEnum> {
+        let parsed = if self.is_statement() {
+            crate::parse(&self.query)
+        } else {
+            crate::parse(&format!("SELECT {}", self.value()?))
+        };
+        parsed.ok()?.into_root()
+    }
+
     /// The `SELECT` that Postgres parses the expression as: for an expression, the select list
     /// of its value and any clause of a `SELECT` after it, like `FROM` ([`PLpgSQL_Expr`]), see
     /// [`Self::value`], and for a statement, its query if that is a `SELECT`. `None` for other
@@ -55,6 +69,47 @@ impl PLpgSqlExpr {
         };
         match parsed.ok()?.into_root()? {
             NodeEnum::SelectStmt(select) => Some(*select),
+            _ => None,
+        }
+    }
+
+    /// The value of an expression that is a single string constant, like the SQL `select 1` of
+    /// `EXECUTE 'select 1'`, also an `E'...'`, `U&'...'` or dollar-quoted one, and one continued
+    /// on the next line. `None` for any other expression, like a concatenation, a cast or a call
+    /// of `format()`, whose value isn't certain before it runs.
+    ///
+    /// Cost: a scan and, for a string constant, a parse of the expression.
+    pub fn string_constant(&self) -> Option<String> {
+        let value = self.value()?;
+        let tokens: Vec<Token> = crate::scan(value)
+            .ok()?
+            .tokens
+            .iter()
+            .map(|token| token.token())
+            .filter(|token| !matches!(token, Token::SqlComment | Token::CComment))
+            .collect();
+        if !matches!(
+            tokens.as_slice(),
+            [Token::Sconst] | [Token::Usconst] | [Token::Usconst, Token::Uescape, Token::Sconst]
+        ) {
+            return None;
+        }
+        let NodeEnum::SelectStmt(select) =
+            crate::parse(&format!("SELECT {value}")).ok()?.into_root()?
+        else {
+            return None;
+        };
+        let [target] = select.target_list.as_slice() else {
+            return None;
+        };
+        let NodeEnum::ResTarget(target) = target.node.as_ref()? else {
+            return None;
+        };
+        match target.val.as_deref()?.node.as_ref()? {
+            NodeEnum::AConst(constant) => match constant.val.as_ref()? {
+                a_const::Val::Sval(string) => Some(string.sval.clone()),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -87,6 +142,39 @@ impl PLpgSqlExpr {
         let target = query.get(..usize::try_from(equals.start).ok()?)?.trim();
         let value = query.get(usize::try_from(equals.end).ok()?..)?;
         Some((target, value))
+    }
+
+    /// The pragmas of plpgsql_check that the expression gives, if it is one, see
+    /// [`SelectStmt::plpgsql_check_pragmas`](crate::protobuf::SelectStmt::plpgsql_check_pragmas):
+    /// the query of a `PERFORM` (`perform`), or a value like the default of
+    /// `aux int := plpgsql_check_pragma('disable:extra_warnings')`.
+    ///
+    /// Cost: parsing the query of an expression that mentions `pragma`.
+    pub fn plpgsql_check_pragmas(&self, perform: bool) -> Option<Vec<String>> {
+        // A pragma is a short call or string, so most queries are told apart without a parse.
+        if !self
+            .query
+            .as_bytes()
+            .windows("pragma".len())
+            .any(|word| word.eq_ignore_ascii_case(b"pragma"))
+        {
+            return None;
+        }
+        let query = if self.is_statement() {
+            crate::parse(&self.query)
+        } else {
+            crate::parse(&format!("SELECT {}", self.value()?))
+        };
+        match query.ok()?.into_root()? {
+            crate::NodeEnum::SelectStmt(select) => Some(
+                select
+                    .plpgsql_check_pragmas(perform)?
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            ),
+            _ => None,
+        }
     }
 
     /// The SQL of the expression, parsed the way PL/pgSQL has Postgres parse it, or its text as
@@ -188,6 +276,76 @@ mod tests {
         );
     }
 
+    /// Expressions and assignments parse as the `SELECT` of their value, statements as they are.
+    #[test]
+    fn statements_of_expressions() {
+        let result = parse_plpgsql(
+            "create function f(a int) returns int language plpgsql as $$
+            declare
+              x int := a + 1;
+            begin
+              x := x * 2;
+              insert into t values (x) returning x into x;
+              return x + 1;
+            end $$",
+        )
+        .unwrap();
+        let function = result.function().unwrap();
+        let statements: Vec<_> = function
+            .expressions()
+            .map(|expr| expr.statement().unwrap().deparse().unwrap())
+            .collect();
+        assert_eq!(
+            statements,
+            [
+                "SELECT a + 1",
+                "SELECT x * 2",
+                "INSERT INTO t VALUES (x) RETURNING x",
+                "SELECT x + 1"
+            ]
+        );
+    }
+
+    #[test]
+    fn string_constants() {
+        let result = parse_plpgsql(
+            r"create function f(t text) returns void language plpgsql as $f$
+            begin
+              execute 'select ''a''';
+              execute E'select \'b\'';
+              execute U&'select !0063' uescape '!';
+              execute $q$select 'd'$q$;
+              execute 'select '
+                'e' /* continued */;
+              execute 'select ' || t;
+              execute 'select 1'::text;
+              execute format('select %L', t);
+              execute t;
+            end $f$",
+        )
+        .unwrap();
+        let function = result.function().unwrap();
+        let constants: Vec<_> = function
+            .statements()
+            .filter_map(|stmt| stmt.dynamic_query())
+            .map(|query| query.string_constant())
+            .collect();
+        assert_eq!(
+            constants,
+            [
+                Some("select 'a'".to_owned()),
+                Some("select 'b'".to_owned()),
+                Some("select c".to_owned()),
+                Some("select 'd'".to_owned()),
+                Some("select e".to_owned()),
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+    }
+
     #[test]
     fn assignments_have_a_target_and_a_value() {
         let result = parse_plpgsql(
@@ -220,6 +378,39 @@ mod tests {
                 ("r.f := 'a:=b'", Some(("r.f", " 'a:=b'"))),
                 ("x > 0", None),
                 ("x + 1", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn pragmas_in_performs_and_defaults() {
+        let result = parse_plpgsql(
+            "create function f() returns void language plpgsql as $$
+            declare
+              aux int := plpgsql_check_pragma('disable:extra_warnings', 'disable:check');
+              s text := 'pragma:disable:check';
+            begin
+              perform plpgsql_check_pragma('enable:check');
+              perform 'PRAGMA:disable:other_warnings';
+              perform pragmatic();
+            end $$",
+        )
+        .unwrap();
+        let function = result.function().unwrap();
+        let pragmas: Vec<_> = function
+            .expressions()
+            .map(|expr| expr.plpgsql_check_pragmas(expr.is_statement()))
+            .collect();
+        let owned = |pragmas: &[&str]| Some(pragmas.iter().map(|p| p.to_string()).collect());
+        assert_eq!(
+            pragmas,
+            [
+                owned(&["disable:extra_warnings", "disable:check"]),
+                // A string is a pragma only in a `PERFORM`.
+                None,
+                owned(&["enable:check"]),
+                owned(&["disable:other_warnings"]),
+                None,
             ]
         );
     }

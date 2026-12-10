@@ -17,20 +17,26 @@ mod linter_options;
 mod linter_registry;
 mod linter_rule;
 pub mod options;
+mod plpgsql_check_scope;
 mod registry;
 mod transaction_block;
 
 // Re-export linter-specific types
-pub use linter_context::{FileKind, LinterRuleContext, PlpgsqlFunctionContext, StatementContext};
+pub use linter_context::{
+    FileKind, LinterRuleContext, PlpgsqlAssignment, PlpgsqlFunctionContext, PlpgsqlReturn,
+    PlpgsqlReturnValue, PlpgsqlRowTarget, PlpgsqlTarget, ResolvedExpression, StatementContext,
+};
 pub use linter_options::{LinterOptions, LinterRules, RuleOptions};
 pub use linter_registry::{
     LinterRegistryRuleParams, LinterRuleRegistry, LinterRuleRegistryBuilder,
 };
 pub use linter_rule::{LinterDiagnostic, LinterRule, RuleFix, RuleScope};
 pub use pgls_walk::{
-    AnalysableStatement, AnalysedFileContext, Direction, ResolveOptions, STOP_CHECK_INTERVAL, Unit,
-    UnparsableStatement, Walk, WalkParams, WalkState, is_plain_query, walk_statements,
+    AnalysableStatement, AnalysedFileContext, CollectReferences, Direction, ResolveOptions,
+    STOP_CHECK_INTERVAL, Unit, UnparsableStatement, Walk, WalkParams, WalkState, is_plain_query,
+    walk_statements,
 };
+pub use plpgsql_check_scope::PlpgsqlCheckScope;
 
 pub static METADATA: LazyLock<MetadataRegistry> = LazyLock::new(|| {
     let mut metadata = MetadataRegistry::default();
@@ -121,6 +127,10 @@ pub struct AnalysisResult {
     /// How often each rule that ran was called and how long it took, in the order the rules
     /// ran. Empty unless the analyser was built [`Analyser::with_rule_timings`].
     pub rule_timings: Vec<RuleTiming>,
+    /// Where the pragmas and in-comment options of plpgsql_check in the PL/pgSQL functions of
+    /// the file turn checks off, in the order in which they start, see [`PlpgsqlCheckScope`]. The
+    /// suppressions of the file apply them.
+    pub plpgsql_check_scopes: Vec<PlpgsqlCheckScope>,
 }
 
 /// How often a rule was called in one analysis, and how long the calls took in all.
@@ -202,9 +212,12 @@ impl<'a> Analyser<'a> {
             })
             .collect();
         let collect_lookups = rules.iter().any(|rule| rule.reads_lookups);
-        let function_rules = rules
+        let collect_references = rules
             .iter()
-            .any(|rule| rule.scope == RuleScope::PlpgsqlFunction);
+            .map(|rule| rule.reads_references)
+            .max()
+            .unwrap_or_default();
+        let function_rules = rules.iter().any(|rule| rule.scope != RuleScope::Statement);
         if self.rule_timings {
             result.rule_timings = rules
                 .iter()
@@ -237,7 +250,7 @@ impl<'a> Analyser<'a> {
             from: None,
             checkpoints: &[],
             resolve: ResolveOptions {
-                collect_references: false,
+                collect_references,
                 collect_lookups,
             },
             should_stop,
@@ -265,11 +278,45 @@ impl<'a> Analyser<'a> {
 
             // The rules over whole PL/pgSQL functions run once per function, on the statement
             // that creates it.
-            let plpgsql_function = (function_rules && stmt.function.is_none())
-                .then(|| stmt.plpgsql_function())
+            let plpgsql_body = (function_rules && stmt.function.is_none())
+                .then(|| stmt.plpgsql_body())
                 .flatten();
+            let body = if plpgsql_body.is_some() {
+                stmt.body_statements(&params.stmts)
+            } else {
+                &[]
+            };
             let statement = StatementContext::new(stmt, collect_lookups)
-                .with_plpgsql(plpgsql_function.as_deref());
+                .with_plpgsql(plpgsql_body.as_deref(), body);
+            // Code written for plpgsql_check turns its checks off with pragmas and in-comment
+            // options, which suppress the rules that port them.
+            if let Some(sql) = stmt
+                .sql
+                .as_deref()
+                .filter(|sql| stmt.function.is_none() && PlpgsqlCheckScope::mentioned_in(sql))
+            {
+                // The body was only read for the rules over whole functions if one is on.
+                let unread = match plpgsql_body {
+                    Some(_) => None,
+                    None => stmt.plpgsql_body(),
+                };
+                let len = TextSize::of(sql);
+                let scopes = match statement.plpgsql() {
+                    Some(plpgsql) => Some(PlpgsqlCheckScope::of(plpgsql, len)),
+                    None => unread
+                        .as_deref()
+                        .and_then(|unread| PlpgsqlFunctionContext::new(stmt, unread, body))
+                        .map(|plpgsql| PlpgsqlCheckScope::of(&plpgsql, len)),
+                };
+                if let Some(scopes) = scopes {
+                    result
+                        .plpgsql_check_scopes
+                        .extend(scopes.into_iter().map(|mut scope| {
+                            scope.range = stmt.document_range(scope.range);
+                            scope
+                        }));
+                }
+            }
             let plpgsql = stmt.is_plpgsql();
             // The pragmas of plpgsql_check in a PL/pgSQL body are calls of its function, like
             // `PERFORM plpgsql_check_pragma('disable:check')`, which no rule reports.
@@ -380,6 +427,18 @@ fn debug_assert_in_statement(diagnostic: &LinterDiagnostic, stmt: &AnalysableSta
 
 #[cfg(test)]
 pub(crate) fn spanned_texts(group: &str, rule: &str, sql: &str) -> Vec<String> {
+    spanned_texts_of(group, rule, sql, false)
+}
+
+/// Like [`spanned_texts`], with the statements of function bodies after their function, like the
+/// workspace passes them.
+#[cfg(test)]
+pub(crate) fn spanned_texts_with_bodies(group: &str, rule: &str, sql: &str) -> Vec<String> {
+    spanned_texts_of(group, rule, sql, true)
+}
+
+#[cfg(test)]
+fn spanned_texts_of(group: &str, rule: &str, sql: &str, bodies: bool) -> Vec<String> {
     let rule_filter = pgls_analyse::RuleFilter::Rule(group, rule);
     let options = LinterOptions::default();
     let analyser = Analyser::new(AnalyserConfig {
@@ -389,13 +448,14 @@ pub(crate) fn spanned_texts(group: &str, rule: &str, sql: &str) -> Vec<String> {
             ..Default::default()
         },
     });
-    // Each statement, so that later ones see the objects that earlier ones create.
+    // Each statement, so that later ones see the objects that earlier ones create, followed by
+    // the statements of its function body if `bodies`.
     let stmts = pgls_query::parse(sql)
         .unwrap()
         .protobuf
         .stmts
         .into_iter()
-        .map(|raw| {
+        .flat_map(|raw| {
             let start = usize::try_from(raw.stmt_location).unwrap();
             let end = match raw.stmt_len {
                 0 => sql.len(),
@@ -405,7 +465,12 @@ pub(crate) fn spanned_texts(group: &str, rule: &str, sql: &str) -> Vec<String> {
             let start = TextSize::from(u32::try_from(end - text.len()).unwrap());
             let range = TextRange::at(start, TextSize::of(text));
             let root = pgls_query::parse(text).unwrap().into_root().unwrap();
-            AnalysableStatement::new(root, range).with_sql(text)
+            let body = if bodies {
+                AnalysableStatement::function_body(&root, text, range)
+            } else {
+                Vec::new()
+            };
+            std::iter::once(AnalysableStatement::new(root, range).with_sql(text)).chain(body)
         })
         .collect();
     analyser
@@ -616,12 +681,10 @@ mod tests {
         });
         let create = "create function f() returns void language plpgsql as $$
             begin perform plpgsql_check_pragma('disable:check'); end $$";
-        let function = pgls_query::parse_plpgsql(create)
-            .unwrap()
-            .into_functions()
-            .remove(0);
-        let create = pgls_query::parse(create).unwrap().into_root().unwrap();
-        let (_, scope) = pgls_resolve::FunctionContext::plpgsql(&create, &function, &[])
+        let sql = create;
+        let create = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let body = pgls_query_ext::plpgsql_body::PlpgsqlBody::of(&create, sql).unwrap();
+        let (_, scope) = pgls_resolve::FunctionContext::plpgsql(&create, &body, &[])
             .unwrap()
             .remove(0);
         let reported = |function: Option<pgls_resolve::FunctionContext>| {
@@ -852,14 +915,23 @@ create function g() returns void language plpgsql as 'begin perform ''x'' || mis
 
     /// Linting a PL/pgSQL function costs O(statements and expressions of its body): each is
     /// resolved once with the names in scope at it, and its scope costs a copy of the function's
-    /// parameters. 4,000 functions with four statements and expressions each, with every rule and
-    /// typechecking on. In a release build, 20,000 such functions (100,000 statements) take
-    /// 5.3 s.
+    /// parameters. The rules over whole functions read the statements that the walk parsed, and
+    /// don't parse them again. Functions with four statements and expressions each, with every
+    /// rule and typechecking on: 4,000 of them take less than 8 times as long as 1,000, which
+    /// holds on any machine, where a quadratic cost would take 16 times as long. In a release
+    /// build, 20,000 such functions (100,000 statements) take 5.3 s.
     #[test]
     fn plpgsql_bodies_are_linted_in_linear_time() {
+        let few = lint_plpgsql_functions(1_000);
+        let many = lint_plpgsql_functions(4_000);
+        assert!(many < few * 8, "1,000 functions: {few:?}, 4,000: {many:?}");
+    }
+
+    /// Lints `functions` PL/pgSQL functions, checks what is reported and returns how long the
+    /// analyser took, without parsing them and loading the catalog.
+    fn lint_plpgsql_functions(functions: usize) -> std::time::Duration {
         use pgls_text_size::TextSize;
 
-        let functions = 4_000;
         let function = |i: usize| {
             format!(
                 "create function f{i}(a int4) returns int4 language plpgsql as $$
@@ -893,23 +965,35 @@ end $$;\n"
             options: &options,
             filter: AnalysisFilter::default(),
         });
+        let catalog_base = Some(regress_catalog());
         let started = std::time::Instant::now();
         let result = analyser.analyse(crate::AnalyserParams {
             stmts,
-            catalog_base: Some(regress_catalog()),
+            catalog_base,
             search_path: vec!["public".into()],
             typecheck: true,
             ..Default::default()
         });
         let elapsed = started.elapsed();
         assert_eq!(result.statements.len(), functions * 5);
+        // Each function only reads, so it could be STABLE.
+        let could_be_stable = |diagnostic: &&LinterDiagnostic| {
+            diagnostic.get_category_name() == "lint/preferLowerVolatility"
+        };
+        assert_eq!(
+            result.diagnostics.iter().filter(could_be_stable).count(),
+            functions
+        );
         let in_bodies = result
             .diagnostics
             .iter()
-            .filter(|diagnostic| !diagnostic.get_category_name().starts_with("lint/require"))
+            .filter(|diagnostic| {
+                !diagnostic.get_category_name().starts_with("lint/require")
+                    && !could_be_stable(diagnostic)
+            })
             .count();
         assert_eq!(in_bodies, 0, "{:?}", result.diagnostics.first());
-        assert!(elapsed < std::time::Duration::from_secs(60), "{elapsed:?}");
+        elapsed
     }
 
     /// Top-level statements and the statements of a SQL function body between them are found by

@@ -1,6 +1,7 @@
 use std::{collections::HashSet, ops::Range, sync::Arc};
 
 use pgls_catalog::{Catalog, CatalogBase, Session, TransactionMode};
+use pgls_query_ext::plpgsql_compile::PlpgsqlCompiled;
 use pgls_text_size::{TextRange, TextSize};
 
 use crate::{
@@ -507,17 +508,18 @@ impl CatalogFunctions {
             return;
         }
         let may_change_catalog = language != Language::PlPgSql
-            || stmt.sql.as_deref().is_none_or(|sql| {
-                crate::plpgsql::may_change_catalog(
-                    sql,
-                    |stmt| self.called_by(stmt),
-                    |name| self.names.contains(name),
-                    !self.names.is_empty(),
-                )
-                .unwrap_or_else(|error| {
-                    !check_function_bodies || error.is_false_positive_without_catalog()
-                })
-            });
+            || stmt
+                .plpgsql_body()
+                .is_none_or(|body| match body.compiled() {
+                    PlpgsqlCompiled::Function(function) => crate::plpgsql::may_change_catalog(
+                        function,
+                        |stmt| self.called_by(stmt),
+                        |name| self.names.contains(name),
+                        !self.names.is_empty(),
+                    ),
+                    PlpgsqlCompiled::RejectedWithoutCatalog(_) => true,
+                    PlpgsqlCompiled::Rejected(_) => !check_function_bodies,
+                });
         if may_change_catalog {
             Arc::make_mut(&mut self.names).insert(name.to_owned());
         }
@@ -651,7 +653,10 @@ fn may_change_catalog(sql: &str) -> bool {
 }
 
 /// Whether the statement only reads or writes rows, without changing the catalog or the
-/// session.
+/// session. `TRUNCATE` removes the rows of tables, and the catalog keeps the same objects
+/// ([`ExecuteTruncate`]).
+///
+/// [`ExecuteTruncate`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L1870
 pub fn is_plain_query(root: &pgls_query::NodeEnum) -> bool {
     use pgls_query::NodeEnum;
     match root {
@@ -659,7 +664,8 @@ pub fn is_plain_query(root: &pgls_query::NodeEnum) -> bool {
         NodeEnum::InsertStmt(_)
         | NodeEnum::UpdateStmt(_)
         | NodeEnum::DeleteStmt(_)
-        | NodeEnum::MergeStmt(_) => true,
+        | NodeEnum::MergeStmt(_)
+        | NodeEnum::TruncateStmt(_) => true,
         _ => false,
     }
 }
@@ -881,6 +887,7 @@ select * from scratch;";
             function_name: "create_and_insert".to_string(),
             params: Vec::new(),
             plpgsql: None,
+            volatility: None,
         };
         let mut stmts = Vec::new();
         let statement_ranges = pgls_statement_splitter::split(sql).ranges;
@@ -962,6 +969,7 @@ select * from scratch;";
             plpgsql("insert into t values (1);"),
             [false, false, false, false]
         );
+        assert_eq!(plpgsql("truncate t;"), [false, false, false, false]);
         // Postgres rejects the body, so the function doesn't exist (42804), unless it doesn't
         // compile bodies.
         assert_eq!(

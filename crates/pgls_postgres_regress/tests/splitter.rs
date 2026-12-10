@@ -153,7 +153,11 @@ fn splitter_cuts_where_the_grammar_does() {
             let split = pgls_statement_splitter::split(&sql);
             if split.missed_cut(&sql).is_some() {
                 missed.push(sql);
-            } else if split.parser_difference(&sql).is_some() && !split.has_bare_label_cut(&sql) {
+            } else if split
+                .parser_difference(&sql, pgls_pretty_print::normalize_ast)
+                .is_some()
+                && !split.has_bare_label_cut(&sql)
+            {
                 cut_whole.push(sql);
             }
         }

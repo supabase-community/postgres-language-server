@@ -14,19 +14,19 @@ declare_lint_rule! {
     /// `void` or a set, or have `OUT` parameters, procedures, event triggers and `DO` blocks may
     /// end without one: PL/pgSQL returns there for them ([`plpgsql_compile_callback`]).
     ///
-    /// By default, the rule reports a function when no `RETURN` of its body can be reached, so
-    /// that every call that doesn't raise an error fails. With the option `report` set to
-    /// `"possible"`, it also reports a function when some path reaches the end of the body,
+    /// The rule reports a function when no `RETURN` of its body can be reached, so that every
+    /// call that doesn't raise an error fails, and when some path reaches the end of the body,
     /// whatever the values of the conditions: an `IF` without `ELSE`, a `WHILE` or `FOR` loop,
     /// which may run zero times, an `EXIT` from a labelled block, or an exception handler that
     /// doesn't return. Such a function only fails for the values that take that path, like a
-    /// trigger function that handles `INSERT` and `UPDATE` but is also fired on `DELETE`.
+    /// trigger function that handles `INSERT` and `UPDATE` but is also fired on `DELETE`. With
+    /// the option `report` set to `"certain"`, it only reports the functions that always fail.
     ///
     /// ```json,ignore
     /// {
     ///   "linter": {
     ///     "rules": {
-    ///       "requireReturn": { "level": "warn", "options": { "report": "possible" } }
+    ///       "requireReturn": { "level": "warn", "options": { "report": "certain" } }
     ///     }
     ///   }
     /// }
@@ -81,10 +81,10 @@ declare_lint_rule! {
 #[serde(rename_all = "camelCase")]
 pub enum RequireReturnReport {
     /// Functions in which no `RETURN` of the body can be reached, like plpgsql_check's error.
-    #[default]
     Certain,
     /// Also functions in which some path reaches the end of the body, like plpgsql_check's
     /// warning.
+    #[default]
     Possible,
 }
 
@@ -94,7 +94,7 @@ pub enum RequireReturnReport {
 #[serde(rename_all = "camelCase", default)]
 pub struct RequireReturnOptions {
     /// Which functions to report: `"certain"`, those in which no `RETURN` of the body can be
-    /// reached (the default), or `"possible"`, also those in which some path reaches the end.
+    /// reached, or `"possible"`, also those in which some path reaches the end (the default).
     pub report: RequireReturnReport,
 }
 
@@ -176,10 +176,10 @@ mod tests {
         );
     }
 
-    /// By default, not where some path returns.
+    /// By default, also where some path returns.
     #[test]
-    fn reports_only_certain_ends_by_default() {
-        assert!(
+    fn reports_possible_ends_by_default() {
+        assert_eq!(
             spans(
                 "create function f(a int) returns int language plpgsql as $$
                 begin
@@ -187,8 +187,8 @@ mod tests {
                     return a;
                   end if;
                 end $$"
-            )
-            .is_empty()
+            ),
+            ["begin"]
         );
     }
 }

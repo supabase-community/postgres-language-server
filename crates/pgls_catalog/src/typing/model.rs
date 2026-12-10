@@ -9,6 +9,45 @@ pub enum TypeId {
     File(u64),
 }
 
+/// The built-in types, and their arrays, that an implicit or assignment cast with a function
+/// that isn't `IMMUTABLE` converts from or to: `date`, `time`, `timestamp`, `timestamptz` and
+/// `timetz` (the time zone), `money` (`lc_monetary`) and `regclass` (the search path). Found in
+/// `pg_cast` on Postgres 15 and 18, by the oids of `pg_type.dat`.
+const TYPES_WITH_MUTABLE_CASTS_OIDS: &[i64] = &[
+    790, 791, // money
+    1082, 1182, // date
+    1083, 1183, // time
+    1114, 1115, // timestamp
+    1184, 1185, // timestamptz
+    1266, 1270, // timetz
+    2205, 2210, // regclass
+];
+
+/// Objects with an oid below `FirstNormalObjectId` come with Postgres.
+///
+/// [`FirstNormalObjectId`]: https://github.com/postgres/postgres/blob/REL_18_6/src/include/access/transam.h#L197
+const FIRST_NORMAL_OBJECT_ID: i64 = 16384;
+
+impl TypeId {
+    /// Whether the type comes with Postgres.
+    pub fn is_builtin(&self) -> bool {
+        matches!(self, Self::Snapshot(oid) if (1..FIRST_NORMAL_OBJECT_ID).contains(oid))
+    }
+
+    /// Whether Postgres may convert a value from or to the type with a function that isn't
+    /// `IMMUTABLE` without a cast in the query: in the arguments of a call or an operator, or
+    /// when it assigns a value. True for the types of [`TYPES_WITH_MUTABLE_CASTS_OIDS`] and for
+    /// those that don't come with Postgres, like domains, whose casts aren't known.
+    pub fn may_cast_mutably(&self) -> bool {
+        match self {
+            Self::Snapshot(oid) => {
+                !self.is_builtin() || TYPES_WITH_MUTABLE_CASTS_OIDS.contains(oid)
+            }
+            Self::File(_) => true,
+        }
+    }
+}
+
 /// A known SQL type value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type {
@@ -61,6 +100,9 @@ pub enum Selection<T> {
 pub enum CoercionContext {
     Implicit,
     Assignment,
+    /// A PL/pgSQL assignment: an assignment cast, or else through the types' text. No cast has
+    /// this context.
+    Plpgsql,
     Explicit,
 }
 

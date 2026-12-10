@@ -17,7 +17,7 @@ export interface PullFileDiagnosticsParams {
 }
 export type RuleCategories = RuleCategory[];
 /**
- * Whether a diagnostics pull checks the statements against the database: EXPLAIN for the statements whose references all come unchanged from the database, and plpgsql_check for PL/pgSQL functions. The checks take a round trip per statement, seconds on long files, so the language server runs them when a file is opened or saved, and reuses their results while the user types.
+ * Whether a diagnostics pull checks the statements against the database: EXPLAIN for the statements whose references all come unchanged from the database. The checks take a round trip per statement, seconds on long files, so the language server runs them when a file is opened or saved, and reuses their results while the user types.
  */
 export type DatabaseChecks = "run" | "reuse";
 export type RuleCode = string;
@@ -144,16 +144,23 @@ export type Category =
   | "lint/generatedColumnAssignment"
   | "lint/identifierTooLong"
   | "lint/insertColumnMismatch"
+  | "lint/intoTargetMismatch"
+  | "lint/invalidCallArgument"
   | "lint/invalidCast"
   | "lint/invalidDropTypeSignature"
   | "lint/invalidFormatString"
   | "lint/invalidMerge"
   | "lint/invalidSelectInto"
+  | "lint/invalidSequenceReference"
   | "lint/lockTimeoutWarning"
   | "lint/missingFromClauseEntry"
   | "lint/multipleAlterTable"
+  | "lint/noAutomaticVariableAssignment"
+  | "lint/noCompositeOutParameter"
   | "lint/noConstantAssignment"
+  | "lint/noConstantExecute"
   | "lint/noCopyClientInFunction"
+  | "lint/noImplicitAssignmentCast"
   | "lint/noIntoWithoutReturning"
   | "lint/noLabeledExpression"
   | "lint/noMultiColumnExpression"
@@ -165,16 +172,26 @@ export type Category =
   | "lint/noShadowedVariables"
   | "lint/noStackedDiagnosticsOutsideHandler"
   | "lint/noTransactionControlInFunction"
+  | "lint/noUnassignedOutParameters"
+  | "lint/noUnassignedRecord"
+  | "lint/noUndefinedExecuteParameters"
   | "lint/noUnreachableCode"
+  | "lint/noUnreadParameters"
   | "lint/noUnreadVariables"
+  | "lint/noUnsafeDynamicSql"
+  | "lint/noUnusedExecuteParameters"
   | "lint/noUnusedFormatArguments"
+  | "lint/noUnusedParameters"
   | "lint/noUnusedVariables"
   | "lint/noWriteInStableFunction"
   | "lint/operatorTypeMismatch"
+  | "lint/plpgsqlReturnTypeMismatch"
+  | "lint/plpgsqlTypeMismatch"
   | "lint/preferAssignment"
   | "lint/preferBigInt"
   | "lint/preferIdentity"
   | "lint/preferJsonb"
+  | "lint/preferLowerVolatility"
   | "lint/preferRobustStmts"
   | "lint/preferTextField"
   | "lint/preferTimestamptz"
@@ -189,6 +206,7 @@ export type Category =
   | "lint/requireConcurrentReindex"
   | "lint/requireEnumValueOrdering"
   | "lint/requireFunctionSchema"
+  | "lint/requireFunctionSearchPath"
   | "lint/requireIdleInTransactionTimeout"
   | "lint/requireOperatorSchema"
   | "lint/requireRelationSchema"
@@ -205,6 +223,7 @@ export type Category =
   | "lint/unknownRelation"
   | "lint/unknownSchema"
   | "lint/unknownType"
+  | "lint/volatilityMismatch"
   | "pglinter/extensionNotInstalled"
   | "pglinter/ruleDisabledInExtension"
   | "pglinter/base/compositePrimaryKeyTooManyColumns"
@@ -770,7 +789,7 @@ export interface PartialConfiguration {
    */
   pglinter?: PartialPglinterConfiguration;
   /**
-   * The configuration for plpgsql_check
+   * Deprecated and ignored: PL/pgSQL bodies are checked by the linter's rules, see docs/features/plpgsql.md.
    */
   plpgsqlCheck?: PartialPlPgSqlCheckConfiguration;
   /**
@@ -1001,55 +1020,55 @@ export interface PartialPglinterConfiguration {
   rules?: PglinterRules;
 }
 /**
- * The configuration for plpgsql_check.
+ * Deprecated and ignored: PL/pgSQL bodies are checked by the linter's rules, see docs/features/plpgsql.md.
  */
 export interface PartialPlPgSqlCheckConfiguration {
   /**
-   * Enable all warnings, overriding individual warning parameters. `false` by default.
+   * Deprecated and ignored. Turned all of plpgsql_check's warnings on.
    */
   allWarnings?: boolean;
   /**
-   * Detect deprecated patterns like explicit cursor name assignments in refcursor variables. `false` by default.
+   * Deprecated and ignored. Showed plpgsql_check's compatibility warnings.
    */
   compatibilityWarnings?: boolean;
   /**
-   * Permit variables holding constant values to be used like constants. `true` by default.
+   * Deprecated and ignored. Traced constant values in plpgsql_check.
    */
   constantTracing?: boolean;
   /**
-   * if `false`, it disables the feature and plpgsql_check won't be executed. `true` by default
+   * Deprecated and ignored. Turned the plpgsql_check integration on or off.
    */
   enabled?: boolean;
   /**
-   * Show warnings regarding missing RETURN statements, shadowed variables, dead code, and unused parameters. `true` by default.
+   * Deprecated and ignored. Showed plpgsql_check's extra warnings.
    */
   extraWarnings?: boolean;
   /**
-   * Stop processing at the first error. `true` by default.
+   * Deprecated and ignored. Stopped plpgsql_check at the first error.
    */
   fatalErrors?: boolean;
   /**
-   * Raise warnings when in-comment options are utilized. `false` by default.
+   * Deprecated and ignored. Warned about plpgsql_check's in-comment options.
    */
   incommentOptionsUsageWarning?: boolean;
   /**
-   * Show warnings about attribute count mismatches, variable overlaps, unused variables, and unwanted casting. `true` by default.
+   * Deprecated and ignored. Showed plpgsql_check's other warnings.
    */
   otherWarnings?: boolean;
   /**
-   * Flag performance issues like declared types with modifiers and implicit casts that may prevent index usage. `false` by default.
+   * Deprecated and ignored. Showed plpgsql_check's performance warnings.
    */
   performanceWarnings?: boolean;
   /**
-   * Identify potential SQL injection vulnerabilities in dynamic statements. `false` by default.
+   * Deprecated and ignored. Showed plpgsql_check's security warnings.
    */
   securityWarnings?: boolean;
   /**
-   * Activate in-comment options embedded in function source code. `true` by default.
+   * Deprecated and ignored. Read plpgsql_check's in-comment options.
    */
   useIncommentOptions?: boolean;
   /**
-   * Disable all warnings, overriding individual warning parameters. `false` by default.
+   * Deprecated and ignored. Turned all of plpgsql_check's warnings off.
    */
   withoutWarnings?: boolean;
 }
@@ -1190,6 +1209,10 @@ export interface LinterGroups {
    */
   safety?: RulePlainConfiguration;
   /**
+   * Code that can be exploited or that depends on an attacker-controlled search path. Not enabled by the recommended preset.
+   */
+  security?: RulePlainConfiguration;
+  /**
    * Schema design preferences. Not enabled by the recommended preset.
    */
   style?: RulePlainConfiguration;
@@ -1232,7 +1255,7 @@ export interface LinterRules {
    */
   ambiguousColumn?: RuleConfiguration_for_Null;
   /**
-   * An expression assigned to a column cannot be coerced to that column's type.
+   * An expression assigned to a column or a PL/pgSQL variable cannot be coerced to its type.
    */
   assignmentTypeMismatch?: RuleConfiguration_for_Null;
   /**
@@ -1464,6 +1487,14 @@ export interface LinterRules {
    */
   insertColumnMismatch?: RuleConfiguration_for_Null;
   /**
+   * A query of a PL/pgSQL function or DO block returns more or fewer columns than the variables it is assigned to.
+   */
+  intoTargetMismatch?: RuleConfiguration_for_Null;
+  /**
+   * A CALL in a PL/pgSQL function or DO block passes something other than a variable to an output parameter of the procedure.
+   */
+  invalidCallArgument?: RuleConfiguration_for_Null;
+  /**
    * An explicit cast is not permitted between the source and target types.
    */
   invalidCast?: RuleConfiguration_for_Null;
@@ -1484,6 +1515,10 @@ export interface LinterRules {
    */
   invalidSelectInto?: RuleConfiguration_for_Null;
   /**
+   * nextval, currval or setval of a relation that isn't a sequence.
+   */
+  invalidSequenceReference?: RuleConfiguration_for_Null;
+  /**
    * Taking a dangerous lock without setting a lock timeout can cause indefinite blocking.
    */
   lockTimeoutWarning?: RuleConfiguration_for_Null;
@@ -1496,15 +1531,31 @@ export interface LinterRules {
    */
   multipleAlterTable?: RuleConfiguration_for_Null;
   /**
-   * A CONSTANT variable passed to an output parameter of a procedure.
+   * Assignments to the variables that PL/pgSQL sets itself: the variable of an integer FOR loop, FOUND and the TG_ variables.
+   */
+  noAutomaticVariableAssignment?: RuleConfiguration_for_Null;
+  /**
+   * Composite OUT parameters of a PL/pgSQL function or procedure with other OUT parameters.
+   */
+  noCompositeOutParameter?: RuleConfiguration_for_Null;
+  /**
+   * A CONSTANT variable passed to an output parameter of a procedure, or opened as a cursor without a name.
    */
   noConstantAssignment?: RuleConfiguration_for_Null;
+  /**
+   * A PL/pgSQL EXECUTE of a string constant without parameters, which can be a plain SQL statement.
+   */
+  noConstantExecute?: RuleConfiguration_for_Null;
   /**
    * COPY FROM STDIN or COPY TO STDOUT in PL/pgSQL.
    */
   noCopyClientInFunction?: RuleConfiguration_for_Null;
   /**
-   * INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING.
+   * A value of a PL/pgSQL function or DO block that is converted to the type of the variable it is assigned to each time it runs.
+   */
+  noImplicitAssignmentCast?: RuleConfiguration_for_Null;
+  /**
+   * INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING, or RETURN QUERY of a statement that returns no rows.
    */
   noIntoWithoutReturning?: RuleConfiguration_for_Null;
   /**
@@ -1548,17 +1599,45 @@ export interface LinterRules {
    */
   noTransactionControlInFunction?: RuleConfiguration_for_Null;
   /**
+   * OUT parameters of a PL/pgSQL function or procedure that its body never assigns.
+   */
+  noUnassignedOutParameters?: RuleConfiguration_for_Null;
+  /**
+   * A record variable of a PL/pgSQL function or DO block whose fields are used, but that is never assigned.
+   */
+  noUnassignedRecord?: RuleConfiguration_for_Null;
+  /**
+   * A $n in the SQL of a PL/pgSQL EXECUTE that its USING clause passes no value for.
+   */
+  noUndefinedExecuteParameters?: RuleConfiguration_for_Null;
+  /**
    * Statements that control can never reach in a PL/pgSQL function or DO block.
    */
   noUnreachableCode?: RuleConfiguration_for_Null;
+  /**
+   * Parameters of a PL/pgSQL function or procedure that its body assigns but never reads.
+   */
+  noUnreadParameters?: RuleConfiguration_for_Null;
   /**
    * Variables of a PL/pgSQL function or DO block that are assigned but never read.
    */
   noUnreadVariables?: RuleConfiguration_for_Null;
   /**
+   * A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoting it.
+   */
+  noUnsafeDynamicSql?: RuleConfiguration_for_Null;
+  /**
+   * A value of the USING clause of a PL/pgSQL EXECUTE that its SQL never reads.
+   */
+  noUnusedExecuteParameters?: RuleConfiguration_for_Null;
+  /**
    * A format() call passes an argument that its format string never reads.
    */
   noUnusedFormatArguments?: RuleConfiguration_for_Null;
+  /**
+   * Parameters of a PL/pgSQL function or procedure that its body never uses.
+   */
+  noUnusedParameters?: RuleConfiguration_for_Null;
   /**
    * Variables that a PL/pgSQL function or DO block declares but never uses.
    */
@@ -1571,6 +1650,14 @@ export interface LinterRules {
    * An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates.
    */
   operatorTypeMismatch?: RuleConfiguration_for_Null;
+  /**
+   * A PL/pgSQL function returns a row that doesn't match its declared result.
+   */
+  plpgsqlReturnTypeMismatch?: RuleConfiguration_for_Null;
+  /**
+   * A FOREACH loop of a PL/pgSQL function or DO block over a value that isn't an array, or with a loop variable that doesn't match its SLICE.
+   */
+  plpgsqlTypeMismatch?: RuleConfiguration_for_Null;
   /**
    * SELECT expr INTO variable without a FROM in a PL/pgSQL function or DO block, where an assignment variable := expr does the same.
    */
@@ -1587,6 +1674,10 @@ export interface LinterRules {
    * Prefer JSONB over JSON types.
    */
   preferJsonb?: RuleConfiguration_for_Null;
+  /**
+   * A PL/pgSQL function that could be declared STABLE or IMMUTABLE.
+   */
+  preferLowerVolatility?: RuleConfiguration_for_Null;
   /**
    * Prefer statements with guards for robustness in migrations.
    */
@@ -1647,6 +1738,10 @@ export interface LinterRules {
    * Function calls should be schema-qualified.
    */
   requireFunctionSchema?: RuleConfiguration_for_Null;
+  /**
+   * A SQL or PL/pgSQL function or procedure without a safe search_path of its own.
+   */
+  requireFunctionSearchPath?: RuleConfiguration_for_Null;
   /**
    * Dangerous lock statements should be preceded by SET idle_in_transaction_session_timeout.
    */
@@ -1715,6 +1810,10 @@ export interface LinterRules {
    * A type does not exist.
    */
   unknownType?: RuleConfiguration_for_Null;
+  /**
+   * A query in an IMMUTABLE or STABLE function that is more volatile than the function.
+   */
+  volatilityMismatch?: RuleConfiguration_for_Null;
 }
 /**
  * The version of a migration, as the configuration writes it: a number, or a string that the migration tool reads in its own format.
@@ -2097,7 +2196,7 @@ export interface PreferBigIntOptions {
 }
 export interface RequireReturnOptions {
   /**
-   * Which functions to report: `"certain"`, those in which no `RETURN` of the body can be reached (the default), or `"possible"`, also those in which some path reaches the end.
+   * Which functions to report: `"certain"`, those in which no `RETURN` of the body can be reached, or `"possible"`, also those in which some path reaches the end (the default).
    */
   report?: RequireReturnReport;
 }

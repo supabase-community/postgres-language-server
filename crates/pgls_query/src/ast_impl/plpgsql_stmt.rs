@@ -1,4 +1,4 @@
-use crate::protobuf::{PLpgSqlExpr, PLpgSqlStmt, p_lpg_sql_stmt::Node};
+use crate::protobuf::{PLpgSqlExpr, PLpgSqlStmt, PLpgSqlStmtRaise, p_lpg_sql_stmt::Node};
 
 impl PLpgSqlStmt {
     /// The label that this block or loop declares, like `outer` in `<<outer>> LOOP`. `None` for
@@ -51,6 +51,26 @@ impl PLpgSqlStmt {
             Some(Node::StmtDynfors(stmt)) => stmt.body.iter().collect(),
             _ => Vec::new(),
         }
+    }
+
+    /// Whether the statement has a body of statements that ends with an `END`, like an `IF`, a
+    /// `CASE`, a loop or a block, even if its lists of statements are empty.
+    pub fn has_body(&self) -> bool {
+        matches!(
+            self.node,
+            Some(
+                Node::StmtBlock(_)
+                    | Node::StmtIf(_)
+                    | Node::StmtCase(_)
+                    | Node::StmtLoop(_)
+                    | Node::StmtWhile(_)
+                    | Node::StmtFori(_)
+                    | Node::StmtFors(_)
+                    | Node::StmtForc(_)
+                    | Node::StmtForeachA(_)
+                    | Node::StmtDynfors(_)
+            )
+        )
     }
 
     /// The expressions of this statement, not those of the statements nested in it.
@@ -238,25 +258,120 @@ impl PLpgSqlStmt {
         usize::try_from(dno).ok().into_iter().collect()
     }
 
+    /// The values of the `USING` clause of a statement that runs dynamic SQL, see
+    /// [`Self::dynamic_query`], which the SQL reads as `$1`, `$2` and so on. Empty for other
+    /// statements.
+    pub fn dynamic_parameters(&self) -> &[PLpgSqlExpr] {
+        match self.node.as_ref() {
+            Some(Node::StmtDynexecute(stmt)) => &stmt.params,
+            Some(Node::StmtDynfors(stmt)) => &stmt.params,
+            Some(Node::StmtReturnQuery(stmt)) => &stmt.params,
+            Some(Node::StmtOpen(stmt)) => &stmt.params,
+            _ => &[],
+        }
+    }
+
+    /// The numbers of the `$n` parameters that the dynamic SQL of the statement reads, sorted and
+    /// without repeats, if its query is a string constant ([`PLpgSqlExpr::string_constant`]) that
+    /// parses. `None` for other statements, and if the `$n` of a statement of the SQL aren't the
+    /// values of the `USING` clause, see [`NodeEnum::passed_parameters`].
+    ///
+    /// Cost: a scan and two parses of the query, and a walk over the parsed SQL.
+    ///
+    /// [`NodeEnum::passed_parameters`]: crate::NodeEnum::passed_parameters
+    pub fn dynamic_sql_parameters(&self) -> Option<Vec<i32>> {
+        let sql = self.dynamic_query()?.string_constant()?;
+        let parsed = crate::parse(&sql).ok()?;
+        let mut numbers = Vec::new();
+        for stmt in parsed.stmts() {
+            numbers.extend(
+                stmt.passed_parameters()?
+                    .into_iter()
+                    .map(|param| param.number),
+            );
+        }
+        numbers.sort_unstable();
+        numbers.dedup();
+        Some(numbers)
+    }
+
     /// Whether the statement is a `PERFORM` of a pragma of the plpgsql_check extension, like
     /// `PERFORM plpgsql_check_pragma('disable:check')` or `PERFORM 'PRAGMA:disable:check'`, see
     /// [`SelectStmt::is_plpgsql_check_pragma`](crate::protobuf::SelectStmt::is_plpgsql_check_pragma).
     ///
     /// Cost: parsing the query of a `PERFORM` that mentions `pragma`.
     pub fn is_plpgsql_check_pragma(&self) -> bool {
+        self.plpgsql_check_pragmas().is_some()
+    }
+
+    /// The pragmas of plpgsql_check that the statement gives, if it is a `PERFORM` of a pragma,
+    /// see [`PLpgSqlExpr::plpgsql_check_pragmas`].
+    ///
+    /// Cost: parsing the query of a `PERFORM` that mentions `pragma`.
+    pub fn plpgsql_check_pragmas(&self) -> Option<Vec<String>> {
         let Some(Node::StmtPerform(perform)) = &self.node else {
-            return false;
+            return None;
         };
-        let Some(query) = perform.expr.as_ref().map(|expr| expr.query.as_str()) else {
-            return false;
-        };
-        // A pragma is a short call or string, so most queries are told apart without a parse.
-        if !query.to_ascii_lowercase().contains("pragma") {
-            return false;
-        }
-        matches!(
-            crate::parse(query).ok().and_then(|parsed| parsed.into_root()),
-            Some(crate::NodeEnum::SelectStmt(select)) if select.is_plpgsql_check_pragma(true)
+        perform.expr.as_ref()?.plpgsql_check_pragmas(true)
+    }
+}
+
+impl PLpgSqlStmtRaise {
+    /// The level of a `RAISE EXCEPTION`, `ERROR` ([`elog.h`]).
+    ///
+    /// [`elog.h`]: https://github.com/postgres/postgres/blob/REL_18_6/src/include/utils/elog.h#L52
+    const ERROR_LEVEL: i32 = 21;
+
+    /// Whether the `RAISE` raises an error: its level is `EXCEPTION`. The other levels only
+    /// report a message.
+    pub fn raises_error(&self) -> bool {
+        self.elog_level >= Self::ERROR_LEVEL
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::parse_plpgsql;
+
+    #[test]
+    fn parameters_of_dynamic_sql() {
+        let result = parse_plpgsql(
+            "create function f(a int, t text) returns setof int language plpgsql as $f$
+            declare r record; c refcursor;
+            begin
+              execute 'select $2, $1, $2' using a, t;
+              for r in execute 'select 1' loop end loop;
+              return query execute 'select $1; select $3' using a;
+              open c for execute 'select $1' using a;
+              execute 'prepare p as select $1';
+              execute 'select ' || t using a;
+              execute 'select (' into r;
+              return query select a;
+            end $f$",
         )
+        .unwrap();
+        let function = result.function().unwrap();
+        let parameters: Vec<_> = function
+            .statements()
+            .filter(|stmt| stmt.dynamic_query().is_some())
+            .map(|stmt| {
+                (
+                    stmt.dynamic_sql_parameters(),
+                    stmt.dynamic_parameters().len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            parameters,
+            [
+                (Some(vec![1, 2]), 2),
+                (Some(vec![]), 0),
+                (Some(vec![1, 3]), 1),
+                (Some(vec![1]), 1),
+                (None, 0),
+                (None, 1),
+                (None, 0),
+            ]
+        );
     }
 }

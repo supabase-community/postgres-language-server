@@ -2,7 +2,7 @@
 source: crates/pgls_analyser/tests/postgres_regress.rs
 expression: "report(&version, &analysed, &rejected, &artefacts, &known_false_positives)"
 ---
-REL_17_11: 46227 statements and 1903 in function bodies, 1796 findings on statements Postgres rejected
+REL_17_11: 46227 statements and 1946 in function bodies, 1796 findings on statements Postgres rejected
 
 ambiguousColumn 42702: 6
 ambiguousColumn 42712: 2
@@ -36,6 +36,10 @@ unknownType 42704: 88
 unknownType 42P01: 2
 
 Known artefacts
+copy2.sql:431:1 (body)
+  `check_con_function` is declared IMMUTABLE while `row_to_json` is STABLE, for a check constraint that the test needs
+plpgsql.sql:1937:1
+  `constant_refcursor()` tests that `OPEN` of a `CONSTANT` refcursor without a value fails when it runs
 plpgsql.sql:2221:1 (body)
   `excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in exception handlers, which Postgres checks when they run
 plpgsql.sql:2221:1 (body)
@@ -44,6 +48,14 @@ plpgsql.sql:2229:1 (body)
   `excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in exception handlers, which Postgres checks when they run
 plpgsql.sql:2229:1 (body)
   `excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in exception handlers, which Postgres checks when they run
+plpgsql.sql:3119:1
+  `compos()` tests that returning a row of an integer and an unknown literal from a function returning `compostype` fails when it runs
+plpgsql.sql:3187:1
+  `compos()` tests that returning an integer variable from a function returning `compostype` fails when it runs
+plpgsql.sql:3999:1
+  `foreach_test` tests that `FOREACH ... SLICE` into an integer variable fails when it runs
+sqljson.sql:158:1 (body)
+  `mood_to_json` is declared IMMUTABLE while `to_json` is STABLE, for a cast that the test needs
 transactions.sql:108:1
   `DROP TABLE writetest` fails in a read-only session, so the table still exists
 transactions.sql:110:1
@@ -58,6 +70,8 @@ triggers.sql:713:1 (body)
   `ALTER TABLE main_table DROP COLUMN b` is rolled back, so the trigger function of `main_view` still finds `b`
 triggers.sql:713:1 (body)
   `ALTER TABLE main_table DROP COLUMN b` is rolled back, so the trigger function of `main_view` still finds `b`
+vacuum.sql:51:1 (body)
+  `wrap_do_analyze` is declared IMMUTABLE so that an index expression can call the VOLATILE `do_analyze`, to test `ANALYZE` while an index is built
 
 Findings
 aggregates.sql:23:1 42P01 unknownRelation

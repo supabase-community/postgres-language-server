@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use pgls_query::protobuf::{PLpgSqlDatum, PLpgSqlFunction};
+use pgls_query_ext::plpgsql_body::PlpgsqlBody;
+use pgls_statement_splitter::plpgsql::PlpgsqlDeclaration;
 
 pub(crate) use crate::codegen::token_kind::TokenKind;
-use crate::plpgsql_declarations::Declaration;
 use crate::{Comment, FormatConfig};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -43,9 +44,10 @@ pub(crate) enum LayoutEvent {
 /// Collects layout events for the renderer.
 ///
 /// The emitter holds the configuration because some options decide which tokens exist at all,
-/// such as where a comma sits in a list, and not merely how a token is rendered.
+/// such as where a comma sits in a list, and not merely how a token is rendered. `'b` is the
+/// lifetime of the PL/pgSQL body that is emitted, see [`Self::set_plpgsql_body`].
 #[derive(Debug)]
-pub(crate) struct EventEmitter {
+pub(crate) struct EventEmitter<'b> {
     pub events: Vec<LayoutEvent>,
     config: FormatConfig,
     /// Comments still waiting to be emitted before a node, by source location.
@@ -70,17 +72,19 @@ pub(crate) struct EventEmitter {
     /// The `INTO` clause of a PL/pgSQL `SELECT`, which the next `SELECT` writes after its select
     /// list, see [`Self::set_select_into`].
     select_into: Option<Vec<LayoutEvent>>,
-    /// The variables of the PL/pgSQL function whose body is emitted, by number (`dno`).
-    plpgsql_datums: Vec<PLpgSqlDatum>,
-    /// The declarations of that body as written, by the number of the variable they declare.
-    plpgsql_declarations: HashMap<i32, Declaration>,
+    /// The body of the PL/pgSQL function that is emitted, with its split and the function that
+    /// libpg_query compiled of it.
+    plpgsql_body: Option<&'b PlpgsqlBody>,
+    /// The declaration of each variable as an index into the declarations of the split, by the
+    /// number of the variable, see [`PlpgsqlSplit::declarations_by_dno`].
+    ///
+    /// [`PlpgsqlSplit::declarations_by_dno`]: pgls_statement_splitter::plpgsql::PlpgsqlSplit::declarations_by_dno
+    plpgsql_declarations: Vec<Option<usize>>,
     /// The variables that are arguments of a cursor, which the cursor's declaration declares.
     plpgsql_cursor_arguments: HashSet<i32>,
-    /// The variable of the function's output parameters, which `RETURN` returns without a value.
-    plpgsql_out_param_varno: i32,
 }
 
-impl EventEmitter {
+impl<'b> EventEmitter<'b> {
     /// An emitter without comments, for unit tests that look at the events.
     #[cfg(test)]
     pub(crate) fn new(config: FormatConfig) -> Self {
@@ -120,34 +124,53 @@ impl EventEmitter {
             node_locations: Vec::new(),
             comments_after_separator: Vec::new(),
             select_into: None,
-            plpgsql_datums: Vec::new(),
-            plpgsql_declarations: HashMap::new(),
+            plpgsql_body: None,
+            plpgsql_declarations: Vec::new(),
             plpgsql_cursor_arguments: HashSet::new(),
-            plpgsql_out_param_varno: -1,
         }
     }
 
-    /// The PL/pgSQL function whose body is emitted, and the declarations of the body as written,
-    /// which its statements and declarations refer to.
-    pub(crate) fn set_plpgsql_function(
+    /// The PL/pgSQL body that is emitted, whose function its statements and declarations refer
+    /// to, with the declaration of each variable of the function, see
+    /// [`PlpgsqlSplit::declarations_by_dno`]. The emitter borrows the body and copies nothing of
+    /// it.
+    ///
+    /// [`PlpgsqlSplit::declarations_by_dno`]: pgls_statement_splitter::plpgsql::PlpgsqlSplit::declarations_by_dno
+    pub(crate) fn set_plpgsql_body(
         &mut self,
-        function: &PLpgSqlFunction,
-        declarations: HashMap<i32, Declaration>,
+        body: &'b PlpgsqlBody,
+        declarations: Vec<Option<usize>>,
     ) {
-        self.plpgsql_datums = function.datums.clone();
-        self.plpgsql_cursor_arguments = function.cursor_arguments();
-        self.plpgsql_out_param_varno = function.out_param_varno;
+        self.plpgsql_cursor_arguments = body
+            .function()
+            .map(PLpgSqlFunction::cursor_arguments)
+            .unwrap_or_default();
+        self.plpgsql_body = Some(body);
         self.plpgsql_declarations = declarations;
     }
 
-    /// The variable `dno` of the PL/pgSQL function, see [`Self::set_plpgsql_function`].
-    pub(crate) fn plpgsql_datum(&self, dno: i32) -> Option<&PLpgSqlDatum> {
-        self.plpgsql_datums.get(usize::try_from(dno).ok()?)
+    /// The function of the PL/pgSQL body that is emitted, see [`Self::set_plpgsql_body`].
+    fn plpgsql_function(&self) -> Option<&'b PLpgSqlFunction> {
+        self.plpgsql_body?.function()
+    }
+
+    /// The variable `dno` of the PL/pgSQL function.
+    pub(crate) fn plpgsql_datum(&self, dno: i32) -> Option<&'b PLpgSqlDatum> {
+        self.plpgsql_function()?
+            .datums
+            .get(usize::try_from(dno).ok()?)
     }
 
     /// The declaration of the variable `dno` as written.
-    pub(crate) fn plpgsql_declaration(&self, dno: i32) -> Option<&Declaration> {
-        self.plpgsql_declarations.get(&dno)
+    pub(crate) fn plpgsql_declaration(&self, dno: i32) -> Option<PlpgsqlDeclaration> {
+        let index = (*self.plpgsql_declarations.get(usize::try_from(dno).ok()?)?)?;
+        self.plpgsql_body?.split().declarations.get(index).copied()
+    }
+
+    /// The PL/pgSQL body that is emitted, whose value the ranges of its split and declarations
+    /// are in.
+    pub(crate) fn plpgsql_body(&self) -> Option<&'b PlpgsqlBody> {
+        self.plpgsql_body
     }
 
     /// Whether the variable `dno` is an argument of a cursor, which isn't declared on its own.
@@ -157,7 +180,8 @@ impl EventEmitter {
 
     /// The variable of the function's output parameters, `-1` without them.
     pub(crate) fn plpgsql_out_param_varno(&self) -> i32 {
-        self.plpgsql_out_param_varno
+        self.plpgsql_function()
+            .map_or(-1, |function| function.out_param_varno)
     }
 
     /// Hands the events of a PL/pgSQL `INTO target` to the `SELECT` emitted next, which writes

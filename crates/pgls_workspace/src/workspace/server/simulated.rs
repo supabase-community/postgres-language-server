@@ -33,7 +33,7 @@ use crate::settings::DatabaseSettings;
 pub struct Recording {
     /// The catalog of each schema.
     catalogs: Vec<Arc<Snapshot>>,
-    /// The results of the checks (typecheck and plpgsql_check) of each statement, by schema.
+    /// The results of the checks (typecheck) of each statement, by schema.
     checks: Vec<HashMap<String, RecordedCheck>>,
     /// The executed statements that change a schema, `(from, statement, to)`.
     executions: Vec<(usize, String, usize)>,
@@ -47,7 +47,6 @@ pub struct Recording {
 #[derive(Clone, Serialize, Deserialize)]
 struct RecordedCheck {
     diagnostics: Vec<SDiagnostic>,
-    plpgsql_checked: bool,
 }
 
 /// What breaks a database of the simulation.
@@ -271,7 +270,6 @@ impl SimulatedDatabase {
                     .and_then(|checks| checks.get(id.content()))
                     .map(|check| StatementDatabaseResult {
                         diagnostics: check.diagnostics.clone(),
-                        plpgsql_checked: check.plpgsql_checked,
                     })
                     .unwrap_or_default();
                 (id, range, result)
@@ -424,7 +422,6 @@ impl Recording {
                     if let Some(result) = doc.database_results().first_result(&id) {
                         let check = RecordedCheck {
                             diagnostics: result.diagnostics.clone(),
-                            plpgsql_checked: result.plpgsql_checked,
                         };
                         checks.insert(statement.to_string(), check);
                     }

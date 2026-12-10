@@ -12,6 +12,11 @@ use crate::protobuf::{self, PLpgSqlFunction};
 /// in `stmt`, one per statement, and returns libpg_query's parse trees of them. Their SQL
 /// statements and expressions are kept as text, see [`protobuf::PLpgSqlExpr`].
 ///
+/// libpg_query has no catalog, so it fails on some functions that Postgres accepts, see
+/// [`Error::needs_catalog`] and [`Error::record_variable`]. `pgls_query_ext`'s `PlpgsqlCompiled`
+/// compiles such functions again with variables of unknown type, and tells which of its errors
+/// are false.
+///
 /// # Example
 ///
 /// ```rust
@@ -85,6 +90,10 @@ impl PlpgsqlParseResult {
         &self.functions
     }
 
+    pub fn functions_mut(&mut self) -> &mut [PLpgSqlFunction] {
+        &mut self.functions
+    }
+
     pub fn into_functions(self) -> Vec<PLpgSqlFunction> {
         self.functions
     }
@@ -120,6 +129,16 @@ const NO_CATALOG_ERRORS: &[&str] = &[
 static COMPOSITE_TYPE_ERROR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"\\?"([^"\\]+\.[^"\\]+)\\?" is not a known variable"#).unwrap());
 
+/// See [`RecordVariableError::IntoList`].
+const RECORD_IN_INTO_LIST_ERROR: &str = "record variable cannot be part of multiple-item INTO list";
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "the pattern is a constant, which `recognises_record_variables_in_a_multiple_item_into_list` compiles"
+)]
+static NOT_SCALAR_ERROR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\\?"([^"\\]+)\\?" is not a scalar variable"#).unwrap());
+
 impl Error {
     /// The line of the body in the context of an error of [`parse_plpgsql`], `compilation of
     /// PL/pgSQL function "f" near line 3` ([`plpgsql_compile_error_callback`]), counted like
@@ -153,8 +172,9 @@ impl Error {
 
     /// Whether [`parse_plpgsql`] reports this error on a function that may be valid, because
     /// libpg_query compiles it without a catalog: it doesn't know the fields of a composite type
-    /// or any type outside `pg_catalog`.
-    pub fn is_false_positive_without_catalog(&self) -> bool {
+    /// or any type outside `pg_catalog`. See [`Self::record_variable`] for errors about
+    /// variables it reads as `record`.
+    pub fn needs_catalog(&self) -> bool {
         match self {
             Error::Plpgsql { message, .. } => {
                 COMPOSITE_TYPE_ERROR_RE.is_match(message)
@@ -165,6 +185,34 @@ impl Error {
             _ => false,
         }
     }
+
+    /// The error of [`parse_plpgsql`] about a variable that PL/pgSQL reads as a record, which
+    /// libpg_query also raises for a variable of an unknown type, like an enum, because it reads
+    /// the type as `record`. Postgres raises it only for a variable it reads as a record.
+    pub fn record_variable(&self) -> Option<RecordVariableError<'_>> {
+        let Error::Plpgsql { message, .. } = self else {
+            return None;
+        };
+        if message.contains(RECORD_IN_INTO_LIST_ERROR) {
+            return Some(RecordVariableError::IntoList);
+        }
+        let name = NOT_SCALAR_ERROR_RE.captures(message)?.get(1)?;
+        Some(RecordVariableError::NotScalar(name.as_str()))
+    }
+}
+
+/// An error of [`parse_plpgsql`] about a record variable, see [`Error::record_variable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordVariableError<'a> {
+    /// `record variable cannot be part of multiple-item INTO list`, about the first variable of
+    /// an `INTO` list of more than one.
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3614-L3627
+    IntoList,
+    /// `"m" is not a scalar variable`, about the variable `m`, a later variable of an `INTO`
+    /// list or the target of `GET DIAGNOSTICS`.
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3678-L3687
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L1160-L1174
+    NotScalar(&'a str),
 }
 
 #[cfg(test)]
@@ -586,33 +634,33 @@ mod tests {
 
     #[test]
     fn recognises_composite_type_errors() {
-        assert!(
-            Error::Plpgsql {
-                message: r#""v_row.id" is not a known variable"#.to_string(),
-                lineno: None,
-            }
-            .is_false_positive_without_catalog()
-        );
-        assert!(
-            !Error::Plpgsql {
-                message: r#""v_id" is not a known variable"#.to_string(),
-                lineno: None,
-            }
-            .is_false_positive_without_catalog()
-        );
+        let error = |message: &str| Error::Plpgsql {
+            message: message.to_owned(),
+            lineno: None,
+        };
+        assert!(error(r#""v_row.id" is not a known variable"#).needs_catalog());
+        assert!(!error(r#""v_id" is not a known variable"#).needs_catalog());
     }
 
     #[test]
-    fn recognises_errors_on_functions_valid_without_a_catalog() {
-        for input in [
-            "create function f(x my_enum[]) returns void language plpgsql as $$ begin end $$",
-            "create function f() returns my_enum[] language plpgsql as $$ begin return null; end $$",
-            "create function f() returns void language plpgsql as $$ declare u auth.users; begin end $$",
-            "create function f(variadic b int[]) returns void language plpgsql as $$ begin end $$",
-            "create function f() returns void language plpgsql as $$ declare x my_type[]; begin end $$",
+    fn recognises_record_variables_in_a_multiple_item_into_list() {
+        for (input, expected) in [
+            (
+                "create function f() returns void language plpgsql as $$ declare r record; x int; begin select 1, 2 into r, x; end $$",
+                RecordVariableError::IntoList,
+            ),
+            (
+                "create function f() returns void language plpgsql as $$ declare r record; x int; begin select 1, 2 into x, r; end $$",
+                RecordVariableError::NotScalar("r"),
+            ),
+            (
+                "create function f() returns void language plpgsql as $$ declare r record; begin get diagnostics r = row_count; end $$",
+                RecordVariableError::NotScalar("r"),
+            ),
         ] {
             let err = parse_plpgsql(input).expect_err(input);
-            assert!(err.is_false_positive_without_catalog(), "{input}: {err}");
+            assert_eq!(err.record_variable(), Some(expected), "{input}: {err}");
+            assert!(!err.needs_catalog(), "{input}: {err}");
         }
     }
 

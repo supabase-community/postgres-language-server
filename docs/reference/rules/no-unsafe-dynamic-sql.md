@@ -1,0 +1,95 @@
+# noUnsafeDynamicSql
+
+**Group** [`security`](../rules.md#security) · **Since** `Unreleased`  
+**Diagnostic** `lint/noUnsafeDynamicSql`
+
+**Sources**: inspired by [`plpgsql_check/sql-injection`](https://github.com/okbob/plpgsql_check)
+
+## Description
+A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoting it.
+
+`EXECUTE`, `FOR ... IN EXECUTE`, `OPEN ... FOR EXECUTE` and `RETURN QUERY EXECUTE` run the
+string they get as SQL. A parameter of type `text`, `varchar`, `char(n)` or `name` that is
+concatenated into it with `||` becomes SQL too: a caller who passes
+`users; drop table users` runs their own statement, in a `SECURITY DEFINER` function
+with the privileges of its owner. Quote the value with `quote_ident` for a name and
+`quote_literal` or `quote_nullable` for a value, use `format` with `%I` or `%L`, or better,
+pass a value with `USING`.
+
+The rule reports a parameter that is an operand of the `||` operators that build the
+query, an argument that `format` inserts with `%s`, or the whole query, and that the
+function never assigns, so that its value is the caller's. It doesn't follow values
+through variables or through function calls like `upper(p)`, `coalesce`, `CASE` and casts.
+The `USING` values aren't SQL and are never reported.
+
+## Examples
+
+### Invalid
+
+```sql
+create function app.count_rows(tab text) returns bigint language plpgsql as $$
+declare n bigint;
+begin
+  execute 'select count(*) from ' || tab into n;
+  return n;
+end
+$$;
+```
+
+```sh
+code-block.sql:4:38 lint/noUnsafeDynamicSql ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  ! Parameter tab is concatenated into dynamic SQL without quoting.
+  
+    2 │ declare n bigint;
+    3 │ begin
+  > 4 │   execute 'select count(*) from ' || tab into n;
+      │                                      ^^^
+    5 │   return n;
+    6 │ end
+  
+  i This statement runs the string as SQL, so a caller can pass SQL in the parameter.
+  
+    2 │ declare n bigint;
+    3 │ begin
+  > 4 │   execute 'select count(*) from ' || tab into n;
+      │   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    5 │   return n;
+    6 │ end
+  
+  i Quote it with quote_ident for a name or quote_literal for a value, or pass a value with USING.
+  
+
+```
+
+### Valid
+
+```sql
+create function app.count_rows(tab text) returns bigint language plpgsql as $$
+declare n bigint;
+begin
+  execute 'select count(*) from ' || quote_ident(tab) into n;
+  return n;
+end
+$$;
+```
+
+## How to configure
+```json
+
+{
+  "linter": {
+    "rules": {
+      "noUnsafeDynamicSql": "error"
+    }
+  }
+}
+
+```
+## How to suppress
+
+Suppress this diagnostic with a comment:
+
+```sql
+-- pgls-ignore noUnsafeDynamicSql
+```

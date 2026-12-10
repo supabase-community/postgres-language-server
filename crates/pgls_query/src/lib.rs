@@ -16,10 +16,9 @@ mod node_structs;
 mod normalize;
 mod parse;
 mod plpgsql;
-#[cfg(feature = "testing")]
-mod plpgsql_oracle;
 mod scan;
 mod split;
+mod unknown_types;
 
 pub use ast_impl::{AlterDomainKind, ConstraintSite, PLpgSqlExprSql};
 pub use deparse::*;
@@ -38,10 +37,9 @@ pub use node_ref::*;
 pub use normalize::*;
 pub use parse::*;
 pub use plpgsql::*;
-#[cfg(feature = "testing")]
-pub use plpgsql_oracle::PlpgsqlOutcome;
 pub use scan::*;
 pub use split::*;
+pub use unknown_types::UnknownTypes;
 
 pub use protobuf::Node;
 

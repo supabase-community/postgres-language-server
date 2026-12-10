@@ -1,5 +1,6 @@
 //! Parses every PL/pgSQL function and `DO` block of Postgres' regression suite of every supported
-//! version with `pgls_query::parse_plpgsql`, and checks the tree, see `PlpgsqlOutcome`.
+//! version like the workspace reads it (`PlpgsqlCompiled::of` of `pgls_query_ext`), and checks the
+//! tree, see `PlpgsqlOutcome`.
 //!
 //! One that Postgres accepted must parse, or fail only with an error that comes from the missing
 //! catalog, which the workspace doesn't report. Any other error is a false positive of the
@@ -22,7 +23,7 @@ use std::fs;
 use std::path::Path;
 
 use pgls_postgres_regress::{File, Verdict};
-use pgls_query::PlpgsqlOutcome;
+use pgls_query_ext::plpgsql_oracle::PlpgsqlOutcome;
 use pgls_text_size::TextRange;
 
 /// libpg_query's copy of the files of Postgres' PL/pgSQL regression suite.

@@ -5,10 +5,8 @@ use std::{fmt::Write, sync::Arc, time::Instant};
 use pgls_catalog::typing::Type;
 use pgls_catalog::{Catalog, CatalogBase, Snapshot};
 use pgls_postgres_regress::Verdict;
-use pgls_query::{
-    NodeEnum,
-    protobuf::{PLpgSqlExpr, PLpgSqlFunction},
-};
+use pgls_query::{NodeEnum, protobuf::PLpgSqlExpr};
+use pgls_query_ext::plpgsql_body::PlpgsqlBody;
 
 use super::tests::database;
 use super::*;
@@ -32,13 +30,14 @@ const PARSE_ASSIGNMENTS: std::ops::RangeInclusive<i32> = 3..=5;
 impl Expression {
     /// The expressions of the PL/pgSQL function that `stmt` creates, parsed from `sql`.
     fn all(stmt: &NodeEnum, sql: &str) -> Vec<Expression> {
-        let parsed = pgls_query::parse_plpgsql(sql).expect("a valid PL/pgSQL function");
-        Self::of(stmt, parsed.function().expect("one function"))
+        let body = PlpgsqlBody::of(stmt, sql).expect("a PL/pgSQL body");
+        Self::of(stmt, &body)
     }
 
-    /// The expressions of `function`, compiled from `stmt`.
-    fn of(stmt: &NodeEnum, function: &PLpgSqlFunction) -> Vec<Expression> {
-        let scopes = FunctionContext::plpgsql(stmt, function, &[]).expect("a PL/pgSQL function");
+    /// The expressions of the function of `body`, the body of `stmt`, which compiles.
+    fn of(stmt: &NodeEnum, body: &PlpgsqlBody) -> Vec<Expression> {
+        let function = body.function().expect("a valid PL/pgSQL function");
+        let scopes = FunctionContext::plpgsql(stmt, body, &[]).expect("a PL/pgSQL function");
         // One scope per expression, in their order.
         let order: Vec<_> = function.expressions().map(std::ptr::from_ref).collect();
         let scoped: Vec<_> = scopes
@@ -506,9 +505,9 @@ begin
 exception when others then
   declare sqlerrm text; begin null; end;
 end $$";
-    let parsed = pgls_query::parse_plpgsql(sql).unwrap();
     let stmt = pgls_query::parse(sql).unwrap().into_root().unwrap();
-    let scopes = PlpgsqlNames::of(&stmt, parsed.function().unwrap(), &[]).unwrap();
+    let body = PlpgsqlBody::of(&stmt, sql).unwrap();
+    let scopes = PlpgsqlNames::of(&stmt, &body, &[]).unwrap();
     let declarations: Vec<_> = scopes
         .names
         .declared_variables()
@@ -864,18 +863,17 @@ fn reports_nothing_postgres_accepts() {
                 };
                 // The body runs after the function exists, and may call it.
                 crate::apply_resolved(&mut catalog, &root, &search_path);
-                let parsed = pgls_query::parse_plpgsql(sql).ok();
-                let function = parsed
-                    .as_ref()
-                    .and_then(|parsed| parsed.function())
-                    .filter(|function| function.action.is_some());
-                if let Some(function) = function {
+                let body = PlpgsqlBody::of(&root, sql).filter(|body| {
+                    body.function()
+                        .is_some_and(|function| function.action.is_some())
+                });
+                if let Some(body) = &body {
                     counts.functions += 1;
                     let started = Instant::now();
                     // The statements of the body change the catalog for those after them, like
                     // the `CREATE TEMP TABLE` before the `INSERT` into it.
                     let mut body_catalog = catalog.clone();
-                    let resolved: Vec<_> = Expression::of(&root, function)
+                    let resolved: Vec<_> = Expression::of(&root, body)
                         .into_iter()
                         .map(|expr| {
                             let resolution = expr.resolve(&body_catalog, &search_path);
@@ -983,6 +981,12 @@ const RUNTIME_ERRORS: &[(&str, &str, &str)] = &[
         "main_table",
         "`ALTER TABLE main_table DROP COLUMN b` is rolled back, but the test applies every \
          accepted statement",
+    ),
+    (
+        "returning",
+        "RETURNING new.f1, new.f4",
+        "`joinview_upd_trig_fn` tests that RETURNING new.f1 in a trigger function is ambiguous \
+         between NEW and RETURNING's new: its trigger fails with 42702",
     ),
     (
         "truncate",

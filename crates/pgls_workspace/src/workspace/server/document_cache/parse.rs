@@ -2,10 +2,9 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use pgls_lexer::convert_to_positional_params;
-use pgls_query::protobuf::PLpgSqlFunction;
 use pgls_query_ext::{
     diagnostics::*,
-    function_body::{EmbeddedStatement, Language, function_body_location, sql_function_body},
+    function_body::{EmbeddedStatement, Language, sql_function_body},
     plpgsql_body::PlpgsqlBody,
 };
 use pgls_resolve::FunctionContext;
@@ -15,12 +14,6 @@ use crate::workspace::StatementId;
 
 /// The tree of a statement, or why it doesn't parse.
 pub(crate) type ParseResult = Result<Arc<pgls_query::NodeEnum>, SyntaxDiagnostic>;
-
-/// The PL/pgSQL parse tree of a function body, or why it doesn't compile. `None` where
-/// libpg_query rejects it only because it parses without a catalog, see
-/// [`pgls_query::Error::is_false_positive_without_catalog`]: the body may be valid, but there is
-/// no tree.
-pub(crate) type PlpgsqlParseResult = Result<Option<Arc<PLpgSqlFunction>>, SyntaxDiagnostic>;
 
 /// A statement embedded in a top-level statement, with the context of the function whose body
 /// it is in: its parameters, and in a PL/pgSQL body the names in scope at it. `None` where the
@@ -33,8 +26,9 @@ pub(crate) type Embedded = (EmbeddedStatement, Option<Arc<FunctionContext>>);
 pub(super) struct PgQueryStore {
     /// The tree is in an `Arc` of its own, so that the analyser can share it.
     ast_db: Mutex<FxHashMap<StatementId, Arc<ParseResult>>>,
-    /// The PL/pgSQL parse trees, so that the features that need one don't parse the body again.
-    plpgsql_db: Mutex<FxHashMap<StatementId, PlpgsqlParseResult>>,
+    /// The body of each PL/pgSQL function, split and compiled once, which the features, the walk
+    /// and the analyser share. `None` where the body can't be found, see [`PlpgsqlBody::of`].
+    plpgsql_db: Mutex<FxHashMap<StatementId, Option<Arc<PlpgsqlBody>>>>,
     /// The statements embedded in each top-level statement, like those of a SQL function body.
     embedded_db: Mutex<FxHashMap<StatementId, Arc<[Embedded]>>>,
 }
@@ -43,7 +37,7 @@ pub(super) struct PgQueryStore {
 #[derive(Default)]
 pub(super) struct ParseEntries {
     ast_db: FxHashMap<StatementId, Arc<ParseResult>>,
-    plpgsql_db: FxHashMap<StatementId, PlpgsqlParseResult>,
+    plpgsql_db: FxHashMap<StatementId, Option<Arc<PlpgsqlBody>>>,
     embedded_db: FxHashMap<StatementId, Arc<[Embedded]>>,
 }
 
@@ -141,14 +135,11 @@ impl PgQueryStore {
         let sql = statement.content();
         let embedded: Arc<[Embedded]> = match self.get_or_cache_ast(statement, &may_insert).as_ref()
         {
-            Ok(ast) => match self.get_or_cache_plpgsql_parse(statement, &may_insert) {
-                Some(Ok(Some(function))) => {
-                    FunctionContext::plpgsql_statements(ast, sql, &function)
-                        .into_iter()
-                        .map(|(embedded, context)| (embedded, context.map(Arc::new)))
-                        .collect()
-                }
-                Some(_) => Arc::default(),
+            Ok(ast) => match self.get_or_cache_plpgsql(statement, &may_insert) {
+                Some(body) => FunctionContext::plpgsql_statements(ast, &body)
+                    .into_iter()
+                    .map(|(embedded, context)| (embedded, context.map(Arc::new)))
+                    .collect(),
                 None => {
                     let context = match ast.as_ref() {
                         pgls_query::NodeEnum::CreateFunctionStmt(create_fn) => {
@@ -200,18 +191,18 @@ impl PgQueryStore {
         r
     }
 
-    /// The PL/pgSQL parse tree of the body of the function that `statement` creates, or why it
-    /// doesn't compile. `None` if `statement` doesn't create a PL/pgSQL function. It is only
-    /// cached if `may_insert` returns `true`, see [`get_or_cache_ast`](Self::get_or_cache_ast).
+    /// The body of the PL/pgSQL function that `statement` creates, split and compiled, see
+    /// [`PlpgsqlBody::of`]. `None` if `statement` doesn't create a PL/pgSQL function, or its
+    /// body can't be found. It is only cached if `may_insert` returns `true`, see
+    /// [`get_or_cache_ast`](Self::get_or_cache_ast).
     ///
-    /// The syntax error is at the token that libpg_query names, see
-    /// [`PlpgsqlBody::error_range`], or else covers the body, or the whole statement if the
-    /// body can't be found.
-    pub(super) fn get_or_cache_plpgsql_parse(
+    /// Cost: a scan of the statement, a split of the body and one compilation (two for a type
+    /// that libpg_query doesn't know), once per text of the statement.
+    pub(super) fn get_or_cache_plpgsql(
         &self,
         statement: &StatementId,
         may_insert: impl Fn() -> bool,
-    ) -> Option<PlpgsqlParseResult> {
+    ) -> Option<Arc<PlpgsqlBody>> {
         let ast = self.get_or_cache_ast(statement, &may_insert);
 
         let Ok(stmt) = ast.as_ref() else {
@@ -228,26 +219,16 @@ impl PgQueryStore {
         let mut cache = self.plpgsql_db.lock();
 
         if let Some(existing) = cache.get(statement) {
-            return Some(existing.clone());
+            return existing.clone();
         }
 
-        let sql = statement.content();
-        let r = match pgls_query::parse_plpgsql(sql) {
-            Ok(parsed) => Ok(parsed.into_functions().pop().map(Arc::new)),
-            Err(e) if e.is_false_positive_without_catalog() => Ok(None),
-            Err(e) => {
-                let range = PlpgsqlBody::of(stmt, sql)
-                    .and_then(|body| body.error_range(&e))
-                    .or_else(|| function_body_location(create_fn, sql).map(|(range, _)| range));
-                Err(SyntaxDiagnostic::new(e.to_string(), range))
-            }
-        };
+        let body = PlpgsqlBody::of(stmt, statement.content()).map(Arc::new);
 
         if may_insert() {
-            cache.insert(statement.clone(), r.clone());
+            cache.insert(statement.clone(), body.clone());
         }
 
-        Some(r)
+        body
     }
 }
 
@@ -261,6 +242,8 @@ pub(super) fn shrink<V>(map: &mut FxHashMap<StatementId, V>) {
 
 #[cfg(test)]
 mod tests {
+    use pgls_query_ext::plpgsql_compile::PlpgsqlCompiled;
+
     use super::*;
 
     #[test]
@@ -276,7 +259,7 @@ mod tests {
         let fill = || {
             for id in &statements {
                 store.get_or_cache_embedded(id, || true);
-                store.get_or_cache_plpgsql_parse(id, || true);
+                store.get_or_cache_plpgsql(id, || true);
             }
         };
 
@@ -364,9 +347,9 @@ $$;
 
         let store = PgQueryStore::new();
 
-        let res = store.get_or_cache_plpgsql_parse(&StatementId::new(input), || true);
+        let res = store.get_or_cache_plpgsql(&StatementId::new(input), || true);
 
-        assert!(matches!(res, Some(Err(_))));
+        assert!(res.and_then(|body| body.syntax_error()).is_some());
     }
 
     #[test]
@@ -383,8 +366,9 @@ $$;
             ),
         ] {
             let store = PgQueryStore::new();
-            let Some(Err(diagnostic)) =
-                store.get_or_cache_plpgsql_parse(&StatementId::new(input), || true)
+            let Some(diagnostic) = store
+                .get_or_cache_plpgsql(&StatementId::new(input), || true)
+                .and_then(|body| body.syntax_error())
             else {
                 panic!("expected a syntax error for {input}");
             };
@@ -418,9 +402,9 @@ $$;
 
         let store = PgQueryStore::new();
 
-        let res = store.get_or_cache_plpgsql_parse(&StatementId::new(input), || true);
+        let res = store.get_or_cache_plpgsql(&StatementId::new(input), || true);
 
-        assert!(matches!(res, Some(Ok(Some(_)))));
+        assert!(res.is_some_and(|body| body.function().is_some()));
     }
 
     #[test]
@@ -436,7 +420,7 @@ CREATE FUNCTION add_numbers(a integer, b integer)
 
         let store = PgQueryStore::new();
 
-        let res = store.get_or_cache_plpgsql_parse(&StatementId::new(input), || true);
+        let res = store.get_or_cache_plpgsql(&StatementId::new(input), || true);
 
         assert!(res.is_none());
     }
@@ -447,7 +431,7 @@ CREATE FUNCTION add_numbers(a integer, b integer)
 
         let store = PgQueryStore::new();
 
-        let res = store.get_or_cache_plpgsql_parse(&StatementId::new(input), || true);
+        let res = store.get_or_cache_plpgsql(&StatementId::new(input), || true);
 
         assert!(res.is_none());
     }
@@ -469,12 +453,12 @@ $$;
         let statement_id = StatementId::new(input);
 
         // First call should parse
-        let res1 = store.get_or_cache_plpgsql_parse(&statement_id, || true);
-        assert!(matches!(res1, Some(Ok(Some(_)))));
+        let res1 = store.get_or_cache_plpgsql(&statement_id, || true).unwrap();
+        assert!(res1.function().is_some());
 
         // Second call should return cached result
-        let res2 = store.get_or_cache_plpgsql_parse(&statement_id, || true);
-        assert!(matches!(res2, Some(Ok(Some(_)))));
+        let res2 = store.get_or_cache_plpgsql(&statement_id, || true).unwrap();
+        assert!(Arc::ptr_eq(&res1, &res2));
     }
 
     #[test]
@@ -504,9 +488,9 @@ $$;
 
         let store = PgQueryStore::new();
 
-        let res = store.get_or_cache_plpgsql_parse(&StatementId::new(input), || true);
+        let res = store.get_or_cache_plpgsql(&StatementId::new(input), || true);
 
-        assert!(matches!(res, Some(Ok(Some(_)))));
+        assert!(res.is_some_and(|body| body.function().is_some()));
     }
 
     #[test]
@@ -515,17 +499,38 @@ $$;
 
         let store = PgQueryStore::new();
 
-        let res = store.get_or_cache_plpgsql_parse(&StatementId::new(input), || true);
+        let res = store.get_or_cache_plpgsql(&StatementId::new(input), || true);
 
         assert!(res.is_none());
     }
 
     #[test]
     fn ignores_plpgsql_errors_libpg_query_makes_up_without_a_catalog() {
-        let input = "create function f() returns void language plpgsql as $$ declare u auth.users; begin end $$";
+        // libpg_query doesn't know the fields of `auth.users`.
+        let input = "create function f() returns void language plpgsql as $$ declare u auth.users; begin u.id := 1; end $$";
         let store = PgQueryStore::new();
-        let res = store.get_or_cache_plpgsql_parse(&StatementId::new(input), || true);
-        assert!(matches!(res, Some(Ok(None))), "{res:?}");
+        let res = store.get_or_cache_plpgsql(&StatementId::new(input), || true);
+        assert!(
+            res.as_deref().is_some_and(|body| matches!(
+                body.compiled(),
+                PlpgsqlCompiled::RejectedWithoutCatalog(_)
+            ) && body.syntax_error().is_none()),
+            "{res:?}"
+        );
+    }
+
+    #[test]
+    fn ignores_enum_variables_in_a_multiple_item_into_list() {
+        let input = "create function f() returns void language plpgsql as $$ declare m mood; x int; begin select 'sad', 1 into m, x; end $$";
+        let store = PgQueryStore::new();
+        let res = store.get_or_cache_plpgsql(&StatementId::new(input), || true);
+        assert!(
+            res.as_deref().is_some_and(|body| matches!(
+                body.compiled(),
+                PlpgsqlCompiled::RejectedWithoutCatalog(_)
+            ) && body.syntax_error().is_none()),
+            "{res:?}"
+        );
     }
 
     #[test]

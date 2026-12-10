@@ -1,6 +1,6 @@
 # noUnusedVariables
 
-**Group** [`correctness`](../rules.md#correctness) · **Since** `Unreleased`  
+**Group** [`correctness`](../rules.md#correctness) · **Recommended** · **Since** `Unreleased`  
 **Diagnostic** `lint/noUnusedVariables`
 
 **Sources**: inspired by [`plpgsql_check/unused-variable`](https://github.com/okbob/plpgsql_check)
@@ -13,10 +13,11 @@ left over from an edit, or a sign that another variable is used where this one w
 
 The rule only reports a variable that certainly isn't used: any name in an expression that
 may be the variable counts as a use, also where it is a column, a field or a function of
-the same name. Variables that PL/pgSQL declares itself, like `FOUND`, the variable of an
-integer `FOR` loop and the arguments of a cursor aren't reported, nor any variable of a
-body that reads a name of an `ALIAS FOR` declaration. A variable that is assigned but never
-read is reported by `noUnreadVariables`, unused parameters by `noUnusedParameters`.
+the same name, and a name of an `ALIAS FOR` declaration uses the variables it may name.
+Variables that PL/pgSQL declares itself, like `FOUND`, the variable of an integer `FOR`
+loop, the record of a `FOR` loop over a cursor and the arguments of a cursor aren't
+reported. A variable that is assigned but never read is reported by `noUnreadVariables`,
+unused parameters by `noUnusedParameters`.
 
 ## Examples
 

@@ -215,6 +215,18 @@ impl Catalog {
         TypeId::File(self.next_file_type_id.fetch_add(1, Ordering::Relaxed))
     }
 
+    /// The triggers of the database snapshot that execute a function named `function`, in any
+    /// schema. The triggers that the file creates or drops aren't followed.
+    pub fn snapshot_triggers_of<'s>(
+        &'s self,
+        function: &'s str,
+    ) -> impl Iterator<Item = &'s crate::Trigger> + 's {
+        self.base
+            .iter()
+            .flat_map(|base| &base.snapshot().triggers)
+            .filter(move |trigger| trigger.proc_name == function)
+    }
+
     /// Whether the file ran a statement the catalog can't model.
     pub fn is_tainted(&self) -> bool {
         self.tainted

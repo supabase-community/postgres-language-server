@@ -730,19 +730,19 @@ mod tests {
             .unwrap();
         client
             .go_to_definition(GoToDefinitionParams {
-                generation: None,
                 project_key,
                 path: path.clone(),
                 position: TextSize::new(0),
+                generation: None,
             })
             .unwrap();
         client
             .find_references(FindReferencesParams {
-                generation: None,
                 project_key,
                 path: path.clone(),
                 position: TextSize::new(0),
                 include_declaration: true,
+                generation: None,
             })
             .unwrap();
         client

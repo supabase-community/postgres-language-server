@@ -19,7 +19,6 @@ use pgls_configuration::PartialConfiguration;
 use pgls_configuration::StringSet;
 use pgls_configuration::database::PartialDatabaseConfiguration;
 use pgls_configuration::migrations::{MigrationTool, PartialMigrationsConfiguration};
-use pgls_configuration::plpgsql_check::PartialPlPgSqlCheckConfiguration;
 use pgls_configuration::{PartialLinterConfiguration, PartialTypecheckConfiguration};
 use pgls_fs::{ConfigName, MemoryFileSystem, OsFileSystem};
 use pgls_lsp::DebounceDurations;
@@ -1058,24 +1057,19 @@ async fn test_semantic_tokens(test_db: PgPool) -> Result<()> {
 /// The checks against the database run when a document is opened or saved, on the statements
 /// whose result can have changed since. A change reuses what they found for the statements it
 /// didn't touch, without querying the database.
-#[cfg(target_os = "linux")]
 #[pgls_test_utils::db_test]
 async fn database_checks_run_on_open_and_save(test_db: PgPool) -> Result<()> {
-    const FUNCTION: &str = "create function public.f1() returns int language plpgsql as $$
-begin
-    return missing_var;
-end;
-$$;
-";
-    let is_plpgsql_check = |diagnostic: &lsp::Diagnostic| {
+    // Only EXPLAIN finds that the value isn't an integer: the static typecheck doesn't.
+    const QUERY: &str = "select id from public.checked_items where id = 'missing_value';\n";
+    let is_database_typecheck = |diagnostic: &lsp::Diagnostic| {
         matches!(
             &diagnostic.code,
-            Some(lsp::NumberOrString::String(code)) if code == "plpgsql_check"
+            Some(lsp::NumberOrString::String(code)) if code == "typecheck"
         )
     };
 
     test_db
-        .execute("create extension if not exists plpgsql_check;")
+        .execute("create table public.checked_items (id int primary key);")
         .await
         .expect("Failed to setup test database");
 
@@ -1115,45 +1109,45 @@ $$;
     server.initialized().await?;
     server.load_configuration().await?;
 
-    server.open_document(FUNCTION).await?;
+    server.open_document(QUERY).await?;
     assert!(
         wait_for_diagnostics(&mut receiver, 0)
             .await?
             .diagnostics
             .iter()
-            .any(is_plpgsql_check),
+            .any(is_database_typecheck),
         "opening the document checks it against the database"
     );
 
     drain_notifications(&mut receiver);
     server
-        .replace_document(1, format!("select 1;\n{FUNCTION}"))
+        .replace_document(1, format!("select 1;\n{QUERY}"))
         .await?;
     let changed = wait_for_diagnostics(&mut receiver, 1).await?;
     let reused: Vec<_> = changed
         .diagnostics
         .iter()
-        .filter(|diagnostic| is_plpgsql_check(diagnostic))
+        .filter(|diagnostic| is_database_typecheck(diagnostic))
         .collect();
     assert_eq!(reused.len(), 1, "a change reuses the result: {changed:?}");
     // The statement moved down by a line.
-    assert_eq!(reused[0].range.start.line, 3, "{reused:?}");
+    assert_eq!(reused[0].range.start.line, 1, "{reused:?}");
 
-    // The edited function has no result until the document is saved.
+    // The edited statement has no result until the document is saved.
     drain_notifications(&mut receiver);
     server
         .replace_document(
             2,
             format!(
                 "select 1;\n{}",
-                FUNCTION.replace("missing_var", "other_var")
+                QUERY.replace("missing_value", "other_value")
             ),
         )
         .await?;
     let edited = wait_for_diagnostics(&mut receiver, 2).await?;
     assert!(
-        !edited.diagnostics.iter().any(is_plpgsql_check),
-        "an edited function has no result until the next check: {edited:?}"
+        !edited.diagnostics.iter().any(is_database_typecheck),
+        "an edited statement has no result until the next check: {edited:?}"
     );
 
     drain_notifications(&mut receiver);
@@ -1163,9 +1157,9 @@ $$;
         saved
             .diagnostics
             .iter()
-            .any(|diagnostic| is_plpgsql_check(diagnostic)
-                && diagnostic.message.contains("other_var")),
-        "saving the document checks the edited function against the database: {saved:?}"
+            .any(|diagnostic| is_database_typecheck(diagnostic)
+                && diagnostic.message.contains("other_value")),
+        "saving the document checks the edited statement against the database: {saved:?}"
     );
 
     server.shutdown().await?;
@@ -1205,10 +1199,6 @@ async fn cancelled_requests_answer_request_cancelled(test_db: PgPool) -> Result<
             ..Default::default()
         }),
         typecheck: Some(PartialTypecheckConfiguration {
-            enabled: Some(false),
-            ..Default::default()
-        }),
-        plpgsql_check: Some(PartialPlPgSqlCheckConfiguration {
             enabled: Some(false),
             ..Default::default()
         }),

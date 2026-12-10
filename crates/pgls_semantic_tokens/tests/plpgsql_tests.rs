@@ -26,10 +26,9 @@ impl Function<'_> {
     /// The tokens of the function, in its text.
     fn tokens(&self) -> Vec<SemanticToken> {
         let root = pgls_query::parse(self.sql).unwrap().into_root().unwrap();
-        let parsed = pgls_query::parse_plpgsql(self.sql).unwrap();
-        let function = parsed.function().unwrap();
+        let body = pgls_query_ext::plpgsql_body::PlpgsqlBody::of(&root, self.sql).unwrap();
         let catalog = Catalog::from_snapshot(Arc::new(Snapshot::default()));
-        let embedded = FunctionContext::plpgsql_statements(&root, self.sql, function);
+        let embedded = FunctionContext::plpgsql_statements(&root, &body);
         let mut tokens: Vec<SemanticToken> = embedded
             .iter()
             .find_map(|(_, function)| function.as_ref()?.plpgsql.as_ref())

@@ -3,9 +3,9 @@ source: crates/pgls_postgres_regress/tests/plpgsql.rs
 expression: report.to_string(&version.tag)
 ---
 REL_17_11: 552 PL/pgSQL functions and DO blocks
-  accepted, failed without a catalog: 5
-  accepted, parsed: 487
-  rejected, failed: 15
+  accepted, parsed: 492
+  rejected, failed: 14
+  rejected, failed without a catalog: 1
   rejected, parsed: 45
 
 event_trigger.sql:
@@ -24,10 +24,5 @@ plpgsql.sql:
   2156:1 rejected 42601, failed: Invalid statement: missing expression at or near ";"
   2161:1 rejected 42804, failed: Invalid statement: RETURN cannot have a parameter in function returning void
   3025:1 rejected 42601, failed: Invalid statement: cursor FOR loop must use a bound cursor variable
-  3491:1 accepted, failed without a catalog: Invalid statement: VARIADIC parameter must be an array
-  3506:1 accepted, failed without a catalog: Invalid statement: VARIADIC parameter must be an array
   3828:1 rejected 42804, failed: Invalid statement: RETURN cannot have a parameter in function returning void
-  4078:1 accepted, failed without a catalog: Invalid statement: variable "x" has pseudo-type _record
-  4741:1 accepted, failed without a catalog: Invalid statement: Not implemented
-  4754:1 accepted, failed without a catalog: Invalid statement: Not implemented
-  4772:1 rejected 42601, failed: Invalid statement: "x" is not a scalar variable
+  4772:1 rejected 42601, failed without a catalog: Invalid statement: "x" is not a scalar variable

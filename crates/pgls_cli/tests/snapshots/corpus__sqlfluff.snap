@@ -55,6 +55,7 @@ check:
   lint/identifierTooLong: 2
   lint/lockTimeoutWarning: 148
   lint/multipleAlterTable: 139
+  lint/noUnusedParameters: 1
   lint/preferBigInt: 75
   lint/preferIdentity: 9
   lint/preferJsonb: 1
@@ -72,6 +73,7 @@ check:
   lint/requireConcurrentReindex: 7
   lint/requireEnumValueOrdering: 1
   lint/requireFunctionSchema: 157
+  lint/requireFunctionSearchPath: 23
   lint/requireIdleInTransactionTimeout: 232
   lint/requireOperatorSchema: 473
   lint/requireRelationSchema: 617

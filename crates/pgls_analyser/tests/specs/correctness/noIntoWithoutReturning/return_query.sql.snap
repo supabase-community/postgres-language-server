@@ -1,0 +1,49 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- RETURN QUERY of a statement that returns no rows.
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+create table items (id int);
+create function rttest() returns setof int language plpgsql as $$
+begin
+  return query select 10 into no_such_table;
+  return query execute 'select 10 into no_such_table';
+  return query insert into items values (1);
+end;
+$$;
+
+```
+
+# Diagnostics
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This RETURN QUERY runs a SELECT INTO, which returns no rows.
+  
+  i Postgres fails with "SELECT INTO query does not return tuples" when it runs it.
+  
+  i Return the rows of a query, and run the statement on its own.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This RETURN QUERY runs a SELECT INTO, which returns no rows.
+  
+  i Postgres fails with "SELECT INTO query does not return tuples" when it runs it.
+  
+  i Return the rows of a query, and run the statement on its own.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This RETURN QUERY runs a INSERT, which returns no rows.
+  
+  i Postgres fails with "INSERT query does not return tuples" when it runs it.
+  
+  i Return the rows of a query, and run the statement on its own.

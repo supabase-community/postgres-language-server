@@ -1,0 +1,62 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- Reads no table and only calls IMMUTABLE functions and operators.
+-- expect_lint/preferLowerVolatility
+-- expect_lint/preferLowerVolatility
+-- expect_lint/preferLowerVolatility
+create function add_one(a int) returns int language plpgsql as $$
+begin
+  return a + 1;
+end $$;
+
+create function shout(t text) returns text stable language plpgsql as $$
+declare
+  u text := upper(t);
+begin
+  if length(u) > 3 then
+    return u || '!';
+  end if;
+  return u || '1'::text;
+end $$;
+
+-- Reads a table: STABLE, not IMMUTABLE.
+create table settings (name text, value text);
+create function setting(n text) returns text language plpgsql as $$
+begin
+  return (select value from settings where name = n);
+end $$;
+
+```
+
+# Diagnostics
+lint/preferLowerVolatility ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × add_one reads no table and only calls IMMUTABLE functions, so it could be IMMUTABLE.
+  
+  i Postgres computes a call of an IMMUTABLE function with constant arguments once, while planning, and accepts it in index expressions.
+  
+  i Declare it IMMUTABLE if its result only depends on its arguments, and check the functions that call it too.
+  
+
+
+lint/preferLowerVolatility ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × shout reads no table and only calls IMMUTABLE functions, so it could be IMMUTABLE.
+  
+  i Postgres computes a call of an IMMUTABLE function with constant arguments once, while planning, and accepts it in index expressions.
+  
+  i Declare it IMMUTABLE if its result only depends on its arguments, and check the functions that call it too.
+  
+
+
+lint/preferLowerVolatility ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × setting only reads the database and calls nothing volatile, so it could be STABLE.
+  
+  i Postgres calls a VOLATILE function for every row, and never to compute the value of an index scan.
+  
+  i Declare it STABLE if its callers don't need it to see the changes of the statement that calls it, and check the functions that call it too.

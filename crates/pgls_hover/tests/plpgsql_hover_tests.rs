@@ -40,9 +40,9 @@ impl FunctionHover {
         };
         let embedded = match pgls_query_ext::function_body::Language::of(create_fn) {
             Some(pgls_query_ext::function_body::Language::PlPgSql) => {
-                let parsed = pgls_query::parse_plpgsql(&self.sql).expect("a valid body");
-                let function = parsed.into_functions().pop().unwrap();
-                FunctionContext::plpgsql_statements(&root, &self.sql, &function)
+                let body = pgls_query_ext::plpgsql_body::PlpgsqlBody::of(&root, &self.sql)
+                    .expect("a PL/pgSQL body");
+                FunctionContext::plpgsql_statements(&root, &body)
             }
             _ => {
                 let context = FunctionContext::from_create_function(create_fn);

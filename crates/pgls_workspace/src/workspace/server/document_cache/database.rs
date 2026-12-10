@@ -5,30 +5,20 @@
 //! for the statements whose text is unchanged. The statement table (plan item P16) replaces this
 //! storage with a column of the statement.
 
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
-use pgls_catalog::Snapshot;
-use pgls_diagnostics::{Diagnostic, DiagnosticExt, category, serde::Diagnostic as SDiagnostic};
+use pgls_diagnostics::{DiagnosticExt, category, serde::Diagnostic as SDiagnostic};
 use pgls_suppressions::PendingDiagnostic;
 use pgls_text_size::TextRange;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::{settings::PlPgSqlCheckSettings, workspace::StatementId};
+use crate::workspace::StatementId;
 
 /// What the checks against the database found for one statement.
 #[derive(Default, Clone)]
 pub(crate) struct StatementDatabaseResult {
     /// The diagnostics, with spans relative to the start of the statement.
     pub(crate) diagnostics: Vec<SDiagnostic>,
-    /// Whether plpgsql_check checked the statement. It locates the syntax errors of a PL/pgSQL
-    /// body, so the syntax error of libpg_query, which spans the whole body, isn't reported.
-    pub(crate) plpgsql_checked: bool,
-}
-
-impl StatementDatabaseResult {
-    fn is_empty(&self) -> bool {
-        self.diagnostics.is_empty() && !self.plpgsql_checked
-    }
 }
 
 /// What the last run of the database checks found for the top-level statements of a document,
@@ -47,18 +37,12 @@ pub(crate) struct DatabaseResults {
     /// The statements that edits added since the last run, which it didn't check. At most the
     /// statements of the document: an edit drops the ones it removed.
     unchecked: FxHashSet<StatementId>,
-    /// The snapshot and the settings that the last run ran plpgsql_check with. The snapshot only
-    /// for its identity: a `Weak` keeps the allocation, so that no other snapshot can have its
-    /// address, but not the snapshot.
-    pub(crate) checked_with: Option<(Weak<Snapshot>, PlPgSqlCheckSettings)>,
 }
 
 /// What [`DatabaseResults::reuse`] finds for the statements of a document.
 #[derive(Default)]
 pub(crate) struct DatabaseDiagnostics {
     pub(crate) diagnostics: Vec<SDiagnostic>,
-    /// The ranges of the statements that plpgsql_check checked.
-    pub(crate) plpgsql_checked: Vec<TextRange>,
     /// The ranges of the statements that the last run didn't check, because an edit added them
     /// since. Their database diagnostics aren't known.
     pub(crate) unchecked: Vec<TextRange>,
@@ -68,14 +52,11 @@ impl DatabaseDiagnostics {
     /// The diagnostics that the database checks may report for the statements they haven't
     /// checked yet, so that a suppression of one isn't reported as unused before they do.
     pub(crate) fn pending(&self) -> Vec<PendingDiagnostic> {
-        let categories = [category!("typecheck"), category!("plpgsql_check")];
         self.unchecked
             .iter()
-            .flat_map(|span| {
-                categories.map(|category| PendingDiagnostic {
-                    span: *span,
-                    category,
-                })
+            .map(|span| PendingDiagnostic {
+                span: *span,
+                category: category!("typecheck"),
             })
             .collect()
     }
@@ -92,7 +73,7 @@ impl DatabaseResults {
         // `reuse` finds an occurrence's result by its position.
         let with_results: FxHashSet<StatementId> = checked
             .iter()
-            .filter(|(_, _, result)| !result.is_empty())
+            .filter(|(_, _, result)| !result.diagnostics.is_empty())
             .map(|(id, _, _)| id.clone())
             .collect();
         let mut statements: FxHashMap<StatementId, Vec<StatementDatabaseResult>> =
@@ -113,7 +94,6 @@ impl DatabaseResults {
             statements: Arc::new(statements),
             removed: FxHashSet::default(),
             unchecked: FxHashSet::default(),
-            checked_with: None,
         }
     }
 
@@ -122,31 +102,6 @@ impl DatabaseResults {
     #[cfg(feature = "testing")]
     pub(crate) fn first_result(&self, text: &StatementId) -> Option<&StatementDatabaseResult> {
         self.statements.get(text)?.first()
-    }
-
-    /// The plpgsql_check diagnostics that the last run found for the statement with the text
-    /// `text`, if it checked it. They depend only on the text, the snapshot and the settings, so
-    /// every occurrence of the text has those of the first.
-    pub(crate) fn plpgsql_check_diagnostics(&self, text: &StatementId) -> Option<Vec<SDiagnostic>> {
-        if self.removed.contains(text) {
-            return None;
-        }
-        let result = self.statements.get(text)?.first()?;
-        result.plpgsql_checked.then(|| {
-            result
-                .diagnostics
-                .iter()
-                .filter(|diagnostic| {
-                    // plpgsql_check's own category, or the category of the lint rule that ports
-                    // the check, see `pgls_plpgsql_check::PlPgSqlCheckIssue::rule`.
-                    diagnostic.category().is_some_and(|category| {
-                        category == category!("plpgsql_check")
-                            || category.name().starts_with("lint/")
-                    })
-                })
-                .cloned()
-                .collect()
-        })
     }
 
     /// The results for the top-level statements `statements`, `(text, range)` in document order,
@@ -187,9 +142,6 @@ impl DatabaseResults {
             let Some(result) = results.get(occurrence) else {
                 continue;
             };
-            if result.plpgsql_checked {
-                reused.plpgsql_checked.push(range);
-            }
             reused
                 .diagnostics
                 .extend(result.diagnostics.iter().map(|diagnostic| {
@@ -226,26 +178,29 @@ impl DatabaseResults {
 }
 
 #[cfg(test)]
+#[derive(Debug, pgls_diagnostics::Diagnostic)]
+#[diagnostic(category = "typecheck", message = "not found")]
+struct NotFound;
+
+#[cfg(test)]
+impl StatementDatabaseResult {
+    /// A statement with a diagnostic at `span` of the statement.
+    pub(crate) fn checked_with_diagnostic(span: TextRange) -> Self {
+        Self {
+            diagnostics: vec![SDiagnostic::new(
+                pgls_diagnostics::Error::from(NotFound).with_file_span(span),
+            )],
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use pgls_diagnostics::{Diagnostic, DiagnosticExt, Error, serde::Diagnostic as SDiagnostic};
+    use pgls_diagnostics::serde::Diagnostic as SDiagnostic;
     use pgls_text_size::TextRange;
 
     use super::{DatabaseResults, StatementDatabaseResult};
     use crate::workspace::StatementId;
-
-    #[derive(Debug, Diagnostic)]
-    #[diagnostic(category = "plpgsql_check", message = "not found")]
-    struct NotFound;
-
-    impl StatementDatabaseResult {
-        /// A statement that plpgsql_check checked, with a diagnostic at `span` of the statement.
-        fn checked_with_diagnostic(span: TextRange) -> Self {
-            Self {
-                diagnostics: vec![SDiagnostic::new(Error::from(NotFound).with_file_span(span))],
-                plpgsql_checked: true,
-            }
-        }
-    }
 
     /// The results move with their statement, and a statement whose text changed has none.
     #[test]
@@ -289,10 +244,6 @@ mod tests {
                 .map(SDiagnostic::span)
                 .collect::<Vec<_>>(),
             [Some(TextRange::new(27.into(), 28.into()))]
-        );
-        assert_eq!(
-            reused.plpgsql_checked,
-            [TextRange::new(20.into(), 29.into())]
         );
     }
 
@@ -338,7 +289,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             []
         );
-        assert!(removed.plpgsql_checked.is_empty());
     }
 
     /// A statement that an edit added since the last run is unchecked until it's removed or the
@@ -354,7 +304,7 @@ mod tests {
 
         let reused = results.reuse(statements);
         assert_eq!(reused.unchecked, [TextRange::new(10.into(), 19.into())]);
-        assert_eq!(reused.pending().len(), 2);
+        assert_eq!(reused.pending().len(), 1);
 
         results.remove(&["select 2;"]);
         assert!(results.reuse(statements).unchecked.is_empty());
@@ -377,11 +327,6 @@ mod tests {
         let reused = results.reuse(statement);
         assert!(reused.diagnostics.is_empty());
         assert_eq!(reused.unchecked, [TextRange::new(0.into(), 9.into())]);
-        assert!(
-            results
-                .plpgsql_check_diagnostics(&StatementId::new("select a;"))
-                .is_none()
-        );
         assert_eq!(before.reuse(statement).diagnostics.len(), 1);
     }
 }

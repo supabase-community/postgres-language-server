@@ -22,6 +22,7 @@ pub use lookups::{LookupKind, OperatorConstruct, SearchPathLookup};
 #[cfg(test)]
 mod lookup_tests;
 mod nodes;
+pub use nodes::create_function_stmt::{DeclaredResult, ResultShape};
 mod output;
 pub use output::{QueryOutput, Star, TargetOutput};
 mod plpgsql;
@@ -49,8 +50,8 @@ mod utils;
 mod volatility;
 pub use volatility::contains_volatile_functions;
 
-use pgls_catalog::Catalog;
-use pgls_catalog::typing::{TypedColumn, resolve_unknown_outputs};
+use pgls_catalog::typing::{Type, TypedColumn, resolve_unknown_outputs};
+use pgls_catalog::{Catalog, Lookup, TypeKind};
 use pgls_query::{NodeEnum, protobuf};
 use pgls_text_size::TextRange;
 use resolver::Resolver;
@@ -77,6 +78,33 @@ impl FunctionParam {
         }
         label
     }
+
+    /// The type of the parameter in the body of its function. Postgres parses the body when the
+    /// function is called, with polymorphic parameters (`anyelement`, `anyarray`, ...) resolved
+    /// to the types of the call's arguments ([`prepare_sql_fn_parse_info`]), so their type in
+    /// the body is unknown. Other pseudo-types are not allowed for parameters of SQL functions
+    /// ([`fmgr_sql_validator`]).
+    ///
+    /// [`prepare_sql_fn_parse_info`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/functions.c#L286
+    /// [`fmgr_sql_validator`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_proc.c#L873
+    pub fn type_in(&self, catalog: &Catalog, search_path: &[String]) -> Option<Type> {
+        let Lookup::Found(mut info) =
+            catalog.type_(self.type_schema.as_deref(), &self.type_name, search_path)
+        else {
+            return None;
+        };
+        if info.kind == Some(TypeKind::Pseudo) {
+            return None;
+        }
+        if self.is_array {
+            let element = info.id.as_ref()?;
+            let Lookup::Found(array) = catalog.type_by_id(element) else {
+                return None;
+            };
+            return array.array.map(Type::Named);
+        }
+        info.id.take().map(Type::Named)
+    }
 }
 
 /// The function whose body is being resolved. Its parameters are in scope, and in a PL/pgSQL
@@ -87,6 +115,9 @@ pub struct FunctionContext {
     pub params: Vec<FunctionParam>,
     /// The names in scope at an expression of a PL/pgSQL function, `None` in a SQL function.
     pub plpgsql: Option<PlpgsqlScope>,
+    /// The volatility that the function declares, `VOLATILE` if it declares none. `None` for a
+    /// procedure and a `DO` block, which have none.
+    pub volatility: Option<pgls_catalog::Behavior>,
 }
 
 pub struct ResolveParams<'a> {
@@ -285,6 +316,17 @@ pub enum Reference {
         /// arguments. Expanded variadic arguments all go to the variadic parameter.
         arguments: Vec<ResolvedCallArgument>,
     },
+    /// An operator, like `+` in `a + b` or `=` in `a IN (b, c)`, at the location of its
+    /// expression. Where an expression applies several operators, like `>=` and `<=` for
+    /// `BETWEEN`, only the first one has a reference, and the `=` that `CASE x WHEN y` compares
+    /// with has none.
+    Operator {
+        /// The location of the operator expression in the statement.
+        location: i32,
+        /// The span of the operator.
+        span: Option<TextRange>,
+        operator: pgls_catalog::OperatorInfo,
+    },
     /// A column reference, like `name`, `u.name`, or `public.users.name`.
     Column {
         /// The location of the column reference in the statement.
@@ -412,6 +454,7 @@ impl Reference {
     pub fn location(&self) -> i32 {
         match self {
             Self::Function { location, .. }
+            | Self::Operator { location, .. }
             | Self::Column { location, .. }
             | Self::Relation { location, .. }
             | Self::Type { location, .. }
@@ -429,6 +472,7 @@ impl Reference {
     pub fn span(&self) -> Option<TextRange> {
         match self {
             Self::Function { span, .. }
+            | Self::Operator { span, .. }
             | Self::Column { span, .. }
             | Self::Relation { span, .. }
             | Self::Type { span, .. }

@@ -272,6 +272,22 @@ in the same registry, configuration and walk as the other rules. `ctx.stmt()` is
   assigns it. Reads are a superset of Postgres': any name in an expression that may be the
   variable, so "not read" is certain. `variable_range(dno)` and `parameter_range(index, tokens)`
   are where to report a variable or parameter.
+- `resolved(expr, file_context)`: an expression parsed as its statement (`PLpgSqlExpr::statement`)
+  and resolved against the catalog with those names, with what its query returns. `scope(expr)`:
+  the names in scope at it, to resolve it again, like with references.
+  `datum_types(file_context)`: the types of the parameters and variables by `dno`, where certain.
+- `assignments()` and `row_targets()`: the values assigned to typed variables (`x := value`,
+  defaults, `INTO`, `FOR` over a query) or returned as a scalar result, and the statements that
+  assign a query's columns to a list of variables.
+- `result()` and `returns()`: the declared columns of the result (`pgls_resolve::ResultShape`),
+  and the values of its `RETURN`s and `RETURN NEXT`s.
+- `body_statements()`: the statements and expressions of the body as the analyser lints them,
+  already parsed. Read their trees instead of parsing the expressions again; one that is missing
+  (not found, or doesn't parse) makes the count differ from `function().expressions()`.
+
+A rule whose check of statements also covers PL/pgSQL functions, like `assignmentTypeMismatch`,
+sets `RuleScope::StatementAndPlpgsqlFunction`: it runs on every statement, and `ctx.plpgsql()` is
+set on those that create a function.
 
 The analyses are computed on first use and shared by the rules, nothing when no such rule is
 enabled. A shared analysis is a type in `pgls_query_ext` next to `plpgsql_flow.rs`, indexed by
@@ -283,22 +299,13 @@ report at `body_range()`, never at a guessed range. Skip the statements on line 
 adds, and plpgsql_check's pragmas (`PLpgSqlStmt::is_plpgsql_check_pragma`).
 
 A rule ported from plpgsql_check has `sources: &[RuleSource::PlpgsqlCheck("<id>")]`, the id of
-its row in the port catalogue. Every port PR also adds the plpgsql_check message templates of its
-check to the map in `PlPgSqlCheckIssue::rule` (`crates/pgls_plpgsql_check`), so that the database
-check and the rule are one switch. Those plpgsql_check findings get the rule's category, so the
-rule's suppressions apply to them. The workspace drops them where the configuration or the
-request explicitly turns the rule off (its level or its group's is `off`, or `skip` names it), but
-not where the rule is only off by default: the ported advice rules aren't recommended, and
-plpgsql_check's findings must not disappear because of that. It also drops one where the rule
-reported a finding in the same function at one of the
-sites that plpgsql_check's line stands for (`pgls_plpgsql_check::RuleSites`): that line; the whole
-located range of a statement that starts on it, also its later lines; the `<<label>>` of a
-statement on it; the `DECLARE` section of a block whose `BEGIN` is on it, where
-plpgsql_check reports defaults and cursor queries; and, for a finding without a line, like an
-unused parameter, anywhere in the `CREATE`, header included. A new kind of site goes into
-`RuleSites::of`, not into a rule. Where the rule stays silent, like on a case it doesn't
-model or a body libpg_query can't parse, plpgsql_check's finding is kept, so a rule needn't cover
-every case of the check: report where those rules match, and skip the cases you can't decide.
+its row in the port catalogue. A rule needn't cover every case of the check: report where it
+certainly matches, and skip the cases you can't decide, like ones it doesn't model.
+
+plpgsql_check's pragmas and in-comment options, like `disable:extra_warnings`, suppress the rules
+whose source has a check of that class (`PlpgsqlCheckScope` in the analyser, applied by
+`pgls_suppressions`). The class of each catalogue id is in `PlpgsqlCheckSwitch::of_check`
+(`crates/pgls_analyse`); a port needs no change there as long as it uses the catalogue's id.
 
 Put the rule in the group that matches its meaning, like `performance` for an implicit cast:
 every rule reads the catalog (`ctx.catalog()`) when a database snapshot exists, so needing the

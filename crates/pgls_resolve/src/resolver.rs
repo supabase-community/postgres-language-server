@@ -20,11 +20,10 @@ use super::{
     plpgsql::PlpgsqlName,
     scope::{Cte, Level, OutputNames},
     span::Tokens,
-    utils::function_param_type,
 };
 use pgls_catalog::TypeKind;
 use pgls_catalog::typing::{ResolvedFunction, Type, TypeId};
-use pgls_catalog::{Lookup, Origin};
+use pgls_catalog::{Lookup, OperatorInfo, Origin};
 
 pub(super) struct Resolver<'a> {
     pub catalog: &'a Catalog,
@@ -338,6 +337,23 @@ impl<'a> Resolver<'a> {
         })
     }
 
+    /// Whether PL/pgSQL certainly reads `qualifier.name` as its own: a field of the record
+    /// variable `qualifier`, or the variable `name` of the block labelled `qualifier`
+    /// ([`resolve_column_ref`]). Not a name that an `ALIAS FOR` may give.
+    ///
+    /// [`resolve_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1083
+    pub(crate) fn is_plpgsql_qualified_name(&self, qualifier: &str, name: &str) -> bool {
+        let Some(scope) = self.plpgsql() else {
+            return false;
+        };
+        if scope.labelled_variable(qualifier, name).is_some() {
+            return true;
+        }
+        scope
+            .variable_named(qualifier)
+            .is_some_and(|variable| variable.record)
+    }
+
     /// Whether a relation that the catalog doesn't have may be a transition table of a trigger
     /// that calls the PL/pgSQL trigger function being resolved, like `new_table` in
     /// `REFERENCING NEW TABLE AS new_table`, which queries reference by unqualified name
@@ -351,20 +367,15 @@ impl<'a> Resolver<'a> {
     /// The type of what `name` means, if it is certain.
     pub(crate) fn function_name_type(&self, name: FunctionName) -> Option<Type> {
         match name {
-            FunctionName::Param(index) => {
-                function_param_type(self, self.function?.params.get(index)?)
-            }
-            FunctionName::Variable(index) => {
-                let type_name = self.plpgsql()?.variable(index)?.type_name.as_deref()?;
-                let info = self
-                    .catalog
-                    .type_(Some("pg_catalog"), type_name, self.search_path)
-                    .found()?;
-                if info.kind == Some(TypeKind::Pseudo) {
-                    return None;
-                }
-                info.id.map(Type::Named)
-            }
+            FunctionName::Param(index) => self
+                .function?
+                .params
+                .get(index)?
+                .type_in(self.catalog, self.search_path),
+            FunctionName::Variable(index) => self
+                .plpgsql()?
+                .variable(index)?
+                .type_in(self.catalog, self.search_path),
             FunctionName::Alias => None,
         }
     }
@@ -543,6 +554,19 @@ impl<'a> Resolver<'a> {
             span: self.name_span(call.location),
             function: function.clone(),
             arguments,
+        });
+    }
+
+    /// Records that the operator expression at `location` applies `operator`, when references
+    /// are being collected.
+    pub(crate) fn record_operator(&mut self, operator: &OperatorInfo, location: i32) {
+        if !self.collects_references() {
+            return;
+        }
+        self.record(Reference::Operator {
+            location,
+            span: self.operator_span(location),
+            operator: operator.clone(),
         });
     }
 

@@ -1,4 +1,4 @@
-use crate::{resolver::Resolver, utils::function_param_type};
+use crate::resolver::Resolver;
 use pgls_catalog::typing::Type;
 
 /// `$1` in the body of a SQL function is the type of its parameter. [`transformParamRef`]
@@ -14,6 +14,6 @@ pub(super) fn infer_param_ref(
             .function?
             .params
             .get(usize::try_from(n.number).ok()?.checked_sub(1)?)?;
-        function_param_type(r, param)
+        param.type_in(r.catalog, r.search_path)
     }
 }

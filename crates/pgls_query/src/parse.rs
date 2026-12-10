@@ -42,6 +42,36 @@ pub fn parse(statement: &str) -> Result<ParseResult> {
     parse_result
 }
 
+/// The message of the error that the parser raises on `statement` and where its cursor points,
+/// as a byte offset into `statement`: the start of the token it rejects, or the end for an error
+/// at the end of the input ([`scanner_yyerror`]). `None` if `statement` parses, or the error has
+/// no position.
+///
+/// [`scanner_yyerror`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L1222
+pub fn syntax_error(statement: &str) -> Option<(String, usize)> {
+    let input = CString::new(statement).ok()?;
+    let result = unsafe { pg_query_parse_protobuf(input.as_ptr()) };
+    let error = if result.error.is_null() {
+        None
+    } else {
+        let message = unsafe { CStr::from_ptr((*result.error).message) }
+            .to_string_lossy()
+            .to_string();
+        let cursorpos = unsafe { (*result.error).cursorpos };
+        Some((message, cursorpos))
+    };
+    unsafe { pg_query_free_protobuf_parse_result(result) };
+    let (message, cursorpos) = error?;
+    // The cursor counts characters from 1.
+    let chars = usize::try_from(cursorpos).ok()?.checked_sub(1)?;
+    let offset = statement
+        .char_indices()
+        .map(|(offset, _)| offset)
+        .chain([statement.len()])
+        .nth(chars)?;
+    Some((message, offset))
+}
+
 /// The result of parsing a SQL query
 #[derive(Debug)]
 pub struct ParseResult {

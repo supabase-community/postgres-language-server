@@ -12,8 +12,9 @@ use dir_test::{Fixture, dir_test};
 use insta::{assert_snapshot, with_settings};
 
 use pgls_pretty_print::{
-    FormatConfig, FormatStatementParams, format_plpgsql_body, format_statement,
+    FormatConfig, FormatStatementParams, PlpgsqlRefusal, format_plpgsql_body, format_statement,
 };
+use pgls_query_ext::plpgsql_body::PlpgsqlBody;
 
 /// Each fixture is one `CREATE FUNCTION` or `DO` statement, formatted at both widths with its
 /// PL/pgSQL body formatted, or with the reason the body stays as written.
@@ -26,13 +27,18 @@ fn plpgsql_bodies(fixture: Fixture<&str>) {
     let path = Utf8Path::new(fixture.path());
     let name = path.file_stem().unwrap();
     let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+    let body = PlpgsqlBody::of(&ast, sql);
 
     for width in [80, 100] {
         let config = FormatConfig {
             line_width: width,
             ..FormatConfig::default()
         };
-        let output = match format_plpgsql_body(&ast, sql, &config) {
+        let formatted = body
+            .as_ref()
+            .ok_or(PlpgsqlRefusal::NotPlpgsql)
+            .and_then(|body| format_plpgsql_body(&ast, body, &config));
+        let output = match formatted {
             Ok(body) => {
                 let mut formatted = ast.clone();
                 *formatted.string_body_mut().unwrap() = format!("\n{body}\n");

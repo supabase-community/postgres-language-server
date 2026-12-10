@@ -5,7 +5,7 @@ mod alias;
 mod column_ref;
 mod common_table_expr;
 mod copy_stmt;
-mod create_function_stmt;
+pub(crate) mod create_function_stmt;
 mod create_table_as_stmt;
 mod declare_cursor_stmt;
 mod delete_stmt;

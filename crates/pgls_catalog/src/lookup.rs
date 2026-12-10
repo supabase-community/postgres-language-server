@@ -67,6 +67,20 @@ pub enum RelationKind {
     Other,
 }
 
+impl RelationKind {
+    /// The kind as a noun with its article, e.g. "a view", for diagnostic messages.
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Table => "a table",
+            Self::PartitionedTable => "a partitioned table",
+            Self::View => "a view",
+            Self::MaterializedView => "a materialized view",
+            Self::ForeignTable => "a foreign table",
+            Self::Other => "a relation",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnInfo {
     pub name: String,
@@ -354,6 +368,8 @@ pub struct OperatorInfo {
     pub left: Option<TypeId>,
     pub right: Option<TypeId>,
     pub result: Option<TypeId>,
+    /// The volatility of the operator's function. `None` when unknown.
+    pub volatility: Option<Behavior>,
 }
 
 /// A cast implementation from pg_cast.

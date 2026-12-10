@@ -18,8 +18,6 @@ use pgls_configuration::{
 
 use pgls_catalog::Snapshot;
 use pgls_configuration::ConfigurationPathHint;
-#[cfg(target_os = "linux")]
-use pgls_configuration::plpgsql_check::PartialPlPgSqlCheckConfiguration;
 use pgls_diagnostics::{Diagnostic, Severity};
 use pgls_fs::{ConfigName, FileSystem, FindFiles, MemoryFileSystem, PgLSPath};
 use pgls_text_size::{TextRange, TextSize};
@@ -622,6 +620,113 @@ ALTER TABLE users DROP COLUMN deprecated_field;"#;
         diagnostics
             .iter()
             .any(|d| d.description_text().contains("Use `banDropColumn` instead")),
+        "{diagnostics:#?}"
+    );
+}
+
+/// Code written for plpgsql_check turns its checks off with pragmas and in-comment options,
+/// which suppress the rules that port them: `noUnreachableCode` ports one of its extra warnings.
+/// A pragma holds to the end of its list of statements, and a `pgls-ignore` in its scope still
+/// counts as used. Without a database, so that the result doesn't depend on whether it has the
+/// plpgsql_check extension, which defines `plpgsql_check_pragma`.
+#[test]
+fn plpgsql_check_pragmas_suppress_the_rules_that_port_its_checks() {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            disable_connection: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+
+    let path = PgLSPath::new("test.sql");
+    let content = r#"create function off_to_the_end() returns int language plpgsql as $$
+begin
+  perform plpgsql_check_pragma('disable:extra_warnings');
+  return 1;
+  raise notice 'suppressed 1';
+end $$;
+
+create function ends_with_its_block() returns int language plpgsql as $$
+begin
+  begin
+    perform 'PRAGMA:disable:check';
+    return 1;
+    raise notice 'suppressed 2';
+  end;
+  raise notice 'reported 1';
+end $$;
+
+create function other_classes_and_unknown_pragmas() returns int language plpgsql as $$
+begin
+  perform plpgsql_check_pragma('disable:performance_warnings', 'disable:unknown');
+  return 1;
+  raise notice 'reported 2';
+end $$;
+
+create function enabled_again() returns int language plpgsql as $$
+begin
+  perform plpgsql_check_pragma('disable:check');
+  perform plpgsql_check_pragma('enable:check');
+  return 1;
+  raise notice 'reported 3';
+end $$;
+
+create function in_comment_options() returns int language plpgsql as $$
+begin
+  -- @plpgsql_check_options: extra_warnings = false
+  return 1;
+  raise notice 'suppressed 3';
+end $$;
+
+create function with_an_ignore() returns int language plpgsql as $$
+begin
+  perform plpgsql_check_pragma('disable:extra_warnings');
+  return 1;
+  -- pgls-ignore noUnreachableCode
+  raise notice 'suppressed 4';
+end $$;
+"#;
+
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+
+    let diagnostics = workspace
+        .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+            project_key,
+            path: path.clone(),
+            categories: RuleCategories::all(),
+            max_diagnostics: 100,
+            only: vec!["noUnreachableCode".parse().unwrap()],
+            skip: vec![],
+            database_checks: DatabaseChecks::Run,
+        })
+        .expect("Unable to pull diagnostics")
+        .diagnostics;
+
+    let reported: Vec<&str> = diagnostics
+        .iter()
+        .map(|diagnostic| {
+            let span = diagnostic.location().span.expect("a span");
+            content[span].trim()
+        })
+        .collect();
+    assert_eq!(
+        reported,
+        [
+            "raise notice 'reported 1';",
+            "raise notice 'reported 2';",
+            "raise notice 'reported 3';",
+        ],
         "{diagnostics:#?}"
     );
 }
@@ -1316,32 +1421,40 @@ async fn correctly_ignores_files() {
     assert!(execute_statement_result.is_ok_and(|res| res == ExecuteStatementResult::default()));
 }
 
-#[cfg(all(test, target_os = "linux"))]
-#[pgls_test_utils::db_test]
-async fn test_dedupe_diagnostics(test_db: PgPool) {
-    let mut conf = PartialConfiguration::init();
-    conf.merge_with(PartialConfiguration {
-        db: Some(PartialDatabaseConfiguration {
-            database: Some(
-                test_db
-                    .connect_options()
-                    .get_database()
-                    .unwrap()
-                    .to_string(),
-            ),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    let (workspace, project_key) =
-        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
-
+/// The diagnostics of `content`, opened as `test.sql` in `workspace`.
+fn pull_diagnostics_of(
+    workspace: &WorkspaceServer,
+    project_key: ProjectKey,
+    content: &str,
+) -> Vec<pgls_diagnostics::serde::Diagnostic> {
     let path = PgLSPath::new("test.sql");
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    workspace
+        .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+            project_key,
+            path,
+            categories: RuleCategories::all(),
+            max_diagnostics: 100,
+            only: vec![],
+            skip: vec![],
+            database_checks: DatabaseChecks::Run,
+        })
+        .expect("Unable to pull diagnostics")
+        .diagnostics
+}
 
-    let setup_sql = "CREATE EXTENSION IF NOT EXISTS plpgsql_check;";
-    test_db.execute(setup_sql).await.expect("setup sql failed");
-
+/// A syntax error of a PL/pgSQL body is on the first token of its line with the error's text,
+/// not over the whole body.
+#[test]
+fn test_plpgsql_syntax_error_is_at_its_token() {
+    let (workspace, project_key) = get_offline_test_workspace("{}");
     let content = r#"
         CREATE OR REPLACE FUNCTION public.f1()
         RETURNS void
@@ -1354,70 +1467,19 @@ async fn test_dedupe_diagnostics(test_db: PgPool) {
         $function$;
     "#;
 
-    workspace
-        .open_file(OpenFileParams {
-            project_key,
-            path: path.clone(),
-            content: content.into(),
-            version: 1,
-        })
-        .expect("Unable to open test file");
-
-    let diagnostics = workspace
-        .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
-            project_key,
-            path: path.clone(),
-            categories: RuleCategories::all(),
-            max_diagnostics: 100,
-            only: vec![],
-            skip: vec![],
-            database_checks: DatabaseChecks::Run,
-        })
-        .expect("Unable to pull diagnostics")
-        .diagnostics;
+    let diagnostics = pull_diagnostics_of(&workspace, project_key, content);
 
     assert_eq!(diagnostics.len(), 1, "Expected one diagnostic");
-
     let diagnostic = &diagnostics[0];
-
-    assert_eq!(
-        diagnostic.category().map(|c| c.name()),
-        Some("plpgsql_check")
-    );
-
-    // plpgsql_check locates the syntax error instead of flagging the whole function body
+    assert_eq!(diagnostic.category().map(|c| c.name()), Some("syntax"));
     let span = diagnostic.location().span.expect("Expected a span");
     assert_eq!(&content[span], "decare");
 }
 
-/// Without a trigger, plpgsql_check cannot check a trigger function, so the syntax error of
-/// libpg_query remains.
-#[cfg(all(test, target_os = "linux"))]
-#[pgls_test_utils::db_test]
-async fn test_plpgsql_syntax_error_without_plpgsql_check(test_db: PgPool) {
-    let mut conf = PartialConfiguration::init();
-    conf.merge_with(PartialConfiguration {
-        db: Some(PartialDatabaseConfiguration {
-            database: Some(
-                test_db
-                    .connect_options()
-                    .get_database()
-                    .unwrap()
-                    .to_string(),
-            ),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    let (workspace, project_key) =
-        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
-
-    let path = PgLSPath::new("test.sql");
-
-    let setup_sql = "CREATE EXTENSION IF NOT EXISTS plpgsql_check;";
-    test_db.execute(setup_sql).await.expect("setup sql failed");
-
+/// A trigger function is checked without a trigger.
+#[test]
+fn test_plpgsql_syntax_error_of_a_trigger_function() {
+    let (workspace, project_key) = get_offline_test_workspace("{}");
     let content = r#"
         CREATE OR REPLACE FUNCTION public.f1()
         RETURNS trigger
@@ -1429,60 +1491,20 @@ async fn test_plpgsql_syntax_error_without_plpgsql_check(test_db: PgPool) {
         $function$;
     "#;
 
-    workspace
-        .open_file(OpenFileParams {
-            project_key,
-            path: path.clone(),
-            content: content.into(),
-            version: 1,
-        })
-        .expect("Unable to open test file");
-
-    let diagnostics = workspace
-        .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
-            project_key,
-            path: path.clone(),
-            categories: RuleCategories::all(),
-            max_diagnostics: 100,
-            only: vec![],
-            skip: vec![],
-            database_checks: DatabaseChecks::Run,
-        })
-        .expect("Unable to pull diagnostics")
-        .diagnostics;
+    let diagnostics = pull_diagnostics_of(&workspace, project_key, content);
 
     assert_eq!(diagnostics.len(), 1, "Expected one diagnostic");
-    assert_eq!(diagnostics[0].category().map(|c| c.name()), Some("syntax"));
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic.category().map(|c| c.name()), Some("syntax"));
+    let span = diagnostic.location().span.expect("Expected a span");
+    assert_eq!(&content[span], "retrun");
 }
 
-/// With several functions and broken statements, each syntax error is matched with the function
-/// that plpgsql_check checked around it, and the others stay.
-#[cfg(all(test, target_os = "linux"))]
-#[pgls_test_utils::db_test]
-async fn test_plpgsql_syntax_errors_of_several_functions(test_db: PgPool) {
-    let mut conf = PartialConfiguration::init();
-    conf.merge_with(PartialConfiguration {
-        db: Some(PartialDatabaseConfiguration {
-            database: Some(
-                test_db
-                    .connect_options()
-                    .get_database()
-                    .unwrap()
-                    .to_string(),
-            ),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    let (workspace, project_key) =
-        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
-
-    let path = PgLSPath::new("test.sql");
-
-    let setup_sql = "CREATE EXTENSION IF NOT EXISTS plpgsql_check;";
-    test_db.execute(setup_sql).await.expect("setup sql failed");
-
+/// With several functions and broken statements, each function and each statement has its own
+/// syntax error.
+#[test]
+fn test_plpgsql_syntax_errors_of_several_functions() {
+    let (workspace, project_key) = get_offline_test_workspace("{}");
     let function = |name: &str| {
         format!(
             "CREATE OR REPLACE FUNCTION public.{name}()\nRETURNS void\nLANGUAGE plpgsql\nAS $function$\ndecare r text;\nBEGIN\nEND;\n$function$;\n"
@@ -1494,39 +1516,28 @@ async fn test_plpgsql_syntax_errors_of_several_functions(test_db: PgPool) {
         function("f2")
     );
 
-    workspace
-        .open_file(OpenFileParams {
-            project_key,
-            path: path.clone(),
-            content: content.clone(),
-            version: 1,
-        })
-        .expect("Unable to open test file");
+    let diagnostics = pull_diagnostics_of(&workspace, project_key, &content);
 
-    let diagnostics = workspace
-        .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
-            project_key,
-            path: path.clone(),
-            categories: RuleCategories::all(),
-            max_diagnostics: 100,
-            only: vec![],
-            skip: vec![],
-            database_checks: DatabaseChecks::Run,
+    let mut texts: Vec<(&str, &str)> = diagnostics
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic.category().map_or("", |c| c.name()),
+                &content[diagnostic.location().span.expect("Expected a span")],
+            )
         })
-        .expect("Unable to pull diagnostics")
-        .diagnostics;
-
-    let texts = |category: &str| {
-        let mut texts: Vec<&str> = diagnostics
-            .iter()
-            .filter(|diagnostic| diagnostic.category().map(|c| c.name()) == Some(category))
-            .map(|diagnostic| &content[diagnostic.location().span.expect("Expected a span")])
-            .collect();
-        texts.sort_unstable();
-        texts
-    };
-    assert_eq!(texts("plpgsql_check"), ["decare", "decare"]);
-    assert_eq!(texts("syntax"), ["selec 1;", "selec 2;", "selec 3;"]);
+        .collect();
+    texts.sort_unstable();
+    assert_eq!(
+        texts,
+        [
+            ("syntax", "decare"),
+            ("syntax", "decare"),
+            ("syntax", "selec 1;"),
+            ("syntax", "selec 2;"),
+            ("syntax", "selec 3;"),
+        ]
+    );
 }
 
 #[pgls_test_utils::db_test]
@@ -1650,11 +1661,10 @@ select * from users where id = :'four';"#;
 /// A pull with `DatabaseChecks::Reuse` doesn't query the database. It reports what the last run
 /// found for the statements whose text is unchanged, where they are now, and nothing for an
 /// edited statement until the next run.
-#[cfg(all(test, target_os = "linux"))]
 #[pgls_test_utils::db_test]
 async fn test_database_checks_reuse_the_results_of_unchanged_statements(test_db: PgPool) {
     test_db
-        .execute("CREATE EXTENSION IF NOT EXISTS plpgsql_check;")
+        .execute("create table public.reused_items (id int primary key);")
         .await
         .expect("setup sql failed");
     let mut conf = PartialConfiguration::init();
@@ -1674,12 +1684,9 @@ async fn test_database_checks_reuse_the_results_of_unchanged_statements(test_db:
     let (workspace, project_key) =
         get_test_workspace(Some(conf)).expect("Unable to create test workspace");
     let path = PgLSPath::new("test.sql");
-    let function = |variable: &str| {
-        format!(
-            "CREATE FUNCTION public.f1() RETURNS int LANGUAGE plpgsql AS $$\nBEGIN\n    RETURN {variable};\nEND;\n$$;\n"
-        )
-    };
-    // The text of each plpgsql_check diagnostic of `content`, the open content of `path`.
+    // Only EXPLAIN finds that the value isn't an integer: the static typecheck doesn't.
+    let query = |value: &str| format!("select id from public.reused_items where id = '{value}';\n");
+    // The text of each database typecheck diagnostic of `content`, the open content of `path`.
     let findings = |content: &str, database_checks| {
         workspace
             .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
@@ -1694,10 +1701,13 @@ async fn test_database_checks_reuse_the_results_of_unchanged_statements(test_db:
             .expect("Unable to pull diagnostics")
             .diagnostics
             .iter()
-            .filter(|d| d.category().is_some_and(|c| c.name() == "plpgsql_check"))
+            .filter(|d| d.category().is_some_and(|c| c.name() == "typecheck"))
             .map(|d| {
                 let span = d.location().span.expect("a span");
-                content[std::ops::Range::<usize>::from(span)].to_string()
+                (
+                    content[std::ops::Range::<usize>::from(span)].to_string(),
+                    d.description_text().to_string(),
+                )
             })
             .collect::<Vec<_>>()
     };
@@ -1712,7 +1722,7 @@ async fn test_database_checks_reuse_the_results_of_unchanged_statements(test_db:
             .expect("Unable to change the file");
     };
 
-    let content = function("missing_one");
+    let content = query("missing_one");
     workspace
         .open_file(OpenFileParams {
             project_key,
@@ -1723,46 +1733,30 @@ async fn test_database_checks_reuse_the_results_of_unchanged_statements(test_db:
         .expect("Unable to open test file");
     let found = findings(&content, DatabaseChecks::Run);
     assert_eq!(found.len(), 1, "{found:?}");
-    assert!(found[0].contains("missing_one"), "{found:?}");
+    assert!(found[0].1.contains("missing_one"), "{found:?}");
 
     // A statement before it moves the result.
-    let content = format!("select 1;\n{}", function("missing_one"));
+    let content = format!("select 1;\n{}", query("missing_one"));
     change(&content, 2);
     assert_eq!(findings(&content, DatabaseChecks::Reuse), found);
 
-    // The edited function has no result until the next run.
-    let content = format!("select 1;\n{}", function("missing_two"));
+    // The edited statement has no result until the next run.
+    let content = format!("select 1;\n{}", query("missing_two"));
     change(&content, 3);
-    assert_eq!(
-        findings(&content, DatabaseChecks::Reuse),
-        Vec::<String>::new()
-    );
+    assert_eq!(findings(&content, DatabaseChecks::Reuse), Vec::new());
     let found = findings(&content, DatabaseChecks::Run);
     assert_eq!(found.len(), 1, "{found:?}");
-    assert!(found[0].contains("missing_two"), "{found:?}");
+    assert!(found[0].1.contains("missing_two"), "{found:?}");
 
-    // Without the extension, a pull that reuses the results doesn't query the database, and
-    // neither does a run while the snapshot says the extension is installed: the function is
-    // unchanged since its last check. Once the snapshot is loaded again, a run finds nothing.
+    // Once the value is valid in the database, a pull that reuses the results doesn't query the
+    // database and still reports it. A run finds nothing, and so does a reuse after it.
     test_db
-        .execute("DROP EXTENSION plpgsql_check;")
+        .execute("alter table public.reused_items alter column id type text;")
         .await
-        .expect("Unable to drop plpgsql_check");
+        .expect("Unable to alter the table");
     assert_eq!(findings(&content, DatabaseChecks::Reuse), found);
-    assert_eq!(findings(&content, DatabaseChecks::Run), found);
-    workspace
-        .invalidate_schema_cache(crate::workspace::InvalidateSchemaCacheParams {
-            scope: crate::workspace::SchemaCacheScope::All,
-        })
-        .expect("Unable to invalidate the schema cache");
-    assert_eq!(
-        findings(&content, DatabaseChecks::Run),
-        Vec::<String>::new()
-    );
-    assert_eq!(
-        findings(&content, DatabaseChecks::Reuse),
-        Vec::<String>::new()
-    );
+    assert_eq!(findings(&content, DatabaseChecks::Run), Vec::new());
+    assert_eq!(findings(&content, DatabaseChecks::Reuse), Vec::new());
 }
 
 /// A database-check suppression of a statement that changed since the last run of the checks
@@ -1859,12 +1853,11 @@ async fn test_reuse_defers_unused_database_suppressions(test_db: PgPool) {
 }
 
 /// With `lintDown: false`, the Down section isn't checked against the database. The same
-/// invalid function in the Up section is still reported, also when the Down section repeats it.
-#[cfg(all(test, target_os = "linux"))]
+/// invalid statement in the Up section is still reported, also when the Down section repeats it.
 #[pgls_test_utils::db_test]
 async fn test_database_checks_report_up_when_down_repeats_the_statement(test_db: PgPool) {
     test_db
-        .execute("CREATE EXTENSION IF NOT EXISTS plpgsql_check;")
+        .execute("create table public.migrated_items (id int primary key);")
         .await
         .expect("setup sql failed");
     let mut conf = PartialConfiguration::init();
@@ -1889,8 +1882,9 @@ async fn test_database_checks_report_up_when_down_repeats_the_statement(test_db:
     let (workspace, project_key) =
         get_test_workspace(Some(conf)).expect("Unable to create test workspace");
     let path = PgLSPath::new("20250301120000_migration.sql");
-    let function = "create function public.f1() returns int language plpgsql as $$\nbegin\n    return missing_one;\nend;\n$$;\n";
-    let content = format!("-- +goose Up\n{function}\n-- +goose Down\n{function}");
+    // Only EXPLAIN finds that the value isn't an integer: the static typecheck doesn't.
+    let query = "select id from public.migrated_items where id = 'missing_one';\n";
+    let content = format!("-- +goose Up\n{query}\n-- +goose Down\n{query}");
     workspace
         .open_file(OpenFileParams {
             project_key,
@@ -1914,7 +1908,7 @@ async fn test_database_checks_report_up_when_down_repeats_the_statement(test_db:
             .expect("Unable to pull diagnostics")
             .diagnostics
             .iter()
-            .filter(|d| d.category().is_some_and(|c| c.name() == "plpgsql_check"))
+            .filter(|d| d.category().is_some_and(|c| c.name() == "typecheck"))
             .map(|d| d.location().span.expect("a span"))
             .collect();
         assert_eq!(spans.len(), 1, "{database_checks:?}: {spans:?}");
@@ -1926,154 +1920,12 @@ async fn test_database_checks_report_up_when_down_repeats_the_statement(test_db:
     }
 }
 
-/// plpgsql_check's "unreachable code" is `noUnreachableCode`'s check: one finding per case, under
-/// the rule's category, also when the last run's results are reused, none where the
-/// configuration turns the rule off, and plpgsql_check's where the rule is only off by default. Where the rule reports the same line, plpgsql_check's finding
-/// is dropped. Where the rule is silent, because libpg_query can't parse the function without the
-/// catalog or because it doesn't model the case, plpgsql_check's finding stays.
-#[cfg(all(test, target_os = "linux"))]
-#[pgls_test_utils::db_test]
-async fn test_plpgsql_check_findings_of_lint_rules_follow_the_rule(test_db: PgPool) {
-    test_db
-        .execute(
-            "CREATE EXTENSION IF NOT EXISTS plpgsql_check;
-             CREATE SCHEMA IF NOT EXISTS unreachable;
-             CREATE TABLE IF NOT EXISTS unreachable.rows (id int);",
-        )
-        .await
-        .expect("setup sql failed");
-    let database = test_db
-        .connect_options()
-        .get_database()
-        .unwrap()
-        .to_string();
-    let content = "create function public.unreachable_plain() returns int language plpgsql as $$
-begin
-  return 1;
-  return 2;
-end;
-$$;
--- libpg_query reads no type outside `pg_catalog`, so it can't parse the function.
-create function public.unreachable_rec() returns int language plpgsql as $$
-declare
-  r unreachable.rows;
-begin
-  r.id := 1;
-  return r.id;
-  return 3;
-end;
-$$;
--- plpgsql_check matches the handler with the error the block raises, the rule assumes that the
--- INSERT may raise `unique_violation`.
-create function public.unreachable_handler(a int) returns int language plpgsql as $$
-begin
-  begin
-    insert into unreachable.rows values (a);
-    raise division_by_zero;
-  exception when unique_violation then
-    null;
-  end;
-  return 0;
-end;
-$$;";
-    let diagnostics = |rules: Option<pgls_configuration::Rules>| {
-        let mut conf = PartialConfiguration::init();
-        conf.merge_with(PartialConfiguration {
-            db: Some(PartialDatabaseConfiguration {
-                database: Some(database.clone()),
-                ..Default::default()
-            }),
-            linter: Some(pgls_configuration::PartialLinterConfiguration {
-                rules,
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
-        let (workspace, project_key) =
-            get_test_workspace(Some(conf)).expect("Unable to create test workspace");
-        let path = PgLSPath::new("test.sql");
-        workspace
-            .open_file(OpenFileParams {
-                project_key,
-                path: path.clone(),
-                content: content.into(),
-                version: 1,
-            })
-            .expect("Unable to open test file");
-        [DatabaseChecks::Run, DatabaseChecks::Reuse].map(|database_checks| {
-            let mut found = workspace
-                .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
-                    project_key,
-                    path: path.clone(),
-                    categories: RuleCategories::all(),
-                    max_diagnostics: 100,
-                    only: vec![],
-                    skip: vec![],
-                    database_checks,
-                })
-                .expect("Unable to pull diagnostics")
-                .diagnostics
-                .iter()
-                .filter(|d| {
-                    d.category().is_some_and(|c| {
-                        c.name() == "lint/noUnreachableCode"
-                            || (c.name() == "plpgsql_check"
-                                && pgls_diagnostics::PrintDescription(*d).to_string()
-                                    == "unreachable code")
-                    })
-                })
-                .map(|d| {
-                    let span = d.location().span.expect("a span");
-                    (span.start(), d.category().unwrap().name(), &content[span])
-                })
-                .collect::<Vec<_>>();
-            // A duplicate stays: the same span twice.
-            found.sort();
-            found
-                .into_iter()
-                .map(|(_, category, text)| (category, text))
-                .collect::<Vec<_>>()
-        })
-    };
-
-    // `return 2;` once: the rule's finding, plpgsql_check's is dropped. `return 3;` and
-    // `return 0;` only from plpgsql_check.
-    let enabled = vec![
-        ("lint/noUnreachableCode", "return 2;"),
-        ("lint/noUnreachableCode", "return 3;"),
-        ("lint/noUnreachableCode", "return 0;"),
-    ];
-    assert_eq!(diagnostics(None), [enabled.clone(), enabled]);
-
-    let disabled = pgls_configuration::Rules {
-        no_unreachable_code: Some(pgls_configuration::RuleConfiguration::Plain(
-            pgls_configuration::RulePlainConfiguration::Off,
-        )),
-        ..Default::default()
-    };
-    assert_eq!(diagnostics(Some(disabled)), [vec![], vec![]]);
-
-    // Off by default, without the recommended rules, the rule doesn't run and doesn't silence
-    // plpgsql_check: its findings stay, with the rule's category.
-    let not_recommended = pgls_configuration::Rules {
-        recommended: Some(false),
-        ..Default::default()
-    };
-    let kept = vec![
-        ("lint/noUnreachableCode", "return 2;"),
-        ("lint/noUnreachableCode", "return 3;"),
-        ("lint/noUnreachableCode", "return 0;"),
-    ];
-    assert_eq!(diagnostics(Some(not_recommended)), [kept.clone(), kept]);
-}
-
 /// A statement that an edit moved into a Down section without `lintDown` isn't reported from the
-/// last run, and its syntax error is reported again, as in a run.
-#[cfg(all(test, target_os = "linux"))]
+/// last run, as in a run.
 #[pgls_test_utils::db_test]
 async fn test_reuse_applies_the_current_migration_sections(test_db: PgPool) {
     test_db
-        .execute("CREATE EXTENSION IF NOT EXISTS plpgsql_check;")
+        .execute("create table public.moved_items (id int primary key);")
         .await
         .expect("setup sql failed");
     let mut conf = PartialConfiguration::init();
@@ -2098,8 +1950,8 @@ async fn test_reuse_applies_the_current_migration_sections(test_db: PgPool) {
     let (workspace, project_key) =
         get_test_workspace(Some(conf)).expect("Unable to create test workspace");
     let path = PgLSPath::new("20250301120000_migration.sql");
-    // plpgsql_check locates the syntax error, which hides the parser's error over the body.
-    let function = "create function public.f2() returns int language plpgsql as $$\nbegin\n    retrun 1;\nend;\n$$;\n";
+    // Only EXPLAIN finds that the value isn't an integer: the static typecheck doesn't.
+    let query = "select id from public.moved_items where id = 'missing_one';\n";
     let categories = |database_checks| {
         let mut categories: Vec<String> = workspace
             .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
@@ -2124,132 +1976,23 @@ async fn test_reuse_applies_the_current_migration_sections(test_db: PgPool) {
         .open_file(OpenFileParams {
             project_key,
             path: path.clone(),
-            content: format!("-- +goose Up\nselect 1;\n{function}"),
+            content: format!("-- +goose Up\nselect 1;\n{query}"),
             version: 1,
         })
         .expect("Unable to open test file");
-    assert_eq!(categories(DatabaseChecks::Run), ["plpgsql_check"]);
+    assert_eq!(categories(DatabaseChecks::Run), ["typecheck"]);
 
     workspace
         .change_file(crate::workspace::ChangeFileParams {
             project_key,
             path: path.clone(),
             version: 2,
-            content: format!("-- +goose Up\nselect 1;\n-- +goose Down\n{function}"),
+            content: format!("-- +goose Up\nselect 1;\n-- +goose Down\n{query}"),
         })
         .expect("Unable to change the file");
     let reused = categories(DatabaseChecks::Reuse);
     assert_eq!(reused, categories(DatabaseChecks::Run));
-    assert_eq!(reused, ["syntax"]);
-}
-
-#[cfg(all(test, target_os = "linux"))]
-#[pgls_test_utils::db_test]
-async fn test_disable_plpgsql_check(test_db: PgPool) {
-    let mut conf = PartialConfiguration::init();
-    conf.merge_with(PartialConfiguration {
-        db: Some(PartialDatabaseConfiguration {
-            database: Some(
-                test_db
-                    .connect_options()
-                    .get_database()
-                    .unwrap()
-                    .to_string(),
-            ),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    let (workspace, project_key) =
-        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
-
-    let path = PgLSPath::new("test.sql");
-
-    let setup_sql = "CREATE EXTENSION IF NOT EXISTS plpgsql_check;";
-    test_db.execute(setup_sql).await.expect("setup sql failed");
-
-    let content = r#"
-        CREATE OR REPLACE FUNCTION public.f1()
-        RETURNS void
-        LANGUAGE plpgsql
-        AS $function$
-        decare r text;
-        BEGIN
-            select '1' into into r;
-        END;
-        $function$;
-    "#;
-
-    test_db.execute(setup_sql).await.expect("setup sql failed");
-
-    workspace
-        .open_file(OpenFileParams {
-            project_key,
-            path: path.clone(),
-            content: content.into(),
-            version: 1,
-        })
-        .expect("Unable to open test file");
-
-    let diagnostics = workspace
-        .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
-            project_key,
-            path: path.clone(),
-            categories: RuleCategories::all(),
-            max_diagnostics: 100,
-            only: vec![],
-            skip: vec![],
-            database_checks: DatabaseChecks::Run,
-        })
-        .expect("Unable to pull diagnostics")
-        .diagnostics;
-
-    assert_eq!(
-        diagnostics
-            .iter()
-            .filter(|d| d.category().is_some_and(|c| c.name() == "plpgsql_check"))
-            .count(),
-        1,
-        "Expected one plpgsql_check diagnostic"
-    );
-
-    let _ = workspace.update_settings(UpdateSettingsParams {
-        project_key,
-        configuration: PartialConfiguration {
-            plpgsql_check: Some(PartialPlPgSqlCheckConfiguration {
-                enabled: Some(false),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        gitignore_matches: vec![],
-        vcs_base_path: None,
-        workspace_directory: None,
-        replace: false,
-    });
-
-    let diagnostics = workspace
-        .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
-            project_key,
-            path: path.clone(),
-            categories: RuleCategories::all(),
-            max_diagnostics: 100,
-            only: vec![],
-            skip: vec![],
-            database_checks: DatabaseChecks::Run,
-        })
-        .expect("Unable to pull diagnostics")
-        .diagnostics;
-
-    assert_eq!(
-        diagnostics
-            .iter()
-            .filter(|d| d.category().is_some_and(|c| c.name() == "plpgsql_check"))
-            .count(),
-        0,
-        "Expected no plpgsql_check diagnostic"
-    );
+    assert_eq!(reused, Vec::<String>::new());
 }
 
 #[pgls_test_utils::db_test]
@@ -3602,10 +3345,10 @@ async fn completions_offer_the_variables_in_scope_in_a_plpgsql_body(test_db: PgP
         let position = TextSize::new(u32::try_from(at).unwrap());
         let completions = workspace
             .get_completions(crate::features::completions::GetCompletionsParams {
-                generation: None,
                 project_key,
                 path: path.clone(),
                 position,
+                generation: None,
             })
             .expect("Unable to request completions");
         workspace
@@ -3793,10 +3536,10 @@ end $$;\n"
         let start = Instant::now();
         let completions = workspace
             .get_completions(crate::features::completions::GetCompletionsParams {
-                generation: None,
                 project_key,
                 path: path.clone(),
                 position: TextSize::new(u32::try_from(position).unwrap()),
+                generation: None,
             })
             .expect("Unable to request completions");
         let elapsed = start.elapsed();
@@ -5239,6 +4982,30 @@ end $$;
     assert_eq!(&content[span], "missing");
 }
 
+/// The SQL of a constant `EXECUTE` is typechecked like a statement of the body, without the
+/// function's variables: `n` is a column there.
+#[pgls_test_utils::db_test]
+async fn constant_dynamic_sql_of_a_plpgsql_body_is_typechecked(test_db: PgPool) {
+    let content = "create table plpgsql_dynamic_t (a int);
+create function plpgsql_dynamic_f(n int) returns void language plpgsql as $$
+begin
+  execute 'delete from plpgsql_dynamic_t where a = $1' using n;
+end $$;
+";
+    let diagnostics = typecheck_diagnostics(&test_db, content);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+
+    let content = content.replace("where a = $1", "where a = n");
+    let diagnostics = typecheck_diagnostics(&test_db, &content);
+    let unknown_column: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.category().map(|c| c.name()) == Some("lint/unknownColumn"))
+        .collect();
+    assert_eq!(unknown_column.len(), 1, "{diagnostics:#?}");
+    let span = unknown_column[0].location().span.expect("a span");
+    assert_eq!(&content[span], "n");
+}
+
 #[test]
 fn test_no_concurrently_fix_next_to_an_unparsable_statement() {
     // The file has two statements, even if the second only parses on Postgres 18.
@@ -5609,10 +5376,10 @@ end $$;
 
     let tokens: Vec<_> = workspace
         .pull_semantic_tokens(PullSemanticTokensParams {
-            generation: None,
             project_key,
             path: path.clone(),
             range: None,
+            generation: None,
         })
         .expect("Unable to pull semantic tokens")
         .tokens
@@ -5950,10 +5717,10 @@ end $$;
         let offset = content.find(needle).expect("needle in content");
         let blocks = workspace
             .on_hover(OnHoverParams {
-                generation: None,
                 project_key,
                 path: path.clone(),
                 position: u32::try_from(offset).unwrap().into(),
+                generation: None,
             })
             .expect("Unable to hover")
             .markdown_blocks;
@@ -5976,10 +5743,10 @@ end $$;
 
     let tokens = workspace
         .pull_semantic_tokens(PullSemanticTokensParams {
-            generation: None,
             project_key,
             path: path.clone(),
             range: None,
+            generation: None,
         })
         .expect("Unable to pull semantic tokens")
         .tokens
@@ -9658,12 +9425,10 @@ async fn test_settings_update_during_database_checks_does_not_block_requests(tes
             workspace.update_settings(UpdateSettingsParams {
                 project_key,
                 configuration: PartialConfiguration {
-                    plpgsql_check: Some(
-                        pgls_configuration::plpgsql_check::PartialPlPgSqlCheckConfiguration {
-                            enabled: Some(false),
-                            ..Default::default()
-                        },
-                    ),
+                    splinter: Some(pgls_configuration::splinter::PartialSplinterConfiguration {
+                        enabled: Some(false),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
                 gitignore_matches: vec![],
@@ -9886,10 +9651,10 @@ impl NavigationFile {
         let result = self
             .workspace
             .go_to_definition(GoToDefinitionParams {
-                generation: None,
                 project_key: self.project_key,
                 path: self.path.clone(),
                 position,
+                generation: None,
             })
             .expect("Unable to go to the definition");
         self.texts(result)
@@ -9899,11 +9664,11 @@ impl NavigationFile {
         let result = self
             .workspace
             .find_references(FindReferencesParams {
-                generation: None,
                 project_key: self.project_key,
                 path: self.path.clone(),
                 position,
                 include_declaration,
+                generation: None,
             })
             .expect("Unable to find references");
         self.texts(result)

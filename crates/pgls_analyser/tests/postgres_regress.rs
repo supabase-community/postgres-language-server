@@ -45,7 +45,8 @@ use rayon::prelude::*;
 /// Findings on statements Postgres accepted only because an earlier statement of the file failed,
 /// or in PL/pgSQL bodies, which Postgres checks only when the function runs, on errors that the
 /// test expects then. The linter assumes every statement succeeds, like a migration that stops at
-/// the first error.
+/// the first error. Also the functions that a test declares more stable than they are on
+/// purpose, which Postgres doesn't check.
 const KNOWN_ARTEFACTS: &[(&str, &str, &str)] = &[
     (
         "triggers",
@@ -58,6 +59,35 @@ const KNOWN_ARTEFACTS: &[(&str, &str, &str)] = &[
         "create function excpt_test",
         "`excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in \
          exception handlers, which Postgres checks when they run",
+    ),
+    (
+        "plpgsql",
+        "declare x int;\nbegin\n  foreach x slice 1 in array $1",
+        "`foreach_test` tests that `FOREACH ... SLICE` into an integer variable fails when it runs",
+    ),
+    (
+        "plpgsql",
+        "declare x int := 42;\nbegin\n  return x;",
+        "`compos()` tests that returning an integer variable from a function returning \
+         `compostype` fails when it runs",
+    ),
+    (
+        "plpgsql",
+        "begin\n  return (1, 'hello');\nend",
+        "`compos()` tests that returning a row of an integer and an unknown literal from a \
+         function returning `compostype` fails when it runs",
+    ),
+    (
+        "plpgsql",
+        "rc constant refcursor;\nbegin\n    open rc",
+        "`constant_refcursor()` tests that `OPEN` of a `CONSTANT` refcursor without a value fails \
+         when it runs",
+    ),
+    (
+        "returning",
+        "RETURNING new.f1, new.f4 INTO new.f1, new.f4;  -- should fail",
+        "`joinview_upd_trig_fn` tests that `new.f1` in `RETURNING` is ambiguous between the \
+         field of `NEW` and the new row, which PL/pgSQL raises when it runs",
     ),
     (
         "transactions",
@@ -75,6 +105,24 @@ const KNOWN_ARTEFACTS: &[(&str, &str, &str)] = &[
         "UPDATE notnull_tbl1 SET a = 100 WHERE b = 1",
         "`ALTER COLUMN a ADD GENERATED ALWAYS AS IDENTITY` fails because `a` has an invalid NOT \
          NULL constraint, so `a` is no identity column",
+    ),
+    (
+        "vacuum",
+        "CREATE FUNCTION wrap_do_analyze",
+        "`wrap_do_analyze` is declared IMMUTABLE so that an index expression can call the \
+         VOLATILE `do_analyze`, to test `ANALYZE` while an index is built",
+    ),
+    (
+        "sqljson",
+        "CREATE FUNCTION mood_to_json",
+        "`mood_to_json` is declared IMMUTABLE while `to_json` is STABLE, for a cast that the test \
+         needs",
+    ),
+    (
+        "copy2",
+        "create function check_con_function",
+        "`check_con_function` is declared IMMUTABLE while `row_to_json` is STABLE, for a check \
+         constraint that the test needs",
     ),
 ];
 
@@ -207,7 +255,10 @@ fn check(catalog: &Arc<CatalogBase>, file: &File) -> Checked {
     ];
     let analyser = Analyser::new(AnalyserConfig {
         options: &options,
-        filter: AnalysisFilter::from_enabled_rules(&rules),
+        filter: AnalysisFilter {
+            disabled_rules: TYPECHECK_ADVICE_RULES,
+            ..AnalysisFilter::from_enabled_rules(&rules)
+        },
     });
     let Statements {
         stmts,
@@ -467,7 +518,24 @@ const PLPGSQL_FUNCTION_RULES: &[RuleFilter<'static>] = &[
     RuleFilter::Rule("style", "noReservedKeywordNames"),
     RuleFilter::Rule("correctness", "noUnusedVariables"),
     RuleFilter::Rule("correctness", "noUnreadVariables"),
+    RuleFilter::Rule("correctness", "noUnusedParameters"),
+    RuleFilter::Rule("correctness", "noUnreadParameters"),
+    RuleFilter::Rule("correctness", "noUnassignedOutParameters"),
+    RuleFilter::Rule("correctness", "noAutomaticVariableAssignment"),
+    RuleFilter::Rule("performance", "noCompositeOutParameter"),
+    RuleFilter::Rule("security", "noUnsafeDynamicSql"),
+    RuleFilter::Rule("correctness", "noUndefinedExecuteParameters"),
+    RuleFilter::Rule("correctness", "noUnusedExecuteParameters"),
+    RuleFilter::Rule("performance", "noConstantExecute"),
+    RuleFilter::Rule("typecheck", "intoTargetMismatch"),
+    RuleFilter::Rule("performance", "noImplicitAssignmentCast"),
+    RuleFilter::Rule("correctness", "noUnassignedRecord"),
+    RuleFilter::Rule("performance", "preferLowerVolatility"),
 ];
+
+/// The typecheck rules of [`PLPGSQL_FUNCTION_RULES`], which report functions Postgres accepts.
+const TYPECHECK_ADVICE_RULES: &[RuleFilter<'static>] =
+    &[RuleFilter::Rule("typecheck", "intoTargetMismatch")];
 
 /// Why the rules over whole PL/pgSQL functions are right where they report on Postgres'
 /// regression suite: the file, a text of the function, and the reason.
@@ -525,7 +593,12 @@ fn plpgsql_function_rules_on_accepted_functions() {
         } = Statements::accepted(&file);
         functions += stmts
             .iter()
-            .filter(|stmt| stmt.function.is_none() && stmt.plpgsql_function().is_some())
+            .filter(|stmt| {
+                stmt.function.is_none()
+                    && stmt
+                        .plpgsql_body()
+                        .is_some_and(|body| body.function().is_some())
+            })
             .count();
         let ranges: Vec<TextRange> = stmts.iter().map(|stmt| stmt.range).collect();
         let diagnostics = analyser
@@ -534,6 +607,7 @@ fn plpgsql_function_rules_on_accepted_functions() {
                 unparsable,
                 catalog_base: Some(catalog.clone()),
                 search_path: vec!["public".into()],
+                typecheck: true,
                 ..Default::default()
             })
             .diagnostics;
