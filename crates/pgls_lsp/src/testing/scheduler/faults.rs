@@ -666,13 +666,28 @@ impl World {
         self.probe.take().unwrap()
     }
 
-    /// Steps the answer of the probe, an [`Event::Probed`].
-    pub(super) fn probed_with(&mut self, probed: Event, workspaces: &mut Workspaces) {
-        if let Event::Probed { reachable, .. } = &probed {
-            self.probed = *reachable;
+    /// Steps the answer of the probe of `uri`, an [`Event::Probed`]. #1692: the probe checks
+    /// again only its own document, and only if something of it was checked without its database
+    /// since it was last checked again.
+    pub(super) fn probed_with(&mut self, uri: &Uri, probed: Event, workspaces: &mut Workspaces) {
+        let doc = workspaces.doc(uri);
+        let reachable = matches!(
+            probed,
+            Event::Probed {
+                reachable: true,
+                ..
+            }
+        );
+        self.probed = reachable;
+        self.unrefreshed[doc] |= !reachable;
+        for checked in self.step(probed, workspaces) {
+            assert!(
+                checked == doc && reachable && self.unrefreshed[doc],
+                "#1692: the probe of document {doc} checked document {checked} again"
+            );
+            self.unrefreshed[doc] = false;
         }
-        self.step(probed, workspaces);
-        self.check_refreshed();
+        self.check_refreshed(doc);
     }
 
     /// Whether `request` reads the workspace, which checks what it reads (I9, I10).
@@ -863,7 +878,7 @@ impl Walk {
                 let uri = self.world.lock().start_probe();
                 let probed = Workspaces::probe_with(&workspace, fallback, &uri);
                 let mut world = self.world.lock();
-                world.probed_with(probed, &mut self.workspaces.lock());
+                world.probed_with(&uri, probed, &mut self.workspaces.lock());
             }
             Choice::Read(index) => {
                 let request = {

@@ -76,10 +76,6 @@ pub(crate) struct SessionState {
     /// of publishes can belong to projects with other databases: one that replaced another's
     /// could find its own database and leave the other's document stale.
     waiting: VecDeque<Uri>,
-    /// Whether diagnostics, inlay hints or semantic tokens were computed while the database was
-    /// unreachable, so without it. Once a probe finds it reachable, every document is checked
-    /// again (#1371).
-    checked_without_database: bool,
     debounce: DebounceDurations,
     encoding: PositionEncoding,
 }
@@ -109,6 +105,12 @@ struct Slot {
     /// The probes of `retry` in a row, at most [`PROBE_RETRIES_MAX`]. Any other probe of the
     /// document, e.g. after a run, starts the count again.
     retries: u32,
+    /// Whether diagnostics, inlay hints or semantic tokens of the document were computed while
+    /// its database was unreachable, so without it. Once a probe of the document finds its
+    /// database, the document is checked again (#1371). Per document, not per session: the
+    /// documents of another database that is down would otherwise be checked again after every
+    /// probe of a database that is up, and mark the session again (#1692).
+    checked_without_database: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -323,7 +325,6 @@ impl SessionState {
             sending: false,
             probing: None,
             waiting: VecDeque::new(),
-            checked_without_database: false,
             debounce,
             encoding,
         }
@@ -333,7 +334,8 @@ impl SessionState {
     /// workspace's documents with `write`, which returns the generation of the text the
     /// workspace has after it, and appends what the task has to do to `effects`, in order. O(1),
     /// except for building the line index of a text, the writes, converting the diagnostics of a
-    /// run, and [`Event::Refresh`] and [`Event::Timer`], which are O(documents).
+    /// run, and [`Event::Refresh`], [`Event::Timer`] and a probe that finds the database, which
+    /// are O(documents).
     pub(crate) fn step(
         &mut self,
         now: Duration,
@@ -414,6 +416,7 @@ impl SessionState {
                     s.wanted = None;
                     s.retry = None;
                     s.retries = 0;
+                    s.checked_without_database = false;
                 }
                 self.waiting.retain(|waiting| *waiting != uri);
                 write(Write::Close { uri });
@@ -424,9 +427,9 @@ impl SessionState {
                     let retried = self.slots.get_mut(slot).and_then(|s| {
                         s.retry.take_if(|at| *at <= now)?;
                         s.retries += 1;
-                        Some(s.uri.clone())
+                        s.checked_without_database.then(|| s.uri.clone())
                     });
-                    if let Some(uri) = retried.filter(|_| self.checked_without_database) {
+                    if let Some(uri) = retried {
                         self.probe(uri, effects);
                     }
                 }
@@ -442,9 +445,9 @@ impl SessionState {
             }
             Event::Refresh => {
                 // A run that still finds the database unreachable is probed after it publishes.
-                self.checked_without_database = false;
                 for s in &mut self.slots {
                     s.retry = None;
+                    s.checked_without_database = false;
                 }
                 self.refresh(effects);
             }
@@ -497,8 +500,8 @@ impl SessionState {
                 // save or a refresh would run them again. The probe after it refreshes once it
                 // finds the database, also if the backoff that kept the run from it has ended
                 // when the probe runs.
-                self.checked_without_database |= without_database;
                 if let Some(s) = self.slots.get_mut(slot as usize) {
+                    s.checked_without_database |= without_database;
                     s.retries = 0;
                 }
                 self.probe(uri, effects);
@@ -516,41 +519,53 @@ impl SessionState {
                     effects.push(Effect::Probe { uri: uri.clone() });
                     self.probing = Some(uri);
                 }
-                let probed = probed
-                    .and_then(|uri| self.open_slot(&uri))
-                    .and_then(|slot| self.slots.get_mut(slot as usize));
+                let Some(slot) = probed.and_then(|uri| self.open_slot(&uri)) else {
+                    return;
+                };
+                let Some(s) = self.slots.get_mut(slot as usize) else {
+                    return;
+                };
                 if !reachable {
-                    self.checked_without_database = true;
                     // A probe during the backoff of a database that is back finds it unreachable
                     // too, and nothing else may come until the backoff ends.
-                    if let Some(s) = probed {
-                        s.retry = None;
-                        if s.retries < PROBE_RETRIES_MAX {
-                            s.retry = retry_after.map(|retry| now + retry);
-                        } else {
-                            debug!(
-                                "not probing the database of {} again after {PROBE_RETRIES_MAX} probes in a row",
-                                s.uri.as_str()
-                            );
-                        }
+                    s.checked_without_database = true;
+                    s.retry = None;
+                    if s.retries < PROBE_RETRIES_MAX {
+                        s.retry = retry_after.map(|retry| now + retry);
+                    } else {
+                        debug!(
+                            "not probing the database of {} again after {PROBE_RETRIES_MAX} probes in a row",
+                            s.uri.as_str()
+                        );
                     }
-                } else {
-                    if let Some(s) = probed {
-                        s.retry = None;
-                        s.retries = 0;
-                    }
-                    if std::mem::take(&mut self.checked_without_database) {
-                        self.refresh(effects);
+                    return;
+                }
+                s.retry = None;
+                s.retries = 0;
+                if std::mem::take(&mut s.checked_without_database) {
+                    self.start(slot, DatabaseChecks::Run, effects);
+                    effects.push(Effect::RefreshEditorFeatures);
+                }
+                // The session doesn't know which database a document has. The other documents
+                // checked without theirs are probed: those of this database find it and are
+                // checked again, those of a database that is still down are not.
+                for other in 0..self.slots.len() {
+                    let flagged = self
+                        .slots
+                        .get(other)
+                        .filter(|s| other != slot as usize && s.open && s.checked_without_database);
+                    if let Some(uri) = flagged.map(|s| s.uri.clone()) {
+                        self.probe(uri, effects);
                     }
                 }
             }
             Event::AnsweredWithoutDatabase { uri } => {
                 // The database may be back already, which a probe before this didn't know.
-                self.checked_without_database = true;
                 if let Some(s) = self
                     .open_slot(&uri)
                     .and_then(|slot| self.slots.get_mut(slot as usize))
                 {
+                    s.checked_without_database = true;
                     s.retries = 0;
                 }
                 self.probe(uri, effects);
@@ -602,6 +617,7 @@ impl SessionState {
             pending: None,
             retry: None,
             retries: 0,
+            checked_without_database: false,
         };
         let slot = match self.free.pop() {
             Some(slot) => {
@@ -751,7 +767,7 @@ impl SessionState {
         use std::hash::Hash;
         let rank = |ids: &[u64], id: u64| ids.binary_search(&id).ok();
         (self.sending, &self.free, &self.outbox).hash(state);
-        (&self.probing, &self.waiting, self.checked_without_database).hash(state);
+        (&self.probing, &self.waiting).hash(state);
         for (index, s) in self.slots.iter().enumerate() {
             if self.free.contains(&(index as u32)) {
                 continue;
@@ -772,7 +788,8 @@ impl SessionState {
             s.wanted
                 .map(|(checks, at)| (checks == DatabaseChecks::Run, at.saturating_sub(now)))
                 .hash(state);
-            (s.retry.map(|at| at.saturating_sub(now)), s.retries).hash(state);
+            let retry = s.retry.map(|at| at.saturating_sub(now));
+            (retry, s.retries, s.checked_without_database).hash(state);
             if let Some((version, diagnostics)) = &s.pending {
                 version.hash(state);
                 for diagnostic in diagnostics {
@@ -1343,6 +1360,87 @@ mod tests {
             },
         );
         assert!(matches!(back.last(), Some(Effect::RefreshEditorFeatures)));
+    }
+
+    /// #1692: with two databases, one down, the probe of a document whose database is up
+    /// refreshed every document, because the other's run marked the session. The refresh ran
+    /// that document without its database again, and the next probe refreshed again, for as long
+    /// as the database stayed down. A probe refreshes only its own document, and only if
+    /// something of it was checked without the database.
+    #[test]
+    fn a_database_that_stays_down_refreshes_nothing_else() {
+        let document =
+            |name: &str| Uri::from_str(&format!("file:///workspace/{name}.sql")).unwrap();
+        let (up, down) = (document("up"), document("down"));
+        let mut state = state();
+        let mut effects = VecDeque::new();
+        for uri in [&up, &down] {
+            let opened = Event::DidOpen {
+                uri: uri.clone(),
+                version: 0,
+                text: "select 1;".into(),
+            };
+            effects.extend(step(&mut state, opened));
+        }
+        // Does the effects as a workspace whose database of `down` stays down would, until
+        // nothing is left to do or the bound is reached.
+        let (mut runs, mut steps) = (0, 0);
+        while let Some(effect) = effects.pop_front() {
+            steps += 1;
+            assert!(steps <= 1_000, "the session never settles");
+            let event = match effect {
+                Effect::Analyse(analyse) => {
+                    runs += 1;
+                    Event::Analysed {
+                        slot: analyse.slot,
+                        run: analyse.run,
+                        diagnostics: Some(Vec::new()),
+                        without_database: analyse.uri == down,
+                    }
+                }
+                Effect::Send { .. } => Event::Sent,
+                Effect::Probe { uri } => Event::Probed {
+                    reachable: uri == up,
+                    retry_after: None,
+                },
+                Effect::RefreshEditorFeatures => continue,
+            };
+            effects.extend(step(&mut state, event));
+        }
+        assert_eq!(
+            runs, 2,
+            "a document was checked again while its database is down"
+        );
+
+        // `down`'s database comes back. A request of `up` answers without its database, and its
+        // probe finds it: `up` is checked again, and `down`, which ran without its database, is
+        // probed, finds it and is checked again too.
+        let probed = |effects: &[Effect]| -> Vec<Uri> {
+            effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::Probe { uri } => Some(uri.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let answered = Event::AnsweredWithoutDatabase { uri: up.clone() };
+        assert_eq!(
+            probed(&step(&mut state, answered)),
+            std::slice::from_ref(&up)
+        );
+        let reachable = Event::Probed {
+            reachable: true,
+            retry_after: None,
+        };
+        let back = step(&mut state, reachable);
+        assert_eq!(run_of(&back).0, state.by_uri[&up]);
+        assert_eq!(probed(&back), std::slice::from_ref(&down));
+        let reachable = Event::Probed {
+            reachable: true,
+            retry_after: None,
+        };
+        assert_eq!(run_of(&step(&mut state, reachable)).0, state.by_uri[&down]);
     }
 
     /// A closed document's slot is reused once its clear is sent.
