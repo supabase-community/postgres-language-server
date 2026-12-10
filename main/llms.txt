@@ -119,6 +119,7 @@ One binary, `postgres-language-server`, runs both the CLI and the language serve
 - [invalidFormatString](<https://pg-language-server.com/main/reference/rules/invalid-format-string/index.md>)
 - [invalidMerge](<https://pg-language-server.com/main/reference/rules/invalid-merge/index.md>)
 - [invalidSelectInto](<https://pg-language-server.com/main/reference/rules/invalid-select-into/index.md>)
+- [invalidSequenceReference](<https://pg-language-server.com/main/reference/rules/invalid-sequence-reference/index.md>)
 - [lockTimeoutWarning](<https://pg-language-server.com/main/reference/rules/lock-timeout-warning/index.md>)
 - [missingFromClauseEntry](<https://pg-language-server.com/main/reference/rules/missing-from-clause-entry/index.md>)
 - [multipleAlterTable](<https://pg-language-server.com/main/reference/rules/multiple-alter-table/index.md>)

@@ -188,6 +188,7 @@ Code that fails at runtime because of names or types.
 | [invalidCast](<https://pg-language-server.com/main/reference/rules/invalid-cast/index.md>) ✅ 🔌 | An explicit cast is not permitted between the source and target types. |  |
 | [invalidMerge](<https://pg-language-server.com/main/reference/rules/invalid-merge/index.md>) ✅ 🔌 | A `MERGE`, or `merge_action()`, that Postgres rejects. |  |
 | [invalidSelectInto](<https://pg-language-server.com/main/reference/rules/invalid-select-into/index.md>) ✅ 🔌 | A `SELECT ... INTO` that Postgres rejects. |  |
+| [invalidSequenceReference](<https://pg-language-server.com/main/reference/rules/invalid-sequence-reference/index.md>) ✅ 🔌 | `nextval`, `currval` or `setval` of a relation that isn't a sequence. | [plpgsql\_check/not-a-sequence](<https://github.com/okbob/plpgsql_check>) |
 | [missingFromClauseEntry](<https://pg-language-server.com/main/reference/rules/missing-from-clause-entry/index.md>) ✅ 🔌 | A column is qualified with a name that is not in the `FROM` clause. |  |
 | [noConstantAssignment](<https://pg-language-server.com/main/reference/rules/no-constant-assignment/index.md>) ✅ 🔌 | A `CONSTANT` variable passed to an output parameter of a procedure. | [plpgsql\_check/assign-constant](<https://github.com/okbob/plpgsql_check>) |
 | [operatorTypeMismatch](<https://pg-language-server.com/main/reference/rules/operator-type-mismatch/index.md>) ✅ 🔌 | An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates. |  |
