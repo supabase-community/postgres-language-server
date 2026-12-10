@@ -1187,6 +1187,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#postgres-language-server-migrate" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        postgres-language-server migrate
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#postgres-language-server-start" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1522,6 +1533,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#postgres-language-server-migrate" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        postgres-language-server migrate
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#postgres-language-server-start" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1651,6 +1673,8 @@
   Runs everything to the requested files.</li>
 <li><strong><code>format</code></strong> &mdash; 
   Formats the requested files.</li>
+<li><strong><code>migrate</code></strong> &mdash; 
+  Migrates the configuration and suppression comments to 1.0. Without <code>--write</code>, shows the diff.</li>
 <li><strong><code>start</code></strong> &mdash; 
   Starts the daemon server process.</li>
 <li><strong><code>stop</code></strong> &mdash; 
@@ -1740,6 +1764,22 @@
   Use this to specify the base branch to compare against when you're using the --changed flag and the <code>defaultBranch</code> is not set in your <code>postgres-language-server.jsonc</code>
 - <strong><code>-h</code></strong>, <strong><code>--help</code></strong> &mdash; 
   Prints help information</p>
+<h2 id="postgres-language-server-migrate">postgres-language-server migrate<a class="headerlink" href="#postgres-language-server-migrate" title="Permanent link">&para;</a></h2>
+<p>Migrates the configuration and suppression comments to 1.0. Without <code>--write</code>, shows the diff.</p>
+<p><strong>Usage</strong>: <strong><code>postgres-language-server</code></strong> <strong><code>migrate</code></strong> [<strong><code>--write</code></strong>] [<em><code>PATH</code></em>]...</p>
+<p>Takes the <a href="#global-options">global options</a>.</p>
+<p><strong>Available positional items:</strong></p>
+<ul>
+<li><em><code>PATH</code></em> &mdash; 
+  Single file, single path or list of paths</li>
+</ul>
+<p><strong>Available options:</strong></p>
+<ul>
+<li><strong><code>--write</code></strong> &mdash; 
+  Write the changes to the files.</li>
+<li><strong><code>-h</code></strong>, <strong><code>--help</code></strong> &mdash; 
+  Prints help information</li>
+</ul>
 <h2 id="postgres-language-server-start">postgres-language-server start<a class="headerlink" href="#postgres-language-server-start" title="Permanent link">&para;</a></h2>
 <p>Starts the daemon server process.</p>
 <p><strong>Usage</strong>: <strong><code>postgres-language-server</code></strong> <strong><code>start</code></strong> [<strong><code>--config-path</code></strong>=<em><code>PATH</code></em>]</p>

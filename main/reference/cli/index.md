@@ -18,6 +18,7 @@ Postgres Language Server official CLI. Use it to check the health of your projec
 - **`dblint`** — Lints your database schema.
 - **`check`** — Runs everything to the requested files.
 - **`format`** — Formats the requested files.
+- **`migrate`** — Migrates the configuration and suppression comments to 1.0. Without `--write`, shows the diff.
 - **`start`** — Starts the daemon server process.
 - **`stop`** — Stops the daemon server process.
 - **`init`** — Bootstraps a new project. Creates a configuration file with some defaults.
@@ -89,6 +90,23 @@ Takes the [configuration options](<#configuration-options>) and the [global opti
 The file doesn't need to exist on disk. The path is used to resolve the configuration (e.g. ignored files) and to label diagnostics, which are printed to `stderr`.
 
 Example: `echo 'select 1' | postgres-language-server format --stdin-file-path=test.sql` - **`--staged`** — When set to true, only the files that have been staged (the ones prepared to be committed) will be formatted. This option should be used when working locally. - **`--changed`** — When set to true, only the files that have been changed compared to your `defaultBranch` configuration will be formatted. This option should be used in CI environments. - **`--since`**=*`REF`* — Use this to specify the base branch to compare against when you're using the --changed flag and the `defaultBranch` is not set in your `postgres-language-server.jsonc` - **`-h`**, **`--help`** — Prints help information
+
+## postgres-language-server migrate
+
+Migrates the configuration and suppression comments to 1.0. Without `--write`, shows the diff.
+
+**Usage**: **`postgres-language-server`** **`migrate`** \[**`--write`**\] \[*`PATH`*\]...
+
+Takes the [global options](<#global-options>).
+
+**Available positional items:**
+
+- *`PATH`* — Single file, single path or list of paths
+
+**Available options:**
+
+- **`--write`** — Write the changes to the files.
+- **`-h`**, **`--help`** — Prints help information
 
 ## postgres-language-server start
 
