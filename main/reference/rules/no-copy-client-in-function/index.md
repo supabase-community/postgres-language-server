@@ -11,7 +11,9 @@
 
 `COPY` from or to the client needs the client's connection, which a function, procedure or `DO` block doesn't have. PL/pgSQL fails when it runs the statement ([`_SPI_execute_plan`](<https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L2636>)). Postgres accepts the function, so the mistake only shows when the statement runs.
 
-`COPY` from or to a file or a program on the server works, as the server reads or writes it. Dynamic SQL, like `EXECUTE 'COPY ...'`, isn't checked.
+The same holds for a constant string of `EXECUTE`, like `EXECUTE 'COPY t TO STDOUT'` ([`exec_stmt_dynexecute`](<https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4524>)). Other dynamic SQL isn't checked.
+
+`COPY` from or to a file or a program on the server works, as the server reads or writes it.
 
 ## Examples
 

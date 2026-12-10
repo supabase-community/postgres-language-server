@@ -1395,7 +1395,8 @@
 <h2 id="description">Description<a class="headerlink" href="#description" title="Permanent link">&para;</a></h2>
 <p>A query of a PL/pgSQL function or <code>DO</code> block returns more or fewer columns than the variables it is assigned to.</p>
 <p><code>SELECT ... INTO a, b</code> and <code>FOR a, b IN SELECT ...</code> assign the columns of each row to the
-variables in order. PL/pgSQL ignores the columns that have no variable, and sets the
+variables in order, and so do <code>EXECUTE ... INTO a, b</code> and <code>FOR a, b IN EXECUTE ...</code> of a
+constant string. PL/pgSQL ignores the columns that have no variable, and sets the
 variables that have no column to <code>NULL</code> (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L7181"><code>exec_move_row_from_fields</code></a>), so the statement
 runs, but a column or a variable is likely missing.</p>
 <p>A single record variable takes the whole row, and isn't reported.</p>

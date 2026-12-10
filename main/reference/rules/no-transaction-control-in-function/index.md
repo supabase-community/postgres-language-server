@@ -14,6 +14,7 @@ Only a procedure or a `DO` block can end its transaction with `COMMIT` or `ROLLB
 - `COMMIT` or `ROLLBACK` in a function. A function always runs inside the transaction of the statement that calls it ([`_SPI_commit`](<https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L238>)).
 - `COMMIT` or `ROLLBACK` in the body of a block with an `EXCEPTION` clause, at any depth. The block runs in a subtransaction, which can't be committed or rolled back on its own ([`_SPI_commit`](<https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L253>)). The statements of the exception handlers run after the subtransaction ended.
 - A SQL statement that controls transactions, like `START TRANSACTION`, `SAVEPOINT`, `RELEASE SAVEPOINT` or `PREPARE TRANSACTION`, anywhere in PL/pgSQL ([`_SPI_execute_plan`](<https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L2646>)). A block with an `EXCEPTION` clause does what a savepoint would.
+- A transaction command, `COMMIT` and `ROLLBACK` too, in a constant string of `EXECUTE`, like `EXECUTE 'COMMIT'`, also in a procedure ([`exec_stmt_dynexecute`](<https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4530>)).
 
 Postgres accepts the function, so the mistake only shows when the statement runs. A procedure or `DO` block that runs inside a transaction block, or is called by a function, can't end the transaction either; that depends on the caller, and isn't reported.
 

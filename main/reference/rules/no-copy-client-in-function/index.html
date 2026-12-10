@@ -1398,8 +1398,11 @@
 <code>DO</code> block doesn't have. PL/pgSQL fails when it runs the statement
 (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L2636"><code>_SPI_execute_plan</code></a>).
 Postgres accepts the function, so the mistake only shows when the statement runs.</p>
+<p>The same holds for a constant string of <code>EXECUTE</code>, like <code>EXECUTE 'COPY t TO STDOUT'</code>
+(<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4524"><code>exec_stmt_dynexecute</code></a>).
+Other dynamic SQL isn't checked.</p>
 <p><code>COPY</code> from or to a file or a program on the server works, as the server reads or writes
-it. Dynamic SQL, like <code>EXECUTE 'COPY ...'</code>, isn't checked.</p>
+it.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">create</span><span class="w"> </span><span class="k">function</span><span class="w"> </span><span class="n">export_orders</span><span class="p">()</span><span class="w"> </span><span class="k">returns</span><span class="w"> </span><span class="n">void</span><span class="w"> </span><span class="k">language</span><span class="w"> </span><span class="n">plpgsql</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="err">$$</span>

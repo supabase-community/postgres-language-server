@@ -1403,8 +1403,8 @@ rejects, which fail with <code>22P02 invalid_text_representation</code> when the
 value but <code>NULL</code>, like a <code>boolean</code>, a date or a <code>uuid</code> assigned to an <code>int</code>, a row or an
 array to a number or a <code>boolean</code>, and a number or a date to a row or an array. It checks
 assignments (<code>x := value</code>), the defaults of variables, the variables of <code>INTO</code> and of a
-<code>FOR</code> loop over a query, and the values that <code>RETURN</code> and <code>RETURN NEXT</code> return as a scalar
-result.</p>
+<code>FOR</code> loop over a query, also of a constant <code>EXECUTE</code> string, and the values that <code>RETURN</code>
+and <code>RETURN NEXT</code> return as a scalar result.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">create</span><span class="w"> </span><span class="k">table</span><span class="w"> </span><span class="n">typecheck_assignment</span><span class="w"> </span><span class="p">(</span><span class="n">qty</span><span class="w"> </span><span class="nb">integer</span><span class="p">);</span>

@@ -1408,6 +1408,9 @@ The statements of the exception handlers run after the subtransaction ended.</li
 <code>RELEASE SAVEPOINT</code> or <code>PREPARE TRANSACTION</code>, anywhere in PL/pgSQL
 (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L2646"><code>_SPI_execute_plan</code></a>).
 A block with an <code>EXCEPTION</code> clause does what a savepoint would.</li>
+<li>A transaction command, <code>COMMIT</code> and <code>ROLLBACK</code> too, in a constant string of <code>EXECUTE</code>,
+like <code>EXECUTE 'COMMIT'</code>, also in a procedure
+(<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4530"><code>exec_stmt_dynexecute</code></a>).</li>
 </ul>
 <p>Postgres accepts the function, so the mistake only shows when the statement runs. A
 procedure or <code>DO</code> block that runs inside a transaction block, or is called by a function,

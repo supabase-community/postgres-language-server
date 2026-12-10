@@ -9,7 +9,7 @@
 
 A query of a PL/pgSQL function or `DO` block returns more or fewer columns than the variables it is assigned to.
 
-`SELECT ... INTO a, b` and `FOR a, b IN SELECT ...` assign the columns of each row to the variables in order. PL/pgSQL ignores the columns that have no variable, and sets the variables that have no column to `NULL` ([`exec_move_row_from_fields`](<https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L7181>)), so the statement runs, but a column or a variable is likely missing.
+`SELECT ... INTO a, b` and `FOR a, b IN SELECT ...` assign the columns of each row to the variables in order, and so do `EXECUTE ... INTO a, b` and `FOR a, b IN EXECUTE ...` of a constant string. PL/pgSQL ignores the columns that have no variable, and sets the variables that have no column to `NULL` ([`exec_move_row_from_fields`](<https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L7181>)), so the statement runs, but a column or a variable is likely missing.
 
 A single record variable takes the whole row, and isn't reported.
 

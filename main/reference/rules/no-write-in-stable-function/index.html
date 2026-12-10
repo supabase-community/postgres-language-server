@@ -1404,12 +1404,15 @@ its statements read-only and fails when it runs one that isn't
 <li>a <code>SELECT ... FOR UPDATE</code> or <code>FOR SHARE</code> that locks rows of a table,</li>
 <li>any other statement that isn't a query, like <code>CREATE</code>, <code>SET</code>, <code>LOCK</code> or <code>CALL</code>.</li>
 </ul>
+<p>It checks the query of a bound cursor where an <code>OPEN</code> or a <code>FOR</code> loop opens the cursor
+(<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L1744"><code>SPI_cursor_open_internal</code></a>),
+and the statements of dynamic SQL whose query is a constant string, like
+<code>EXECUTE 'INSERT ...'</code>.</p>
 <p>The volatility is the one the file leaves the function with: an <code>ALTER FUNCTION</code> after it,
 matched by name and argument types, changes it too, and a <code>CREATE OR REPLACE</code> after it
 replaces the function, so only that statement is checked.</p>
-<p>Postgres accepts the function, so the mistake only shows when the statement runs. Dynamic
-SQL, like <code>EXECUTE 'INSERT ...'</code>, and the functions that the statements call aren't
-checked.</p>
+<p>Postgres accepts the function, so the mistake only shows when the statement runs. Other
+dynamic SQL and the functions that the statements call aren't checked.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">create</span><span class="w"> </span><span class="k">function</span><span class="w"> </span><span class="n">next_ticket</span><span class="p">()</span><span class="w"> </span><span class="k">returns</span><span class="w"> </span><span class="nb">int</span><span class="w"> </span><span class="k">stable</span><span class="w"> </span><span class="k">language</span><span class="w"> </span><span class="n">plpgsql</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="err">$$</span>
