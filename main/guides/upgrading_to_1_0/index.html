@@ -1372,6 +1372,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#requireconcurrentindexcreation-is-recommended" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        <code>requireConcurrentIndexCreation</code> is recommended
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#the-formatter-is-no-longer-a-preview" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1576,6 +1587,17 @@
     <span class="md-ellipsis">
       <span class="md-typeset">
         The <code>EXPLAIN</code>-based type check
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#requireconcurrentindexcreation-is-recommended" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        <code>requireConcurrentIndexCreation</code> is recommended
       </span>
     </span>
   </a>
@@ -1911,6 +1933,8 @@ pnpm<span class="w"> </span>add<span class="w"> </span>-D<span class="w"> </span
 <li>The language server connects to the database only to load its schema, not to check a file. Saving a file no longer runs anything.</li>
 <li><code>typecheck.enabled</code> and <code>linter.groups.typecheck</code> stay, and only govern the <code>typecheck</code> rules. <code>-- pgls-ignore typecheck</code> still suppresses them.</li>
 </ul>
+<h2 id="requireconcurrentindexcreation-is-recommended"><code>requireConcurrentIndexCreation</code> is recommended<a class="headerlink" href="#requireconcurrentindexcreation-is-recommended" title="Permanent link">&para;</a></h2>
+<p><a href="../../reference/rules/require-concurrent-index-creation/"><code>requireConcurrentIndexCreation</code></a> is in the recommended preset in 1.0: it flags <code>CREATE INDEX</code> without <code>CONCURRENTLY</code>, unless the table was created earlier in the same transaction. <code>--fix</code> only adds <code>CONCURRENTLY</code> where the statement surely runs outside a transaction block, see the rule's page. Turn it off with <code>"requireConcurrentIndexCreation": "off"</code> in <code>linter.rules</code>.</p>
 <h2 id="the-formatter-is-no-longer-a-preview">The formatter is no longer a preview<a class="headerlink" href="#the-formatter-is-no-longer-a-preview" title="Permanent link">&para;</a></h2>
 <p>The <a href="../../features/formatting/">formatter</a> is no longer a preview in 1.0. It is still off by default: turn it on with <code>format.enabled</code>.</p>
 <h2 id="ci-and-editors">CI and editors<a class="headerlink" href="#ci-and-editors" title="Permanent link">&para;</a></h2>

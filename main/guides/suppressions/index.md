@@ -18,7 +18,6 @@ The accepted specifiers are:
 - `lint` — all lint rules.
 - `banDropTable` or `lint/banDropTable` — one rule.
 - `destructive` or `lint/destructive` — all rules in a group.
-- `typecheck` — typecheck diagnostics and lint rules in the `typecheck` group.
 - Other non-lint diagnostic categories, such as `syntax`, continue to work as category suppressions.
 
 A colon adds an optional explanation:
