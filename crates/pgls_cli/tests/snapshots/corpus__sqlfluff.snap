@@ -83,7 +83,7 @@ check:
   lint/requireTypeSchema: 463
   lint/runningStatementWhileHoldingAccessExclusive: 187
   lint/transactionNesting: 24
-  syntax: 30
+  syntax: 33
 format:
   syntax: 29
   would reformat: 2312

@@ -613,7 +613,7 @@ impl SplinterSettings {
 /// Formatter settings for the entire workspace
 #[derive(Debug, Clone)]
 pub struct FormatterSettings {
-    /// Disabled by default (beta)
+    /// Disabled by default
     pub enabled: bool,
 
     /// Maximum line width before breaking. Default: 100.
@@ -709,7 +709,7 @@ impl FormatterSettings {
 impl Default for FormatterSettings {
     fn default() -> Self {
         Self {
-            enabled: false, // Disabled by default during beta
+            enabled: false,
             line_width: 100,
             indent_size: 2,
             indent_style: IndentStyle::Spaces,

@@ -14,10 +14,12 @@ use crate::{
 };
 use pgls_catalog::{Lookup, RelationKind};
 
-/// A relation or CTE in FROM. A name without schema is a CTE first ([`transformFromClauseItem`]
-/// and [`addRangeTableEntryForCTE`]).
+/// A relation or CTE in FROM. A name without schema is a CTE first, then a transition table
+/// ([`transformFromClauseItem`], [`getNSItemForSpecialRelationTypes`] and
+/// [`addRangeTableEntryForCTE`]).
 ///
 /// [`transformFromClauseItem`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_clause.c#L1054
+/// [`getNSItemForSpecialRelationTypes`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_clause.c#L1011
 /// [`addRangeTableEntryForCTE`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_relation.c#L2364
 pub(super) fn resolve_range_var(r: &mut Resolver, n: &RangeVar) -> Item {
     let alias = n.alias.as_ref();
@@ -57,10 +59,21 @@ pub(super) fn resolve_range_var(r: &mut Resolver, n: &RangeVar) -> Item {
         }
         return item;
     }
-    resolve_target_relation(r, n)
+    let mut item = resolve_target_relation(r, n);
+    // A transition table hides the relation of the same name, with other columns.
+    if is_unqualified && item.columns.is_some() && r.may_be_transition_table(None) {
+        r.depends_on_file();
+        item.columns = None;
+        item.types_known = false;
+        item.source = None;
+    }
+    item
 }
 
-/// A relation that is never a CTE: the target of INSERT, UPDATE, and DELETE.
+/// A relation that is never a CTE nor a transition table: the target of INSERT, UPDATE, and
+/// DELETE ([`setTargetTable`]).
+///
+/// [`setTargetTable`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_clause.c#L188
 pub(super) fn resolve_target_relation(r: &mut Resolver, n: &RangeVar) -> Item {
     let alias = n.alias.as_ref();
     let relation = lookup_relation(r, n);
