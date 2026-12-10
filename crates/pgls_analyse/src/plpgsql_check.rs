@@ -11,6 +11,7 @@
 //! [`comment_options_parser`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/parser.c#L1624
 
 use enumflags2::{BitFlags, bitflags};
+use pgls_query::Whitespace;
 
 use crate::RuleSource;
 
@@ -166,12 +167,11 @@ impl PlpgsqlCheckSwitches {
     ///
     /// [`pragma_apply`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/pragma.c#L70
     pub fn apply_pragma(&mut self, pragma: &str) {
-        let pragma = pragma.trim_start_matches(Self::is_scanner_space);
+        let pragma = pragma.trim_start_matches(Whitespace::CHARS);
         let Some((action, switch)) = pragma.split_once(':') else {
             return;
         };
-        let Some(switch) =
-            PlpgsqlCheckSwitch::named(switch.trim_start_matches(Self::is_scanner_space))
+        let Some(switch) = PlpgsqlCheckSwitch::named(switch.trim_start_matches(Whitespace::CHARS))
         else {
             return;
         };
@@ -252,13 +252,6 @@ impl PlpgsqlCheckSwitches {
         } else {
             self.off.insert(switch);
         }
-    }
-
-    /// Whether `c` is a space for Postgres' scanner ([`scanner_isspace`]).
-    ///
-    /// [`scanner_isspace`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scansup.c#L118
-    fn is_scanner_space(c: char) -> bool {
-        matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C')
     }
 }
 
