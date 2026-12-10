@@ -1,5 +1,5 @@
-use crate::NodeEnum;
 use crate::protobuf::{PLpgSqlExpr, ScanToken, SelectStmt, Token, a_const};
+use crate::{NodeEnum, Whitespace};
 
 /// The `parse_mode` of an expression that is a whole SQL statement, [`RAW_PARSE_DEFAULT`]. The
 /// others are expressions and assignments, like `x > 0` and `x := f(y)`.
@@ -139,7 +139,9 @@ impl PLpgSqlExpr {
             }
             false
         })?;
-        let target = query.get(..usize::try_from(equals.start).ok()?)?.trim();
+        let target = query
+            .get(..usize::try_from(equals.start).ok()?)?
+            .trim_matches(Whitespace::CHARS);
         let value = query.get(usize::try_from(equals.end).ok()?..)?;
         Some((target, value))
     }
@@ -380,6 +382,20 @@ mod tests {
                 ("x + 1", None),
             ]
         );
+    }
+
+    /// `\u{85}` is whitespace to Rust but an identifier character to Postgres, so it stays in the
+    /// target.
+    #[test]
+    fn non_ascii_whitespace_stays_in_the_target() {
+        let result =
+            parse_plpgsql("do $$ declare x\u{85} int; begin x\u{85} := 1; end $$").unwrap();
+        let function = result.function().unwrap();
+        let assignments: Vec<_> = function
+            .expressions()
+            .filter_map(|expr| expr.assignment())
+            .collect();
+        assert_eq!(assignments, [("x\u{85}", " 1")]);
     }
 
     #[test]

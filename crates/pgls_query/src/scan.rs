@@ -32,6 +32,19 @@ pub fn scan(sql: &str) -> Result<protobuf::ScanResult> {
     scan_result
 }
 
+/// The whitespace that Postgres' scanner skips between tokens, `space [ \t\n\r\f\v]`. Not
+/// Unicode's whitespace of `str::trim` and `char::is_whitespace`: Postgres reads every non-ASCII
+/// character, like `\u{85}` or `\u{a0}`, as part of an identifier.
+///
+/// See <https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L208>.
+pub struct Whitespace;
+
+impl Whitespace {
+    /// The whitespace characters, a pattern for `str::trim_matches` and its kin, like
+    /// `text.trim_matches(Whitespace::CHARS)`.
+    pub const CHARS: [char; 6] = [' ', '\t', '\n', '\r', '\x0b', '\x0c'];
+}
+
 impl protobuf::ScanToken {
     /// The range of the token in the scanned text. `None` if the scanner reported a negative or
     /// reversed range, which it doesn't for text it accepted.
