@@ -87,7 +87,10 @@ fn migrate_in(cwd: &Path, args: &[&str]) -> (bool, String) {
             &cwd.display().to_string().replace("/private", ""),
             "<project>",
         );
-    (output.status.success(), redact_rules(&redact_durations(&text)))
+    (
+        output.status.success(),
+        redact_rules(&redact_durations(&text)),
+    )
 }
 
 /// `text` with the rule after each diagnostic's path cut to three characters, since its width
