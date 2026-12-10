@@ -662,7 +662,12 @@ impl<'a> PlpgsqlFunctionContext<'a> {
 
     fn scopes(&self) -> Option<&PlpgsqlScopes<'a>> {
         self.scopes
-            .get_or_init(|| PlpgsqlNames::of(&self.stmt.root, self.body, &[]))
+            .get_or_init(|| {
+                let locations = self
+                    .locations()
+                    .map_or(&[][..], |locations| locations.variables.as_slice());
+                PlpgsqlNames::of(&self.stmt.root, self.body, locations)
+            })
             .as_ref()
     }
 
@@ -719,10 +724,12 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     }
 
     /// `expr`, an expression of the function, parsed and resolved against the catalog before
-    /// the statement, with the names in scope at it. `None` where it doesn't parse, and if the
-    /// function's parameters can't be read.
+    /// the statement, with the names in scope at it. `NEW` and `OLD` have the type that
+    /// [`Self::datum_types`] gives them. `None` where it doesn't parse, and if the function's
+    /// parameters can't be read.
     ///
-    /// Cost: a parse and a resolution of the expression, once.
+    /// Cost: a parse and a resolution of the expression, once, and for a trigger function whose
+    /// table is known a copy of the names in scope.
     pub fn resolved(
         &self,
         expr: &PLpgSqlExpr,
@@ -736,11 +743,21 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             .get_or_init(|| {
                 let (expr, function) = expressions.get(index)?;
                 let statement = expr.statement()?;
+                let trigger_context = (self.function.fn_is_trigger()
+                    == PLpgSqlTrigtype::PlpgsqlDmlTrigger)
+                    .then(|| {
+                        let dno = usize::try_from(self.function.new_varno).ok()?;
+                        match self.datum_types(file_context).get(dno)? {
+                            Some(Type::Named(row)) => Some(function.with_trigger_row(row.clone())),
+                            _ => None,
+                        }
+                    })
+                    .flatten();
                 let output = pgls_resolve::resolve(ResolveParams {
                     stmt: &statement,
                     catalog: file_context.catalog(),
                     search_path: file_context.session().search_path(),
-                    function: Some(function),
+                    function: Some(trigger_context.as_ref().unwrap_or(function)),
                     transition_tables: None,
                     sql: None,
                     collect_references: false,
