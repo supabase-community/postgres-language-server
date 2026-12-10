@@ -118,6 +118,7 @@ impl LinterRule for NoConstantAssignment {
                 catalog: ctx.catalog(),
                 search_path: ctx.session().search_path(),
                 function: Some(scope),
+                transition_tables: None,
                 sql: Some(&expr.query),
                 collect_references: true,
                 collect_lookups: false,

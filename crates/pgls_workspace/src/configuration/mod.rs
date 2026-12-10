@@ -678,6 +678,14 @@ pub trait PartialConfigurationExt {
         external_resolution_base_path: &Path,
     ) -> Result<Vec<PathBuf>, WorkspaceError>;
 
+    /// Returns the path of each configuration file in `extends`, without reading them.
+    fn extends_paths(
+        &self,
+        fs: &DynRef<'_, dyn FileSystem>,
+        relative_resolution_base_path: &Path,
+        external_resolution_base_path: &Path,
+    ) -> Result<Vec<PathBuf>, WorkspaceError>;
+
     /// Returns each configuration file in `extends` with its path.
     fn deserialize_extends(
         &mut self,
@@ -712,19 +720,21 @@ impl PartialConfigurationExt for PartialConfiguration {
         apply_extends_transitively(self, fs, file_path, external_resolution_base_path)
     }
 
-    /// It attempts to deserialize all the configuration files that were specified in the `extends` property
-    fn deserialize_extends(
-        &mut self,
+    /// Resolves a path, relative to the folder of the configuration file, or starting with `~`
+    /// from the home directory; anything else is a package, resolved from
+    /// `external_resolution_base_path`.
+    fn extends_paths(
+        &self,
         fs: &DynRef<'_, dyn FileSystem>,
         relative_resolution_base_path: &Path,
         external_resolution_base_path: &Path,
-    ) -> Result<Vec<(PathBuf, PartialConfiguration)>, WorkspaceError> {
+    ) -> Result<Vec<PathBuf>, WorkspaceError> {
         let Some(extends) = &self.extends else {
             return Ok(Vec::new());
         };
 
         let home_directory = fs.home_directory();
-        let mut deserialized_configurations = vec![];
+        let mut paths = Vec::new();
         for extend_entry in extends.iter() {
             let extend_entry_as_path = Path::new(extend_entry);
 
@@ -751,7 +761,25 @@ impl PartialConfigurationExt for PartialConfiguration {
                         })?
                         .into_path_buf()
                 };
+            paths.push(extend_configuration_file_path);
+        }
+        Ok(paths)
+    }
 
+    /// It attempts to deserialize all the configuration files that were specified in the `extends` property
+    fn deserialize_extends(
+        &mut self,
+        fs: &DynRef<'_, dyn FileSystem>,
+        relative_resolution_base_path: &Path,
+        external_resolution_base_path: &Path,
+    ) -> Result<Vec<(PathBuf, PartialConfiguration)>, WorkspaceError> {
+        let paths = self.extends_paths(
+            fs,
+            relative_resolution_base_path,
+            external_resolution_base_path,
+        )?;
+        let mut deserialized_configurations = vec![];
+        for extend_configuration_file_path in paths {
             let mut file = fs
                 .open_with_options(
                     extend_configuration_file_path.as_path(),

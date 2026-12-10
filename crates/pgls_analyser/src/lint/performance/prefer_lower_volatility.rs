@@ -210,6 +210,7 @@ impl PreferLowerVolatility {
                 catalog: ctx.catalog(),
                 search_path,
                 function: stmt.function.as_ref(),
+                transition_tables: None,
                 sql: stmt.sql.as_deref(),
                 collect_references: true,
                 collect_lookups: false,
