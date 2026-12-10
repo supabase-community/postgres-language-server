@@ -90,9 +90,9 @@ From highest to lowest:
 3. `linter.groups.<group>` — group level
 4. `linter.rules.recommended` / `linter.rules.all` preset (nursery never enabled)
 
-### Deprecated `linter.rules.safety` form
+### Removed `linter.rules.safety` form
 
-The nested form `linter.rules.safety.<rule>` from before 0.27 still works but prints a deprecation warning. See [Upgrading to 0.27](guides/upgrading_to_0_27.md) for the new form and the removed rules.
+The nested form `linter.rules.safety.<rule>` from before 0.27 is an error since 1.0. `postgres-language-server migrate` rewrites it, see [Upgrading to 1.0](guides/upgrading_to_1_0.md).
 
 ## Where the configuration is loaded from
 
