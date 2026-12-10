@@ -1366,12 +1366,16 @@
 <strong>Diagnostic</strong> <code>lint/noIntoWithoutReturning</code></p>
 <p><strong>Sources</strong>: inspired by <a href="https://github.com/okbob/plpgsql_check"><code>plpgsql_check/into-without-data</code></a></p>
 <h2 id="description">Description<a class="headerlink" href="#description" title="Permanent link">&para;</a></h2>
-<p><code>INTO</code> on an <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code> or <code>MERGE</code> without <code>RETURNING</code>.</p>
+<p><code>INTO</code> on an <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code> or <code>MERGE</code> without <code>RETURNING</code>, or <code>RETURN QUERY</code> of a statement that returns no rows.</p>
 <p>In PL/pgSQL, <code>INTO</code> stores the first row that a statement returns in variables. An
 <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code> or <code>MERGE</code> only returns rows with <code>RETURNING</code>, so with <code>INTO</code>
 and without <code>RETURNING</code> PL/pgSQL fails when it runs the statement
 (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4360"><code>exec_stmt_execsql</code></a>).
 Postgres accepts the function, so the mistake only shows when the statement runs.</p>
+<p><code>RETURN QUERY</code> fails the same way for a statement that returns no rows: a <code>SELECT INTO</code>,
+which creates a table, or an <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code> or <code>MERGE</code> without <code>RETURNING</code>
+(<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L3544"><code>exec_stmt_return_query</code></a>),
+also for the constant string of a <code>RETURN QUERY EXECUTE</code>.</p>
 <p>To count the rows that the statement changed, use <code>GET DIAGNOSTICS ... = ROW_COUNT</code>.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>

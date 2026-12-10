@@ -7,9 +7,11 @@
 
 ## Description
 
-`INTO` on an `INSERT`, `UPDATE`, `DELETE` or `MERGE` without `RETURNING`.
+`INTO` on an `INSERT`, `UPDATE`, `DELETE` or `MERGE` without `RETURNING`, or `RETURN QUERY` of a statement that returns no rows.
 
 In PL/pgSQL, `INTO` stores the first row that a statement returns in variables. An `INSERT`, `UPDATE`, `DELETE` or `MERGE` only returns rows with `RETURNING`, so with `INTO` and without `RETURNING` PL/pgSQL fails when it runs the statement ([`exec_stmt_execsql`](<https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4360>)). Postgres accepts the function, so the mistake only shows when the statement runs.
+
+`RETURN QUERY` fails the same way for a statement that returns no rows: a `SELECT INTO`, which creates a table, or an `INSERT`, `UPDATE`, `DELETE` or `MERGE` without `RETURNING` ([`exec_stmt_return_query`](<https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L3544>)), also for the constant string of a `RETURN QUERY EXECUTE`.
 
 To count the rows that the statement changed, use `GET DIAGNOSTICS ... = ROW_COUNT`.
 
