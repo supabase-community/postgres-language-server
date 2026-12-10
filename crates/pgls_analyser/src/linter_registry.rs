@@ -65,8 +65,6 @@ pub struct RegistryLinterRule {
     pub reads_lookups: bool,
     /// Of which statements the rule reads the names that resolve to exactly one object.
     pub reads_references: crate::CollectReferences,
-    /// See [`LinterRule::REPORTS_DATABASE_ERROR`].
-    pub reports_database_error: bool,
     /// See [`LinterRule::SCOPE`].
     pub scope: RuleScope,
     /// See [`LinterRule::IN_PLPGSQL_BODIES`].
@@ -134,7 +132,6 @@ impl RegistryLinterRule {
             name: R::METADATA.name,
             reads_lookups: R::READS_LOOKUPS,
             reads_references: R::READS_REFERENCES,
-            reports_database_error: R::REPORTS_DATABASE_ERROR,
             scope: R::SCOPE,
             in_plpgsql_bodies: R::IN_PLPGSQL_BODIES,
         }

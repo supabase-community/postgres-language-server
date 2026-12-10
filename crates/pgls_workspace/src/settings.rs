@@ -459,7 +459,6 @@ fn to_pglinter_settings(conf: PglinterConfiguration) -> PglinterSettings {
 
 fn to_typecheck_settings(conf: TypecheckConfiguration) -> TypecheckSettings {
     TypecheckSettings {
-        search_path: conf.search_path.into_iter().collect(),
         enabled: conf.enabled,
     }
 }
@@ -783,16 +782,11 @@ impl Default for SemanticTokensSettings {
 pub struct TypecheckSettings {
     /// Enabled by default
     pub enabled: bool,
-    /// Default search path schemas for type checking
-    pub search_path: Vec<String>,
 }
 
 impl Default for TypecheckSettings {
     fn default() -> Self {
-        Self {
-            enabled: true,
-            search_path: vec!["public".to_string()],
-        }
+        Self { enabled: true }
     }
 }
 
@@ -811,6 +805,8 @@ pub struct DatabaseSettings {
     /// it up in the password file and falls back to [`DEFAULT_DATABASE_PASSWORD`].
     pub password: Option<String>,
     pub database: String,
+    /// The schemas that unqualified names are looked up in, from `db.searchPath`.
+    pub search_path: Vec<String>,
     pub conn_timeout_secs: Duration,
     /// How long an executed statement may run. `None` keeps the `statement_timeout` of the
     /// database.
@@ -870,6 +866,7 @@ impl std::fmt::Debug for DatabaseSettings {
             .field("username", &self.username)
             .field("password", &"[redacted]")
             .field("database", &self.database)
+            .field("search_path", &self.search_path)
             .field("conn_timeout_secs", &self.conn_timeout_secs)
             .field("statement_timeout", &self.statement_timeout)
             .field(
@@ -895,6 +892,7 @@ impl Default for DatabaseSettings {
             username: "postgres".to_string(),
             password: None,
             database: "postgres".to_string(),
+            search_path: vec!["public".to_string()],
             conn_timeout_secs: Duration::from_secs(10),
             statement_timeout: Some(Duration::from_secs(60)),
             allow_statement_executions: false,
@@ -1001,6 +999,9 @@ impl From<PartialDatabaseConfiguration> for DatabaseSettings {
             password: value.password.filter(|password| !password.is_empty()),
             database,
             host,
+            search_path: value
+                .search_path
+                .map_or(d.search_path, |set| set.into_iter().collect()),
 
             conn_timeout_secs: value
                 .conn_timeout_secs

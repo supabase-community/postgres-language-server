@@ -19,9 +19,7 @@ use pgls_workspace::features::code_actions::{
     CodeActionKind, CodeActionsParams, CodeActionsResult, CommandActionCategory,
     ExecuteStatementParams, FixFileMode, FixFileParams, SUPPRESSION_ACTION_CATEGORY,
 };
-use pgls_workspace::workspace::{
-    GetFileContentParams, InvalidateSchemaCacheParams, SchemaCacheScope,
-};
+use pgls_workspace::workspace::{GetFileContentParams, InvalidateSnapshotParams, SnapshotScope};
 use std::sync::Arc;
 
 /// What [`get_actions`] reads from the workspace for a request.
@@ -131,7 +129,7 @@ pub(crate) fn get_actions(
                             .map(|reason| CodeActionDisabled { reason }),
                         ..Default::default()
                     }),
-                    CommandActionCategory::InvalidateSchemaCache => Some(CodeAction {
+                    CommandActionCategory::InvalidateSnapshot => Some(CodeAction {
                         title: title.clone(),
                         kind: Some(ls_types::CodeActionKind::EMPTY),
                         command: Some({
@@ -339,7 +337,7 @@ fn workspace_edit(
 pub(crate) fn command_id(command: &CommandActionCategory) -> String {
     match command {
         CommandActionCategory::ExecuteStatement(_) => "pgls.executeStatement".into(),
-        CommandActionCategory::InvalidateSchemaCache => "pgls.invalidateSchemaCache".into(),
+        CommandActionCategory::InvalidateSnapshot => "pgls.invalidateSnapshot".into(),
     }
 }
 
@@ -426,22 +424,27 @@ pub(crate) async fn execute_command(
             }
             Ok(Some(value))
         }
-        "pgls.invalidateSchemaCache" => {
+        "pgls.invalidateSnapshot" => {
             session
                 .workspace
-                .invalidate_schema_cache(InvalidateSchemaCacheParams {
-                    scope: SchemaCacheScope::All,
+                .invalidate_snapshot(InvalidateSnapshotParams {
+                    scope: SnapshotScope::All,
                 })?;
             // Everything that depends on the schema is out of date.
             session.send(Event::Refresh.into()).await;
 
             session
                 .client
-                .show_message(MessageType::INFO, "Schema cache invalidated")
+                .show_message(MessageType::INFO, "Snapshot invalidated")
                 .await;
 
             Ok(None)
         }
+        // An editor extension from before 1.0 would otherwise get "Unknown command".
+        "pgls.invalidateSchemaCache" => Err(anyhow!(
+            "`pgls.invalidateSchemaCache` was renamed to `pgls.invalidateSnapshot` in 1.0. \
+             Update the editor extension."
+        )),
         any => Err(anyhow!(format!("Unknown command: {any}"))),
     }
 }

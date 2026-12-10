@@ -121,7 +121,7 @@ impl WorkspaceServer {
         let should_stop = self.should_stop(request.path, doc);
         let search_path = request
             .settings
-            .map(|settings| settings.typecheck.search_path.clone())
+            .map(|settings| settings.db.search_path.clone())
             .unwrap_or_default();
         let sections = &request.sections;
 

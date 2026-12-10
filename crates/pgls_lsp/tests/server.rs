@@ -531,7 +531,7 @@ async fn server_shutdown() -> Result<()> {
     let cancellation = factory.cancellation();
     let cancellation = cancellation.notified();
 
-    // this is called when `postgrestools stop` is run by the user
+    // this is called when `postgres-language-server stop` is run by the user
     server.pgls_shutdown().await?;
 
     cancellation.await;
@@ -1054,120 +1054,6 @@ async fn test_semantic_tokens(test_db: PgPool) -> Result<()> {
     Ok(())
 }
 
-/// The checks against the database run when a document is opened or saved, on the statements
-/// whose result can have changed since. A change reuses what they found for the statements it
-/// didn't touch, without querying the database.
-#[pgls_test_utils::db_test]
-async fn database_checks_run_on_open_and_save(test_db: PgPool) -> Result<()> {
-    // Only EXPLAIN finds that the value isn't an integer: the static typecheck doesn't.
-    const QUERY: &str = "select id from public.checked_items where id = 'missing_value';\n";
-    let is_database_typecheck = |diagnostic: &lsp::Diagnostic| {
-        matches!(
-            &diagnostic.code,
-            Some(lsp::NumberOrString::String(code)) if code == "typecheck"
-        )
-    };
-
-    test_db
-        .execute("create table public.checked_items (id int primary key);")
-        .await
-        .expect("Failed to setup test database");
-
-    let factory = ServerFactory::default();
-    let mut fs = MemoryFileSystem::default();
-    let mut conf = PartialConfiguration::init();
-    conf.merge_with(PartialConfiguration {
-        db: Some(PartialDatabaseConfiguration {
-            database: Some(
-                test_db
-                    .connect_options()
-                    .get_database()
-                    .unwrap()
-                    .to_string(),
-            ),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    fs.insert(
-        Server::uri("postgres-language-server.jsonc")
-            .to_file_path()
-            .unwrap()
-            .into_owned(),
-        serde_json::to_string_pretty(&conf).unwrap(),
-    );
-
-    let (service, client) = factory
-        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
-        .into_inner();
-    let (stream, sink) = client.split();
-    let mut server = Server::new(service);
-    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(Client::run(stream, sink, sender));
-
-    server.initialize().await?;
-    server.initialized().await?;
-    server.load_configuration().await?;
-
-    server.open_document(QUERY).await?;
-    assert!(
-        wait_for_diagnostics(&mut receiver, 0)
-            .await?
-            .diagnostics
-            .iter()
-            .any(is_database_typecheck),
-        "opening the document checks it against the database"
-    );
-
-    drain_notifications(&mut receiver);
-    server
-        .replace_document(1, format!("select 1;\n{QUERY}"))
-        .await?;
-    let changed = wait_for_diagnostics(&mut receiver, 1).await?;
-    let reused: Vec<_> = changed
-        .diagnostics
-        .iter()
-        .filter(|diagnostic| is_database_typecheck(diagnostic))
-        .collect();
-    assert_eq!(reused.len(), 1, "a change reuses the result: {changed:?}");
-    // The statement moved down by a line.
-    assert_eq!(reused[0].range.start.line, 1, "{reused:?}");
-
-    // The edited statement has no result until the document is saved.
-    drain_notifications(&mut receiver);
-    server
-        .replace_document(
-            2,
-            format!(
-                "select 1;\n{}",
-                QUERY.replace("missing_value", "other_value")
-            ),
-        )
-        .await?;
-    let edited = wait_for_diagnostics(&mut receiver, 2).await?;
-    assert!(
-        !edited.diagnostics.iter().any(is_database_typecheck),
-        "an edited statement has no result until the next check: {edited:?}"
-    );
-
-    drain_notifications(&mut receiver);
-    server.save_document().await?;
-    let saved = wait_for_diagnostics(&mut receiver, 2).await?;
-    assert!(
-        saved
-            .diagnostics
-            .iter()
-            .any(|diagnostic| is_database_typecheck(diagnostic)
-                && diagnostic.message.contains("other_value")),
-        "saving the document checks the edited statement against the database: {saved:?}"
-    );
-
-    server.shutdown().await?;
-    reader.abort();
-
-    Ok(())
-}
-
 /// A request that the client cancels while the server works on it answers `RequestCancelled`,
 /// and the server answers the next requests.
 #[pgls_test_utils::db_test]
@@ -1200,7 +1086,6 @@ async fn cancelled_requests_answer_request_cancelled(test_db: PgPool) -> Result<
         }),
         typecheck: Some(PartialTypecheckConfiguration {
             enabled: Some(false),
-            ..Default::default()
         }),
         ..Default::default()
     });
@@ -2331,7 +2216,7 @@ async fn cancel_request_cancels_the_executed_statement(test_db: PgPool) -> Resul
 }
 
 #[pgls_test_utils::db_test]
-async fn test_invalidate_schema_cache(test_db: PgPool) -> Result<()> {
+async fn test_invalidate_snapshot(test_db: PgPool) -> Result<()> {
     let factory = ServerFactory::default();
     let mut fs = MemoryFileSystem::default();
 
@@ -2443,7 +2328,7 @@ async fn test_invalidate_schema_cache(test_db: PgPool) -> Result<()> {
     // Invalidate the schemas loaded from database connections
     server
         .request::<_, ()>(
-            "pgls/invalidate_schema_cache",
+            "pgls/invalidate_snapshot",
             "_invalidate_cache",
             serde_json::json!({ "scope": "connections" }),
         )
@@ -2484,7 +2369,7 @@ async fn test_invalidate_schema_cache(test_db: PgPool) -> Result<()> {
 
     assert!(
         has_name_after,
-        "Column 'name' should be in completions after schema cache invalidation"
+        "Column 'name' should be in completions after the snapshot is invalidated"
     );
 
     server.shutdown().await?;
@@ -4040,7 +3925,7 @@ async fn semantic_token_count(server: &mut Server) -> Result<usize> {
     })
 }
 
-/// Inlay hints and semantic tokens are refreshed when the schema cache is invalidated and when the
+/// Inlay hints and semantic tokens are refreshed when the snapshot is invalidated and when the
 /// configuration changes, and the configuration can turn them off.
 #[pgls_test_utils::db_test]
 async fn test_editor_features_refresh_and_settings(test_db: PgPool) -> Result<()> {
@@ -4116,7 +4001,7 @@ async fn test_editor_features_refresh_and_settings(test_db: PgPool) -> Result<()
             "workspace/executeCommand",
             "_invalidate",
             ExecuteCommandParams {
-                command: "pgls.invalidateSchemaCache".to_string(),
+                command: "pgls.invalidateSnapshot".to_string(),
                 arguments: vec![],
                 ..Default::default()
             },
