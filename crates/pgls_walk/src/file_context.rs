@@ -71,9 +71,12 @@ pub struct AnalysedFileContext<'a> {
     resolve_options: ResolveOptions,
     /// The resolution of the current statement, once something asked for it.
     resolution: OnceCell<Resolution>,
-    /// The indices in `stmts` of the `CREATE TRIGGER` statements, once needed, see
-    /// [`Self::triggers_of`].
+    /// The indices in `stmts` of the `CREATE TRIGGER` statements, sorted by the name of the
+    /// function they execute, once needed, see [`Self::triggers_of`].
     triggers: OnceCell<Vec<usize>>,
+    /// The indices in `stmts` of the statements that may change a relation, once needed, see
+    /// [`Self::changes_relation_later`].
+    relation_changes: OnceCell<Vec<usize>>,
 }
 
 impl<'a> AnalysedFileContext<'a> {
@@ -93,6 +96,7 @@ impl<'a> AnalysedFileContext<'a> {
             resolve_options: ResolveOptions::default(),
             resolution: OnceCell::new(),
             triggers: OnceCell::new(),
+            relation_changes: OnceCell::new(),
         }
     }
 
@@ -344,12 +348,35 @@ impl<'a> AnalysedFileContext<'a> {
     /// named `name`, in any schema, which may change the rows of the table that a trigger
     /// function gets when its trigger fires.
     ///
-    /// Cost: a pass over the later statements.
+    /// Cost: a pass over the statements once, to find those that may change a relation, then a
+    /// pass over the later ones.
     pub fn changes_relation_later(&self, name: &str) -> bool {
-        self.later_stmts().iter().any(|stmt| {
-            let named =
-                |relation: Option<&RangeVar>| relation.is_some_and(|relation| relation.relname == name);
-            match stmt {
+        let stmts = self.stmts;
+        let changes = self.relation_changes.get_or_init(|| {
+            stmts
+                .iter()
+                .enumerate()
+                .filter(|(_, stmt)| {
+                    matches!(
+                        stmt,
+                        NodeEnum::CreateStmt(_)
+                            | NodeEnum::AlterTableStmt(_)
+                            | NodeEnum::RenameStmt(_)
+                            | NodeEnum::DropStmt(_)
+                    )
+                })
+                .map(|(index, _)| index)
+                .collect()
+        });
+        let later = changes.partition_point(|&index| index <= self.pos);
+        let named =
+            |relation: Option<&RangeVar>| relation.is_some_and(|relation| relation.relname == name);
+        changes
+            .get(later..)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|&index| stmts.get(index))
+            .any(|stmt| match stmt {
                 NodeEnum::CreateStmt(create) => named(create.relation.as_ref()),
                 NodeEnum::AlterTableStmt(alter) => named(alter.relation.as_ref()),
                 NodeEnum::RenameStmt(rename) => named(rename.relation.as_ref()),
@@ -357,38 +384,41 @@ impl<'a> AnalysedFileContext<'a> {
                     |node| matches!(node, pgls_query::NodeRef::String(string) if string.sval == name),
                 ),
                 _ => false,
-            }
-        })
+            })
     }
 
     /// The `CREATE TRIGGER` statements of the file, or of its section, that execute a function
     /// named `function`, in any schema, before and after the current statement: a trigger
     /// function runs from the triggers created after it too.
     ///
-    /// Cost: a pass over the statements once, to find those that create triggers, then a pass
-    /// over them.
+    /// Cost: a pass over the statements and a sort of the triggers once, then a binary search.
     pub fn triggers_of<'s>(
         &'s self,
         function: &'s str,
     ) -> impl Iterator<Item = &'a CreateTrigStmt> + 's {
         let stmts = self.stmts;
+        // The trigger at an index of `stmts`, with the name of the function it executes.
+        let trigger = move |index: usize| match stmts.get(index) {
+            Some(NodeEnum::CreateTrigStmt(trigger)) => {
+                Some((&**trigger, QualifiedName::of(&trigger.funcname)?.name))
+            }
+            _ => None,
+        };
         let triggers = self.triggers.get_or_init(|| {
-            stmts
-                .iter()
-                .enumerate()
-                .filter(|(_, stmt)| matches!(stmt, NodeEnum::CreateTrigStmt(_)))
-                .map(|(index, _)| index)
-                .collect()
+            let mut triggers: Vec<_> = (0..stmts.len())
+                .filter_map(|index| Some((trigger(index)?.1, index)))
+                .collect();
+            triggers.sort_unstable();
+            triggers.into_iter().map(|(_, index)| index).collect()
         });
+        let first = triggers
+            .partition_point(|&index| trigger(index).is_some_and(|(_, name)| name < function));
         triggers
+            .get(first..)
+            .unwrap_or_default()
             .iter()
-            .filter_map(move |&index| match stmts.get(index) {
-                Some(NodeEnum::CreateTrigStmt(trigger)) => Some(&**trigger),
-                _ => None,
-            })
-            .filter(move |trigger| {
-                QualifiedName::of(&trigger.funcname).is_some_and(|name| name.name == function)
-            })
+            .map_while(move |&index| trigger(index).filter(|(_, name)| *name == function))
+            .map(|(trigger, _)| trigger)
     }
 
     /// The catalog of the file with the objects that the statements after the current one
