@@ -23,9 +23,13 @@
     "provenance": true
   },
   "scripts": {
-    "test": "bun test",
+    "test": "bun test && bun run test:tear",
+    "test:tear": "tear test tests/transport.tear.ts --runs 200",
     "test:ci": "bun build && bun test",
     "build": "bun build ./src/index.ts --outdir ./dist --target node"
+  },
+  "devDependencies": {
+    "@anomaly/tear": "0.3.0"
   },
   "optionalDependencies": {
     "@postgres-language-server/cli-darwin-arm64": "<placeholder>",
