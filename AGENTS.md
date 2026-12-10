@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Postgres Language Server: a Rust workspace (`crates/pgls_*`) with an LSP server, a CLI (`postgres-language-server`, legacy name `postgrestools`) and TypeScript packages in `packages/`. It lints, type-checks, formats and completes SQL against a snapshot of a Postgres database.
+Postgres Language Server: a Rust workspace (`crates/pgls_*`) with an LSP server, a CLI (`postgres-language-server`) and TypeScript packages in `packages/`. It lints, type-checks, formats and completes SQL against a snapshot of a Postgres database.
 
 Read these instead of guessing:
 

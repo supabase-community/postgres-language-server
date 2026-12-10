@@ -2608,25 +2608,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pgls_typecheck"
-version = "0.0.0"
-dependencies = [
- "insta",
- "itertools 0.14.0",
- "pgls_console",
- "pgls_diagnostics",
- "pgls_line_index",
- "pgls_query",
- "pgls_test_utils",
- "pgls_text_size",
- "pgls_tokenizer",
- "pgls_treesitter_grammar",
- "sqlx",
- "tokio",
- "tree-sitter",
-]
-
-[[package]]
 name = "pgls_walk"
 version = "0.0.0"
 dependencies = [
@@ -2700,7 +2681,6 @@ dependencies = [
  "pgls_text_size",
  "pgls_tokenizer",
  "pgls_treesitter_grammar",
- "pgls_typecheck",
  "pgls_walk",
  "pgls_workspace",
  "pgls_workspace_macros",

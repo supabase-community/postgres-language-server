@@ -58,7 +58,6 @@ pub struct CliOptions {
 
     #[bpaf(
         env("PGLS_LOG_LEVEL"),
-        env("PGT_LOG_LEVEL"),
         long("log-level"),
         argument("none|trace|debug|info|warn|error"),
         fallback(LoggingLevel::default()),

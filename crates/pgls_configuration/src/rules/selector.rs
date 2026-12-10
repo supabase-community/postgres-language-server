@@ -32,8 +32,7 @@ impl AnalyzerGroup {
 pub enum RuleSelector {
     Group(AnalyzerGroup),
     Rule(AnalyzerGroup, &'static str),
-    /// Every linter rule: `safety` and `lint/safety`, from when all linter rules were in the
-    /// `safety` group.
+    /// Every linter rule: `lint`.
     AllLinterRules,
 }
 
@@ -52,7 +51,7 @@ impl RuleSelector {
 }
 
 impl FromStr for RuleSelector {
-    type Err = &'static str;
+    type Err = String;
     fn from_str(selector: &str) -> Result<Self, Self::Err> {
         if let Some(rest) = selector.strip_prefix("splinter/") {
             return match rest.split_once('/') {
@@ -60,12 +59,13 @@ impl FromStr for RuleSelector {
                     let group = crate::splinter::RuleGroup::from_str(group_name)?;
                     crate::splinter::Rules::has_rule(group, rule_name)
                         .map(|rule| RuleSelector::Rule(AnalyzerGroup::Splinter(group), rule))
-                        .ok_or("This rule doesn't exist.")
+                        .ok_or_else(|| "This rule doesn't exist.".into())
                 }
                 None => crate::splinter::RuleGroup::from_str(rest)
                     .map(|group| RuleSelector::Group(AnalyzerGroup::Splinter(group)))
                     .map_err(|_| {
                         "This group doesn't exist. Use the syntax `<group>/<rule>` to specify a rule."
+                            .into()
                     }),
             };
         }
@@ -76,57 +76,68 @@ impl FromStr for RuleSelector {
                     let group = crate::pglinter::RuleGroup::from_str(group_name)?;
                     crate::pglinter::Rules::has_rule(group, rule_name)
                         .map(|rule| RuleSelector::Rule(AnalyzerGroup::PgLinter(group), rule))
-                        .ok_or("This rule doesn't exist.")
+                        .ok_or_else(|| "This rule doesn't exist.".into())
                 }
                 None => crate::pglinter::RuleGroup::from_str(rest)
                     .map(|group| RuleSelector::Group(AnalyzerGroup::PgLinter(group)))
                     .map_err(|_| {
                         "This group doesn't exist. Use the syntax `<group>/<rule>` to specify a rule."
+                            .into()
                     }),
             };
         }
 
-        // Linter rules have flat IDs: `lint/<rule>` or `<rule>`. The former `<group>/<rule>`
-        // is still accepted, even if the rule moved to another group since, and so are the
-        // names of removed rules.
-        let rest = selector.strip_prefix("lint/").unwrap_or(selector);
-        if rest == "safety" {
+        // Linter rules have flat IDs: `lint/<rule>` or `<rule>`. A group is selected by its name,
+        // and every linter rule by `lint`.
+        if selector == "lint" {
             return Ok(RuleSelector::AllLinterRules);
         }
-        let name = match rest.split_once('/') {
-            Some((_, rule)) => rule,
-            None => rest,
+        // `safety` selected every linter rule before 1.0, when all rules used to be in the
+        // `safety` group. Selecting only the group now would silently select fewer rules.
+        let replacement = match selector {
+            "safety" => Some("lint".to_string()),
+            _ => pgls_analyser::replacement_of_removed_id(selector),
         };
-        let name = pgls_analyser::replacement_of_removed_rule(name).unwrap_or(name);
+        if let Some(replacement) = replacement {
+            return Err(format!(
+                "`{selector}` was removed in 1.0. Use `{replacement}` instead. \
+                 `postgres-language-server migrate` can rewrite it."
+            ));
+        }
+        let (prefixed, rest) = match selector.strip_prefix("lint/") {
+            Some(rest) => (true, rest),
+            None => (false, selector),
+        };
         if let Some(rule) = crate::linter::LINTER_RULES
             .iter()
-            .find(|rule| rule.name == name)
+            .find(|rule| rule.name == rest)
         {
             return Ok(RuleSelector::Rule(
                 AnalyzerGroup::Linter(rule.group),
                 rule.name,
             ));
         }
-        if rest.contains('/') {
-            return Err("This rule doesn't exist.");
+        if prefixed || rest.contains('/') {
+            return Err("This rule doesn't exist.".into());
         }
         crate::linter::LINTER_GROUPS
             .iter()
             .find(|group| **group == rest)
             .map(|group| RuleSelector::Group(AnalyzerGroup::Linter(group)))
-            .ok_or("This rule or group doesn't exist.")
+            .ok_or_else(|| "This rule or group doesn't exist.".into())
     }
 }
 
 impl serde::Serialize for RuleSelector {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
+            RuleSelector::Group(AnalyzerGroup::Linter(group)) => serializer.serialize_str(group),
             RuleSelector::Group(group) => {
                 let prefix = group.category_prefix();
                 let group_name = group.as_str();
                 serializer.serialize_str(&format!("{prefix}/{group_name}"))
             }
-            RuleSelector::AllLinterRules => serializer.serialize_str("lint/safety"),
+            RuleSelector::AllLinterRules => serializer.serialize_str("lint"),
             RuleSelector::Rule(group, rule_name) => {
                 if matches!(group, AnalyzerGroup::Linter(_)) {
                     serializer.serialize_str(rule_name)
@@ -174,7 +185,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_flat_and_legacy_selectors() {
+    fn parses_flat_selectors() {
         let rule = |name| {
             Ok(RuleSelector::Rule(
                 AnalyzerGroup::Linter("destructive"),
@@ -190,37 +201,60 @@ mod tests {
             rule("banDropColumn")
         );
         assert_eq!(
-            RuleSelector::from_str("safety/banDropColumn"),
-            rule("banDropColumn")
-        );
-        assert_eq!(
-            RuleSelector::from_str("lint/safety/banDropColumn"),
-            rule("banDropColumn")
-        );
-        assert_eq!(
             RuleSelector::from_str("destructive"),
             Ok(RuleSelector::Group(AnalyzerGroup::Linter("destructive")))
         );
-        // Every linter rule was in `safety` before rules had groups.
         assert_eq!(
-            RuleSelector::from_str("safety"),
-            Ok(RuleSelector::AllLinterRules)
-        );
-        assert_eq!(
-            RuleSelector::from_str("lint/safety"),
+            RuleSelector::from_str("lint"),
             Ok(RuleSelector::AllLinterRules)
         );
         assert_eq!(
             RuleSelector::AllLinterRules.filters().len(),
             crate::linter::LINTER_GROUPS.len()
         );
-        // Removed rules select the rule that replaced them.
-        for (removed, replacement) in pgls_analyser::REMOVED_RULES {
-            assert!(matches!(
-                RuleSelector::from_str(&format!("safety/{removed}")),
-                Ok(RuleSelector::Rule(_, name)) if name == *replacement
-            ));
-        }
         assert!(RuleSelector::from_str("notARule").is_err());
+        assert!(RuleSelector::from_str("lint/destructive/notARule").is_err());
+    }
+
+    #[test]
+    fn removed_selectors_are_errors_that_name_the_replacement() {
+        for (selector, replacement) in [
+            ("safety", "lint"),
+            ("lint/safety", "lint"),
+            ("safety/banDropColumn", "banDropColumn"),
+            ("lint/safety/banDropColumn", "banDropColumn"),
+            ("lint/destructive", "destructive"),
+            ("preferBigintOverInt", "preferBigInt"),
+            ("lint/preferBigintOverSmallint", "preferBigInt"),
+            (
+                "safety/concurrentRefreshMatviewLock",
+                "requireConcurrentRefreshMatview",
+            ),
+        ] {
+            assert_eq!(
+                RuleSelector::from_str(selector),
+                Err(format!(
+                    "`{selector}` was removed in 1.0. Use `{replacement}` instead. \
+                     `postgres-language-server migrate` can rewrite it."
+                )),
+                "{selector}"
+            );
+        }
+    }
+
+    #[test]
+    fn serializes_to_parseable_selectors() {
+        for selector in [
+            RuleSelector::AllLinterRules,
+            RuleSelector::Group(AnalyzerGroup::Linter("destructive")),
+            RuleSelector::Rule(AnalyzerGroup::Linter("destructive"), "banDropColumn"),
+        ] {
+            let json = serde_json::to_string(&selector).unwrap();
+            assert_eq!(
+                serde_json::from_str::<RuleSelector>(&json).unwrap(),
+                selector,
+                "{json}"
+            );
+        }
     }
 }
