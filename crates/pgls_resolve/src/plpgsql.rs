@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use pgls_catalog::typing::Type;
-use pgls_catalog::{Catalog, TypeKind};
+use pgls_catalog::{Behavior, Catalog, TypeKind};
 use pgls_query::protobuf::{
     CreateFunctionStmt, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlPromiseType, PLpgSqlResolveOption,
     PLpgSqlStmt, PLpgSqlTrigtype, PLpgSqlTypeType, PLpgSqlVar, p_lpg_sql_datum::Node as Datum,
@@ -206,7 +206,7 @@ impl PlpgsqlNames {
         body: Option<(&PlpgsqlSplit, &str)>,
         locations: &[VariableLocation<'_>],
     ) -> Option<PlpgsqlScopes<'f>> {
-        let (function_name, params) = FunctionContext::plpgsql_signature(stmt)?;
+        let (function_name, params, volatility) = FunctionContext::plpgsql_signature(stmt)?;
         let (names, scopes) =
             PlpgsqlNamesBuilder::build(function, &function_name, params.len(), body, locations);
         let names = Arc::new(names);
@@ -221,6 +221,7 @@ impl PlpgsqlNames {
                         block,
                         declared_before,
                     }),
+                    volatility,
                 };
                 (expr, context)
             })
@@ -530,6 +531,8 @@ impl FunctionContext {
             function_name: context.function_name.clone(),
             params: Vec::new(),
             plpgsql: Some(PlpgsqlScope::without_names()),
+            // The function runs the dynamic SQL, with its volatility.
+            volatility: context.volatility,
         });
         locations
             .into_embedded()
@@ -557,7 +560,7 @@ impl FunctionContext {
         catalog: &Catalog,
         search_path: &[String],
     ) -> Vec<Option<Type>> {
-        let Some((_, params)) = Self::plpgsql_signature(stmt) else {
+        let Some((_, params, _)) = Self::plpgsql_signature(stmt) else {
             return Vec::new();
         };
         function
@@ -589,7 +592,7 @@ impl FunctionContext {
         body: &PlpgsqlBody,
         blocks: Vec<Vec<DeclaredVariable>>,
     ) -> Option<FunctionContext> {
-        let (function_name, params) = Self::plpgsql_signature(stmt)?;
+        let (function_name, params, volatility) = Self::plpgsql_signature(stmt)?;
         let mut variables = vec![PlpgsqlVariable {
             name: "found".to_owned(),
             lineno: 0,
@@ -652,12 +655,16 @@ impl FunctionContext {
                 block,
                 declared_before: usize::MAX,
             }),
+            volatility,
         })
     }
 
-    /// The name and the parameters of the PL/pgSQL function of `stmt`: its `CREATE FUNCTION`,
-    /// `CREATE PROCEDURE` or `DO`. `None` for other statements, or if a parameter can't be read.
-    fn plpgsql_signature(stmt: &NodeEnum) -> Option<(String, Vec<FunctionParam>)> {
+    /// The name, the parameters and the volatility (see [`FunctionContext::volatility`]) of the
+    /// PL/pgSQL function of `stmt`: its `CREATE FUNCTION`, `CREATE PROCEDURE` or `DO`. `None` for
+    /// other statements, or if a parameter can't be read.
+    fn plpgsql_signature(
+        stmt: &NodeEnum,
+    ) -> Option<(String, Vec<FunctionParam>, Option<Behavior>)> {
         match stmt {
             NodeEnum::CreateFunctionStmt(n) => {
                 let params = n
@@ -668,9 +675,9 @@ impl FunctionContext {
                         _ => None,
                     })
                     .collect::<Option<Vec<_>>>()?;
-                Some((Self::name_of(n)?, params))
+                Some((Self::name_of(n)?, params, Self::volatility_of(n)))
             }
-            NodeEnum::DoStmt(_) => Some((DO_BLOCK_LABEL.to_owned(), Vec::new())),
+            NodeEnum::DoStmt(_) => Some((DO_BLOCK_LABEL.to_owned(), Vec::new(), None)),
             _ => None,
         }
     }

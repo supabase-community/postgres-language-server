@@ -61,6 +61,8 @@ triggers.sql:713:1 (body)
   `ALTER TABLE main_table DROP COLUMN b` is rolled back, so the trigger function of `main_view` still finds `b`
 triggers.sql:713:1 (body)
   `ALTER TABLE main_table DROP COLUMN b` is rolled back, so the trigger function of `main_view` still finds `b`
+vacuum.sql:51:1 (body)
+  `wrap_do_analyze` is declared IMMUTABLE so that an index expression can call the VOLATILE `do_analyze`, to test `ANALYZE` while an index is built
 
 Findings
 aggregates.sql:23:1 42P01 unknownRelation

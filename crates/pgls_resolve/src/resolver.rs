@@ -23,7 +23,7 @@ use super::{
 };
 use pgls_catalog::TypeKind;
 use pgls_catalog::typing::{ResolvedFunction, Type, TypeId};
-use pgls_catalog::{Lookup, Origin};
+use pgls_catalog::{Lookup, OperatorInfo, Origin};
 
 pub(super) struct Resolver<'a> {
     pub catalog: &'a Catalog,
@@ -537,6 +537,19 @@ impl<'a> Resolver<'a> {
             span: self.name_span(call.location),
             function: function.clone(),
             arguments,
+        });
+    }
+
+    /// Records that the operator expression at `location` applies `operator`, when references
+    /// are being collected.
+    pub(crate) fn record_operator(&mut self, operator: &OperatorInfo, location: i32) {
+        if !self.collects_references() {
+            return;
+        }
+        self.record(Reference::Operator {
+            location,
+            span: self.operator_span(location),
+            operator: operator.clone(),
         });
     }
 

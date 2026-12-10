@@ -351,6 +351,20 @@ impl PlPgSqlCheckIssue {
             | "too many attributes for composite variable" => {
                 Some(category!("lint/intoTargetMismatch"))
             }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L1059
+            message
+                if message.starts_with("routine is marked as ")
+                    && message.contains(", but expression is ") =>
+            {
+                Some(category!("lint/volatilityMismatch"))
+            }
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/report.c#L469
+            message
+                if message.starts_with("routine is marked as ")
+                    && message.contains(", should be ") =>
+            {
+                Some(category!("lint/preferLowerVolatility"))
+            }
             _ => None,
         }
     }
@@ -959,6 +973,35 @@ mod tests {
                 "lint/noUnassignedRecord",
                 "lint/plpgsqlTypeMismatch",
                 "lint/invalidCallArgument"
+            ]
+        );
+    }
+
+    /// plpgsql_check's volatility findings have the categories of `volatilityMismatch` and
+    /// `preferLowerVolatility`.
+    #[test]
+    fn volatility_issues_are_relabelled() {
+        let issue = |message: &str| PlPgSqlCheckIssue {
+            level: "warning".to_string(),
+            message: message.to_string(),
+            detail: None,
+            hint: None,
+            statement: None,
+            query: None,
+            sql_state: Some("00000".to_string()),
+        };
+        let rules: Vec<_> = [
+            "routine is marked as IMMUTABLE, but expression is STABLE",
+            "routine is marked as VOLATILE, should be STABLE",
+        ]
+        .into_iter()
+        .map(|message| issue(message).rule().map(Category::name))
+        .collect();
+        assert_eq!(
+            rules,
+            [
+                Some("lint/volatilityMismatch"),
+                Some("lint/preferLowerVolatility")
             ]
         );
     }

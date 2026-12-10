@@ -2378,6 +2378,7 @@ fn snapshot_with_unknown_codes() -> Snapshot {
         left: 23,
         right: 23,
         result: 23,
+        volatility: "i".into(),
     };
     let cast = |source: i64, target: i64, context: &str| crate::PostgresCast {
         source,

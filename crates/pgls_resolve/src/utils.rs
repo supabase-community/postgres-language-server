@@ -121,7 +121,10 @@ pub(super) fn check_operator(
     let failure = match selection {
         Selection::NoMatch => crate::MatchFailure::NoMatch,
         Selection::Ambiguous => crate::MatchFailure::Ambiguous,
-        Selection::Match(operator_result) => return Some(operator_result.operator),
+        Selection::Match(operator_result) => {
+            r.record_operator(&operator_result.operator, location);
+            return Some(operator_result.operator);
+        }
         Selection::Unknown => return None,
     };
     let span = r.operator_span(location);

@@ -102,6 +102,7 @@ Code that loses data or breaks existing clients.
 | [noConstantExecute](./rules/no-constant-execute.md) | A PL/pgSQL `EXECUTE` of a string constant without parameters, which can be a plain SQL statement. | [plpgsql_check/execute-constant](https://github.com/okbob/plpgsql_check) |
 | [noImplicitAssignmentCast](./rules/no-implicit-assignment-cast.md) | A value of a PL/pgSQL function or `DO` block that is converted to the type of the variable it is assigned to each time it runs. | [plpgsql_check/assign-cast-perf](https://github.com/okbob/plpgsql_check) |
 | [preferAssignment](./rules/prefer-assignment.md) | `SELECT expr INTO variable` without a `FROM` in a PL/pgSQL function or `DO` block, where an assignment `variable := expr` does the same. | [plpgsql_check/select-into-assign](https://github.com/okbob/plpgsql_check) |
+| [preferLowerVolatility](./rules/prefer-lower-volatility.md) | A `VOLATILE` PL/pgSQL function that could be declared `STABLE`. | [plpgsql_check/volatility-too-high](https://github.com/okbob/plpgsql_check) |
 
 ## Safety
 
@@ -199,6 +200,7 @@ Code that fails at runtime because of names or types.
 | [unknownRelation](./rules/unknown-relation.md) ✅ 🔌 | A table, view, or materialized view does not exist. |  |
 | [unknownSchema](./rules/unknown-schema.md) ✅ 🔌 | A schema does not exist. |  |
 | [unknownType](./rules/unknown-type.md) ✅ 🔌 | A type does not exist. |  |
+| [volatilityMismatch](./rules/volatility-mismatch.md) 🔌 | A query in an `IMMUTABLE` or `STABLE` function that is more volatile than the function. | [plpgsql_check/volatility-too-low](https://github.com/okbob/plpgsql_check) |
 
 [//]: # (END RULES_INDEX)
 

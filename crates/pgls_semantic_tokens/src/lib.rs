@@ -205,7 +205,8 @@ pub fn semantic_tokens_of_references(references: &[Reference], sql: &str) -> Vec
                 push(parts.last(), SemanticTokenKind::Namespace, Some(name))
             }
             Reference::Role { .. } => push(parts.last(), SemanticTokenKind::Variable, None),
-            Reference::EnumLiteral { .. } => {}
+            // An operator is not a name.
+            Reference::EnumLiteral { .. } | Reference::Operator { .. } => {}
             // A `*` is not a name, and its qualifier is a table or alias that has a reference of
             // its own where it is defined.
             Reference::Star { .. } => {}

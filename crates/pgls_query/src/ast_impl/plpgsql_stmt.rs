@@ -1,4 +1,4 @@
-use crate::protobuf::{PLpgSqlExpr, PLpgSqlStmt, p_lpg_sql_stmt::Node};
+use crate::protobuf::{PLpgSqlExpr, PLpgSqlStmt, PLpgSqlStmtRaise, p_lpg_sql_stmt::Node};
 
 impl PLpgSqlStmt {
     /// The label that this block or loop declares, like `outer` in `<<outer>> LOOP`. `None` for
@@ -313,6 +313,19 @@ impl PLpgSqlStmt {
             return None;
         };
         perform.expr.as_ref()?.plpgsql_check_pragmas(true)
+    }
+}
+
+impl PLpgSqlStmtRaise {
+    /// The level of a `RAISE EXCEPTION`, `ERROR` ([`elog.h`]).
+    ///
+    /// [`elog.h`]: https://github.com/postgres/postgres/blob/REL_18_6/src/include/utils/elog.h#L52
+    const ERROR_LEVEL: i32 = 21;
+
+    /// Whether the `RAISE` raises an error: its level is `EXCEPTION`. The other levels only
+    /// report a message.
+    pub fn raises_error(&self) -> bool {
+        self.elog_level >= Self::ERROR_LEVEL
     }
 }
 

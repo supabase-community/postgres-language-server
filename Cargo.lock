@@ -909,6 +909,7 @@ dependencies = [
  "pgls_query_ext",
  "pgls_splinter",
  "pgls_statement_splitter",
+ "pgls_walk",
  "pgls_workspace",
  "pulldown-cmark",
  "regex",
@@ -3628,6 +3629,7 @@ dependencies = [
  "pgls_query",
  "pgls_query_ext",
  "pgls_statement_splitter",
+ "pgls_walk",
  "pgls_workspace",
  "pulldown-cmark",
 ]

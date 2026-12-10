@@ -281,6 +281,9 @@ in the same registry, configuration and walk as the other rules. `ctx.stmt()` is
   assign a query's columns to a list of variables.
 - `result()` and `returns()`: the declared columns of the result (`pgls_resolve::ResultShape`),
   and the values of its `RETURN`s and `RETURN NEXT`s.
+- `body_statements()`: the statements and expressions of the body as the analyser lints them,
+  already parsed. Read their trees instead of parsing the expressions again; one that is missing
+  (not found, or doesn't parse) makes the count differ from `function().expressions()`.
 
 A rule whose check of statements also covers PL/pgSQL functions, like `assignmentTypeMismatch`,
 sets `RuleScope::StatementAndPlpgsqlFunction`: it runs on every statement, and `ctx.plpgsql()` is

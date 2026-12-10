@@ -2162,6 +2162,17 @@
             }
           ]
         },
+        "preferLowerVolatility": {
+          "description": "A VOLATILE PL/pgSQL function that could be declared STABLE.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "preferRobustStmts": {
           "description": "Prefer statements with guards for robustness in migrations.",
           "anyOf": [
@@ -2513,6 +2524,17 @@
         },
         "unknownType": {
           "description": "A type does not exist.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "volatilityMismatch": {
+          "description": "A query in an IMMUTABLE or STABLE function that is more volatile than the function.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"

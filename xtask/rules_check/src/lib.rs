@@ -7,10 +7,11 @@ use pgls_analyse::{
     AnalysisFilter, GroupCategory, RegistryVisitor, RuleCategory, RuleFilter, RuleGroup, RuleMeta,
     RuleMetadata,
 };
-use pgls_analyser::{AnalysableStatement, Analyser, AnalyserConfig, LinterOptions};
+use pgls_analyser::{Analyser, AnalyserConfig, LinterOptions};
 use pgls_console::{markup, Console};
 use pgls_diagnostics::{Diagnostic, DiagnosticExt, PrintDiagnostic};
 use pgls_query_ext::diagnostics::SyntaxDiagnostic;
+use pgls_walk::AnalysableStatement;
 use pgls_workspace::settings::Settings;
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 
@@ -133,7 +134,11 @@ fn assert_lint(
         match pgls_query::parse(sql) {
             Ok(ast) => {
                 if let Some(root) = ast.into_root() {
+                    // The statements of a function body follow the function, like in the
+                    // workspace.
+                    let body = AnalysableStatement::function_body(&root, sql, *stmt_range);
                     stmts.push(AnalysableStatement::new(root, *stmt_range).with_sql(sql));
+                    stmts.extend(body);
                 }
             }
             Err(e) => {

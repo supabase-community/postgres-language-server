@@ -34,6 +34,7 @@ check:
   lint/preferAssignment: 2
   lint/preferBigInt: 25
   lint/preferIdentity: 1
+  lint/preferLowerVolatility: 30
   lint/preferRobustStmts: 30
   lint/preferTimestamptz: 1
   lint/requireColumnQualifier: 61

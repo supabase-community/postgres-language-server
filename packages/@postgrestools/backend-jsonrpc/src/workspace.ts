@@ -190,6 +190,7 @@ export type Category =
   | "lint/preferBigInt"
   | "lint/preferIdentity"
   | "lint/preferJsonb"
+  | "lint/preferLowerVolatility"
   | "lint/preferRobustStmts"
   | "lint/preferTextField"
   | "lint/preferTimestamptz"
@@ -221,6 +222,7 @@ export type Category =
   | "lint/unknownRelation"
   | "lint/unknownSchema"
   | "lint/unknownType"
+  | "lint/volatilityMismatch"
   | "pglinter/extensionNotInstalled"
   | "pglinter/ruleDisabledInExtension"
   | "pglinter/base/compositePrimaryKeyTooManyColumns"
@@ -1668,6 +1670,10 @@ export interface LinterRules {
    */
   preferJsonb?: RuleConfiguration_for_Null;
   /**
+   * A VOLATILE PL/pgSQL function that could be declared STABLE.
+   */
+  preferLowerVolatility?: RuleConfiguration_for_Null;
+  /**
    * Prefer statements with guards for robustness in migrations.
    */
   preferRobustStmts?: RuleConfiguration_for_Null;
@@ -1799,6 +1805,10 @@ export interface LinterRules {
    * A type does not exist.
    */
   unknownType?: RuleConfiguration_for_Null;
+  /**
+   * A query in an IMMUTABLE or STABLE function that is more volatile than the function.
+   */
+  volatilityMismatch?: RuleConfiguration_for_Null;
 }
 /**
  * The version of a migration, as the configuration writes it: a number, or a string that the migration tool reads in its own format.

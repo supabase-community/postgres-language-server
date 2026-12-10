@@ -172,6 +172,7 @@ pub type PreferBigInt = <lint::style::prefer_big_int::PreferBigInt as crate::Lin
 pub type PreferIdentity =
     <lint::style::prefer_identity::PreferIdentity as crate::LinterRule>::Options;
 pub type PreferJsonb = <lint::style::prefer_jsonb::PreferJsonb as crate::LinterRule>::Options;
+pub type PreferLowerVolatility = < lint :: performance :: prefer_lower_volatility :: PreferLowerVolatility as crate :: LinterRule > :: Options ;
 pub type PreferRobustStmts =
     <lint::safety::prefer_robust_stmts::PreferRobustStmts as crate::LinterRule>::Options;
 pub type PreferTextField =
@@ -222,3 +223,5 @@ pub type UnknownRelation =
 pub type UnknownSchema =
     <lint::typecheck::unknown_schema::UnknownSchema as crate::LinterRule>::Options;
 pub type UnknownType = <lint::typecheck::unknown_type::UnknownType as crate::LinterRule>::Options;
+pub type VolatilityMismatch =
+    <lint::typecheck::volatility_mismatch::VolatilityMismatch as crate::LinterRule>::Options;

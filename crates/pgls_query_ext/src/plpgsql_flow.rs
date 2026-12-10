@@ -23,12 +23,6 @@ use pgls_query::protobuf::{PLpgSqlFunction, PLpgSqlStmt, PLpgSqlStmtBlock, p_lpg
 /// takes Postgres minutes to compile, so a walk that gets this far is broken.
 const FLOW_STEPS_MAX: usize = 10_000_000;
 
-/// The level of a `RAISE EXCEPTION`, `ERROR` ([`elog.h`]). A `RAISE` at this level or above
-/// raises an error, the others only report a message.
-///
-/// [`elog.h`]: https://github.com/postgres/postgres/blob/REL_18_6/src/include/utils/elog.h#L52
-const ERROR_LEVEL: i32 = 21;
-
 /// Where control can go in a PL/pgSQL function, see the module documentation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlpgsqlFlow {
@@ -269,7 +263,7 @@ impl PlpgsqlFlow {
             let continues = match &stmt.node {
                 // The `RETURN` that PL/pgSQL adds is on line 0, and is no `RETURN` of the body.
                 Some(Node::StmtReturn(stmt)) => stmt.lineno == 0,
-                Some(Node::StmtRaise(stmt)) => stmt.elog_level < ERROR_LEVEL,
+                Some(Node::StmtRaise(stmt)) => !stmt.raises_error(),
                 Some(Node::StmtExit(exit)) => {
                     if exit.is_exit {
                         steps += Self::exit(&mut stack, &exit.label);

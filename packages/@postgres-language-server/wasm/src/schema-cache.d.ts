@@ -175,6 +175,10 @@ export interface PostgresOperator {
   result: number;
   right: number;
   schema: string;
+  /**
+   * The volatility of the operator's function, `pg_proc.provolatile` of `oprcode`. Unknown for a shell operator and in snapshots from before it was loaded.
+   */
+  volatility?: string;
 }
 export interface Policy {
   command: PolicyCommand;

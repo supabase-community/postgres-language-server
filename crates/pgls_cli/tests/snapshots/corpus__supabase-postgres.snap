@@ -37,6 +37,7 @@ check:
   lint/preferBigInt: 163
   lint/preferIdentity: 80
   lint/preferJsonb: 5
+  lint/preferLowerVolatility: 6
   lint/preferRobustStmts: 265
   lint/preferTextField: 45
   lint/preferTimestamptz: 8
