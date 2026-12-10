@@ -11,7 +11,7 @@ A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoti
 
 `EXECUTE`, `FOR ... IN EXECUTE`, `OPEN ... FOR EXECUTE` and `RETURN QUERY EXECUTE` run the string they get as SQL. A parameter of type `text`, `varchar`, `char(n)` or `name` that is concatenated into it with `||` becomes SQL too: a caller who passes `users; drop table users` runs their own statement, in a `SECURITY DEFINER` function with the privileges of its owner. Quote the value with `quote_ident` for a name and `quote_literal` or `quote_nullable` for a value, use `format` with `%I` or `%L`, or better, pass a value with `USING`.
 
-The rule reports a parameter that is an operand of the `||` operators that build the query, or the whole query, and that the function never assigns, so that its value is the caller's. It doesn't follow values through variables or through function calls like `upper(p)`, `coalesce`, `CASE` and casts, nor into `format` with `%s`. The `USING` values aren't SQL and are never reported.
+The rule reports a parameter that is an operand of the `||` operators that build the query, an argument that `format` inserts with `%s`, or the whole query, and that the function never assigns, so that its value is the caller's. It doesn't follow values through variables or through function calls like `upper(p)`, `coalesce`, `CASE` and casts. The `USING` values aren't SQL and are never reported.
 
 ## Examples
 

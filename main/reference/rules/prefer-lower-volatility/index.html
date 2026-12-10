@@ -1366,18 +1366,24 @@
 <strong>Diagnostic</strong> <code>lint/preferLowerVolatility</code></p>
 <p><strong>Sources</strong>: inspired by <a href="https://github.com/okbob/plpgsql_check"><code>plpgsql_check/volatility-too-high</code></a></p>
 <h2 id="description">Description<a class="headerlink" href="#description" title="Permanent link">&para;</a></h2>
-<p>A <code>VOLATILE</code> PL/pgSQL function that could be declared <code>STABLE</code>.</p>
+<p>A PL/pgSQL function that could be declared <code>STABLE</code> or <code>IMMUTABLE</code>.</p>
 <p>Functions are <code>VOLATILE</code> unless they declare otherwise, and Postgres calls a <code>VOLATILE</code>
 function for every row and never in an index scan. A function that only reads, and calls
 no volatile function, can be declared <code>STABLE</code>: then Postgres can call it once for an
 index scan, like in <code>where created_at &gt; last_import()</code>, and its queries share one snapshot
-(<a href="https://www.postgresql.org/docs/current/xfunc-volatility.html">Function Volatility Categories</a>).</p>
+(<a href="https://www.postgresql.org/docs/current/xfunc-volatility.html">Function Volatility Categories</a>).
+A function that reads no table and only calls <code>IMMUTABLE</code> functions and operators can be
+declared <code>IMMUTABLE</code>: then Postgres computes a call with constant arguments once, while
+planning, and it can be used in an index expression.</p>
 <p>The rule reports a <code>VOLATILE</code> function when every query and expression of its body only
 calls functions and operators that aren't volatile, as the database has them, and only
 reads tables. It reports nothing when the function runs dynamic SQL, writes, raises a
 notice, reads <code>PG_CONTEXT</code>, calls a procedure, reads a view, or calls a function whose
 volatility isn't certain, and nothing for procedures and functions that return <code>void</code> or
-a trigger. It doesn't tell whether the function could be <code>IMMUTABLE</code>.</p>
+a trigger. It reports a <code>VOLATILE</code> or <code>STABLE</code> function as one that could be <code>IMMUTABLE</code>
+only when its body reads no table, every function and operator it calls is certain and
+<code>IMMUTABLE</code>, it casts only literals, and no value of it has a type that Postgres may
+convert with a function that isn't <code>IMMUTABLE</code>, like <code>timestamptz</code>, <code>date</code> or <code>regclass</code>.</p>
 <p>A <code>STABLE</code> function sees the snapshot of the statement that calls it, not the changes
 that statement makes. Check that the callers don't rely on them before you change it.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>

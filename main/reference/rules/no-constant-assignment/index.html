@@ -1366,13 +1366,17 @@
 <strong>Diagnostic</strong> <code>lint/noConstantAssignment</code></p>
 <p><strong>Sources</strong>: inspired by <a href="https://github.com/okbob/plpgsql_check"><code>plpgsql_check/assign-constant</code></a></p>
 <h2 id="description">Description<a class="headerlink" href="#description" title="Permanent link">&para;</a></h2>
-<p>A <code>CONSTANT</code> variable passed to an output parameter of a procedure.</p>
+<p>A <code>CONSTANT</code> variable passed to an output parameter of a procedure, or opened as a cursor
+without a name.</p>
 <p><code>CALL</code> in PL/pgSQL stores the values of the procedure's <code>OUT</code> and <code>INOUT</code> parameters in
 the variables passed for them. A variable declared <code>CONSTANT</code> can't change, so PL/pgSQL
 fails when it runs the <code>CALL</code>
 (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2372"><code>make_callstmt_target</code></a>).
+<code>OPEN</code> of a <code>refcursor</code> variable that is <code>NULL</code> stores the name of the new cursor in it,
+so it fails the same way for a <code>CONSTANT</code> variable without a value
+(<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4657"><code>exec_stmt_open</code></a>).
 Postgres rejects the other assignments to a constant, like <code>:=</code> and <code>INTO</code>, when it
-creates the function, but accepts this one, so it only shows when the statement runs.</p>
+creates the function, but accepts these, so they only show when the statement runs.</p>
 <p>The rule needs the procedure, from the database or created earlier in the file, to know
 which of its parameters are output parameters.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>

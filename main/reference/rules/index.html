@@ -1930,7 +1930,7 @@
 </tr>
 <tr>
 <td><a href=".././rules/prefer-lower-volatility/">preferLowerVolatility</a></td>
-<td>A <code>VOLATILE</code> PL/pgSQL function that could be declared <code>STABLE</code>.</td>
+<td>A PL/pgSQL function that could be declared <code>STABLE</code> or <code>IMMUTABLE</code>.</td>
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/volatility-too-high</a></td>
 </tr>
 </tbody>
@@ -2292,7 +2292,7 @@
 </tr>
 <tr>
 <td><a href=".././rules/no-constant-assignment/">noConstantAssignment</a> ✅ 🔌</td>
-<td>A <code>CONSTANT</code> variable passed to an output parameter of a procedure.</td>
+<td>A <code>CONSTANT</code> variable passed to an output parameter of a procedure, or opened as a cursor without a name.</td>
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/assign-constant</a></td>
 </tr>
 <tr>

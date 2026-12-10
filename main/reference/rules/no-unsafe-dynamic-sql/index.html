@@ -1375,10 +1375,10 @@ with the privileges of its owner. Quote the value with <code>quote_ident</code> 
 <code>quote_literal</code> or <code>quote_nullable</code> for a value, use <code>format</code> with <code>%I</code> or <code>%L</code>, or better,
 pass a value with <code>USING</code>.</p>
 <p>The rule reports a parameter that is an operand of the <code>||</code> operators that build the
-query, or the whole query, and that the function never assigns, so that its value is the
-caller's. It doesn't follow values through variables or through function calls like
-<code>upper(p)</code>, <code>coalesce</code>, <code>CASE</code> and casts, nor into <code>format</code> with <code>%s</code>. The <code>USING</code> values
-aren't SQL and are never reported.</p>
+query, an argument that <code>format</code> inserts with <code>%s</code>, or the whole query, and that the
+function never assigns, so that its value is the caller's. It doesn't follow values
+through variables or through function calls like <code>upper(p)</code>, <code>coalesce</code>, <code>CASE</code> and casts.
+The <code>USING</code> values aren't SQL and are never reported.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">create</span><span class="w"> </span><span class="k">function</span><span class="w"> </span><span class="n">app</span><span class="p">.</span><span class="n">count_rows</span><span class="p">(</span><span class="n">tab</span><span class="w"> </span><span class="nb">text</span><span class="p">)</span><span class="w"> </span><span class="k">returns</span><span class="w"> </span><span class="nb">bigint</span><span class="w"> </span><span class="k">language</span><span class="w"> </span><span class="n">plpgsql</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="err">$$</span>
