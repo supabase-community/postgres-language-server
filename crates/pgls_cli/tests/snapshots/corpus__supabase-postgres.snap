@@ -42,18 +42,18 @@ check:
   lint/preferTextField: 45
   lint/preferTimestamptz: 8
   lint/renamingTable: 1
-  lint/requireColumnQualifier: 708
+  lint/requireColumnQualifier: 766
   lint/requireConcurrentRefreshMatview: 1
   lint/requireEnumValueOrdering: 3
-  lint/requireFunctionSchema: 610
+  lint/requireFunctionSchema: 640
   lint/requireFunctionSearchPath: 95
   lint/requireIdleInTransactionTimeout: 130
-  lint/requireOperatorSchema: 875
-  lint/requireRelationSchema: 682
+  lint/requireOperatorSchema: 977
+  lint/requireRelationSchema: 731
   lint/requireSelectInto: 3
   lint/requireStatementTimeout: 130
   lint/requireTableSchema: 352
-  lint/requireTypeSchema: 1007
+  lint/requireTypeSchema: 1078
   lint/runningStatementWhileHoldingAccessExclusive: 25
   lint/transactionNesting: 116
 format:

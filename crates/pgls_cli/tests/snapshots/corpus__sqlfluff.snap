@@ -65,17 +65,17 @@ check:
   lint/renamingColumn: 8
   lint/renamingObject: 36
   lint/renamingTable: 1
-  lint/requireColumnQualifier: 561
+  lint/requireColumnQualifier: 577
   lint/requireConcurrentDetachPartition: 1
   lint/requireConcurrentIndexCreation: 20
   lint/requireConcurrentIndexDeletion: 10
   lint/requireConcurrentRefreshMatview: 3
   lint/requireConcurrentReindex: 7
   lint/requireEnumValueOrdering: 1
-  lint/requireFunctionSchema: 157
+  lint/requireFunctionSchema: 165
   lint/requireFunctionSearchPath: 23
   lint/requireIdleInTransactionTimeout: 232
-  lint/requireOperatorSchema: 473
+  lint/requireOperatorSchema: 497
   lint/requireRelationSchema: 617
   lint/requireSeparateConstraintValidation: 1
   lint/requireStatementTimeout: 232
