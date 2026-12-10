@@ -12,8 +12,8 @@
 
 use std::borrow::Cow;
 
-use pgls_query::Identifier;
 use pgls_query::protobuf::{CreateFunctionStmt, ScanToken, Token};
+use pgls_query::{Identifier, Whitespace};
 use pgls_text_size::{TextRange, TextSize};
 
 /// A statement embedded in another one, like a statement of a SQL function body.
@@ -542,8 +542,8 @@ fn statement_range(body: &str, stmt: &pgls_query::protobuf::RawStmt) -> Option<T
         len => start + len,
     };
     let text = body.get(start..end)?;
-    let start = start + (text.len() - text.trim_start().len());
-    let mut end = start + text.trim().len();
+    let start = start + (text.len() - text.trim_start_matches(Whitespace::CHARS).len());
+    let mut end = start + text.trim_matches(Whitespace::CHARS).len();
     if body.get(end..)?.starts_with(';') {
         end += 1;
     }
@@ -982,6 +982,18 @@ mod tests {
         assert!(
             statements("create function f() returns void language plpgsql as $$ begin end $$")
                 .is_empty()
+        );
+    }
+
+    /// `\u{85}` and `\u{a0}` are whitespace to Rust but identifier characters to Postgres, so
+    /// they stay in the statements.
+    #[test]
+    fn non_ascii_whitespace_stays_in_the_statements() {
+        assert_eq!(
+            statements(
+                "create function f() returns int language sql as $$select 1 \u{a0}; select b\u{85}$$"
+            ),
+            ["select 1 \u{a0};", "select b\u{85}"]
         );
     }
 

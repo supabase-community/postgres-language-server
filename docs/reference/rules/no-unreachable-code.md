@@ -10,12 +10,13 @@ Statements that control can never reach in a PL/pgSQL function or `DO` block.
 
 Control leaves a list of statements at a `RETURN`, a `RAISE` of level `EXCEPTION`, an
 `EXIT` or `CONTINUE` without `WHEN`, an `IF` or `CASE` all of whose branches leave, and a
-`LOOP` that no `EXIT` ends. The statements after it never run, which is often a misplaced
-`RETURN` or a forgotten condition.
+`LOOP` or `WHILE true` that no `EXIT` ends. The statements after it never run, which is
+often a misplaced `RETURN` or a forgotten condition.
 
 The rule reports the first statement of each piece of unreachable code, and only code that
 no path reaches, whatever the values of the conditions: a `WHILE` or `FOR` loop may run
-zero times, and an exception handler may run after any statement of its block.
+zero times unless its condition is `true` or its bounds are constants that make it run,
+and an exception handler may run after any statement of its block.
 The pragmas of plpgsql_check, like `PERFORM plpgsql_check_pragma('disable:check')`, are
 not reported.
 
