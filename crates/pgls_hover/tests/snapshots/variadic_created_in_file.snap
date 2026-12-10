@@ -1,0 +1,22 @@
+---
+source: crates/pgls_hover/tests/hover_integration_tests.rs
+expression: snapshot
+---
+# Input
+```sql
+create function greet(name text, greeting text default 'hi') returns setof text language sql as 'select name';
+create function total(variadic xs integer[]) returns bigint language sql as 'select 1::bigint';
+create function split(s text, out head text, out tail text) language sql as 'select s, s';
+select total(1, 2, 3);
+          ↑ hovered here
+```
+
+# Hover Results
+**`public.total(VARIADIC xs integer[]) → bigint`**  
+```plain  
+Function - Security INVOKER  
+```  
+---    
+```sql  
+  
+```
