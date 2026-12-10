@@ -87,7 +87,19 @@ fn migrate_in(cwd: &Path, args: &[&str]) -> (bool, String) {
             &cwd.display().to_string().replace("/private", ""),
             "<project>",
         );
-    (output.status.success(), redact_durations(&text))
+    (output.status.success(), redact_rules(&redact_durations(&text)))
+}
+
+/// `text` with the rule after each diagnostic's path cut to three characters, since its width
+/// depends on the length of the path before it was replaced.
+fn redact_rules(text: &str) -> String {
+    text.lines()
+        .map(|line| match line.find(" ━") {
+            Some(index) if line.ends_with('━') => format!("{} ━━━", &line[..index]),
+            _ => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn redact_durations(text: &str) -> String {
