@@ -377,6 +377,39 @@ fn trigger_functions_may_read_transition_tables() {
 }
 
 #[test]
+fn transition_tables_hide_relations() {
+    Body::new(
+        "create function tg() returns trigger language plpgsql as $$
+        begin
+          perform users.email from users;
+          return null;
+        end $$",
+    )
+    .assert_valid();
+    assert_eq!(
+        Body::new(
+            "create function tg() returns trigger language plpgsql as $$
+            begin
+              perform email from public.users;
+              update users set email = '';
+              return null;
+            end $$",
+        )
+        .findings(),
+        [
+            FindingKind::UnknownColumn {
+                relation: None,
+                column: "email".into()
+            },
+            FindingKind::UnknownColumn {
+                relation: Some("users".into()),
+                column: "email".into()
+            }
+        ]
+    );
+}
+
+#[test]
 fn labels_qualify_variables() {
     let body = Body::new(
         "create function f(p int8) returns int8 language plpgsql as $$

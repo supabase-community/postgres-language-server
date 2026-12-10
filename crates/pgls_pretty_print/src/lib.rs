@@ -36,11 +36,11 @@ pub enum FormatError {
     #[error("Failed to render: {message}")]
     RenderError { message: String },
 
-    /// Beta safety check failed - formatted output has different semantics
+    /// Safety check failed - formatted output has different semantics
     #[error(
-        "Formatter (beta): This statement type is not fully supported yet. \
-         Formatting may alter semantics. Please report: \
-         https://github.com/supabase/postgres-language-server/issues\n\
+        "Formatter: the formatted statement would not parse to the same tree, \
+         the statement was left as written. Please report: \
+         https://github.com/supabase-community/postgres-language-server/issues\n\
          Details: {message}"
     )]
     BetaUnsupported { message: String },
@@ -245,14 +245,14 @@ impl NormalizedStatements {
 /// This function takes an already-parsed AST, formats it according to the
 /// configuration, and returns the formatted output.
 ///
-/// During beta, this function performs semantic verification by
-/// comparing normalized ASTs. If the formatted output would have
-/// different semantics, it returns a `BetaUnsupported` error.
+/// It performs semantic verification by comparing normalized ASTs. If the
+/// formatted output would have different semantics, it returns a
+/// `BetaUnsupported` error.
 ///
 /// # Returns
 ///
 /// * `Ok(FormatResult)` - The formatted SQL
-/// * `Err(FormatError)` - If formatting fails or beta safety check fails
+/// * `Err(FormatError)` - If formatting fails or the safety check fails
 pub fn format_statement(params: FormatStatementParams<'_>) -> Result<FormatResult, FormatError> {
     const MAX_COMMENT_FORMAT_PASSES: usize = 6;
 
@@ -340,7 +340,7 @@ fn format_statement_once(
         return Err(FormatError::LostEmptyString);
     }
 
-    // BETA: Verify formatted output parses to semantically equivalent AST
+    // Verify formatted output parses to semantically equivalent AST
     let parsed_output = pgls_query::parse(&output).map_err(|e| FormatError::ParseError {
         message: format!("Formatted SQL failed to parse: {e}"),
     })?;

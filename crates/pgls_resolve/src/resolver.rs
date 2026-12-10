@@ -355,10 +355,10 @@ impl<'a> Resolver<'a> {
             .is_some_and(|variable| variable.record)
     }
 
-    /// Whether a relation that the catalog doesn't have may be a transition table of a trigger
-    /// that calls the PL/pgSQL trigger function being resolved, like `new_table` in
-    /// `REFERENCING NEW TABLE AS new_table`, which queries reference by unqualified name
-    /// ([`scanNameSpaceForENR`]).
+    /// Whether a relation may be a transition table of a trigger that calls the PL/pgSQL trigger
+    /// function being resolved, like `new_table` in `REFERENCING NEW TABLE AS new_table`, which
+    /// queries reference by unqualified name ([`scanNameSpaceForENR`]). The names of transition
+    /// tables aren't known, so any name may be one, even that of a relation in the catalog.
     ///
     /// [`scanNameSpaceForENR`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_relation.c#L210
     pub(crate) fn may_be_transition_table(&self, schema: Option<&str>) -> bool {
