@@ -1374,7 +1374,9 @@ the value is <code>NULL</code>. A row it returns with <code>RETURN</code> or <co
 type, not one that converts to it (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/common/attmap.c#L75"><code>build_attrmap_by_position</code></a>). Otherwise the function
 fails with <code>42804 datatype_mismatch</code> when the statement runs, also for a query that
 returns no rows. A <code>RETURN NEXT</code> of a single variable fails in a function whose rows have
-several columns (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L3326"><code>exec_stmt_return_next</code></a>).</p>
+several columns (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L3326"><code>exec_stmt_return_next</code></a>). A variable declared <code>record</code> has the type of
+the row assigned to it, which the rule knows where the assignment comes before the
+<code>RETURN</code> in the same list of statements.</p>
 <p>A value returned as a scalar result is converted like an assignment, and checked by
 <code>assignmentTypeMismatch</code>.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
