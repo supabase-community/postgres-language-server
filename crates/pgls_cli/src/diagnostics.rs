@@ -1,3 +1,4 @@
+use pgls_configuration::removed::RemovedFlag;
 use pgls_console::markup;
 use pgls_diagnostics::adapters::IoError;
 use pgls_diagnostics::{
@@ -5,6 +6,7 @@ use pgls_diagnostics::{
     category,
 };
 use pgls_text_edit::TextEdit;
+use pgls_text_size::TextRange;
 use pgls_workspace::WorkspaceError;
 use std::fmt::{self, Formatter};
 use std::path::Path;
@@ -45,6 +47,8 @@ pub enum CliDiagnostic {
     NoFilesWereProcessed(NoFilesWereProcessed),
     /// Emitted when there's an error emitted when using stdin mode
     Stdin(StdinDiagnostic),
+    /// An environment variable is set under the name it had before 1.0
+    RemovedEnvVariable(RemovedEnvVariable),
 }
 
 #[derive(Debug, Diagnostic)]
@@ -171,6 +175,20 @@ pub struct ServerNotRunning;
 
 #[derive(Debug, Diagnostic)]
 #[diagnostic(
+    category = "flags/invalid",
+    severity = Error,
+    message(
+        description = "The environment variable {removed} was removed in 1.0. Set {replacement} instead.",
+        message("The environment variable "<Emphasis>{self.removed}</Emphasis>" was removed in 1.0. Set "<Emphasis>{self.replacement}</Emphasis>" instead.")
+    )
+)]
+pub struct RemovedEnvVariable {
+    removed: &'static str,
+    replacement: &'static str,
+}
+
+#[derive(Debug, Diagnostic)]
+#[diagnostic(
     category = "internalError/io",
     severity = Error,
     message(
@@ -247,6 +265,14 @@ impl CliDiagnostic {
         })
     }
 
+    /// Returned when the command line uses a flag that was removed, see [`RemovedFlag`]
+    pub fn removed_flag(flag: &RemovedFlag) -> Self {
+        Self::ParseError(ParseDiagnostic {
+            source: None,
+            message: MessageAndDescription::from(flag.message()),
+        })
+    }
+
     /// Returned when a required argument is not present in the command line
     pub fn missing_argument(argument: impl Into<String>, subcommand: impl Into<String>) -> Self {
         Self::MissingArgument(MissingArgument {
@@ -305,6 +331,15 @@ impl CliDiagnostic {
     /// Emitted when the server is not running
     pub fn server_not_running() -> Self {
         Self::ServerNotRunning(ServerNotRunning)
+    }
+
+    /// Emitted when the environment variable `removed`, the name of `replacement` before 1.0,
+    /// is set
+    pub fn removed_env_variable(removed: &'static str, replacement: &'static str) -> Self {
+        Self::RemovedEnvVariable(RemovedEnvVariable {
+            removed,
+            replacement,
+        })
     }
 
     /// Emitted when the end configuration (`postgres-language-server.jsonc` file + CLI arguments + LSP configuration)
@@ -399,6 +434,82 @@ impl Diagnostic for FormatDiffDiagnostic {
 
     fn advices(&self, visitor: &mut dyn Visit) -> std::io::Result<()> {
         visitor.record_diff_with_offset(&self.diff, self.start_line)
+    }
+}
+
+/// What `migrate` reports about a file: a change that `--write` makes, or something it doesn't
+/// rewrite.
+#[derive(Debug)]
+pub(crate) struct MigrateDiagnostic {
+    pub file_name: Option<String>,
+    pub span: Option<TextRange>,
+    pub message: String,
+    pub severity: Severity,
+    /// The change of the file without `--write`.
+    pub diff: Option<TextEdit>,
+}
+
+impl MigrateDiagnostic {
+    /// The change that `--write` makes to the file.
+    pub(crate) fn diff(file_name: &str, message: impl Into<String>, old: &str, new: &str) -> Self {
+        Self {
+            file_name: Some(file_name.to_string()),
+            span: None,
+            message: message.into(),
+            severity: Severity::Error,
+            diff: (old != new).then(|| TextEdit::from_unicode_words(old, new)),
+        }
+    }
+
+    /// Something that `migrate` doesn't rewrite, which the user has to change.
+    pub(crate) fn manual(file_name: Option<&str>, message: impl Into<String>) -> Self {
+        Self {
+            file_name: file_name.map(str::to_string),
+            span: None,
+            message: message.into(),
+            severity: Severity::Warning,
+            diff: None,
+        }
+    }
+
+    /// What the user should know about a change.
+    pub(crate) fn note(file_name: &str, message: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Information,
+            ..Self::manual(Some(file_name), message)
+        }
+    }
+}
+
+impl Diagnostic for MigrateDiagnostic {
+    fn category(&self) -> Option<&'static Category> {
+        Some(category!("migrate"))
+    }
+
+    fn severity(&self) -> Severity {
+        self.severity
+    }
+
+    fn location(&self) -> pgls_diagnostics::Location<'_> {
+        pgls_diagnostics::Location::builder()
+            .resource(&self.file_name)
+            .span(&self.span)
+            .build()
+    }
+
+    fn description(&self, fmt: &mut Formatter<'_>) -> fmt::Result {
+        fmt.write_str(&self.message)
+    }
+
+    fn message(&self, fmt: &mut pgls_console::fmt::Formatter<'_>) -> std::io::Result<()> {
+        fmt.write_str(&self.message)
+    }
+
+    fn advices(&self, visitor: &mut dyn Visit) -> std::io::Result<()> {
+        match &self.diff {
+            Some(diff) => visitor.record_diff_with_offset(diff, 0),
+            None => Ok(()),
+        }
     }
 }
 

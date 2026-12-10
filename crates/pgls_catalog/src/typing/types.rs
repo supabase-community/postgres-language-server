@@ -24,7 +24,7 @@ pub(super) fn lookup_builtin(c: &Catalog, name: &str) -> Decision<Option<TypeId>
         .map(|t| t.and_then(|t| t.id))
 }
 
-/// The most domains [`base_type`] follows. Postgres' catalog has no cycles, but a `SchemaCache`
+/// The most domains [`base_type`] follows. Postgres' catalog has no cycles, but a snapshot
 /// from JSON may.
 const BASE_TYPE_DOMAINS_MAX: usize = 64;
 
@@ -231,7 +231,7 @@ pub fn format_type_with_search_path(
 }
 
 /// The most array element types [`format_named`] follows. Postgres has no arrays of arrays,
-/// but a `SchemaCache` from JSON may have a cycle of element types.
+/// but a snapshot from JSON may have a cycle of element types.
 const FORMAT_ELEMENTS_MAX: usize = 16;
 
 /// Port of [`format_type_extended`] without typmods: SQL-standard names for built-in types,

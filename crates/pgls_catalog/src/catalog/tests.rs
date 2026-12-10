@@ -2345,7 +2345,7 @@ mod typing_overlay_tests {
     }
 }
 
-/// A snapshot with codes we don't know, as a `SchemaCache` from a newer Postgres, or edited
+/// A snapshot with codes we don't know, as a snapshot from a newer Postgres, or edited
 /// by hand, may have them.
 fn snapshot_with_unknown_codes() -> Snapshot {
     let type_ = |id: i64, name: &str, typtype: &str| crate::PostgresType {
@@ -2478,11 +2478,30 @@ fn snapshot_json_keeps_its_codes() {
     let read: Snapshot = serde_json::from_str(&json).unwrap();
     assert_eq!(serde_json::to_string(&read).unwrap(), json);
 
-    // Codes of a newer Postgres don't make the whole `SchemaCache` invalid.
+    // Codes of a newer Postgres don't make the whole snapshot invalid.
     let json = json
         .replacen(r#""kind":"Function""#, r#""kind":"Routine""#, 1)
         .replacen(r#""mode":"in""#, r#""mode":"sideways""#, 1);
     let read: Snapshot = serde_json::from_str(&json).unwrap();
     assert_eq!(read.functions[0].kind, crate::ProcKind::Unknown);
     assert_eq!(read.functions[1].args.args[0].mode(), None);
+}
+
+/// A JSON snapshot without the typing metadata, as versions before 0.27 exported it, doesn't
+/// load: the error says how to export it again.
+#[test]
+fn snapshot_json_needs_the_typing_metadata() {
+    let json = serde_json::to_string(&snapshot_with_unknown_codes()).unwrap();
+    assert!(Snapshot::from_json(&json).is_ok());
+
+    let error = Snapshot::from_json(r#"{"schemas": []}"#).unwrap_err();
+    assert!(
+        error.contains("postgres-language-server schema-export"),
+        "{error}"
+    );
+    assert!(
+        Snapshot::from_json("not json")
+            .unwrap_err()
+            .starts_with("Invalid schema JSON")
+    );
 }

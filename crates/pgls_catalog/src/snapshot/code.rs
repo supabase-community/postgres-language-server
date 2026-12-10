@@ -33,7 +33,7 @@ pub trait CatalogCode: Copy + PartialEq + 'static {
 /// Postgres, or when a legacy snapshot leaves it out. Readers treat that as unknown, never as
 /// missing.
 ///
-/// In JSON it is the code as a string, `""` when there is none, so a `SchemaCache` stays the
+/// In JSON it is the code as a string, `""` when there is none, so a snapshot stays the
 /// same.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Code<T>(Option<T>);

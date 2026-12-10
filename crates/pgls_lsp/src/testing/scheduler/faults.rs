@@ -11,7 +11,7 @@
 //! invalidates the catalogs, sets and clears the catalog from JSON, and lets time pass across the
 //! backoffs and idle deadlines. While the shell waits for a database, the walk does up to
 //! [`INTERLEAVED_MAX`] other choices (see [`SimulatedDatabase::set_hook`]): a run, a request or
-//! the session's steps in the middle of a catalog load, a check or a statement.
+//! the session's steps in the middle of a catalog load or a statement.
 //!
 //! Checked after every step: the scheduler's checks of the session (I1, I2, I9, I10, a document
 //! has the same generation in the session and the workspace, and I9 on the live workspace for a
@@ -53,8 +53,8 @@ use pgls_workspace::workspace::server::simulated::{
 };
 use pgls_workspace::workspace::server::{BackoffDurations, Clock, WorkspaceServer};
 use pgls_workspace::workspace::{
-    GetFileContentParams, InvalidateSchemaCacheParams, NestedSettingsParams, ProjectKey,
-    RegisterProjectFolderParams, SchemaCacheScope, StatementId, UnregisterProjectFolderParams,
+    GetFileContentParams, InvalidateSnapshotParams, NestedSettingsParams, ProjectKey,
+    RegisterProjectFolderParams, SnapshotScope, StatementId, UnregisterProjectFolderParams,
     UpdateNestedSettingsParams, UpdateSettingsParams,
 };
 use tower_lsp_server::ls_types::Uri;
@@ -77,8 +77,7 @@ const EXECUTIONS: [(usize, &str, usize); 2] = [
     (1, "drop table t;", 0),
 ];
 
-/// Statements whose checks against the database find something: typecheck errors, which the
-/// table makes.
+/// Statements whose diagnostics depend on the table: typecheck errors once it exists.
 const DATABASE_STATEMENTS: &[&str] = &[
     "insert into t values ('x', 'y');\n",
     "select id from t group by name;\n",
@@ -162,7 +161,6 @@ impl Settings {
         });
         configuration.typecheck = Some(PartialTypecheckConfiguration {
             enabled: Some(self.checks),
-            ..Default::default()
         });
         configuration
     }
@@ -239,7 +237,7 @@ pub(super) enum Act {
         doc: usize,
         execution: usize,
     },
-    Invalidate(SchemaCacheScope),
+    Invalidate(SnapshotScope),
     /// Sets or clears the catalog from JSON.
     SchemaJson(bool),
 }
@@ -315,8 +313,8 @@ impl Picker {
                 execution: self.pick(EXECUTIONS.len()),
             },
             _ => match self.pick(3) {
-                0 => Act::Invalidate(SchemaCacheScope::Connections),
-                1 => Act::Invalidate(SchemaCacheScope::All),
+                0 => Act::Invalidate(SnapshotScope::Connections),
+                1 => Act::Invalidate(SnapshotScope::All),
                 _ => Act::SchemaJson(self.pick(2) == 0),
             },
         }
@@ -353,7 +351,7 @@ impl Faults {
         }))
     }
 
-    /// The statements of the documents, whose checks are recorded.
+    /// The statements of the documents.
     fn statements() -> Vec<&'static str> {
         STATEMENTS
             .iter()
@@ -380,8 +378,8 @@ impl Faults {
             if self.scratch.schema(database) != schema {
                 self.scratch.set_schema(database, schema);
                 scratch
-                    .invalidate_schema_cache(InvalidateSchemaCacheParams {
-                        scope: SchemaCacheScope::Connections,
+                    .invalidate_snapshot(InvalidateSnapshotParams {
+                        scope: SnapshotScope::Connections,
                     })
                     .unwrap();
             }
@@ -559,8 +557,10 @@ impl Workspaces {
     fn schema_json(&mut self, set: bool) {
         for workspace in self.both() {
             if set {
-                // An empty catalog: every field has a default.
-                workspace.set_schema_json("{}").unwrap();
+                // An empty catalog: every other field has a default.
+                workspace
+                    .set_schema_json(r#"{"typing_metadata": true}"#)
+                    .unwrap();
             } else {
                 workspace.clear_schema();
             }
@@ -627,7 +627,6 @@ impl Workspaces {
             slot: 0,
             run: 0,
             uri,
-            checks: pgls_workspace::features::diagnostics::DatabaseChecks::Run,
         };
         let (found, _) = analyse.execute(&**live, project_key);
         let found = found.unwrap_or_default();
@@ -776,7 +775,7 @@ impl World {
             }
             Act::Invalidate(scope) => {
                 let (live, _) = workspaces.live.as_ref().unwrap();
-                live.invalidate_schema_cache(InvalidateSchemaCacheParams { scope })
+                live.invalidate_snapshot(InvalidateSnapshotParams { scope })
                     .unwrap();
                 self.send(Message::Refresh);
             }
@@ -1085,8 +1084,7 @@ mod tests {
             .iter()
             .map(|(from, statement, to)| (*from, statement.to_string(), *to))
             .collect();
-        let recording =
-            Recording::record(&test_db, &SCHEMAS, &Faults::statements(), executions).await;
+        let recording = Recording::record(&test_db, &SCHEMAS, executions).await;
         let json = serde_json::to_string(&recording).expect("serialize the recording");
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),

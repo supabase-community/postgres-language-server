@@ -2020,6 +2020,7 @@ dependencies = [
  "insta",
  "libc",
  "mimalloc",
+ "oxc_resolver",
  "path-absolutize",
  "pgls_analyse",
  "pgls_catalog",
@@ -2037,6 +2038,7 @@ dependencies = [
  "pgls_query",
  "pgls_query_ext",
  "pgls_statement_splitter",
+ "pgls_suppressions",
  "pgls_templating",
  "pgls_test_utils",
  "pgls_text_edit",
@@ -2094,6 +2096,8 @@ version = "0.0.0"
 dependencies = [
  "bpaf",
  "indexmap 2.13.0",
+ "insta",
+ "json-strip-comments 3.1.0",
  "oxc_resolver",
  "pgls_analyse",
  "pgls_analyser",
@@ -2106,6 +2110,7 @@ dependencies = [
  "pgls_migrations",
  "pgls_pretty_print",
  "pgls_templating",
+ "pgls_text_edit",
  "pgls_text_size",
  "rustc-hash",
  "schemars",
@@ -2513,7 +2518,9 @@ dependencies = [
  "pgls_analyse",
  "pgls_analyser",
  "pgls_diagnostics",
+ "pgls_lexer",
  "pgls_line_index",
+ "pgls_text_edit",
  "pgls_text_size",
 ]
 
@@ -2608,25 +2615,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pgls_typecheck"
-version = "0.0.0"
-dependencies = [
- "insta",
- "itertools 0.14.0",
- "pgls_console",
- "pgls_diagnostics",
- "pgls_line_index",
- "pgls_query",
- "pgls_test_utils",
- "pgls_text_size",
- "pgls_tokenizer",
- "pgls_treesitter_grammar",
- "sqlx",
- "tokio",
- "tree-sitter",
-]
-
-[[package]]
 name = "pgls_walk"
 version = "0.0.0"
 dependencies = [
@@ -2700,7 +2688,6 @@ dependencies = [
  "pgls_text_size",
  "pgls_tokenizer",
  "pgls_treesitter_grammar",
- "pgls_typecheck",
  "pgls_walk",
  "pgls_workspace",
  "pgls_workspace_macros",

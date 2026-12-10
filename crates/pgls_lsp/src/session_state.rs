@@ -27,7 +27,7 @@ use pgls_line_index::{LineIndex, PositionEncoding};
 use pgls_workspace::Workspace;
 use pgls_workspace::WorkspaceError;
 use pgls_workspace::features::diagnostics::{
-    CheckDatabaseConnectionResult, DatabaseChecks, PullFileDiagnosticsParams,
+    CheckDatabaseConnectionResult, PullFileDiagnosticsParams,
 };
 use pgls_workspace::workspace::{ChangeFileParams, CloseFileParams, OpenFileParams, ProjectKey};
 use rustc_hash::FxHashMap;
@@ -88,9 +88,8 @@ struct Slot {
     doc: Document,
     /// The current run of the document. A run that another replaced publishes nothing.
     run: Option<Run>,
-    /// The checks of the debounced run that an edit or a save asked for, and when it starts, see
-    /// [`Event::Timer`].
-    wanted: Option<(DatabaseChecks, Duration)>,
+    /// When the debounced run that an edit asked for starts, see [`Event::Timer`].
+    wanted: Option<Duration>,
     /// The version and diagnostics the client gets next for the document, no version and none
     /// for the clear of a close. It is in the outbox exactly when it is `Some`.
     pending: Option<(Option<i32>, Vec<lsp::Diagnostic>)>,
@@ -132,9 +131,6 @@ pub(crate) enum Event {
         uri: Uri,
         version: i32,
         text: String,
-    },
-    DidSave {
-        uri: Uri,
     },
     DidClose {
         uri: Uri,
@@ -270,7 +266,6 @@ pub(crate) struct Analyse {
     pub(crate) slot: u32,
     pub(crate) run: u64,
     pub(crate) uri: Uri,
-    pub(crate) checks: DatabaseChecks,
 }
 
 impl Analyse {
@@ -290,7 +285,6 @@ impl Analyse {
             categories: RuleCategoriesBuilder::default().all().build(),
             only: Vec::new(),
             skip: Vec::new(),
-            database_checks: self.checks,
         };
         let result = match workspace.pull_file_diagnostics(params) {
             Ok(result) => result,
@@ -365,7 +359,7 @@ impl SessionState {
                 s.wanted = None;
                 // A clear that an earlier close left waiting stays: the run below replaces it,
                 // or, if the run fails, it clears the diagnostics of the closed document.
-                self.start(slot, DatabaseChecks::Run, effects);
+                self.start(slot, effects);
             }
             Event::DidChange { uri, version, text } => {
                 let Some(slot) = self.open_slot(&uri) else {
@@ -389,22 +383,8 @@ impl SessionState {
                 };
                 s.doc = doc;
                 // The run of the old text stays current until the debounce fires, and its
-                // diagnostics are dropped. A save waiting for its checks against the database
-                // keeps them.
-                let checks = match s.wanted {
-                    Some((DatabaseChecks::Run, _)) => DatabaseChecks::Run,
-                    _ => DatabaseChecks::Reuse,
-                };
-                s.wanted = Some((checks, at));
-            }
-            Event::DidSave { uri } => {
-                let Some(slot) = self.open_slot(&uri) else {
-                    return;
-                };
-                let at = now + self.debounce.database_checks;
-                if let Some(s) = self.slots.get_mut(slot as usize) {
-                    s.wanted = Some((DatabaseChecks::Run, at));
-                }
+                // diagnostics are dropped.
+                s.wanted = Some(at);
             }
             Event::DidClose { uri } => {
                 let Some(slot) = self.open_slot(&uri) else {
@@ -437,9 +417,9 @@ impl SessionState {
                     let due = self
                         .slots
                         .get_mut(slot)
-                        .and_then(|s| s.wanted.take_if(|(_, at)| *at <= now));
-                    if let Some((checks, _)) = due {
-                        self.start(slot as u32, checks, effects);
+                        .and_then(|s| s.wanted.take_if(|at| *at <= now));
+                    if due.is_some() {
+                        self.start(slot as u32, effects);
                     }
                 }
             }
@@ -496,8 +476,8 @@ impl SessionState {
                     .collect();
                 let version = Some(s.doc.version);
                 self.publish(slot, (version, diagnostics), effects);
-                // A run skips the checks against a database it can't reach, and only an edit, a
-                // save or a refresh would run them again. The probe after it refreshes once it
+                // A run lacks what needs the catalog of a database it can't reach, and only an
+                // edit or a refresh would run it again. The probe after it refreshes once it
                 // finds the database, also if the backoff that kept the run from it has ended
                 // when the probe runs.
                 if let Some(s) = self.slots.get_mut(slot as usize) {
@@ -543,7 +523,7 @@ impl SessionState {
                 s.retry = None;
                 s.retries = 0;
                 if std::mem::take(&mut s.checked_without_database) {
-                    self.start(slot, DatabaseChecks::Run, effects);
+                    self.start(slot, effects);
                     effects.push(Effect::RefreshEditorFeatures);
                 }
                 // The session doesn't know which database a document has. The other documents
@@ -578,7 +558,7 @@ impl SessionState {
     pub(crate) fn next_deadline(&self) -> Option<Duration> {
         self.slots
             .iter()
-            .flat_map(|s| s.wanted.map(|(_, at)| at).into_iter().chain(s.retry))
+            .flat_map(|s| s.wanted.into_iter().chain(s.retry))
             .min()
     }
 
@@ -662,14 +642,14 @@ impl SessionState {
     fn refresh(&mut self, effects: &mut Vec<Effect>) {
         for slot in 0..self.slots.len() {
             if self.slots.get(slot).is_some_and(|s| s.open) {
-                self.start(slot as u32, DatabaseChecks::Run, effects);
+                self.start(slot as u32, effects);
             }
         }
         effects.push(Effect::RefreshEditorFeatures);
     }
 
     /// Starts a run of the document in `slot`, which replaces its current run.
-    fn start(&mut self, slot: u32, checks: DatabaseChecks, effects: &mut Vec<Effect>) {
+    fn start(&mut self, slot: u32, effects: &mut Vec<Effect>) {
         let Some(s) = self.slots.get_mut(slot as usize) else {
             return;
         };
@@ -683,7 +663,6 @@ impl SessionState {
             slot,
             run: id,
             uri: s.uri.clone(),
-            checks,
         }));
     }
 
@@ -785,9 +764,7 @@ impl SessionState {
                     (rank(runs, run.id), generation)
                 })
                 .hash(state);
-            s.wanted
-                .map(|(checks, at)| (checks == DatabaseChecks::Run, at.saturating_sub(now)))
-                .hash(state);
+            s.wanted.map(|at| at.saturating_sub(now)).hash(state);
             let retry = s.retry.map(|at| at.saturating_sub(now));
             (retry, s.retries, s.checked_without_database).hash(state);
             if let Some((version, diagnostics)) = &s.pending {
@@ -1115,27 +1092,6 @@ mod tests {
             without_database,
         };
         assert!(step(&mut state, analysed).is_empty());
-    }
-
-    /// A change while the checks against the database of a save wait keeps them.
-    #[test]
-    fn a_change_keeps_the_checks_of_a_save() {
-        let mut state = state();
-        open(&mut state, 0);
-        step(&mut state, Event::DidSave { uri: uri() });
-        change(&mut state, 1);
-        assert_eq!(
-            state.next_deadline(),
-            Some(DebounceDurations::default().diagnostics)
-        );
-        assert!(matches!(
-            timer(&mut state).as_slice(),
-            [Effect::Analyse(Analyse {
-                checks: DatabaseChecks::Run,
-                ..
-            })]
-        ));
-        assert_eq!(state.next_deadline(), None);
     }
 
     /// #1371: a document checked while the database was down is checked again once a probe finds

@@ -563,7 +563,6 @@ impl World {
         match event {
             Event::DidOpen { uri, version, .. } => format!("open {} at {version}", doc(uri)),
             Event::DidChange { uri, version, .. } => format!("change {} to {version}", doc(uri)),
-            Event::DidSave { uri } => format!("save {}", doc(uri)),
             Event::DidClose { uri } => format!("close {}", doc(uri)),
             Event::Timer => "timer".to_string(),
             Event::Refresh => "refresh".to_string(),
@@ -834,7 +833,8 @@ impl World {
 
     /// #1371: whenever the server has nothing left to do and the last probe found the database,
     /// no open document shows a request without it, nor, with `runs`, a run without it. With
-    /// [`faults`], whose settles run every document again, only the requests are checked.
+    /// [`faults`], whose settles compare every open document with a fresh workspace's (I5), only
+    /// the requests are checked.
     fn check_checked_again(&self, runs: bool) {
         if !self.probed || self.backoff {
             return;
@@ -874,7 +874,8 @@ impl World {
                 version,
                 text: text.to_string(),
             },
-            Message::Save { doc } => Event::DidSave { uri: uri(doc) },
+            // The session ignores saves: the edits sent the text.
+            Message::Save { .. } => return,
             Message::Close { doc } => {
                 self.answered_without[doc] = false;
                 Event::DidClose { uri: uri(doc) }

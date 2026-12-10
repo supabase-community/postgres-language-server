@@ -15,7 +15,7 @@ The client can submit a delta of input data (typically, a change to a single fil
 There are two main entry points, both thin frontends over the shared `pgls_workspace` API:
 
 - `crates/pgls_lsp` — the language server. It spawns the server and listens for incoming LSP messages.
-- `crates/pgls_cli` — the command-line interface, exposing commands like `check`. The published binary is `postgres-language-server` (legacy name `postgrestools`).
+- `crates/pgls_cli` — the command-line interface, exposing commands like `check`. The published binary is `postgres-language-server`.
 
 ### Code Map
 
@@ -101,10 +101,6 @@ Runs Splinter rules against a live database connection to surface schema/securit
 
 SQL files that a host fills in before Postgres sees them: Go's `fmt.Sprintf` and Rust's `format!` templates, and goose's `ENVSUB`. The analysis reads `Preprocessed`, the text with each substitution replaced by a placeholder of the same length.
 
-##### `crates/pgls_typecheck`
-
-The fallback type check against the database (via `EXPLAIN`), for statements that only reference objects that exist unchanged in the database. The static checks are the `typecheck` rules, built on `pgls_catalog` and `pgls_resolve`.
-
 ##### `crates/pgls_suppressions`
 
 Handles `-- pgls-ignore` style rule suppression comments.
@@ -138,6 +134,6 @@ Inlay hints and semantic tokens of a single statement, built from the references
 
 Editor integrations and distribution live under `packages/`:
 
-- `@postgres-language-server/backend-jsonrpc` — JSON-RPC bridge to the workspace (legacy: `@postgrestools/backend-jsonrpc`).
-- `@postgres-language-server/cli` — the npm package of the CLI (legacy: `@postgrestools/postgrestools`).
+- `@postgres-language-server/backend-jsonrpc` — JSON-RPC bridge to the workspace.
+- `@postgres-language-server/cli` — the npm package of the CLI.
 - `@postgres-language-server/wasm` — the WASM build for browsers and editors.
