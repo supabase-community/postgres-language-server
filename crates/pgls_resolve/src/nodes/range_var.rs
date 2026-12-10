@@ -62,7 +62,6 @@ pub(super) fn resolve_range_var(r: &mut Resolver, n: &RangeVar) -> Item {
     let mut item = resolve_target_relation(r, n);
     // A transition table hides the relation of the same name, with other columns.
     if is_unqualified && item.columns.is_some() && r.may_be_transition_table(None) {
-        r.depends_on_file();
         item.columns = None;
         item.types_known = false;
         item.source = None;
