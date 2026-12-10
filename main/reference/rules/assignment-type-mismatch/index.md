@@ -11,7 +11,7 @@ An expression assigned to a column or a PL/pgSQL variable cannot be coerced to i
 
 Postgres raises `42804 datatype_mismatch` for these statements.
 
-In a PL/pgSQL function or `DO` block, a value that has no assignment cast to the type of the variable it is assigned to is converted through its text: the output of its type, then the input of the variable's type ([`transformPLAssignStmt`](<https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L2783>), [`get_cast_hashentry`](<https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L7942>)). The rule reports the conversions whose text the input certainly rejects, which fail with `22P02 invalid_text_representation` when they run, for every value but `NULL`, like a `boolean`, a date or a `uuid` assigned to an `int`, a row or an array to a number or a `boolean`, and a number or a date to a row or an array. It checks assignments (`x := value`), the defaults of variables, and the variables of `INTO` and of a `FOR` loop over a query.
+In a PL/pgSQL function or `DO` block, a value that has no assignment cast to the type of the variable it is assigned to is converted through its text: the output of its type, then the input of the variable's type ([`transformPLAssignStmt`](<https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L2783>), [`get_cast_hashentry`](<https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L7942>)). The rule reports the conversions whose text the input certainly rejects, which fail with `22P02 invalid_text_representation` when they run, for every value but `NULL`, like a `boolean`, a date or a `uuid` assigned to an `int`, a row or an array to a number or a `boolean`, and a number or a date to a row or an array. It checks assignments (`x := value`), the defaults of variables, the variables of `INTO` and of a `FOR` loop over a query, and the values that `RETURN` and `RETURN NEXT` return as a scalar result.
 
 ## Examples
 
@@ -60,7 +60,7 @@ code-block.sql:5:3 lint/assignmentTypeMismatch ━━━━━━━━━━━
 
   i There is no assignment cast from boolean to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
 
-  i Convert the value explicitly, or change the type of the variable.
+  i Convert the value explicitly, or change the type of the variable or of the result.
 ```
 
 ### Valid

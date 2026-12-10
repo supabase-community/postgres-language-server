@@ -150,6 +150,7 @@ One binary, `postgres-language-server`, runs both the CLI and the language serve
 - [noUnusedVariables](<https://pg-language-server.com/main/reference/rules/no-unused-variables/index.md>)
 - [noWriteInStableFunction](<https://pg-language-server.com/main/reference/rules/no-write-in-stable-function/index.md>)
 - [operatorTypeMismatch](<https://pg-language-server.com/main/reference/rules/operator-type-mismatch/index.md>)
+- [plpgsqlReturnTypeMismatch](<https://pg-language-server.com/main/reference/rules/plpgsql-return-type-mismatch/index.md>)
 - [preferAssignment](<https://pg-language-server.com/main/reference/rules/prefer-assignment/index.md>)
 - [preferBigInt](<https://pg-language-server.com/main/reference/rules/prefer-big-int/index.md>)
 - [preferIdentity](<https://pg-language-server.com/main/reference/rules/prefer-identity/index.md>)

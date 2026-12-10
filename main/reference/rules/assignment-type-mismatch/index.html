@@ -1375,8 +1375,9 @@ then the input of the variable's type (<a href="https://github.com/postgres/post
 rejects, which fail with <code>22P02 invalid_text_representation</code> when they run, for every
 value but <code>NULL</code>, like a <code>boolean</code>, a date or a <code>uuid</code> assigned to an <code>int</code>, a row or an
 array to a number or a <code>boolean</code>, and a number or a date to a row or an array. It checks
-assignments (<code>x := value</code>), the defaults of variables, and the variables of <code>INTO</code> and of
-a <code>FOR</code> loop over a query.</p>
+assignments (<code>x := value</code>), the defaults of variables, the variables of <code>INTO</code> and of a
+<code>FOR</code> loop over a query, and the values that <code>RETURN</code> and <code>RETURN NEXT</code> return as a scalar
+result.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">create</span><span class="w"> </span><span class="k">table</span><span class="w"> </span><span class="n">typecheck_assignment</span><span class="w"> </span><span class="p">(</span><span class="n">qty</span><span class="w"> </span><span class="nb">integer</span><span class="p">);</span>
@@ -1415,7 +1416,7 @@ a <code>FOR</code> loop over a query.</p>
 
 <span class="w">  </span>i<span class="w"> </span>There<span class="w"> </span>is<span class="w"> </span>no<span class="w"> </span>assignment<span class="w"> </span>cast<span class="w"> </span>from<span class="w"> </span>boolean<span class="w"> </span>to<span class="w"> </span>integer,<span class="w"> </span>so<span class="w"> </span>PL/pgSQL<span class="w"> </span>converts<span class="w"> </span>the<span class="w"> </span>value<span class="w"> </span>through<span class="w"> </span>its<span class="w"> </span>text,<span class="w"> </span>which<span class="w"> </span>integer<span class="w"> </span>doesn<span class="err">'</span>t<span class="w"> </span>accept.<span class="w"> </span>It<span class="w"> </span>fails<span class="w"> </span>when<span class="w"> </span>it<span class="w"> </span>runs.
 
-<span class="w">  </span>i<span class="w"> </span>Convert<span class="w"> </span>the<span class="w"> </span>value<span class="w"> </span>explicitly,<span class="w"> </span>or<span class="w"> </span>change<span class="w"> </span>the<span class="w"> </span><span class="nb">type</span><span class="w"> </span>of<span class="w"> </span>the<span class="w"> </span>variable.
+<span class="w">  </span>i<span class="w"> </span>Convert<span class="w"> </span>the<span class="w"> </span>value<span class="w"> </span>explicitly,<span class="w"> </span>or<span class="w"> </span>change<span class="w"> </span>the<span class="w"> </span><span class="nb">type</span><span class="w"> </span>of<span class="w"> </span>the<span class="w"> </span>variable<span class="w"> </span>or<span class="w"> </span>of<span class="w"> </span>the<span class="w"> </span>result.
 </code></pre></div>
 <h3 id="valid">Valid<a class="headerlink" href="#valid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">create</span><span class="w"> </span><span class="k">table</span><span class="w"> </span><span class="n">typecheck_assignment</span><span class="w"> </span><span class="p">(</span><span class="n">qty</span><span class="w"> </span><span class="nb">integer</span><span class="p">);</span>

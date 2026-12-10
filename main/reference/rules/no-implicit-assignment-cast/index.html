@@ -1371,13 +1371,15 @@
 or through text when there is no assignment cast (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L2783"><code>transformPLAssignStmt</code></a>,
 <a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L7942"><code>get_cast_hashentry</code></a>). The conversion runs on every assignment, in a loop on every
 iteration, where a variable of the value's type, or a value of the variable's type, needs
-none. The rule checks assignments (<code>x := value</code>), the defaults of variables, and the
-variables of <code>INTO</code> and of a <code>FOR</code> loop over a query.</p>
+none. The rule checks assignments (<code>x := value</code>), the defaults of variables, the
+variables of <code>INTO</code> and of a <code>FOR</code> loop over a query, and the values that <code>RETURN</code> and
+<code>RETURN NEXT</code> return as a scalar result.</p>
 <p>Values whose type is binary coercible to the variable's, like <code>varchar</code> to <code>text</code>, need
-no conversion, and the cast of a constant, like <code>x numeric := 1</code>, is computed once. Neither
-is reported. A conversion through text that certainly fails is reported by
-<code>assignmentTypeMismatch</code>. The rule needs the types of a database, so it reports nothing
-without a connection.</p>
+no conversion, and the cast of a constant assigned to a variable, like <code>x numeric := 1</code>,
+is computed once. Neither is reported. The value of a <code>RETURN</code> or <code>RETURN NEXT</code> is cast to
+the result type each time, a constant too. A conversion through text that certainly fails
+is reported by <code>assignmentTypeMismatch</code>. The rule needs the types of a database, so it
+reports nothing without a connection.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
 <p><code>count(*)</code> returns a <code>bigint</code>, which is cast to <code>int</code> each time:</p>

@@ -460,6 +460,9 @@
         <loc>https://pg-language-server.com/main/reference/rules/operator-type-mismatch/</loc>
       </url>
       <url>
+        <loc>https://pg-language-server.com/main/reference/rules/plpgsql-return-type-mismatch/</loc>
+      </url>
+      <url>
         <loc>https://pg-language-server.com/main/reference/rules/prefer-assignment/</loc>
       </url>
       <url>
