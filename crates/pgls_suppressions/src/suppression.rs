@@ -62,13 +62,6 @@ impl RuleSpecifier {
         Self::try_from(diagnostic.category()?.name()).ok()
     }
 
-    /// Whether the specifier is `plpgsql_check`, the category of the removed plpgsql_check
-    /// integration. Its suppressions stay valid for one release and suppress nothing, see
-    /// [`Suppression::to_legacy_diagnostic`]. Remove with the `plpgsql_check` category.
-    pub(crate) fn is_plpgsql_check(&self) -> bool {
-        matches!(self, RuleSpecifier::Category(category) if category == "plpgsql_check")
-    }
-
     fn is_lint_group(group: &str) -> bool {
         let mut lookup = GroupLookup {
             name: group,
@@ -265,6 +258,21 @@ impl Suppression {
             }
         };
 
+        // The category of the plpgsql_check integration, which 1.0 removed.
+        if specifier_str == "plpgsql_check" {
+            return Err(SuppressionDiagnostic {
+                span,
+                message: MessageAndDescription::from(
+                    "`plpgsql_check` was removed in 1.0: the plpgsql_check integration no longer \
+                     runs, and the rules that port its checks report under their own names. \
+                     Suppress the rule that reports the finding instead, like \
+                     `-- pgls-ignore noUnusedVariables`."
+                        .to_string(),
+                ),
+                severity: Severity::Error,
+            });
+        }
+
         if let Some(replacement) = pgls_analyser::replacement_of_removed_id(specifier_str) {
             return Err(SuppressionDiagnostic::removed(
                 span,
@@ -284,22 +292,6 @@ impl Suppression {
             kind,
             suppression_range: span,
             explanation: explanation.map(|e| e.to_string()),
-        })
-    }
-
-    /// A deprecation warning if the suppression names `plpgsql_check`.
-    pub(crate) fn to_legacy_diagnostic(&self) -> Option<SuppressionDiagnostic> {
-        if !self.rule_specifier.is_plpgsql_check() {
-            return None;
-        }
-        Some(SuppressionDiagnostic {
-            span: self.suppression_range,
-            message: MessageAndDescription::from(
-                "`plpgsql_check` is deprecated and suppresses nothing: plpgsql_check no longer runs. \
-                 Suppress the lint rule that reports the finding instead."
-                    .to_string(),
-            ),
-            severity: Severity::Warning,
         })
     }
 

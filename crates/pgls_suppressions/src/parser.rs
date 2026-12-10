@@ -123,10 +123,7 @@ impl<'a> SuppressionsParser<'a> {
             };
 
             match Suppression::from_line(line, &offset) {
-                Ok(suppr) => {
-                    self.diagnostics.extend(suppr.to_legacy_diagnostic());
-                    self.file_suppressions.push(suppr);
-                }
+                Ok(suppr) => self.file_suppressions.push(suppr),
                 Err(diag) => self.diagnostics.push(diag),
             }
         }
@@ -145,12 +142,12 @@ impl<'a> SuppressionsParser<'a> {
                     continue;
                 }
             };
-            self.diagnostics.extend(suppr.to_legacy_diagnostic());
 
             match suppr.kind {
                 SuppressionKind::File => {
                     self.diagnostics.push(SuppressionDiagnostic {
                         span: suppr.suppression_range,
+                        severity: Severity::Warning,
                         message: MessageAndDescription::from(
                             "File suppressions should be at the top of the file.".to_string(),
                         ),
@@ -192,6 +189,7 @@ impl<'a> SuppressionsParser<'a> {
                     } else {
                         self.diagnostics.push(SuppressionDiagnostic {
                             span: suppr.suppression_range,
+                            severity: Severity::Warning,
                             message: MessageAndDescription::from(
                                 "This end suppression does not have a matching start.".to_string(),
                             ),
@@ -211,6 +209,7 @@ impl<'a> SuppressionsParser<'a> {
         for suppr in start_suppressions {
             self.diagnostics.push(SuppressionDiagnostic {
                 span: suppr.suppression_range,
+                severity: Severity::Warning,
                 message: MessageAndDescription::from(
                     "This start suppression does not have a matching end.".to_string(),
                 ),

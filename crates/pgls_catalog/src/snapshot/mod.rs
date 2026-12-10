@@ -59,7 +59,8 @@ pub struct Snapshot {
     pub casts: Vec<PostgresCast>,
     #[serde(default)]
     pub operators: Vec<PostgresOperator>,
-    /// Whether typing metadata was collected (false for legacy JSON snapshots).
+    /// Whether typing metadata was collected. A snapshot of a database has it. Schema JSON
+    /// without it, exported by a version before 0.27, doesn't load.
     #[serde(default)]
     pub typing_metadata: bool,
 }
@@ -125,6 +126,24 @@ impl Snapshot {
             operators,
             typing_metadata: true,
         })
+    }
+
+    /// Reads a snapshot that `postgres-language-server schema-export` wrote. A snapshot without
+    /// the typing metadata, which versions before 0.27 exported, is an error: lookups in it would
+    /// be unknown rather than missing.
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let snapshot: Self =
+            serde_json::from_str(json).map_err(|e| format!("Invalid schema JSON: {e}"))?;
+        if !snapshot.typing_metadata {
+            return Err(
+                "The schema JSON has no type metadata: it was exported by a version \
+                before 0.27, which 1.0 no longer loads. Re-export it with \
+                `postgres-language-server schema-export --connection-string <url> --output \
+                schema.json`."
+                    .into(),
+            );
+        }
+        Ok(snapshot)
     }
 
     // The `find_*` lookups take names, not identifiers as written: convert SQL text with

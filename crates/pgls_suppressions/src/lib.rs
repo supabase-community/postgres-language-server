@@ -141,12 +141,10 @@ impl Suppressions {
             self.mark_line_suppressions_used(&mut used, diagnostic);
         }
 
-        // A `plpgsql_check` suppression suppresses nothing, and has its deprecation warning
-        // instead.
         self.line_suppressions
             .iter()
             .zip(used)
-            .filter(|(line, used)| !used && !line.suppression.rule_specifier.is_plpgsql_check())
+            .filter(|(_, used)| !used)
             .map(|(line, _)| SuppressionDiagnostic {
                 span: line.suppression.suppression_range,
                 message: MessageAndDescription::from("This suppression has no effect.".to_string()),
@@ -523,30 +521,22 @@ mod tests {
         );
     }
 
-    /// `-- pgls-ignore plpgsql_check` stays a valid suppression for one release: it is reported
-    /// as deprecated, not as invalid or unused, and suppresses nothing.
+    /// `-- pgls-ignore plpgsql_check` was removed in 1.0: it is an error at the comment, and
+    /// suppresses nothing.
     #[test]
-    fn plpgsql_check_suppressions_are_deprecated() {
+    fn plpgsql_check_suppressions_are_errors() {
         let doc = "-- pgls-ignore plpgsql_check\nselect 1;";
         let suppressions = super::Suppressions::from(doc);
 
-        let messages: Vec<String> = suppressions
-            .diagnostics
-            .iter()
-            .map(|diagnostic| diagnostic.message.to_string())
-            .collect();
-        assert_eq!(
-            messages,
-            [
-                "`plpgsql_check` is deprecated and suppresses nothing: plpgsql_check no longer \
-                 runs. Suppress the lint rule that reports the finding instead."
-            ]
-        );
-        let diagnostics: Vec<TestDiagnostic> = vec![];
+        assert_eq!(suppressions.diagnostics.len(), 1);
+        let diagnostic = &suppressions.diagnostics[0];
+        assert_eq!(diagnostic.span, TextRange::new(0.into(), 28.into()));
+        assert_eq!(diagnostic.severity, Severity::Error);
         assert!(
-            suppressions
-                .get_unused_suppressions_as_errors(&diagnostics)
-                .is_empty()
+            diagnostic
+                .message
+                .to_string()
+                .starts_with("`plpgsql_check` was removed in 1.0")
         );
         assert!(!suppressions.is_suppressed(&TestDiagnostic {
             span: TextRange::new(29.into(), 38.into()),

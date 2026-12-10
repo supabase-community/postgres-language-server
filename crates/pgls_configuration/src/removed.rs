@@ -2,6 +2,8 @@
 //! line that still uses one fails with an error that names its replacement, instead of the
 //! unknown field error of serde or the unknown flag error of bpaf.
 
+use std::ffi::OsStr;
+
 /// A setting of the configuration file that was removed or renamed.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RemovedSetting {
@@ -12,11 +14,26 @@ pub struct RemovedSetting {
 }
 
 impl RemovedSetting {
-    pub const ALL: &[Self] = &[Self {
-        path: &["linter", "rules", "safety"],
-        replacement: "Configure the rules directly in `linter.rules`, and groups in \
-            `linter.groups`.",
-    }];
+    pub const ALL: &[Self] = &[
+        Self {
+            path: &["linter", "rules", "safety"],
+            replacement: "Configure the rules directly in `linter.rules`, and groups in \
+                `linter.groups`.",
+        },
+        Self {
+            path: &["plpgsqlCheck"],
+            replacement: "PL/pgSQL bodies are checked by the linter's rules (see \
+                docs/features/plpgsql.md). Remove it, and to keep plpgsql_check's other default \
+                warnings, turn on `noShadowedParameters`, `noShadowedVariables`, \
+                `noReservedKeywordNames`, `noQueryInExpression`, `noAutomaticVariableAssignment`, \
+                `noUnusedFormatArguments`, `noUnusedExecuteParameters`, `noUnreadParameters` and \
+                `volatilityMismatch`.",
+        },
+        Self {
+            path: &["migrations", "sectionMarkers"],
+            replacement: "Use `migrations.tool` instead.",
+        },
+    ];
 
     /// The removed setting that `error` is about, if it is serde's unknown field error for one
     /// that `configuration` sets. `error` is the error of deserializing `configuration`.
@@ -54,9 +71,51 @@ impl RemovedSetting {
     }
 }
 
+/// A command line flag that was removed or renamed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RemovedFlag {
+    pub flag: &'static str,
+    /// The flag that replaces it.
+    pub replacement: &'static str,
+}
+
+impl RemovedFlag {
+    pub const ALL: &[Self] = &[Self {
+        flag: "--section-markers",
+        replacement: "--migration-tool",
+    }];
+
+    /// The first removed flag in `args`, the arguments of a command line without the program,
+    /// up to `--`. A flag counts with and without `=` and its value. O(args).
+    pub fn find(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Option<&'static Self> {
+        for arg in args {
+            let Some(arg) = arg.as_ref().to_str() else {
+                continue;
+            };
+            if arg == "--" {
+                break;
+            }
+            let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+            if let Some(flag) = Self::ALL.iter().find(|flag| flag.flag == name) {
+                return Some(flag);
+            }
+        }
+        None
+    }
+
+    /// The error that a command line which uses this flag fails with.
+    pub fn message(&self) -> String {
+        format!(
+            "`{}` was removed in 1.0. Use `{}` instead. `postgres-language-server migrate` can \
+             rewrite it.",
+            self.flag, self.replacement
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::RemovedSetting;
+    use super::{RemovedFlag, RemovedSetting};
     use crate::PartialConfiguration;
 
     fn error(json: &str) -> String {
@@ -73,17 +132,44 @@ mod tests {
              `linter.rules`, and groups in `linter.groups`. `postgres-language-server migrate` \
              can rewrite it."
         );
+        assert_eq!(
+            error(r#"{ "migrations": { "sectionMarkers": "goose" } }"#),
+            "`migrations.sectionMarkers` was removed in 1.0. Use `migrations.tool` instead. \
+             `postgres-language-server migrate` can rewrite it."
+        );
+        assert!(
+            error(r#"{ "plpgsqlCheck": { "enabled": true } }"#)
+                .starts_with("`plpgsqlCheck` was removed in 1.0. PL/pgSQL bodies are checked")
+        );
     }
 
     /// Only the unknown field error of the setting at its path names a replacement.
     #[test]
     fn other_errors_keep_their_message() {
         for json in [
+            r#"{ "sectionMarkers": "goose" }"#,
+            r#"{ "migrations": { "tool": "flyway", "sectionMarkers": "goose" } }"#,
+            r#"{ "linter": { "plpgsqlCheck": true } }"#,
             r#"{ "safety": {} }"#,
             r#"{ "linter": { "safety": {} } }"#,
             r#"{ "linter": { "rules": { "banDropColumn": 1, "safety": {} } } }"#,
         ] {
             assert!(!error(json).contains("removed in 1.0"), "{json}");
         }
+    }
+
+    #[test]
+    fn removed_flags_are_found_before_the_end_of_the_options() {
+        let find = |args: &[&str]| RemovedFlag::find(args).map(|flag| flag.flag);
+        assert_eq!(
+            find(&["check", "--section-markers", "dbmate", "a.sql"]),
+            Some("--section-markers")
+        );
+        assert_eq!(
+            find(&["check", "--section-markers=dbmate"]),
+            Some("--section-markers")
+        );
+        assert_eq!(find(&["check", "--migration-tool", "dbmate"]), None);
+        assert_eq!(find(&["check", "--", "--section-markers"]), None);
     }
 }

@@ -65,7 +65,7 @@ The Supabase CLI runs every file as one migration, so `"supabase"` checks files 
 
 In a dbmate project, `postgres-language-server init` sets both: it detects dbmate by a first migration in `db/migrations`, dbmate's default folder, that starts with `-- migrate:up`. goose has no default folder or configuration file, so `init` doesn't detect it.
 
-`tool` was called `sectionMarkers` before. `sectionMarkers` still works, with a deprecation warning, and `tool` wins if both are set.
+`tool` was called `sectionMarkers` before 1.0. A configuration that still sets `sectionMarkers` fails with an error that names `tool`.
 
 With a migration tool:
 
