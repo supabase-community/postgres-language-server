@@ -5,14 +5,17 @@ use pgls_diagnostics::Category;
 use std::str::FromStr;
 use std::{
     borrow::Cow,
+    collections::HashMap,
     num::NonZeroU64,
     ops::Deref,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tracing::{trace, warn};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use pgls_catalog::Snapshot;
 use pgls_configuration::{
     ConfigurationDiagnostic, LinterConfiguration, PartialConfiguration, TypecheckConfiguration,
     database::PartialDatabaseConfiguration,
@@ -816,11 +819,19 @@ pub struct DatabaseSettings {
     pub invalid_statement_execution_patterns: Vec<String>,
     /// Why `db.connectionString` is invalid. The connection is disabled then.
     pub connection_string_error: Option<String>,
+    /// The catalog of `db.schemaFile`, which requests use when the database can't be. The
+    /// workspace loads it when it applies the settings, see [`SchemaFiles`].
+    pub schema_file: Option<SchemaFile>,
 }
 
 impl DatabaseSettings {
     /// Why statements cannot be executed against this database, or `None` if they can.
     pub fn statement_execution_disabled_reason(&self) -> Option<String> {
+        if !self.enable_connection && self.schema_file.is_some() {
+            return Some(format!(
+                "Executing a statement {SCHEMA_FILE_NEEDS_DATABASE}"
+            ));
+        }
         if self.allow_statement_executions {
             return None;
         }
@@ -878,6 +889,13 @@ impl std::fmt::Debug for DatabaseSettings {
                 &self.invalid_statement_execution_patterns,
             )
             .field("connection_string_error", &self.connection_string_error)
+            .field(
+                "schema_file",
+                &self
+                    .schema_file
+                    .as_ref()
+                    .map(|schema_file| &schema_file.path),
+            )
             .finish()
     }
 }
@@ -898,6 +916,7 @@ impl Default for DatabaseSettings {
             allow_statement_executions: false,
             invalid_statement_execution_patterns: Vec::new(),
             connection_string_error: None,
+            schema_file: None,
         }
     }
 }
@@ -1016,6 +1035,130 @@ impl From<PartialDatabaseConfiguration> for DatabaseSettings {
             allow_statement_executions,
             invalid_statement_execution_patterns,
             connection_string_error,
+            schema_file: None,
+        }
+    }
+}
+
+/// The end of the error of a feature that needs a database when only `db.schemaFile` is set.
+pub const SCHEMA_FILE_NEEDS_DATABASE: &str = "needs a database connection: `db.schemaFile` only \
+     serves the type checks, the lint rules, completions, hover and inlay hints.";
+
+/// How large the file of `db.schemaFile` may be. The export of a database with 20,000 tables of
+/// 10 columns and 20,000 functions has 90 MB and loads in 0.65 s, so a larger file is more likely
+/// the wrong file than a schema, and would take seconds to load on every reload.
+pub const SCHEMA_FILE_BYTES_MAX: u64 = 256 * 1024 * 1024;
+
+/// The catalog of `db.schemaFile`, a file that `postgres-language-server schema-export` wrote.
+#[derive(Clone)]
+pub struct SchemaFile {
+    /// The absolute path of the file.
+    pub path: PathBuf,
+    pub catalog: Arc<Snapshot>,
+}
+
+impl SchemaFile {
+    /// The path of `db.schemaFile` in `configuration`, relative to `directory`, the folder of the
+    /// configuration file.
+    pub fn path_in(
+        configuration: &PartialConfiguration,
+        directory: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let file = configuration
+            .db
+            .as_ref()?
+            .schema_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|file| !file.is_empty())?;
+        Some(normalize_path(&match directory {
+            Some(directory) => directory.join(file),
+            None => PathBuf::from(file),
+        }))
+    }
+
+    /// Reads and parses the schema file at `path`.
+    ///
+    /// Cost: O(size of the file), once per application of the settings that name it, before the
+    /// workspace locks its state: 20 ms for the 4.6 MB export of an empty database, 130 ms for
+    /// 12 MB (2,000 tables of 10 columns and 2,000 functions), 650 ms for 90 MB (20,000 of each),
+    /// in a release build. `check` of a file of 20,000 statements takes 0.5 s without a schema
+    /// file, and 0.9 s, 1.2 s and 1.6 s with these, most of it the type checks that then run.
+    ///
+    /// ## Errors
+    ///
+    /// The file can't be read, is larger than [`SCHEMA_FILE_BYTES_MAX`], isn't a schema export,
+    /// or was exported by a version before 0.27.
+    fn load(path: &Path) -> Result<Self, String> {
+        let size = std::fs::metadata(path)
+            .map_err(|err| err.to_string())?
+            .len();
+        if size > SCHEMA_FILE_BYTES_MAX {
+            warn!(
+                "Not loading the schema file {}: {size} bytes is more than {SCHEMA_FILE_BYTES_MAX}",
+                path.display()
+            );
+            return Err(format!(
+                "it has {size} bytes, more than the {SCHEMA_FILE_BYTES_MAX} a schema file may have"
+            ));
+        }
+        let json = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
+        let catalog = Snapshot::from_json(&json)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            catalog: Arc::new(catalog),
+        })
+    }
+}
+
+/// The schema files that some configurations name, loaded before they are applied, so that the
+/// workspace doesn't read them while it holds the lock that requests wait for. Each file is
+/// loaded once, also if several configurations name it.
+#[derive(Default)]
+pub struct SchemaFiles {
+    files: HashMap<PathBuf, Result<SchemaFile, String>>,
+}
+
+impl SchemaFiles {
+    /// Loads the schema files of `configurations`, each with the folder of its configuration file.
+    pub fn load<'a>(
+        configurations: impl IntoIterator<Item = (&'a PartialConfiguration, Option<&'a Path>)>,
+    ) -> Self {
+        let mut files = HashMap::new();
+        for (configuration, directory) in configurations {
+            if let Some(path) = SchemaFile::path_in(configuration, directory) {
+                files
+                    .entry(path)
+                    .or_insert_with_key(|path| SchemaFile::load(path));
+            }
+        }
+        Self { files }
+    }
+
+    /// The schema file of `configuration`, whose folder is `directory`, if it names one.
+    ///
+    /// ## Errors
+    ///
+    /// The schema file couldn't be loaded, or wasn't loaded by [`Self::load`].
+    pub fn get(
+        &self,
+        configuration: &PartialConfiguration,
+        directory: Option<&Path>,
+    ) -> Result<Option<SchemaFile>, WorkspaceError> {
+        let Some(path) = SchemaFile::path_in(configuration, directory) else {
+            return Ok(None);
+        };
+        match self.files.get(&path) {
+            Some(Ok(schema_file)) => Ok(Some(schema_file.clone())),
+            Some(Err(reason)) => Err(ConfigurationDiagnostic::invalid_configuration(format!(
+                "Couldn't load the schema file {} of `db.schemaFile`: {reason}",
+                path.display()
+            ))
+            .into()),
+            None => Err(WorkspaceError::runtime(&format!(
+                "The schema file {} of `db.schemaFile` wasn't loaded.",
+                path.display()
+            ))),
         }
     }
 }

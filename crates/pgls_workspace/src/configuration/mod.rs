@@ -31,7 +31,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     DynRef, Workspace, WorkspaceError,
-    settings::{FilesSettings, Settings},
+    settings::{FilesSettings, SchemaFile, Settings},
     workspace::{
         NestedSettingsParams, ProjectKey, UpdateNestedSettingsParams, UpdateNestedSettingsResult,
     },
@@ -139,7 +139,7 @@ pub struct NestedConfiguration {
     /// Whether the configuration file was loaded and applied. The files below a configuration file
     /// that could not be applied use the default settings.
     pub result: Result<(), WorkspaceError>,
-    /// The files it extends.
+    /// The files it extends, and its schema file.
     pub extended_files: Vec<PathBuf>,
 }
 
@@ -449,13 +449,15 @@ fn load_nested_configuration(
     let configuration = layers.apply_nested(loaded.configuration, loaded.file_database.as_ref());
     let (vcs_base_path, gitignore_matches) =
         configuration.retrieve_gitignore_matches(fs, Some(directory))?;
+    let mut files = loaded.extended_files;
+    files.extend(SchemaFile::path_in(&configuration, Some(directory)));
     let nested = NestedSettingsParams {
         directory: directory.to_path_buf(),
         configuration,
         vcs_base_path,
         gitignore_matches,
     };
-    Ok((nested, loaded.extended_files))
+    Ok((nested, files))
 }
 
 /// - [Result]: if an error occurred while loading the configuration file.

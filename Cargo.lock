@@ -2276,6 +2276,7 @@ dependencies = [
  "futures",
  "parking_lot",
  "pgls_analyse",
+ "pgls_catalog",
  "pgls_completions",
  "pgls_configuration",
  "pgls_diagnostics",
