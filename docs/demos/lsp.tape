@@ -14,12 +14,12 @@ Set TypingSpeed 80ms
 Hide
 Type "cd $PGLS_DEMO_WORKSPACE && clear && nvim --clean -n -i NONE -u $PGLS_DEMO_NVIM orders.sql"
 Enter
-# The server starts, loads the schema and runs plpgsql_check.
+# The server starts and loads the schema.
 Sleep 5s
 Show
 
-# Semantic highlighting, parameter names as inlay hints, a type check error and a plpgsql_check
-# error in a function body.
+# Semantic highlighting, parameter names as inlay hints, a type check error and an unused variable
+# in a function body.
 Sleep 3s
 
 # Hover a function: the overload the call resolves to.
@@ -41,7 +41,7 @@ Escape
 Sleep 1.5s
 
 # Format a statement.
-Type "15G"
+Type "17G"
 Sleep 1s
 Type "gqq"
 Sleep 2.5s

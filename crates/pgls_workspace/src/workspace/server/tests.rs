@@ -1658,6 +1658,107 @@ select * from users where id = :'four';"#;
     assert_eq!(diagnostics.len(), 0, "Expected no diagnostic");
 }
 
+/// A pull with `DatabaseChecks::Reuse` doesn't query the database. It reports what the last run
+/// found for the statements whose text is unchanged, where they are now, and nothing for an
+/// edited statement until the next run.
+#[pgls_test_utils::db_test]
+async fn test_database_checks_reuse_the_results_of_unchanged_statements(test_db: PgPool) {
+    test_db
+        .execute("create table public.reused_items (id int primary key);")
+        .await
+        .expect("setup sql failed");
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("test.sql");
+    // Only EXPLAIN finds that the value isn't an integer: the static typecheck doesn't.
+    let query = |value: &str| format!("select id from public.reused_items where id = '{value}';\n");
+    // The text of each database typecheck diagnostic of `content`, the open content of `path`.
+    let findings = |content: &str, database_checks| {
+        workspace
+            .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+                project_key,
+                path: path.clone(),
+                categories: RuleCategories::all(),
+                max_diagnostics: 100,
+                only: vec![],
+                skip: vec![],
+                database_checks,
+            })
+            .expect("Unable to pull diagnostics")
+            .diagnostics
+            .iter()
+            .filter(|d| d.category().is_some_and(|c| c.name() == "typecheck"))
+            .map(|d| {
+                let span = d.location().span.expect("a span");
+                (
+                    content[std::ops::Range::<usize>::from(span)].to_string(),
+                    d.description_text().to_string(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let change = |content: &str, version| {
+        workspace
+            .change_file(crate::workspace::ChangeFileParams {
+                project_key,
+                path: path.clone(),
+                version,
+                content: content.to_string(),
+            })
+            .expect("Unable to change the file");
+    };
+
+    let content = query("missing_one");
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.clone(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    let found = findings(&content, DatabaseChecks::Run);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].1.contains("missing_one"), "{found:?}");
+
+    // A statement before it moves the result.
+    let content = format!("select 1;\n{}", query("missing_one"));
+    change(&content, 2);
+    assert_eq!(findings(&content, DatabaseChecks::Reuse), found);
+
+    // The edited statement has no result until the next run.
+    let content = format!("select 1;\n{}", query("missing_two"));
+    change(&content, 3);
+    assert_eq!(findings(&content, DatabaseChecks::Reuse), Vec::new());
+    let found = findings(&content, DatabaseChecks::Run);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].1.contains("missing_two"), "{found:?}");
+
+    // Once the value is valid in the database, a pull that reuses the results doesn't query the
+    // database and still reports it. A run finds nothing, and so does a reuse after it.
+    test_db
+        .execute("alter table public.reused_items alter column id type text;")
+        .await
+        .expect("Unable to alter the table");
+    assert_eq!(findings(&content, DatabaseChecks::Reuse), found);
+    assert_eq!(findings(&content, DatabaseChecks::Run), Vec::new());
+    assert_eq!(findings(&content, DatabaseChecks::Reuse), Vec::new());
+}
+
 /// A database-check suppression of a statement that changed since the last run of the checks
 /// isn't reported as unused while the statement has no result: whether it's used is only known
 /// at the next run. A lint suppression is still reported.
@@ -1749,6 +1850,149 @@ async fn test_reuse_defers_unused_database_suppressions(test_db: PgPool) {
         ["unused banDropColumn"]
     );
     assert_eq!(pull(&second, DatabaseChecks::Run), ["unused banDropColumn"]);
+}
+
+/// With `lintDown: false`, the Down section isn't checked against the database. The same
+/// invalid statement in the Up section is still reported, also when the Down section repeats it.
+#[pgls_test_utils::db_test]
+async fn test_database_checks_report_up_when_down_repeats_the_statement(test_db: PgPool) {
+    test_db
+        .execute("create table public.migrated_items (id int primary key);")
+        .await
+        .expect("setup sql failed");
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        migrations: Some(PartialMigrationsConfiguration {
+            tool: Some(MigrationTool::Goose),
+            lint_down: Some(false),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("20250301120000_migration.sql");
+    // Only EXPLAIN finds that the value isn't an integer: the static typecheck doesn't.
+    let query = "select id from public.migrated_items where id = 'missing_one';\n";
+    let content = format!("-- +goose Up\n{query}\n-- +goose Down\n{query}");
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.clone(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+
+    for database_checks in [DatabaseChecks::Run, DatabaseChecks::Reuse] {
+        let spans: Vec<_> = workspace
+            .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+                project_key,
+                path: path.clone(),
+                categories: RuleCategories::all(),
+                max_diagnostics: 100,
+                only: vec![],
+                skip: vec![],
+                database_checks,
+            })
+            .expect("Unable to pull diagnostics")
+            .diagnostics
+            .iter()
+            .filter(|d| d.category().is_some_and(|c| c.name() == "typecheck"))
+            .map(|d| d.location().span.expect("a span"))
+            .collect();
+        assert_eq!(spans.len(), 1, "{database_checks:?}: {spans:?}");
+        // In the Up section.
+        assert!(
+            usize::from(spans[0].end()) < content.find("-- +goose Down").unwrap(),
+            "{database_checks:?}: {spans:?}"
+        );
+    }
+}
+
+/// A statement that an edit moved into a Down section without `lintDown` isn't reported from the
+/// last run, as in a run.
+#[pgls_test_utils::db_test]
+async fn test_reuse_applies_the_current_migration_sections(test_db: PgPool) {
+    test_db
+        .execute("create table public.moved_items (id int primary key);")
+        .await
+        .expect("setup sql failed");
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        migrations: Some(PartialMigrationsConfiguration {
+            tool: Some(MigrationTool::Goose),
+            lint_down: Some(false),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("20250301120000_migration.sql");
+    // Only EXPLAIN finds that the value isn't an integer: the static typecheck doesn't.
+    let query = "select id from public.moved_items where id = 'missing_one';\n";
+    let categories = |database_checks| {
+        let mut categories: Vec<String> = workspace
+            .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+                project_key,
+                path: path.clone(),
+                categories: RuleCategories::all(),
+                max_diagnostics: 100,
+                only: vec![],
+                skip: vec![],
+                database_checks,
+            })
+            .expect("Unable to pull diagnostics")
+            .diagnostics
+            .iter()
+            .filter_map(|d| d.category().map(|c| c.name().to_string()))
+            .collect();
+        categories.sort();
+        categories
+    };
+
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: format!("-- +goose Up\nselect 1;\n{query}"),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    assert_eq!(categories(DatabaseChecks::Run), ["typecheck"]);
+
+    workspace
+        .change_file(crate::workspace::ChangeFileParams {
+            project_key,
+            path: path.clone(),
+            version: 2,
+            content: format!("-- +goose Up\nselect 1;\n-- +goose Down\n{query}"),
+        })
+        .expect("Unable to change the file");
+    let reused = categories(DatabaseChecks::Reuse);
+    assert_eq!(reused, categories(DatabaseChecks::Run));
+    assert_eq!(reused, Vec::<String>::new());
 }
 
 #[pgls_test_utils::db_test]

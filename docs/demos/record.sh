@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Records the README demos (docs/images/cli-demo.gif, docs/images/lsp-demo.gif) with VHS.
 #
-# Starts a throwaway Postgres on 127.0.0.1:54329 from the repository's Dockerfile, which has
-# plpgsql_check, loads schema.sql, copies workspace/ to a temporary directory and runs each tape
-# against it. Needs docker, vhs (with ttyd and ffmpeg) and nvim 0.11+.
+# Starts a throwaway Postgres on 127.0.0.1:54329 from the repository's Dockerfile, loads
+# schema.sql, copies workspace/ to a temporary directory and runs each tape against it. Needs
+# docker, vhs (with ttyd and ffmpeg) and nvim 0.11+.
 #
 # Usage: record.sh <postgres-language-server binary> [tape...]
 set -euo pipefail
