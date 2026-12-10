@@ -23,6 +23,18 @@ begin
 end
 $$;
 
+create function performance_return(n int) returns numeric language plpgsql as $$
+begin
+  if n > 0 then
+    -- PL/pgSQL casts the result when the function returns, also a constant.
+    -- expect_lint/noImplicitAssignmentCast
+    return 1;
+  end if;
+  -- expect_lint/noImplicitAssignmentCast
+  return n;
+end
+$$;
+
 do $$
 declare
   t timestamp;

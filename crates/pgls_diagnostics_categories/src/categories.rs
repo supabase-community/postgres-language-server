@@ -116,6 +116,7 @@ define_categories! {
     "lint/noUnusedVariables": "https://pg-language-server.com/latest/reference/rules/no-unused-variables/",
     "lint/noWriteInStableFunction": "https://pg-language-server.com/latest/reference/rules/no-write-in-stable-function/",
     "lint/operatorTypeMismatch": "https://pg-language-server.com/latest/reference/rules/operator-type-mismatch/",
+    "lint/plpgsqlReturnTypeMismatch": "https://pg-language-server.com/latest/reference/rules/plpgsql-return-type-mismatch/",
     "lint/preferAssignment": "https://pg-language-server.com/latest/reference/rules/prefer-assignment/",
     "lint/preferBigInt": "https://pg-language-server.com/latest/reference/rules/prefer-big-int/",
     "lint/preferIdentity": "https://pg-language-server.com/latest/reference/rules/prefer-identity/",

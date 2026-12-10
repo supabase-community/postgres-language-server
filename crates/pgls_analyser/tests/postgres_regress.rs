@@ -60,6 +60,12 @@ const KNOWN_ARTEFACTS: &[(&str, &str, &str)] = &[
          exception handlers, which Postgres checks when they run",
     ),
     (
+        "plpgsql",
+        "declare x int := 42;\nbegin\n  return x;",
+        "`compos()` tests that returning an integer variable from a function returning \
+         `compostype` fails when it runs",
+    ),
+    (
         "transactions",
         "writetest",
         "`DROP TABLE writetest` fails in a read-only session, so the table still exists",

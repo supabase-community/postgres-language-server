@@ -161,6 +161,7 @@ stats.sql:855 preferAssignment: SELECT (pg_stat_get_tuples_hot_updated('brin_hot
 stats_ext.sql:248 noQueryInExpression: reltoastrelid::regclass FROM pg_class WHERE oid = 'tststats.t'::regclass
 transactions.sql:323 noQueryInExpression: max(a) from xacttest
 transactions.sql:331 noQueryInExpression: max(a) from xacttest
+transactions.sql:364 noImplicitAssignmentCast: return 0;
 triggers.sql:356 noImplicitAssignmentCast: relid := TG_relid::regclass;
 triggers.sql:465 noUnusedVariables: rec
 triggers.sql:1214 requireReturn: begin

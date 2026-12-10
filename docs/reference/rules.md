@@ -190,6 +190,7 @@ Code that fails at runtime because of names or types.
 | [missingFromClauseEntry](./rules/missing-from-clause-entry.md) ✅ 🔌 | A column is qualified with a name that is not in the `FROM` clause. |  |
 | [noConstantAssignment](./rules/no-constant-assignment.md) ✅ 🔌 | A `CONSTANT` variable passed to an output parameter of a procedure. | [plpgsql_check/assign-constant](https://github.com/okbob/plpgsql_check) |
 | [operatorTypeMismatch](./rules/operator-type-mismatch.md) ✅ 🔌 | An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates. |  |
+| [plpgsqlReturnTypeMismatch](./rules/plpgsql-return-type-mismatch.md) ✅ 🔌 | A PL/pgSQL function returns a row that doesn't match its declared result. | [plpgsql_check/return-composite-mismatch](https://github.com/okbob/plpgsql_check), [plpgsql_check/return-query-structure](https://github.com/okbob/plpgsql_check), [plpgsql_check/return-next-type](https://github.com/okbob/plpgsql_check) |
 | [unknownColumn](./rules/unknown-column.md) ✅ 🔌 | A column does not exist on the relation or record it is taken from. |  |
 | [unknownFunction](./rules/unknown-function.md) ✅ 🔌 | No function with this name accepts this number of arguments. |  |
 | [unknownRelation](./rules/unknown-relation.md) ✅ 🔌 | A table, view, or materialized view does not exist. |  |

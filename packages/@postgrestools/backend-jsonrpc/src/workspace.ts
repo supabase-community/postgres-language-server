@@ -182,6 +182,7 @@ export type Category =
   | "lint/noUnusedVariables"
   | "lint/noWriteInStableFunction"
   | "lint/operatorTypeMismatch"
+  | "lint/plpgsqlReturnTypeMismatch"
   | "lint/preferAssignment"
   | "lint/preferBigInt"
   | "lint/preferIdentity"
@@ -1631,6 +1632,10 @@ export interface LinterRules {
    * An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates.
    */
   operatorTypeMismatch?: RuleConfiguration_for_Null;
+  /**
+   * A PL/pgSQL function returns a row that doesn't match its declared result.
+   */
+  plpgsqlReturnTypeMismatch?: RuleConfiguration_for_Null;
   /**
    * SELECT expr INTO variable without a FROM in a PL/pgSQL function or DO block, where an assignment variable := expr does the same.
    */

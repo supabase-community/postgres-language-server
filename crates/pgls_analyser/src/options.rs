@@ -159,6 +159,7 @@ pub type NoUnusedVariables =
 pub type NoWriteInStableFunction = < lint :: correctness :: no_write_in_stable_function :: NoWriteInStableFunction as crate :: LinterRule > :: Options ;
 pub type OperatorTypeMismatch =
     <lint::typecheck::operator_type_mismatch::OperatorTypeMismatch as crate::LinterRule>::Options;
+pub type PlpgsqlReturnTypeMismatch = < lint :: typecheck :: plpgsql_return_type_mismatch :: PlpgsqlReturnTypeMismatch as crate :: LinterRule > :: Options ;
 pub type PreferAssignment =
     <lint::performance::prefer_assignment::PreferAssignment as crate::LinterRule>::Options;
 pub type PreferBigInt = <lint::style::prefer_big_int::PreferBigInt as crate::LinterRule>::Options;

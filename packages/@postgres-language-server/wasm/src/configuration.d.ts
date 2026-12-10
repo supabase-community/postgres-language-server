@@ -890,6 +890,10 @@ export interface LinterRules {
    */
   operatorTypeMismatch?: RuleConfiguration_for_Null;
   /**
+   * A PL/pgSQL function returns a row that doesn't match its declared result.
+   */
+  plpgsqlReturnTypeMismatch?: RuleConfiguration_for_Null;
+  /**
    * SELECT expr INTO variable without a FROM in a PL/pgSQL function or DO block, where an assignment variable := expr does the same.
    */
   preferAssignment?: RuleConfiguration_for_Null;

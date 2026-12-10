@@ -22,6 +22,7 @@ pub use lookups::{LookupKind, OperatorConstruct, SearchPathLookup};
 #[cfg(test)]
 mod lookup_tests;
 mod nodes;
+pub use nodes::create_function_stmt::{DeclaredResult, ResultShape};
 mod output;
 pub use output::{QueryOutput, Star, TargetOutput};
 mod plpgsql;

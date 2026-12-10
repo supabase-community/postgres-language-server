@@ -1,20 +1,19 @@
 use std::cell::OnceCell;
 
 use pgls_analyse::{GroupCategory, RuleCategory, RuleGroup, RuleMetadata};
-use pgls_catalog::TypeKind;
-use pgls_catalog::typing::{Decision, Type, base_type};
+use pgls_catalog::typing::{Decision, Type, TypeId, type_is_rowtype};
 use pgls_catalog::{Catalog, Session};
 use pgls_query::NodeEnum;
 use pgls_resolve::{
-    Finding, FunctionContext, PlpgsqlNames, PlpgsqlScopes, PlpgsqlUsage, QueryOutput, Resolution,
-    ResolveParams, SearchPathLookup,
+    DeclaredResult, Finding, FunctionContext, PlpgsqlNames, PlpgsqlScopes, PlpgsqlUsage,
+    QueryOutput, Resolution, ResolveParams, ResultShape, SearchPathLookup,
 };
 use rustc_hash::FxHashMap;
 
 use pgls_query::Identifier;
 use pgls_query::protobuf::{
-    PLpgSqlExpr, PLpgSqlFunction, PLpgSqlRowField, PLpgSqlStmt, RangeVar, ScanToken, SelectStmt,
-    Token, p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
+    AConst, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlRowField, PLpgSqlStmt, RangeVar, ScanToken,
+    SelectStmt, Token, p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
 };
 use pgls_query_ext::plpgsql_body::{PlpgsqlBody, PlpgsqlLocations};
 use pgls_query_ext::plpgsql_flow::PlpgsqlFlow;
@@ -285,6 +284,7 @@ pub struct PlpgsqlFunctionContext<'a> {
     /// Each expression of [`Self::expressions`], resolved on first use, see [`Self::resolved`].
     resolved: OnceCell<Vec<OnceCell<Option<ResolvedExpression>>>>,
     datum_types: OnceCell<Vec<Option<Type>>>,
+    result: OnceCell<Option<ResultShape>>,
 }
 
 /// A statement of a PL/pgSQL function that assigns the rows of a query to a list of variables,
@@ -298,19 +298,46 @@ pub struct PlpgsqlRowTarget<'a> {
     pub output: &'a QueryOutput,
 }
 
-/// A value that a PL/pgSQL function assigns to a variable, see
+/// A value that a PL/pgSQL function assigns to a variable or returns, see
 /// [`PlpgsqlFunctionContext::assignments`].
 pub struct PlpgsqlAssignment {
     /// Where the assignment is: its statement, or the variable's default.
     pub range: Option<TextRange>,
-    /// The `dno` of the variable, whose type is in [`PlpgsqlFunctionContext::datum_types`].
-    pub target: usize,
+    pub target: PlpgsqlTarget,
+    /// The type of the variable or of the result.
+    pub target_type: TypeId,
     /// The type of the value.
     pub source: Type,
     /// Whether the value is a constant, whose cast the planner folds, see
     /// [`ResolvedExpression::is_constant`]. The columns of a query are cast when the statement
     /// runs.
     pub constant: bool,
+}
+
+/// What a PL/pgSQL function assigns a value to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlpgsqlTarget {
+    /// The variable with this `dno`.
+    Variable(usize),
+    /// The result of the function, or a row of a `SETOF` function: `RETURN` and `RETURN NEXT`.
+    Result,
+}
+
+/// A value that a `RETURN` or `RETURN NEXT` of a PL/pgSQL function returns, see
+/// [`PlpgsqlFunctionContext::returns`].
+pub struct PlpgsqlReturn<'a> {
+    /// The index of the statement in [`PLpgSqlFunction::statements`].
+    pub statement: usize,
+    /// Whether it is a `RETURN NEXT`, which adds a row to the result of a `SETOF` function.
+    pub next: bool,
+    pub value: PlpgsqlReturnValue<'a>,
+}
+
+/// What a `RETURN` returns, see [`PlpgsqlReturn`].
+pub enum PlpgsqlReturnValue<'a> {
+    /// A variable by its `dno`, like `RETURN total`, which PL/pgSQL returns without an expression.
+    Variable(usize),
+    Expression(&'a ResolvedExpression),
 }
 
 /// An expression of a PL/pgSQL function, parsed and resolved, see
@@ -340,20 +367,34 @@ impl ResolvedExpression {
     ///
     /// [`eval_const_expressions`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/util/clauses.c#L2279
     pub fn is_constant(&self) -> bool {
+        self.constant().is_some()
+    }
+
+    /// Whether the value is `NULL`, maybe with a cast, which PL/pgSQL assigns and returns
+    /// without converting it.
+    pub fn is_null(&self) -> bool {
+        self.constant().is_some_and(|constant| constant.isnull)
+    }
+
+    /// The constant that the value is, without its cast.
+    fn constant(&self) -> Option<&AConst> {
         let NodeEnum::SelectStmt(select) = &self.statement else {
-            return false;
+            return None;
         };
         let [target] = select.target_list.as_slice() else {
-            return false;
+            return None;
         };
         let Some(NodeEnum::ResTarget(target)) = &target.node else {
-            return false;
+            return None;
         };
-        let mut value = target.val.as_deref().and_then(|val| val.node.as_ref());
-        if let Some(NodeEnum::TypeCast(cast)) = value {
-            value = cast.arg.as_deref().and_then(|arg| arg.node.as_ref());
+        let mut value = target.val.as_deref()?.node.as_ref()?;
+        if let NodeEnum::TypeCast(cast) = value {
+            value = cast.arg.as_deref()?.node.as_ref()?;
         }
-        matches!(value, Some(NodeEnum::AConst(_)))
+        match value {
+            NodeEnum::AConst(constant) => Some(constant),
+            _ => None,
+        }
     }
 }
 
@@ -373,6 +414,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             expression_indices: OnceCell::new(),
             resolved: OnceCell::new(),
             datum_types: OnceCell::new(),
+            result: OnceCell::new(),
         }
     }
 
@@ -632,36 +674,39 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             .collect()
     }
 
-    /// The values that the function assigns to variables whose type is certain, where the
-    /// value's type is certain too: assignments `x := value`, the defaults of variables, and the
-    /// columns of [`Self::row_targets`]. Not those to an element of an array or a field of a
-    /// record.
+    /// The values that the function assigns to variables whose type is certain, and returns as
+    /// a result of a certain scalar type, where the value's type is certain too: assignments
+    /// `x := value`, the defaults of variables, the columns of [`Self::row_targets`], and
+    /// [`Self::returns`]. Not those to an element of an array or a field of a record, nor `NULL`,
+    /// which PL/pgSQL doesn't convert.
     ///
     /// Cost: [`Self::resolved`] of each such value.
     pub fn assignments(&self, file_context: &AnalysedFileContext) -> Vec<PlpgsqlAssignment> {
         let function = self.function;
         let types = self.datum_types(file_context);
         let locations = self.locations();
-        // The `dno` of a variable whose type is certain.
+        // The `dno` and the type of a variable whose type is certain.
         let typed = |varno: i32| {
             let dno = usize::try_from(varno).ok()?;
-            types.get(dno)?.as_ref().map(|_| dno)
+            match types.get(dno)? {
+                Some(Type::Named(id)) => Some((dno, id.clone())),
+                _ => None,
+            }
+        };
+        let value = |expr: &PLpgSqlExpr| {
+            let value = self.resolved(expr, file_context)?;
+            let source = value.value_type()?.clone();
+            (!value.is_null()).then(|| (source, value.is_constant()))
         };
         let mut assignments = Vec::new();
         for (dno, datum) in function.datums.iter().enumerate() {
             let Some(Datum::Var(var)) = &datum.node else {
                 continue;
             };
-            let Some(default) = &var.default_val else {
-                continue;
-            };
-            let Some(target) = i32::try_from(dno).ok().and_then(typed) else {
-                continue;
-            };
-            let Some(value) = self.resolved(default, file_context) else {
-                continue;
-            };
-            let Some(source) = value.value_type().cloned() else {
+            let (Some((dno, target_type)), Some((source, constant))) = (
+                i32::try_from(dno).ok().and_then(typed),
+                var.default_val.as_ref().and_then(value),
+            ) else {
                 continue;
             };
             let variable = locations.and_then(|locations| locations.variables.get(dno));
@@ -673,16 +718,17 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             });
             assignments.push(PlpgsqlAssignment {
                 range: range.or_else(|| self.body_range()),
-                target,
+                target: PlpgsqlTarget::Variable(dno),
+                target_type,
                 source,
-                constant: value.is_constant(),
+                constant,
             });
         }
         for (index, stmt) in function.statements().enumerate() {
             let Some(Stmt::StmtAssign(assign)) = &stmt.node else {
                 continue;
             };
-            let (Some(target), Some(expr)) = (typed(assign.varno), &assign.expr) else {
+            let (Some((dno, target_type)), Some(expr)) = (typed(assign.varno), &assign.expr) else {
                 continue;
             };
             // An element of an array, like `a[1] := 2`, has the type of the array's elements.
@@ -692,17 +738,15 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             {
                 continue;
             }
-            let Some(value) = self.resolved(expr, file_context) else {
-                continue;
-            };
-            let Some(source) = value.value_type().cloned() else {
+            let Some((source, constant)) = value(expr) else {
                 continue;
             };
             assignments.push(PlpgsqlAssignment {
                 range: self.statement_range(index),
-                target,
+                target: PlpgsqlTarget::Variable(dno),
+                target_type,
                 source,
-                constant: value.is_constant(),
+                constant,
             });
         }
         for row in self.row_targets(file_context) {
@@ -710,12 +754,43 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                 continue;
             };
             for (field, column) in row.fields.iter().zip(columns) {
-                let (Some(target), Some(source)) = (typed(field.varno), column.ty) else {
+                let (Some((dno, target_type)), Some(source)) = (typed(field.varno), column.ty)
+                else {
                     continue;
                 };
                 assignments.push(PlpgsqlAssignment {
                     range: self.statement_range(row.statement),
-                    target,
+                    target: PlpgsqlTarget::Variable(dno),
+                    target_type,
+                    source,
+                    constant: false,
+                });
+            }
+        }
+        // PL/pgSQL casts the value of a `RETURN` to the result type when the function returns
+        // ([`plpgsql_exec_function`]), and that of a `RETURN NEXT` when it runs.
+        //
+        // [`plpgsql_exec_function`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L754
+        if let Some(ResultShape::Scalar(Some(target_type))) = self.result(file_context) {
+            for returned in self.returns(file_context) {
+                let source = match returned.value {
+                    PlpgsqlReturnValue::Variable(dno) => {
+                        let Some(Some(source)) = types.get(dno) else {
+                            continue;
+                        };
+                        source.clone()
+                    }
+                    PlpgsqlReturnValue::Expression(value) => {
+                        let Some(source) = value.value_type().filter(|_| !value.is_null()) else {
+                            continue;
+                        };
+                        source.clone()
+                    }
+                };
+                assignments.push(PlpgsqlAssignment {
+                    range: self.statement_range(returned.statement),
+                    target: PlpgsqlTarget::Result,
+                    target_type: target_type.clone(),
                     source,
                     constant: false,
                 });
@@ -724,22 +799,79 @@ impl<'a> PlpgsqlFunctionContext<'a> {
         assignments
     }
 
+    /// The values that the `RETURN`s of a function that isn't `SETOF` return, and those that the
+    /// `RETURN NEXT`s of a `SETOF` function add. Not those of a `DO` block or a procedure, which
+    /// return nothing.
+    ///
+    /// Cost: [`Self::resolved`] of each returned expression.
+    pub fn returns(&self, file_context: &AnalysedFileContext) -> Vec<PlpgsqlReturn<'_>> {
+        let function = self.function;
+        if !matches!(&*self.stmt.root, NodeEnum::CreateFunctionStmt(n) if !n.is_procedure) {
+            return Vec::new();
+        }
+        function
+            .statements()
+            .enumerate()
+            .filter_map(|(statement, stmt)| {
+                let (expr, retvarno, next) = match stmt.node.as_ref()? {
+                    Stmt::StmtReturn(ret) if !function.fn_retset => {
+                        (ret.expr.as_ref(), ret.retvarno, false)
+                    }
+                    Stmt::StmtReturnNext(ret) if function.fn_retset => {
+                        (ret.expr.as_ref(), ret.retvarno, true)
+                    }
+                    _ => return None,
+                };
+                let value = match (usize::try_from(retvarno), expr) {
+                    (Ok(dno), _) => PlpgsqlReturnValue::Variable(dno),
+                    (Err(_), Some(expr)) => {
+                        PlpgsqlReturnValue::Expression(self.resolved(expr, file_context)?)
+                    }
+                    (Err(_), None) => return None,
+                };
+                Some(PlpgsqlReturn {
+                    statement,
+                    next,
+                    value,
+                })
+            })
+            .collect()
+    }
+
+    /// The columns of the result of the function, or of each row of a `SETOF` function, if they
+    /// are certain. `None` for a `DO` block, a procedure, and a function returning `void` or a
+    /// pseudo-type like `record` or `trigger`.
+    pub fn result(&self, file_context: &AnalysedFileContext) -> Option<&ResultShape> {
+        self.result
+            .get_or_init(|| {
+                let NodeEnum::CreateFunctionStmt(n) = &*self.stmt.root else {
+                    return None;
+                };
+                if n.is_procedure {
+                    return None;
+                }
+                let declared = DeclaredResult::of(
+                    n,
+                    file_context.catalog(),
+                    file_context.session().search_path(),
+                )?;
+                match declared {
+                    DeclaredResult::Value { shape, .. } => shape,
+                    DeclaredResult::Void => None,
+                }
+            })
+            .as_ref()
+    }
+
     /// Whether the datum `dno` is a variable of a type that is certainly not composite.
     fn is_scalar(&self, dno: i32, file_context: &AnalysedFileContext) -> bool {
-        let catalog = file_context.catalog();
-        let Some(Some(Type::Named(id))) = usize::try_from(dno)
+        let Some(Some(ty)) = usize::try_from(dno)
             .ok()
             .and_then(|dno| self.datum_types(file_context).get(dno))
         else {
             return false;
         };
-        let Decision::Known(base) = base_type(catalog, id) else {
-            return false;
-        };
-        catalog
-            .type_by_id(&base)
-            .found()
-            .is_some_and(|info| info.kind.is_some_and(|kind| kind != TypeKind::Composite))
+        type_is_rowtype(file_context.catalog(), ty) == Decision::Known(false)
     }
 
     /// The type of each datum of the function by `dno`, where it is certain, see

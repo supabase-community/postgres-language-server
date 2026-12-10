@@ -2074,6 +2074,17 @@
             }
           ]
         },
+        "plpgsqlReturnTypeMismatch": {
+          "description": "A PL/pgSQL function returns a row that doesn't match its declared result.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuleConfiguration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "preferAssignment": {
           "description": "SELECT expr INTO variable without a FROM in a PL/pgSQL function or DO block, where an assignment variable := expr does the same.",
           "anyOf": [

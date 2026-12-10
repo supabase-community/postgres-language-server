@@ -48,6 +48,8 @@ plpgsql.sql:2230:1 (body)
   `excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in exception handlers, which Postgres checks when they run
 plpgsql.sql:2230:1 (body)
   `excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in exception handlers, which Postgres checks when they run
+plpgsql.sql:3189:1
+  `compos()` tests that returning an integer variable from a function returning `compostype` fails when it runs
 transactions.sql:108:1
   `DROP TABLE writetest` fails in a read-only session, so the table still exists
 transactions.sql:110:1
