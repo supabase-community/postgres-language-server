@@ -3,8 +3,7 @@ source: crates/pgls_postgres_regress/tests/plpgsql.rs
 expression: report.to_string(&version.tag)
 ---
 REL_18_6: 565 PL/pgSQL functions and DO blocks
-  accepted, failed without a catalog: 5
-  accepted, parsed: 500
+  accepted, parsed: 505
   rejected, failed: 15
   rejected, parsed: 45
 
@@ -24,10 +23,5 @@ plpgsql.sql:
   2157:1 rejected 42601, failed: Invalid statement: missing expression at or near ";"
   2162:1 rejected 42804, failed: Invalid statement: RETURN cannot have a parameter in function returning void
   3027:1 rejected 42601, failed: Invalid statement: cursor FOR loop must use a bound cursor variable
-  3493:1 accepted, failed without a catalog: Invalid statement: VARIADIC parameter must be an array
-  3508:1 accepted, failed without a catalog: Invalid statement: VARIADIC parameter must be an array
   3830:1 rejected 42804, failed: Invalid statement: RETURN cannot have a parameter in function returning void
-  4080:1 accepted, failed without a catalog: Invalid statement: variable "x" has pseudo-type _record
-  4743:1 accepted, failed without a catalog: Invalid statement: Not implemented
-  4756:1 accepted, failed without a catalog: Invalid statement: Not implemented
   4774:1 rejected 42601, failed: Invalid statement: "x" is not a scalar variable

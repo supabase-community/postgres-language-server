@@ -4,21 +4,11 @@ expression: "report.to_string(\"libpg_query\")"
 ---
 libpg_query: 287 PL/pgSQL functions and DO blocks
   unknown, failed: 18
-  unknown, failed without a catalog: 19
-  unknown, parsed: 250
-
-plpgsql_array.sql:
-  35:1 unknown, failed without a catalog: Invalid statement: variable "a" has pseudo-type _record
-  38:1 unknown, failed without a catalog: Invalid statement: variable "a" has pseudo-type _record
-  42:1 unknown, failed without a catalog: Invalid statement: variable "a" has pseudo-type _record
-  96:1 unknown, failed without a catalog: Invalid statement: Not implemented (SearchSysCache1 got TYPEOID cache request for type OID 0)
-  124:1 unknown, failed without a catalog: Invalid statement: Not implemented (SearchSysCache1 got TYPEOID cache request for type OID 0)
-  133:1 unknown, failed without a catalog: Invalid statement: Not implemented (SearchSysCache1 got TYPEOID cache request for type OID 0)
-  152:1 unknown, failed without a catalog: Invalid statement: Not implemented (SearchSysCache1 got TYPEOID cache request for type OID 0)
+  unknown, failed without a catalog: 3
+  unknown, parsed: 266
 
 plpgsql_call.sql:
   17:1 unknown, failed: Invalid statement: RETURN cannot have a parameter in a procedure
-  360:1 unknown, failed without a catalog: Invalid statement: VARIADIC parameter must be an array
 
 plpgsql_control.sql:
   163:1 unknown, failed: Invalid statement: CONTINUE cannot be used outside a loop
@@ -30,20 +20,10 @@ plpgsql_control.sql:
   258:1 unknown, failed: Invalid statement: end label "outer_label" differs from block's label "inner_label"
   269:1 unknown, failed: Invalid statement: end label "outer_label" specified for unlabeled block
 
-plpgsql_domain.sql:
-  123:1 unknown, failed without a catalog: Invalid statement: PL/pgSQL functions cannot accept type _record
-  131:1 unknown, failed without a catalog: Invalid statement: PL/pgSQL functions cannot return type _record
-  140:1 unknown, failed without a catalog: Invalid statement: PL/pgSQL functions cannot return type _record
-  160:1 unknown, failed without a catalog: Invalid statement: PL/pgSQL functions cannot accept type _record
-  258:1 unknown, failed without a catalog: Invalid statement: PL/pgSQL functions cannot return type _record
-  267:1 unknown, failed without a catalog: Invalid statement: PL/pgSQL functions cannot return type _record
-
 plpgsql_record.sql:
   98:1 unknown, failed without a catalog: Invalid statement: "d.c2.x" is not a known variable
   103:1 unknown, failed without a catalog: Invalid statement: "b.d.c2" is not a known variable
   231:1 unknown, failed without a catalog: Invalid statement: variable "r1" has pseudo-type _record
-  236:1 unknown, failed without a catalog: Invalid statement: Not implemented (SearchSysCache1 got TYPEOID cache request for type OID 0)
-  494:1 unknown, failed without a catalog: Invalid statement: PL/pgSQL functions cannot return type _record
 
 plpgsql_varprops.sql:
   18:1 unknown, failed: Invalid statement: variable "x" is declared CONSTANT

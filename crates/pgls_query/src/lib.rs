@@ -20,6 +20,7 @@ mod plpgsql;
 mod plpgsql_oracle;
 mod scan;
 mod split;
+mod unknown_types;
 
 pub use ast_impl::{AlterDomainKind, ConstraintSite, PLpgSqlExprSql};
 pub use deparse::*;

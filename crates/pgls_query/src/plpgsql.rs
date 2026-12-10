@@ -4,13 +4,20 @@ use std::sync::LazyLock;
 use prost::Message;
 use regex::Regex;
 
+use crate::NodeEnum;
 use crate::bindings::*;
 use crate::error::*;
 use crate::protobuf::{self, PLpgSqlFunction};
+use crate::unknown_types::UnknownTypes;
 
 /// Parses the PL/pgSQL functions of the `CREATE FUNCTION`, `CREATE PROCEDURE` and `DO` statements
 /// in `stmt`, one per statement, and returns libpg_query's parse trees of them. Their SQL
 /// statements and expressions are kept as text, see [`protobuf::PLpgSqlExpr`].
+///
+/// libpg_query has no catalog. A function with a parameter, result or variable of a type it can't
+/// compile without one, like `auth.users` or an array of an enum, is compiled again with
+/// variables of unknown type instead, which have the type as written and no OID, like those of
+/// `%TYPE`.
 ///
 /// # Example
 ///
@@ -30,27 +37,12 @@ use crate::protobuf::{self, PLpgSqlFunction};
 /// assert_eq!(result.unwrap().functions().len(), 1);
 /// ```
 pub fn parse_plpgsql(stmt: &str) -> Result<PlpgsqlParseResult> {
-    let input = CString::new(stmt)?;
-    let result = unsafe { pg_query_parse_plpgsql_protobuf(input.as_ptr()) };
-    let parse_result = if !result.error.is_null() {
-        let message = unsafe { CStr::from_ptr((*result.error).message) }
-            .to_string_lossy()
-            .to_string();
-        let context = unsafe { (*result.error).context };
-        let lineno = (!context.is_null())
-            .then(|| Error::plpgsql_lineno(&unsafe { CStr::from_ptr(context) }.to_string_lossy()))
-            .flatten();
-        Err(Error::Plpgsql { message, lineno })
-    } else {
-        let data = unsafe {
-            std::slice::from_raw_parts(result.parse_tree.data as *const u8, result.parse_tree.len)
-        };
-        protobuf::PLpgSqlParseResult::decode(data)
-            .map_err(Error::from)
-            .map(PlpgsqlParseResult::new)
-    };
-    unsafe { pg_query_free_plpgsql_protobuf_parse_result(result) };
-    parse_result
+    match PlpgsqlParseResult::compile(stmt) {
+        Err(error) if error.is_false_positive_without_catalog() => {
+            PlpgsqlParseResult::compile_with_unknown_types(stmt).ok_or(error)
+        }
+        result => result,
+    }
 }
 
 /// The result of parsing PL/pgSQL functions, see [`parse_plpgsql`].
@@ -70,6 +62,70 @@ impl PlpgsqlParseResult {
             .map(|raw| raw.function.unwrap_or_default())
             .collect();
         Self { functions }
+    }
+
+    /// Compiles the PL/pgSQL functions of `stmt` with libpg_query.
+    fn compile(stmt: &str) -> Result<Self> {
+        let input = CString::new(stmt)?;
+        let result = unsafe { pg_query_parse_plpgsql_protobuf(input.as_ptr()) };
+        let parse_result = if !result.error.is_null() {
+            let message = unsafe { CStr::from_ptr((*result.error).message) }
+                .to_string_lossy()
+                .to_string();
+            let context = unsafe { (*result.error).context };
+            let lineno = (!context.is_null())
+                .then(|| {
+                    Error::plpgsql_lineno(&unsafe { CStr::from_ptr(context) }.to_string_lossy())
+                })
+                .flatten();
+            Err(Error::Plpgsql { message, lineno })
+        } else {
+            let data = unsafe {
+                std::slice::from_raw_parts(
+                    result.parse_tree.data as *const u8,
+                    result.parse_tree.len,
+                )
+            };
+            protobuf::PLpgSqlParseResult::decode(data)
+                .map_err(Error::from)
+                .map(PlpgsqlParseResult::new)
+        };
+        unsafe { pg_query_free_plpgsql_protobuf_parse_result(result) };
+        parse_result
+    }
+
+    /// Compiles the PL/pgSQL functions of `stmt` with the types that libpg_query can't compile
+    /// replaced ([`UnknownTypes::replace`]), and gives their variables the types as written
+    /// ([`UnknownTypes::restore`]). `None` if there is no such type, or libpg_query still fails,
+    /// so that the error of the statement as written stands.
+    ///
+    /// Cost: a parse of `stmt`, a scan of each body and a parse of each type in it, a deparse of
+    /// the `CREATE FUNCTION` and `DO` statements and their compilation.
+    fn compile_with_unknown_types(stmt: &str) -> Option<Self> {
+        let mut parsed = crate::parse(stmt).ok()?;
+        // libpg_query compiles these, one function each, in order.
+        parsed.protobuf.stmts.retain(|raw| {
+            matches!(
+                raw.stmt.as_ref().and_then(|stmt| stmt.node.as_ref()),
+                Some(NodeEnum::CreateFunctionStmt(_) | NodeEnum::DoStmt(_))
+            )
+        });
+        let replaced: Vec<UnknownTypes> = parsed
+            .stmts_mut()
+            .into_iter()
+            .map(UnknownTypes::replace)
+            .collect();
+        if replaced.iter().all(UnknownTypes::is_empty) {
+            return None;
+        }
+        let mut result = Self::compile(&parsed.deparse().ok()?).ok()?;
+        let functions = &mut result.functions;
+        (functions.len() == replaced.len()
+            && functions
+                .iter_mut()
+                .zip(&replaced)
+                .all(|(function, replaced)| replaced.restore(function)))
+        .then_some(result)
     }
 
     /// The parsed function, if there is exactly one.
@@ -605,11 +661,9 @@ mod tests {
     #[test]
     fn recognises_errors_on_functions_valid_without_a_catalog() {
         for input in [
-            "create function f(x my_enum[]) returns void language plpgsql as $$ begin end $$",
-            "create function f() returns my_enum[] language plpgsql as $$ begin return null; end $$",
-            "create function f() returns void language plpgsql as $$ declare u auth.users; begin end $$",
-            "create function f(variadic b int[]) returns void language plpgsql as $$ begin end $$",
-            "create function f() returns void language plpgsql as $$ declare x my_type[]; begin end $$",
+            // A field of a variable of unknown type.
+            "create function f() returns void language plpgsql as $$ declare u auth.users; begin u.id := 1; end $$",
+            "create function f(u auth.users) returns void language plpgsql as $$ begin u.id := 1; end $$",
         ] {
             let err = parse_plpgsql(input).expect_err(input);
             assert!(err.is_false_positive_without_catalog(), "{input}: {err}");

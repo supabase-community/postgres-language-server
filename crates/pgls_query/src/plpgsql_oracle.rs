@@ -101,9 +101,14 @@ mod tests {
                 "do language plpgsql $$ begin retur 1; end $$",
                 r#"failed: Invalid statement: syntax error at or near "retur""#,
             ),
+            // libpg_query compiles a type it doesn't know after replacing it, see `parse_plpgsql`.
             (
                 "create procedure p(x my_type[]) language plpgsql as $$ begin end $$",
-                "failed without a catalog: Invalid statement: PL/pgSQL functions cannot accept type _record",
+                "parsed",
+            ),
+            (
+                "create function f(u auth.users) returns void language plpgsql as $$ begin u.id := 1; end $$",
+                "failed without a catalog: Invalid statement: Not implemented (LookupExplicitNamespace only supports pg_catalog and public)",
             ),
         ] {
             let checked = PlpgsqlOutcome::of(sql).expect(sql);

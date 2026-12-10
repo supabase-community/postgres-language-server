@@ -2,7 +2,7 @@
 source: crates/pgls_analyser/tests/postgres_regress.rs
 expression: "format!(\"{functions} PL/pgSQL functions and DO blocks\\n\\n{}\",\nfindings.join(\"\\n\"))"
 ---
-500 PL/pgSQL functions and DO blocks
+505 PL/pgSQL functions and DO blocks
 
 aggregates.sql:1141 preferLowerVolatility: language
 aggregates.sql:1152 preferLowerVolatility: language
@@ -222,6 +222,7 @@ plpgsql.sql:4462 noConstantExecute: $q$
            $q$
 plpgsql.sql:4511 noUnusedVariables: n
 plpgsql.sql:4532 noUnreadVariables: x
+plpgsql.sql:4767 preferLowerVolatility: LANGUAGE
 polymorphism.sql:981 preferAssignment: select dfunc(a=>-- comment
       1) into r;
 rangefuncs.sql:174 preferLowerVolatility: LANGUAGE
