@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use pgls_analyse::RuleFilter;
 use pgls_analyser::PlpgsqlCheckScope;
-use pgls_diagnostics::{Category, Diagnostic, Location, MessageAndDescription};
+use pgls_diagnostics::{Category, Diagnostic, Location, MessageAndDescription, Severity};
 use pgls_text_size::{TextRange, TextSize};
 
 use crate::{
@@ -149,8 +149,8 @@ impl Suppressions {
     ) -> Vec<SuppressionDiagnostic> {
         // Users may use many suppressions for a single diagnostic, like so:
         // ```
-        // -- pgt-ignore banDropTable
-        // -- pgt-ignore banDropColumn
+        // -- pgls-ignore banDropTable
+        // -- pgls-ignore banDropColumn
         // <statement causing two diagnostics>
         // ```
         // All of them target the first line that isn't a suppression.
@@ -175,6 +175,7 @@ impl Suppressions {
             .map(|(line, _)| SuppressionDiagnostic {
                 span: line.suppression.suppression_range,
                 message: MessageAndDescription::from("This suppression has no effect.".to_string()),
+                severity: Severity::Warning,
             })
             .collect()
     }
@@ -287,7 +288,7 @@ impl Suppressions {
 
 #[cfg(test)]
 mod tests {
-    use pgls_diagnostics::{Diagnostic, MessageAndDescription};
+    use pgls_diagnostics::{Diagnostic, MessageAndDescription, Severity};
     use pgls_text_size::{TextRange, TextSize};
 
     use crate::suppression::SuppressionDiagnostic;
@@ -302,7 +303,7 @@ mod tests {
     #[test]
     fn correctly_suppresses_diagnostics_at_top_level() {
         let doc = r#"
-        -- pgt-ignore-all lint
+        -- pgls-ignore-all lint
 
         select 1;
         "#;
@@ -321,7 +322,7 @@ mod tests {
         let doc = r#"
             select 2;
 
-            -- pgt-ignore lint
+            -- pgls-ignore lint
             select 1;
             "#;
 
@@ -378,7 +379,7 @@ mod tests {
 
     #[test]
     fn correctly_suppresses_diagnostics_when_target_line_is_inside_multiline_span() {
-        let doc = "alter table users\n-- pgt-ignore lint\ndrop column deprecated_field;";
+        let doc = "alter table users\n-- pgls-ignore lint\ndrop column deprecated_field;";
 
         let suppressions = super::Suppressions::from(doc);
 
@@ -396,13 +397,13 @@ mod tests {
 
     #[test]
     fn line_suppression_above_a_statement_applies_to_all_of_its_lines() {
-        let doc = "-- pgt-ignore lint\ncreate table users (\n    id bigint,\n    name text\n);\nselect 1;";
-        let next = TextRange::new(72.into(), 81.into());
+        let doc = "-- pgls-ignore lint\ncreate table users (\n    id bigint,\n    name text\n);\nselect 1;";
+        let next = TextRange::new(73.into(), 82.into());
         let suppressions = super::Suppressions::from(doc)
-            .with_statements(vec![TextRange::new(19.into(), 71.into()), next]);
+            .with_statements(vec![TextRange::new(20.into(), 72.into()), next]);
 
         let on_a_later_line = TestDiagnostic {
-            span: TextRange::new(59.into(), 63.into()),
+            span: TextRange::new(60.into(), 64.into()),
         };
         assert_eq!(&doc[on_a_later_line.span], "name");
         assert!(suppressions.is_suppressed(&on_a_later_line));
@@ -416,7 +417,7 @@ mod tests {
         assert!(!suppressions.is_suppressed(&TestDiagnostic { span: next }));
         assert!(
             !super::Suppressions::from(doc).is_suppressed(&TestDiagnostic {
-                span: TextRange::new(59.into(), 63.into()),
+                span: TextRange::new(60.into(), 64.into()),
             })
         );
     }
@@ -463,8 +464,8 @@ mod tests {
         let doc = r#"
             select 2;
 
-            -- pgt-ignore lint
-            -- pgt-ignore syntax
+            -- pgls-ignore lint
+            -- pgls-ignore syntax
             select 1;
             "#;
 
@@ -480,9 +481,9 @@ mod tests {
         let doc = r#"
             select 2;
 
-            -- pgt-ignore-start lint
+            -- pgls-ignore-start lint
             select 1;
-            -- pgt-ignore-end lint
+            -- pgls-ignore-end lint
             "#;
 
         let suppressions = super::Suppressions::from(doc);
@@ -497,7 +498,7 @@ mod tests {
         let doc = r#"
             select 2;
 
-            -- pgt-ignore banDropTable
+            -- pgls-ignore banDropTable
             select 1;
             "#;
 
@@ -512,8 +513,9 @@ mod tests {
         assert_eq!(
             disabled_diagnostics[0],
             SuppressionDiagnostic {
-                span: TextRange::new(36.into(), 62.into()),
-                message: MessageAndDescription::from("This rule has been disabled via the configuration. The suppression has no effect.".to_string())
+                span: TextRange::new(36.into(), 63.into()),
+                message: MessageAndDescription::from("This rule has been disabled via the configuration. The suppression has no effect.".to_string()),
+                severity: Severity::Warning,
             }
         );
     }
@@ -523,7 +525,7 @@ mod tests {
         let doc = r#"
             select 2;
 
-            -- pgt-ignore lint
+            -- pgls-ignore lint
             select 1;
             "#;
 
@@ -539,8 +541,9 @@ mod tests {
         assert_eq!(
             unused_diagnostics[0],
             SuppressionDiagnostic {
-                span: TextRange::new(36.into(), 54.into()),
-                message: MessageAndDescription::from("This suppression has no effect.".to_string())
+                span: TextRange::new(36.into(), 55.into()),
+                message: MessageAndDescription::from("This suppression has no effect.".to_string()),
+                severity: Severity::Warning,
             }
         );
     }

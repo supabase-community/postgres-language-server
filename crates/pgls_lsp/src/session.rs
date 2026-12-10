@@ -95,9 +95,6 @@ pub(crate) struct Session {
     /// to update the diagnostics
     notified_broken_configuration: AtomicBool,
 
-    /// A flag to notify a message to the user when they are using the deprecated config filename
-    notified_deprecated_config: AtomicBool,
-
     /// Whether the user was told about deprecated settings in the configuration.
     notified_deprecated_settings: AtomicBool,
 
@@ -262,7 +259,6 @@ impl Session {
             cancellation,
             config_path: None,
             notified_broken_configuration: AtomicBool::new(false),
-            notified_deprecated_config: AtomicBool::new(false),
             notified_deprecated_settings: AtomicBool::new(false),
             environment,
             client_overrides: RwLock::default(),
@@ -1000,21 +996,6 @@ impl Session {
                         ),
                     )
                     .await;
-            }
-            ConfigurationNotice::DeprecatedFileName(_) => {
-                if !self
-                    .notified_deprecated_config
-                    .swap(true, Ordering::Relaxed)
-                {
-                    self.client
-                        .show_message(
-                            MessageType::WARNING,
-                            "You are using the deprecated config filename 'postgrestools.jsonc'. \
-                             Please rename it to 'postgres-language-server.jsonc'. \
-                             Support for the old filename will be removed in a future version.",
-                        )
-                        .await;
-                }
             }
             ConfigurationNotice::DeprecatedSettings(deprecations) => {
                 if !self

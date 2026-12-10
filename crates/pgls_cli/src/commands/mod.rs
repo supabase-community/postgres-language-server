@@ -89,8 +89,8 @@ pub enum PgLSCommand {
         unsafe_: bool,
 
         /// Only run the given lint rule or group, e.g. `--only=requireConcurrentIndexCreation` or
-        /// `--only=style`, also if the configuration disables it. Can be repeated. With `--fix`,
-        /// only its fixes are applied.
+        /// `--only=style`, or every lint rule with `--only=lint`, also if the configuration
+        /// disables it. Can be repeated. With `--fix`, only its fixes are applied.
         #[bpaf(long("only"), argument("GROUP|RULE"))]
         only: Vec<RuleSelector>,
 
@@ -153,12 +153,7 @@ pub enum PgLSCommand {
 
         /// Allows to set a custom file path to the configuration file,
         /// or a custom directory path to find `postgres-language-server.jsonc`
-        #[bpaf(
-            env("PGLS_CONFIG_PATH"),
-            env("PGT_CONFIG_PATH"),
-            long("config-path"),
-            argument("PATH")
-        )]
+        #[bpaf(env("PGLS_CONFIG_PATH"), long("config-path"), argument("PATH"))]
         config_path: Option<PathBuf>,
     },
 
@@ -178,12 +173,7 @@ pub enum PgLSCommand {
 
         /// Allows to set a custom file path to the configuration file,
         /// or a custom directory path to find `postgres-language-server.jsonc`
-        #[bpaf(
-            env("PGLS_CONFIG_PATH"),
-            env("PGT_CONFIG_PATH"),
-            long("config-path"),
-            argument("PATH")
-        )]
+        #[bpaf(env("PGLS_CONFIG_PATH"), long("config-path"), argument("PATH"))]
         config_path: Option<PathBuf>,
         /// Bogus argument to make the command work with vscode-languageclient
         #[bpaf(long("stdio"), hide, hide_usage, switch)]
@@ -236,7 +226,6 @@ pub enum PgLSCommand {
         /// Allows to change the log level. Default is debug. This will only affect "pgls*" crates. All others are logged with info level.
         #[bpaf(
             env("PGLS_LOG_LEVEL"),
-            env("PGT_LOG_LEVEL"),
             long("log-level"),
             argument("none|trace|debug|info|warn|error"),
             fallback(LoggingLevel::Debug),
@@ -247,7 +236,6 @@ pub enum PgLSCommand {
         /// Allows to change the logging format kind. Default is hierarchical.
         #[bpaf(
             env("PGLS_LOG_KIND"),
-            env("PGT_LOG_KIND"),
             long("log-kind"),
             argument("hierarchical|bunyan"),
             fallback(String::from("hierarchical"))
@@ -258,12 +246,7 @@ pub enum PgLSCommand {
         stop_on_disconnect: bool,
         /// Allows to set a custom file path to the configuration file,
         /// or a custom directory path to find `postgres-language-server.jsonc`
-        #[bpaf(
-            env("PGLS_CONFIG_PATH"),
-            env("PGT_CONFIG_PATH"),
-            long("config-path"),
-            argument("PATH")
-        )]
+        #[bpaf(env("PGLS_CONFIG_PATH"), long("config-path"), argument("PATH"))]
         config_path: Option<PathBuf>,
     },
     #[bpaf(command("__print_socket"), hide)]
@@ -277,7 +260,6 @@ pub struct LogOptions {
     /// Allows to change the prefix applied to the file name of the logs.
     #[bpaf(
         env("PGLS_LOG_PREFIX_NAME"),
-        env("PGT_LOG_PREFIX_NAME"),
         long("log-prefix-name"),
         argument("STRING"),
         fallback(String::from("server.log")),
@@ -288,7 +270,6 @@ pub struct LogOptions {
     /// Allows to change the folder where logs are stored.
     #[bpaf(
         env("PGLS_LOG_PATH"),
-        env("PGT_LOG_PATH"),
         long("log-path"),
         argument("PATH"),
         fallback(pgls_fs::ensure_cache_dir().join("pgls-logs")),

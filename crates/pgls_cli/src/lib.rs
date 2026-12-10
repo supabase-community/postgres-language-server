@@ -267,10 +267,6 @@ impl<'app> CliSession<'app> {
 
     fn print_configuration_notice(&mut self, notice: &ConfigurationNotice) {
         match notice {
-            ConfigurationNotice::DeprecatedFileName(_) => self.console().log(markup! {
-                <Warn>"Warning: "</Warn>
-                "Deprecated config filename detected. Use 'postgres-language-server.jsonc'.\n"
-            }),
             // On stderr, so that it doesn't end up in the output of a reporter or of `format`.
             ConfigurationNotice::UserConfiguration { file_path, .. } => {
                 self.console().error(markup! {

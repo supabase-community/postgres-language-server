@@ -18,6 +18,8 @@ use std::collections::HashMap;
 use std::str::FromStr;
 
 use lsp_types::*;
+use pgls_configuration::PartialConfiguration;
+use pgls_configuration::removed::RemovedSetting;
 use pgls_line_index::{LineIndex, PositionEncoding, WideEncoding, WideLineCol, changed_range};
 use pgls_text_size::TextSize;
 use serde::{Deserialize, Serialize};
@@ -698,8 +700,9 @@ impl LspHandler {
     /// Replaces the configuration with `configuration`, in the shape of
     /// `postgres-language-server.jsonc`.
     fn configure(&mut self, configuration: Value) -> Result<(), WasmError> {
-        let configuration = serde_json::from_value(configuration)
-            .map_err(|e| WasmError::InvalidConfiguration(e.to_string()))?;
+        let configuration = PartialConfiguration::deserialize(&configuration).map_err(|e| {
+            WasmError::InvalidConfiguration(RemovedSetting::error_message(&configuration, &e))
+        })?;
         self.workspace.set_configuration(configuration)
     }
 

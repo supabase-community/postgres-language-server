@@ -531,7 +531,7 @@ async fn server_shutdown() -> Result<()> {
     let cancellation = factory.cancellation();
     let cancellation = cancellation.notified();
 
-    // this is called when `postgrestools stop` is run by the user
+    // this is called when `postgres-language-server stop` is run by the user
     server.pgls_shutdown().await?;
 
     cancellation.await;
@@ -2331,7 +2331,7 @@ async fn cancel_request_cancels_the_executed_statement(test_db: PgPool) -> Resul
 }
 
 #[pgls_test_utils::db_test]
-async fn test_invalidate_schema_cache(test_db: PgPool) -> Result<()> {
+async fn test_invalidate_snapshot(test_db: PgPool) -> Result<()> {
     let factory = ServerFactory::default();
     let mut fs = MemoryFileSystem::default();
 
@@ -2443,7 +2443,7 @@ async fn test_invalidate_schema_cache(test_db: PgPool) -> Result<()> {
     // Invalidate the schemas loaded from database connections
     server
         .request::<_, ()>(
-            "pgls/invalidate_schema_cache",
+            "pgls/invalidate_snapshot",
             "_invalidate_cache",
             serde_json::json!({ "scope": "connections" }),
         )
@@ -2484,7 +2484,7 @@ async fn test_invalidate_schema_cache(test_db: PgPool) -> Result<()> {
 
     assert!(
         has_name_after,
-        "Column 'name' should be in completions after schema cache invalidation"
+        "Column 'name' should be in completions after the snapshot is invalidated"
     );
 
     server.shutdown().await?;
@@ -4040,7 +4040,7 @@ async fn semantic_token_count(server: &mut Server) -> Result<usize> {
     })
 }
 
-/// Inlay hints and semantic tokens are refreshed when the schema cache is invalidated and when the
+/// Inlay hints and semantic tokens are refreshed when the snapshot is invalidated and when the
 /// configuration changes, and the configuration can turn them off.
 #[pgls_test_utils::db_test]
 async fn test_editor_features_refresh_and_settings(test_db: PgPool) -> Result<()> {
@@ -4116,7 +4116,7 @@ async fn test_editor_features_refresh_and_settings(test_db: PgPool) -> Result<()
             "workspace/executeCommand",
             "_invalidate",
             ExecuteCommandParams {
-                command: "pgls.invalidateSchemaCache".to_string(),
+                command: "pgls.invalidateSnapshot".to_string(),
                 arguments: vec![],
                 ..Default::default()
             },

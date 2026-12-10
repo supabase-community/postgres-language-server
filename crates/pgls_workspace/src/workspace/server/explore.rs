@@ -56,7 +56,7 @@ use super::connection_key::ConnectionKey;
 use super::document_cache::{DatabaseResults, StatementDatabaseResult};
 use super::state::{Effect, Event, FileSnapshot, WorkspaceState};
 use crate::diagnostics::DatabaseConnectionError;
-use crate::workspace::{ProjectKey, SchemaCacheScope, UpdateSettingsParams};
+use crate::workspace::{ProjectKey, SnapshotScope, UpdateSettingsParams};
 
 /// The most states an exploration visits; the bounds of the tests stay below.
 const STATES_MAX: usize = 4_000_000;
@@ -484,7 +484,7 @@ impl World {
             }
             Choice::Invalidate => {
                 self.changes += 1;
-                let scope = SchemaCacheScope::Connections;
+                let scope = SnapshotScope::Connections;
                 assert!(
                     self.step(self.now, Event::InvalidateCatalog { scope })
                         .is_none()

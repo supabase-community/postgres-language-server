@@ -16,7 +16,7 @@ use crate::{
     WorkspaceError,
     settings::{PathSettings, Settings, WorkspaceSettings},
     workspace::{
-        NestedSettingsError, ProjectKey, SchemaCacheScope, UpdateNestedSettingsParams,
+        NestedSettingsError, ProjectKey, SnapshotScope, UpdateNestedSettingsParams,
         UpdateNestedSettingsResult, UpdateSettingsParams,
     },
 };
@@ -73,7 +73,7 @@ pub(super) enum Event {
         results: DatabaseResults,
     },
     /// The client asked to load the catalogs of `scope` again.
-    InvalidateCatalog { scope: SchemaCacheScope },
+    InvalidateCatalog { scope: SnapshotScope },
     /// The catalog from JSON was set or cleared.
     SchemaJson(Option<Arc<Snapshot>>),
     /// A deadline of [`WorkspaceState::next_deadline`] passed.

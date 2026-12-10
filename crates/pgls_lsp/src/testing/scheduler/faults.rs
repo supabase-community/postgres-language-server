@@ -53,8 +53,8 @@ use pgls_workspace::workspace::server::simulated::{
 };
 use pgls_workspace::workspace::server::{BackoffDurations, Clock, WorkspaceServer};
 use pgls_workspace::workspace::{
-    GetFileContentParams, InvalidateSchemaCacheParams, NestedSettingsParams, ProjectKey,
-    RegisterProjectFolderParams, SchemaCacheScope, StatementId, UnregisterProjectFolderParams,
+    GetFileContentParams, InvalidateSnapshotParams, NestedSettingsParams, ProjectKey,
+    RegisterProjectFolderParams, SnapshotScope, StatementId, UnregisterProjectFolderParams,
     UpdateNestedSettingsParams, UpdateSettingsParams,
 };
 use tower_lsp_server::ls_types::Uri;
@@ -239,7 +239,7 @@ pub(super) enum Act {
         doc: usize,
         execution: usize,
     },
-    Invalidate(SchemaCacheScope),
+    Invalidate(SnapshotScope),
     /// Sets or clears the catalog from JSON.
     SchemaJson(bool),
 }
@@ -315,8 +315,8 @@ impl Picker {
                 execution: self.pick(EXECUTIONS.len()),
             },
             _ => match self.pick(3) {
-                0 => Act::Invalidate(SchemaCacheScope::Connections),
-                1 => Act::Invalidate(SchemaCacheScope::All),
+                0 => Act::Invalidate(SnapshotScope::Connections),
+                1 => Act::Invalidate(SnapshotScope::All),
                 _ => Act::SchemaJson(self.pick(2) == 0),
             },
         }
@@ -380,8 +380,8 @@ impl Faults {
             if self.scratch.schema(database) != schema {
                 self.scratch.set_schema(database, schema);
                 scratch
-                    .invalidate_schema_cache(InvalidateSchemaCacheParams {
-                        scope: SchemaCacheScope::Connections,
+                    .invalidate_snapshot(InvalidateSnapshotParams {
+                        scope: SnapshotScope::Connections,
                     })
                     .unwrap();
             }
@@ -761,7 +761,7 @@ impl World {
             }
             Act::Invalidate(scope) => {
                 let (live, _) = workspaces.live.as_ref().unwrap();
-                live.invalidate_schema_cache(InvalidateSchemaCacheParams { scope })
+                live.invalidate_snapshot(InvalidateSnapshotParams { scope })
                     .unwrap();
                 self.send(Message::Refresh);
             }

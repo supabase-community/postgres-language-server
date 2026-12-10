@@ -15,6 +15,7 @@ pub mod linter;
 pub mod migrations;
 pub mod pglinter;
 pub mod plpgsql_check;
+pub mod removed;
 pub mod rules;
 pub mod semantic_tokens;
 pub mod splinter;
@@ -236,14 +237,7 @@ impl PartialConfiguration {
 
     /// A message for each deprecated setting in use.
     pub fn deprecations(&self) -> Vec<String> {
-        let mut deprecations = match &self.linter {
-            Some(linter) => {
-                let rules = linter.get_rules();
-                let groups = linter.groups.clone().unwrap_or_default();
-                LinterRuleSettings::new(&rules, &groups).deprecations()
-            }
-            None => Vec::new(),
-        };
+        let mut deprecations = Vec::new();
         if self
             .migrations
             .as_ref()
