@@ -1046,7 +1046,10 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     /// aren't known.
     ///
     /// Cost: [`AnalysedFileContext::transition_tables`], once.
-    pub fn transition_tables(&self, file_context: &AnalysedFileContext) -> Option<&[TransitionTable]> {
+    pub fn transition_tables(
+        &self,
+        file_context: &AnalysedFileContext,
+    ) -> Option<&[TransitionTable]> {
         self.transition_tables
             .get_or_init(|| {
                 if self.function.fn_is_trigger() != PLpgSqlTrigtype::PlpgsqlDmlTrigger {

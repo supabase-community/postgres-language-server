@@ -284,15 +284,16 @@ impl<'a> AnalysedFileContext<'a> {
         let search_path = self.session.search_path();
         let mut triggers = 0usize;
         let mut tables: Vec<TransitionTable> = Vec::new();
-        let mut add = |name: &str, table: &Option<(String, String)>| {
-            match tables.iter_mut().find(|known| known.name == name) {
-                Some(known) if known.table != *table => known.table = None,
-                Some(_) => {}
-                None => tables.push(TransitionTable {
-                    name: name.to_owned(),
-                    table: table.clone(),
-                }),
-            }
+        let mut add = |name: &str, table: &Option<(String, String)>| match tables
+            .iter_mut()
+            .find(|known| known.name == name)
+        {
+            Some(known) if known.table != *table => known.table = None,
+            Some(_) => {}
+            None => tables.push(TransitionTable {
+                name: name.to_owned(),
+                table: table.clone(),
+            }),
         };
         // The table of a trigger, by schema and name, as the function sees it.
         let table_of = |schema: Option<&str>, name: &str| {

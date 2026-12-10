@@ -65,7 +65,9 @@ pub(super) fn resolve_range_var(r: &mut Resolver, n: &RangeVar) -> Item {
     // [`SPI_register_trigger_data`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L3364
     if is_unqualified && let Some(transition) = r.transition_table(&n.relname) {
         let columns = transition.table.as_ref().and_then(|(schema, name)| {
-            let relation = r.catalog.relation(Some(schema.as_str()), name, r.search_path);
+            let relation = r
+                .catalog
+                .relation(Some(schema.as_str()), name, r.search_path);
             relation.found()?.columns
         });
         let columns: Columns = columns.map(|columns| columns.into_iter().map(Into::into).collect());
