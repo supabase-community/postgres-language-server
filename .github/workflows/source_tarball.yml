@@ -90,6 +90,9 @@ jobs:
         run: |
           make -j"$(getconf _NPROCESSORS_ONLN)"
           make install prefix="$RUNNER_TEMP/libpg_query"
+        env:
+          # Room for the longer install name set below, which Homebrew's compiler shim leaves too.
+          LDFLAGS: ${{ runner.os == 'macOS' && '-Wl,-headerpad_max_install_names' || '' }}
 
       # The dylib's install name is a bare file name; Homebrew sets it to the absolute path and
       # signs the dylib again, so the CLI finds it without `DYLD_LIBRARY_PATH`.
