@@ -240,6 +240,14 @@ export interface Trigger {
   affected: TriggerAffected;
   events: TriggerEvent[];
   name: string;
+  /**
+   * The name of the transition table of `REFERENCING NEW TABLE AS name`.
+   */
+  new_table?: string;
+  /**
+   * The name of the transition table of `REFERENCING OLD TABLE AS name`.
+   */
+  old_table?: string;
   proc_name: string;
   proc_schema: string;
   table_name: string;

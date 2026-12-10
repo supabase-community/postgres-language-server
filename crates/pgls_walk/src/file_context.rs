@@ -3,8 +3,11 @@
 use std::cell::OnceCell;
 
 use pgls_catalog::{Catalog, Session};
-use pgls_query::{NodeEnum, protobuf::AlterTableType};
-use pgls_resolve::{Resolution, ResolveParams, resolve};
+use pgls_query::{
+    NodeEnum, QualifiedName,
+    protobuf::{AlterTableType, CreateTrigStmt},
+};
+use pgls_resolve::{FunctionContext, Resolution, ResolveParams, resolve};
 use pgls_text_size::TextSize;
 
 use crate::{AnalysableStatement, is_plain_query};
@@ -66,6 +69,9 @@ pub struct AnalysedFileContext<'a> {
     resolve_options: ResolveOptions,
     /// The resolution of the current statement, once something asked for it.
     resolution: OnceCell<Resolution>,
+    /// The indices in `stmts` of the `CREATE TRIGGER` statements, once needed, see
+    /// [`Self::triggers_of`].
+    triggers: OnceCell<Vec<usize>>,
 }
 
 impl<'a> AnalysedFileContext<'a> {
@@ -83,6 +89,7 @@ impl<'a> AnalysedFileContext<'a> {
             terminated: true,
             resolve_options: ResolveOptions::default(),
             resolution: OnceCell::new(),
+            triggers: OnceCell::new(),
         }
     }
 
@@ -205,6 +212,8 @@ impl<'a> AnalysedFileContext<'a> {
                 .resolve_options
                 .collect_references
                 .of(function.is_some());
+            let transition_tables = function.and_then(|function| self.transition_tables(function));
+            let function = function.map(|function| (function, transition_tables.as_deref()));
             let mut resolution =
                 self.resolve_with(&stmt.root, self.catalog(), function, sql, references);
             if stmt.is_plpgsql() && !resolution.findings.is_empty() {
@@ -226,11 +235,13 @@ impl<'a> AnalysedFileContext<'a> {
         })
     }
 
+    /// `function` is the function whose body `stmt` is in, with the names of the transition
+    /// tables of its triggers, see [`Self::transition_tables`].
     fn resolve_with(
         &self,
         stmt: &NodeEnum,
         catalog: &Catalog,
-        function: Option<&pgls_resolve::FunctionContext>,
+        function: Option<(&FunctionContext, Option<&[String]>)>,
         sql: Option<&str>,
         collect_references: bool,
     ) -> Resolution {
@@ -238,11 +249,79 @@ impl<'a> AnalysedFileContext<'a> {
             stmt,
             catalog,
             search_path: self.session.search_path(),
-            function,
+            function: function.map(|(function, _)| function),
+            transition_tables: function.and_then(|(_, names)| names),
             sql,
             collect_references,
             collect_lookups: self.resolve_options.collect_lookups,
         })
+    }
+
+    /// The names of the transition tables of the triggers that run `function`, a PL/pgSQL trigger
+    /// function for `INSERT`, `UPDATE` and `DELETE`: those of the `CREATE TRIGGER` statements of
+    /// the file that run a function of its name, before or after it, and of the triggers of the
+    /// database ([`CreateTrigger`]). `None` for other functions, and if neither is known: without
+    /// a database and without such a statement, or after a statement the catalog can't model, a
+    /// trigger may give any name to its transition tables.
+    ///
+    /// Cost: [`Self::triggers_of`], and a pass over the triggers of the database.
+    ///
+    /// [`CreateTrigger`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/trigger.c#L161
+    fn transition_tables(&self, function: &FunctionContext) -> Option<Vec<String>> {
+        if !function
+            .plpgsql
+            .as_ref()
+            .is_some_and(|scope| scope.names.dml_trigger)
+        {
+            return None;
+        }
+        let catalog = self.catalog();
+        let name = function.function_name.as_str();
+        let mut file = self.triggers_of(name).peekable();
+        if catalog.is_tainted() || (!catalog.has_base() && file.peek().is_none()) {
+            return None;
+        }
+        let mut names: Vec<String> = file
+            .flat_map(|trigger| &trigger.transition_rels)
+            .filter_map(|relation| match &relation.node {
+                Some(NodeEnum::TriggerTransition(transition)) => Some(transition.name.clone()),
+                _ => None,
+            })
+            .collect();
+        for trigger in catalog.snapshot_triggers_of(name) {
+            names.extend(trigger.old_table.iter().chain(&trigger.new_table).cloned());
+        }
+        Some(names)
+    }
+
+    /// The `CREATE TRIGGER` statements of the file, or of its section, that execute a function
+    /// named `function`, in any schema, before and after the current statement: a trigger
+    /// function runs from the triggers created after it too.
+    ///
+    /// Cost: a pass over the statements once, to find those that create triggers, then a pass
+    /// over them.
+    pub fn triggers_of<'s>(
+        &'s self,
+        function: &'s str,
+    ) -> impl Iterator<Item = &'a CreateTrigStmt> + 's {
+        let stmts = self.stmts;
+        let triggers = self.triggers.get_or_init(|| {
+            stmts
+                .iter()
+                .enumerate()
+                .filter(|(_, stmt)| matches!(stmt, NodeEnum::CreateTrigStmt(_)))
+                .map(|(index, _)| index)
+                .collect()
+        });
+        triggers
+            .iter()
+            .filter_map(move |&index| match stmts.get(index) {
+                Some(NodeEnum::CreateTrigStmt(trigger)) => Some(&**trigger),
+                _ => None,
+            })
+            .filter(move |trigger| {
+                QualifiedName::of(&trigger.funcname).is_some_and(|name| name.name == function)
+            })
     }
 
     /// The catalog of the file with the objects that the statements after the current one

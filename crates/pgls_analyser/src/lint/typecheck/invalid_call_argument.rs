@@ -101,6 +101,7 @@ impl LinterRule for InvalidCallArgument {
                 catalog,
                 search_path: ctx.session().search_path(),
                 function: Some(scope),
+                transition_tables: None,
                 sql: None,
                 collect_references: true,
                 collect_lookups: false,

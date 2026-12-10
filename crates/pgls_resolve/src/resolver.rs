@@ -61,6 +61,8 @@ pub(super) struct Resolver<'a> {
     /// Whether a name that is both a PL/pgSQL variable and a column is reported. See
     /// [`Resolver::reporting_variable_conflicts`].
     variable_conflicts: bool,
+    /// See [`Resolver::with_transition_tables`].
+    transition_tables: Option<&'a [String]>,
 }
 
 /// What a name in a function body that may not be a column means: a parameter, a variable of a
@@ -110,7 +112,15 @@ impl<'a> Resolver<'a> {
             query_depth: 0,
             subquery_outputs: FxHashMap::default(),
             variable_conflicts: false,
+            transition_tables: None,
         }
+    }
+
+    /// Sets the names of the transition tables of the triggers that run the PL/pgSQL trigger
+    /// function being resolved, if they are known, see [`Self::may_be_transition_table`].
+    pub(crate) fn with_transition_tables(mut self, names: Option<&'a [String]>) -> Self {
+        self.transition_tables = names;
+        self
     }
 
     /// Reports names that are both a PL/pgSQL variable and a column under
@@ -356,12 +366,23 @@ impl<'a> Resolver<'a> {
 
     /// Whether a relation may be a transition table of a trigger that calls the PL/pgSQL trigger
     /// function being resolved, like `new_table` in `REFERENCING NEW TABLE AS new_table`, which
-    /// queries reference by unqualified name ([`scanNameSpaceForENR`]). The names of transition
-    /// tables aren't known, so any name may be one, even that of a relation in the catalog.
+    /// queries reference by unqualified name ([`scanNameSpaceForENR`]). Without the names of the
+    /// transition tables of its triggers, any name may be one, even that of a relation in the
+    /// catalog.
     ///
     /// [`scanNameSpaceForENR`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_relation.c#L210
-    pub(crate) fn may_be_transition_table(&self, schema: Option<&str>) -> bool {
-        schema.is_none() && self.plpgsql().is_some_and(|scope| scope.names.dml_trigger)
+    pub(crate) fn may_be_transition_table(&self, schema: Option<&str>, name: &str) -> bool {
+        schema.is_none()
+            && self.plpgsql().is_some_and(|scope| scope.names.dml_trigger)
+            && self
+                .transition_tables
+                .is_none_or(|names| names.iter().any(|known| known == name))
+    }
+
+    /// Whether an unqualified relation is one of the known transition tables of the triggers that
+    /// call the PL/pgSQL trigger function being resolved, see [`Self::may_be_transition_table`].
+    pub(crate) fn is_transition_table(&self, name: &str) -> bool {
+        self.transition_tables.is_some() && self.may_be_transition_table(None, name)
     }
 
     /// The type of what `name` means, if it is certain.

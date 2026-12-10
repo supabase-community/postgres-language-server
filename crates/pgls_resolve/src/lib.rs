@@ -127,6 +127,10 @@ pub struct ResolveParams<'a> {
     pub search_path: &'a [String],
     /// Set when the statement is in the body of a SQL or PL/pgSQL function.
     pub function: Option<&'a FunctionContext>,
+    /// The names of the transition tables of the triggers that run the PL/pgSQL trigger function
+    /// of `function`, like `new_table` in `REFERENCING NEW TABLE AS new_table`. `None` if they
+    /// aren't known, so that any name may be one.
+    pub transition_tables: Option<&'a [String]>,
     /// The statement text, used to compute the spans of findings and references.
     pub sql: Option<&'a str>,
     /// Whether to collect the [`Resolution::references`].
@@ -517,6 +521,7 @@ pub fn resolve(params: ResolveParams<'_>) -> Resolution {
         params.sql,
     )
     .collecting(params.collect_references, params.collect_lookups)
+    .with_transition_tables(params.transition_tables)
     .reporting_variable_conflicts(resolves_variables(params.stmt));
     let mut output = nodes::resolve_statement(&mut resolver, params.stmt);
     // Only the entries of a relation's columns need spans, and computing them scans the tokens
@@ -550,6 +555,7 @@ pub fn query_columns(
         catalog,
         search_path,
         function,
+        transition_tables: None,
         sql: None,
         collect_references: false,
         collect_lookups: false,
@@ -570,6 +576,7 @@ pub(crate) fn apply_resolved(
         catalog,
         search_path,
         function: None,
+        transition_tables: None,
         sql: None,
         collect_references: false,
         collect_lookups: false,

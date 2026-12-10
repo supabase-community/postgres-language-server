@@ -59,9 +59,13 @@ pub(super) fn resolve_range_var(r: &mut Resolver, n: &RangeVar) -> Item {
         }
         return item;
     }
+    // Its columns are those of the table of the trigger, which isn't followed.
+    if is_unqualified && r.is_transition_table(&n.relname) {
+        return Item::named(Some(ref_name(n).to_owned()), None, false);
+    }
     let mut item = resolve_target_relation(r, n);
     // A transition table hides the relation of the same name, with other columns.
-    if is_unqualified && item.columns.is_some() && r.may_be_transition_table(None) {
+    if is_unqualified && item.columns.is_some() && r.may_be_transition_table(None, &n.relname) {
         r.depends_on_file();
         item.columns = None;
         item.types_known = false;
@@ -167,7 +171,7 @@ pub(super) fn lookup_relation(r: &mut Resolver, n: &RangeVar) -> ResolvedRelatio
                 source,
             }
         }
-        Lookup::Missing if r.may_be_transition_table(schema) => {
+        Lookup::Missing if r.may_be_transition_table(schema, name.name) => {
             r.depends_on_file();
             unknown
         }
