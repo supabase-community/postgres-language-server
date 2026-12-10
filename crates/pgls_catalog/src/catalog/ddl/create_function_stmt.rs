@@ -190,26 +190,27 @@ impl Catalog {
     /// Whether the function `name`, with the input argument types `inputs`, is the one that
     /// `create` creates, both looked up with `search_path`, like a later `ALTER FUNCTION` or
     /// `CREATE OR REPLACE FUNCTION` finds it ([`LookupFuncWithArgs`]): the same schema and name,
-    /// and the same input types, like `int` and `integer`. `inputs` is `None` for a statement
-    /// that doesn't list them, like `ALTER FUNCTION f`, which Postgres only accepts if the name is
-    /// unique. An unqualified name is taken to be in the schema that `create` creates in, and a
-    /// type the catalog doesn't know only matches a type with the same name.
+    /// and the same input types, like `int` and `integer`. `function` is the name the function
+    /// has by then: that of `create`, or the one a `RENAME TO` or `SET SCHEMA` gave it. `inputs`
+    /// is `None` for a statement that doesn't list them, like `ALTER FUNCTION f`, which Postgres
+    /// only accepts if the name is unique. An unqualified name is taken to be in the schema that
+    /// `create` creates in, and a type the catalog doesn't know only matches a type with the
+    /// same name.
     ///
     /// [`LookupFuncWithArgs`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c#L2259
     pub fn is_function_of<'t>(
         &self,
         create: &CreateFunctionStmt,
+        function: QualifiedName,
         name: &[Node],
         inputs: Option<impl Iterator<Item = &'t TypeName> + Clone>,
         search_path: &[String],
     ) -> bool {
-        let (Some(created), Some(named)) =
-            (QualifiedName::of(&create.funcname), QualifiedName::of(name))
-        else {
+        let Some(named) = QualifiedName::of(name) else {
             return false;
         };
-        if created.name != named.name
-            || self.creation_schema(created.schema, search_path)
+        if function.name != named.name
+            || self.creation_schema(function.schema, search_path)
                 != self.creation_schema(named.schema, search_path)
         {
             return false;

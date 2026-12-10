@@ -36,6 +36,10 @@ declare_lint_rule! {
     /// `IMMUTABLE`, it casts only literals, and no value of it has a type that Postgres may
     /// convert with a function that isn't `IMMUTABLE`, like `timestamptz`, `date` or `regclass`.
     ///
+    /// The volatility is the one the file leaves the function with, like for
+    /// `noWriteInStableFunction`: a later `ALTER FUNCTION` changes it, and a later
+    /// `CREATE OR REPLACE` replaces the function, so only that statement is checked.
+    ///
     /// A `STABLE` function sees the snapshot of the statement that calls it, not the changes
     /// that statement makes. Check that the callers don't rely on them before you change it.
     ///
@@ -82,8 +86,16 @@ impl LinterRule for PreferLowerVolatility {
         let NodeEnum::CreateFunctionStmt(create) = ctx.stmt() else {
             return Vec::new();
         };
-        let declared = Behavior::of_options(&create.options).unwrap_or(Behavior::Volatile);
-        if create.is_procedure || declared == Behavior::Immutable || Self::returns_nothing(create) {
+        if create.is_procedure || Self::returns_nothing(create) {
+            return Vec::new();
+        }
+        // A later `ALTER FUNCTION` changes the volatility; a later `CREATE OR REPLACE` replaces
+        // it.
+        let Some(later) = ctx.later_function_actions(create) else {
+            return Vec::new();
+        };
+        let declared = Behavior::of_function(create, &later);
+        if declared == Behavior::Immutable {
             return Vec::new();
         }
         let Some(plpgsql) = ctx.plpgsql() else {

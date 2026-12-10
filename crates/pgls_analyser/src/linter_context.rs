@@ -174,45 +174,78 @@ where
 
     /// The actions of the `ALTER FUNCTION` and `ALTER PROCEDURE` statements after the current
     /// statement, `create`, that alter the function it creates, in order, see
-    /// [`Catalog::is_function_of`]. `None` if a later `CREATE OR REPLACE` replaces the function
-    /// along with its options ([`ProcedureCreate`]): the rules check that statement instead.
+    /// [`Catalog::is_function_of`]. They follow the function when a `RENAME TO` or `SET SCHEMA`
+    /// gives it a new name, and stop at a `DROP FUNCTION` of it: the statements after it are of
+    /// another function. `None` if a later `CREATE OR REPLACE` replaces the function along with
+    /// its options ([`ProcedureCreate`]): the rules check that statement instead.
     ///
     /// Cost: a binary search for the later statements of functions with the name, see
-    /// [`AnalysedFileContext::later_function_stmts`], and a comparison of their argument types.
+    /// [`AnalysedFileContext::later_function_stmts`], and one more for each rename, and a
+    /// comparison of their argument types. Each rename starts after the statement that renames,
+    /// so each statement is looked at once at most.
     ///
     /// [`ProcedureCreate`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_proc.c#L376
-    pub fn later_function_actions(&self, create: &CreateFunctionStmt) -> Option<Vec<&'a [Node]>> {
+    pub fn later_function_actions<'c>(
+        &self,
+        create: &'c CreateFunctionStmt,
+    ) -> Option<Vec<&'a [Node]>>
+    where
+        'a: 'c,
+    {
         let catalog = self.catalog();
         let search_path = self.session().search_path();
         let mut actions = Vec::new();
-        let Some(name) = QualifiedName::of(&create.funcname) else {
+        // The name the function has after the statements so far.
+        let Some(mut function) = QualifiedName::of(&create.funcname) else {
             return Some(actions);
         };
-        for stmt in self.file_context.later_function_stmts(name.name) {
-            match stmt {
-                NodeEnum::AlterFunctionStmt(alter) => {
-                    let Some(object) = &alter.func else {
-                        continue;
-                    };
-                    let inputs = (!object.args_unspecified).then(|| {
-                        object.objargs.iter().filter_map(|arg| match &arg.node {
-                            Some(NodeEnum::TypeName(ty)) => Some(ty),
-                            _ => None,
-                        })
-                    });
-                    if catalog.is_function_of(create, &object.objname, inputs, search_path) {
-                        actions.push(alter.actions.as_slice());
-                    }
-                }
-                // Without `OR REPLACE`, Postgres rejects the statement and the function stays.
-                NodeEnum::CreateFunctionStmt(replacing) if replacing.replace => {
+        let mut after = None;
+        'renamed: loop {
+            for (position, stmt) in self.file_context.later_function_stmts(function.name, after) {
+                if let NodeEnum::CreateFunctionStmt(replacing) = stmt {
+                    // Without `OR REPLACE`, Postgres rejects the statement and the function stays.
                     let inputs = Some(replacing.input_types());
-                    if catalog.is_function_of(create, &replacing.funcname, inputs, search_path) {
+                    if replacing.replace
+                        && catalog.is_function_of(
+                            create,
+                            function,
+                            &replacing.funcname,
+                            inputs,
+                            search_path,
+                        )
+                    {
                         return None;
                     }
+                    continue;
                 }
-                _ => {}
+                let is_function = stmt.function_objects().any(|object| {
+                    catalog.is_function_of(
+                        create,
+                        function,
+                        &object.objname,
+                        object.input_types(),
+                        search_path,
+                    )
+                });
+                if !is_function {
+                    continue;
+                }
+                match stmt {
+                    NodeEnum::AlterFunctionStmt(alter) => actions.push(alter.actions.as_slice()),
+                    NodeEnum::RenameStmt(rename) => {
+                        function.name = &rename.newname;
+                        after = Some(position);
+                        continue 'renamed;
+                    }
+                    NodeEnum::AlterObjectSchemaStmt(stmt) => {
+                        function.schema = Some(&stmt.newschema);
+                    }
+                    // The function had its options until here.
+                    NodeEnum::DropStmt(_) => break 'renamed,
+                    _ => {}
+                }
             }
+            break;
         }
         Some(actions)
     }

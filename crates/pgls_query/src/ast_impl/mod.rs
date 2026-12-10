@@ -11,6 +11,7 @@ mod fetch_stmt;
 mod func_call;
 mod node;
 mod object_type;
+mod object_with_args;
 mod param_ref;
 mod plpgsql_datum;
 mod plpgsql_expr;
