@@ -18,15 +18,18 @@
 //!   with the line index of that text (I10);
 //! - whenever the server has nothing left to do, the client shows what a fresh session and
 //!   workspace publish for its texts (I5);
-//! - #1371: a probe that finds the database reachable after a run didn't, or after the session's
-//!   task learned that a request didn't, comes with a refresh: every document is checked again
-//!   and the client requests inlay hints and semantic tokens again. Whenever the server has
-//!   nothing left to do and the last probe found the database, nothing is left to refresh.
+//! - #1371: a probe of a document that finds its database after a request of the document didn't
+//!   comes with a refresh: the document is checked again and the client requests inlay hints and
+//!   semantic tokens again. Whenever the server has nothing left to do and the last probe found
+//!   the database, no open document shows a run or a request without it.
+//! - #1692: a probe checks again only its own document, and only if something of it was checked
+//!   without its database since it was last checked again: a run, a request or a probe of it that
+//!   didn't find the database. So a database that stays down checks nothing again endlessly.
 //!
 //! The database is not real: whether a run or request finds it is the choice of when it goes down
 //! or comes back. A run that doesn't find it backs the workspace off, so the probe after it
-//! doesn't find it either, as the workspace's backoff guarantees. A request's backoff may expire
-//! before the next probe, so a request doesn't.
+//! doesn't find it either, as the workspace's backoff guarantees, and says so, as the workspace's
+//! run does. A request's backoff may expire before the next probe, so a request doesn't.
 
 #![allow(
     clippy::unwrap_used,
@@ -223,6 +226,8 @@ struct AnalysisKey {
     /// The text that the workspace holds, if it has the document.
     file: Option<Arc<str>>,
     linter: bool,
+    /// Whether the run didn't find the database.
+    without_database: bool,
 }
 
 impl Workspaces {
@@ -422,9 +427,19 @@ struct World {
     /// Whether a probe finds the database as soon as it starts: when the database can't go
     /// down, the order of the probes only multiplies the states.
     probes_at_once: bool,
-    /// Whether a run didn't find the database, or the task learned that a request didn't, since
-    /// the last refresh.
-    without_database: bool,
+    /// Whether something of each document was checked without its database since it was last
+    /// checked again: a run or a request that didn't find it, or a probe of the document that
+    /// didn't (#1692).
+    unrefreshed: Vec<bool>,
+    /// Whether the newest run of each document whose diagnostics the session published didn't
+    /// find the database.
+    ran_without: Vec<bool>,
+    /// The runs in flight whose diagnostics the session drops: a newer run of their document
+    /// started, or it changed or closed since.
+    superseded: Vec<u64>,
+    /// Whether a request of each open document answered without the database since the client
+    /// last requested inlay hints and semantic tokens again.
+    answered_without: Vec<bool>,
     /// Whether the last probe found the database.
     probed: bool,
     /// The requests sent, `None` once answered.
@@ -455,7 +470,10 @@ impl World {
             probing: false,
             probe: None,
             probes_at_once: false,
-            without_database: false,
+            unrefreshed: vec![false; documents],
+            ran_without: vec![false; documents],
+            superseded: Vec::new(),
+            answered_without: vec![false; documents],
             probed: false,
             requests: Vec::new(),
             trace: Vec::new(),
@@ -523,7 +541,15 @@ impl World {
         }
         (self.linter, self.configured).hash(&mut state);
         (self.database, self.backoff, self.probing).hash(&mut state);
-        (self.without_database, self.probed).hash(&mut state);
+        let checked_without = (&self.unrefreshed, &self.ran_without, &self.answered_without);
+        (checked_without, self.probed).hash(&mut state);
+        let mut superseded: Vec<_> = self
+            .superseded
+            .iter()
+            .map(|&run| rank(&runs, run))
+            .collect();
+        superseded.sort_unstable();
+        superseded.hash(&mut state);
         (&self.client, &self.handled_opens).hash(&mut state);
         state.finish()
     }
@@ -691,15 +717,17 @@ impl World {
                 self.deliver(message, workspaces);
             }
             Choice::Execute(index) => {
-                // What the database adds to the diagnostics isn't simulated.
-                self.backoff |= !self.reaches_database();
-                self.without_database |= self.backoff;
+                // What the database adds to the diagnostics isn't simulated, only that the run
+                // says that it didn't find it.
+                let without_database = !self.reaches_database();
+                self.backoff |= without_database;
                 let analyse = &self.runs[index].0;
                 let doc = workspaces.doc(&analyse.uri);
                 let result = match &workspaces.live {
                     Some((live, key)) => {
                         let key = Workspaces::project_key(live, *key, &analyse.uri);
-                        let result = analyse.execute(&**live, key);
+                        let mut result = analyse.execute(&**live, key);
+                        result.1 |= without_database;
                         workspaces.results.push(result);
                         workspaces.results.len() - 1
                     }
@@ -708,12 +736,14 @@ impl World {
                         let key = AnalysisKey {
                             file,
                             linter: self.linter,
+                            without_database,
                         };
                         match workspaces.analyses.get(&key) {
                             Some(&result) => result,
                             None => {
                                 let file = key.file.as_deref();
-                                let result = workspaces.scratch_run(analyse, file, self.linter);
+                                let mut result = workspaces.scratch_run(analyse, file, self.linter);
+                                result.1 |= without_database;
                                 workspaces.results.push(result);
                                 let index = workspaces.results.len() - 1;
                                 workspaces.analyses.insert(key, index);
@@ -727,6 +757,13 @@ impl World {
             Choice::Complete(index) => {
                 let (analyse, result) = self.runs.remove(index);
                 let (diagnostics, without_database) = workspaces.results[result.unwrap()].clone();
+                let doc = workspaces.doc(&analyse.uri);
+                let published = !self.superseded.contains(&analyse.run) && diagnostics.is_some();
+                self.superseded.retain(|run| *run != analyse.run);
+                self.unrefreshed[doc] |= without_database;
+                if published {
+                    self.ran_without[doc] = without_database;
+                }
                 let event = Event::Analysed {
                     slot: analyse.slot,
                     run: analyse.run,
@@ -749,7 +786,7 @@ impl World {
             Choice::Probed if workspaces.faults.is_some() => {
                 let uri = self.start_probe();
                 let probed = workspaces.probe(&uri);
-                self.probed_with(probed, workspaces);
+                self.probed_with(&uri, probed, workspaces);
             }
             Choice::Read(index) if workspaces.faults.is_some() => {
                 let request = self.requests[index].take().unwrap();
@@ -760,15 +797,13 @@ impl World {
             }
             Choice::Act(act) => self.act_with_faults(act, workspaces),
             Choice::Probed => {
-                self.probing = false;
+                let uri = self.start_probe();
                 let reachable = self.database && !std::mem::take(&mut self.backoff);
-                self.probed = reachable;
                 let probed = Event::Probed {
                     reachable,
                     retry_after: None,
                 };
-                self.step(probed, workspaces);
-                self.check_refreshed();
+                self.probed_with(&uri, probed, workspaces);
             }
             Choice::Read(index) => {
                 let request = self.requests[index].take().unwrap();
@@ -787,13 +822,39 @@ impl World {
         self.database && !self.backoff
     }
 
-    /// #1371: once a probe found the database, nothing checked without it is left, unless a run
-    /// didn't find it since, whose probe won't either.
-    fn check_refreshed(&self) {
+    /// #1371: once a probe of `doc` found its database, no request of `doc` that answered
+    /// without it is left.
+    fn check_refreshed(&self, doc: usize) {
         assert!(
-            !(self.probed && !self.backoff && self.without_database),
-            "#1371: the database is back, but what was checked without it isn't again"
+            !(self.probed && self.answered_without[doc]),
+            "#1371: the database of document {doc} is back, but a request without it isn't checked again"
         );
+    }
+
+    /// #1371: whenever the server has nothing left to do and the last probe found the database,
+    /// no open document shows a request without it, nor, with `runs`, a run without it. With
+    /// [`faults`], whose settles compare every open document with a fresh workspace's (I5), only
+    /// the requests are checked.
+    fn check_checked_again(&self, runs: bool) {
+        if !self.probed || self.backoff {
+            return;
+        }
+        for (doc, client) in self.client.iter().enumerate() {
+            let ran_without = runs && self.ran_without[doc];
+            assert!(
+                !client.is_open || !(ran_without || self.answered_without[doc]),
+                "#1371: the database is back, but document {doc}, checked without it, isn't again"
+            );
+        }
+    }
+
+    /// Marks the runs in flight of `uri` as dropped, see [`World::superseded`].
+    fn supersede(&mut self, uri: &Uri) {
+        for (analyse, _) in &self.runs {
+            if analyse.uri == *uri && !self.superseded.contains(&analyse.run) {
+                self.superseded.push(analyse.run);
+            }
+        }
     }
 
     /// The task handles `message`.
@@ -815,10 +876,14 @@ impl World {
             },
             // The session ignores saves: the edits sent the text.
             Message::Save { .. } => return,
-            Message::Close { doc } => Event::DidClose { uri: uri(doc) },
+            Message::Close { doc } => {
+                self.answered_without[doc] = false;
+                Event::DidClose { uri: uri(doc) }
+            }
             Message::Refresh => Event::Refresh,
             Message::AnsweredWithoutDatabase { doc } => {
-                self.without_database = true;
+                self.unrefreshed[doc] = true;
+                self.answered_without[doc] |= self.core.snapshot(&uri(doc)).is_some();
                 Event::AnsweredWithoutDatabase { uri: uri(doc) }
             }
             Message::Snapshot { request } => {
@@ -833,8 +898,13 @@ impl World {
     }
 
     /// Steps the core with `event`, with the writes of the simulated workspace and the live one,
-    /// and does its effects as the session's task would start them.
-    fn step(&mut self, event: Event, workspaces: &mut Workspaces) {
+    /// and does its effects as the session's task would start them. Returns the documents whose
+    /// runs it started.
+    fn step(&mut self, event: Event, workspaces: &mut Workspaces) -> Vec<usize> {
+        let refresh = matches!(event, Event::Refresh);
+        if let Event::DidChange { uri, .. } | Event::DidClose { uri } = &event {
+            self.supersede(uri);
+        }
         let logged = workspaces
             .faults
             .is_some()
@@ -876,9 +946,18 @@ impl World {
             self.log
                 .push_back(format!("{:?}: {logged} -> {effects:?}", self.now));
         }
+        let mut started = Vec::new();
         for effect in effects {
             match effect {
-                Effect::Analyse(analyse) => self.runs.push((analyse, None)),
+                Effect::Analyse(analyse) => {
+                    let doc = workspaces.doc(&analyse.uri);
+                    self.supersede(&analyse.uri);
+                    if refresh {
+                        self.unrefreshed[doc] = false;
+                    }
+                    started.push(doc);
+                    self.runs.push((analyse, None));
+                }
                 Effect::Send {
                     uri,
                     version,
@@ -899,16 +978,16 @@ impl World {
                     self.probing = true;
                     self.probe = Some(uri);
                 }
-                Effect::RefreshEditorFeatures => self.without_database = false,
+                Effect::RefreshEditorFeatures => self.answered_without.fill(false),
             }
         }
         if self.probing && self.probes_at_once {
-            self.probing = false;
+            let uri = self.start_probe();
             let probed = Event::Probed {
                 reachable: true,
                 retry_after: None,
             };
-            self.step(probed, workspaces);
+            self.probed_with(&uri, probed, workspaces);
         }
         for (doc, uri) in workspaces.uris.iter().enumerate() {
             let snapshot = self.core.snapshot(uri).map(|doc| doc.generation);
@@ -923,6 +1002,7 @@ impl World {
         if let Some(faults) = &mut workspaces.faults {
             faults.check_core(&workspaces.live.as_ref().unwrap().0);
         }
+        started
     }
 
     /// The client receives `publish`, whose diagnostics are those of a fresh analysis of their
@@ -969,7 +1049,7 @@ impl World {
     /// I5: the client shows what a fresh workspace finds for its texts, and the clear of every
     /// time a closed document was open.
     fn check_converged(&mut self, workspaces: &mut Workspaces) {
-        self.check_refreshed();
+        self.check_checked_again(workspaces.faults.is_none());
         for (doc, slot) in self.client.iter().enumerate() {
             let expected = slot
                 .open()
@@ -1125,7 +1205,11 @@ impl World {
 /// - #1503: a request converted the offsets of a text that a change gave the workspace after its
 ///   snapshot with the snapshot's line index. The workspace refuses a read of another generation.
 /// - #1371: a document checked while the database was down wasn't checked again once it was back.
-///   A probe that finds the database after something was checked without it refreshes everything.
+///   A probe of a document that finds its database checks the document again if something of it
+///   was checked without the database, and probes the other documents that were.
+/// - #1692: with two databases, one down, a probe that found the other checked every document
+///   again, which checked the first's without it again, for as long as it stayed down. A probe
+///   checks again only its own document.
 #[cfg(test)]
 mod tests {
     use super::{Bounds, World};
