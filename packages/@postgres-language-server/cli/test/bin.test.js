@@ -63,17 +63,17 @@ describe("postgres-language-server bin", () => {
 });
 
 // The shim reads `ldd --version` to tell musl from glibc. These run a copy of it outside the
-// workspace, so no platform package resolves, on a stubbed x64 Linux with a fake `ldd` first on
-// the PATH, and check which platform package it then asks for.
+// workspace, so no platform package resolves, on a stubbed Linux with a fake `ldd` first on the
+// PATH, and check which platform package it then asks for.
 describe.skipIf(process.platform === "win32")("postgres-language-server bin platform", () => {
-  const resolvePackage = (lddScript) => {
+  const resolvePackage = (lddScript, arch = "x64") => {
     const dir = mkdtempSync(join(tmpdir(), "pgls-bin-"));
     writeFileSync(join(dir, "ldd"), `#!/bin/sh\n${lddScript}\n`, { mode: 0o755 });
-    const preload = join(dir, "linux-x64.cjs");
+    const preload = join(dir, `linux-${arch}.cjs`);
     writeFileSync(
       preload,
       'Object.defineProperty(process, "platform", { value: "linux" });\n' +
-        'Object.defineProperty(process, "arch", { value: "x64" });\n',
+        `Object.defineProperty(process, "arch", { value: "${arch}" });\n`,
     );
     const shim = join(dir, "postgres-language-server");
     copyFileSync(binPath, shim);
@@ -89,6 +89,12 @@ describe.skipIf(process.platform === "win32")("postgres-language-server bin plat
     // musl's ldd prints its version to stderr and exits 1
     expect(resolvePackage("echo 'musl libc (x86_64)' >&2; exit 1")).toBe(
       "@postgres-language-server/cli-x86_64-linux-musl",
+    );
+  });
+
+  it("picks the arm64 musl package when ldd is musl's", () => {
+    expect(resolvePackage("echo 'musl libc (aarch64)' >&2; exit 1", "arm64")).toBe(
+      "@postgres-language-server/cli-aarch64-linux-musl",
     );
   });
 
