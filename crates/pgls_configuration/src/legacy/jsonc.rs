@@ -40,7 +40,7 @@ pub(super) struct Member {
     pub(super) key_range: TextRange,
     pub(super) value: Node,
     /// The comma after the member, if it has one.
-    comma: Option<TextSize>,
+    pub(super) comma: Option<TextSize>,
 }
 
 /// What comes next in an open object or array.
@@ -270,6 +270,12 @@ impl<'a> Jsonc<'a> {
     pub(super) fn indent(&self, offset: TextSize) -> Option<&'a str> {
         let before = self.slice(self.line_start(offset)..usize::from(offset));
         before.chars().all(char::is_whitespace).then_some(before)
+    }
+
+    /// The text from `offset` to the end of its line.
+    pub(super) fn rest_of_line(&self, offset: TextSize) -> &'a str {
+        let offset = usize::from(offset);
+        self.slice(offset..self.next_line_start(offset))
     }
 
     /// The edit that renames `member` to `key`.
