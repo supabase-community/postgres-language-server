@@ -12,7 +12,7 @@ use pgls_query::{
 };
 
 use super::{
-    Finding, FindingKind, FunctionContext, FunctionParam, PlpgsqlScope, Reference, Resolution,
+    Finding, FindingKind, FunctionContext, PlpgsqlScope, Reference, Resolution,
     ResolvedCallArgument, VariableConflict,
     column_name::target_name_with,
     lookups::{LookupKind, SearchPathLookup},
@@ -23,7 +23,7 @@ use super::{
 };
 use pgls_catalog::TypeKind;
 use pgls_catalog::typing::{ResolvedFunction, Type, TypeId};
-use pgls_catalog::{Lookup, OperatorInfo};
+use pgls_catalog::{Lookup, OperatorInfo, TypeInfo};
 
 pub(super) struct Resolver<'a> {
     pub catalog: &'a Catalog,
@@ -270,12 +270,6 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// The parameter of the SQL function with this name.
-    pub(crate) fn function_param(&self, name: &str) -> Option<&'a FunctionParam> {
-        let index = self.function_param_index(name)?;
-        self.function?.params.get(index)
-    }
-
     /// The index of the parameter of the SQL function with this name.
     pub(crate) fn function_param_index(&self, name: &str) -> Option<usize> {
         self.function?
@@ -345,15 +339,61 @@ impl<'a> Resolver<'a> {
     ///
     /// [`resolve_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1083
     pub(crate) fn is_plpgsql_qualified_name(&self, qualifier: &str, name: &str) -> bool {
-        let Some(scope) = self.plpgsql() else {
-            return false;
-        };
-        if scope.labelled_variable(qualifier, name).is_some() {
-            return true;
+        matches!(
+            self.function_qualified_name(&[qualifier, name]),
+            Some((FunctionName::Variable(_), _))
+        )
+    }
+
+    /// What the qualified name `names`, of two or three names, means in the function body if it
+    /// isn't a column, with how many of the names it takes: one for a record or parameter, whose
+    /// field is the next name, two for a variable or parameter qualified with the label of its
+    /// block or the function's name, as in `label.name` or `label.record.field`. In PL/pgSQL see
+    /// [`crate::PlpgsqlScope::lookup_qualified`] ([`resolve_column_ref`]); in a SQL function,
+    /// `function.param`, `param.field` and `function.param.field` ([`sql_fn_post_column_ref`]).
+    ///
+    /// [`resolve_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1083
+    /// [`sql_fn_post_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/functions.c#L353
+    pub(crate) fn function_qualified_name(&self, names: &[&str]) -> Option<(FunctionName, usize)> {
+        let function = self.function?;
+        if let Some(scope) = self.plpgsql() {
+            let (found, used) = scope.lookup_qualified(names, &function.params)?;
+            let found = match found {
+                PlpgsqlName::Variable(index) => FunctionName::Variable(index),
+                PlpgsqlName::Param(index) => FunctionName::Param(index),
+                PlpgsqlName::Alias => FunctionName::Alias,
+            };
+            return Some((found, used));
         }
-        scope
-            .variable_named(qualifier)
-            .is_some_and(|variable| variable.record)
+        match names {
+            [first, second, ..] if *first == function.function_name => self
+                .function_param_index(second)
+                .map(|index| (FunctionName::Param(index), 2)),
+            [first, _] => self
+                .function_param_index(first)
+                .map(|index| (FunctionName::Param(index), 1)),
+            _ => None,
+        }
+    }
+
+    /// The composite type of what `name` means, whose fields its fields are, if it is certain:
+    /// that of a record variable, see [`crate::PlpgsqlScope::row_type`], or of a parameter, see
+    /// [`FunctionParam::row_type`].
+    ///
+    /// Cost: a type lookup.
+    pub(crate) fn function_name_row_type(&self, name: FunctionName) -> Option<TypeInfo> {
+        match name {
+            FunctionName::Variable(index) => {
+                self.plpgsql()?
+                    .row_type(index, self.catalog, self.search_path)
+            }
+            FunctionName::Param(index) => self
+                .function?
+                .params
+                .get(index)?
+                .row_type(self.catalog, self.search_path),
+            FunctionName::Alias => None,
+        }
     }
 
     /// Whether a relation may be a transition table of a trigger that calls the PL/pgSQL trigger
@@ -393,23 +433,25 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Records the parameter or variable that a name references.
-    pub(crate) fn record_function_name(&mut self, name: FunctionName, location: i32) {
+    /// Records the parameter or variable that the first `parts` names of the (possibly
+    /// qualified) name at `location` reference, like `outer.r` of `outer.r.id`.
+    pub(crate) fn record_function_name(&mut self, name: FunctionName, location: i32, parts: usize) {
         match name {
-            FunctionName::Param(index) => self.record_parameter(index, location),
-            FunctionName::Variable(index) => self.record_variable(index, location),
+            FunctionName::Param(index) => self.record_parameter(index, location, parts),
+            FunctionName::Variable(index) => self.record_variable(index, location, parts),
             FunctionName::Alias => {}
         }
     }
 
-    /// Records a reference to the PL/pgSQL variable at `index`.
-    pub(crate) fn record_variable(&mut self, index: usize, location: i32) {
+    /// Records a reference to the PL/pgSQL variable at `index` by the first `parts` names of
+    /// the name at `location`.
+    pub(crate) fn record_variable(&mut self, index: usize, location: i32, parts: usize) {
         if !self.collects_references() {
             return;
         }
         self.record(Reference::Variable {
             location,
-            span: self.name_span(location),
+            span: self.name_parts_span(location, parts),
             index,
         });
     }
@@ -558,15 +600,15 @@ impl<'a> Resolver<'a> {
         });
     }
 
-    /// Records that the parameter `index` of the SQL function is referenced at `location`, when
-    /// references are being collected.
-    pub(crate) fn record_parameter(&mut self, index: usize, location: i32) {
+    /// Records that the parameter `index` of the function is referenced by the first `parts`
+    /// names of the name at `location`, when references are being collected.
+    pub(crate) fn record_parameter(&mut self, index: usize, location: i32, parts: usize) {
         if !self.collects_references() {
             return;
         }
         self.record(Reference::Parameter {
             location,
-            span: self.name_span(location),
+            span: self.name_parts_span(location, parts),
             index,
         });
     }
@@ -633,6 +675,14 @@ impl<'a> Resolver<'a> {
     /// The span of the token starting at `location`.
     pub(crate) fn token_span(&self, location: i32) -> Option<TextRange> {
         self.span_to(location, Tokens::token_end)
+    }
+
+    /// The span of the first `parts` names of the qualified name starting at `location`, like
+    /// `outer.r` of `outer.r.id`.
+    pub(crate) fn name_parts_span(&self, location: i32, parts: usize) -> Option<TextRange> {
+        self.span_to(location, |tokens, start| {
+            tokens.name_parts_end(start, parts)
+        })
     }
 
     /// The span of the keywords of the SQL construct starting at `location` that end with `last`,
@@ -721,7 +771,7 @@ impl<'a> Resolver<'a> {
     fn span_to(
         &self,
         location: i32,
-        end_fn: fn(&Tokens<'a>, usize) -> Option<usize>,
+        end_fn: impl FnOnce(&Tokens<'a>, usize) -> Option<usize>,
     ) -> Option<TextRange> {
         let start = usize::try_from(location).ok()?;
         let end = end_fn(self.tokens()?, start)?;

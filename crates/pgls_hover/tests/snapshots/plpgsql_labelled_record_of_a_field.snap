@@ -1,0 +1,28 @@
+---
+source: crates/pgls_hover/tests/plpgsql_hover_tests.rs
+expression: "FunctionHover ::\nnew(\"create function f() returns void language plpgsql as $$\n<<top>>\ndeclare\n  r record;\nbegin\n  for r in select 1 as id loop\n    perform top.r{}.id;\n  end loop;\nend $$\").snapshot()"
+---
+# Input
+```sql
+create function f() returns void language plpgsql as $$
+<<top>>
+declare
+  r record;
+begin
+  for r in select 1 as id loop
+    perform top.r↑.id;
+  end loop;
+end $$
+```
+
+# Hover Results
+**`r`**  
+```plain  
+record - variable
+  
+```  
+---    
+```plain  
+Declared on line 4 of function f
+  
+```

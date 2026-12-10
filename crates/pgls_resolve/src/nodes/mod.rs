@@ -216,7 +216,7 @@ pub(super) fn resolve_node_enum(r: &mut Resolver, node: &NodeEnum) -> Option<Que
                 .and_then(|number| number.checked_sub(1))
                 .filter(|&index| index < params)
             {
-                r.record_parameter(index, n.location);
+                r.record_parameter(index, n.location, 1);
             }
         }
         // Field names in indirection (`(row).field`) and leaves.
