@@ -450,6 +450,17 @@
           "format": "uint16",
           "minimum": 0.0
         },
+        "searchPath": {
+          "description": "The schemas that unqualified names are looked up in, like the `search_path` of Postgres. Schema names or glob patterns like `[\"public\", \"app_*\"]`. Default: `[\"public\"]`.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StringSet"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "statementTimeoutSecs": {
           "description": "How long a statement executed from the editor may run, in seconds, before Postgres cancels it. `0` keeps the `statement_timeout` of the database. Default: `60`.",
           "type": [
@@ -3479,17 +3490,6 @@
           "type": [
             "boolean",
             "null"
-          ]
-        },
-        "searchPath": {
-          "description": "Default search path schemas for type checking. Can be a list of schema names or glob patterns like [\"public\", \"app_*\"]. If not specified, defaults to [\"public\"].",
-          "anyOf": [
-            {
-              "$ref": "#/definitions/StringSet"
-            },
-            {
-              "type": "null"
-            }
           ]
         }
       },

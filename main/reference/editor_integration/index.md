@@ -54,9 +54,7 @@ An editor extension can set the connection for a running language server session
       "port": 5432,
       "username": "postgres",
       "password": "your_password",
-      "database": "your_database_name"
-    },
-    "typecheck": {
+      "database": "your_database_name",
       "searchPath": ["tenant", "public"]
     }
   }

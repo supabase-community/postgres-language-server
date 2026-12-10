@@ -6,7 +6,7 @@ The Postgres Language Server reads its settings from CLI options or a configurat
 
 Settings apply from lowest to highest precedence: the built-in defaults, the configuration file, the environment (`DATABASE_URL`, `PGHOST` and the related variables), then the overrides of the editor (see [Configuration overrides](<https://pg-language-server.com/main/reference/editor_integration/#configuration-overrides>)) or the options of the CLI.
 
-The options of the CLI, such as `--search_path` or `--host`, take the place of the client override for a run of the CLI, with the same precedence and the same rules: a list replaces the list of the configuration file instead of being appended to it, so `--search_path app` searches `app` only, and a connection option (`--host`, `--port`, `--username`, `--password`, `--database`) replaces its part of a `db.connectionString` of the configuration file or the environment and keeps the rest, so `--database app_test` connects to the same server with the same credentials, unless `--connection-string` is passed too.
+The options of the CLI, such as `--search-path` or `--host`, take the place of the client override for a run of the CLI, with the same precedence and the same rules: a list replaces the list of the configuration file instead of being appended to it, so `--search-path app` searches `app` only, and a connection option (`--host`, `--port`, `--username`, `--password`, `--database`) replaces its part of a `db.connectionString` of the configuration file or the environment and keeps the rest, so `--database app_test` connects to the same server with the same credentials, unless `--connection-string` is passed too.
 
 ## Configuration file structure
 

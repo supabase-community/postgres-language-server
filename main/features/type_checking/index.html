@@ -1501,14 +1501,14 @@
 <span class="p">}</span>
 </code></pre></div>
 <p><code>typecheck.enabled: false</code> turns type checking off entirely.</p>
-<p>You can configure the schemas included in the search path for type checking:</p>
+<p>You can configure the schemas included in the search path with <code>db.searchPath</code>:</p>
 <div class="highlight"><pre><span></span><code><span class="p">{</span>
-<span class="w">  </span><span class="nt">"typecheck"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="nt">"db"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
 <span class="w">    </span><span class="nt">"searchPath"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="s2">"public"</span><span class="p">,</span><span class="w"> </span><span class="s2">"app_*"</span><span class="p">,</span><span class="w"> </span><span class="s2">"auth"</span><span class="p">]</span>
 <span class="w">  </span><span class="p">}</span>
 <span class="p">}</span>
 </code></pre></div>
-<p>The <code>searchPath</code> supports:</p>
+<p>It was <code>typecheck.searchPath</code> before 1.0. <code>db.searchPath</code> supports:</p>
 <ul>
 <li>Exact schema names (e.g., <code>"public"</code>)</li>
 <li>Glob patterns (e.g., <code>"app_*"</code> to match <code>app_users</code>, <code>app_products</code>, etc.)</li>
