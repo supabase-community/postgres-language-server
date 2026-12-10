@@ -24,8 +24,10 @@ and the statements of dynamic SQL whose query is a constant string, like
 `EXECUTE 'INSERT ...'`.
 
 The volatility is the one the file leaves the function with: an `ALTER FUNCTION` after it,
-matched by name and argument types, changes it too, and a `CREATE OR REPLACE` after it
-replaces the function, so only that statement is checked.
+matched by name and argument types, changes it too, also under the name that a later
+`RENAME TO` or `SET SCHEMA` gives it, and a `CREATE OR REPLACE` after it replaces the
+function, so only that statement is checked. Statements after a `DROP FUNCTION` of it
+are of another function.
 
 Postgres accepts the function, so the mistake only shows when the statement runs. Other
 dynamic SQL and the functions that the statements call aren't checked.

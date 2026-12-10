@@ -20,10 +20,8 @@ case.sql:191 preferLowerVolatility: volatile
 case.sql:231 preferLowerVolatility: volatile
 case.sql:234 preferLowerVolatility: language
 collate.icu.utf8.sql:280 preferLowerVolatility: LANGUAGE
-collate.icu.utf8.sql:297 preferLowerVolatility: LANGUAGE
 collate.icu.utf8.sql:309 preferLowerVolatility: LANGUAGE
 collate.linux.utf8.sql:286 preferLowerVolatility: LANGUAGE
-collate.linux.utf8.sql:303 preferLowerVolatility: LANGUAGE
 collate.linux.utf8.sql:315 preferLowerVolatility: LANGUAGE
 create_index.sql:520 noConstantExecute: 'SELECT txid_current()'
 create_operator.sql:59 noConstantExecute: $e$ select 2 !=-- comment
@@ -31,11 +29,7 @@ create_operator.sql:59 noConstantExecute: $e$ select 2 !=-- comment
 create_table.sql:700 noConstantExecute: 'create table tab_part_create_1 partition of tab_part_create for values in (1)'
 create_view.sql:587 preferLowerVolatility: language
 domain.sql:626 noUnusedVariables: v
-domain.sql:629 preferLowerVolatility: language
 domain.sql:634 noUnreadVariables: v
-domain.sql:637 preferLowerVolatility: language
-domain.sql:720 preferLowerVolatility: language
-domain.sql:733 preferLowerVolatility: language
 domain.sql:746 preferLowerVolatility: language
 domain.sql:776 preferLowerVolatility: language
 drop_if_exists.sql:287 noUnusedParameters: int
@@ -109,7 +103,6 @@ plpgsql.sql:1633 preferLowerVolatility: language
 plpgsql.sql:1647 noUnusedParameters: y
 plpgsql.sql:1650 preferLowerVolatility: language
 plpgsql.sql:1663 preferLowerVolatility: language
-plpgsql.sql:1692 preferLowerVolatility: language
 plpgsql.sql:1700 preferLowerVolatility: language
 plpgsql.sql:1714 preferLowerVolatility: language
 plpgsql.sql:1725 preferLowerVolatility: language
@@ -122,7 +115,6 @@ plpgsql.sql:1879 noShadowedParameters: rc
 plpgsql.sql:1895 preferLowerVolatility: language
 plpgsql.sql:1920 noUnreadVariables: nonsense
 plpgsql.sql:1931 preferLowerVolatility: language
-plpgsql.sql:1944 preferLowerVolatility: language
 plpgsql.sql:1941 noConstantAssignment: open rc for select a from rc_test;
 plpgsql.sql:1956 preferLowerVolatility: language
 plpgsql.sql:1951 noRefcursorName: 'my_cursor_name'
@@ -151,7 +143,6 @@ plpgsql.sql:2544 noUnassignedOutParameters: out1
 plpgsql.sql:2543 noUnusedParameters: in1
 plpgsql.sql:2546 noUnusedVariables: in1
 plpgsql.sql:2547 noUnusedVariables: out1
-plpgsql.sql:2550 preferLowerVolatility: language
 plpgsql.sql:2546 noShadowedParameters: in1
 plpgsql.sql:2547 noShadowedParameters: out1
 plpgsql.sql:2556 noUnassignedOutParameters: out1
@@ -194,14 +185,8 @@ plpgsql.sql:2989 noRefcursorName: 'fooled_ya'
 plpgsql.sql:3015 noShadowedVariables: c1
 plpgsql.sql:3042 noConstantExecute: 'select * from (values(10),(20)) f'
 plpgsql.sql:3060 noConstantExecute: 'select * from tabwithcols'
-plpgsql.sql:3095 preferLowerVolatility: language
-plpgsql.sql:3107 preferLowerVolatility: language
-plpgsql.sql:3116 preferLowerVolatility: language
-plpgsql.sql:3125 preferLowerVolatility: language
-plpgsql.sql:3148 preferLowerVolatility: language
 plpgsql.sql:3157 preferLowerVolatility: language
 plpgsql.sql:3194 preferLowerVolatility: language
-plpgsql.sql:3208 preferLowerVolatility: language
 plpgsql.sql:3347 noReraiseOutsideHandler: raise;
 plpgsql.sql:3410 noStackedDiagnosticsOutsideHandler: get stacked diagnostics
         _message = message_text,
@@ -249,7 +234,6 @@ polymorphism.sql:981 preferAssignment: select dfunc(a=>-- comment
       1) into r;
 rangefuncs.sql:174 preferLowerVolatility: LANGUAGE
 rangefuncs.sql:185 preferLowerVolatility: LANGUAGE
-select_distinct.sql:135 preferLowerVolatility: LANGUAGE
 select_distinct.sql:146 preferLowerVolatility: LANGUAGE
 select_parallel.sql:13 preferLowerVolatility: language
 select_parallel.sql:377 preferLowerVolatility: volatile
