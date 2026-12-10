@@ -1709,7 +1709,7 @@
 - <strong><code>--unsafe</code></strong> &mdash; 
   Also apply the unsafe fixes, which may change what a statement does. Implies <code>--fix</code>.
 - <strong><code>--only</code></strong>=<em><code>&lt;GROUP|RULE&gt;</code></em> &mdash; 
-  Only run the given lint rule or group, e.g. <code>--only=requireConcurrentIndexCreation</code> or <code>--only=style</code>, also if the configuration disables it. Can be repeated. With <code>--fix</code>, only its fixes are applied.
+  Only run the given lint rule or group, e.g. <code>--only=requireConcurrentIndexCreation</code> or <code>--only=style</code>, or every lint rule with <code>--only=lint</code>, also if the configuration disables it. Can be repeated. With <code>--fix</code>, only its fixes are applied.
 - <strong><code>--skip</code></strong>=<em><code>&lt;GROUP|RULE&gt;</code></em> &mdash; 
   Skip the given lint rule or group, e.g. <code>--skip=preferRobustStmts</code>. Can be repeated.
 - <strong><code>-h</code></strong>, <strong><code>--help</code></strong> &mdash; 

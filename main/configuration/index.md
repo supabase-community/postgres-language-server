@@ -99,7 +99,7 @@ The nested form `linter.rules.safety.<rule>` from before 0.27 still works but pr
 The configuration is resolved in this order, and the first match wins:
 
 1. The path passed with `--config-path`, or the configuration path set in your editor. The language server (`lsp-proxy`, `start`) also reads it from `PGLS_CONFIG_PATH`; `check` and `format` only take `--config-path`. Not finding a configuration file there is an error.
-2. A `postgres-language-server.jsonc` (or the deprecated `postgrestools.jsonc`) in the project directory or any of its parent directories. The project directory is the working directory of the CLI, or the workspace folder in an editor.
+2. A `postgres-language-server.jsonc` in the project directory or any of its parent directories. A `postgrestools.jsonc`, the name from before 1.0, is an error. The project directory is the working directory of the CLI, or the workspace folder in an editor.
 3. The user configuration, a `postgres-language-server.jsonc` in your configuration directory:
 
 | Platform | Location |

@@ -1737,7 +1737,7 @@
 <p>The configuration is resolved in this order, and the first match wins:</p>
 <ol>
 <li>The path passed with <code>--config-path</code>, or the configuration path set in your editor. The language server (<code>lsp-proxy</code>, <code>start</code>) also reads it from <code>PGLS_CONFIG_PATH</code>; <code>check</code> and <code>format</code> only take <code>--config-path</code>. Not finding a configuration file there is an error.</li>
-<li>A <code>postgres-language-server.jsonc</code> (or the deprecated <code>postgrestools.jsonc</code>) in the project directory or any of its parent directories. The project directory is the working directory of the CLI, or the workspace folder in an editor.</li>
+<li>A <code>postgres-language-server.jsonc</code> in the project directory or any of its parent directories. A <code>postgrestools.jsonc</code>, the name from before 1.0, is an error. The project directory is the working directory of the CLI, or the workspace folder in an editor.</li>
 <li>The user configuration, a <code>postgres-language-server.jsonc</code> in your configuration directory:</li>
 </ol>
 <table>

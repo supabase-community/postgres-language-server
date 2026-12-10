@@ -1527,7 +1527,7 @@
 <li>A configured database connection. See the <a href="../../guides/configure_database/">database configuration guide</a>.</li>
 <li>A database user that can read the schema.</li>
 </ul>
-<p>Without a database connection, they are not available. The language server caches the schema when it connects. Run the <code>pgls.invalidateSchemaCache</code> command after changing the schema outside the editor.</p>
+<p>Without a database connection, they are not available. The language server caches the schema when it connects. Run the <code>pgls.invalidateSnapshot</code> command after changing the schema outside the editor.</p>
 <h2 id="autocompletion">Autocompletion<a class="headerlink" href="#autocompletion" title="Permanent link">&para;</a></h2>
 <p>As you type SQL, the language server suggests relevant database objects based on your current context:</p>
 <ul>

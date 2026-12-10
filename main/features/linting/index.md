@@ -31,7 +31,7 @@ Configure linting behavior in your `postgres-language-server.jsonc`:
 }
 ```
 
-The nested form from before 0.27, `"rules": { "safety": { ... } }`, still works but prints a deprecation warning. See [Upgrading to 0.27](<https://pg-language-server.com/main/guides/upgrading_to_0_27/index.md>).
+The nested form from before 0.27, `"rules": { "safety": { ... } }`, is an error since 1.0. See [Upgrading to 0.27](<https://pg-language-server.com/main/guides/upgrading_to_0_27/index.md>) for the flat form of each setting.
 
 ## Suppressing Diagnostics
 
