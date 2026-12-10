@@ -33,6 +33,6 @@ The [formatter](<https://pg-language-server.com/main/features/formatting/index.m
 
 Earlier versions ran the `plpgsql_check` extension on each function through the database connection. That integration is removed:
 
-- The `plpgsqlCheck` configuration is ignored and reported as deprecated. Remove it from your configuration.
-- `-- pgls-ignore plpgsql_check` suppresses nothing and is reported as deprecated. Suppress the rule that reports the finding instead, like `-- pgls-ignore noUnusedVariables`.
+- Since 1.0, a configuration with `plpgsqlCheck` fails with an error that lists the rules to turn on instead. Remove it from your configuration.
+- Since 1.0, `-- pgls-ignore plpgsql_check` is an error. Suppress the rule that reports the finding instead, like `-- pgls-ignore noUnusedVariables`.
 - Errors that only Postgres finds when it plans a statement, like a division by zero in a constant expression or an operator the type checker doesn't model, are no longer reported.

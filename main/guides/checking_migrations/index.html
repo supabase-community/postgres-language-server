@@ -1435,7 +1435,7 @@
 </table>
 <p>The Supabase CLI runs every file as one migration, so <code>"supabase"</code> checks files like <code>"none"</code>.</p>
 <p>In a dbmate project, <code>postgres-language-server init</code> sets both: it detects dbmate by a first migration in <code>db/migrations</code>, dbmate's default folder, that starts with <code>-- migrate:up</code>. goose has no default folder or configuration file, so <code>init</code> doesn't detect it.</p>
-<p><code>tool</code> was called <code>sectionMarkers</code> before. <code>sectionMarkers</code> still works, with a deprecation warning, and <code>tool</code> wins if both are set.</p>
+<p><code>tool</code> was called <code>sectionMarkers</code> before 1.0. A configuration that still sets <code>sectionMarkers</code> fails with an error that names <code>tool</code>.</p>
 <p>With a migration tool:</p>
 <ul>
 <li>The transaction, lock, and session state starts fresh in each section. A lock taken or a <code>lock_timeout</code> set in the up section doesn't carry over to the down section.</li>

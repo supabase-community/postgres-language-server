@@ -1475,8 +1475,8 @@
 <h2 id="migrating-from-the-plpgsql_check-integration">Migrating from the plpgsql_check integration<a class="headerlink" href="#migrating-from-the-plpgsql_check-integration" title="Permanent link">&para;</a></h2>
 <p>Earlier versions ran the <code>plpgsql_check</code> extension on each function through the database connection. That integration is removed:</p>
 <ul>
-<li>The <code>plpgsqlCheck</code> configuration is ignored and reported as deprecated. Remove it from your configuration.</li>
-<li><code>-- pgls-ignore plpgsql_check</code> suppresses nothing and is reported as deprecated. Suppress the rule that reports the finding instead, like <code>-- pgls-ignore noUnusedVariables</code>.</li>
+<li>Since 1.0, a configuration with <code>plpgsqlCheck</code> fails with an error that lists the rules to turn on instead. Remove it from your configuration.</li>
+<li>Since 1.0, <code>-- pgls-ignore plpgsql_check</code> is an error. Suppress the rule that reports the finding instead, like <code>-- pgls-ignore noUnusedVariables</code>.</li>
 <li>Errors that only Postgres finds when it plans a statement, like a division by zero in a constant expression or an operator the type checker doesn't model, are no longer reported.</li>
 </ul>
 

@@ -1520,7 +1520,7 @@
 </ul>
 <h2 id="backward-compatibility">Backward Compatibility<a class="headerlink" href="#backward-compatibility" title="Permanent link">&para;</a></h2>
 <p>Comments from before 0.27, like <code>lint/safety/banDropColumn</code>, and the <code>pgt-ignore</code> prefix are errors since 1.0: they suppress nothing, and the error names what to write instead. See <a href="../upgrading_to_0_27/#suppression-comments">Upgrading to 0.27</a>.</p>
-<p><code>-- pgls-ignore plpgsql_check</code> is deprecated and suppresses nothing: the plpgsql_check integration is removed, and the rules that port its checks report under their own names. Suppress the rule instead, like <code>-- pgls-ignore noUnusedVariables</code>.</p>
+<p><code>-- pgls-ignore plpgsql_check</code> is an error since 1.0: the plpgsql_check integration is removed, and the rules that port its checks report under their own names. Suppress the rule instead, like <code>-- pgls-ignore noUnusedVariables</code>.</p>
 <h2 id="notes">Notes<a class="headerlink" href="#notes" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Suppressing diagnostics disabled in your <a href="../../configuration/">configuration</a> reports a warning because the suppression has no effect.</li>

@@ -79,7 +79,7 @@ $$;
 
 Comments from before 0.27, like `lint/safety/banDropColumn`, and the `pgt-ignore` prefix are errors since 1.0: they suppress nothing, and the error names what to write instead. See [Upgrading to 0.27](<https://pg-language-server.com/main/guides/upgrading_to_0_27/#suppression-comments>).
 
-`-- pgls-ignore plpgsql_check` is deprecated and suppresses nothing: the plpgsql\_check integration is removed, and the rules that port its checks report under their own names. Suppress the rule instead, like `-- pgls-ignore noUnusedVariables`.
+`-- pgls-ignore plpgsql_check` is an error since 1.0: the plpgsql\_check integration is removed, and the rules that port its checks report under their own names. Suppress the rule instead, like `-- pgls-ignore noUnusedVariables`.
 
 ## Notes
 
