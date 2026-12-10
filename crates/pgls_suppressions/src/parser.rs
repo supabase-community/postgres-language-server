@@ -147,7 +147,6 @@ impl<'a> SuppressionsParser<'a> {
                 SuppressionKind::File => {
                     self.diagnostics.push(SuppressionDiagnostic {
                         span: suppr.suppression_range,
-                        severity: Severity::Warning,
                         message: MessageAndDescription::from(
                             "File suppressions should be at the top of the file.".to_string(),
                         ),
@@ -189,7 +188,6 @@ impl<'a> SuppressionsParser<'a> {
                     } else {
                         self.diagnostics.push(SuppressionDiagnostic {
                             span: suppr.suppression_range,
-                            severity: Severity::Warning,
                             message: MessageAndDescription::from(
                                 "This end suppression does not have a matching start.".to_string(),
                             ),
@@ -209,7 +207,6 @@ impl<'a> SuppressionsParser<'a> {
         for suppr in start_suppressions {
             self.diagnostics.push(SuppressionDiagnostic {
                 span: suppr.suppression_range,
-                severity: Severity::Warning,
                 message: MessageAndDescription::from(
                     "This start suppression does not have a matching end.".to_string(),
                 ),
