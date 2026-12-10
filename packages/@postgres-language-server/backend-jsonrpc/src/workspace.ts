@@ -265,6 +265,7 @@ export type Category =
   | "check"
   | "dblint"
   | "format"
+  | "migrate"
   | "configuration"
   | "database/connection"
   | "internalError/io"

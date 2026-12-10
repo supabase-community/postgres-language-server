@@ -59,7 +59,13 @@ impl EnvVariable {
     /// The first variable of [`VARIABLES`] whose removed name is set in the environment, with
     /// that name. The removed names aren't read anymore, so a set one would be ignored silently.
     pub fn removed_name_in_use() -> Option<(&'static EnvVariable, &'static str)> {
-        VARIABLES.iter().find_map(|variable| {
+        Self::removed_names_in_use().next()
+    }
+
+    /// Each variable of [`VARIABLES`] whose removed name is set in the environment, with that
+    /// name.
+    pub fn removed_names_in_use() -> impl Iterator<Item = (&'static EnvVariable, &'static str)> {
+        VARIABLES.iter().filter_map(|variable| {
             let name = variable.removed_name?;
             env::var_os(name).is_some().then_some((*variable, name))
         })

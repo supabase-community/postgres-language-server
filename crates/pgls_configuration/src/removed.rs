@@ -11,6 +11,20 @@ pub struct RemovedSetting {
     pub path: &'static [&'static str],
     /// What to do instead.
     pub replacement: &'static str,
+    /// How `postgres-language-server migrate` rewrites it.
+    pub migration: SettingMigration,
+}
+
+/// How `postgres-language-server migrate` rewrites a [`RemovedSetting`], see
+/// [`crate::ConfigurationMigration`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum SettingMigration {
+    /// The setting moves to this path, unless the configuration sets that already.
+    Move(&'static [&'static str]),
+    /// The setting is deleted, and its replacement printed.
+    Delete,
+    /// The rules of `linter.rules.safety` move to `linter.rules`, under their current names.
+    SafetyRules,
 }
 
 impl RemovedSetting {
@@ -19,6 +33,7 @@ impl RemovedSetting {
             path: &["linter", "rules", "safety"],
             replacement: "Configure the rules directly in `linter.rules`, and groups in \
                 `linter.groups`.",
+            migration: SettingMigration::SafetyRules,
         },
         Self {
             path: &["plpgsqlCheck"],
@@ -28,14 +43,17 @@ impl RemovedSetting {
                 `noReservedKeywordNames`, `noQueryInExpression`, `noAutomaticVariableAssignment`, \
                 `noUnusedFormatArguments`, `noUnusedExecuteParameters`, `noUnreadParameters` and \
                 `volatilityMismatch`.",
+            migration: SettingMigration::Delete,
         },
         Self {
             path: &["migrations", "sectionMarkers"],
             replacement: "Use `migrations.tool` instead.",
+            migration: SettingMigration::Move(&["migrations", "tool"]),
         },
         Self {
             path: &["typecheck", "searchPath"],
             replacement: "Use `db.searchPath` instead.",
+            migration: SettingMigration::Move(&["db", "searchPath"]),
         },
     ];
 
@@ -121,11 +139,11 @@ impl RemovedFlag {
         None
     }
 
-    /// The error that a command line which uses this flag fails with.
+    /// The error that a command line which uses this flag fails with. `migrate` rewrites
+    /// configuration files and SQL, not the scripts that run the CLI, so it doesn't mention it.
     pub fn message(&self) -> String {
         format!(
-            "`{}` was removed in 1.0. Use `{}` instead. `postgres-language-server migrate` can \
-             rewrite it.",
+            "`{}` was removed in 1.0. Use `{}` instead.",
             self.flag, self.replacement
         )
     }
