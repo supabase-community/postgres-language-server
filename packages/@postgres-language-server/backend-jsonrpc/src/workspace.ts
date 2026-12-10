@@ -273,7 +273,6 @@ export type Category =
   | "internalError/fs"
   | "flags/invalid"
   | "project"
-  | "typecheck"
   | "internalError/panic"
   | "syntax"
   | "migrations/psqlSyntax"
