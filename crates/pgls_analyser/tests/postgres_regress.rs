@@ -935,6 +935,7 @@ impl Rewrite {
                     catalog,
                     search_path: file_context.session().search_path(),
                     function: None,
+                    transition_tables: None,
                     sql: None,
                     collect_references: false,
                     collect_lookups: false,
