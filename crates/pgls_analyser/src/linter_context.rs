@@ -344,6 +344,7 @@ pub struct PlpgsqlFunctionContext<'a> {
     locations: OnceCell<Option<PlpgsqlLocations<'a>>>,
     flow: OnceCell<PlpgsqlFlow>,
     queries: OnceCell<Vec<Option<pgls_query::NodeEnum>>>,
+    dynamic_queries: OnceCell<Vec<Vec<PlpgsqlDynamicQuery>>>,
     scopes: OnceCell<Option<PlpgsqlScopes<'a>>>,
     selects: OnceCell<Vec<Option<SelectStmt>>>,
     usage: OnceCell<PlpgsqlUsage>,
@@ -355,11 +356,25 @@ pub struct PlpgsqlFunctionContext<'a> {
     result: OnceCell<Option<ResultShape>>,
 }
 
+/// A statement of the SQL that a statement of a PL/pgSQL function runs as dynamic SQL whose
+/// query is a string constant, like `insert into t values (1)` of
+/// `EXECUTE 'insert into t values (1)'`, see [`PlpgsqlFunctionContext::dynamic_queries`].
+pub struct PlpgsqlDynamicQuery {
+    /// Where the statement is in the string constant.
+    pub range: TextRange,
+    pub root: NodeEnum,
+    /// What it returns, resolved on first use, see [`PlpgsqlFunctionContext::dynamic_output`].
+    output: OnceCell<Option<QueryOutput>>,
+}
+
 /// A statement of a PL/pgSQL function that assigns the rows of a query to a list of variables,
 /// see [`PlpgsqlFunctionContext::row_targets`].
 pub struct PlpgsqlRowTarget<'a> {
     /// The index of the statement in [`PLpgSqlFunction::statements`].
     pub statement: usize,
+    /// Where a rule reports on it: the statement, or the query in the string constant of dynamic
+    /// SQL.
+    pub range: Option<TextRange>,
     /// The variables, in order.
     pub fields: &'a [PLpgSqlRowField],
     /// What the query returns.
@@ -483,6 +498,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             locations: OnceCell::new(),
             flow: OnceCell::new(),
             queries: OnceCell::new(),
+            dynamic_queries: OnceCell::new(),
             scopes: OnceCell::new(),
             selects: OnceCell::new(),
             usage: OnceCell::new(),
@@ -543,8 +559,9 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     }
 
     /// The SQL statement that each statement of the function runs, parsed: see
-    /// [`PLpgSqlStmt::query`](pgls_query::protobuf::PLpgSqlStmt::query). `None` for the statements that run none and where it doesn't
-    /// parse. In the order of [`PLpgSqlFunction::statements`].
+    /// [`PLpgSqlFunction::query_of`], with the queries of bound cursors. `None` for the
+    /// statements that run none and where it doesn't parse. Dynamic SQL is in
+    /// [`Self::dynamic_queries`]. In the order of [`PLpgSqlFunction::statements`].
     ///
     /// Cost: a parse of each such statement, once.
     pub fn queries(&self) -> &[Option<pgls_query::NodeEnum>] {
@@ -552,11 +569,86 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             self.function
                 .statements()
                 .map(|stmt| {
-                    let query = stmt.query()?;
+                    let query = self.function.query_of(stmt)?;
                     pgls_query::parse(&query.query).ok()?.into_root()
                 })
                 .collect()
         })
+    }
+
+    /// The statements of the dynamic SQL that each statement of the function runs, parsed, if
+    /// its query is a string constant: see [`StatementLocation::dynamic_sql`]. Empty for the
+    /// statements that run none, whose query isn't a constant, and where a statement of it doesn't
+    /// parse, as Postgres parses the whole string before it runs any. In the order of
+    /// [`PLpgSqlFunction::statements`].
+    ///
+    /// Cost: a parse of each statement of constant dynamic SQL, once.
+    ///
+    /// [`StatementLocation::dynamic_sql`]: pgls_query_ext::plpgsql_body::StatementLocation::dynamic_sql
+    pub fn dynamic_queries(&self) -> &[Vec<PlpgsqlDynamicQuery>] {
+        self.dynamic_queries.get_or_init(|| {
+            let Some(locations) = self.locations() else {
+                return Vec::new();
+            };
+            locations
+                .statements
+                .iter()
+                .map(|location| {
+                    location
+                        .dynamic_sql
+                        .iter()
+                        .map(|embedded| {
+                            Some(PlpgsqlDynamicQuery {
+                                range: embedded.range,
+                                root: pgls_query::parse(&embedded.sql).ok()?.into_root()?,
+                                output: OnceCell::new(),
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .unwrap_or_default()
+                })
+                .collect()
+        })
+    }
+
+    /// The statement of the constant dynamic SQL of the statement at `index` of
+    /// [`PLpgSqlFunction::statements`], if it is a single one, see [`Self::dynamic_queries`]:
+    /// the query of `EXECUTE ... INTO`, `RETURN QUERY EXECUTE`, `OPEN ... FOR EXECUTE` and
+    /// `FOR ... IN EXECUTE`.
+    pub fn dynamic_query(&self, index: usize) -> Option<&PlpgsqlDynamicQuery> {
+        match self.dynamic_queries().get(index)?.as_slice() {
+            [query] => Some(query),
+            _ => None,
+        }
+    }
+
+    /// What `query`, a statement of [`Self::dynamic_queries`], returns, resolved against the
+    /// catalog before the statement without the names of the function, like Postgres parses it
+    /// when it runs. `None` if the function's parameters can't be read.
+    ///
+    /// Cost: a resolution of the statement, once.
+    pub fn dynamic_output<'q>(
+        &self,
+        query: &'q PlpgsqlDynamicQuery,
+        file_context: &AnalysedFileContext,
+    ) -> Option<&'q QueryOutput> {
+        query
+            .output
+            .get_or_init(|| {
+                let (_, scope) = self.expressions().first()?;
+                pgls_resolve::resolve(ResolveParams {
+                    stmt: &query.root,
+                    catalog: file_context.catalog(),
+                    search_path: file_context.session().search_path(),
+                    function: Some(&scope.dynamic_sql()),
+                    transition_tables: None,
+                    sql: None,
+                    collect_references: false,
+                    collect_lookups: false,
+                })
+                .output
+            })
+            .as_ref()
     }
 
     /// The `SELECT` that Postgres parses each expression of the function as, see
@@ -743,10 +835,10 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     }
 
     /// The statements that assign the rows of a query to a list of variables: `INTO` of a SQL
-    /// statement and the targets of a `FOR` loop over a query. A single record target takes the
-    /// whole row, and isn't one.
+    /// statement and the targets of a `FOR` loop over a query, also of constant dynamic SQL, see
+    /// [`Self::dynamic_query`]. A single record target takes the whole row, and isn't one.
     ///
-    /// Cost: [`Self::resolved`] of the query of each such statement.
+    /// Cost: [`Self::resolved`] or [`Self::dynamic_output`] of the query of each such statement.
     pub fn row_targets(&self, file_context: &AnalysedFileContext) -> Vec<PlpgsqlRowTarget<'_>> {
         let function = self.function;
         function
@@ -755,9 +847,11 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             .filter_map(|(statement, stmt)| {
                 let (target, query) = match stmt.node.as_ref()? {
                     Stmt::StmtExecsql(execsql) if execsql.into => {
-                        (execsql.target_dno, execsql.sqlstmt.as_ref()?)
+                        (execsql.target_dno, execsql.sqlstmt.as_ref())
                     }
-                    Stmt::StmtFors(fors) => (fors.var_dno, fors.query.as_ref()?),
+                    Stmt::StmtFors(fors) => (fors.var_dno, fors.query.as_ref()),
+                    Stmt::StmtDynexecute(execute) if execute.into => (execute.target_dno, None),
+                    Stmt::StmtDynfors(fors) => (fors.var_dno, None),
                     _ => return None,
                 };
                 let datum = function.datums.get(usize::try_from(target).ok()?)?;
@@ -772,9 +866,19 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                 {
                     return None;
                 }
-                let output = self.resolved(query, file_context)?.output.as_ref()?;
+                let (range, output) = match query {
+                    Some(query) => (
+                        self.statement_range(statement),
+                        self.resolved(query, file_context)?.output.as_ref()?,
+                    ),
+                    None => {
+                        let query = self.dynamic_query(statement)?;
+                        (Some(query.range), self.dynamic_output(query, file_context)?)
+                    }
+                };
                 Some(PlpgsqlRowTarget {
                     statement,
+                    range,
                     fields: &row.fields,
                     output,
                 })
@@ -883,7 +987,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                     continue;
                 };
                 assignments.push(PlpgsqlAssignment {
-                    range: self.statement_range(row.statement),
+                    range: row.range,
                     target: PlpgsqlTarget::Variable(dno),
                     target_type,
                     source,

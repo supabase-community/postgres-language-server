@@ -14,7 +14,8 @@ declare_lint_rule! {
     /// A function that returns a composite type, like a table's row type or several `OUT`
     /// parameters, fails when it returns a value that isn't a row ([`exec_stmt_return`]), unless
     /// the value is `NULL`. A row it returns with `RETURN` or `RETURN NEXT`, and the rows of
-    /// `RETURN QUERY`, must have the declared columns: as many, and each of exactly the declared
+    /// `RETURN QUERY`, also of `RETURN QUERY EXECUTE` of a constant string, must have the declared
+    /// columns: as many, and each of exactly the declared
     /// type, not one that converts to it ([`build_attrmap_by_position`]). Otherwise the function
     /// fails with `42804 datatype_mismatch` when the statement runs, also for a query that
     /// returns no rows. A `RETURN NEXT` of a single variable fails in a function whose rows have
@@ -156,13 +157,22 @@ impl LinterRule for PlpgsqlReturnTypeMismatch {
             let Some(Stmt::StmtReturnQuery(query)) = &stmt.node else {
                 continue;
             };
-            let Some(query) = &query.query else {
-                continue;
+            let (range, output) = match &query.query {
+                Some(query) => (
+                    plpgsql.statement_range(index),
+                    plpgsql
+                        .resolved(query, file_context)
+                        .and_then(|query| query.output.as_ref()),
+                ),
+                None => match plpgsql.dynamic_query(index) {
+                    Some(query) => (
+                        Some(query.range),
+                        plpgsql.dynamic_output(query, file_context),
+                    ),
+                    None => continue,
+                },
             };
-            let Some(output) = plpgsql
-                .resolved(query, file_context)
-                .and_then(|query| query.output.as_ref())
-            else {
+            let Some(output) = output else {
                 continue;
             };
             // Postgres resolves literals of unknown type in the select list to `text`.
@@ -171,12 +181,7 @@ impl LinterRule for PlpgsqlReturnTypeMismatch {
             };
             let columns: Vec<_> = columns.into_iter().map(|column| column.ty).collect();
             if let Some(mismatch) = shape.row_mismatch(&columns) {
-                diagnostics.extend(Self::mismatch(
-                    catalog,
-                    plpgsql.statement_range(index),
-                    &mismatch,
-                    "query",
-                ));
+                diagnostics.extend(Self::mismatch(catalog, range, &mismatch, "query"));
             }
         }
         diagnostics
