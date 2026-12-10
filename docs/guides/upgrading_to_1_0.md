@@ -1,0 +1,129 @@
+# Upgrading to 1.0
+
+Version 1.0 removes every name that earlier releases kept working with a deprecation warning: the names from before the rename from PostgresTools, the rule names from before 0.27, and the settings of the `plpgsql_check` integration. It also removes the `EXPLAIN`-based type check. A removed name is never ignored silently: using one fails with an error that names its replacement.
+
+## Migrate your project
+
+1. Install 1.0 under its package name. The `@postgrestools/postgrestools` package and the `postgrestools` binary are not released anymore:
+
+    ```sh
+    pnpm remove @postgrestools/postgrestools
+    pnpm add -D -E @postgres-language-server/cli
+    ```
+
+    See [Installation](../installation.md) for the other ways to install it.
+
+2. In the folder of your configuration file, run `migrate` to see what it changes:
+
+    ```sh
+    postgres-language-server migrate
+    ```
+
+    It prints a diff of each file it would change, and fails while there are changes left. It finds the configuration files like the other commands do, including the ones in subfolders, and the suppression comments in the SQL files that the configuration doesn't ignore. Pass paths to only migrate those.
+
+3. Write the changes:
+
+    ```sh
+    postgres-language-server migrate --write
+    ```
+
+    It renames `postgrestools.jsonc` to `postgres-language-server.jsonc`, rewrites the removed settings, and rewrites the suppression comments. Comments and formatting of the configuration files stay. Running it again changes nothing.
+
+4. Change what `migrate` reports but doesn't rewrite: `plpgsql_check` suppressions, `PGT_*` environment variables set where you ran it, a folder with both `postgrestools.jsonc` and `postgres-language-server.jsonc`, and the removed flags. `migrate` doesn't edit scripts, CI workflows or editor settings, so look for the binary name, the flags and the environment variables of the [table below](#removed-names) there.
+
+## Removed names
+
+The last column says whether `migrate` rewrites the name.
+
+### Packages and binaries
+
+| Removed | Replacement | `migrate` |
+| --- | --- | --- |
+| The `postgrestools` binary | `postgres-language-server` | No |
+| Release assets `postgrestools_<target>` | `postgres-language-server_<target>` | No |
+| npm `@postgrestools/postgrestools` | `@postgres-language-server/cli` | No |
+| npm `@postgrestools/backend-jsonrpc` | `@postgres-language-server/backend-jsonrpc` | No |
+
+The published versions of the `@postgrestools/*` packages stay, but they get no 1.0.
+
+### Configuration
+
+| Removed | Replacement | `migrate` |
+| --- | --- | --- |
+| `postgrestools.jsonc` | `postgres-language-server.jsonc` | Yes. With both in one folder, only the new one applies, and `migrate` reports the old one. |
+| `$schema` `./node_modules/@postgrestools/postgrestools/schema.json` | `./node_modules/@postgres-language-server/cli/schema.json` | Yes, and `https://pgtools.dev/...` becomes `https://pg-language-server.com/...` |
+| `linter.rules.safety.<rule>` | `linter.rules.<rule>` | Yes. A rule that `linter.rules` sets as well keeps that setting, which took precedence before too. |
+| `linter.rules.safety.recommended`, `linter.rules.safety.all` | `linter.rules.recommended`, `linter.rules.all`, or `linter.groups.<group>` | Yes |
+| `linter.rules.safety.preferBigintOverInt`, `linter.rules.safety.preferBigintOverSmallint` | `linter.rules.preferBigInt` with the options `checkInt` and `checkSmallint` | Yes |
+| `linter.rules.safety.concurrentRefreshMatviewLock` | `linter.rules.requireConcurrentRefreshMatview` | Yes |
+| `typecheck.searchPath` | `db.searchPath` | Yes |
+| `migrations.sectionMarkers` | `migrations.tool` | Yes. If `migrations.tool` is set too, it applied before and stays. |
+| `plpgsqlCheck` | The [PL/pgSQL rules](../features/plpgsql.md). To keep plpgsql_check's other default warnings, turn on `noShadowedParameters`, `noShadowedVariables`, `noReservedKeywordNames`, `noQueryInExpression`, `noAutomaticVariableAssignment`, `noUnusedFormatArguments`, `noUnusedExecuteParameters`, `noUnreadParameters` and `volatilityMismatch`. | Deletes it and prints the rules |
+
+A configuration with a removed setting fails to load, with an error at the setting that names its replacement.
+
+### Suppression comments
+
+| Removed | Replacement | `migrate` |
+| --- | --- | --- |
+| `-- pgt-ignore`, `-- pgt-ignore-all`, `-- pgt-ignore-start`, `-- pgt-ignore-end` | `-- pgls-ignore`, `-- pgls-ignore-all`, `-- pgls-ignore-start`, `-- pgls-ignore-end` | Yes |
+| `lint/<group>/<rule>`, e.g. `lint/safety/banDropColumn` | `<rule>`, e.g. `banDropColumn` | Yes |
+| `lint/<group>`, e.g. `lint/destructive` | `<group>`, e.g. `destructive` | Yes |
+| `lint/safety`, which meant every lint rule | `lint` | Yes |
+| `preferBigintOverInt`, `preferBigintOverSmallint` | `preferBigInt` | Yes |
+| `concurrentRefreshMatviewLock` | `requireConcurrentRefreshMatview` | Yes |
+| `plpgsql_check` | The rule that reports the finding, e.g. `-- pgls-ignore noUnusedVariables` | Reports it |
+
+A suppression comment with a removed name is an error at the comment and suppresses nothing. `migrate` also rewrites the comments in function bodies. `safety` alone stays the `safety` group.
+
+### Command line
+
+| Removed | Replacement | `migrate` |
+| --- | --- | --- |
+| `--only` / `--skip` with `<group>/<rule>` or `lint/<group>/<rule>` | `<rule>` | No |
+| `--only` / `--skip` with `lint/<group>` | `<group>` | No |
+| `--only` / `--skip` with `safety` or `lint/safety`, which meant every lint rule | `lint` | No |
+| `--search_path` | `--search-path` | Lists it |
+| `--conn_timeout_secs` | `--conn-timeout-secs` | Lists it |
+| `--allow_statement_executions_against` | `--allow-statement-executions-against` | Lists it |
+| `--section-markers` | `--migration-tool` | Lists it |
+
+The CLI rejects a removed flag or selector before it runs, with an error that names the replacement. `--only=safety` is an error rather than the `safety` group, which would silently check fewer rules.
+
+### Environment variables
+
+| Removed | Replacement | `migrate` |
+| --- | --- | --- |
+| `PGT_LOG_PATH`, `PGT_LOG_LEVEL`, `PGT_LOG_KIND`, `PGT_LOG_PREFIX_NAME`, `PGT_CONFIG_PATH` | `PGLS_LOG_PATH`, `PGLS_LOG_LEVEL`, `PGLS_LOG_KIND`, `PGLS_LOG_PREFIX_NAME`, `PGLS_CONFIG_PATH` | Reports the ones set where it runs |
+| `PGT_VERSION`, when building from source | `PGLS_VERSION` | No |
+
+Every command, including `lsp-proxy`, stops at startup while a removed variable is set. `migrate` reports them instead. See [Environment Variables](../reference/env_variables.md).
+
+### Editor and API
+
+| Removed | Replacement | `migrate` |
+| --- | --- | --- |
+| LSP command `pgls.invalidateSchemaCache` | `pgls.invalidateSnapshot` | No |
+| Workspace method `pgls/invalidate_schema_cache` | `pgls/invalidate_snapshot` | No |
+| WASM type `SchemaCache`, `schema-cache.d.ts` | `Snapshot`, `snapshot.d.ts` | No |
+| A schema JSON without `typing_metadata`, exported before 0.27 | Export it again with `postgres-language-server schema-export` | No |
+| `PullFileDiagnosticsParams.databaseChecks` and `DatabaseChecks` | Nothing: the database checks are gone, see below | No |
+| Diagnostic category `plpgsql_check` | The categories of the PL/pgSQL rules | No |
+
+## The `EXPLAIN`-based type check
+
+Before the [`typecheck` rules](../features/type_checking.md), the language server checked statements by running `EXPLAIN` on them against the database. 1.0 removes this check. The `typecheck` rules, like `unknownColumn` and `invalidCast`, report what Postgres certainly rejects, from the database schema and the statements of the file.
+
+- There are no more diagnostics with the category `typecheck` from `EXPLAIN`.
+- The language server connects to the database only to load its schema, not to check a file. Saving a file no longer runs anything.
+- `typecheck.enabled` and `linter.groups.typecheck` stay, and only govern the `typecheck` rules. `-- pgls-ignore typecheck` still suppresses them.
+
+## The formatter is no longer a preview
+
+The [formatter](../features/formatting.md) is no longer a preview in 1.0. It is still off by default: turn it on with `format.enabled`.
+
+## CI and editors
+
+- **GitHub Actions**: [`supabase-community/postgres-language-server-cli-action`](https://github.com/supabase-community/postgres-language-server-cli-action) installs 1.0 with `version: latest`. A pinned `version` needs `1.0.0` or later, and a workflow that runs `postgrestools` has to run `postgres-language-server`. See [Continuous Integration](continuous_integration.md).
+- **VS Code and Cursor**: update the extension (its ID is still `Supabase.postgrestools`) to its latest version. Older versions call `pgls.invalidateSchemaCache`, which 1.0 removed.
+- **Other editors**: run `postgres-language-server lsp-proxy`. Rename `PGT_*` variables in the editor's settings. See [Use in your IDE](ide_setup.md).

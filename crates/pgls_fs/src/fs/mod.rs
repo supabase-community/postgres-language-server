@@ -19,16 +19,26 @@ mod os;
 pub struct ConfigName;
 
 impl ConfigName {
+    /// The name of the configuration file, and the name it had before 1.0. The search for a
+    /// configuration file still finds the former name, so that loading it fails with an error
+    /// instead of ignoring it.
     const PGLS_JSONC: [&'static str; 2] = ["postgres-language-server.jsonc", "postgrestools.jsonc"];
 
-    pub fn is_deprecated(file_name: &str) -> bool {
-        file_name == Self::PGLS_JSONC[1]
+    /// Whether `file_name` is the name the configuration file had before 1.0.
+    pub fn is_removed(file_name: &str) -> bool {
+        file_name == Self::removed_jsonc()
     }
 
     pub const fn pgls_jsonc() -> &'static str {
         Self::PGLS_JSONC[0]
     }
 
+    /// The name the configuration file had before 1.0.
+    pub const fn removed_jsonc() -> &'static str {
+        Self::PGLS_JSONC[1]
+    }
+
+    /// The names that the search for a configuration file finds, in order of precedence.
     pub const fn file_names() -> [&'static str; 2] {
         Self::PGLS_JSONC
     }

@@ -4,6 +4,7 @@ use pgls_cli::{
     CliDiagnostic, CliSession, PgLSCommand, open_transport, pg_l_s_command, setup_panic_handler,
     to_color_mode,
 };
+use pgls_configuration::removed::RemovedFlag;
 use pgls_console::{ConsoleExt, EnvConsole, markup};
 use pgls_diagnostics::{Diagnostic, PrintDiagnostic, set_bottom_frame};
 use pgls_workspace::workspace;
@@ -31,6 +32,11 @@ fn main() -> ExitCode {
     set_bottom_frame(main as *const () as usize);
 
     let mut console = EnvConsole::default();
+    if let Some(flag) = RemovedFlag::find(std::env::args_os().skip(1)) {
+        let diagnostic = CliDiagnostic::removed_flag(flag);
+        console.error(markup! {{PrintDiagnostic::simple(&diagnostic)}});
+        return diagnostic.report();
+    }
     let command = pg_l_s_command().fallback_to_usage().run();
 
     console.set_color(to_color_mode(command.get_color()));
@@ -51,6 +57,17 @@ fn main() -> ExitCode {
 }
 
 fn run_workspace(console: &mut EnvConsole, command: PgLSCommand) -> Result<(), CliDiagnostic> {
+    // The names from before 1.0 aren't read anymore, so a set one would be ignored silently.
+    // `migrate` reports them instead.
+    if !matches!(command, PgLSCommand::Migrate { .. })
+        && let Some((variable, removed)) = pgls_env::EnvVariable::removed_name_in_use()
+    {
+        return Err(CliDiagnostic::removed_env_variable(
+            removed,
+            variable.name(),
+        ));
+    }
+
     // If the `--use-server` CLI flag is set, try to open a connection to an
     // existing server socket
     let workspace = if command.should_use_server() {

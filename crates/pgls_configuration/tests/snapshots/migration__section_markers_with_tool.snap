@@ -1,0 +1,11 @@
+---
+source: crates/pgls_configuration/tests/migration.rs
+expression: snapshot
+---
+{
+  "migrations": {
+    "tool": "goose"
+  }
+}
+
+# Removed `migrations.sectionMarkers`, since `migrations.tool` is set and applies.

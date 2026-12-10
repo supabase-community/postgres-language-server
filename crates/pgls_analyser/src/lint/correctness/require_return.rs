@@ -17,7 +17,8 @@ declare_lint_rule! {
     /// The rule reports a function when no `RETURN` of its body can be reached, so that every
     /// call that doesn't raise an error fails, and when some path reaches the end of the body,
     /// whatever the values of the conditions: an `IF` without `ELSE`, a `WHILE` or `FOR` loop,
-    /// which may run zero times, an `EXIT` from a labelled block, or an exception handler that
+    /// which may run zero times unless its condition is `true` or its bounds are constants that
+    /// make it run, an `EXIT` from a labelled block, or an exception handler that
     /// doesn't return. Such a function only fails for the values that take that path, like a
     /// trigger function that handles `INSERT` and `UPDATE` but is also fired on `DELETE`. With
     /// the option `report` set to `"certain"`, it only reports the functions that always fail.

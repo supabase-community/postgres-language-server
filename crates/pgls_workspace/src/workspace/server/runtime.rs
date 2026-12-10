@@ -3,20 +3,12 @@ use std::{
     future::Future,
     io,
     panic::{self, AssertUnwindSafe},
-    sync::{
-        Arc, Mutex, OnceLock, PoisonError,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, RecvTimeoutError},
-    },
-    time::Duration,
+    sync::{Mutex, OnceLock, PoisonError},
 };
 
 use tokio::runtime::{EnterGuard, Runtime};
 
 use crate::{WORKER_STACK_SIZE_BYTES, WorkspaceError};
-
-/// How often [`WorkspaceRuntime::run_until`] checks whether to stop.
-const STOP_CHECK_PERIOD: Duration = Duration::from_millis(20);
 
 /// Where the workspace runs its async work, the database queries: a runtime of its own, created
 /// on first use.
@@ -25,8 +17,7 @@ const STOP_CHECK_PERIOD: Duration = Duration::from_millis(20);
 /// the futures run on this runtime while the calling thread waits for them. See
 /// https://greptime.com/blogs/2023-03-09-bridging-async-and-sync-rust for details.
 ///
-/// Its workers type check statements, which walks their parse trees and parses them with
-/// tree-sitter, so they get the stack size of the language server's threads. Creating it fails
+/// Its workers get the stack size of the language server's threads. Creating it fails
 /// if the OS can't start its threads: the request that tried reports that, and the next request
 /// tries again.
 #[derive(Default)]
@@ -45,39 +36,6 @@ impl WorkspaceRuntime {
     {
         let handle = self.get()?.handle();
         futures::executor::block_on(async { handle.spawn(future).await.map_err(|e| e.into()) })
-    }
-
-    /// Like [`Self::run`], for a future that winds down once `stop` is set, like one that stops
-    /// starting new work. While it runs, `should_stop` is checked on this thread, before it
-    /// starts and every [`STOP_CHECK_PERIOD`], so that it can read what is local to the thread,
-    /// like the request's cancellation. Once it returns `true`, `stop` is set.
-    pub(crate) fn run_until<F, R>(
-        &self,
-        future: F,
-        stop: &Arc<AtomicBool>,
-        should_stop: &dyn Fn() -> bool,
-    ) -> Result<R, WorkspaceError>
-    where
-        F: Future<Output = R> + Send + 'static,
-        R: Send + 'static,
-    {
-        if should_stop() {
-            stop.store(true, Ordering::Relaxed);
-        }
-        let handle = self.get()?.handle();
-        let (done, finished) = mpsc::channel::<()>();
-        let task = handle.spawn(async move {
-            let result = future.await;
-            // The receiver only waits for this, and a panic drops the sender as well.
-            let _ = done.send(());
-            result
-        });
-        while let Err(RecvTimeoutError::Timeout) = finished.recv_timeout(STOP_CHECK_PERIOD) {
-            if !stop.load(Ordering::Relaxed) && should_stop() {
-                stop.store(true, Ordering::Relaxed);
-            }
-        }
-        futures::executor::block_on(task).map_err(|e| e.into())
     }
 
     /// Enters the runtime's context on this thread until the guard is dropped, so that what
@@ -148,16 +106,9 @@ impl Drop for WorkspaceRuntime {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        hint::black_box,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-        },
-        time::Duration,
-    };
+    use std::hint::black_box;
 
-    use super::{STOP_CHECK_PERIOD, WorkspaceRuntime};
+    use super::WorkspaceRuntime;
     use crate::WorkspaceError;
 
     /// Recurses until the frames below `base` take at least `target` bytes of stack, and returns
@@ -183,59 +134,6 @@ mod tests {
             })
             .unwrap();
         assert!(used >= TARGET);
-    }
-
-    #[test]
-    fn the_future_stops_once_it_should() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let counted = Arc::new(AtomicUsize::new(0));
-        let stops = AtomicUsize::new(0);
-        // Counts until it is stopped, which the first check after it counted does. A busy machine
-        // may start it only after a few checks, so they wait for it instead of counting to a number.
-        // It then winds down for longer than a check period, during which it isn't checked again.
-        WorkspaceRuntime::default()
-            .run_until(
-                {
-                    let stop = Arc::clone(&stop);
-                    let counted = Arc::clone(&counted);
-                    async move {
-                        while !stop.load(Ordering::Relaxed) {
-                            counted.fetch_add(1, Ordering::Relaxed);
-                            std::thread::sleep(Duration::from_millis(5));
-                            tokio::task::yield_now().await;
-                        }
-                        std::thread::sleep(2 * STOP_CHECK_PERIOD);
-                    }
-                },
-                &stop,
-                &|| {
-                    let should_stop = counted.load(Ordering::Relaxed) > 0;
-                    if should_stop {
-                        stops.fetch_add(1, Ordering::Relaxed);
-                    }
-                    should_stop
-                },
-            )
-            .unwrap();
-        assert!(counted.load(Ordering::Relaxed) > 0);
-        // A check while it ran said to stop, and none was made after that one.
-        assert_eq!(stops.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn a_future_that_should_stop_right_away_is_stopped_before_it_starts() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let started = WorkspaceRuntime::default()
-            .run_until(
-                {
-                    let stop = Arc::clone(&stop);
-                    async move { !stop.load(Ordering::Relaxed) }
-                },
-                &stop,
-                &|| true,
-            )
-            .unwrap();
-        assert!(!started);
     }
 
     /// Tokio panics when it can't spawn a worker thread. That's reported as an error, and the

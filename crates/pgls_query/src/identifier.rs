@@ -1,5 +1,6 @@
 //! Identifiers in SQL text and the names Postgres' scanner reads from them.
 
+use crate::Whitespace;
 use crate::protobuf::Token;
 
 /// An identifier as written in SQL text, quoted or not.
@@ -127,7 +128,7 @@ impl<'a> Identifier<'a> {
     /// [`stringToQualifiedNameList`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/regproc.c#L1797
     pub fn split_names(text: &str) -> Option<Vec<String>> {
         // `scanner_isspace`.
-        let is_space = |byte: u8| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
+        let is_space = |byte: u8| Whitespace::CHARS.contains(&char::from(byte));
         let bytes = text.as_bytes();
         let skip_spaces = |mut i: usize| {
             while bytes.get(i).copied().is_some_and(is_space) {
@@ -244,10 +245,8 @@ impl<'a> Identifier<'a> {
         (chars.next().is_none()
             && escape.is_ascii()
             && !escape.is_ascii_hexdigit()
-            && !matches!(
-                escape,
-                '+' | '\'' | '"' | ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'
-            ))
+            && !matches!(escape, '+' | '\'' | '"')
+            && !Whitespace::CHARS.contains(&escape))
         .then_some(escape)
     }
 }

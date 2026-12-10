@@ -23,7 +23,7 @@ use super::{
 };
 use pgls_catalog::TypeKind;
 use pgls_catalog::typing::{ResolvedFunction, Type, TypeId};
-use pgls_catalog::{Lookup, OperatorInfo, Origin};
+use pgls_catalog::{Lookup, OperatorInfo};
 
 pub(super) struct Resolver<'a> {
     pub catalog: &'a Catalog,
@@ -33,9 +33,6 @@ pub(super) struct Resolver<'a> {
     /// The tokens of `sql`, scanned when the first span is needed.
     tokens: OnceCell<Option<Tokens<'a>>>,
     findings: Vec<Finding>,
-    /// Cleared as soon as the statement references something that doesn't come unchanged from
-    /// the database, or something the resolver doesn't understand.
-    database_only: bool,
     /// The FROM items of the enclosing query levels, innermost last. See
     /// [`Resolver::in_level`].
     levels: Vec<Level>,
@@ -99,7 +96,6 @@ impl<'a> Resolver<'a> {
             sql,
             tokens: OnceCell::new(),
             findings: Vec::new(),
-            database_only: true,
             levels: Vec::new(),
             ctes: Vec::new(),
             references: None,
@@ -130,19 +126,14 @@ impl<'a> Resolver<'a> {
     }
 
     /// The resolution of a statement: what the resolver found, with the output columns of its
-    /// query. `checks_database` is whether the database can check the statement at all.
-    pub(crate) fn into_resolution(
-        self,
-        output: Option<QueryOutput>,
-        checks_database: bool,
-    ) -> Resolution {
+    /// query.
+    pub(crate) fn into_resolution(self, output: Option<QueryOutput>) -> Resolution {
         let mut lookups = self.lookups.unwrap_or_default();
         lookups.sort_by_key(|lookup| lookup.location);
 
         Resolution {
             // `Resolver::report_with_span` keeps each finding once.
             findings: self.findings,
-            database_only: checks_database && self.database_only,
             references: self.references.unwrap_or_default(),
             lookups,
             output,
@@ -402,31 +393,6 @@ impl<'a> Resolver<'a> {
         });
     }
 
-    /// SQL function bodies are only checked against the database if their parameters have
-    /// scalar types from the database: composite parameters can't be replaced by literals.
-    /// The statements of PL/pgSQL functions are not, their variables can't be replaced.
-    pub(crate) fn check_function_params(&mut self) {
-        let Some(function) = self.function else {
-            return;
-        };
-        if function.plpgsql.is_some() {
-            self.database_only = false;
-            return;
-        }
-        for param in &function.params {
-            let lookup = self.catalog.type_(
-                param.type_schema.as_deref(),
-                &param.type_name,
-                self.search_path,
-            );
-            match lookup {
-                Lookup::Found(type_info)
-                    if type_info.origin == Origin::Database && type_info.attributes.is_none() => {}
-                _ => self.database_only = false,
-            }
-        }
-    }
-
     /// The name of a select list entry: its alias, or else the name Postgres chooses for it
     /// ([`FigureColname`]). Scalar subqueries the resolver has resolved are named after their
     /// first output column, which is also known when it is a `*`, as in `(select * from t)`.
@@ -609,25 +575,12 @@ impl<'a> Resolver<'a> {
         });
     }
 
-    /// Marks the statement as depending on something that is not an unchanged database object.
-    pub(crate) fn depends_on_file(&mut self) {
-        self.database_only = false;
-    }
-
-    /// Records the origin of a found object.
-    pub(crate) fn uses(&mut self, origin: Origin) {
-        if origin != Origin::Database {
-            self.database_only = false;
-        }
-    }
-
     pub(crate) fn report(&mut self, kind: FindingKind, location: i32) {
         let span = self.name_span(location);
         self.report_with_span(kind, span);
     }
 
     pub(crate) fn report_with_span(&mut self, kind: FindingKind, span: Option<TextRange>) {
-        self.database_only = false;
         // Some expressions are typed more than once, e.g. VALUES rows in INSERT.
         let finding = Finding { kind, span };
         if !self.findings.contains(&finding) {
@@ -774,10 +727,7 @@ impl<'a> Resolver<'a> {
                 );
                 true
             }
-            Lookup::Unknown => {
-                self.depends_on_file();
-                false
-            }
+            Lookup::Unknown => false,
             Lookup::Found(()) => false,
         }
     }

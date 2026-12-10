@@ -1,0 +1,6 @@
+{
+  "migrations": {
+    "sectionMarkers": "dbmate",
+    "tool": "goose"
+  }
+}

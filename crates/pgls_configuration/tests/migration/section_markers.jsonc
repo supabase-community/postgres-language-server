@@ -1,0 +1,6 @@
+{
+  "migrations": {
+    "migrationsDir": "migrations",
+    "sectionMarkers": "dbmate"
+  }
+}

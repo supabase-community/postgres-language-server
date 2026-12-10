@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 pub fn generate_schema_types(mode: Mode) -> Result<()> {
     let wasm_src = project_root().join("packages/@postgres-language-server/wasm/src");
     update(
-        &wasm_src.join("schema-cache.d.ts"),
+        &wasm_src.join("snapshot.d.ts"),
         &type_declarations::<Snapshot>(),
         &mode,
     )?;
