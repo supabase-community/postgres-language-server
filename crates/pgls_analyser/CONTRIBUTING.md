@@ -299,22 +299,8 @@ report at `body_range()`, never at a guessed range. Skip the statements on line 
 adds, and plpgsql_check's pragmas (`PLpgSqlStmt::is_plpgsql_check_pragma`).
 
 A rule ported from plpgsql_check has `sources: &[RuleSource::PlpgsqlCheck("<id>")]`, the id of
-its row in the port catalogue. Every port PR also adds the plpgsql_check message templates of its
-check to the map in `PlPgSqlCheckIssue::rule` (`crates/pgls_plpgsql_check`), so that the database
-check and the rule are one switch. Those plpgsql_check findings get the rule's category, so the
-rule's suppressions apply to them. The workspace drops them where the configuration or the
-request explicitly turns the rule off (its level or its group's is `off`, or `skip` names it), but
-not where the rule is only off by default: the ported advice rules aren't recommended, and
-plpgsql_check's findings must not disappear because of that. It also drops one where the rule
-reported a finding in the same function at one of the
-sites that plpgsql_check's line stands for (`pgls_plpgsql_check::RuleSites`): that line; the whole
-located range of a statement that starts on it, also its later lines; the `<<label>>` of a
-statement on it; the `DECLARE` section of a block whose `BEGIN` is on it, where
-plpgsql_check reports defaults and cursor queries; and, for a finding without a line, like an
-unused parameter, anywhere in the `CREATE`, header included. A new kind of site goes into
-`RuleSites::of`, not into a rule. Where the rule stays silent, like on a case it doesn't
-model or a body libpg_query can't parse, plpgsql_check's finding is kept, so a rule needn't cover
-every case of the check: report where those rules match, and skip the cases you can't decide.
+its row in the port catalogue. A rule needn't cover every case of the check: report where it
+certainly matches, and skip the cases you can't decide, like ones it doesn't model.
 
 plpgsql_check's pragmas and in-comment options, like `disable:extra_warnings`, suppress the rules
 whose source has a check of that class (`PlpgsqlCheckScope` in the analyser, applied by
@@ -328,18 +314,6 @@ catalog is no reason to put a rule in `typecheck`, which is for errors Postgres 
 Write the messages, docs and specs yourself; if you copy text or tests from plpgsql_check, vendor
 its MIT notice like `crates/pgls_pglinter/vendor`. Add the rule to `PLPGSQL_FUNCTION_RULES` in
 `tests/postgres_regress.rs` and review its findings on Postgres' regression suite.
-
-Then update the oracle snapshot. `plpgsql_check_agrees_with_static_ports` in
-`tests/postgres_regress.rs`, a database test on Linux, runs the extension and every rule on the
-PL/pgSQL functions of Postgres' regression suite and of libpg_query's PL/pgSQL regression files. It
-snapshots, per rule, how often both report a finding at one of its `RuleSites`, and how often only
-the extension or only the rule does, with each one-sided finding. The extension's findings that no
-rule ports are counted by message. A port moves its messages from that count to its rule's row:
-run the test with `INSTA_UPDATE=always` against `just db`, and explain each finding left on one side
-in the PR. There is one snapshot per Postgres major. Your database writes its major's. For the
-others, the failing `Test` jobs keep theirs in the artifact
-`snapshots-ubuntu-22.04-postgres-<major>`: `gh run download <run> -n <artifact> -D crates`, then
-rename the `.snap.new` files to `.snap`.
 
 Cost: `flow()` is O(statements) per function and `locations()` O(body), only when a rule reads
 them; 20,000 statements take 3 ms to follow in a release build. Without a function rule enabled the

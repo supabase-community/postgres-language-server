@@ -775,7 +775,7 @@ impl WorkspaceServer {
     }
 
     /// Diagnostics from the database: EXPLAIN for top-level statements whose references are all
-    /// unchanged database objects, and plpgsql_check. With [`DatabaseChecks::Run`] it steps
+    /// unchanged database objects. With [`DatabaseChecks::Run`] it steps
     /// [`Event::Check`], does the core's [`Effect::CheckDatabase`] (see [`Self::check_database`])
     /// and steps its results back, which the core keeps in the document unless it changed
     /// meanwhile. With [`DatabaseChecks::Reuse`] it returns what the last run found for the
@@ -826,9 +826,8 @@ impl WorkspaceServer {
         Ok(Some(diagnostics))
     }
 
-    /// Does an [`Effect::CheckDatabase`] of `doc` at `path`: checks its statements, reusing
-    /// plpgsql_check's diagnostics of the functions the last run checked with the same snapshot
-    /// and settings. No results if the checks are disabled or the database is unavailable.
+    /// Does an [`Effect::CheckDatabase`] of `doc` at `path`: checks its statements. No results if
+    /// the checks are disabled or the database is unavailable.
     ///
     /// `None` if the request's `should_stop` stopped it: no new check starts then, and the ones
     /// that run finish, since a query can't be stopped half way through.
@@ -844,14 +843,12 @@ impl WorkspaceServer {
         let AnalysisRequest {
             should_stop, now, ..
         } = *request;
-        let typecheck_enabled = settings.typecheck.enabled;
-        let plpgsql_check = settings.plpgsql_check.clone();
-        if !typecheck_enabled && !plpgsql_check.enabled {
+        if !settings.typecheck.enabled {
             return Ok(Some(DatabaseResults::default()));
         }
 
-        let snapshot = match self.catalog(&settings.db, now) {
-            Some(Ok(snapshot)) => snapshot,
+        match self.catalog(&settings.db, now) {
+            Some(Ok(_)) => {}
             Some(Err(err)) if !matches!(err, WorkspaceError::DatabaseConnectionError(_)) => {
                 return Err(err);
             }
@@ -861,7 +858,7 @@ impl WorkspaceServer {
                 }
                 return Ok(Some(DatabaseResults::default()));
             }
-        };
+        }
         #[cfg(feature = "testing")]
         if let Some(simulated) = &self.database.simulated {
             let statements = doc
@@ -873,11 +870,7 @@ impl WorkspaceServer {
                 Some(simulated.check(&settings.db, statements))
             });
             return match checked {
-                Some(Ok(checked)) => {
-                    let mut results = DatabaseResults::new(checked);
-                    results.checked_with = Some((Arc::downgrade(&snapshot), plpgsql_check));
-                    Ok(Some(results))
-                }
+                Some(Ok(checked)) => Ok(Some(DatabaseResults::new(checked))),
                 None | Some(Err(WorkspaceError::DatabaseConnectionError(_))) => {
                     Ok(Some(DatabaseResults::default()))
                 }
@@ -886,17 +879,6 @@ impl WorkspaceServer {
         }
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let db_diagnostics = self.with_pools(&settings.db, now, |pools| {
-            let pool = &pools.pool;
-            // plpgsql_check finds the same for an unchanged function with the same snapshot and
-            // settings, so the last run's diagnostics are reused.
-            let reuse_plpgsql_check =
-                doc.database_results()
-                    .checked_with
-                    .as_ref()
-                    .is_some_and(|(checked, settings)| {
-                        std::sync::Weak::ptr_eq(checked, &Arc::downgrade(&snapshot))
-                            && *settings == plpgsql_check
-                    });
             // Only top-level statements are checked: the static typecheck rules cover the
             // statements of SQL function bodies, whose parameters they resolve.
             let input = doc
@@ -907,14 +889,9 @@ impl WorkspaceServer {
                     let ast = doc.parse(&stmt).as_ref().as_ref().ok().cloned();
                     let cst = doc.tree(&stmt);
                     let statement = analysis.statement(range).cloned();
-                    let reused = reuse_plpgsql_check
-                        .then(|| doc.database_results().plpgsql_check_diagnostics(stmt.id()))
-                        .flatten();
-                    (stmt.id().clone(), range, ast, cst, statement, reused)
+                    (stmt.id().clone(), range, ast, cst, statement)
                 })
                 .collect::<Vec<_>>();
-            let checked_with = (Arc::downgrade(&snapshot), plpgsql_check.clone());
-            let pool = pool.clone();
             // The typecheck prepares statements, which the statement pool's connections don't
             // cache, see `TypecheckParams::conn`.
             let statement_pool = pools.statement_pool.clone();
@@ -929,12 +906,9 @@ impl WorkspaceServer {
                             .take_while(move |_| {
                                 std::future::ready(!stopped.load(Ordering::Relaxed))
                             })
-                            .map(|(id, range, ast, cst, statement, reused)| {
-                                let pool = pool.clone();
+                            .map(|(id, range, ast, cst, statement)| {
                                 let statement_pool = statement_pool.clone();
                                 let path = path.clone();
-                                let snapshot = Arc::clone(&snapshot);
-                                let plpgsql_check = plpgsql_check.clone();
 
                                 async move {
                                     let mut result = StatementDatabaseResult::default();
@@ -948,9 +922,8 @@ impl WorkspaceServer {
                                         return Ok((id, range, result));
                                     };
 
-                                    let statement = statement.filter(|statement| {
-                                        typecheck_enabled && statement.database_only
-                                    });
+                                    let statement =
+                                        statement.filter(|statement| statement.database_only);
                                     if let Some(statement) = statement {
                                         let conversion = convert_to_positional_params_with_metadata(
                                             id.content(),
@@ -984,57 +957,6 @@ impl WorkspaceServer {
                                         }
                                     }
 
-                                    if let Some(diagnostics) = reused {
-                                        result.plpgsql_checked = true;
-                                        result.diagnostics.extend(diagnostics);
-                                    } else if plpgsql_check.enabled {
-                                        let checked = pgls_plpgsql_check::check(
-                                            pgls_plpgsql_check::PlPgSqlCheckParams {
-                                                conn: &pool,
-                                                sql: id.content(),
-                                                ast: &ast,
-                                                snapshot: snapshot.as_ref(),
-                                                fatal_errors: plpgsql_check.fatal_errors,
-                                                other_warnings: plpgsql_check.other_warnings,
-                                                extra_warnings: plpgsql_check.extra_warnings,
-                                                performance_warnings: plpgsql_check
-                                                    .performance_warnings,
-                                                security_warnings: plpgsql_check.security_warnings,
-                                                compatibility_warnings: plpgsql_check
-                                                    .compatibility_warnings,
-                                                without_warnings: plpgsql_check.without_warnings,
-                                                all_warnings: plpgsql_check.all_warnings,
-                                                use_incomment_options: plpgsql_check
-                                                    .use_incomment_options,
-                                                incomment_options_usage_warning: plpgsql_check
-                                                    .incomment_options_usage_warning,
-                                                constant_tracing: plpgsql_check.constant_tracing,
-                                            },
-                                        )
-                                        .await;
-                                        let diagnostics = match checked {
-                                            Ok(Some(diagnostics)) => {
-                                                result.plpgsql_checked = true;
-                                                diagnostics
-                                            }
-                                            Ok(None) => Vec::new(),
-                                            Err(err) => {
-                                                debug!("plpgsql_check failed: {err}");
-                                                Vec::new()
-                                            }
-                                        };
-
-                                        for diagnostic in diagnostics {
-                                            let span =
-                                                database_span(diagnostic.span, id.content(), range);
-                                            result.diagnostics.push(SDiagnostic::new(
-                                                diagnostic
-                                                    .with_file_path(path.clone())
-                                                    .with_file_span(relative(span)),
-                                            ));
-                                        }
-                                    }
-
                                     Ok::<_, sqlx::Error>((id, range, result))
                                 }
                             })
@@ -1046,7 +968,6 @@ impl WorkspaceServer {
                     &stop,
                     should_stop,
                 )?
-                .map(|checked| (checked_with, checked))
                 .map_err(WorkspaceError::from)
         });
         if stop.load(Ordering::Relaxed) {
@@ -1055,11 +976,7 @@ impl WorkspaceServer {
 
         match db_diagnostics {
             None => Ok(Some(DatabaseResults::default())),
-            Some(Ok((checked_with, checked))) => {
-                let mut results = DatabaseResults::new(checked);
-                results.checked_with = Some(checked_with);
-                Ok(Some(results))
-            }
+            Some(Ok(checked)) => Ok(Some(DatabaseResults::new(checked))),
             Some(Err(err @ WorkspaceError::DatabaseConnectionError(_))) => {
                 // Database-backed diagnostics are best-effort. If the connection is
                 // unreachable, keep publishing parser/static diagnostics instead of
@@ -1590,11 +1507,10 @@ impl Workspace for WorkspaceServer {
 
         /*
          * Checks against the database: statements that reference only objects that exist
-         * unchanged in the database are typechecked with EXPLAIN, and PL/pgSQL functions with
-         * plpgsql_check.
+         * unchanged in the database are typechecked with EXPLAIN.
          */
         #[cfg(feature = "db")]
-        let (plpgsql_checked, pending_diagnostics) = {
+        let pending_diagnostics = {
             let Some(database) = self.database_diagnostics(
                 &settings,
                 &params.path,
@@ -1610,22 +1526,14 @@ impl Workspace for WorkspaceServer {
             // A statement that the checks haven't checked since an edit may still need its
             // suppressions of them.
             let pending = database.pending();
-            diagnostics.extend(
-                database
-                    .diagnostics
-                    .into_iter()
-                    .filter(|diagnostic| analysis.reports_database_diagnostic(doc, diagnostic)),
-            );
-            (database.plpgsql_checked, pending)
+            diagnostics.extend(database.diagnostics);
+            pending
         };
         #[cfg(not(feature = "db"))]
-        let (plpgsql_checked, pending_diagnostics): (
-            Vec<TextRange>,
-            Vec<PendingDiagnostic>,
-        ) = (Vec::new(), Vec::new());
+        let pending_diagnostics: Vec<PendingDiagnostic> = Vec::new();
 
         // Ignore a syntax error if we already have more specialized diagnostics for the same
-        // statement, e.g. from plpgsql_check for CREATE FUNCTION statements. The spans are sorted
+        // statement. The spans are sorted
         // by their start, so that each syntax error only looks at the diagnostics that start in
         // it. The syntax errors are of different statements and don't overlap, so the ones added
         // below don't cover each other.
@@ -1634,9 +1542,6 @@ impl Workspace for WorkspaceServer {
             .filter_map(|d| d.location().span)
             .collect();
         covering.sort_unstable_by_key(|span| (span.start(), span.end()));
-        // The PL/pgSQL functions that plpgsql_check checked, which don't overlap.
-        let mut plpgsql_checked = plpgsql_checked;
-        plpgsql_checked.sort_unstable_by_key(|range| range.start());
         for diagnostic in analysis.syntax_diagnostics() {
             let covered = diagnostic.location().span.is_some_and(|syntax_span| {
                 let first = covering.partition_point(|span| span.start() < syntax_span.start());
@@ -1647,17 +1552,7 @@ impl Workspace for WorkspaceServer {
                     .take_while(|span| span.start() <= syntax_span.end())
                     .any(|span| span.end() <= syntax_span.end())
             });
-            // plpgsql_check compiles the function with the PL/pgSQL compiler and locates its
-            // syntax errors, while the error of libpg_query spans the whole function body. Only
-            // the last function that starts before the error can contain it.
-            let checked = diagnostic.location().span.is_some_and(|syntax_span| {
-                plpgsql_checked
-                    .partition_point(|range| range.start() <= syntax_span.start())
-                    .checked_sub(1)
-                    .and_then(|last| plpgsql_checked.get(last))
-                    .is_some_and(|range| range.contains_range(syntax_span))
-            });
-            if !covered && !checked {
+            if !covered {
                 diagnostics.push(SDiagnostic::new(
                     diagnostic
                         .clone()

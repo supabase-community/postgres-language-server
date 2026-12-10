@@ -545,7 +545,7 @@ jobs:
 
       # A snapshot that changed is written next to the old one as `.snap.new` and kept as an
       # artifact, so that a snapshot of a Postgres major the developer doesn't run can be updated
-      # from it, like `plpgsql_check_oracle_<major>`.
+      # from it, like `plpgsql_function_rules_<major>`.
       - name: Run tests
         run: cargo nextest run --workspace --profile ci
         env:

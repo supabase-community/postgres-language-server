@@ -7,7 +7,6 @@ The language server requires a database connection for schema-dependent features
 - Type checking
 - Autocompletion for tables, columns, functions, and schemas
 - Hover information for database objects
-- PL/pgSQL analysis via `plpgsql_check` extension
 - Code actions for executing statements under the cursor
 - Schema-aware validation and object resolution
 

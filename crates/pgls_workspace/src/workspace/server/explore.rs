@@ -46,6 +46,7 @@ use pgls_configuration::database::PartialDatabaseConfiguration;
 use pgls_configuration::migrations::PartialMigrationsConfiguration;
 use pgls_fs::PgLSPath;
 use pgls_migrations::MigrationTool;
+use pgls_text_size::TextRange;
 use rustc_hash::{FxHashSet, FxHasher};
 
 use super::StatementId;
@@ -207,14 +208,12 @@ struct Request {
 }
 
 impl Request {
-    /// What the checks find: a result for each statement of the document it read.
+    /// What the checks find: a diagnostic over each statement of the document it read.
     fn results(&self) -> DatabaseResults {
         let doc = self.snapshot.document(None).unwrap();
         DatabaseResults::new(doc.top_level_statements().map(|(text, range)| {
-            let result = StatementDatabaseResult {
-                diagnostics: Vec::new(),
-                plpgsql_checked: true,
-            };
+            let result =
+                StatementDatabaseResult::checked_with_diagnostic(TextRange::up_to(range.len()));
             (StatementId::new(text), range, result)
         }))
     }

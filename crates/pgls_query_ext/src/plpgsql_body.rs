@@ -362,8 +362,7 @@ impl PlpgsqlBody {
         self.range
     }
 
-    /// The range in the statement of the body without the whitespace around it, where
-    /// plpgsql_check's issues without a statement are reported.
+    /// The range in the statement of the body without the whitespace around it.
     pub fn content_range(&self) -> Option<TextRange> {
         let value = self.value.as_str();
         let start = value.len() - value.trim_ascii_start().len();
@@ -418,17 +417,6 @@ impl PlpgsqlBody {
             .map(|piece| self.to_statement(piece.range))
     }
 
-    /// The line of the body that `offset` of the statement is on, counted like
-    /// [`PLpgSqlStmt::lineno`]. `None` outside the body.
-    pub fn line_of(&self, offset: TextSize) -> Option<i32> {
-        if !self.range.contains_inclusive(offset) {
-            return None;
-        }
-        let offset = self.offsets.to_statement(offset - self.range.start());
-        let lines = self.line_starts.partition_point(|start| *start <= offset);
-        i32::try_from(lines).ok()
-    }
-
     /// The value of the body, which PL/pgSQL compiles and whose offsets [`Self::to_statement`]
     /// maps.
     pub fn value(&self) -> &str {
@@ -449,16 +437,6 @@ impl PlpgsqlBody {
             self.range
         );
         range
-    }
-
-    /// The range in the statement of the token at `offset` of the statement. `None` if `offset`
-    /// isn't in a token of the body, like at its end.
-    pub fn token_at(&self, offset: TextSize) -> Option<TextRange> {
-        let offset = self
-            .offsets
-            .to_statement(offset.checked_sub(self.range.start())?);
-        let token = self.split.token_at(offset)?;
-        Some(self.to_statement(token.range))
     }
 
     /// The range in the statement of the head of the body: its first token that isn't a comment,
@@ -492,34 +470,6 @@ impl PlpgsqlBody {
             .rev()
             .find(|token| token.kind == SyntaxKind::END_KW)?;
         Some(self.to_statement(token.range))
-    }
-
-    /// The expression whose query is `query`, starting on line `lineno` or, before the next `;`,
-    /// after it. `None` if there is none, or the line is not in the body. Its kind is
-    /// [`EmbeddedKind::PlpgsqlExpression`]: a query alone doesn't tell whether it is a statement.
-    ///
-    /// Takes O(log pieces + the pieces on the line × query).
-    pub fn find_expression(&self, query: &str, lineno: i32) -> Option<EmbeddedStatement> {
-        let line = self.line(lineno)?;
-        let first = self.split.token_index(line.start());
-        let semicolon = self
-            .split
-            .tokens
-            .get(first..)?
-            .iter()
-            .find(|token| token.kind == SyntaxKind::SEMICOLON)
-            .map_or(TextSize::of(self.value.as_str()), |token| {
-                token.range.start()
-            });
-        let end = line.end().max(semicolon);
-        let pieces = &self.split.pieces;
-        let first = pieces.partition_point(|piece| piece.range.start() < line.start());
-        let found = pieces
-            .get(first..)?
-            .iter()
-            .take_while(|piece| piece.range.start() < end)
-            .find_map(|piece| self.found_at(query, piece.range.start()))?;
-        Some(self.embedded(query, found, EmbeddedKind::PlpgsqlExpression))
     }
 
     /// Where in the statement libpg_query's PL/pgSQL parser rejects the body, see
@@ -594,47 +544,6 @@ impl PlpgsqlBody {
             return Some(token.range);
         }
         None
-    }
-
-    /// The statement that plpgsql_check names `name` on line `lineno`, like `RETURN QUERY` or
-    /// `IF`: from its words, or the first token of the line if it is a name like `assignment`.
-    /// An `IF` or `ELSIF` goes up to its `THEN`, any other statement up to its `;` or the end of
-    /// the line.
-    pub fn statement_at(&self, lineno: i32, name: &str) -> Option<TextRange> {
-        let line = self.line(lineno)?;
-        let tokens = &self.split.tokens;
-        let first = self.split.token_index(line.start());
-        let last = self.split.token_index(line.end());
-        let word = |i: usize, word: &str| {
-            i < last
-                && tokens.get(i).is_some_and(|token| {
-                    token.is_word() && self.text(token.range).eq_ignore_ascii_case(word)
-                })
-        };
-        let comment = |i: usize| tokens.get(i).is_some_and(|token| token.is_comment());
-        let words: Vec<&str> = name.split_whitespace().collect();
-        let start = (first..last)
-            .find(|&i| words.iter().enumerate().all(|(j, name)| word(i + j, name)))
-            .or_else(|| (first..last).find(|&i| !comment(i)))?;
-        let end = if name.eq_ignore_ascii_case("if") || name.eq_ignore_ascii_case("elsif") {
-            (start..tokens.len()).find(|&i| {
-                tokens.get(i).is_some_and(|token| {
-                    token.is_word() && self.text(token.range).eq_ignore_ascii_case("then")
-                })
-            })?
-        } else {
-            (start..last)
-                .find(|&i| {
-                    tokens
-                        .get(i)
-                        .is_some_and(|token| token.kind == SyntaxKind::SEMICOLON)
-                })
-                .or_else(|| (start..last).rev().find(|&i| !comment(i)))?
-        };
-        Some(self.to_statement(TextRange::new(
-            tokens.get(start)?.range.start(),
-            tokens.get(end)?.range.end(),
-        )))
     }
 
     /// Where each parameter of `create_fn`, the statement of this body, is declared by its name
@@ -1821,19 +1730,6 @@ mod tests {
         (body, function)
     }
 
-    #[test]
-    fn lines_of_offsets_of_the_statement() {
-        let sql =
-            "create function f() returns int language plpgsql as 'begin\n  return ''a'';\nend'";
-        let (body, _) = parse(sql);
-        let at = |text: &str| TextSize::try_from(sql.find(text).unwrap()).unwrap();
-        assert_eq!(body.line_of(at("begin")), Some(1));
-        // After an escaped quote.
-        assert_eq!(body.line_of(at("a''")), Some(2));
-        assert_eq!(body.line_of(at("end")), Some(3));
-        assert_eq!(body.line_of(at("create")), None);
-    }
-
     /// The text of each statement, and of each of its expressions, `-` where there is none.
     fn statements(sql: &str) -> Vec<(String, Vec<String>)> {
         let (body, function) = parse(sql);
@@ -2302,13 +2198,6 @@ end $$"#;
             statements(sql),
             owned(&[("perform 1;", &["perform 1"]), ("return 2;", &["2"]),])
         );
-        let (body, _) = parse(sql);
-        assert_eq!(
-            body.statement_at(3, "RETURN").map(|range| &sql[range]),
-            Some("return 2;")
-        );
-        assert_eq!(body.statement_at(5, "RETURN"), None);
-        assert_eq!(body.statement_at(0, "RETURN"), None);
     }
 
     #[test]
@@ -2678,10 +2567,6 @@ end $$";
                 ("-", &[])
             ])
         );
-        for lineno in [-1, 0] {
-            assert_eq!(body.statement_at(lineno, "assignment"), None);
-            assert!(body.find_expression("a", lineno).is_none());
-        }
     }
 
     #[test]
@@ -2758,41 +2643,6 @@ end $$";
             .filter_map(|variable| variable.name.map(|range| &sql[range]))
             .collect();
         assert_eq!(names, ["x"]);
-    }
-
-    #[test]
-    fn maps_plpgsql_check_queries() {
-        let sql = "create function f() returns setof int language plpgsql as $$
-begin
-  return query
-    -- prüfen
-    select missing_column from t;
-end $$";
-        let (body, _) = parse(sql);
-        let query = body
-            .find_expression("select missing_column from t", 3)
-            .unwrap();
-        assert_eq!(&sql[query.range], "select missing_column from t");
-        let column = query.offsets.to_source(TextSize::of("select ")) + query.range.start();
-        assert_eq!(
-            body.token_at(column).map(|range| &sql[range]),
-            Some("missing_column")
-        );
-        // Lines and queries that aren't in the body.
-        assert!(
-            body.find_expression("select missing_column from t", 9)
-                .is_none()
-        );
-        assert!(body.find_expression("select other from t", 2).is_none());
-        assert_eq!(
-            body.statement_at(3, "RETURN QUERY")
-                .map(|range| &sql[range]),
-            Some("return query")
-        );
-        assert_eq!(
-            body.statement_at(3, "assignment").map(|range| &sql[range]),
-            Some("return query")
-        );
     }
 
     #[test]

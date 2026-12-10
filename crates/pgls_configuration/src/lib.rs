@@ -139,7 +139,8 @@ pub struct Configuration {
     #[partial(type, bpaf(external(partial_typecheck_configuration), optional))]
     pub typecheck: TypecheckConfiguration,
 
-    /// The configuration for plpgsql_check
+    /// Deprecated and ignored: PL/pgSQL bodies are checked by the linter's rules, see
+    /// docs/features/plpgsql.md.
     #[partial(type, bpaf(external(partial_pl_pg_sql_check_configuration), optional))]
     pub plpgsql_check: PlPgSqlCheckConfiguration,
 
@@ -215,10 +216,7 @@ impl PartialConfiguration {
                 enabled: Some(true),
                 ..Default::default()
             }),
-            plpgsql_check: Some(PartialPlPgSqlCheckConfiguration {
-                enabled: Some(true),
-                ..Default::default()
-            }),
+            plpgsql_check: None,
             db: Some(PartialDatabaseConfiguration {
                 connection_string: None,
                 host: Some("127.0.0.1".to_string()),
@@ -254,6 +252,9 @@ impl PartialConfiguration {
             deprecations.push(
                 "`migrations.sectionMarkers` is deprecated. Use `migrations.tool` instead.".into(),
             );
+        }
+        if self.plpgsql_check.is_some() {
+            deprecations.push(PartialPlPgSqlCheckConfiguration::DEPRECATION.into());
         }
         deprecations
     }
@@ -346,5 +347,20 @@ mod tests {
         let config: PartialConfiguration =
             serde_json::from_str(r#"{ "migrations": { "tool": "goose" } }"#).unwrap();
         assert!(config.deprecations().is_empty());
+    }
+
+    /// A configuration that sets `plpgsqlCheck` still loads, and the setting is reported.
+    #[test]
+    fn plpgsql_check_is_deprecated() {
+        let config: PartialConfiguration = serde_json::from_str(
+            r#"{ "plpgsqlCheck": { "enabled": true, "extraWarnings": false } }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.deprecations(),
+            [PartialPlPgSqlCheckConfiguration::DEPRECATION]
+        );
+
+        assert!(PartialConfiguration::init().deprecations().is_empty());
     }
 }

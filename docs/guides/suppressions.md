@@ -79,6 +79,8 @@ $$;
 
 Comments from before 0.27, like `lint/safety/banDropColumn`, and the `pgt-ignore` prefix still work, with a deprecation warning. See [Upgrading to 0.27](upgrading_to_0_27.md#suppression-comments).
 
+`-- pgls-ignore plpgsql_check` is deprecated and suppresses nothing: the plpgsql_check integration is removed, and the rules that port its checks report under their own names. Suppress the rule instead, like `-- pgls-ignore noUnusedVariables`.
+
 ## Notes
 
 - Suppressing diagnostics disabled in your [configuration](../configuration.md) reports a warning because the suppression has no effect.

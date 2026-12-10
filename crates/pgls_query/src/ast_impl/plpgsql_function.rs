@@ -1,9 +1,7 @@
 use std::collections::HashSet;
-use std::ops::RangeInclusive;
 
 use crate::protobuf::{
-    PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, PLpgSqlStmtBlock, p_lpg_sql_datum,
-    p_lpg_sql_stmt::Node,
+    PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, p_lpg_sql_datum, p_lpg_sql_stmt::Node,
 };
 
 /// The OID of the type `void` ([`pg_type.dat`]).
@@ -70,34 +68,6 @@ impl PLpgSqlFunction {
             .iter()
             .flat_map(PLpgSqlDatum::expressions)
             .chain(self.statements().flat_map(PLpgSqlStmt::expressions))
-    }
-
-    /// The lines of the `DECLARE` section of the block whose `BEGIN` is on line `lineno`, from
-    /// its first declaration to its `BEGIN`. `None` if no block with declarations begins there.
-    /// A block's line is that of its `BEGIN` ([`pl_block`]), and plpgsql_check reports a problem
-    /// in the default of a block's variable, or in a cursor's query, on it ([`stmtwalk.c`]).
-    ///
-    /// Cost: one walk over the statements.
-    ///
-    /// [`pl_block`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L425
-    /// [`stmtwalk.c`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L281
-    pub fn declare_section_lines(&self, lineno: i32) -> Option<RangeInclusive<i32>> {
-        let nested = self.statements().filter_map(|stmt| match &stmt.node {
-            Some(Node::StmtBlock(block)) => Some(block),
-            _ => None,
-        });
-        let block: &PLpgSqlStmtBlock = self
-            .action
-            .iter()
-            .chain(nested)
-            .find(|block| block.lineno == lineno)?;
-        let first = block
-            .initvarnos
-            .iter()
-            .filter_map(|dno| self.datums.get(usize::try_from(*dno).ok()?)?.lineno())
-            .filter(|line| *line > 0)
-            .min()?;
-        Some(first..=lineno)
     }
 
     /// The variables of the parameters that the caller passes, `IN`, `INOUT` and `VARIADIC` ones,
@@ -422,30 +392,5 @@ mod tests {
             .into_functions()
             .remove(0);
         assert!(function.returns_at_end());
-    }
-
-    #[test]
-    fn declare_sections_end_at_their_begin() {
-        let function = parse_plpgsql(
-            "create function f() returns int language plpgsql as $$
-declare
-  a int := 1;
-begin
-  declare
-    b int := 2;
-    c int;
-  begin
-    return a + b;
-  end;
-end $$",
-        )
-        .unwrap()
-        .into_functions()
-        .remove(0);
-        // Lines are counted from the line of the opening `$$`, the first declaration is on line 3.
-        assert_eq!(function.declare_section_lines(4), Some(3..=4));
-        assert_eq!(function.declare_section_lines(8), Some(6..=8));
-        // `return` begins no block.
-        assert_eq!(function.declare_section_lines(9), None);
     }
 }

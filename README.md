@@ -46,4 +46,4 @@ A big thanks to the following projects, without which this project wouldn't have
 - [Biome](https://github.com/biomejs/biome): For implementing a toolchain infrastructure we could copy from
 - [Squawk](https://github.com/sbdchd/squawk), [Eugene](https://github.com/kaaveland/eugene) and [pgfence](https://github.com/flvmnt/pgfence): For the migration lint rules many of ours are ported from
 - [Splinter](https://github.com/supabase/splinter) and [pglinter](https://github.com/pmpetit/pglinter): For the database lint rules
-- [plpgsql_check](https://github.com/okbob/plpgsql_check): For checking PL/pgSQL function bodies
+- [plpgsql_check](https://github.com/okbob/plpgsql_check): For the PL/pgSQL checks many of our rules are ported from
