@@ -179,10 +179,14 @@ impl SplitResult {
     /// Otherwise the range is cut at them too, but only between the statement starts that both
     /// ways share, where such a statement is: in `- insert into t select SELECT-insert into t
     /// select`, the first `insert` starts a statement, and the second is a column of a `SELECT
-    /// INTO`.
+    /// INTO`. Where a keyword after an operand starts a statement, the rest of the range is split
+    /// again from it, since a later one can be an operand of a statement after it: in `.with x
+    /// as (select 1) cycle (1; select s%insert into t select`, the `with` starts a statement, and
+    /// the `insert` is a column.
     ///
-    /// Cost: up to two split passes over the range, and a parse of the range and of each
-    /// statement with a keyword after an operand.
+    /// Cost: a parse of the range, and per split of the rest, at most
+    /// [`OPERAND_KEYWORD_SPLITS_MAX`], two split passes over the rest and a parse of each
+    /// statement in it with a keyword after an operand.
     fn push_split_at_operand_keywords(
         &mut self,
         sql: &str,
@@ -192,103 +196,153 @@ impl SplitResult {
         if parses(&sql[range]) {
             return false;
         }
-        let offset = range.start();
-        let fragment = Lexer::new(&sql[range]).lex();
-        let held = split_pass(&fragment, blank_line_is_boundary, HoldBack::Operands);
-        let held_parses: Vec<bool> = held
-            .ranges
-            .iter()
-            .map(|piece| !held.operand_keywords.any_in(*piece) || parses(&sql[*piece + offset]))
-            .collect();
-        if held.ranges.len() > 1 && held_parses.iter().all(|&parses| parses) {
-            self.ranges
-                .extend(held.ranges.into_iter().map(|r| r + offset));
-            self.errors.extend(
-                held.errors
-                    .into_iter()
-                    .map(|err| SplitDiagnostic::new(err.msg, fragment.range(err.token) + offset)),
-            );
-            return true;
-        }
-        let cut = split_pass(&fragment, blank_line_is_boundary, HoldBack::Nothing);
-        // Both passes start a statement at the first token, and from a statement start they share
-        // they go on alike up to the next keyword after an operand. Between two such starts, the
-        // statements of the first pass are taken if each that holds back a keyword parses.
-        // Every step of the inner loop moves one of `held_end` and `cut_end` by one.
-        let mut ranges = Vec::with_capacity(cut.ranges.len());
-        let mut cut_stretches: Vec<TextRange> = Vec::new();
-        // More than one statement means a cut at a keyword after a statement that doesn't parse.
-        let mut starts_statement = held.ranges.len() > 1;
-        let (mut held_start, mut cut_start) = (0, 0);
-        while held_start < held.ranges.len() && cut_start < cut.ranges.len() {
-            let (mut held_end, mut cut_end) = (held_start + 1, cut_start + 1);
-            loop {
-                match (held.ranges.get(held_end), cut.ranges.get(cut_end)) {
-                    (Some(next_held), Some(next_cut)) if next_held.start() == next_cut.start() => {
-                        break;
-                    }
-                    (Some(next_held), Some(next_cut)) if next_held.start() < next_cut.start() => {
-                        held_end += 1
-                    }
-                    (Some(_), Some(_)) => cut_end += 1,
-                    _ => {
-                        (held_end, cut_end) = (held.ranges.len(), cut.ranges.len());
-                        break;
+        let mut ranges = Vec::new();
+        let mut errors: Vec<(TextRange, String)> = Vec::new();
+        let mut starts_statement = false;
+        let mut from = range.start();
+        for splits in 1..=OPERAND_KEYWORD_SPLITS_MAX {
+            let rest = TextRange::new(from, range.end());
+            let offset = rest.start();
+            let fragment = Lexer::new(&sql[rest]).lex();
+            let held = split_pass(&fragment, blank_line_is_boundary, HoldBack::Operands);
+            let held_parses: Vec<bool> = held
+                .ranges
+                .iter()
+                .map(|piece| !held.operand_keywords.any_in(*piece) || parses(&sql[*piece + offset]))
+                .collect();
+            if from == range.start()
+                && held.ranges.len() > 1
+                && held_parses.iter().all(|&parses| parses)
+            {
+                self.ranges
+                    .extend(held.ranges.into_iter().map(|r| r + offset));
+                self.errors.extend(
+                    held.errors.into_iter().map(|err| {
+                        SplitDiagnostic::new(err.msg, fragment.range(err.token) + offset)
+                    }),
+                );
+                return true;
+            }
+            let cut = split_pass(&fragment, blank_line_is_boundary, HoldBack::Nothing);
+            // Both passes start a statement at the first token, and from a statement start they
+            // share they go on alike up to the next keyword after an operand. Between two such
+            // starts, the statements of the first pass are taken if each that holds back a
+            // keyword parses. Every step of the inner loop moves one of `held_end` and `cut_end`
+            // by one.
+            let mut cut_stretches: Vec<TextRange> = Vec::new();
+            // The start of the statement at a keyword after an operand to split the rest from.
+            let mut split_again = None;
+            // More than one statement means a cut at a keyword after a statement that doesn't
+            // parse.
+            starts_statement = starts_statement || held.ranges.len() > 1;
+            let (mut held_start, mut cut_start) = (0, 0);
+            while held_start < held.ranges.len() && cut_start < cut.ranges.len() {
+                let (mut held_end, mut cut_end) = (held_start + 1, cut_start + 1);
+                loop {
+                    match (held.ranges.get(held_end), cut.ranges.get(cut_end)) {
+                        (Some(next_held), Some(next_cut))
+                            if next_held.start() == next_cut.start() =>
+                        {
+                            break;
+                        }
+                        (Some(next_held), Some(next_cut))
+                            if next_held.start() < next_cut.start() =>
+                        {
+                            held_end += 1
+                        }
+                        (Some(_), Some(_)) => cut_end += 1,
+                        _ => {
+                            (held_end, cut_end) = (held.ranges.len(), cut.ranges.len());
+                            break;
+                        }
                     }
                 }
-            }
-            if held_parses
-                .get(held_start..held_end)
-                .is_some_and(|stretch| stretch.iter().all(|&parses| parses))
-            {
-                let held_stretch = held.ranges.get(held_start..held_end).unwrap_or_default();
-                ranges.extend(held_stretch.iter().map(|&r| r + offset));
-            } else {
-                let cut_stretch = cut.ranges.get(cut_start..cut_end).unwrap_or_default();
-                // Each statement keyword the pass didn't hold back starts a statement.
-                starts_statement = starts_statement
-                    || cut_stretch.iter().any(|piece| {
-                        cut.unfinished_keywords.start(*piece)
-                            || (cut.operand_keywords.start(*piece) && parses(&sql[*piece + offset]))
-                    });
-                ranges.extend(cut_stretch.iter().map(|&r| r + offset));
-                if let Some(first) = cut_stretch.first() {
-                    let end = cut
+                if held_parses
+                    .get(held_start..held_end)
+                    .is_some_and(|stretch| stretch.iter().all(|&parses| parses))
+                {
+                    let held_stretch = held.ranges.get(held_start..held_end).unwrap_or_default();
+                    ranges.extend(held_stretch.iter().map(|&r| r + offset));
+                } else {
+                    let mut cut_stretch = cut.ranges.get(cut_start..cut_end).unwrap_or_default();
+                    // Each statement keyword the pass didn't hold back starts a statement.
+                    starts_statement = starts_statement
+                        || cut_stretch.iter().any(|piece| {
+                            cut.unfinished_keywords.start(*piece)
+                                || (cut.operand_keywords.start(*piece)
+                                    && parses(&sql[*piece + offset]))
+                        });
+                    let mut end = cut
                         .ranges
                         .get(cut_end)
-                        .map_or(TextSize::of(&sql[range]), |next| next.start());
-                    cut_stretches.push(TextRange::new(first.start(), end));
+                        .map_or(TextSize::of(&sql[rest]), |next| next.start());
+                    if let Some(at) = cut_stretch
+                        .iter()
+                        .skip(1)
+                        .position(|piece| cut.operand_keywords.start(*piece))
+                    {
+                        if splits < OPERAND_KEYWORD_SPLITS_MAX {
+                            cut_stretch = cut_stretch.get(..=at).unwrap_or_default();
+                            split_again = cut.ranges.get(cut_start + at + 1);
+                            end = split_again.map_or(end, |next| next.start());
+                        } else {
+                            tracing::debug!(
+                                "push_split_at_operand_keywords: cutting the rest at every \
+                                 keyword after an operand after {OPERAND_KEYWORD_SPLITS_MAX} \
+                                 splits"
+                            );
+                        }
+                    }
+                    ranges.extend(cut_stretch.iter().map(|&r| r + offset));
+                    if let Some(first) = cut_stretch.first() {
+                        cut_stretches.push(TextRange::new(first.start(), end));
+                    }
+                    if split_again.is_some() {
+                        break;
+                    }
                 }
+                (held_start, cut_start) = (held_end, cut_end);
             }
-            (held_start, cut_start) = (held_end, cut_end);
+            // The errors of the statements before the start the rest is split from.
+            let taken_end = split_again.map_or(TextSize::of(&sql[rest]), |next| next.start());
+            let in_cut_stretch =
+                |span: &TextRange| cut_stretches.iter().any(|s| s.contains_range(*span));
+            errors.extend(
+                held.errors
+                    .into_iter()
+                    .map(|err| (fragment.range(err.token), err.msg))
+                    .filter(|(span, _)| span.end() <= taken_end && !in_cut_stretch(span))
+                    .chain(
+                        cut.errors
+                            .into_iter()
+                            .map(|err| (fragment.range(err.token), err.msg))
+                            .filter(|(span, _)| in_cut_stretch(span)),
+                    )
+                    .map(|(span, msg)| (span + offset, msg)),
+            );
+            match split_again {
+                Some(next) => from = next.start() + offset,
+                None => break,
+            }
         }
         if !starts_statement {
             return false;
         }
-        let in_cut_stretch =
-            |span: &TextRange| cut_stretches.iter().any(|s| s.contains_range(*span));
-        let mut errors: Vec<(TextRange, String)> = held
-            .errors
-            .into_iter()
-            .map(|err| (fragment.range(err.token), err.msg))
-            .filter(|(span, _)| !in_cut_stretch(span))
-            .chain(
-                cut.errors
-                    .into_iter()
-                    .map(|err| (fragment.range(err.token), err.msg))
-                    .filter(|(span, _)| in_cut_stretch(span)),
-            )
-            .collect();
         errors.sort_by_key(|(span, _)| span.start());
         self.ranges.extend(ranges);
         self.errors.extend(
             errors
                 .into_iter()
-                .map(|(span, msg)| SplitDiagnostic::new(msg, span + offset)),
+                .map(|(span, msg)| SplitDiagnostic::new(msg, span)),
         );
         true
     }
 }
+
+/// How often [`SplitResult::push_split_at_operand_keywords`] splits a range: once, and again from
+/// each keyword after an operand that starts a statement. Past it, the rest of the range is cut at
+/// every such keyword.
+const OPERAND_KEYWORD_SPLITS_MAX: usize = 16;
 
 /// The statements around a change that are split again by [`split_edited`], on each side of it.
 /// The ones farthest from the change have to come out as before, which shows that the split
@@ -2149,6 +2203,27 @@ VALUES
         ] {
             Tester::from(format!("{before}\n{first}\n{next}").as_str())
                 .expect_statements(before.lines().chain([first, next]).collect());
+        }
+    }
+
+    /// Once a keyword after an operand starts a statement, a later one can be an operand of a
+    /// statement after it: the `with` after `.` starts a statement, but the `insert` after `%`
+    /// is a column of the `SELECT INTO`. Found by the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn operand_keyword_after_a_statement_cut_at_one() {
+        for between in ["\n", ";\n"] {
+            let select = format!("select{between}");
+            Tester::from(
+                format!(".with x as (select 1) cycle (1;\n{select}select s%insert into t\nselect")
+                    .as_str(),
+            )
+            .expect_statements(vec![
+                ".",
+                "with x as (select 1) cycle (1;",
+                select.trim_end(),
+                "select s%insert into t",
+                "select",
+            ]);
         }
     }
 
