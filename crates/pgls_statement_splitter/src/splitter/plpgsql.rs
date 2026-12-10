@@ -204,16 +204,9 @@ impl<'a> PlpgsqlSplitter<'a> {
         let piece = self.push(PlpgsqlPieceKind::Declaration(usize::MAX), None);
         let name = self.current_range();
         self.bump();
-        let mut declaration = PlpgsqlDeclaration {
-            kind: PlpgsqlDeclarationKind::Variable,
-            piece,
-            name,
-            data_type: None,
-            percent_type: None,
-            alias_for: None,
-            constant: self.eat(PlpgsqlKeyword::Constant),
-            not_null: false,
-        };
+        let mut declaration =
+            PlpgsqlDeclaration::new(PlpgsqlDeclarationKind::Variable, piece, name);
+        declaration.constant = self.eat(PlpgsqlKeyword::Constant);
         if self.eat(PlpgsqlKeyword::Alias) {
             declaration.kind = PlpgsqlDeclarationKind::Alias;
             self.eat(PlpgsqlKeyword::For);
@@ -224,11 +217,13 @@ impl<'a> PlpgsqlSplitter<'a> {
         {
             // `opt_scrollable K_CURSOR decl_cursor_args decl_is_for decl_cursor_query`
             declaration.kind = PlpgsqlDeclarationKind::Cursor;
-            self.eat(PlpgsqlKeyword::No);
-            self.eat(PlpgsqlKeyword::Scroll);
+            let no = self.eat(PlpgsqlKeyword::No);
+            if self.eat(PlpgsqlKeyword::Scroll) {
+                declaration.scroll = Some(!no);
+            }
             self.eat(PlpgsqlKeyword::Cursor);
             if self.p.current() == SyntaxKind::L_PAREN {
-                self.cursor_arguments(piece);
+                declaration.arguments = Some(self.cursor_arguments(piece));
             }
             if !self.eat(PlpgsqlKeyword::Is) {
                 self.eat(PlpgsqlKeyword::For);
@@ -237,7 +232,12 @@ impl<'a> PlpgsqlSplitter<'a> {
         } else {
             self.data_type(false, &mut declaration);
             if self.eat(PlpgsqlKeyword::Collate) {
+                let start = self.p.current_pos;
                 self.skip_name();
+                declaration.collation = self
+                    .last_token()
+                    .filter(|&last| last >= start)
+                    .map(|last| self.range_between(start, last));
             }
             if self.at(PlpgsqlKeyword::Not) && self.nth_is(1, PlpgsqlKeyword::Null) {
                 self.bump();
@@ -251,6 +251,7 @@ impl<'a> PlpgsqlSplitter<'a> {
                     .is_ok_and(|eaten| eaten)
                 || self.eat(PlpgsqlKeyword::Default)
             {
+                declaration.has_default = true;
                 self.construct(PlpgsqlPieceKind::Expression, piece, &[]);
             }
         }
@@ -263,23 +264,17 @@ impl<'a> PlpgsqlSplitter<'a> {
         self.finish(piece);
     }
 
-    /// `decl_cursor_args`: `(name type, ...)`, at the `(`.
+    /// `decl_cursor_args`: `(name type, ...)`, at the `(`. Returns their range, up to the `)`
+    /// or the last token of the arguments without it.
     /// https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L599
-    fn cursor_arguments(&mut self, piece: usize) {
+    fn cursor_arguments(&mut self, piece: usize) -> TextRange {
+        let start = self.p.current_pos;
         self.bump();
         while self.is_word(self.p.current_pos) {
             let name = self.current_range();
             self.bump();
-            let mut argument = PlpgsqlDeclaration {
-                kind: PlpgsqlDeclarationKind::CursorArgument,
-                piece,
-                name,
-                data_type: None,
-                percent_type: None,
-                alias_for: None,
-                constant: false,
-                not_null: false,
-            };
+            let mut argument =
+                PlpgsqlDeclaration::new(PlpgsqlDeclarationKind::CursorArgument, piece, name);
             self.data_type(true, &mut argument);
             self.declarations.push(argument);
             if !self.p.eat(SyntaxKind::COMMA).is_ok_and(|eaten| eaten) {
@@ -287,6 +282,8 @@ impl<'a> PlpgsqlSplitter<'a> {
             }
         }
         self.p.eat(SyntaxKind::R_PAREN).ok();
+        let last = self.last_token().unwrap_or(start);
+        self.range_between(start, last)
     }
 
     /// The type of a declaration, as `read_datatype` reads it: up to a `;`, `COLLATE`, `NOT`, a
@@ -586,16 +583,11 @@ impl<'a> PlpgsqlSplitter<'a> {
                         &[Until::Keyword(PlpgsqlKeyword::Loop)],
                     );
                 }
-                self.declarations.push(PlpgsqlDeclaration {
-                    kind: PlpgsqlDeclarationKind::LoopVariable,
+                self.declarations.push(PlpgsqlDeclaration::new(
+                    PlpgsqlDeclarationKind::LoopVariable,
                     piece,
-                    name: variable,
-                    data_type: None,
-                    percent_type: None,
-                    alias_for: None,
-                    constant: false,
-                    not_null: false,
-                });
+                    variable,
+                ));
             }
         }
         self.open_loop(piece);

@@ -3,7 +3,6 @@
 //! with PL/pgSQL's parse tree.
 
 use pgls_lexer::KeywordCategory;
-use pgls_pretty_print::normalize_ast;
 use pgls_query::Identifier;
 use pgls_query::protobuf::{PLpgSqlFunction, Token, p_lpg_sql_datum, p_lpg_sql_stmt::Node};
 use pgls_query::{LrParser, NodeEnum};
@@ -34,9 +33,14 @@ impl SplitResult {
     /// Where the statements, each parsed on its own, first differ from the statements the parser
     /// reads from the whole of `sql`, or `None` if they agree or `sql` doesn't parse. A statement
     /// that doesn't parse on its own differs at its start, and statements of `sql` left over after
-    /// the last one at the end of `sql`.
-    pub fn parser_difference(&self, sql: &str) -> Option<TextSize> {
-        // The statements of a text that parses, without locations.
+    /// the last one at the end of `sql`. The statements are compared after `normalize`, which
+    /// clears their locations, like `pgls_pretty_print::normalize_ast`.
+    pub fn parser_difference(
+        &self,
+        sql: &str,
+        normalize: impl Fn(&mut NodeEnum),
+    ) -> Option<TextSize> {
+        // The statements of a text that parses, normalized.
         let statements = |sql: &str| -> Option<Vec<NodeEnum>> {
             let parsed = pgls_query::parse(sql).ok()?;
             Some(
@@ -46,7 +50,7 @@ impl SplitResult {
                     .into_iter()
                     .filter_map(|raw| raw.stmt?.node)
                     .map(|mut node| {
-                        normalize_ast(&mut node);
+                        normalize(&mut node);
                         node
                     })
                     .collect(),

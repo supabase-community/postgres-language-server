@@ -4,7 +4,8 @@
 
 pub use pgls_lexer::PlpgsqlKeyword;
 use pgls_lexer::{Lexer, SyntaxKind};
-use pgls_query::protobuf::{PLpgSqlFunction, PLpgSqlStmt, p_lpg_sql_stmt::Node};
+use pgls_query::Identifier;
+use pgls_query::protobuf::{PLpgSqlFunction, PLpgSqlStmt, p_lpg_sql_datum, p_lpg_sql_stmt::Node};
 use pgls_text_size::{TextRange, TextSize};
 
 use crate::splitter::PlpgsqlSplitter;
@@ -184,8 +185,35 @@ pub struct PlpgsqlDeclaration {
     pub percent_type: Option<TextRange>,
     /// The name after `ALIAS FOR`.
     pub alias_for: Option<TextRange>,
+    /// The name after `COLLATE`, like `"C"` or `pg_catalog."C"`.
+    pub collation: Option<TextRange>,
+    /// The arguments of a cursor as written, from the `(` to the `)`.
+    pub arguments: Option<TextRange>,
+    /// `Some(true)` for a cursor declared `SCROLL`, `Some(false)` for `NO SCROLL`.
+    pub scroll: Option<bool>,
     pub constant: bool,
     pub not_null: bool,
+    /// Whether a variable has a default, after `:=`, `=` or `DEFAULT`.
+    pub has_default: bool,
+}
+
+impl PlpgsqlDeclaration {
+    pub(crate) fn new(kind: PlpgsqlDeclarationKind, piece: usize, name: TextRange) -> Self {
+        Self {
+            kind,
+            piece,
+            name,
+            data_type: None,
+            percent_type: None,
+            alias_for: None,
+            collation: None,
+            arguments: None,
+            scroll: None,
+            constant: false,
+            not_null: false,
+            has_default: false,
+        }
+    }
 }
 
 /// A variable of a [`PlpgsqlPieceKind::Target`] of `INTO`, `FETCH ... INTO` or
@@ -298,6 +326,96 @@ impl PlpgsqlSplit {
             })
     }
 
+    /// The declaration of each variable of `function`, the tree libpg_query compiled from
+    /// `body`, by the number of the variable (`dno`), as an index into [`Self::declarations`]:
+    /// the `DECLARE` sections in source order with the blocks of `function` that declare
+    /// variables, and the declarations of a section with the variables of its block
+    /// (`initvarnos`), the arguments of cursors left out. `None` if they don't match, like for
+    /// an `ALIAS`, which declares no variable. Takes O(declarations + statements + datums).
+    pub fn declarations_by_dno(
+        &self,
+        body: &str,
+        function: &PLpgSqlFunction,
+    ) -> Option<Vec<Option<usize>>> {
+        let cursor_arguments = function.cursor_arguments();
+        let declared = function
+            .action
+            .iter()
+            .chain(function.statements().filter_map(|stmt| match &stmt.node {
+                Some(Node::StmtBlock(block)) => Some(block),
+                _ => None,
+            }))
+            .map(|block| {
+                block
+                    .initvarnos
+                    .iter()
+                    .copied()
+                    .filter(|dno| !cursor_arguments.contains(dno))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|dnos| !dnos.is_empty());
+
+        // The declarations of each `DECLARE` section, with the piece of its block. A section
+        // ends before the statements of its block, so its declarations are consecutive.
+        let mut sections: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (index, declaration) in self.declarations.iter().enumerate() {
+            let block = match declaration.kind {
+                PlpgsqlDeclarationKind::Variable | PlpgsqlDeclarationKind::Cursor => {
+                    self.pieces.get(declaration.piece)?.parent?
+                }
+                PlpgsqlDeclarationKind::Alias => return None,
+                PlpgsqlDeclarationKind::CursorArgument | PlpgsqlDeclarationKind::LoopVariable => {
+                    continue;
+                }
+            };
+            match sections.last_mut() {
+                Some((last, declarations)) if *last == block => declarations.push(index),
+                _ => sections.push((block, vec![index])),
+            }
+        }
+
+        let mut by_dno = vec![None; function.datums.len()];
+        let mut sections = sections.into_iter();
+        for dnos in declared {
+            let (_, section) = sections.next()?;
+            if section.len() != dnos.len() {
+                return None;
+            }
+            for (dno, index) in dnos.into_iter().zip(section) {
+                let declaration = self.declarations.get(index)?;
+                let name =
+                    Identifier::new(body.get(std::ops::Range::<usize>::from(declaration.name))?)
+                        .name();
+                let dno = usize::try_from(dno).ok()?;
+                let variable = declaration.kind == PlpgsqlDeclarationKind::Variable
+                    && declaration.data_type.is_some();
+                let matches = match function.datums.get(dno)?.node.as_ref()? {
+                    p_lpg_sql_datum::Node::Var(var) if variable => {
+                        var.refname == name
+                            && var.cursor_explicit_expr.is_none()
+                            && var.default_val.is_some() == declaration.has_default
+                    }
+                    p_lpg_sql_datum::Node::Var(var) => {
+                        declaration.kind == PlpgsqlDeclarationKind::Cursor
+                            && var.refname == name
+                            && var.cursor_explicit_expr.is_some()
+                    }
+                    p_lpg_sql_datum::Node::Rec(rec) => {
+                        variable
+                            && rec.refname == name
+                            && rec.default_val.is_some() == declaration.has_default
+                    }
+                    _ => false,
+                };
+                if !matches {
+                    return None;
+                }
+                *by_dno.get_mut(dno)? = Some(index);
+            }
+        }
+        sections.next().is_none().then_some(by_dno)
+    }
+
     /// The pieces that the piece at `index` is in, innermost first.
     pub fn ancestors(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
         // A parent comes before its pieces, so this ends.
@@ -346,6 +464,18 @@ mod tests {
                         ""
                     },
                 );
+                if let Some(collation) = declaration.collation {
+                    outline += &format!("  collate {:?}\n", text(collation));
+                }
+                if let Some(arguments) = declaration.arguments {
+                    outline += &format!("  arguments {:?}\n", text(arguments));
+                }
+                if let Some(scroll) = declaration.scroll {
+                    outline += &format!("  scroll {scroll}\n");
+                }
+                if declaration.has_default {
+                    outline += "  default\n";
+                }
             }
             outline
         }
@@ -371,7 +501,7 @@ mod tests {
 <<outer>>
 declare
   total constant int not null := 0;
-  name varchar(10) default 'x';
+  name varchar(10) collate pg_catalog.\"C\" default 'x';
   b alias for $1;
   c no scroll cursor (k int, l text) for select * from t where id = k;
   r record;

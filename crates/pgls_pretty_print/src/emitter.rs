@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use pgls_query::protobuf::{PLpgSqlDatum, PLpgSqlFunction};
+use pgls_statement_splitter::plpgsql::{PlpgsqlDeclaration, PlpgsqlSplit};
 
 pub(crate) use crate::codegen::token_kind::TokenKind;
-use crate::plpgsql_declarations::Declaration;
 use crate::{Comment, FormatConfig};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -72,8 +72,12 @@ pub(crate) struct EventEmitter {
     select_into: Option<Vec<LayoutEvent>>,
     /// The variables of the PL/pgSQL function whose body is emitted, by number (`dno`).
     plpgsql_datums: Vec<PLpgSqlDatum>,
-    /// The declarations of that body as written, by the number of the variable they declare.
-    plpgsql_declarations: HashMap<i32, Declaration>,
+    /// The text of that body, which PL/pgSQL compiles, and its split.
+    plpgsql_body: String,
+    plpgsql_split: PlpgsqlSplit,
+    /// The declaration of each variable as an index into the declarations of the split, by the
+    /// number of the variable, see [`PlpgsqlSplit::declarations_by_dno`].
+    plpgsql_declarations: Vec<Option<usize>>,
     /// The variables that are arguments of a cursor, which the cursor's declaration declares.
     plpgsql_cursor_arguments: HashSet<i32>,
     /// The variable of the function's output parameters, which `RETURN` returns without a value.
@@ -121,22 +125,29 @@ impl EventEmitter {
             comments_after_separator: Vec::new(),
             select_into: None,
             plpgsql_datums: Vec::new(),
-            plpgsql_declarations: HashMap::new(),
+            plpgsql_body: String::new(),
+            plpgsql_split: PlpgsqlSplit::default(),
+            plpgsql_declarations: Vec::new(),
             plpgsql_cursor_arguments: HashSet::new(),
             plpgsql_out_param_varno: -1,
         }
     }
 
-    /// The PL/pgSQL function whose body is emitted, and the declarations of the body as written,
-    /// which its statements and declarations refer to.
+    /// The PL/pgSQL function whose body is emitted, which its statements and declarations refer
+    /// to, with the text of the body, its split and the declaration of each variable, see
+    /// [`PlpgsqlSplit::declarations_by_dno`].
     pub(crate) fn set_plpgsql_function(
         &mut self,
         function: &PLpgSqlFunction,
-        declarations: HashMap<i32, Declaration>,
+        body: &str,
+        split: PlpgsqlSplit,
+        declarations: Vec<Option<usize>>,
     ) {
         self.plpgsql_datums = function.datums.clone();
         self.plpgsql_cursor_arguments = function.cursor_arguments();
         self.plpgsql_out_param_varno = function.out_param_varno;
+        self.plpgsql_body = body.to_string();
+        self.plpgsql_split = split;
         self.plpgsql_declarations = declarations;
     }
 
@@ -146,8 +157,15 @@ impl EventEmitter {
     }
 
     /// The declaration of the variable `dno` as written.
-    pub(crate) fn plpgsql_declaration(&self, dno: i32) -> Option<&Declaration> {
-        self.plpgsql_declarations.get(&dno)
+    pub(crate) fn plpgsql_declaration(&self, dno: i32) -> Option<PlpgsqlDeclaration> {
+        let index = (*self.plpgsql_declarations.get(usize::try_from(dno).ok()?)?)?;
+        self.plpgsql_split.declarations.get(index).copied()
+    }
+
+    /// The text of the PL/pgSQL body that is emitted and its split, which the ranges of its
+    /// declarations are in.
+    pub(crate) fn plpgsql_body(&self) -> (&str, &PlpgsqlSplit) {
+        (&self.plpgsql_body, &self.plpgsql_split)
     }
 
     /// Whether the variable `dno` is an argument of a cursor, which isn't declared on its own.

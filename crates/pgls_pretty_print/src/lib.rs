@@ -5,13 +5,13 @@ mod emitter;
 mod identifiers;
 mod nodes;
 mod normalize;
-mod plpgsql_declarations;
 mod renderer;
 mod source;
 
 use std::collections::{HashMap, HashSet};
 
 use pgls_query::NodeEnum;
+use pgls_statement_splitter::plpgsql::{PlpgsqlPieceKind, PlpgsqlSplit};
 use thiserror::Error;
 
 pub(crate) use crate::codegen::token_kind::TokenKind;
@@ -444,15 +444,10 @@ pub enum PlpgsqlRefusal {
 ///
 /// The body is compiled before and after formatting, and the two functions are compared without
 /// their lines and with their SQL normalized like [`format_statement`] compares a
-/// statement. Its cost is linear in the size of the body: the compiles, a scan of the body and
-/// of each of its expressions, and the parses and the printing of its SQL.
-/// Formats the PL/pgSQL body of `ast`, a `CREATE FUNCTION` or `DO` statement whose text is `sql`.
-/// Returns the formatted body, which formats to itself, or why it stays as written.
-///
-/// The body is compiled before and after formatting, and the two functions are compared without
-/// their lines and with their SQL normalized like [`format_statement`] compares a
-/// statement. Its cost is linear in the size of the body: the compiles, a scan of the body and
-/// of each of its expressions, and the parses and the printing of its SQL.
+/// statement. The type, the collation and the cursor arguments of a declaration are written as
+/// in the body's [`PlpgsqlSplit`]. Its cost is linear in the size of the body: the compiles, the
+/// split of the body, a scan of each of its expressions, and the parses and the printing of its
+/// SQL.
 pub fn format_plpgsql_body(
     ast: &NodeEnum,
     sql: &str,
@@ -468,20 +463,24 @@ pub fn format_plpgsql_body(
         return Err(PlpgsqlRefusal::TooManyStatements);
     }
 
-    let tokens = pgls_query::scan(body)
-        .map_err(|_| PlpgsqlRefusal::Compile)?
-        .tokens;
-    // Compiler options come before the block, each starting with `#`.
+    let split = PlpgsqlSplit::new(body);
+    // Compiler options come before the block.
     // https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L381
-    let first = tokens.iter().find(|token| !token.is_comment());
-    if first.and_then(|token| token.text(body)) == Some("#") {
+    if split
+        .pieces
+        .first()
+        .is_some_and(|piece| piece.kind == PlpgsqlPieceKind::Option)
+    {
         return Err(PlpgsqlRefusal::CompilerOption);
     }
     // Every comment has to be in an expression, whose text the printer keeps.
     let mut comments: HashMap<&str, isize> = HashMap::new();
-    for token in tokens.iter().filter(|token| token.is_comment()) {
+    for token in split.tokens.iter().filter(|token| token.is_comment()) {
         *comments
-            .entry(token.text(body).unwrap_or_default())
+            .entry(
+                body.get(std::ops::Range::<usize>::from(token.range))
+                    .unwrap_or_default(),
+            )
             .or_default() += 1;
     }
     if !comments.is_empty() {
@@ -503,11 +502,12 @@ pub fn format_plpgsql_body(
         }
     }
 
-    let declarations = plpgsql_declarations::Declaration::read_all(body, &tokens, function)
-        .map_err(|_| PlpgsqlRefusal::Declaration)?;
+    let declarations = split
+        .declarations_by_dno(body, function)
+        .ok_or(PlpgsqlRefusal::Declaration)?;
     let mut emitter =
         emitter::EventEmitter::with_comments(config.clone(), HashMap::new(), HashMap::new());
-    emitter.set_plpgsql_function(function, declarations);
+    emitter.set_plpgsql_function(function, body, split, declarations);
     nodes::emit_plpgsql_function(&mut emitter, function);
     let mut formatted = String::new();
     // Rendering into a `String` doesn't fail.

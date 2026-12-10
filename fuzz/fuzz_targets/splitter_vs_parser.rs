@@ -51,7 +51,7 @@ fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
         );
         end = range.end();
     }
-    if let Some(offset) = split.result.parser_difference(sql) {
+    if let Some(offset) = split.result.parser_difference(sql, pgls_pretty_print::normalize_ast) {
         if split.result.has_bare_label_cut(sql) {
             BARE_LABEL_CUT.count();
             return;
