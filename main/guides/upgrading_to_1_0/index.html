@@ -1638,7 +1638,7 @@ pnpm<span class="w"> </span>add<span class="w"> </span>-D<span class="w"> </span
 <p>In the folder of your configuration file, run <code>migrate</code> to see what it changes:</p>
 <div class="highlight"><pre><span></span><code>postgres-language-server<span class="w"> </span>migrate
 </code></pre></div>
-<p>It prints a diff of each file it would change, and fails while there are changes left. It finds the configuration files like the other commands do, including the ones in subfolders, and the suppression comments in the SQL files that the configuration doesn't ignore. Pass paths to only migrate those.</p>
+<p>It prints a diff of each file it would change, and fails while there are changes left. It finds the configuration files like the other commands do, including the ones in subfolders, the files in their <code>extends</code> and the user configuration, and the suppression comments in the SQL files that the configuration doesn't ignore. Pass paths to only migrate those.</p>
 </li>
 <li>
 <p>Write the changes:</p>
@@ -1647,7 +1647,7 @@ pnpm<span class="w"> </span>add<span class="w"> </span>-D<span class="w"> </span
 <p>It renames <code>postgrestools.jsonc</code> to <code>postgres-language-server.jsonc</code>, rewrites the removed settings, and rewrites the suppression comments. Comments and formatting of the configuration files stay. Running it again changes nothing.</p>
 </li>
 <li>
-<p>Change what <code>migrate</code> reports but doesn't rewrite: <code>plpgsql_check</code> suppressions, <code>PGT_*</code> environment variables set where you ran it, a folder with both <code>postgrestools.jsonc</code> and <code>postgres-language-server.jsonc</code>, and the removed flags. <code>migrate</code> doesn't edit scripts, CI workflows or editor settings, so look for the binary name, the flags and the environment variables of the <a href="#removed-names">table below</a> there.</p>
+<p>Change what <code>migrate</code> reports but doesn't rewrite: configuration files outside the project or in <code>node_modules</code>, like a shared configuration that <code>extends</code> names or the user configuration (it prints their rewrite), <code>plpgsql_check</code> suppressions, <code>PGT_*</code> environment variables set where you ran it, a folder with both <code>postgrestools.jsonc</code> and <code>postgres-language-server.jsonc</code>, and the removed flags. <code>migrate</code> doesn't edit scripts, CI workflows or editor settings, so look for the binary name, the flags and the environment variables of the <a href="#removed-names">table below</a> there.</p>
 </li>
 </ol>
 <h2 id="removed-names">Removed names<a class="headerlink" href="#removed-names" title="Permanent link">&para;</a></h2>
