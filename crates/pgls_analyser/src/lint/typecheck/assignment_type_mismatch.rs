@@ -18,8 +18,8 @@ declare_lint_rule! {
     /// value but `NULL`, like a `boolean`, a date or a `uuid` assigned to an `int`, a row or an
     /// array to a number or a `boolean`, and a number or a date to a row or an array. It checks
     /// assignments (`x := value`), the defaults of variables, the variables of `INTO` and of a
-    /// `FOR` loop over a query, and the values that `RETURN` and `RETURN NEXT` return as a scalar
-    /// result.
+    /// `FOR` loop over a query, also of a constant `EXECUTE` string, and the values that `RETURN`
+    /// and `RETURN NEXT` return as a scalar result.
     ///
     /// [`transformPLAssignStmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L2783
     /// [`get_cast_hashentry`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L7942

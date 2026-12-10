@@ -42,6 +42,25 @@ impl PLpgSqlFunction {
         })
     }
 
+    /// The SQL statement that `stmt`, a statement of the function, runs: its
+    /// [`PLpgSqlStmt::query`], or the query that the declaration of a bound cursor gives, like the
+    /// `SELECT 1` of `c CURSOR FOR SELECT 1`, for an `OPEN` of the cursor and a `FOR` loop over
+    /// it ([`exec_stmt_open`], [`exec_stmt_forc`]).
+    ///
+    /// [`exec_stmt_open`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4777
+    /// [`exec_stmt_forc`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2942
+    pub fn query_of<'f>(&'f self, stmt: &'f PLpgSqlStmt) -> Option<&'f PLpgSqlExpr> {
+        let curvar = match stmt.node.as_ref()? {
+            Node::StmtOpen(open) if open.query.is_none() && open.dynquery.is_none() => open.curvar,
+            Node::StmtForc(forc) => forc.curvar,
+            _ => return stmt.query(),
+        };
+        match &self.datums.get(usize::try_from(curvar).ok()?)?.node {
+            Some(p_lpg_sql_datum::Node::Var(var)) => var.cursor_explicit_expr.as_ref(),
+            _ => None,
+        }
+    }
+
     /// The variables that are arguments of a cursor, which the cursor's declaration declares, by
     /// their number.
     pub fn cursor_arguments(&self) -> HashSet<i32> {
@@ -372,6 +391,39 @@ mod tests {
         let result = parse_plpgsql(&format!("do $${body}$$")).unwrap();
         let function = result.function().unwrap();
         assert_eq!(function.tree_problem(body), None);
+    }
+
+    /// An `OPEN` of a bound cursor and a `FOR` loop over one run the query of its declaration.
+    #[test]
+    fn query_of_bound_cursors() {
+        let result = parse_plpgsql(
+            "create function f() returns void language plpgsql as $$
+            declare r record; c refcursor; b cursor for select 1; d cursor (n int) for select n;
+            begin
+              open b;
+              for r in d(2) loop null; end loop;
+              open c for select 3;
+              open c for execute 'select 4';
+              close b;
+            end $$",
+        )
+        .unwrap();
+        let function = result.function().unwrap();
+        let queries: Vec<_> = function
+            .statements()
+            .map(|stmt| function.query_of(stmt).map(|query| query.query.as_str()))
+            .collect();
+        assert_eq!(
+            queries,
+            [
+                Some("select 1"),
+                Some("select n"),
+                Some("select 3"),
+                None,
+                None,
+                None
+            ]
+        );
     }
 
     /// The functions that return at the end of their body are those to which PL/pgSQL added a
