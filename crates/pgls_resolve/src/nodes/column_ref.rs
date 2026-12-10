@@ -12,7 +12,8 @@ use crate::{
         has_opaque_items, is_system_column, may_be_output_name,
     },
 };
-use pgls_catalog::typing::{Type, TypeId};
+use pgls_catalog::TypeInfo;
+use pgls_catalog::typing::Type;
 
 /// Reports a column reference that matches no column, or columns of several FROM items, and a
 /// qualifier that matches no FROM item. Port of the lookups of [`transformColumnRef`]:
@@ -215,17 +216,16 @@ fn resolve_qualified_column(r: &mut Resolver, qualifier: &str, name: &str, locat
                     });
                 }
                 let row = scope.row_type(index, r.catalog, r.search_path);
-                r.check_field(row.as_ref(), qualifier, name, location);
+                r.check_field(row, qualifier, name, location);
                 return;
             }
             // An alias of a parameter.
             Some(PlpgsqlName::Param(index)) => {
-                let param = r.function.and_then(|function| function.params.get(index));
-                let row = match param.and_then(|param| param.type_in(r.catalog, r.search_path)) {
-                    Some(Type::Named(id)) => Some(id),
-                    _ => None,
-                };
-                r.check_field(row.as_ref(), qualifier, name, location);
+                let row = r
+                    .function
+                    .and_then(|function| function.params.get(index))
+                    .and_then(|param| param.row_type(r.catalog, r.search_path));
+                r.check_field(row, qualifier, name, location);
                 return;
             }
             Some(PlpgsqlName::Alias) => return,
@@ -244,11 +244,8 @@ fn resolve_qualified_column(r: &mut Resolver, qualifier: &str, name: &str, locat
         }
         // A field of a composite parameter.
         if let Some(param) = r.function_param(qualifier) {
-            let row = match param.type_in(r.catalog, r.search_path) {
-                Some(Type::Named(id)) => Some(id),
-                _ => None,
-            };
-            r.check_field(row.as_ref(), qualifier, name, location);
+            let row = param.row_type(r.catalog, r.search_path);
+            r.check_field(row, qualifier, name, location);
             return;
         }
     }
@@ -337,9 +334,8 @@ impl Resolver<'_> {
     ///
     /// [`exec_eval_datum`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L5288
     /// [`ParseComplexProjection`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c#L1967
-    fn check_field(&mut self, row: Option<&TypeId>, qualifier: &str, name: &str, location: i32) {
-        let Some(fields) = row.and_then(|row| self.catalog.type_by_id(row).found()?.attributes)
-        else {
+    fn check_field(&mut self, row: Option<TypeInfo>, qualifier: &str, name: &str, location: i32) {
+        let Some(fields) = row.and_then(|row| row.attributes) else {
             return;
         };
         if fields.iter().any(|field| field.name == name)
@@ -376,8 +372,9 @@ impl Resolver<'_> {
         let Some(PlpgsqlName::Variable(index)) = scope.lookup(qualifier) else {
             return None;
         };
-        let row = scope.row_type(index, self.catalog, self.search_path)?;
-        let fields = self.catalog.type_by_id(&row).found()?.attributes?;
+        let fields = scope
+            .row_type(index, self.catalog, self.search_path)?
+            .attributes?;
         fields.into_iter().find(|field| field.name == name)?.ty
     }
 }
