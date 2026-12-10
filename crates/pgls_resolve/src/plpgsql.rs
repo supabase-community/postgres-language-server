@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use pgls_catalog::typing::Type;
+use pgls_catalog::typing::{Type, TypeId, normalize_type_name};
 use pgls_catalog::{Behavior, Catalog, TypeKind};
 use pgls_query::protobuf::{
     CreateFunctionStmt, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlPromiseType, PLpgSqlResolveOption,
@@ -577,15 +577,22 @@ impl FunctionContext {
     }
 
     /// The type of each datum of the PL/pgSQL function `function`, compiled from `stmt` (its
-    /// `CREATE FUNCTION`, `CREATE PROCEDURE` or `DO`), by `dno`: of its parameters, and of the
-    /// variables whose type is certain, see [`PlpgsqlVariable::type_name`]. `None` for the
-    /// others, like records and rows. Empty if `stmt` is none of these or a parameter can't be
-    /// read.
+    /// `CREATE FUNCTION`, `CREATE PROCEDURE` or `DO`), by `dno`: of its parameters, of the
+    /// variables whose type is certain, see [`PlpgsqlVariable::type_name`], of the variables
+    /// declared with a type that libpg_query doesn't know, like a domain, by its name, and of the
+    /// records declared with a composite type by its name, like `v users`, which PL/pgSQL
+    /// compiles as a record of that type ([`build_datatype`]). `locations` are where the datums are declared,
+    /// by `dno`, see [`PlpgsqlBody::locate`]; without them, records have no type. `None` for the
+    /// others, like `record`, `%ROWTYPE` and rows. Empty if `stmt` is none of these or a
+    /// parameter can't be read.
     ///
-    /// Cost: a type lookup per parameter and variable.
+    /// Cost: a type lookup per parameter and variable, and a parse of the type of each record.
+    ///
+    /// [`build_datatype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L2068
     pub fn plpgsql_datum_types(
         stmt: &NodeEnum,
         function: &PLpgSqlFunction,
+        locations: &[VariableLocation<'_>],
         catalog: &Catalog,
         search_path: &[String],
     ) -> Vec<Option<Type>> {
@@ -600,11 +607,60 @@ impl FunctionContext {
                 // The parameters are the first datums.
                 (Some(param), _) => param.type_in(catalog, search_path),
                 (None, Some(Datum::Var(var))) => {
-                    PlpgsqlVariable::of_var(dno, var).type_in(catalog, search_path)
+                    PlpgsqlVariable::of_var(dno, var)
+                        .type_in(catalog, search_path)
+                        .or_else(|| {
+                            // A type outside `pg_catalog`, which libpg_query doesn't know.
+                            let declared = locations.get(dno)?.declared_type.as_deref()?;
+                            let (id, kind) = Self::declared_type(declared, catalog, search_path)?;
+                            (var.datatype.as_ref()?.typoid == 0
+                                && !matches!(kind, Some(TypeKind::Composite | TypeKind::Pseudo)))
+                            .then_some(Type::Named(id))
+                        })
+                }
+                // libpg_query compiles an unqualified type it doesn't know as `record`, like a
+                // domain of the file: the type as written tells.
+                (None, Some(Datum::Rec(_))) => {
+                    let declared = locations.get(dno)?.declared_type.as_deref()?;
+                    let (id, kind) = Self::declared_type(declared, catalog, search_path)?;
+                    (kind.is_some() && kind != Some(TypeKind::Pseudo)).then_some(Type::Named(id))
                 }
                 (None, _) => None,
             })
             .collect()
+    }
+
+    /// The type that `declared`, the type of a variable as written, names, like `users` or
+    /// `public.pos_int`, with its kind. `None` for `%TYPE` and `%ROWTYPE`, arrays, and names that
+    /// aren't certain.
+    fn declared_type(
+        declared: &str,
+        catalog: &Catalog,
+        search_path: &[String],
+    ) -> Option<(TypeId, Option<TypeKind>)> {
+        if declared.contains(['%', '[']) {
+            return None;
+        }
+        let root = pgls_query::parse(&format!("select null::{declared}"))
+            .ok()?
+            .into_root()?;
+        let NodeEnum::SelectStmt(select) = &root else {
+            return None;
+        };
+        let target = match select.target_list.first()?.node.as_ref()? {
+            NodeEnum::ResTarget(target) => target.val.as_deref()?.node.as_ref()?,
+            _ => return None,
+        };
+        let NodeEnum::TypeCast(cast) = target else {
+            return None;
+        };
+        let type_name = cast.type_name.as_ref()?;
+        if !type_name.array_bounds.is_empty() {
+            return None;
+        }
+        let id = normalize_type_name(catalog, type_name, search_path).0?;
+        let kind = catalog.type_by_id(&id).found()?.kind;
+        Some((id, kind))
     }
 
     /// The PL/pgSQL function of `stmt`, whose body `body` doesn't compile, with the names in scope
