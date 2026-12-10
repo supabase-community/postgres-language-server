@@ -662,7 +662,7 @@ impl Document {
 
     /// The statement that a completion at `position` in `stmt` completes, with its tree: `stmt`,
     /// unless `position` is in the body of the PL/pgSQL function that the top-level statement
-    /// `stmt` creates.
+    /// `stmt` creates, or of the `DO` block it is.
     ///
     /// If the body compiles, its statements and expressions are embedded statements, and the
     /// rest of it is PL/pgSQL, where nothing is completed: keywords, labels and declarations. If
@@ -681,17 +681,10 @@ impl Document {
         let body = if stmt.is_embedded() {
             None
         } else {
-            // The body of a `DO` block has no embedded statements: it is completed as written.
-            let parsed = self.parse(&stmt);
-            let creates_function = matches!(
-                parsed.as_ref(),
-                Ok(ast) if matches!(ast.as_ref(), pgls_query::NodeEnum::CreateFunctionStmt(_))
-            );
-            creates_function
-                .then(|| self.cache.plpgsql(&stmt.id, self.generation))
-                .flatten()
+            self.cache
+                .plpgsql(&stmt.id, self.generation)
                 .filter(|body| (body.range() + stmt.range.start()).contains_inclusive(position))
-                .map(|body| (parsed, body))
+                .map(|body| (self.parse(&stmt), body))
         };
         let Some((parsed, body)) = body else {
             let tree = self.tree(&stmt);
@@ -783,11 +776,10 @@ impl Document {
         self.cache.plpgsql(&stmt.id, self.generation)
     }
 
-    /// Where the variables of the PL/pgSQL function that the top-level statement `stmt` creates
-    /// are declared in the document, and where the statements that keep their numbers name
-    /// them, like `RETURN x` and the targets of assignments and `INTO`, see
-    /// [`PlpgsqlVariables`]. `None` if `stmt` doesn't create a PL/pgSQL function or its body
-    /// doesn't compile.
+    /// Where the variables of the PL/pgSQL function that the top-level statement `stmt` creates,
+    /// or of the `DO` block it is, are declared in the document, and where the statements that
+    /// keep their numbers name them, like `RETURN x` and the targets of assignments and `INTO`,
+    /// see [`PlpgsqlVariables`]. `None` if `stmt` is neither or its body doesn't compile.
     ///
     /// Cost: O(statement), to scan it for the parameters and locate the statements of the body,
     /// see [`PlpgsqlBody::locate`]. The body is cached.
@@ -796,11 +788,13 @@ impl Document {
         let function = body.function()?;
         let parsed = self.parse(stmt);
         let ast = parsed.as_ref().as_ref().ok()?;
-        let pgls_query::NodeEnum::CreateFunctionStmt(create_fn) = ast.as_ref() else {
-            return None;
+        // The parameters are the first datums. A `DO` block has none.
+        let parameters = match ast.as_ref() {
+            pgls_query::NodeEnum::CreateFunctionStmt(create_fn) => {
+                body.parameter_names(create_fn, self.sql(stmt))
+            }
+            _ => Vec::new(),
         };
-        // The parameters are the first datums.
-        let parameters = body.parameter_names(create_fn, self.sql(stmt));
         let locations = body.locate(function);
         let declarations = locations
             .variables

@@ -159,21 +159,19 @@ impl AnalysableStatement {
 
 #[cfg(any(test, feature = "testing"))]
 impl AnalysableStatement {
-    /// The statements of the body of the function that `root` creates, whose text `sql` is at
-    /// `range` in the file, like the workspace analyses them: those of a SQL body with the
-    /// function's parameters in scope, and the statements and expressions of a PL/pgSQL body with
-    /// the names in scope at each, see [`FunctionContext::plpgsql_statements`]. Statements that
-    /// don't parse are left out, and so is a PL/pgSQL body that doesn't compile.
+    /// The statements of the body of the function that `root` creates, or of the `DO` block it
+    /// is, whose text `sql` is at `range` in the file, like the workspace analyses them: those of
+    /// a SQL body with the function's parameters in scope, and the statements and expressions of
+    /// a PL/pgSQL body with the names in scope at each, see
+    /// [`FunctionContext::plpgsql_statements`]. Statements that don't parse are left out, and so
+    /// is a PL/pgSQL body that doesn't compile.
     pub fn function_body(
         root: &pgls_query::NodeEnum,
         sql: &str,
         range: TextRange,
     ) -> Vec<AnalysableStatement> {
-        let pgls_query::NodeEnum::CreateFunctionStmt(create_fn) = root else {
-            return Vec::new();
-        };
-        let embedded = match pgls_query_ext::function_body::Language::of(create_fn) {
-            Some(pgls_query_ext::function_body::Language::PlPgSql) => {
+        let embedded = match (root, Language::of_statement(root)) {
+            (_, Some(Language::PlPgSql)) => {
                 let Some(body) = PlpgsqlBody::of(root, sql) else {
                     return Vec::new();
                 };
@@ -182,13 +180,14 @@ impl AnalysableStatement {
                     .filter(|(_, function)| function.is_some())
                     .collect()
             }
-            _ => {
+            (pgls_query::NodeEnum::CreateFunctionStmt(create_fn), _) => {
                 let function = FunctionContext::from_create_function(create_fn);
                 pgls_query_ext::function_body::sql_function_body(root, sql)
                     .into_iter()
                     .map(|statement| (statement, function.clone()))
                     .collect::<Vec<_>>()
             }
+            _ => return Vec::new(),
         };
         embedded
             .into_iter()

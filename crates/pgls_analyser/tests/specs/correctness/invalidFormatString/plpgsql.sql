@@ -17,9 +17,10 @@ begin
 end
 $$;
 
--- The statements of DO blocks are not analysed as statements yet.
+-- The statements and expressions of DO blocks too.
 do $$
 begin
+  -- expect_lint/invalidFormatString
   perform format('%1$s %2$s', 'only one');
 end
 $$;

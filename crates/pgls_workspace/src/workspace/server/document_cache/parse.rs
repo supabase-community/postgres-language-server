@@ -117,12 +117,12 @@ impl PgQueryStore {
 
     /// The statements embedded in the top-level statement `statement`, in order, with the
     /// context of their function: the statements of the body of a SQL function, or the
-    /// statements and expressions of a PL/pgSQL body, see
+    /// statements and expressions of the PL/pgSQL body of a function or `DO` block, see
     /// [`FunctionContext::plpgsql_statements`]. Empty if it doesn't parse. They are only cached
     /// if `may_insert` returns `true`, see [`get_or_cache_ast`](Self::get_or_cache_ast).
     ///
-    /// Cost: O(body) for a PL/pgSQL function, on top of parsing it, and the scopes of its
-    /// expressions, once per text of the function.
+    /// Cost: O(body) for a PL/pgSQL function or `DO` block, on top of parsing it, and the scopes
+    /// of its expressions, once per text of the statement.
     pub(super) fn get_or_cache_embedded(
         &self,
         statement: &StatementId,
@@ -135,25 +135,24 @@ impl PgQueryStore {
         let sql = statement.content();
         let embedded: Arc<[Embedded]> = match self.get_or_cache_ast(statement, &may_insert).as_ref()
         {
-            // The body of a `DO` block has no embedded statements.
-            Ok(ast) => match ast.as_ref() {
-                pgls_query::NodeEnum::CreateFunctionStmt(create_fn) => {
-                    match self.get_or_cache_plpgsql(statement, &may_insert) {
-                        Some(body) => FunctionContext::plpgsql_statements(ast, &body)
+            // A PL/pgSQL function or `DO` block, which is an anonymous function without
+            // parameters.
+            Ok(ast) => match self.get_or_cache_plpgsql(statement, &may_insert) {
+                Some(body) => FunctionContext::plpgsql_statements(ast, &body)
+                    .into_iter()
+                    .map(|(embedded, context)| (embedded, context.map(Arc::new)))
+                    .collect(),
+                None => match ast.as_ref() {
+                    pgls_query::NodeEnum::CreateFunctionStmt(create_fn) => {
+                        let context =
+                            FunctionContext::from_create_function(create_fn).map(Arc::new);
+                        sql_function_body(ast, sql)
                             .into_iter()
-                            .map(|(embedded, context)| (embedded, context.map(Arc::new)))
-                            .collect(),
-                        None => {
-                            let context =
-                                FunctionContext::from_create_function(create_fn).map(Arc::new);
-                            sql_function_body(ast, sql)
-                                .into_iter()
-                                .map(|embedded| (embedded, context.clone()))
-                                .collect()
-                        }
+                            .map(|embedded| (embedded, context.clone()))
+                            .collect()
                     }
-                }
-                _ => Arc::default(),
+                    _ => Arc::default(),
+                },
             },
             Err(_) => Arc::default(),
         };

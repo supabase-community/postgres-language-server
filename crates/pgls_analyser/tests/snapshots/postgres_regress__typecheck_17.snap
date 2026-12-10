@@ -2,7 +2,7 @@
 source: crates/pgls_analyser/tests/postgres_regress.rs
 expression: "report(&version, &analysed, &rejected, &artefacts, &known_false_positives)"
 ---
-REL_17_11: 46227 statements and 1952 in function bodies, 1796 findings on statements Postgres rejected
+REL_17_11: 46227 statements and 2248 in function bodies, 1799 findings on statements Postgres rejected
 
 ambiguousColumn 42702: 6
 ambiguousColumn 42712: 2
@@ -22,7 +22,7 @@ invalidMerge 42P01: 2
 missingFromClauseEntry 42P01: 13
 operatorTypeMismatch 42725: 1
 operatorTypeMismatch 42883: 12
-unknownColumn 42703: 40
+unknownColumn 42703: 43
 unknownColumn 42P01: 2
 unknownFunction 42704: 4
 unknownFunction 42883: 99
@@ -1160,6 +1160,9 @@ plpgsql.sql:1617:1 42883 unknownFunction
 plpgsql.sql:1635:1 42883 unknownFunction
 plpgsql.sql:1652:1 42883 unknownFunction
 plpgsql.sql:1766:1 42883 unknownFunction
+plpgsql.sql:3830:1 (body) 42703 unknownColumn
+plpgsql.sql:3862:1 (body) 42703 unknownColumn
+plpgsql.sql:3869:1 (body) 42703 unknownColumn
 point.sql:11:1 42P01 unknownRelation
 point.sql:13:1 42P01 unknownRelation
 point.sql:15:1 42P01 unknownRelation
