@@ -84,6 +84,8 @@ pub struct TriggerQueried {
     proc_name: String,
     proc_schema: String,
     details_bitmask: i16,
+    old_table: Option<String>,
+    new_table: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +99,12 @@ pub struct Trigger {
     pub affected: TriggerAffected,
     pub timing: TriggerTiming,
     pub events: Vec<TriggerEvent>,
+    /// The name of the transition table of `REFERENCING OLD TABLE AS name`.
+    #[serde(default)]
+    pub old_table: Option<String>,
+    /// The name of the transition table of `REFERENCING NEW TABLE AS name`.
+    #[serde(default)]
+    pub new_table: Option<String>,
 }
 
 impl From<TriggerQueried> for Trigger {
@@ -110,6 +118,8 @@ impl From<TriggerQueried> for Trigger {
             affected: value.details_bitmask.into(),
             timing: value.details_bitmask.into(),
             events: TriggerEvents::from(value.details_bitmask).0,
+            old_table: value.old_table,
+            new_table: value.new_table,
         }
     }
 }
@@ -295,5 +305,53 @@ mod tests {
         assert_eq!(truncate_trigger.affected, TriggerAffected::Statement);
         assert!(truncate_trigger.events.contains(&TriggerEvent::Truncate));
         assert_eq!(truncate_trigger.proc_name, "docs_truncate");
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn loads_transition_tables(test_db: PgPool) {
+        let setup = r#"
+        create table public.audited (id int);
+
+        create function public.audited_changed()
+        returns trigger as $$
+        begin
+            return null;
+        end;
+        $$ language plpgsql;
+
+        create trigger trg_audited_update
+            after update on public.audited
+            referencing old table as old_rows new table as new_rows
+            for each statement
+            execute function public.audited_changed();
+
+        create trigger trg_audited_insert
+            after insert on public.audited
+            for each statement
+            execute function public.audited_changed();
+    "#;
+
+        test_db
+            .execute(setup)
+            .await
+            .expect("Failed to setup test database");
+
+        let cache = Snapshot::load(&test_db)
+            .await
+            .expect("Failed to load snapshot");
+
+        let transition_tables = |name: &str| {
+            let trigger = cache
+                .triggers
+                .iter()
+                .find(|t| t.name == name)
+                .expect("the trigger is loaded");
+            (trigger.old_table.as_deref(), trigger.new_table.as_deref())
+        };
+        assert_eq!(
+            transition_tables("trg_audited_update"),
+            (Some("old_rows"), Some("new_rows"))
+        );
+        assert_eq!(transition_tables("trg_audited_insert"), (None, None));
     }
 }

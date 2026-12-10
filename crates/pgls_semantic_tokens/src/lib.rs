@@ -65,6 +65,7 @@ pub fn semantic_tokens(params: SemanticTokensParams<'_>) -> Vec<SemanticToken> {
         catalog: params.catalog,
         search_path: params.search_path,
         function: params.function,
+        transition_tables: None,
         sql: Some(params.sql),
         collect_references: true,
         collect_lookups: false,
