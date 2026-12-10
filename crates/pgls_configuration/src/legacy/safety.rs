@@ -75,8 +75,7 @@ impl<'j, 'a> LegacySafetyRules<'j, 'a> {
         else {
             return Vec::new();
         };
-        // From the first comment or member to the end of the last member: comments after it would
-        // swallow the comma after `safety`.
+        // From the first comment or member to the end of the last member.
         let wrapped = format!("{{{rewritten}}}");
         let Ok(parsed) = Jsonc::parse(&wrapped) else {
             return Vec::new();
@@ -87,20 +86,49 @@ impl<'j, 'a> LegacySafetyRules<'j, 'a> {
         let Some(last) = last else {
             return jsonc.delete(self.member);
         };
-        let body = wrapped
-            .get(1..usize::from(last.value.range.end()))
-            .unwrap_or_default()
-            .trim_start();
+        let members_end = usize::from(last.value.range.end());
+        let members = wrapped.get(1..members_end).unwrap_or_default().trim_start();
+        // The comments after the last member, without its trailing comma.
+        let after = wrapped
+            .get(members_end..wrapped.len().saturating_sub(1))
+            .unwrap_or_default();
+        let comments = after
+            .trim_start()
+            .strip_prefix(',')
+            .unwrap_or(after)
+            .trim_end();
+        let mut range = Jsonc::member_range(self.member);
+        let mut body = members.to_string();
+        if !comments.trim().is_empty() {
+            // The comma after `safety` goes before them, so that a line comment can't swallow it.
+            if let Some(comma) = self.member.comma {
+                range = TextRange::new(range.start(), comma + TextSize::from(1));
+                body.push(',');
+            }
+            body.push_str(comments);
+        }
         let first = jsonc
             .members_of(safety)
             .next()
             .and_then(|first| jsonc.indent(first.key_range.start()));
         let indent = jsonc.indent(self.member.key_range.start());
-        let body = match (first, indent) {
-            (Some(first), Some(indent)) => Jsonc::reindent(body, first, indent),
-            _ => body.to_string(),
+        let mut body = match (first, indent) {
+            (Some(first), Some(indent)) => Jsonc::reindent(&body, first, indent),
+            _ => body,
         };
-        vec![RangeEdit::new(Jsonc::member_range(self.member), body)]
+        // What follows on the line of `safety`'s end starts a line, so that a comment can't
+        // swallow it.
+        let rest = jsonc.rest_of_line(range.end());
+        if !comments.trim().is_empty() && !rest.trim().is_empty() {
+            let spaces = rest.len() - rest.trim_start().len();
+            range = TextRange::new(
+                range.start(),
+                range.end() + TextSize::from(u32::try_from(spaces).unwrap_or_default()),
+            );
+            body.push('\n');
+            body.push_str(indent.unwrap_or_default());
+        }
+        vec![RangeEdit::new(range, body)]
     }
 
     /// `preferBigInt` with the level of the first of the rules it replaces that is on, or else
