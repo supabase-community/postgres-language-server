@@ -9,6 +9,10 @@ pub enum CharClass {
     IdentCont,
     /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L209
     /// `non_newline_space [ \t\f\v]`
+    ///
+    /// With [`CharClass::Newline`], the set of `pgls_query::Whitespace::CHARS`. The scanner needs
+    /// them apart, since a newline ends a `--` comment and a psql meta-command and is a token of
+    /// its own, and as a `match`, which it asks for every character of a run of spaces.
     NonNewlineSpace,
     /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L210
     /// `newline [\n\r]`
@@ -64,6 +68,24 @@ impl CharClass {
             ),
             CharClass::SelfChar => ",()[].;:+-*/%^<>=".contains(c),
             CharClass::VariableChar => CharClass::IdentStart.contains(c) || c.is_ascii_digit(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pgls_query::Whitespace;
+
+    use super::CharClass;
+
+    #[test]
+    fn spaces_and_newlines_are_postgres_whitespace() {
+        for c in '\0'..=char::MAX {
+            assert_eq!(
+                CharClass::NonNewlineSpace.contains(c) || CharClass::Newline.contains(c),
+                Whitespace::CHARS.contains(&c),
+                "{c:?}"
+            );
         }
     }
 }
