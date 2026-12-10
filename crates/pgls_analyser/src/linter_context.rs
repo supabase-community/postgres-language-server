@@ -12,9 +12,9 @@ use rustc_hash::FxHashMap;
 
 use pgls_query::Identifier;
 use pgls_query::protobuf::{
-    AConst, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlRowField, PLpgSqlStmt, PLpgSqlTrigtype, RangeVar,
-    ScanToken, SelectStmt, Token, TypeName, p_lpg_sql_datum::Node as Datum,
-    p_lpg_sql_stmt::Node as Stmt,
+    AConst, CreateFunctionStmt, Node, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlRowField, PLpgSqlStmt,
+    PLpgSqlTrigtype, RangeVar, ScanToken, SelectStmt, Token, TypeName,
+    p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
 };
 use pgls_query_ext::plpgsql_body::{PlpgsqlBody, PlpgsqlLocations};
 use pgls_query_ext::plpgsql_flow::PlpgsqlFlow;
@@ -170,6 +170,51 @@ where
     /// The SQL function whose body the current statement is in, if it is in one.
     pub fn function(&self) -> Option<&FunctionContext> {
         self.statement.stmt.function.as_ref()
+    }
+
+    /// The actions of the `ALTER FUNCTION` and `ALTER PROCEDURE` statements after the current
+    /// statement, `create`, that alter the function it creates, in order, see
+    /// [`Catalog::is_function_of`]. `None` if a later `CREATE OR REPLACE` replaces the function
+    /// along with its options ([`ProcedureCreate`]): the rules check that statement instead.
+    ///
+    /// Cost: a binary search for the later statements of functions with the name, see
+    /// [`AnalysedFileContext::later_function_stmts`], and a comparison of their argument types.
+    ///
+    /// [`ProcedureCreate`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_proc.c#L376
+    pub fn later_function_actions(&self, create: &CreateFunctionStmt) -> Option<Vec<&'a [Node]>> {
+        let catalog = self.catalog();
+        let search_path = self.session().search_path();
+        let mut actions = Vec::new();
+        let Some(name) = QualifiedName::of(&create.funcname) else {
+            return Some(actions);
+        };
+        for stmt in self.file_context.later_function_stmts(name.name) {
+            match stmt {
+                NodeEnum::AlterFunctionStmt(alter) => {
+                    let Some(object) = &alter.func else {
+                        continue;
+                    };
+                    let inputs = (!object.args_unspecified).then(|| {
+                        object.objargs.iter().filter_map(|arg| match &arg.node {
+                            Some(NodeEnum::TypeName(ty)) => Some(ty),
+                            _ => None,
+                        })
+                    });
+                    if catalog.is_function_of(create, &object.objname, inputs, search_path) {
+                        actions.push(alter.actions.as_slice());
+                    }
+                }
+                // Without `OR REPLACE`, Postgres rejects the statement and the function stays.
+                NodeEnum::CreateFunctionStmt(replacing) if replacing.replace => {
+                    let inputs = Some(replacing.input_types());
+                    if catalog.is_function_of(create, &replacing.funcname, inputs, search_path) {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(actions)
     }
 
     /// Whether the current statement runs in a transaction block. A statement in a function body

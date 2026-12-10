@@ -1,5 +1,6 @@
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, RuleScope};
 use pgls_analyse::{RuleSource, declare_lint_rule};
+use pgls_catalog::Behavior;
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
 use pgls_query::{NodeEnum, protobuf::SelectStmt};
@@ -21,6 +22,10 @@ declare_lint_rule! {
     /// ([`SPI_cursor_open_internal`](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L1744)),
     /// and the statements of dynamic SQL whose query is a constant string, like
     /// `EXECUTE 'INSERT ...'`.
+    ///
+    /// The volatility is the one the file leaves the function with: an `ALTER FUNCTION` after it,
+    /// matched by name and argument types, changes it too, and a `CREATE OR REPLACE` after it
+    /// replaces the function, so only that statement is checked.
     ///
     /// Postgres accepts the function, so the mistake only shows when the statement runs. Other
     /// dynamic SQL and the functions that the statements call aren't checked.
@@ -71,14 +76,6 @@ impl LinterRule for NoWriteInStableFunction {
         let NodeEnum::CreateFunctionStmt(create) = ctx.stmt() else {
             return Vec::new();
         };
-        // Procedures and `DO` blocks are volatile.
-        let Some(volatility) = (match create.option_value("volatility") {
-            Some("stable") => Some("STABLE"),
-            Some("immutable") => Some("IMMUTABLE"),
-            _ => None,
-        }) else {
-            return Vec::new();
-        };
         let Some(plpgsql) = ctx.plpgsql() else {
             return Vec::new();
         };
@@ -92,12 +89,31 @@ impl LinterRule for NoWriteInStableFunction {
             .iter()
             .flatten()
             .map(|query| (&query.root, Some(query.range)));
-        let mut diagnostics = Vec::new();
-        for (query, range) in queries.chain(dynamic) {
-            let Some(what) = Self::write(query) else {
-                continue;
-            };
-            diagnostics.push(
+        let writes: Vec<_> = queries
+            .chain(dynamic)
+            .filter_map(|(query, range)| Some((range, Self::write(query)?)))
+            .collect();
+        if writes.is_empty() {
+            return Vec::new();
+        }
+        // A later `ALTER FUNCTION` changes the volatility; a later `CREATE OR REPLACE` replaces
+        // it.
+        let Some(later) = ctx.later_function_actions(create) else {
+            return Vec::new();
+        };
+        // Procedures and `DO` blocks are volatile.
+        let volatility = later
+            .iter()
+            .rev()
+            .chain([&create.options.as_slice()])
+            .find_map(|options| Behavior::of_options(options));
+        let Some(volatility @ (Behavior::Stable | Behavior::Immutable)) = volatility else {
+            return Vec::new();
+        };
+        let volatility = volatility.keyword();
+        writes
+            .into_iter()
+            .map(|(range, what)| {
                 LinterDiagnostic::new(
                     rule_category!(),
                     range,
@@ -107,10 +123,9 @@ impl LinterRule for NoWriteInStableFunction {
                     None,
                     "PL/pgSQL runs the statements of a STABLE or IMMUTABLE function read-only, and fails when it runs one that writes.",
                 )
-                .note("Declare the function VOLATILE, or move the statement out of it."),
-            );
-        }
-        diagnostics
+                .note("Declare the function VOLATILE, or move the statement out of it.")
+            })
+            .collect()
     }
 }
 
