@@ -94,22 +94,20 @@ impl PLpgSqlExpr {
         ) {
             return None;
         }
-        let NodeEnum::SelectStmt(select) =
-            crate::parse(&format!("SELECT {value}")).ok()?.into_root()?
-        else {
-            return None;
-        };
-        let [target] = select.target_list.as_slice() else {
-            return None;
-        };
-        let NodeEnum::ResTarget(target) = target.node.as_ref()? else {
-            return None;
-        };
-        match target.val.as_deref()?.node.as_ref()? {
-            NodeEnum::AConst(constant) => match constant.val.as_ref()? {
-                a_const::Val::Sval(string) => Some(string.sval.clone()),
-                _ => None,
-            },
+        match self.constant()? {
+            a_const::Val::Sval(string) => Some(string.sval),
+            _ => None,
+        }
+    }
+
+    /// The value of an expression that is a single constant, like the `true` of `WHILE true`
+    /// or the `-1` of `FOR i IN -1..1`, `None` for `NULL` and any other expression.
+    ///
+    /// Cost: a parse of the expression.
+    pub fn constant(&self) -> Option<a_const::Val> {
+        let select = self.select()?;
+        match select.single_expression()?.val.as_deref()?.node.as_ref()? {
+            NodeEnum::AConst(constant) => constant.val.clone(),
             _ => None,
         }
     }

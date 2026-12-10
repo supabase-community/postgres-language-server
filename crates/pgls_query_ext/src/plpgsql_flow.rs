@@ -5,6 +5,9 @@
 //! The analysis only claims that control can't get somewhere when no path leads there, whatever
 //! the values of the conditions: an `IF` continues if any of its branches does, a `WHILE` or `FOR`
 //! loop always may (it may run zero times), and a `LOOP` only through an `EXIT` that targets it.
+//! Only conditions that are constants count: a `WHILE true` is a `LOOP`, and an integer `FOR`
+//! with constant bounds that runs its body at least once continues only if its body does, or
+//! through an `EXIT` or a `CONTINUE` that targets it.
 //! An exception handler may run after any statement of its block, since nearly every statement
 //! can raise, so a block continues if its body or any of its handlers does. Unlike plpgsql_check,
 //! it doesn't match the conditions of the handlers with the errors that the block raises: other
@@ -72,7 +75,7 @@ struct Frame<'f> {
     /// Whether an `EXIT` without a label leaves it.
     is_loop: bool,
     /// Whether control continues after it once it reached the end of one of its lists, `false`
-    /// only for `LOOP`, whose body starts over.
+    /// only for `LOOP` and `WHILE true`, whose body starts over.
     end_continues: bool,
     /// Its lists of statements, in the order of [`PLpgSqlStmt::children`].
     lists: Vec<&'f [PLpgSqlStmt]>,
@@ -185,7 +188,13 @@ impl<'f> Frame<'f> {
                     .collect(),
             ),
             Node::StmtLoop(stmt) => frame(&stmt.label, true, false, vec![stmt.body.as_slice()]),
+            Node::StmtWhile(stmt) if stmt.is_endless() => {
+                frame(&stmt.label, true, false, vec![stmt.body.as_slice()])
+            }
             Node::StmtWhile(stmt) => loop_frame(&stmt.label, &stmt.body),
+            Node::StmtFori(stmt) if stmt.runs_body() => {
+                frame(&stmt.label, true, true, vec![stmt.body.as_slice()])
+            }
             Node::StmtFori(stmt) => loop_frame(&stmt.label, &stmt.body),
             Node::StmtFors(stmt) => loop_frame(&stmt.label, &stmt.body),
             Node::StmtForc(stmt) => loop_frame(&stmt.label, &stmt.body),
@@ -199,7 +208,8 @@ impl<'f> Frame<'f> {
 impl PlpgsqlFlow {
     /// Where control can go in `function`.
     ///
-    /// Takes O(statements + depth of the statements each `EXIT` leaves), with an explicit stack.
+    /// Takes O(statements + depth of the statements each `EXIT` leaves), with an explicit stack,
+    /// and a parse of the condition of each `WHILE` and of the bounds of each integer `FOR`.
     pub fn of(function: &PLpgSqlFunction) -> Self {
         let Some(action) = &function.action else {
             return Self::default();
@@ -265,9 +275,7 @@ impl PlpgsqlFlow {
                 Some(Node::StmtReturn(stmt)) => stmt.lineno == 0,
                 Some(Node::StmtRaise(stmt)) => !stmt.raises_error(),
                 Some(Node::StmtExit(exit)) => {
-                    if exit.is_exit {
-                        steps += Self::exit(&mut stack, &exit.label);
-                    }
+                    steps += Self::exit(&mut stack, &exit.label, exit.is_exit);
                     exit.cond.is_some()
                 }
                 _ => true,
@@ -283,9 +291,10 @@ impl PlpgsqlFlow {
     }
 
     /// Marks the statement that an `EXIT` with `label` at the top of `stack` leaves as one that
-    /// control continues after, if control can reach the `EXIT` from it. Returns the number of
-    /// frames it looked at.
-    fn exit(stack: &mut [Frame], label: &str) -> usize {
+    /// control continues after, if control can reach the `EXIT` from it. A `CONTINUE` (not
+    /// `is_exit`) only leaves a loop that may end after a run, not a `LOOP`. Returns the number
+    /// of frames it looked at.
+    fn exit(stack: &mut [Frame], label: &str, is_exit: bool) -> usize {
         let target = stack.iter().rposition(|frame| {
             if label.is_empty() {
                 frame.is_loop
@@ -300,6 +309,7 @@ impl PlpgsqlFlow {
         let frames = stack.get_mut(target..).unwrap_or_default();
         if frames.iter().all(|frame| frame.live)
             && let Some(frame) = frames.first_mut()
+            && (is_exit || frame.end_continues)
         {
             frame.continues = true;
         }
@@ -433,8 +443,43 @@ mod tests {
         let body = "begin\n <<b>> begin\n  exit b;\n  a := 1;\n end;\n return 1;\nend";
         assert_eq!(unreachable(body), (vec![4], false));
         // Other loops may run zero times.
-        let body = "begin\n for i in 1..10 loop\n  return i;\n end loop;\n while a > 0 loop\n  return a;\n end loop;\n return 1;\nend";
+        let body = "begin\n for i in 1..a loop\n  return i;\n end loop;\n while a > 0 loop\n  return a;\n end loop;\n return 1;\nend";
         assert_eq!(unreachable(body), (vec![], false));
+    }
+
+    #[test]
+    fn loops_with_constant_conditions_run_their_body() {
+        // `WHILE true` only ends by an `EXIT`, like `LOOP`.
+        let body = "begin\n while true loop\n  return 1;\n end loop;\n a := 1;\nend";
+        assert_eq!(unreachable(body), (vec![5], false));
+        let body =
+            "begin\n while true loop\n  exit when a > 0;\n  return 1;\n end loop;\n a := 1;\nend";
+        assert_eq!(unreachable(body), (vec![], true));
+        // `CONTINUE` starts it over.
+        let body = "begin\n while true loop\n  continue;\n end loop;\n a := 1;\nend";
+        assert_eq!(unreachable(body), (vec![5], false));
+        // An integer `FOR` with constant bounds runs its body at least once, if the lower bound
+        // is at most the upper one, or at least with `REVERSE`.
+        let body = "begin\n for i in 1..3 loop\n  return i;\n end loop;\n a := 1;\nend";
+        assert_eq!(unreachable(body), (vec![5], false));
+        let body = "begin\n for i in reverse 3..-1 loop\n  return i;\n end loop;\n a := 1;\nend";
+        assert_eq!(unreachable(body), (vec![5], false));
+        let body = "begin\n for i in 3..1 loop\n  return i;\n end loop;\n a := 1;\nend";
+        assert_eq!(unreachable(body), (vec![], true));
+        let body = "begin\n for i in reverse 1..3 loop\n  return i;\n end loop;\n a := 1;\nend";
+        assert_eq!(unreachable(body), (vec![], true));
+        // It ends after its last run, and a `CONTINUE` may start no further run.
+        let body = "begin\n for i in 1..3 loop\n  a := i;\n end loop;\n a := 1;\nend";
+        assert_eq!(unreachable(body), (vec![], true));
+        let body = "begin\n for i in 1..3 loop\n  continue;\n end loop;\n a := 1;\nend";
+        assert_eq!(unreachable(body), (vec![], true));
+        let body = "begin\n <<outer>> for i in 1..3 loop\n  loop\n   continue outer;\n  end loop;\n end loop;\n a := 1;\nend";
+        assert_eq!(unreachable(body), (vec![], true));
+        // Anything else may be false or `NULL`.
+        let body = "begin\n while 1 = 1 loop\n  return 1;\n end loop;\n a := 1;\nend";
+        assert_eq!(unreachable(body), (vec![], true));
+        let body = "begin\n for i in 1..a loop\n  return i;\n end loop;\n a := 1;\nend";
+        assert_eq!(unreachable(body), (vec![], true));
     }
 
     #[test]
@@ -568,12 +613,13 @@ $$",
         assert!(!falls_off_end);
     }
 
-    /// 20,000 statements take 7 ms in a debug build and 3 ms in a release build.
+    /// 20,000 statements, 5,000 of them `WHILE` loops whose condition takes a parse, take 210 ms
+    /// in a debug build and 25 ms in a release build.
     #[test]
     fn many_statements_are_followed_in_linear_time() {
         let body = format!(
             "begin\n{}return 1;\nend",
-            "if a > 0 then\n a := 1;\nelse\n loop\n  exit when a > 1;\n end loop;\nend if;\n"
+            "if a > 0 then\n a := 1;\nelse\n while true loop\n  exit when a > 1;\n end loop;\nend if;\n"
                 .repeat(5_000)
         );
         let function = pgls_query::parse_plpgsql(&format!(
