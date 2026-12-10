@@ -56,6 +56,8 @@ pub struct AnalysedFileContext<'a> {
     /// catalog of the file with the changes of the statements of the body before them, see
     /// [`Self::apply_body_statement`].
     body_catalog: Option<Catalog>,
+    /// The function whose PL/pgSQL body the current statement is in, see [`Self::begin_body`].
+    body: Option<BodyFunction>,
     /// The catalog with the statements after the current one applied, once a statement of a
     /// PL/pgSQL body had a finding, see [`Self::resolution`].
     later_catalog: OnceCell<Catalog>,
@@ -82,6 +84,7 @@ impl<'a> AnalysedFileContext<'a> {
             stmt_count: stmts.len(),
             catalog,
             body_catalog: None,
+            body: None,
             later_catalog: OnceCell::new(),
             session,
             starts: Vec::new(),
@@ -212,8 +215,11 @@ impl<'a> AnalysedFileContext<'a> {
                 .resolve_options
                 .collect_references
                 .of(function.is_some());
-            let transition_tables = function.and_then(|function| self.transition_tables(function));
-            let function = function.map(|function| (function, transition_tables.as_deref()));
+            let transition_tables = self
+                .body
+                .as_ref()
+                .and_then(|body| body.transition_tables.as_deref());
+            let function = function.map(|function| (function, transition_tables));
             let mut resolution =
                 self.resolve_with(&stmt.root, self.catalog(), function, sql, references);
             if stmt.is_plpgsql() && !resolution.findings.is_empty() {
@@ -236,7 +242,7 @@ impl<'a> AnalysedFileContext<'a> {
     }
 
     /// `function` is the function whose body `stmt` is in, with the names of the transition
-    /// tables of its triggers, see [`Self::transition_tables`].
+    /// tables of its triggers, see [`BodyFunction::transition_tables`].
     fn resolve_with(
         &self,
         stmt: &NodeEnum,
@@ -264,7 +270,8 @@ impl<'a> AnalysedFileContext<'a> {
     /// a database and without such a statement, or after a statement the catalog can't model, a
     /// trigger may give any name to its transition tables.
     ///
-    /// Cost: [`Self::triggers_of`], and a pass over the triggers of the database.
+    /// Cost: [`Self::triggers_of`], and a pass over the triggers of the database, once per
+    /// function, see [`Self::begin_body`].
     ///
     /// [`CreateTrigger`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/trigger.c#L161
     fn transition_tables(&self, function: &FunctionContext) -> Option<Vec<String>> {
@@ -369,9 +376,22 @@ impl<'a> AnalysedFileContext<'a> {
         catalog.apply(&stmt.root, self.session.search_path(), output.as_deref());
     }
 
+    /// `stmt`, the current statement, is one of the PL/pgSQL body of `function`: the first one
+    /// the walk visits sets up what the statements of the body share of the function.
+    ///
+    /// Cost: [`Self::transition_tables`] at the first statement of the body.
+    pub fn begin_body(&mut self, function: &FunctionContext) {
+        if self.body.is_none() {
+            self.body = Some(BodyFunction {
+                transition_tables: self.transition_tables(function),
+            });
+        }
+    }
+
     /// The statements of a PL/pgSQL body ended: the next statement sees the catalog of the file.
     pub fn end_body(&mut self) {
         self.body_catalog = None;
+        self.body = None;
     }
 
     /// Moves to the next statement.
@@ -399,6 +419,14 @@ impl<'a> AnalysedFileContext<'a> {
         self.resolution = OnceCell::new();
         self.pos += 1;
     }
+}
+
+/// What the statements of a PL/pgSQL body share of their function, see
+/// [`AnalysedFileContext::begin_body`].
+struct BodyFunction {
+    /// The names of the transition tables of the triggers that run the function, see
+    /// [`AnalysedFileContext::transition_tables`].
+    transition_tables: Option<Vec<String>>,
 }
 
 /// Whether `stmt` creates a relation whose columns are the output columns of its query.
