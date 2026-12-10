@@ -304,6 +304,11 @@ pub fn walk_statements(
                 }
             }
             skip_unparsable(&mut unparsable, stmt.range.start(), &mut file_context);
+            if stmt.is_plpgsql()
+                && let Some(function) = &stmt.function
+            {
+                file_context.begin_body(function);
+            }
 
             visit(stmt, &file_context);
 
