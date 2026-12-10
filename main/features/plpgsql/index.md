@@ -1,40 +1,38 @@
 # PL/pgSQL Support
 
-The Postgres Language Server partially supports `PL/pgSQL`. Out of the box, the language server parses the function body with `libpg_query` and reports any syntax error, without needing a database. This shortens the feedback loop while you write the function, but `libpg_query` does not report where in the body the error is, so the error covers the entire function body.
+The Postgres Language Server checks the bodies of `PL/pgSQL` functions, procedures and `DO` blocks with the rules of its [linter](<https://pg-language-server.com/main/features/linting/index.md>). Nothing has to be installed in the database: the bodies are parsed with `libpg_query`, and the rules that need names and types read them from the [database schema](<https://pg-language-server.com/main/guides/configure_database/index.md>) or from the statements of the file.
 
-To get syntax errors at the offending token, and many more checks, we strongly recommend to enable the [`plpgsql_check`](<https://github.com/okbob/plpgsql_check>) extension in your development database.
+## Syntax errors
 
-```
-CREATE EXTENSION IF NOT EXISTS plpgsql_check;
-```
+A syntax error in a body is reported on the line where PL/pgSQL rejects it, at the first token on that line that the error names. When the error names no token on its line, it covers the whole body.
 
-The language server will automatically detect the extension and start forwarding its reports as diagnostics.
+## What the rules check
 
-For any `CREATE FUNCTION` statement with the language `PL/pgSQL`, the following process occurs:
+The rules port most checks of the [`plpgsql_check`](<https://github.com/okbob/plpgsql_check>) extension. Each rule's page names the check it ports under its sources. Among others, the rules report:
 
-1. The language server creates the function in a temporary transaction
-2. Calls `plpgsql_check_function()` to perform comprehensive static analysis of the function body
-3. For trigger functions, the analysis runs against each table that has triggers using this function, providing context-specific validation
-4. Errors are mapped back to source locations with token-level precision
+- columns, types and functions that don't exist in embedded SQL, and arguments of the wrong type
+- assignments and `RETURN`s whose value doesn't fit the target or the function's result
+- unused variables and parameters, and `OUT` parameters that are never set
+- statements that control never reaches, and a missing `RETURN`
+- `RAISE` and `GET STACKED DIAGNOSTICS` outside an exception handler, and transaction control where PL/pgSQL rejects it
+- `EXECUTE` and `format()` calls whose parameters and arguments don't match
 
-When `plpgsql_check` checks a function, it also reports its syntax errors at the offending token (only an error at the very end of the body still covers the whole body), so the language server no longer reports the `libpg_query` syntax error on the entire function body. The `libpg_query` error is still reported when `plpgsql_check` cannot check the function: when there is no database connection, the extension is not installed or the integration is disabled, the function cannot be created in the database, or no trigger uses a trigger function.
+Most of these rules are in the recommended preset. Off by default are the `style` rules, like the ones about shadowed parameters and variables, the `performance` rules, `noUnsafeDynamicSql`, `volatilityMismatch`, and a few `correctness` rules, like `noQueryInExpression` and `noUnreadParameters`. Turn them on in the [configuration](<https://pg-language-server.com/main/configuration/#linter-rules>). The [rules reference](<https://pg-language-server.com/main/reference/rules/index.md>) lists every rule with its source.
 
-Beyond syntax errors, `plpgsql_check` reports:
+The bodies of `DO` blocks are checked like function bodies. A trigger function's `NEW` and `OLD` have the columns of its trigger's table when all of its triggers in the file or the database are on one table.
 
-- references to columns and types that don't exist inside embedded SQL
-- arguments of the wrong type in function calls
-- unused variables and arguments, and `OUT` arguments that are never set
-- dead code after a `RETURN`
-- a missing `RETURN`, common after exception handlers
-- hidden casts that can keep an index from being used
-- `EXECUTE` statements open to SQL injection
+## Suppressing findings
 
-You can always disable the integration if you do not want the language server to hit your development database.
+Besides [suppression comments](<https://pg-language-server.com/main/guides/suppressions/index.md>), code written for `plpgsql_check` keeps its switches: `plpgsql_check_pragma(...)` calls and `@plpgsql_check_options` comments turn off the rules that port the checks they disable. See [plpgsql\_check pragmas and options](<https://pg-language-server.com/main/guides/suppressions/#plpgsql_check-pragmas-and-options>).
 
-```
-{
-  "plpgsqlCheck": {
-    "enabled": false
-  }
-}
-```
+## Formatting
+
+The [formatter](<https://pg-language-server.com/main/features/formatting/index.md>) reformats PL/pgSQL bodies. Set `format.skipFnBodies` to keep them as written.
+
+## Migrating from the plpgsql\_check integration
+
+Earlier versions ran the `plpgsql_check` extension on each function through the database connection. That integration is removed:
+
+- The `plpgsqlCheck` configuration is ignored and reported as deprecated. Remove it from your configuration.
+- `-- pgls-ignore plpgsql_check` suppresses nothing and is reported as deprecated. Suppress the rule that reports the finding instead, like `-- pgls-ignore noUnusedVariables`.
+- Errors that only Postgres finds when it plans a statement, like a division by zero in a constant expression or an operator the type checker doesn't model, are no longer reported.

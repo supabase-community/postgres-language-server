@@ -42,4 +42,4 @@ Syntax errors include:
 - Source location when available (though `libpg_query` does not always provide precise positions)
 - Error severity (always "Error" for syntax issues)
 
-For `PL/pgSQL` validation beyond syntax, see [PL/pgSQL Support](<https://pg-language-server.com/main/features/plpgsql/index.md>), which integrates the `plpgsql_check` extension.
+For `PL/pgSQL` validation beyond syntax, see [PL/pgSQL Support](<https://pg-language-server.com/main/features/plpgsql/index.md>).

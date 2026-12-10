@@ -10,7 +10,7 @@ The options of the CLI, such as `--search_path` or `--host`, take the place of t
 
 ## Configuration file structure
 
-A configuration file is usually placed in your project’s root folder. It is organized around the tools that are provided. All tools except the formatter and pglinter are enabled by default, and some require additional setup like a database connection or the `plpgsql_check` extension.
+A configuration file is usually placed in your project’s root folder. It is organized around the tools that are provided. All tools except the formatter and pglinter are enabled by default, and some require additional setup like a database connection.
 
 ```
 {
@@ -28,9 +28,6 @@ A configuration file is usually placed in your project’s root folder. It is or
     }
   },
   "typecheck": {
-    "enabled": true
-  },
-  "plpgsqlCheck": {
     "enabled": true
   },
   "format": {

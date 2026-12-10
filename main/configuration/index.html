@@ -1668,7 +1668,7 @@
 <p>Settings apply from lowest to highest precedence: the built-in defaults, the configuration file, the environment (<code>DATABASE_URL</code>, <code>PGHOST</code> and the related variables), then the overrides of the editor (see <a href="../reference/editor_integration/#configuration-overrides">Configuration overrides</a>) or the options of the CLI.</p>
 <p>The options of the CLI, such as <code>--search_path</code> or <code>--host</code>, take the place of the client override for a run of the CLI, with the same precedence and the same rules: a list replaces the list of the configuration file instead of being appended to it, so <code>--search_path app</code> searches <code>app</code> only, and a connection option (<code>--host</code>, <code>--port</code>, <code>--username</code>, <code>--password</code>, <code>--database</code>) replaces its part of a <code>db.connectionString</code> of the configuration file or the environment and keeps the rest, so <code>--database app_test</code> connects to the same server with the same credentials, unless <code>--connection-string</code> is passed too.</p>
 <h2 id="configuration-file-structure">Configuration file structure<a class="headerlink" href="#configuration-file-structure" title="Permanent link">&para;</a></h2>
-<p>A configuration file is usually placed in your project’s root folder. It is organized around the tools that are provided. All tools except the formatter and pglinter are enabled by default, and some require additional setup like a database connection or the <code>plpgsql_check</code> extension.</p>
+<p>A configuration file is usually placed in your project’s root folder. It is organized around the tools that are provided. All tools except the formatter and pglinter are enabled by default, and some require additional setup like a database connection.</p>
 <div class="highlight"><pre><span></span><code><span class="p">{</span>
 <span class="w">  </span><span class="nt">"$schema"</span><span class="p">:</span><span class="w"> </span><span class="s2">"https://pg-language-server.com/latest/schema.json"</span><span class="p">,</span>
 <span class="w">  </span><span class="nt">"linter"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
@@ -1684,9 +1684,6 @@
 <span class="w">    </span><span class="p">}</span>
 <span class="w">  </span><span class="p">},</span>
 <span class="w">  </span><span class="nt">"typecheck"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
-<span class="w">    </span><span class="nt">"enabled"</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span>
-<span class="w">  </span><span class="p">},</span>
-<span class="w">  </span><span class="nt">"plpgsqlCheck"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
 <span class="w">    </span><span class="nt">"enabled"</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span>
 <span class="w">  </span><span class="p">},</span>
 <span class="w">  </span><span class="nt">"format"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>

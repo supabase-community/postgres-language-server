@@ -775,6 +775,23 @@
         
       
       
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  PL/pgSQL Support
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
       <a href="././" class="md-nav__link md-nav__link--active">
         
   
@@ -790,6 +807,81 @@
   
 
       </a>
+      
+        
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#syntax-errors" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Syntax errors
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-the-rules-check" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        What the rules check
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#suppressing-findings" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Suppressing findings
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#formatting" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Formatting
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#migrating-from-the-plpgsql_check-integration" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Migrating from the plpgsql_check integration
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
       
     </li>
   
@@ -1263,6 +1355,11 @@
                       
                     
                     
+                      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+                      <div class="md-sidebar-button__wrapper">
+                        <label class="md-sidebar-button" for="__toc"></label>
+                      </div>
+                    
                   
                   <div class="md-sidebar__inner">
                     
@@ -1274,6 +1371,69 @@
   
     
   
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#syntax-errors" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Syntax errors
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-the-rules-check" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        What the rules check
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#suppressing-findings" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Suppressing findings
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#formatting" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Formatting
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#migrating-from-the-plpgsql_check-integration" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Migrating from the plpgsql_check integration
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
   
 </nav>
                   </div>
@@ -1293,36 +1453,32 @@
 
 
 <h1 id="plpgsql-support">PL/pgSQL Support<a class="headerlink" href="#plpgsql-support" title="Permanent link">&para;</a></h1>
-<p>The Postgres Language Server partially supports <code>PL/pgSQL</code>. Out of the box, the language server parses the function body with <code>libpg_query</code> and reports any syntax error, without needing a database. This shortens the feedback loop while you write the function, but <code>libpg_query</code> does not report where in the body the error is, so the error covers the entire function body.</p>
-<p>To get syntax errors at the offending token, and many more checks, we strongly recommend to enable the <a href="https://github.com/okbob/plpgsql_check"><code>plpgsql_check</code></a> extension in your development database.</p>
-<div class="highlight"><pre><span></span><code><span class="k">CREATE</span><span class="w"> </span><span class="n">EXTENSION</span><span class="w"> </span><span class="k">IF</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">EXISTS</span><span class="w"> </span><span class="n">plpgsql_check</span><span class="p">;</span>
-</code></pre></div>
-<p>The language server will automatically detect the extension and start forwarding its reports as diagnostics.</p>
-<p>For any <code>CREATE FUNCTION</code> statement with the language <code>PL/pgSQL</code>, the following process occurs:</p>
-<ol>
-<li>The language server creates the function in a temporary transaction</li>
-<li>Calls <code>plpgsql_check_function()</code> to perform comprehensive static analysis of the function body</li>
-<li>For trigger functions, the analysis runs against each table that has triggers using this function, providing context-specific validation</li>
-<li>Errors are mapped back to source locations with token-level precision</li>
-</ol>
-<p>When <code>plpgsql_check</code> checks a function, it also reports its syntax errors at the offending token (only an error at the very end of the body still covers the whole body), so the language server no longer reports the <code>libpg_query</code> syntax error on the entire function body. The <code>libpg_query</code> error is still reported when <code>plpgsql_check</code> cannot check the function: when there is no database connection, the extension is not installed or the integration is disabled, the function cannot be created in the database, or no trigger uses a trigger function.</p>
-<p>Beyond syntax errors, <code>plpgsql_check</code> reports:</p>
+<p>The Postgres Language Server checks the bodies of <code>PL/pgSQL</code> functions, procedures and <code>DO</code> blocks with the rules of its <a href="../linting/">linter</a>. Nothing has to be installed in the database: the bodies are parsed with <code>libpg_query</code>, and the rules that need names and types read them from the <a href="../../guides/configure_database/">database schema</a> or from the statements of the file.</p>
+<h2 id="syntax-errors">Syntax errors<a class="headerlink" href="#syntax-errors" title="Permanent link">&para;</a></h2>
+<p>A syntax error in a body is reported on the line where PL/pgSQL rejects it, at the first token on that line that the error names. When the error names no token on its line, it covers the whole body.</p>
+<h2 id="what-the-rules-check">What the rules check<a class="headerlink" href="#what-the-rules-check" title="Permanent link">&para;</a></h2>
+<p>The rules port most checks of the <a href="https://github.com/okbob/plpgsql_check"><code>plpgsql_check</code></a> extension. Each rule's page names the check it ports under its sources. Among others, the rules report:</p>
 <ul>
-<li>references to columns and types that don't exist inside embedded SQL</li>
-<li>arguments of the wrong type in function calls</li>
-<li>unused variables and arguments, and <code>OUT</code> arguments that are never set</li>
-<li>dead code after a <code>RETURN</code></li>
-<li>a missing <code>RETURN</code>, common after exception handlers</li>
-<li>hidden casts that can keep an index from being used</li>
-<li><code>EXECUTE</code> statements open to SQL injection</li>
+<li>columns, types and functions that don't exist in embedded SQL, and arguments of the wrong type</li>
+<li>assignments and <code>RETURN</code>s whose value doesn't fit the target or the function's result</li>
+<li>unused variables and parameters, and <code>OUT</code> parameters that are never set</li>
+<li>statements that control never reaches, and a missing <code>RETURN</code></li>
+<li><code>RAISE</code> and <code>GET STACKED DIAGNOSTICS</code> outside an exception handler, and transaction control where PL/pgSQL rejects it</li>
+<li><code>EXECUTE</code> and <code>format()</code> calls whose parameters and arguments don't match</li>
 </ul>
-<p>You can always disable the integration if you do not want the language server to hit your development database.</p>
-<div class="highlight"><pre><span></span><code><span class="p">{</span>
-<span class="w">  </span><span class="nt">"plpgsqlCheck"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
-<span class="w">    </span><span class="nt">"enabled"</span><span class="p">:</span><span class="w"> </span><span class="kc">false</span>
-<span class="w">  </span><span class="p">}</span>
-<span class="p">}</span>
-</code></pre></div>
+<p>Most of these rules are in the recommended preset. Off by default are the <code>style</code> rules, like the ones about shadowed parameters and variables, the <code>performance</code> rules, <code>noUnsafeDynamicSql</code>, <code>volatilityMismatch</code>, and a few <code>correctness</code> rules, like <code>noQueryInExpression</code> and <code>noUnreadParameters</code>. Turn them on in the <a href="../../configuration/#linter-rules">configuration</a>. The <a href="../../reference/rules/">rules reference</a> lists every rule with its source.</p>
+<p>The bodies of <code>DO</code> blocks are checked like function bodies. A trigger function's <code>NEW</code> and <code>OLD</code> have the columns of its trigger's table when all of its triggers in the file or the database are on one table.</p>
+<h2 id="suppressing-findings">Suppressing findings<a class="headerlink" href="#suppressing-findings" title="Permanent link">&para;</a></h2>
+<p>Besides <a href="../../guides/suppressions/">suppression comments</a>, code written for <code>plpgsql_check</code> keeps its switches: <code>plpgsql_check_pragma(...)</code> calls and <code>@plpgsql_check_options</code> comments turn off the rules that port the checks they disable. See <a href="../../guides/suppressions/#plpgsql_check-pragmas-and-options">plpgsql_check pragmas and options</a>.</p>
+<h2 id="formatting">Formatting<a class="headerlink" href="#formatting" title="Permanent link">&para;</a></h2>
+<p>The <a href="../formatting/">formatter</a> reformats PL/pgSQL bodies. Set <code>format.skipFnBodies</code> to keep them as written.</p>
+<h2 id="migrating-from-the-plpgsql_check-integration">Migrating from the plpgsql_check integration<a class="headerlink" href="#migrating-from-the-plpgsql_check-integration" title="Permanent link">&para;</a></h2>
+<p>Earlier versions ran the <code>plpgsql_check</code> extension on each function through the database connection. That integration is removed:</p>
+<ul>
+<li>The <code>plpgsqlCheck</code> configuration is ignored and reported as deprecated. Remove it from your configuration.</li>
+<li><code>-- pgls-ignore plpgsql_check</code> suppresses nothing and is reported as deprecated. Suppress the rule that reports the finding instead, like <code>-- pgls-ignore noUnusedVariables</code>.</li>
+<li>Errors that only Postgres finds when it plans a statement, like a division by zero in a constant expression or an operator the type checker doesn't model, are no longer reported.</li>
+</ul>
 
 
 

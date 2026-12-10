@@ -42,9 +42,6 @@ You’ll now have a `postgres-language-server.jsonc` file in your directory:
   "typecheck": {
     "enabled": true
   },
-  "plpgsqlCheck": {
-    "enabled": true
-  },
   "db": {
     "host": "127.0.0.1",
     "port": 5432,
