@@ -23,7 +23,7 @@ mod output;
 pub use output::{QueryOutput, Star, TargetOutput};
 mod plpgsql;
 pub use plpgsql::{
-    PlpgsqlNames, PlpgsqlScope, PlpgsqlScopes, PlpgsqlVariable, PlpgsqlVariableKind,
+    PlpgsqlAlias, PlpgsqlNames, PlpgsqlScope, PlpgsqlScopes, PlpgsqlVariable, PlpgsqlVariableKind,
     VariableConflict,
 };
 #[cfg(test)]
@@ -47,7 +47,7 @@ mod volatility;
 pub use volatility::contains_volatile_functions;
 
 use pgls_catalog::typing::{Type, TypedColumn, resolve_unknown_outputs};
-use pgls_catalog::{Catalog, Lookup, TypeKind};
+use pgls_catalog::{Catalog, Lookup, TypeInfo, TypeKind};
 use pgls_query::{NodeEnum, protobuf};
 use pgls_text_size::TextRange;
 use resolver::Resolver;
@@ -100,6 +100,19 @@ impl FunctionParam {
             return array.array.map(Type::Named);
         }
         info.id.take().map(Type::Named)
+    }
+
+    /// The parameter's type if it isn't an array, whose fields are its attributes if it is a
+    /// composite type.
+    ///
+    /// Cost: a type lookup.
+    pub(crate) fn row_type(&self, catalog: &Catalog, search_path: &[String]) -> Option<TypeInfo> {
+        if self.is_array {
+            return None;
+        }
+        catalog
+            .type_(self.type_schema.as_deref(), &self.type_name, search_path)
+            .found()
     }
 }
 

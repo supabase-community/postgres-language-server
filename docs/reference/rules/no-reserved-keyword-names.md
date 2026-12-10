@@ -6,10 +6,11 @@
 **Sources**: inspired by [`plpgsql_check/reserved-keyword-param`](https://github.com/okbob/plpgsql_check), [`plpgsql_check/reserved-keyword-variable`](https://github.com/okbob/plpgsql_check), [`plpgsql_check/reserved-keyword-label`](https://github.com/okbob/plpgsql_check)
 
 ## Description
-A parameter, variable or label of a PL/pgSQL function or `DO` block whose name is a
-reserved keyword of SQL.
+A parameter, variable, alias or label of a PL/pgSQL function or `DO` block whose name is
+a reserved keyword of SQL.
 
-PL/pgSQL accepts names like `user`, `order` or `outer` for its variables and labels, but
+PL/pgSQL accepts names like `user`, `order` or `outer` for its variables, the names that
+`ALIAS FOR` declares and labels, but
 the SQL statements and expressions of the body read them as the keyword: `user` there is
 the current user, not the variable, and `order.id` doesn't parse. The name has to be quoted
 to mean the variable, which is easily forgotten. The keywords are those that can't be the

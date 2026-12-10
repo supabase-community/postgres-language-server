@@ -10,9 +10,9 @@ declare_lint_rule! {
     /// Where the inner variable is in scope, the name means it, and the outer variable can only be
     /// read qualified with the label of its block, like `outer.total`. Reading or assigning the
     /// plain name there is easily meant for the outer one. The variables are those declared in a
-    /// block, the variable of an integer or cursor `FOR` loop and the arguments of a cursor; the
-    /// shadowed ones also include those PL/pgSQL declares itself, like `FOUND` and the `SQLERRM`
-    /// of an exception handler. Postgres warns about the same declarations with
+    /// block, the variable of an integer or cursor `FOR` loop, the arguments of a cursor and the
+    /// names that `ALIAS FOR` declares; the shadowed ones also include those PL/pgSQL declares
+    /// itself, like `FOUND` and the `SQLERRM` of an exception handler. Postgres warns about the same declarations with
     /// `plpgsql.extra_warnings = 'shadowed_variables'` ([`decl_varname`]). Parameters are
     /// reported by `noShadowedParameters`.
     ///
@@ -105,6 +105,24 @@ impl LinterRule for NoShadowedVariables {
             };
             diagnostics.push(diagnostic.note(
                 "Where the variable is in scope, the outer one can only be read qualified with the label of its block. Rename the variable.",
+            ));
+        }
+        for (alias, shadowed) in names.declared_aliases() {
+            let (Some(span), Some(shadowed)) = (alias.declaration, shadowed) else {
+                continue;
+            };
+            let name = &alias.name;
+            let diagnostic = LinterDiagnostic::new(
+                rule_category!(),
+                Some(span),
+                markup! { "The alias "<Emphasis>{name}</Emphasis>" shadows a variable of an enclosing block." },
+            );
+            let diagnostic = match name_range(shadowed.dno) {
+                Some(shadowed) => diagnostic.detail(Some(shadowed), "The shadowed variable is declared here."),
+                None => diagnostic.note(markup! { "PL/pgSQL declares the variable "<Emphasis>{name}</Emphasis>" itself." }),
+            };
+            diagnostics.push(diagnostic.note(
+                "Where the alias is in scope, the outer variable can only be read qualified with the label of its block. Rename the alias.",
             ));
         }
         diagnostics
