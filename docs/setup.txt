@@ -17,7 +17,7 @@ Rules:
 Only read in this step.
 
 - **Package manager**: the lockfile (`pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`, `bun.lock` or `bun.lockb`). Without a `package.json`, the repository isn't a JavaScript project: see step 3.
-- **Existing configuration**: a `postgres-language-server.jsonc`, or the deprecated `postgrestools.jsonc`, in the root or in a subfolder. If there is one, keep it and skip `init`.
+- **Existing configuration**: a `postgres-language-server.jsonc` in the root or in a subfolder. If there is one, keep it and skip `init`. Rename a `postgrestools.jsonc`, the name from before 1.0, to `postgres-language-server.jsonc`.
 - **SQL files**: where the `*.sql` files are, leaving out `node_modules`, vendored and build folders. Common places: `supabase/migrations`, `db/migrations`, `migrations`, `sql`.
 - **Migration tool**:
   - Supabase: a `supabase/config.toml`, migrations in `supabase/migrations`.

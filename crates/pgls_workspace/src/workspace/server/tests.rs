@@ -235,7 +235,7 @@ fn test_suppresses_multiline_alter_table_drop_column() {
 
     let path = PgLSPath::new("test.sql");
     let content = r#"ALTER TABLE users
-    -- pgt-ignore banDropColumn
+    -- pgls-ignore banDropColumn
     DROP COLUMN deprecated_field;"#;
 
     workspace
@@ -253,7 +253,7 @@ fn test_suppresses_multiline_alter_table_drop_column() {
             path: path.clone(),
             categories: RuleCategories::all(),
             max_diagnostics: 100,
-            only: vec!["safety/banDropColumn".parse().unwrap()],
+            only: vec!["banDropColumn".parse().unwrap()],
             skip: vec![],
             database_checks: DatabaseChecks::Run,
         })
@@ -291,7 +291,7 @@ fn a_panic_while_the_workspace_is_locked_does_not_break_it() {
             path,
             categories: RuleCategories::all(),
             max_diagnostics: 100,
-            only: vec!["safety/banDropColumn".parse().unwrap()],
+            only: vec!["banDropColumn".parse().unwrap()],
             skip: vec![],
             database_checks: DatabaseChecks::Run,
         })
@@ -535,7 +535,7 @@ fn the_migration_tool_follows_the_project_of_an_open_file() {
                 project_key,
                 path: indexes.clone(),
                 fix_file_mode: FixFileMode::SafeFixes,
-                only: vec!["safety/requireConcurrentIndexCreation".parse().unwrap()],
+                only: vec!["requireConcurrentIndexCreation".parse().unwrap()],
                 skip: vec![],
             })
             .expect("Unable to fix file")
@@ -580,7 +580,7 @@ fn the_migration_tool_follows_the_project_of_an_open_file() {
 }
 
 #[test]
-fn test_legacy_suppression_still_suppresses_and_warns() {
+fn test_removed_suppression_suppresses_nothing_and_is_an_error() {
     let (workspace, project_key) =
         get_test_workspace(None).expect("Unable to create test workspace");
 
@@ -611,15 +611,15 @@ ALTER TABLE users DROP COLUMN deprecated_field;"#;
         .diagnostics;
 
     assert!(
-        !diagnostics
+        diagnostics
             .iter()
             .any(|d| d.category().map(|c| c.name()) == Some("lint/banDropColumn")),
         "{diagnostics:#?}"
     );
     assert!(
-        diagnostics
-            .iter()
-            .any(|d| d.description_text().contains("Use `banDropColumn` instead")),
+        diagnostics.iter().any(|d| d.severity() == Severity::Error
+            && d.description_text()
+                .contains("Write `banDropColumn` instead")),
         "{diagnostics:#?}"
     );
 }
@@ -4461,7 +4461,7 @@ fn test_code_actions_fix_and_suppress_lint_diagnostics() {
             project_key,
             path: path.clone(),
             cursor_position: 37.into(),
-            only: vec!["safety/requireConcurrentIndexDeletion".parse().unwrap()],
+            only: vec!["requireConcurrentIndexDeletion".parse().unwrap()],
             skip: vec![],
         })
         .expect("Unable to pull code actions")
@@ -4525,7 +4525,7 @@ fn test_no_concurrently_fix_in_a_transaction() {
             project_key,
             path: path.clone(),
             cursor_position: 15.into(),
-            only: vec!["safety/requireConcurrentIndexDeletion".parse().unwrap()],
+            only: vec!["requireConcurrentIndexDeletion".parse().unwrap()],
             skip: vec![],
         })
         .expect("Unable to pull code actions")
@@ -4741,7 +4741,7 @@ fn code_actions_reuse_the_analysis() {
     let mut conf = PartialConfiguration::init();
     conf.merge_with(
         serde_json::from_str::<PartialConfiguration>(
-            r#"{"linter": {"rules": {"safety": {"banDropTable": "off"}}}}"#,
+            r#"{"linter": {"rules": {"banDropTable": "off"}}}"#,
         )
         .unwrap(),
     );
@@ -4782,8 +4782,8 @@ fn test_fix_file() {
                 path: path.clone(),
                 fix_file_mode,
                 only: vec![
-                    "safety/requireConcurrentIndexDeletion".parse().unwrap(),
-                    "safety/preferRobustStmts".parse().unwrap(),
+                    "requireConcurrentIndexDeletion".parse().unwrap(),
+                    "preferRobustStmts".parse().unwrap(),
                 ],
                 skip: vec![],
             })
@@ -4851,8 +4851,8 @@ fn test_fix_file_keeps_the_caches_of_the_open_document() {
             path: path.clone(),
             fix_file_mode: FixFileMode::SafeAndUnsafeFixes,
             only: vec![
-                "style/banCharField".parse().unwrap(),
-                "style/preferTextField".parse().unwrap(),
+                "banCharField".parse().unwrap(),
+                "preferTextField".parse().unwrap(),
             ],
             skip: vec![],
         })
@@ -4877,7 +4877,7 @@ fn test_no_concurrently_fix_in_a_dbmate_section_with_several_statements() {
             project_key,
             content,
             FixFileMode::SafeAndUnsafeFixes,
-            &["safety/requireConcurrentIndexCreation"]
+            &["requireConcurrentIndexCreation"]
         ),
         content
     );
@@ -4920,7 +4920,7 @@ fn test_concurrently_in_a_function_body() {
             project_key,
             content,
             FixFileMode::SafeAndUnsafeFixes,
-            &["safety/requireConcurrentIndexCreation"]
+            &["requireConcurrentIndexCreation"]
         ),
         content
     );
@@ -5018,7 +5018,7 @@ fn test_no_concurrently_fix_next_to_an_unparsable_statement() {
             project_key,
             content,
             FixFileMode::SafeAndUnsafeFixes,
-            &["safety/requireConcurrentIndexCreation"]
+            &["requireConcurrentIndexCreation"]
         ),
         content
     );
@@ -5031,7 +5031,7 @@ fn test_concurrently_fix_is_unsafe_without_section_markers() {
     let (workspace, project_key) =
         get_test_workspace(None).expect("Unable to create test workspace");
     let content = "create index users_email_idx on users (email);\n";
-    let rules = &["safety/requireConcurrentIndexCreation"];
+    let rules = &["requireConcurrentIndexCreation"];
     assert_eq!(
         fixed(
             &workspace,
@@ -5067,7 +5067,7 @@ fn test_fix_file_fixes_statements_with_psql_variables() {
             project_key,
             content,
             FixFileMode::SafeAndUnsafeFixes,
-            &["safety/requireConcurrentIndexCreation"]
+            &["requireConcurrentIndexCreation"]
         ),
         "create index concurrently users_tenant_idx on :\"schema\".users (email) where tenant = :'tenant' and plan = $plan;\n"
     );
@@ -5153,8 +5153,8 @@ async fn test_no_concurrently_fix_on_partitioned_tables(test_db: PgPool) {
             content,
             FixFileMode::SafeFixes,
             &[
-                "safety/requireConcurrentIndexCreation",
-                "safety/requireConcurrentIndexDeletion"
+                "requireConcurrentIndexCreation",
+                "requireConcurrentIndexDeletion"
             ]
         ),
         "-- +goose NO TRANSACTION\n-- +goose Up\ncreate index events_id_idx on events (id);\ndrop index events_created_at_idx;\ncreate index concurrently users_id_idx on users (id);\ndrop index concurrently users_email_idx;\n"
@@ -7596,7 +7596,7 @@ fn test_no_fix_inside_a_goose_envsub_expansion() {
             project_key,
             path,
             fix_file_mode: FixFileMode::SafeAndUnsafeFixes,
-            only: vec!["safety/constraintMissingNotValid".parse().unwrap()],
+            only: vec!["constraintMissingNotValid".parse().unwrap()],
             skip: vec![],
         })
         .expect("Unable to fix file")
@@ -7832,7 +7832,7 @@ fn template_directives_are_not_fixed_but_formatted_around() {
             project_key: file.project_key,
             path: file.path.clone(),
             fix_file_mode: FixFileMode::SafeAndUnsafeFixes,
-            only: vec!["correctness/banDuplicateColumnAssignments".parse().unwrap()],
+            only: vec!["banDuplicateColumnAssignments".parse().unwrap()],
             skip: vec![],
         })
         .expect("Unable to fix file")
@@ -9110,7 +9110,7 @@ fn diagnostic_categories(
             path,
             categories: RuleCategories::all(),
             max_diagnostics: 100,
-            only: vec!["safety/banDropColumn".parse().unwrap()],
+            only: vec!["banDropColumn".parse().unwrap()],
             skip: vec![],
             database_checks: DatabaseChecks::Run,
         })
@@ -9196,7 +9196,7 @@ fn files_larger_than_max_size_are_not_checked() {
                 path: path.clone(),
                 categories: RuleCategories::all(),
                 max_diagnostics: 100,
-                only: vec!["safety/banDropColumn".parse().unwrap()],
+                only: vec!["banDropColumn".parse().unwrap()],
                 skip: vec![],
                 database_checks: DatabaseChecks::Run,
             })
@@ -9304,7 +9304,7 @@ fn max_diagnostics_keeps_the_most_severe_diagnostics() {
                 path: path.clone(),
                 categories: RuleCategories::all(),
                 max_diagnostics,
-                only: vec!["safety/banDropColumn".parse().unwrap()],
+                only: vec!["banDropColumn".parse().unwrap()],
                 skip: vec![],
                 database_checks: DatabaseChecks::Run,
             })

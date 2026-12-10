@@ -176,11 +176,11 @@ pub struct UnregisterProjectFolderParams {
     pub path: PgLSPath,
 }
 
-/// The schemas that `invalidate_schema_cache` clears.
+/// The schemas that `invalidate_snapshot` clears.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub enum SchemaCacheScope {
+pub enum SnapshotScope {
     /// The schemas loaded from database connections. A schema loaded from JSON stays.
     Connections,
     /// Every schema, including the one loaded from JSON.
@@ -189,8 +189,8 @@ pub enum SchemaCacheScope {
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct InvalidateSchemaCacheParams {
-    pub scope: SchemaCacheScope,
+pub struct InvalidateSnapshotParams {
+    pub scope: SnapshotScope,
 }
 
 /// The requests of [Workspace]: every method except [Workspace::server_info]. This list is the
@@ -311,9 +311,9 @@ macro_rules! for_each_workspace_method {
             fn cancel_statement_execution($crate::features::code_actions::ExecuteStatementParams)
                 -> ();
 
-            /// Invalidate the schema cache. The schema will be reloaded lazily on the next operation
+            /// Invalidate the database snapshot. It will be reloaded lazily on the next operation
             /// that requires it.
-            fn invalidate_schema_cache($crate::workspace::InvalidateSchemaCacheParams) -> ();
+            fn invalidate_snapshot($crate::workspace::InvalidateSnapshotParams) -> ();
         }
     };
 }

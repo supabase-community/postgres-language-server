@@ -2345,7 +2345,7 @@ mod typing_overlay_tests {
     }
 }
 
-/// A snapshot with codes we don't know, as a `SchemaCache` from a newer Postgres, or edited
+/// A snapshot with codes we don't know, as a snapshot from a newer Postgres, or edited
 /// by hand, may have them.
 fn snapshot_with_unknown_codes() -> Snapshot {
     let type_ = |id: i64, name: &str, typtype: &str| crate::PostgresType {
@@ -2478,7 +2478,7 @@ fn snapshot_json_keeps_its_codes() {
     let read: Snapshot = serde_json::from_str(&json).unwrap();
     assert_eq!(serde_json::to_string(&read).unwrap(), json);
 
-    // Codes of a newer Postgres don't make the whole `SchemaCache` invalid.
+    // Codes of a newer Postgres don't make the whole snapshot invalid.
     let json = json
         .replacen(r#""kind":"Function""#, r#""kind":"Routine""#, 1)
         .replacen(r#""mode":"in""#, r#""mode":"sideways""#, 1);

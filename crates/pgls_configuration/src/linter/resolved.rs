@@ -1,13 +1,10 @@
-//! Combines rule, group, preset, and deprecated settings into the effective configuration of
-//! each linter rule.
+//! Combines rule, group, and preset settings into the effective configuration of each linter
+//! rule.
 //!
 //! Precedence, from highest to lowest:
 //! 1. `linter.rules.<rule>`
-//! 2. the deprecated `linter.rules.safety.<rule>`
-//! 3. `linter.groups.<group>`
-//! 4. the presets `linter.rules.all` and `linter.rules.recommended` (never enabling `nursery`)
-
-#![allow(deprecated, reason = "this module reads the deprecated settings")]
+//! 2. `linter.groups.<group>`
+//! 3. the presets `linter.rules.all` and `linter.rules.recommended` (never enabling `nursery`)
 
 use pgls_analyse::{MetadataRegistry, RuleFilter};
 use pgls_analyser::{LinterRules, RuleOptions};
@@ -87,77 +84,16 @@ impl<'a> LinterRuleSettings<'a> {
         }
     }
 
-    /// A message for each use of deprecated settings.
-    pub fn deprecations(&self) -> Vec<String> {
-        let Some(legacy) = &self.rules.safety else {
-            return Vec::new();
-        };
-
-        let mut messages = Vec::new();
-        if legacy.recommended.is_some() {
-            messages.push(
-                "`linter.rules.safety.recommended` is deprecated. Use `linter.rules.recommended` or `linter.groups.<group>` instead."
-                    .to_string(),
-            );
-        }
-        if legacy.all.is_some() {
-            messages.push(
-                "`linter.rules.safety.all` is deprecated. Use `linter.rules.all` or `linter.groups.<group>` instead."
-                    .to_string(),
-            );
-        }
-        for rule in legacy.configured_rules() {
-            messages.push(match rule {
-                "preferBigintOverInt" | "preferBigintOverSmallint" => format!(
-                    "`linter.rules.safety.{rule}` was replaced by `linter.rules.preferBigInt` with the options `checkInt` and `checkSmallint`."
-                ),
-                "concurrentRefreshMatviewLock" => format!(
-                    "`linter.rules.safety.{rule}` was removed. `requireConcurrentRefreshMatview` covers it."
-                ),
-                _ => format!(
-                    "`linter.rules.safety.{rule}` is deprecated. Use `linter.rules.{rule}` instead."
-                ),
-            });
-        }
-        messages
-    }
-
-    /// The level set by a rule, deprecated rule, or group setting.
+    /// The level set by a rule or group setting.
     fn configured_level(&self, rule: &LinterRuleMetadata) -> Option<RulePlainConfiguration> {
         self.rules
             .rule_level(rule.name)
-            .or_else(|| self.legacy_level(rule.name))
             .or_else(|| self.groups.level(rule.group))
     }
 
-    fn legacy_level(&self, rule: &str) -> Option<RulePlainConfiguration> {
-        let legacy = self.rules.safety.as_ref()?;
-        legacy.rule_level(rule).or_else(|| {
-            if rule != "preferBigInt" {
-                return None;
-            }
-            // `preferBigInt` replaces `preferBigintOverInt` and `preferBigintOverSmallint`. It
-            // is enabled if either of them is.
-            let levels = [
-                legacy.rule_level("preferBigintOverInt"),
-                legacy.rule_level("preferBigintOverSmallint"),
-            ];
-            levels
-                .iter()
-                .flatten()
-                .find(|level| **level != RulePlainConfiguration::Off)
-                .or_else(|| levels.iter().flatten().next())
-                .copied()
-        })
-    }
-
     fn preset_level(&self, rule: &LinterRuleMetadata) -> RulePlainConfiguration {
-        let legacy = self.rules.safety.as_ref();
-        let all = self.rules.all.or(legacy.and_then(|legacy| legacy.all));
-        let recommended = self
-            .rules
-            .recommended
-            .or(legacy.and_then(|legacy| legacy.recommended));
+        let all = self.rules.all;
+        let recommended = self.rules.recommended;
 
         let enabled = rule.group != "nursery"
             && (all == Some(true) || (recommended != Some(false) && rule.recommended));
@@ -169,33 +105,31 @@ impl<'a> LinterRuleSettings<'a> {
     }
 
     fn rule_options(&self, rule: &str) -> Option<RuleOptions> {
-        if let Some(options) = self.rules.rule_options(rule) {
-            return Some(options);
-        }
-        let legacy = self.rules.safety.as_ref()?;
-        if let Some(options) = legacy.rule_options(rule) {
-            return Some(options);
-        }
-        if rule != "preferBigInt" || self.rules.rule_level(rule).is_some() {
-            return None;
-        }
-
-        // Map the removed rules to the options of `preferBigInt`.
-        let enabled = |rule| {
-            legacy
-                .rule_level(rule)
-                .map(|level| level != RulePlainConfiguration::Off)
-        };
-        let check_int = enabled("preferBigintOverInt");
-        let check_smallint = enabled("preferBigintOverSmallint");
-        if check_int.is_none() && check_smallint.is_none() {
-            return None;
-        }
-        Some(RuleOptions::new(pgls_analyser::options::PreferBigInt {
-            check_int: check_int.unwrap_or(false),
-            check_smallint: check_smallint.unwrap_or(false),
-        }))
+        self.rules.rule_options(rule)
     }
+}
+
+/// The nested `linter.rules.safety` from before rule IDs were flat, which 1.0 removed. It isn't
+/// in the JSON schema, and setting it fails with an error that names what replaces it, since the
+/// rules it configures would otherwise silently fall back to their defaults.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RemovedSafetyRules;
+
+impl RemovedSafetyRules {
+    /// The error for a configuration that sets it.
+    pub const ERROR: &str = "`linter.rules.safety` was removed in 1.0. Configure the rules \
+        directly in `linter.rules`, and groups in `linter.groups`; \
+        `postgres-language-server migrate` can rewrite it.";
+}
+
+impl<'de> serde::Deserialize<'de> for RemovedSafetyRules {
+    fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+        Err(serde::de::Error::custom(Self::ERROR))
+    }
+}
+
+impl crate::Merge for RemovedSafetyRules {
+    fn merge_with(&mut self, _: Self) {}
 }
 
 fn find_rule(rule: &str) -> Option<&'static LinterRuleMetadata> {
@@ -218,8 +152,6 @@ mod tests {
     use pgls_diagnostics::category;
 
     use super::*;
-    use crate::linter::LegacySafetyRules;
-    use crate::rules::RuleConfiguration;
 
     fn settings(json: serde_json::Value) -> (Rules, Groups) {
         let rules = serde_json::from_value(json["rules"].clone()).unwrap();
@@ -326,61 +258,14 @@ mod tests {
     }
 
     #[test]
-    fn legacy_safety_rules() {
-        let (rules, groups) = settings(serde_json::json!({
-            "rules": {
-                "banTruncate": "warn",
-                "safety": {
-                    "banDropColumn": "off",
-                    "banTruncate": "off",
-                    "preferBigintOverSmallint": "error",
-                    "concurrentRefreshMatviewLock": "warn"
-                }
-            }
-        }));
-        let settings = LinterRuleSettings::new(&rules, &groups);
-        assert_eq!(
-            settings.level("banDropColumn"),
-            Some(RulePlainConfiguration::Off)
-        );
-        // Flat settings take precedence.
-        assert_eq!(
-            settings.level("banTruncate"),
-            Some(RulePlainConfiguration::Warn)
-        );
-        assert_eq!(
-            settings.level("preferBigInt"),
-            Some(RulePlainConfiguration::Error)
-        );
-
-        let options = settings.rule_options("preferBigInt").unwrap();
-        let options = options
-            .value::<pgls_analyser::options::PreferBigInt>()
-            .unwrap();
-        assert!(!options.check_int);
-        assert!(options.check_smallint);
-
-        let deprecations = settings.deprecations();
-        assert_eq!(deprecations.len(), 4, "{deprecations:?}");
+    fn removed_safety_rules_are_an_error() {
+        let error = serde_json::from_value::<Rules>(serde_json::json!({
+            "safety": { "banDropColumn": "off" }
+        }))
+        .unwrap_err();
         assert!(
-            deprecations
-                .iter()
-                .any(|message| message.contains("preferBigInt"))
+            error.to_string().starts_with(RemovedSafetyRules::ERROR),
+            "{error}"
         );
-    }
-
-    #[test]
-    fn legacy_presets() {
-        let rules = Rules {
-            safety: Some(LegacySafetyRules {
-                recommended: Some(false),
-                ban_truncate: Some(RuleConfiguration::Plain(RulePlainConfiguration::Warn)),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let groups = Groups::default();
-        assert!(!enabled(&rules, &groups, "banDropColumn"));
-        assert!(enabled(&rules, &groups, "banTruncate"));
     }
 }

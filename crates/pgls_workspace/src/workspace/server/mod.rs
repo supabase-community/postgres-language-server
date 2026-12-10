@@ -76,7 +76,7 @@ use crate::{
 };
 
 use super::{
-    ChangeFileResult, FindProjectParams, GetFileContentParams, InvalidateSchemaCacheParams,
+    ChangeFileResult, FindProjectParams, GetFileContentParams, InvalidateSnapshotParams,
     IsPathIgnoredParams, OpenFileParams, OpenFileResult, ProjectKey, RegisterProjectFolderParams,
     ServerInfo, UnregisterProjectFolderParams, UpdateNestedSettingsParams,
     UpdateNestedSettingsResult, UpdateSettingsParams, Workspace,
@@ -1213,7 +1213,7 @@ impl Workspace for WorkspaceServer {
         let invalidate_disabled_reason: Option<String> =
             Some("Database support not enabled.".into());
 
-        actions.push(code_actions::schema_cache::invalidate_schema_cache_action(
+        actions.push(code_actions::snapshot::invalidate_snapshot_action(
             invalidate_disabled_reason,
         ));
 
@@ -1414,10 +1414,7 @@ impl Workspace for WorkspaceServer {
         Ok(())
     }
 
-    fn invalidate_schema_cache(
-        &self,
-        params: InvalidateSchemaCacheParams,
-    ) -> Result<(), WorkspaceError> {
+    fn invalidate_snapshot(&self, params: InvalidateSnapshotParams) -> Result<(), WorkspaceError> {
         let now = self.now();
         self.step(
             &mut self.state.lock(),

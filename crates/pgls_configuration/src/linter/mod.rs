@@ -2,7 +2,7 @@
 
 #![doc = r" Generated file, do not edit by hand, see `xtask/codegen`"]
 mod resolved;
-pub use resolved::LinterRuleSettings;
+pub use resolved::{LinterRuleSettings, RemovedSafetyRules};
 mod rules;
 use crate::StringSet;
 use bpaf::Bpaf;

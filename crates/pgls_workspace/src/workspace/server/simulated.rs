@@ -335,8 +335,8 @@ impl Recording {
         use crate::Workspace;
         use crate::features::diagnostics::{DatabaseChecks, PullFileDiagnosticsParams};
         use crate::workspace::{
-            CloseFileParams, InvalidateSchemaCacheParams, OpenFileParams,
-            RegisterProjectFolderParams, SchemaCacheScope, UpdateSettingsParams,
+            CloseFileParams, InvalidateSnapshotParams, OpenFileParams, RegisterProjectFolderParams,
+            SnapshotScope, UpdateSettingsParams,
         };
         use pgls_analyse::RuleCategories;
         use pgls_configuration::PartialConfiguration;
@@ -388,8 +388,8 @@ impl Recording {
                     .expect("make the recorded schema");
             }
             workspace
-                .invalidate_schema_cache(InvalidateSchemaCacheParams {
-                    scope: SchemaCacheScope::All,
+                .invalidate_snapshot(InvalidateSnapshotParams {
+                    scope: SnapshotScope::All,
                 })
                 .expect("invalidate the catalog");
             let catalog = Snapshot::load(pool).await.expect("load the catalog");

@@ -519,10 +519,9 @@ mod tests {
     use pgls_workspace::features::semantic_tokens::PullSemanticTokensParams;
     use pgls_workspace::workspace::{
         ChangeFileParams, CloseFileParams, FindProjectParams, GetFileContentParams,
-        InvalidateSchemaCacheParams, IsPathIgnoredParams, OpenFileParams,
-        RegisterProjectFolderParams, SchemaCacheScope, StatementId, TransportRequest,
-        UnregisterProjectFolderParams, UpdateNestedSettingsParams, UpdateSettingsParams,
-        WorkspaceClient, WorkspaceTransport,
+        InvalidateSnapshotParams, IsPathIgnoredParams, OpenFileParams, RegisterProjectFolderParams,
+        SnapshotScope, StatementId, TransportRequest, UnregisterProjectFolderParams,
+        UpdateNestedSettingsParams, UpdateSettingsParams, WorkspaceClient, WorkspaceTransport,
     };
     use pgls_workspace::{DynRef, TransportError, Workspace};
     use serde::Serialize;
@@ -776,8 +775,8 @@ mod tests {
             .unwrap();
         client.execute_statement(execute).unwrap();
         client
-            .invalidate_schema_cache(InvalidateSchemaCacheParams {
-                scope: SchemaCacheScope::Connections,
+            .invalidate_snapshot(InvalidateSnapshotParams {
+                scope: SnapshotScope::Connections,
             })
             .unwrap();
 
