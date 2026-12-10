@@ -1800,7 +1800,7 @@
           ]
         },
         "noConstantAssignment": {
-          "description": "A CONSTANT variable passed to an output parameter of a procedure.",
+          "description": "A CONSTANT variable passed to an output parameter of a procedure, or opened as a cursor without a name.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
@@ -2174,7 +2174,7 @@
           ]
         },
         "preferLowerVolatility": {
-          "description": "A VOLATILE PL/pgSQL function that could be declared STABLE.",
+          "description": "A PL/pgSQL function that could be declared STABLE or IMMUTABLE.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"

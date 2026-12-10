@@ -14,7 +14,7 @@ invalidFormatString (format-too-few-args, format-unterminated, format-bad-specif
 invalidSequenceReference (not-a-sequence): 0, 0, 0
 noAutomaticVariableAssignment (modified-auto-variable): 0, 0, 0
 noCompositeOutParameter (composite-out-not-single): 0, 0, 0
-noConstantAssignment (assign-constant): 0, 2, 0
+noConstantAssignment (assign-constant): 1, 1, 0
 noConstantExecute (execute-constant): 24, 0, 4
 noCopyClientInFunction (copy-client): 0, 0, 0
 noImplicitAssignmentCast (assign-cast-perf): 6, 33, 2
@@ -35,7 +35,7 @@ noUndefinedExecuteParameters (execute-missing-param): 0, 0, 0
 noUnreachableCode (unreachable-code): 0, 0, 1
 noUnreadParameters (never-read-parameter): 0, 0, 0
 noUnreadVariables (never-read-variable): 16, 4, 0
-noUnsafeDynamicSql (sql-injection): 14, 5, 0
+noUnsafeDynamicSql (sql-injection): 19, 0, 0
 noUnusedExecuteParameters (execute-unused-using): 0, 0, 0
 noUnusedFormatArguments (format-unused-args): 0, 0, 0
 noUnusedParameters (unused-parameter): 19, 4, 0
@@ -44,7 +44,7 @@ noWriteInStableFunction (write-in-readonly): 0, 0, 0
 plpgsqlReturnTypeMismatch (return-composite-mismatch, return-query-structure, return-next-type): 5, 5, 0
 plpgsqlTypeMismatch (foreach-not-array): 0, 0, 1
 preferAssignment (select-into-assign): 2, 0, 1
-preferLowerVolatility (volatility-too-high): 114, 146, 0
+preferLowerVolatility (volatility-too-high): 121, 139, 0
 requireFunctionSearchPath (no-search-path, search-path-catalog-first, search-path-pg-temp): 0, 0, 573
 requireReturn (missing-return): 13, 0, 0
 requireSelectInto (no-destination): 0, 0, 0
@@ -93,8 +93,6 @@ event_trigger.sql:190 preferLowerVolatility: routine is marked as VOLATILE, shou
 explain.sql:16 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 explain.sql:40 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 explain.sql:163 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-expressions.sql:107 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
-expressions.sql:113 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
 fast_default.sql:43 plpgsql_check 39P03: pg_event_trigger_table_rewrite_oid() can only be called in a table_rewrite event…
 fast_default.sql:182 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
 gin.sql:84 noUnassignedOutParameters: OUT variable "explain_line" is maybe unmodified
@@ -169,16 +167,10 @@ libpg_query/plpgsql_transaction.sql:153 plpgsql_check XX000: returned row from n
 libpg_query/plpgsql_trap.sql:6 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_trap.sql:38 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
 memoize.sql:10 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
-memoize.sql:15 noUnsafeDynamicSql: text type variable is not sanitized
-misc_functions.sql:28 noUnsafeDynamicSql: text type variable is not sanitized
 multirangetypes.sql:890 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 namespace.sql:80 volatilityMismatch: routine is marked as IMMUTABLE, but expression is STABLE
 partition_prune.sql:11 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
-partition_prune.sql:16 noUnsafeDynamicSql: text type variable is not sanitized
-partition_prune.sql:573 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
 partition_prune.sql:601 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
-partition_prune.sql:606 noUnsafeDynamicSql: text type variable is not sanitized
-partition_prune.sql:1404 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
 plancache.sql:60 noUnusedParameters: unused parameter "$1"
 plancache.sql:63 unknownRelation: relation "t1" does not exist
 plancache.sql:64 unknownRelation: relation "t1" does not exist
@@ -209,7 +201,6 @@ plpgsql.sql:1880 noUnreadVariables: never read variable "x"
 plpgsql.sql:1882 noRefcursorName: obsolete setting of refcursor or cursor variable
 plpgsql.sql:1884 noUnassignedRecord: record "x" is not assigned yet
 plpgsql.sql:1918 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
-plpgsql.sql:1941 noConstantAssignment: variable "rc" is declared CONSTANT
 plpgsql.sql:1952 assignmentTypeMismatch: target type is different type than source type; hint: The input expression type does not have an assignment cast to the target type.
 plpgsql.sql:1953 noConstantAssignment: variable "rc" is declared CONSTANT
 plpgsql.sql:1964 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
@@ -328,8 +319,6 @@ plpgsql.sql:4069 assignmentTypeMismatch: cannot assign scalar variable to compos
 plpgsql.sql:4082 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 plpgsql.sql:4084 assignmentTypeMismatch: target type is different type than source type; hint: There are no possible explicit coercion between those types, possibly bug!
 plpgsql.sql:4104 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-plpgsql.sql:4145 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
-plpgsql.sql:4151 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
 plpgsql.sql:4415 unknownRelation: relation "newtable" does not exist
 plpgsql.sql:4452 unknownRelation: relation "oldtable" does not exist
 plpgsql.sql:4513 unknownRelation: relation "p" does not exist
@@ -356,11 +345,9 @@ select_parallel.sql:247 unknownRelation: relation "tenk1" does not exist
 select_parallel.sql:302 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 select_parallel.sql:412 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 select_views.sql:19 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-sqljson.sql:524 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
 stats.sql:138 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 stats.sql:140 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 stats_ext.sql:13 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
-stats_ext.sql:19 noUnsafeDynamicSql: text type variable is not sanitized
 subselect.sql:850 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 transactions.sql:414 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 transactions.sql:422 unknownRelation: relation "new_table" does not exist

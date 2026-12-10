@@ -43,6 +43,8 @@ drop_if_exists.sql:288 noUnusedParameters: text
 encoding.sql:105 noUnusedVariables: len
 explain.sql:19 noUnsafeDynamicSql: $1
 explain.sql:44 noUnsafeDynamicSql: $1
+expressions.sql:110 preferLowerVolatility: stable
+expressions.sql:116 preferLowerVolatility: stable
 fast_default.sql:34 preferLowerVolatility: LANGUAGE
 gin.sql:87 noUnsafeDynamicSql: query_sql
 gin.sql:99 noUnsafeDynamicSql: query_sql
@@ -57,10 +59,16 @@ join_hash.sql:49 noImplicitAssignmentCast: original := hash_node->>'Original Has
 join_hash.sql:50 noImplicitAssignmentCast: final := hash_node->>'Hash Batches';
 join_hash.sql:46 noUnsafeDynamicSql: query
 matview.sql:240 noConstantExecute: 'DROP INDEX IF EXISTS mvtest_mvschema.mvtest_drop_idx'
+memoize.sql:15 noUnsafeDynamicSql: query
+misc_functions.sql:28 noUnsafeDynamicSql: query
 numerology.sql:83 noUnusedVariables: i
 numerology.sql:85 noShadowedVariables: i
 object_address.sql:36 requireReturn: BEGIN
   an empty trigger function that the test attaches to list the trigger's address, and never fires
+partition_prune.sql:16 noUnsafeDynamicSql: query
+partition_prune.sql:573 preferLowerVolatility: stable
+partition_prune.sql:606 noUnsafeDynamicSql: $1
+partition_prune.sql:1404 preferLowerVolatility: stable
 plancache.sql:84 noQueryInExpression: f1 from v1
 plpgsql.sql:164 noQueryInExpression: count(*) = 0 from Room where roomno = new.roomno
 plpgsql.sql:213 noUnreadVariables: pfrec
@@ -114,6 +122,7 @@ plpgsql.sql:1879 noShadowedParameters: rc
 plpgsql.sql:1895 preferLowerVolatility: language
 plpgsql.sql:1920 noUnreadVariables: nonsense
 plpgsql.sql:1944 preferLowerVolatility: language
+plpgsql.sql:1941 noConstantAssignment: open rc for select a from rc_test;
 plpgsql.sql:1956 preferLowerVolatility: language
 plpgsql.sql:1951 noRefcursorName: 'my_cursor_name'
 plpgsql.sql:1966 noUnreadVariables: nonsense
@@ -216,6 +225,8 @@ plpgsql.sql:3846 noConstantExecute: $ex$
     $ex$
 plpgsql.sql:3891 noShadowedVariables: x
 plpgsql.sql:4122 preferLowerVolatility: language
+plpgsql.sql:4147 preferLowerVolatility: stable
+plpgsql.sql:4152 preferLowerVolatility: stable
 plpgsql.sql:4292 noUnusedParameters: text
 plpgsql.sql:4300 preferLowerVolatility: language
 plpgsql.sql:4373 noUnreadVariables: v_test
@@ -240,8 +251,10 @@ select_parallel.sql:13 preferLowerVolatility: language
 select_parallel.sql:377 preferLowerVolatility: volatile
 select_parallel.sql:505 preferLowerVolatility: language
 sqljson.sql:523 preferLowerVolatility: VOLATILE
+sqljson.sql:524 preferLowerVolatility: STABLE
 sqljson_queryfuncs.sql:417 noConstantExecute: 'select 1 union all select 1'
 stats.sql:855 preferAssignment: SELECT (pg_stat_get_tuples_hot_updated('brin_hot'::regclass::oid) > 0) INTO updated;
+stats_ext.sql:19 noUnsafeDynamicSql: $1
 stats_ext.sql:248 noQueryInExpression: reltoastrelid::regclass FROM pg_class WHERE oid = 'tststats.t'::regclass
 transactions.sql:323 noQueryInExpression: max(a) from xacttest
 transactions.sql:331 noQueryInExpression: max(a) from xacttest

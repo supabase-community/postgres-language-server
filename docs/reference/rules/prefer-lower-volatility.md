@@ -6,20 +6,26 @@
 **Sources**: inspired by [`plpgsql_check/volatility-too-high`](https://github.com/okbob/plpgsql_check)
 
 ## Description
-A `VOLATILE` PL/pgSQL function that could be declared `STABLE`.
+A PL/pgSQL function that could be declared `STABLE` or `IMMUTABLE`.
 
 Functions are `VOLATILE` unless they declare otherwise, and Postgres calls a `VOLATILE`
 function for every row and never in an index scan. A function that only reads, and calls
 no volatile function, can be declared `STABLE`: then Postgres can call it once for an
 index scan, like in `where created_at > last_import()`, and its queries share one snapshot
 ([Function Volatility Categories](https://www.postgresql.org/docs/current/xfunc-volatility.html)).
+A function that reads no table and only calls `IMMUTABLE` functions and operators can be
+declared `IMMUTABLE`: then Postgres computes a call with constant arguments once, while
+planning, and it can be used in an index expression.
 
 The rule reports a `VOLATILE` function when every query and expression of its body only
 calls functions and operators that aren't volatile, as the database has them, and only
 reads tables. It reports nothing when the function runs dynamic SQL, writes, raises a
 notice, reads `PG_CONTEXT`, calls a procedure, reads a view, or calls a function whose
 volatility isn't certain, and nothing for procedures and functions that return `void` or
-a trigger. It doesn't tell whether the function could be `IMMUTABLE`.
+a trigger. It reports a `VOLATILE` or `STABLE` function as one that could be `IMMUTABLE`
+only when its body reads no table, every function and operator it calls is certain and
+`IMMUTABLE`, it casts only literals, and no value of it has a type that Postgres may
+convert with a function that isn't `IMMUTABLE`, like `timestamptz`, `date` or `regclass`.
 
 A `STABLE` function sees the snapshot of the statement that calls it, not the changes
 that statement makes. Check that the callers don't rely on them before you change it.

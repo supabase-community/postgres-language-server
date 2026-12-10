@@ -72,6 +72,12 @@ const KNOWN_ARTEFACTS: &[(&str, &str, &str)] = &[
          `compostype` fails when it runs",
     ),
     (
+        "plpgsql",
+        "rc constant refcursor;\nbegin\n    open rc",
+        "`constant_refcursor()` tests that `OPEN` of a `CONSTANT` refcursor without a value fails \
+         when it runs",
+    ),
+    (
         "transactions",
         "writetest",
         "`DROP TABLE writetest` fails in a read-only session, so the table still exists",

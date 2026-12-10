@@ -102,7 +102,7 @@ Code that loses data or breaks existing clients.
 | [noConstantExecute](./rules/no-constant-execute.md) | A PL/pgSQL `EXECUTE` of a string constant without parameters, which can be a plain SQL statement. | [plpgsql_check/execute-constant](https://github.com/okbob/plpgsql_check) |
 | [noImplicitAssignmentCast](./rules/no-implicit-assignment-cast.md) | A value of a PL/pgSQL function or `DO` block that is converted to the type of the variable it is assigned to each time it runs. | [plpgsql_check/assign-cast-perf](https://github.com/okbob/plpgsql_check) |
 | [preferAssignment](./rules/prefer-assignment.md) | `SELECT expr INTO variable` without a `FROM` in a PL/pgSQL function or `DO` block, where an assignment `variable := expr` does the same. | [plpgsql_check/select-into-assign](https://github.com/okbob/plpgsql_check) |
-| [preferLowerVolatility](./rules/prefer-lower-volatility.md) | A `VOLATILE` PL/pgSQL function that could be declared `STABLE`. | [plpgsql_check/volatility-too-high](https://github.com/okbob/plpgsql_check) |
+| [preferLowerVolatility](./rules/prefer-lower-volatility.md) | A PL/pgSQL function that could be declared `STABLE` or `IMMUTABLE`. | [plpgsql_check/volatility-too-high](https://github.com/okbob/plpgsql_check) |
 
 ## Safety
 
@@ -192,7 +192,7 @@ Code that fails at runtime because of names or types.
 | [invalidSelectInto](./rules/invalid-select-into.md) ✅ 🔌 | A `SELECT ... INTO` that Postgres rejects. |  |
 | [invalidSequenceReference](./rules/invalid-sequence-reference.md) ✅ 🔌 | `nextval`, `currval` or `setval` of a relation that isn't a sequence. | [plpgsql_check/not-a-sequence](https://github.com/okbob/plpgsql_check) |
 | [missingFromClauseEntry](./rules/missing-from-clause-entry.md) ✅ 🔌 | A column is qualified with a name that is not in the `FROM` clause. |  |
-| [noConstantAssignment](./rules/no-constant-assignment.md) ✅ 🔌 | A `CONSTANT` variable passed to an output parameter of a procedure. | [plpgsql_check/assign-constant](https://github.com/okbob/plpgsql_check) |
+| [noConstantAssignment](./rules/no-constant-assignment.md) ✅ 🔌 | A `CONSTANT` variable passed to an output parameter of a procedure, or opened as a cursor without a name. | [plpgsql_check/assign-constant](https://github.com/okbob/plpgsql_check) |
 | [operatorTypeMismatch](./rules/operator-type-mismatch.md) ✅ 🔌 | An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates. |  |
 | [plpgsqlReturnTypeMismatch](./rules/plpgsql-return-type-mismatch.md) ✅ 🔌 | A PL/pgSQL function returns a row that doesn't match its declared result. | [plpgsql_check/return-composite-mismatch](https://github.com/okbob/plpgsql_check), [plpgsql_check/return-query-structure](https://github.com/okbob/plpgsql_check), [plpgsql_check/return-next-type](https://github.com/okbob/plpgsql_check) |
 | [plpgsqlTypeMismatch](./rules/plpgsql-type-mismatch.md) ✅ 🔌 | A `FOREACH` loop of a PL/pgSQL function or `DO` block over a value that isn't an array, or with a loop variable that doesn't match its `SLICE`. | [plpgsql_check/foreach-not-array](https://github.com/okbob/plpgsql_check) |

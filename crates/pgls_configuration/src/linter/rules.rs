@@ -1189,7 +1189,7 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_composite_out_parameter:
         Option<RuleConfiguration<pgls_analyser::options::NoCompositeOutParameter>>,
-    #[doc = "A CONSTANT variable passed to an output parameter of a procedure."]
+    #[doc = "A CONSTANT variable passed to an output parameter of a procedure, or opened as a cursor without a name."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_constant_assignment:
         Option<RuleConfiguration<pgls_analyser::options::NoConstantAssignment>>,
@@ -1313,7 +1313,7 @@ pub struct Rules {
     #[doc = "Prefer JSONB over JSON types."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefer_jsonb: Option<RuleConfiguration<pgls_analyser::options::PreferJsonb>>,
-    #[doc = "A VOLATILE PL/pgSQL function that could be declared STABLE."]
+    #[doc = "A PL/pgSQL function that could be declared STABLE or IMMUTABLE."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefer_lower_volatility:
         Option<RuleConfiguration<pgls_analyser::options::PreferLowerVolatility>>,
