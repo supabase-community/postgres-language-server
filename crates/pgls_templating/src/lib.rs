@@ -410,6 +410,22 @@ mod tests {
         assert!(!preprocessed.shares_names_in(last));
     }
 
+    /// Directives take distinct arguments, unless they name the same one: `lower(%v), abs(%v)`
+    /// has two parameters, and `lower(%[1]v), abs(%[1]v)` one.
+    #[test]
+    fn the_same_argument_is_one_parameter() {
+        let text = |template, sql| Read::of(template, sql).unwrap().text;
+        let go = text(
+            Template::GoPrintf,
+            "select lower(%[1]v), abs(%[1]v), %[2]v;",
+        );
+        assert_eq!(go.matches("$a").count(), 2, "{go}");
+        assert_eq!(go.matches("$b").count(), 1, "{go}");
+        let rust = text(Template::RustFmt, "select lower({name}), abs({name}), {};");
+        assert_eq!(rust.matches("$a").count(), 2, "{rust}");
+        assert_eq!(rust.matches("$b").count(), 1, "{rust}");
+    }
+
     #[test]
     fn templates_read_only_their_own_syntax() {
         let text = "select %s, {name};";

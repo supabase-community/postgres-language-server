@@ -122,24 +122,9 @@ pub struct AnalyserParams {
     pub typecheck: bool,
 }
 
-/// What the analyser learned about a single statement.
-#[derive(Debug, Clone)]
-pub struct StatementAnalysis {
-    pub range: TextRange,
-    /// `true` when typechecking is enabled and everything the statement references comes
-    /// unchanged from the database, so checking it against the database is still correct.
-    pub database_only: bool,
-    /// `true` when a rule that reports an error of the database reported the statement, see
-    /// [`LinterRule::REPORTS_DATABASE_ERROR`].
-    pub reported_database_error: bool,
-    /// The explicit search path of the session at this statement.
-    pub search_path: Vec<String>,
-}
-
 #[derive(Debug, Default)]
 pub struct AnalysisResult {
     pub diagnostics: Vec<LinterDiagnostic>,
-    pub statements: Vec<StatementAnalysis>,
     /// Set when [`Analyser::analyse_until`] stopped before the end, so the result covers only
     /// the statements before that.
     pub stopped: bool,
@@ -159,21 +144,6 @@ pub struct RuleTiming {
     pub rule: &'static str,
     pub calls: u32,
     pub duration: Duration,
-}
-
-impl AnalysisResult {
-    /// What the analyser learned about the statement at `range`, if it analysed it. The
-    /// statements are in the order of the file, each top-level statement followed by the
-    /// statements of its SQL function body, so their starts increase and a binary search finds
-    /// it.
-    pub fn statement(&self, range: TextRange) -> Option<&StatementAnalysis> {
-        let index = self
-            .statements
-            .partition_point(|statement| statement.range.start() < range.start());
-        self.statements
-            .get(index)
-            .filter(|statement| statement.range == range)
-    }
 }
 
 pub struct AnalyserConfig<'a> {
@@ -341,7 +311,6 @@ impl<'a> Analyser<'a> {
             // `PERFORM plpgsql_check_pragma('disable:check')`, which no rule reports.
             let is_pragma = plpgsql
                 && matches!(root, pgls_query::NodeEnum::SelectStmt(select) if select.is_plpgsql_check_pragma(true));
-            let mut reported_database_error = false;
 
             let rule_params = LinterRegistryRuleParams {
                 root,
@@ -365,7 +334,6 @@ impl<'a> Analyser<'a> {
                     timing.calls = timing.calls.saturating_add(1);
                     timing.duration += started.elapsed();
                 }
-                reported_database_error |= rule.reports_database_error && !diagnostics.is_empty();
 
                 result
                     .diagnostics
@@ -389,18 +357,6 @@ impl<'a> Analyser<'a> {
                         diagnostic
                     }));
             }
-
-            let database_only = typecheck_statement
-                && statement
-                    .resolution(file_context)
-                    .is_some_and(|resolution| resolution.database_only);
-
-            result.statements.push(StatementAnalysis {
-                range: stmt.range,
-                database_only,
-                reported_database_error,
-                search_path: file_context.session().search_path().to_vec(),
-            });
         });
         result.stopped = walk.stopped;
 
@@ -653,36 +609,6 @@ mod tests {
         // Before the semicolon of the last statement. Without the placeholders converted, the
         // text wouldn't parse without the fix either, and the fix would be kept.
         assert!(!valid(source.len() - 1, "\ncommit"));
-    }
-
-    /// The workspace drops Postgres' error for the statements that `banDuplicateColumnAssignments`
-    /// reported, which has no position.
-    #[test]
-    fn statements_with_duplicate_assignments_are_marked() {
-        let rule_filter = RuleFilter::Rule("correctness", "banDuplicateColumnAssignments");
-        let options = LinterOptions::default();
-        let analyser = Analyser::new(crate::AnalyserConfig {
-            options: &options,
-            filter: AnalysisFilter {
-                enabled_rules: Some(slice::from_ref(&rule_filter)),
-                ..Default::default()
-            },
-        });
-        let marked = |sql: &str| {
-            let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
-            let range = TextRange::new(0.into(), u32::try_from(sql.len()).unwrap().into());
-            let result = analyser.analyse(crate::AnalyserParams {
-                stmts: vec![AnalysableStatement::new(ast, range)],
-                ..Default::default()
-            });
-            result.statements[0].reported_database_error
-        };
-        assert!(marked(
-            "merge into users u using imports i on u.id = i.id \
-             when matched then update set name = i.name, name = 'again'"
-        ));
-        assert!(marked("update users set name = 'a', name = 'b'"));
-        assert!(!marked("update users set name = 'a', id = 1"));
     }
 
     /// The pragmas of plpgsql_check in a PL/pgSQL body are calls of its function, which no rule
@@ -994,7 +920,6 @@ end $$;\n"
             ..Default::default()
         });
         let elapsed = started.elapsed();
-        assert_eq!(result.statements.len(), functions * 5);
         // Each function only reads, so it could be STABLE.
         let could_be_stable = |diagnostic: &&LinterDiagnostic| {
             diagnostic.get_category_name() == "lint/preferLowerVolatility"
@@ -1013,50 +938,5 @@ end $$;\n"
             .count();
         assert_eq!(in_bodies, 0, "{:?}", result.diagnostics.first());
         elapsed
-    }
-
-    /// Top-level statements and the statements of a SQL function body between them are found by
-    /// their range.
-    #[test]
-    fn finds_a_statement_by_its_range() {
-        let statement = |start: u32, end: u32| crate::StatementAnalysis {
-            range: TextRange::new(start.into(), end.into()),
-            database_only: false,
-            reported_database_error: false,
-            search_path: Vec::new(),
-        };
-        // `select 1;`, a SQL function with two statements in its body, `select 2;`.
-        let result = crate::AnalysisResult {
-            statements: vec![
-                statement(0, 9),
-                statement(10, 80),
-                statement(50, 58),
-                statement(60, 68),
-                statement(81, 90),
-            ],
-            ..Default::default()
-        };
-
-        for expected in &result.statements {
-            let found = result.statement(expected.range).map(|s| s.range);
-            assert_eq!(found, Some(expected.range));
-        }
-        // Not analysed, e.g. in a down section that isn't linted.
-        assert!(
-            result
-                .statement(TextRange::new(91.into(), 99.into()))
-                .is_none()
-        );
-        // The same start, but not the same statement.
-        assert!(
-            result
-                .statement(TextRange::new(10.into(), 20.into()))
-                .is_none()
-        );
-        assert!(
-            crate::AnalysisResult::default()
-                .statement(TextRange::new(0.into(), 9.into()))
-                .is_none()
-        );
     }
 }

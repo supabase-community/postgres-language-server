@@ -101,10 +101,6 @@ Runs Splinter rules against a live database connection to surface schema/securit
 
 SQL files that a host fills in before Postgres sees them: Go's `fmt.Sprintf` and Rust's `format!` templates, and goose's `ENVSUB`. The analysis reads `Preprocessed`, the text with each substitution replaced by a placeholder of the same length.
 
-##### `crates/pgls_typecheck`
-
-The fallback type check against the database (via `EXPLAIN`), for statements that only reference objects that exist unchanged in the database. The static checks are the `typecheck` rules, built on `pgls_catalog` and `pgls_resolve`.
-
 ##### `crates/pgls_suppressions`
 
 Handles `-- pgls-ignore` style rule suppression comments.

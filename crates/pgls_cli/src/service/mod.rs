@@ -508,8 +508,7 @@ mod tests {
     };
     use pgls_workspace::features::completions::GetCompletionsParams;
     use pgls_workspace::features::diagnostics::{
-        CheckDatabaseConnectionParams, DatabaseChecks, PullDatabaseDiagnosticsParams,
-        PullFileDiagnosticsParams,
+        CheckDatabaseConnectionParams, PullDatabaseDiagnosticsParams, PullFileDiagnosticsParams,
     };
     use pgls_workspace::features::format::PullFileFormattingParams;
     use pgls_workspace::features::goto_definition::GoToDefinitionParams;
@@ -667,7 +666,6 @@ mod tests {
                 max_diagnostics: 100,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Reuse,
             })
             .unwrap();
         let formatting = client

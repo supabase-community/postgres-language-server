@@ -1059,7 +1059,6 @@ impl Connection {
             .with_workspace(std::sync::Arc::new(WorkspaceServer::with_backoff(BACKOFF)))
             .with_debounce(DebounceDurations {
                 diagnostics: DEBOUNCE,
-                database_checks: DEBOUNCE,
                 configuration_reload: DEBOUNCE,
             });
         let mut configuration = PartialConfiguration::init();

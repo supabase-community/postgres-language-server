@@ -5,32 +5,13 @@ use std::ops::Range;
 
 use pgls_analyse::RuleFilter;
 use pgls_analyser::PlpgsqlCheckScope;
-use pgls_diagnostics::{Category, Diagnostic, Location, MessageAndDescription, Severity};
+use pgls_diagnostics::{Diagnostic, MessageAndDescription, Severity};
 use pgls_text_size::{TextRange, TextSize};
 
 use crate::{
     parser::SuppressionsParser,
     suppression::{RangeSuppression, RuleSpecifier, Suppression, SuppressionDiagnostic},
 };
-
-/// A diagnostic that a check may still report, e.g. a check against the database of a statement
-/// that changed since it last ran. A suppression it would match isn't reported as unused, since
-/// whether it is used isn't known yet.
-#[derive(Debug, Clone, Copy)]
-pub struct PendingDiagnostic {
-    pub span: TextRange,
-    pub category: &'static Category,
-}
-
-impl Diagnostic for PendingDiagnostic {
-    fn category(&self) -> Option<&'static Category> {
-        Some(self.category)
-    }
-
-    fn location(&self) -> Location<'_> {
-        Location::builder().span(&self.span).build()
-    }
-}
 
 /// The suppressions of a file.
 ///
@@ -140,12 +121,9 @@ impl Suppressions {
     ///
     /// One pass over the diagnostics marks the line suppressions that match each: O(D log L) for
     /// D diagnostics and L line suppressions, plus the suppressions within each diagnostic's lines.
-    ///
-    /// A suppression that one of `pending` would match isn't unused yet.
     pub fn get_unused_suppressions_as_errors<D: Diagnostic>(
         &self,
         diagnostics: &[D],
-        pending: &[PendingDiagnostic],
     ) -> Vec<SuppressionDiagnostic> {
         // Users may use many suppressions for a single diagnostic, like so:
         // ```
@@ -160,9 +138,6 @@ impl Suppressions {
 
         let mut used = vec![false; self.line_suppressions.len()];
         for diagnostic in diagnostics {
-            self.mark_line_suppressions_used(&mut used, diagnostic);
-        }
-        for diagnostic in pending {
             self.mark_line_suppressions_used(&mut used, diagnostic);
         }
 
@@ -390,7 +365,7 @@ mod tests {
         assert!(suppressions.is_suppressed(&diagnostic));
         assert!(
             suppressions
-                .get_unused_suppressions_as_errors(&[diagnostic], &[])
+                .get_unused_suppressions_as_errors(&[diagnostic])
                 .is_empty()
         );
     }
@@ -409,7 +384,7 @@ mod tests {
         assert!(suppressions.is_suppressed(&on_a_later_line));
         assert!(
             suppressions
-                .get_unused_suppressions_as_errors(&[on_a_later_line], &[])
+                .get_unused_suppressions_as_errors(&[on_a_later_line])
                 .is_empty()
         );
 
@@ -449,7 +424,7 @@ mod tests {
         for (i, diagnostic) in diagnostics.iter().enumerate() {
             assert_eq!(suppressions.is_suppressed(diagnostic), i % 2 == 0, "{i}");
         }
-        let unused = suppressions.get_unused_suppressions_as_errors(&diagnostics, &[]);
+        let unused = suppressions.get_unused_suppressions_as_errors(&diagnostics);
         assert_eq!(unused.len(), 50);
         assert!(
             unused
@@ -534,7 +509,7 @@ mod tests {
 
         let suppressions = super::Suppressions::from(doc);
 
-        let unused_diagnostics = suppressions.get_unused_suppressions_as_errors(&diagnostics, &[]);
+        let unused_diagnostics = suppressions.get_unused_suppressions_as_errors(&diagnostics);
 
         assert_eq!(unused_diagnostics.len(), 1);
 
@@ -570,7 +545,7 @@ mod tests {
         let diagnostics: Vec<TestDiagnostic> = vec![];
         assert!(
             suppressions
-                .get_unused_suppressions_as_errors(&diagnostics, &[])
+                .get_unused_suppressions_as_errors(&diagnostics)
                 .is_empty()
         );
         assert!(!suppressions.is_suppressed(&TestDiagnostic {

@@ -3,10 +3,6 @@ import type { Transport } from "./transport";
 export interface PullFileDiagnosticsParams {
   categories: RuleCategories;
   /**
-   * Whether to check the statements against the database. Defaults to [`DatabaseChecks::Run`].
-   */
-  database_checks?: DatabaseChecks;
-  /**
    * At most this many diagnostics are returned, the most severe first.
    */
   max_diagnostics: number;
@@ -16,10 +12,6 @@ export interface PullFileDiagnosticsParams {
   skip: RuleCode[];
 }
 export type RuleCategories = RuleCategory[];
-/**
- * Whether a diagnostics pull checks the statements against the database: EXPLAIN for the statements whose references all come unchanged from the database. The checks take a round trip per statement, seconds on long files, so the language server runs them when a file is opened or saved, and reuses their results while the user types.
- */
-export type DatabaseChecks = "run" | "reuse";
 export type RuleCode = string;
 /**
  * A path of a file of the workspace.

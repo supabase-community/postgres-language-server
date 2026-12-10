@@ -1,13 +1,11 @@
 //! Drives the real [`WorkspaceState`] through the orders in which the shell can step a workspace's
 //! events. The client's changes (opens, edits, closes, a settings change), requests, schema
 //! changes and time passing happen in any order, and so do the returns of what requests do
-//! without the lock: catalog loads (loaded, failed queries, failed connections) and database
-//! checks (results, failed connections). A request steps the core as `WorkspaceServer`, the
-//! shell, does, one choice each time it takes the lock: its snapshot, [`Event::Check`], the catalog
-//! ([`Event::Connect`] and its status, or waiting for another request's load), the load's return,
-//! and the check's return. What the shell's I/O returns is small fixed data, an empty catalog per
-//! load and a result per checked statement: the core never looks into either, so only when they
-//! arrive varies.
+//! without the lock: catalog loads (loaded, failed queries, failed connections). A request steps
+//! the core as `WorkspaceServer`, the shell, does, one choice each time it takes the lock: its
+//! snapshot, the catalog ([`Event::Connect`] and its status, or waiting for another request's
+//! load), and the load's return. What the shell's I/O returns is small fixed data, an empty
+//! catalog per load: the core never looks into it, so only when it arrives varies.
 //!
 //! [`World::explore`] tries every order within [`Bounds`], with a set of 64-bit fingerprints of
 //! the core, the requests and the shell's pools. Checked after every step:
@@ -20,7 +18,6 @@
 //!   catalog's queries, failed with the same settings and their backoff holds.
 //! - W3: the core's catalog was loaded by a load that started after the last schema change or
 //!   invalidation, and a request never reads one whose load started before the request did.
-//! - W4: a check's results are kept exactly if the document is still of the checked generation.
 //! - W5, whenever no request has anything left to do: no request waits, no load is stuck in
 //!   `Loading`, a connection that no settings use has neither state in the core nor pools, and
 //!   pools that are kept have a deadline. Catalogs load on a request's first use (#1535), so a
@@ -46,14 +43,11 @@ use pgls_configuration::database::PartialDatabaseConfiguration;
 use pgls_configuration::migrations::PartialMigrationsConfiguration;
 use pgls_fs::PgLSPath;
 use pgls_migrations::MigrationTool;
-use pgls_text_size::TextRange;
 use rustc_hash::{FxHashSet, FxHasher};
 
-use super::StatementId;
 use super::backoff::BackoffDurations;
 use super::catalogs::{CatalogError, CatalogStatus, LoadId};
 use super::connection_key::ConnectionKey;
-use super::document_cache::{DatabaseResults, StatementDatabaseResult};
 use super::state::{Effect, Event, FileSnapshot, WorkspaceState};
 use crate::diagnostics::DatabaseConnectionError;
 use crate::workspace::{ProjectKey, SnapshotScope, UpdateSettingsParams};
@@ -62,7 +56,7 @@ use crate::workspace::{ProjectKey, SnapshotScope, UpdateSettingsParams};
 const STATES_MAX: usize = 4_000_000;
 
 /// The text of each version of a document: an edit adds a statement, the next one removes the
-/// first, so that the results of a check move with the statement they belong to, or are dropped.
+/// first.
 const TEXTS: [&str; 3] = ["select 1;\n", "select 1;\nselect 2;\n", "select 2;\n"];
 
 /// What the client and the shell do at most: open each of `documents` documents `opens` times
@@ -170,9 +164,7 @@ impl Load {
 /// Where a request is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
-    /// It took its snapshot, and steps [`Event::Check`] next.
-    Started,
-    /// The core let it check its document: it reads the catalog next.
+    /// It took its snapshot: it reads the catalog next.
     Checking,
     /// It waits for the catalog that another request loads, and reads it again once that load
     /// returns.
@@ -182,14 +174,10 @@ enum Phase {
         load: LoadId,
         changes: u32,
     },
-    /// It checks its document, against the database if `database`.
-    Running {
-        database: bool,
-    },
     Done,
 }
 
-/// A pull of a document's diagnostics that runs the database checks.
+/// A pull of a document's diagnostics, which reads the catalog.
 #[derive(Clone)]
 struct Request {
     doc: usize,
@@ -207,18 +195,6 @@ struct Request {
     phase: Phase,
 }
 
-impl Request {
-    /// What the checks find: a diagnostic over each statement of the document it read.
-    fn results(&self) -> DatabaseResults {
-        let doc = self.snapshot.document(None).unwrap();
-        DatabaseResults::new(doc.top_level_statements().map(|(text, range)| {
-            let result =
-                StatementDatabaseResult::checked_with_diagnostic(TextRange::up_to(range.len()));
-            (StatementId::new(text), range, result)
-        }))
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 enum Choice {
     Open(usize),
@@ -232,14 +208,10 @@ enum Choice {
     Retry,
     /// Time passes to the core's next deadline, and a use of a database steps [`Event::Timer`].
     Timer,
-    /// The request steps [`Event::Check`].
-    Check(usize),
     /// The request reads the catalog.
     Catalog(usize),
     /// The request's catalog load returns.
     Loaded(usize, Load),
-    /// The request's check returns, its connection working or not.
-    Returned(usize, bool),
 }
 
 /// The core, what the requests do, the pools of the shell, and what the checks need to know.
@@ -346,7 +318,6 @@ impl World {
             (std::mem::discriminant(&request.tool), request.fingerprint).hash(&mut state);
             match request.phase {
                 Phase::Loading { load, changes } => (load_rank(load), changes).hash(&mut state),
-                Phase::Running { database } => database.hash(&mut state),
                 _ => {}
             }
             std::mem::discriminant(&request.phase).hash(&mut state);
@@ -365,18 +336,11 @@ impl World {
         let mut choices = Vec::new();
         for (r, request) in self.requests.iter().enumerate() {
             match request.phase {
-                Phase::Started => choices.push(Choice::Check(r)),
                 Phase::Checking => choices.push(Choice::Catalog(r)),
                 Phase::Loading { .. } => choices.extend(
                     [Load::Loaded, Load::QueryFailed, Load::ConnectionFailed]
                         .map(|load| Choice::Loaded(r, load)),
                 ),
-                Phase::Running { database } => {
-                    choices.push(Choice::Returned(r, true));
-                    if database {
-                        choices.push(Choice::Returned(r, false));
-                    }
-                }
                 Phase::Waiting | Phase::Done => {}
             }
         }
@@ -499,10 +463,8 @@ impl World {
                 self.now = self.now.max(self.state.next_deadline().unwrap());
                 assert!(self.step(self.now, Event::Timer).is_none());
             }
-            Choice::Check(r) => self.check_document(r),
             Choice::Catalog(r) => self.catalog(r),
             Choice::Loaded(r, load) => self.loaded(r, load),
-            Choice::Returned(r, ok) => self.returned(r, ok),
         }
     }
 
@@ -572,23 +534,8 @@ impl World {
             tool,
             fingerprint,
             snapshot,
-            phase: Phase::Started,
+            phase: Phase::Checking,
         });
-    }
-
-    /// The request `r` steps [`Event::Check`].
-    fn check_document(&mut self, r: usize) {
-        let request = &self.requests[r];
-        let now = request.now;
-        let check = Event::Check {
-            path: Self::path(request.doc),
-            generation: request.generation,
-        };
-        self.requests[r].phase = match self.step(now, check) {
-            Some(Effect::CheckDatabase { .. }) => Phase::Checking,
-            None => Phase::Done,
-            Some(effect) => panic!("unexpected {effect:?}"),
-        };
     }
 
     /// The request `r` reads the catalog: it steps [`Event::Connect`] at its time, after
@@ -596,7 +543,7 @@ impl World {
     fn catalog(&mut self, r: usize) {
         let (now, changes) = (self.requests[r].now, self.requests[r].changes);
         let Some(fingerprint) = self.requests[r].fingerprint else {
-            self.requests[r].phase = Phase::Running { database: false };
+            self.requests[r].phase = Phase::Done;
             return;
         };
         let key = self.key.clone();
@@ -642,9 +589,7 @@ impl World {
                 load,
                 changes: self.changes,
             },
-            (CatalogStatus::Unavailable(_) | CatalogStatus::Failed(_), None) => {
-                Phase::Running { database: false }
-            }
+            (CatalogStatus::Unavailable(_) | CatalogStatus::Failed(_), None) => Phase::Done,
             (CatalogStatus::Loaded(catalog), None) => {
                 let started = self
                     .catalogs
@@ -655,9 +600,7 @@ impl World {
                     started.is_some_and(|started| started >= changes),
                     "W3: a request read a catalog whose load started before the schema changes before it"
                 );
-                // The checks take the pools.
-                self.pools = true;
-                Phase::Running { database: true }
+                Phase::Done
             }
             (CatalogStatus::Loading, None) => Phase::Waiting,
             (status, load) => panic!("unexpected {status:?} with {load:?}"),
@@ -688,10 +631,8 @@ impl World {
                 request.phase = Phase::Checking;
             }
         }
-        // The request that loaded it checks with what it loaded, also if the core dropped it.
-        self.requests[r].phase = Phase::Running {
-            database: matches!(outcome, Load::Loaded),
-        };
+        // The request that loaded it uses what it loaded, also if the core dropped it.
+        self.requests[r].phase = Phase::Done;
     }
 
     /// Steps the result of an operation on the connection with the settings of `fingerprint`.
@@ -710,47 +651,6 @@ impl World {
             result,
         };
         assert!(self.step(self.now, event).is_none());
-    }
-
-    /// The check of the request `r` returns. The connection's result and the results are two
-    /// steps in the shell, but they change disjoint parts of the core (the connections, and the
-    /// document), so any step between them is equivalent to one before both.
-    fn returned(&mut self, r: usize, ok: bool) {
-        let Phase::Running { database } = self.requests[r].phase else {
-            unreachable!("only a running request's check returns");
-        };
-        if database {
-            let fingerprint = self.requests[r].fingerprint.unwrap();
-            let result = if ok {
-                Ok(())
-            } else {
-                Err(Load::connection_failure())
-            };
-            self.connection_result(fingerprint, result);
-        }
-        let request = &self.requests[r];
-        let results = if database && ok {
-            request.results()
-        } else {
-            DatabaseResults::default()
-        };
-        let (now, generation, path) = (request.now, request.generation, Self::path(request.doc));
-        // Held across the step, so that a change copies the document.
-        let before = self.state.document(&path);
-        let checked = Event::DatabaseChecked {
-            path: path.clone(),
-            generation,
-            results,
-        };
-        assert!(self.step(now, checked).is_none());
-        if let (Some(before), Some(after)) = (before, self.state.document(&path)) {
-            assert_eq!(
-                !Arc::ptr_eq(&before, &after),
-                before.generation() == generation,
-                "W4: results kept for another generation, or dropped for their own"
-            );
-        }
-        self.requests[r].phase = Phase::Done;
     }
 
     /// W1: the open document `doc` has the current settings.

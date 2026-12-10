@@ -45,7 +45,6 @@ pub(super) fn resolve_merge_stmt(r: &mut Resolver, n: &MergeStmt) -> Option<Quer
 
 fn resolve_merge(r: &mut Resolver, n: &MergeStmt) -> Option<QueryOutput> {
     let Some(relation) = &n.relation else {
-        r.depends_on_file();
         return None;
     };
     check_reachable_when_clauses(r, &n.merge_when_clauses);
@@ -59,10 +58,7 @@ fn resolve_merge(r: &mut Resolver, n: &MergeStmt) -> Option<QueryOutput> {
             let by_name = source_by_name(node, &source);
             (source, by_name)
         }
-        None => {
-            r.depends_on_file();
-            (Level::default(), Level::default())
-        }
+        None => (Level::default(), Level::default()),
     };
     if let Some(source) = n.source_relation.as_deref() {
         check_distinct_names(r, relation, source);
@@ -80,7 +76,7 @@ fn resolve_merge(r: &mut Resolver, n: &MergeStmt) -> Option<QueryOutput> {
             Some(NodeEnum::MergeWhenClause(clause)) => {
                 resolve_when_clause(r, clause, &target, &source, &source_by_name);
             }
-            _ => r.depends_on_file(),
+            _ => {}
         }
     }
 
@@ -222,7 +218,6 @@ fn resolve_when_clause(
         }
         MergeMatchKind::MergeWhenNotMatchedByTarget => source.clone(),
         MergeMatchKind::Undefined => {
-            r.depends_on_file();
             return;
         }
     };
@@ -234,7 +229,7 @@ fn resolve_when_clause(
             CmdType::CmdInsert => resolve_insert_action(r, n, target),
             CmdType::CmdUpdate => resolve_set_clause(r, target, &n.target_list),
             CmdType::CmdDelete | CmdType::CmdNothing => {}
-            _ => r.depends_on_file(),
+            _ => {}
         }
     });
 }

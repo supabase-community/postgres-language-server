@@ -32,7 +32,7 @@ use pgls_workspace::features::code_actions::{
     CodeAction, CodeActionsParams, FixFileMode, FixFileParams, FixFileResult,
 };
 use pgls_workspace::features::completions::GetCompletionsParams;
-use pgls_workspace::features::diagnostics::{DatabaseChecks, PullFileDiagnosticsParams};
+use pgls_workspace::features::diagnostics::PullFileDiagnosticsParams;
 use pgls_workspace::features::format::PullFileFormattingParams;
 use pgls_workspace::features::goto_definition::GoToDefinitionParams;
 use pgls_workspace::features::on_hover::OnHoverParams;
@@ -381,7 +381,6 @@ impl Workspace {
                 max_diagnostics: u32::MAX,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Run,
             })
             .map_err(|e| WasmError::ParseError(format!("Lint failed: {e}")))?;
 
