@@ -1,3 +1,4 @@
+use pgls_configuration::removed::RemovedFlag;
 use pgls_console::markup;
 use pgls_diagnostics::adapters::IoError;
 use pgls_diagnostics::{
@@ -244,6 +245,14 @@ impl CliDiagnostic {
         Self::ParseError(ParseDiagnostic {
             source: None,
             message: MessageAndDescription::from(message),
+        })
+    }
+
+    /// Returned when the command line uses a flag that was removed, see [`RemovedFlag`]
+    pub fn removed_flag(flag: &RemovedFlag) -> Self {
+        Self::ParseError(ParseDiagnostic {
+            source: None,
+            message: MessageAndDescription::from(flag.message()),
         })
     }
 

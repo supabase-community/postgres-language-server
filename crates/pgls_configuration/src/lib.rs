@@ -15,6 +15,7 @@ pub mod linter;
 pub mod migrations;
 pub mod pglinter;
 pub mod plpgsql_check;
+pub mod removed;
 pub mod rules;
 pub mod semantic_tokens;
 pub mod splinter;
@@ -214,7 +215,6 @@ impl PartialConfiguration {
             }),
             typecheck: Some(PartialTypecheckConfiguration {
                 enabled: Some(true),
-                ..Default::default()
             }),
             plpgsql_check: None,
             db: Some(PartialDatabaseConfiguration {
@@ -224,6 +224,7 @@ impl PartialConfiguration {
                 username: Some("postgres".to_string()),
                 password: Some("postgres".to_string()),
                 database: Some("postgres".to_string()),
+                search_path: None,
                 allow_statement_executions_against: Default::default(),
                 conn_timeout_secs: Some(10),
                 statement_timeout_secs: None,

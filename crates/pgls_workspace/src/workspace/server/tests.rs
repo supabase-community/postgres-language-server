@@ -2060,7 +2060,6 @@ async fn test_disable_typecheck(test_db: PgPool) {
         configuration: PartialConfiguration {
             typecheck: Some(PartialTypecheckConfiguration {
                 enabled: Some(false),
-                ..Default::default()
             }),
             ..Default::default()
         },
@@ -3048,10 +3047,10 @@ async fn test_search_path_configuration(test_db: PgPool) {
 
     // adding the glob
     glob_conf.merge_with(PartialConfiguration {
-        typecheck: Some(PartialTypecheckConfiguration {
-            enabled: Some(true),
+        db: Some(PartialDatabaseConfiguration {
             // Adding glob pattern to match the "private" schema
             search_path: Some(StringSet::from_iter(vec!["pr*".to_string()])),
+            ..Default::default()
         }),
         ..Default::default()
     }); // checking with the pattern should yield no diagnostics

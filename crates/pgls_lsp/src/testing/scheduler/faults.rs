@@ -162,7 +162,6 @@ impl Settings {
         });
         configuration.typecheck = Some(PartialTypecheckConfiguration {
             enabled: Some(self.checks),
-            ..Default::default()
         });
         configuration
     }

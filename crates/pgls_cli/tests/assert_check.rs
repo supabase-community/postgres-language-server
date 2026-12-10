@@ -350,7 +350,7 @@ fn check_fails_when_database_is_unreachable() {
             "127.0.0.1",
             "--port",
             "1",
-            "--conn_timeout_secs",
+            "--conn-timeout-secs",
             "1",
             UNKNOWN_COLUMN_PATH,
         ],
@@ -371,7 +371,7 @@ fn check_stdin_fails_when_database_is_unreachable() {
             "127.0.0.1",
             "--port",
             "1",
-            "--conn_timeout_secs",
+            "--conn-timeout-secs",
             "1",
             "--stdin-file-path",
             "virtual.sql",
@@ -481,7 +481,7 @@ fn check_without_database_succeeds_with_disable_db() {
             "127.0.0.1",
             "--port",
             "1",
-            "--conn_timeout_secs",
+            "--conn-timeout-secs",
             "1",
             "--disable-db",
             UNKNOWN_COLUMN_PATH,
@@ -1143,7 +1143,7 @@ fn the_environment_does_not_replace_the_database_of_a_nested_configuration() {
     }
 }
 
-/// `--search_path` replaces the `typecheck.searchPath` of the configuration file instead of being
+/// `--search-path` replaces the `db.searchPath` of the configuration file instead of being
 /// appended to it, like the client overrides of the language server.
 #[cfg(target_os = "linux")]
 #[pgls_test_utils::db_test]
@@ -1160,7 +1160,7 @@ async fn the_search_path_argument_replaces_the_search_path_of_the_configuration_
     let root = write_tree(&[
         (
             "postgres-language-server.jsonc",
-            r#"{ "typecheck": { "searchPath": ["public"] } }"#,
+            r#"{ "db": { "searchPath": ["public"] } }"#,
         ),
         ("a.sql", "select b from items;\n"),
     ]);
@@ -1185,7 +1185,7 @@ async fn the_search_path_argument_replaces_the_search_path_of_the_configuration_
 
     let (_, output) = check_in(
         root.path(),
-        &[&connection[..], &["--search_path", "other", "a.sql"]].concat(),
+        &[&connection[..], &["--search-path", "other", "a.sql"]].concat(),
         &[],
     );
     assert!(!output.contains("database/connection"), "{output}");
@@ -1796,6 +1796,24 @@ fn deprecated_section_markers_still_select_the_migration_tool() {
             .contains("`migrations.sectionMarkers` is deprecated. Use `migrations.tool` instead."),
         "{output}"
     );
+}
+
+/// The snake_case flags that 1.0 renamed fail the run, with an error that names the new flag.
+#[test]
+fn renamed_snake_case_flags_fail_with_their_replacement() {
+    for (args, message) in [
+        (
+            ["--search_path", "app"],
+            "`--search_path` was removed in 1.0. Use `--search-path` instead.",
+        ),
+        (
+            ["--conn_timeout_secs", "1"],
+            "`--conn_timeout_secs` was removed in 1.0. Use `--conn-timeout-secs` instead.",
+        ),
+    ] {
+        let (_, output) = check_file("renamed-flags", "", &args, "select 1;\n");
+        assert!(output.contains(message), "{output}");
+    }
 }
 
 #[test]

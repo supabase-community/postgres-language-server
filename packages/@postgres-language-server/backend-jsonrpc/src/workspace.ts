@@ -846,6 +846,10 @@ export interface PartialDatabaseConfiguration {
    */
   port?: number;
   /**
+   * The schemas that unqualified names are looked up in, like the `search_path` of Postgres. Schema names or glob patterns like `["public", "app_*"]`. Default: `["public"]`.
+   */
+  searchPath?: StringSet;
+  /**
    * How long a statement executed from the editor may run, in seconds, before Postgres cancels it. `0` keeps the `statement_timeout` of the database. Default: `60`.
    */
   statementTimeoutSecs?: number;
@@ -1120,10 +1124,6 @@ export interface PartialTypecheckConfiguration {
    * if `false`, it disables the feature and the typechecker won't be executed. `true` by default
    */
   enabled?: boolean;
-  /**
-   * Default search path schemas for type checking. Can be a list of schema names or glob patterns like ["public", "app_*"]. If not specified, defaults to ["public"].
-   */
-  searchPath?: StringSet;
 }
 /**
  * Set of properties to integrate with a VCS software.

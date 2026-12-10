@@ -1200,7 +1200,6 @@ async fn cancelled_requests_answer_request_cancelled(test_db: PgPool) -> Result<
         }),
         typecheck: Some(PartialTypecheckConfiguration {
             enabled: Some(false),
-            ..Default::default()
         }),
         ..Default::default()
     });
