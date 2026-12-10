@@ -1,6 +1,7 @@
 use std::{collections::HashSet, ops::Range, sync::Arc};
 
 use pgls_catalog::{Catalog, CatalogBase, Session, TransactionMode};
+use pgls_query_ext::plpgsql_source::PlpgsqlSource;
 use pgls_text_size::{TextRange, TextSize};
 
 use crate::{
@@ -515,7 +516,8 @@ impl CatalogFunctions {
                     !self.names.is_empty(),
                 )
                 .unwrap_or_else(|error| {
-                    !check_function_bodies || error.is_false_positive_without_catalog()
+                    !check_function_bodies
+                        || PlpgsqlSource::new(sql).is_false_positive_without_catalog(&error)
                 })
             });
         if may_change_catalog {

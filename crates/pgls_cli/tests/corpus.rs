@@ -32,7 +32,7 @@
 
 use pgls_line_index::LineIndex;
 use pgls_pretty_print::FormatConfig;
-use pgls_query::PlpgsqlOutcome;
+use pgls_query_ext::plpgsql_oracle::PlpgsqlOutcome;
 use pgls_text_size::TextSize;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};

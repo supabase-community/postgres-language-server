@@ -4,20 +4,18 @@ use std::sync::LazyLock;
 use prost::Message;
 use regex::Regex;
 
-use crate::NodeEnum;
 use crate::bindings::*;
 use crate::error::*;
 use crate::protobuf::{self, PLpgSqlFunction};
-use crate::unknown_types::UnknownTypes;
 
 /// Parses the PL/pgSQL functions of the `CREATE FUNCTION`, `CREATE PROCEDURE` and `DO` statements
 /// in `stmt`, one per statement, and returns libpg_query's parse trees of them. Their SQL
 /// statements and expressions are kept as text, see [`protobuf::PLpgSqlExpr`].
 ///
-/// libpg_query has no catalog. A function with a parameter, result or variable of a type it can't
-/// compile without one, like `auth.users` or an array of an enum, is compiled again with
-/// variables of unknown type instead, which have the type as written and no OID, like those of
-/// `%TYPE`.
+/// libpg_query has no catalog, so it fails on some functions that Postgres accepts, see
+/// [`Error::needs_catalog`] and [`Error::record_variable`]. `pgls_query_ext`'s `PlpgsqlSource`
+/// compiles such functions again with variables of unknown type, and tells which of its errors
+/// are false.
 ///
 /// # Example
 ///
@@ -37,12 +35,27 @@ use crate::unknown_types::UnknownTypes;
 /// assert_eq!(result.unwrap().functions().len(), 1);
 /// ```
 pub fn parse_plpgsql(stmt: &str) -> Result<PlpgsqlParseResult> {
-    match PlpgsqlParseResult::compile(stmt) {
-        Err(error) if error.is_false_positive_without_catalog() => {
-            PlpgsqlParseResult::compile_with_unknown_types(stmt).ok_or(error)
-        }
-        result => result,
-    }
+    let input = CString::new(stmt)?;
+    let result = unsafe { pg_query_parse_plpgsql_protobuf(input.as_ptr()) };
+    let parse_result = if !result.error.is_null() {
+        let message = unsafe { CStr::from_ptr((*result.error).message) }
+            .to_string_lossy()
+            .to_string();
+        let context = unsafe { (*result.error).context };
+        let lineno = (!context.is_null())
+            .then(|| Error::plpgsql_lineno(&unsafe { CStr::from_ptr(context) }.to_string_lossy()))
+            .flatten();
+        Err(Error::Plpgsql { message, lineno })
+    } else {
+        let data = unsafe {
+            std::slice::from_raw_parts(result.parse_tree.data as *const u8, result.parse_tree.len)
+        };
+        protobuf::PLpgSqlParseResult::decode(data)
+            .map_err(Error::from)
+            .map(PlpgsqlParseResult::new)
+    };
+    unsafe { pg_query_free_plpgsql_protobuf_parse_result(result) };
+    parse_result
 }
 
 /// The result of parsing PL/pgSQL functions, see [`parse_plpgsql`].
@@ -64,70 +77,6 @@ impl PlpgsqlParseResult {
         Self { functions }
     }
 
-    /// Compiles the PL/pgSQL functions of `stmt` with libpg_query.
-    fn compile(stmt: &str) -> Result<Self> {
-        let input = CString::new(stmt)?;
-        let result = unsafe { pg_query_parse_plpgsql_protobuf(input.as_ptr()) };
-        let parse_result = if !result.error.is_null() {
-            let message = unsafe { CStr::from_ptr((*result.error).message) }
-                .to_string_lossy()
-                .to_string();
-            let context = unsafe { (*result.error).context };
-            let lineno = (!context.is_null())
-                .then(|| {
-                    Error::plpgsql_lineno(&unsafe { CStr::from_ptr(context) }.to_string_lossy())
-                })
-                .flatten();
-            Err(Error::Plpgsql { message, lineno })
-        } else {
-            let data = unsafe {
-                std::slice::from_raw_parts(
-                    result.parse_tree.data as *const u8,
-                    result.parse_tree.len,
-                )
-            };
-            protobuf::PLpgSqlParseResult::decode(data)
-                .map_err(Error::from)
-                .map(PlpgsqlParseResult::new)
-        };
-        unsafe { pg_query_free_plpgsql_protobuf_parse_result(result) };
-        parse_result
-    }
-
-    /// Compiles the PL/pgSQL functions of `stmt` with the types that libpg_query can't compile
-    /// replaced ([`UnknownTypes::replace`]), and gives their variables the types as written
-    /// ([`UnknownTypes::restore`]). `None` if there is no such type, or libpg_query still fails,
-    /// so that the error of the statement as written stands.
-    ///
-    /// Cost: a parse of `stmt`, a scan of each body and a parse of each type in it, a deparse of
-    /// the `CREATE FUNCTION` and `DO` statements and their compilation.
-    fn compile_with_unknown_types(stmt: &str) -> Option<Self> {
-        let mut parsed = crate::parse(stmt).ok()?;
-        // libpg_query compiles these, one function each, in order.
-        parsed.protobuf.stmts.retain(|raw| {
-            matches!(
-                raw.stmt.as_ref().and_then(|stmt| stmt.node.as_ref()),
-                Some(NodeEnum::CreateFunctionStmt(_) | NodeEnum::DoStmt(_))
-            )
-        });
-        let replaced: Vec<UnknownTypes> = parsed
-            .stmts_mut()
-            .into_iter()
-            .map(UnknownTypes::replace)
-            .collect();
-        if replaced.iter().all(UnknownTypes::is_empty) {
-            return None;
-        }
-        let mut result = Self::compile(&parsed.deparse().ok()?).ok()?;
-        let functions = &mut result.functions;
-        (functions.len() == replaced.len()
-            && functions
-                .iter_mut()
-                .zip(&replaced)
-                .all(|(function, replaced)| replaced.restore(function)))
-        .then_some(result)
-    }
-
     /// The parsed function, if there is exactly one.
     pub fn function(&self) -> Option<&PLpgSqlFunction> {
         match self.functions.as_slice() {
@@ -139,6 +88,10 @@ impl PlpgsqlParseResult {
     /// The parsed functions, one per `CREATE FUNCTION`, `CREATE PROCEDURE` and `DO` statement.
     pub fn functions(&self) -> &[PLpgSqlFunction] {
         &self.functions
+    }
+
+    pub fn functions_mut(&mut self) -> &mut [PLpgSqlFunction] {
+        &mut self.functions
     }
 
     pub fn into_functions(self) -> Vec<PLpgSqlFunction> {
@@ -176,6 +129,16 @@ const NO_CATALOG_ERRORS: &[&str] = &[
 static COMPOSITE_TYPE_ERROR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"\\?"([^"\\]+\.[^"\\]+)\\?" is not a known variable"#).unwrap());
 
+/// See [`RecordVariableError::IntoList`].
+const RECORD_IN_INTO_LIST_ERROR: &str = "record variable cannot be part of multiple-item INTO list";
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "the pattern is a constant, which `recognises_record_variables_in_a_multiple_item_into_list` compiles"
+)]
+static NOT_SCALAR_ERROR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\\?"([^"\\]+)\\?" is not a scalar variable"#).unwrap());
+
 impl Error {
     /// The line of the body in the context of an error of [`parse_plpgsql`], `compilation of
     /// PL/pgSQL function "f" near line 3` ([`plpgsql_compile_error_callback`]), counted like
@@ -209,8 +172,9 @@ impl Error {
 
     /// Whether [`parse_plpgsql`] reports this error on a function that may be valid, because
     /// libpg_query compiles it without a catalog: it doesn't know the fields of a composite type
-    /// or any type outside `pg_catalog`.
-    pub fn is_false_positive_without_catalog(&self) -> bool {
+    /// or any type outside `pg_catalog`. See [`Self::record_variable`] for errors about
+    /// variables it reads as `record`.
+    pub fn needs_catalog(&self) -> bool {
         match self {
             Error::Plpgsql { message, .. } => {
                 COMPOSITE_TYPE_ERROR_RE.is_match(message)
@@ -221,6 +185,34 @@ impl Error {
             _ => false,
         }
     }
+
+    /// The error of [`parse_plpgsql`] about a variable that PL/pgSQL reads as a record, which
+    /// libpg_query also raises for a variable of an unknown type, like an enum, because it reads
+    /// the type as `record`. Postgres raises it only for a variable it reads as a record.
+    pub fn record_variable(&self) -> Option<RecordVariableError<'_>> {
+        let Error::Plpgsql { message, .. } = self else {
+            return None;
+        };
+        if message.contains(RECORD_IN_INTO_LIST_ERROR) {
+            return Some(RecordVariableError::IntoList);
+        }
+        let name = NOT_SCALAR_ERROR_RE.captures(message)?.get(1)?;
+        Some(RecordVariableError::NotScalar(name.as_str()))
+    }
+}
+
+/// An error of [`parse_plpgsql`] about a record variable, see [`Error::record_variable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordVariableError<'a> {
+    /// `record variable cannot be part of multiple-item INTO list`, about the first variable of
+    /// an `INTO` list of more than one.
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3614-L3627
+    IntoList,
+    /// `"m" is not a scalar variable`, about the variable `m`, a later variable of an `INTO`
+    /// list or the target of `GET DIAGNOSTICS`.
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3678-L3687
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L1160-L1174
+    NotScalar(&'a str),
 }
 
 #[cfg(test)]
@@ -642,31 +634,33 @@ mod tests {
 
     #[test]
     fn recognises_composite_type_errors() {
-        assert!(
-            Error::Plpgsql {
-                message: r#""v_row.id" is not a known variable"#.to_string(),
-                lineno: None,
-            }
-            .is_false_positive_without_catalog()
-        );
-        assert!(
-            !Error::Plpgsql {
-                message: r#""v_id" is not a known variable"#.to_string(),
-                lineno: None,
-            }
-            .is_false_positive_without_catalog()
-        );
+        let error = |message: &str| Error::Plpgsql {
+            message: message.to_owned(),
+            lineno: None,
+        };
+        assert!(error(r#""v_row.id" is not a known variable"#).needs_catalog());
+        assert!(!error(r#""v_id" is not a known variable"#).needs_catalog());
     }
 
     #[test]
-    fn recognises_errors_on_functions_valid_without_a_catalog() {
-        for input in [
-            // A field of a variable of unknown type.
-            "create function f() returns void language plpgsql as $$ declare u auth.users; begin u.id := 1; end $$",
-            "create function f(u auth.users) returns void language plpgsql as $$ begin u.id := 1; end $$",
+    fn recognises_record_variables_in_a_multiple_item_into_list() {
+        for (input, expected) in [
+            (
+                "create function f() returns void language plpgsql as $$ declare r record; x int; begin select 1, 2 into r, x; end $$",
+                RecordVariableError::IntoList,
+            ),
+            (
+                "create function f() returns void language plpgsql as $$ declare r record; x int; begin select 1, 2 into x, r; end $$",
+                RecordVariableError::NotScalar("r"),
+            ),
+            (
+                "create function f() returns void language plpgsql as $$ declare r record; begin get diagnostics r = row_count; end $$",
+                RecordVariableError::NotScalar("r"),
+            ),
         ] {
             let err = parse_plpgsql(input).expect_err(input);
-            assert!(err.is_false_positive_without_catalog(), "{input}: {err}");
+            assert_eq!(err.record_variable(), Some(expected), "{input}: {err}");
+            assert!(!err.needs_catalog(), "{input}: {err}");
         }
     }
 

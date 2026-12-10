@@ -4,7 +4,8 @@ expression: report.to_string(&version.tag)
 ---
 REL_16_15: 538 PL/pgSQL functions and DO blocks
   accepted, parsed: 479
-  rejected, failed: 15
+  rejected, failed: 14
+  rejected, failed without a catalog: 1
   rejected, parsed: 44
 
 event_trigger.sql:
@@ -24,4 +25,4 @@ plpgsql.sql:
   2161:1 rejected 42804, failed: Invalid statement: RETURN cannot have a parameter in function returning void
   3025:1 rejected 42601, failed: Invalid statement: cursor FOR loop must use a bound cursor variable
   3808:1 rejected 42804, failed: Invalid statement: RETURN cannot have a parameter in function returning void
-  4752:1 rejected 42601, failed: Invalid statement: "x" is not a scalar variable
+  4752:1 rejected 42601, failed without a catalog: Invalid statement: "x" is not a scalar variable

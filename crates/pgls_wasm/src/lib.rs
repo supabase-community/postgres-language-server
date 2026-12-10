@@ -627,10 +627,10 @@ impl Workspace {
         let result = self
             .inner
             .go_to_definition(GoToDefinitionParams {
-                generation: None,
                 project_key: self.project_key,
                 path: PgLSPath::new(PathBuf::from(path)),
                 position: TextSize::from(offset),
+                generation: None,
             })
             .map_err(|e| WasmError::ParseError(format!("Go to definition failed: {e}")))?;
         Ok(result.into_iter().collect())
@@ -658,11 +658,11 @@ impl Workspace {
         let result = self
             .inner
             .find_references(FindReferencesParams {
-                generation: None,
                 project_key: self.project_key,
                 path: PgLSPath::new(PathBuf::from(path)),
                 position: TextSize::from(offset),
                 include_declaration,
+                generation: None,
             })
             .map_err(|e| WasmError::ParseError(format!("Find references failed: {e}")))?;
         Ok(result.into_iter().collect())

@@ -19,6 +19,7 @@ use std::fmt::Write;
 
 use pgls_postgres_regress::{File, Statement, Verdict};
 use pgls_query_ext::plpgsql_body::PlpgsqlBody;
+use pgls_query_ext::plpgsql_source::PlpgsqlSource;
 use pgls_statement_splitter::plpgsql::PlpgsqlSplit;
 
 /// How many characters of a query the report shows.
@@ -53,10 +54,11 @@ impl Report {
         };
         let (line, _) = file.line_col(statement);
         let at = format!("{}:{line}", file.name);
-        let parsed = match pgls_query::parse_plpgsql(sql) {
+        let source = PlpgsqlSource::new(sql);
+        let parsed = match source.parse() {
             Ok(parsed) => parsed,
             Err(error) => {
-                if error.is_false_positive_without_catalog() {
+                if source.is_false_positive_without_catalog(&error) {
                     self.without_catalog.push(format!("{at}: {error}"));
                 }
                 return;
@@ -167,7 +169,7 @@ impl SplitReport {
         let Some(body) = PlpgsqlBody::of(&root, sql) else {
             return;
         };
-        let Ok(parsed) = pgls_query::parse_plpgsql(sql) else {
+        let Ok(parsed) = PlpgsqlSource::new(sql).parse() else {
             return;
         };
         let Some(function) = parsed.function() else {

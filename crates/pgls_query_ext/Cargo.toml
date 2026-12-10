@@ -20,8 +20,9 @@ pgls_text_size.workspace          = true
 tracing.workspace                 = true
 
 [features]
-# `PlpgsqlBody::misplaced`, the oracle of the locations of PL/pgSQL expressions.
-testing = []
+# `PlpgsqlBody::misplaced`, the oracle of the locations of PL/pgSQL expressions, and
+# `PlpgsqlOutcome`, the oracle of how PL/pgSQL functions are read.
+testing = ["pgls_query/testing"]
 
 [dev-dependencies]
 insta.workspace                 = true

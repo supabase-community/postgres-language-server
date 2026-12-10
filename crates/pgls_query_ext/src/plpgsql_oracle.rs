@@ -1,19 +1,21 @@
-//! The oracle of [`parse_plpgsql`] over real-world SQL, for Postgres' regression suites
+//! The oracle of [`PlpgsqlSource::parse`] over real-world SQL, for Postgres' regression suites
 //! (`pgls_postgres_regress`) and the corpus check of `pgls_cli`.
 
 use std::fmt;
 
-use crate::{Error, NodeEnum, parse, parse_plpgsql};
+use pgls_query::{Error, NodeEnum, parse};
 
-/// How [`parse_plpgsql`] reads a PL/pgSQL function or `DO` block.
+use crate::plpgsql_source::PlpgsqlSource;
+
+/// How [`PlpgsqlSource::parse`] reads a PL/pgSQL function or `DO` block, like the workspace.
 #[derive(Debug)]
 pub enum PlpgsqlOutcome {
     /// It parses, and the tree fits the body, see [`PLpgSqlFunction::tree_problem`].
     ///
-    /// [`PLpgSqlFunction::tree_problem`]: crate::protobuf::PLpgSqlFunction::tree_problem
+    /// [`PLpgSqlFunction::tree_problem`]: pgls_query::protobuf::PLpgSqlFunction::tree_problem
     Parsed,
     /// It fails with an error that the workspace doesn't report, because the function may be
-    /// valid, see [`Error::is_false_positive_without_catalog`].
+    /// valid, see [`PlpgsqlSource::is_false_positive_without_catalog`].
     FailedWithoutCatalog(Error),
     /// It fails with an error that the workspace reports as a syntax error of the body.
     Failed(Error),
@@ -35,7 +37,7 @@ impl fmt::Display for PlpgsqlOutcome {
 }
 
 impl PlpgsqlOutcome {
-    /// How [`parse_plpgsql`] reads `statement`, if it is one `CREATE FUNCTION` or
+    /// How [`PlpgsqlSource::parse`] reads `statement`, if it is one `CREATE FUNCTION` or
     /// `CREATE PROCEDURE` in `LANGUAGE plpgsql` with a string body, or one `DO` block in
     /// PL/pgSQL. `None` for any other statement, and for one that doesn't parse as SQL. Like
     /// libpg_query and Postgres, the language name is compared case-sensitively, after the grammar
@@ -53,9 +55,10 @@ impl PlpgsqlOutcome {
             return None;
         }
         let body = root.string_body()?;
-        let result = match parse_plpgsql(statement) {
+        let source = PlpgsqlSource::new(statement);
+        let result = match source.parse() {
             Ok(result) => result,
-            Err(error) if error.is_false_positive_without_catalog() => {
+            Err(error) if source.is_false_positive_without_catalog(&error) => {
                 return Some(PlpgsqlOutcome::FailedWithoutCatalog(error));
             }
             Err(error) => return Some(PlpgsqlOutcome::Failed(error)),
@@ -101,7 +104,7 @@ mod tests {
                 "do language plpgsql $$ begin retur 1; end $$",
                 r#"failed: Invalid statement: syntax error at or near "retur""#,
             ),
-            // libpg_query compiles a type it doesn't know after replacing it, see `parse_plpgsql`.
+            // libpg_query compiles a type it doesn't know after replacing it, see `PlpgsqlSource::parse`.
             (
                 "create procedure p(x my_type[]) language plpgsql as $$ begin end $$",
                 "parsed",

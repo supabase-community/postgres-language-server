@@ -1,7 +1,42 @@
 use crate::protobuf::{Node, TypeName};
-use crate::{NodeEnum, QualifiedName};
+use crate::{NameParts, NodeEnum, QualifiedName};
 
 impl TypeName {
+    /// The type that `text` names, read like the type of a cast, as PL/pgSQL's
+    /// [`parse_datatype`] reads the type of a declaration. `None` if it isn't one, like
+    /// `users%rowtype`.
+    ///
+    /// Cost: a parse of `select null::{text}`.
+    ///
+    /// [`parse_datatype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3844
+    pub fn parse(text: &str) -> Option<TypeName> {
+        let NodeEnum::SelectStmt(select) = crate::parse(&format!("select null::{text}"))
+            .ok()?
+            .into_root()?
+        else {
+            return None;
+        };
+        let [target] = select.target_list.as_slice() else {
+            return None;
+        };
+        let Some(NodeEnum::ResTarget(target)) = target.node.as_ref() else {
+            return None;
+        };
+        match target.val.as_deref()?.node.as_ref()? {
+            NodeEnum::TypeCast(cast) => cast.type_name.clone(),
+            _ => None,
+        }
+    }
+
+    /// Whether this is `record` or `pg_catalog.record`, not an array of it.
+    pub fn is_record(&self) -> bool {
+        !self.pct_type
+            && self.array_bounds.is_empty()
+            && NameParts::of(&self.names).is_some_and(|parts| {
+                matches!(parts.as_slice(), ["record"] | ["pg_catalog", "record"])
+            })
+    }
+
     /// The names of the types that libpg_query knows without a catalog, those of `pg_catalog`,
     /// sorted. `build.rs` reads them from [`pg_query_pg_type.c`].
     ///
@@ -39,6 +74,22 @@ impl TypeName {
         }
     }
 
+    /// The type that `text` names as written ([`Self::to_name_string`]), if libpg_query can't
+    /// compile it ([`Self::needs_catalog`]). Text without a `.`, `"`, `[` or `array` names an
+    /// unqualified type that isn't an array, which libpg_query compiles, so it isn't parsed.
+    ///
+    /// Cost: a parse of `text` as a type ([`Self::parse`]), unless it is such a text.
+    pub fn needs_catalog_as_written(text: &str) -> Option<String> {
+        let may_need_catalog =
+            text.contains(['.', '"', '[']) || text.to_ascii_lowercase().contains("array");
+        if !may_need_catalog {
+            return None;
+        }
+        Self::parse(text)
+            .filter(Self::needs_catalog)?
+            .to_name_string()
+    }
+
     /// Replaces the type with `text` if libpg_query can't compile it ([`Self::needs_catalog`])
     /// and returns it as written, like [`TypeNameToString`]. `SETOF` stays.
     ///
@@ -65,22 +116,10 @@ impl TypeName {
 
 #[cfg(test)]
 mod tests {
-    use crate::NodeEnum;
     use crate::protobuf::TypeName;
 
-    /// The type of the cast `null::{type_name}`.
     fn type_name(type_name: &str) -> TypeName {
-        let sql = format!("select null::{type_name}");
-        let NodeEnum::SelectStmt(select) = crate::parse(&sql).unwrap().into_root().unwrap() else {
-            panic!("{sql}");
-        };
-        let Some(NodeEnum::ResTarget(target)) = select.target_list[0].node.as_ref() else {
-            panic!("{select:?}");
-        };
-        let Some(NodeEnum::TypeCast(cast)) = target.val.as_ref().unwrap().node.as_ref() else {
-            panic!("{target:?}");
-        };
-        cast.type_name.clone().unwrap()
+        TypeName::parse(type_name).unwrap()
     }
 
     #[test]
@@ -112,6 +151,26 @@ mod tests {
                 needs_catalog,
                 "{written}"
             );
+            assert_eq!(
+                TypeName::needs_catalog_as_written(written).is_some(),
+                needs_catalog,
+                "{written}"
+            );
         }
+    }
+
+    #[test]
+    fn knows_records() {
+        for (written, is_record) in [
+            ("record", true),
+            ("pg_catalog.record", true),
+            ("\"record\"", true),
+            ("record[]", false),
+            ("public.record", false),
+            ("mood", false),
+        ] {
+            assert_eq!(type_name(written).is_record(), is_record, "{written}");
+        }
+        assert_eq!(TypeName::parse("users%rowtype"), None);
     }
 }
