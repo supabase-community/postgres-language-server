@@ -1910,7 +1910,7 @@
           ]
         },
         "noReservedKeywordNames": {
-          "description": "A parameter, variable or label of a PL/pgSQL function or DO block whose name is a reserved keyword of SQL.",
+          "description": "A parameter, variable, alias or label of a PL/pgSQL function or DO block whose name is a reserved keyword of SQL.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
