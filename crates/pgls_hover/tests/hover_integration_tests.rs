@@ -64,6 +64,7 @@ async fn test_hover_at_cursor_on(
                 catalog: &catalog,
                 search_path: &snapshot.expand_search_path(&["public".to_owned()]),
                 function: None,
+                transition_tables: None,
                 sql: Some(&sql),
                 collect_references: true,
                 collect_lookups: false,

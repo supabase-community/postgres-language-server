@@ -74,13 +74,19 @@ impl Expression {
         }
     }
 
-    fn resolve(&self, catalog: &Catalog, search_path: &[String]) -> Option<Resolution> {
+    fn resolve(
+        &self,
+        catalog: &Catalog,
+        search_path: &[String],
+        transition_tables: Option<&[String]>,
+    ) -> Option<Resolution> {
         let stmt = pgls_query::parse(&self.sql).ok()?.into_root()?;
         Some(resolve(ResolveParams {
             stmt: &stmt,
             catalog,
             search_path,
             function: Some(&self.function),
+            transition_tables,
             sql: Some(&self.sql),
             collect_references: true,
             collect_lookups: false,
@@ -122,6 +128,8 @@ struct Body<'a> {
     sql: &'a str,
     /// The test database, `None` for a catalog without a database.
     database: Option<Arc<CatalogBase>>,
+    /// The names of the transition tables of the function's triggers, `None` if unknown.
+    transition_tables: Option<&'a [String]>,
 }
 
 impl<'a> Body<'a> {
@@ -134,7 +142,13 @@ impl<'a> Body<'a> {
             setup,
             sql,
             database: Some(database()),
+            transition_tables: None,
         }
+    }
+
+    fn with_transition_tables(mut self, names: &'a [String]) -> Self {
+        self.transition_tables = Some(names);
+        self
     }
 
     /// The function in a database whose `plpgsql.variable_conflict` setting the snapshot read
@@ -169,7 +183,7 @@ impl<'a> Body<'a> {
             .into_iter()
             .map(|expr| {
                 let resolution = expr
-                    .resolve(&catalog, &search_path)
+                    .resolve(&catalog, &search_path, self.transition_tables)
                     .unwrap_or_else(|| panic!("parse {}", expr.sql));
                 (expr, resolution)
             })
@@ -405,6 +419,45 @@ fn transition_tables_hide_relations() {
             }
         ]
     );
+}
+
+#[test]
+fn known_transition_tables_hide_only_their_names() {
+    let sql = "create function tg() returns trigger language plpgsql as $$
+        begin
+          perform users.email from users;
+          perform email from posts;
+          perform count(*) from new_table;
+          return null;
+        end $$";
+    let names = ["users".to_owned()];
+    let body = Body::new(sql).with_transition_tables(&names);
+    assert_eq!(
+        body.findings(),
+        [
+            FindingKind::UnknownColumn {
+                relation: None,
+                column: "email".into()
+            },
+            FindingKind::UnknownRelation {
+                schema: None,
+                name: "new_table".into()
+            }
+        ]
+    );
+    // The transition table `users` is not the table: hover and go-to-definition find nothing.
+    let relations: Vec<_> = body
+        .resolve()
+        .into_iter()
+        .flat_map(|(_, resolution)| resolution.references)
+        .filter_map(|reference| match reference {
+            Reference::Relation { relation, .. } => Some(relation.name),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(relations, ["posts"]);
+    // Without the names of the transition tables, any name may be one.
+    Body::new(sql).assert_valid();
 }
 
 #[test]
@@ -828,6 +881,7 @@ fn sql_functions_dont_change() {
         catalog: &catalog,
         search_path: &["public".to_owned()],
         function: Some(&function),
+        transition_tables: None,
         sql: Some(sql),
         collect_references: false,
         collect_lookups: false,
@@ -909,7 +963,7 @@ fn reports_nothing_postgres_accepts() {
                     let resolved: Vec<_> = Expression::of(&root, body)
                         .into_iter()
                         .map(|expr| {
-                            let resolution = expr.resolve(&body_catalog, &search_path);
+                            let resolution = expr.resolve(&body_catalog, &search_path, None);
                             expr.apply(&mut body_catalog, &search_path);
                             (expr, resolution)
                         })
