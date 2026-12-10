@@ -1372,8 +1372,8 @@ all, so the argument has no effect: often a sign that the parameter is used as a
 variable, or that another one is read where this one was meant.</p>
 <p>The rule only reports a parameter that certainly isn't read: any name in an expression
 that may be the parameter counts as a read, also where it is a column, a field or a
-variable of the same name, and so does <code>$n</code>. Nothing is reported in a body that reads a
-name of an <code>ALIAS FOR</code> declaration. An <code>INOUT</code> parameter of a procedure isn't reported:
+variable of the same name, and so do <code>$n</code> and a name of an <code>ALIAS FOR</code> declaration that
+may name it. An <code>INOUT</code> parameter of a procedure isn't reported:
 it may only return a value.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>

@@ -1371,10 +1371,11 @@
 left over from an edit, or a sign that another variable is used where this one was meant.</p>
 <p>The rule only reports a variable that certainly isn't used: any name in an expression that
 may be the variable counts as a use, also where it is a column, a field or a function of
-the same name. Variables that PL/pgSQL declares itself, like <code>FOUND</code>, the variable of an
-integer <code>FOR</code> loop and the arguments of a cursor aren't reported, nor any variable of a
-body that reads a name of an <code>ALIAS FOR</code> declaration. A variable that is assigned but never
-read is reported by <code>noUnreadVariables</code>, unused parameters by <code>noUnusedParameters</code>.</p>
+the same name, and a name of an <code>ALIAS FOR</code> declaration uses the variables it may name.
+Variables that PL/pgSQL declares itself, like <code>FOUND</code>, the variable of an integer <code>FOR</code>
+loop, the record of a <code>FOR</code> loop over a cursor and the arguments of a cursor aren't
+reported. A variable that is assigned but never read is reported by <code>noUnreadVariables</code>,
+unused parameters by <code>noUnusedParameters</code>.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">create</span><span class="w"> </span><span class="k">function</span><span class="w"> </span><span class="n">total</span><span class="p">(</span><span class="n">a</span><span class="w"> </span><span class="nb">int</span><span class="p">,</span><span class="w"> </span><span class="n">b</span><span class="w"> </span><span class="nb">int</span><span class="p">)</span><span class="w"> </span><span class="k">returns</span><span class="w"> </span><span class="nb">int</span><span class="w"> </span><span class="k">language</span><span class="w"> </span><span class="n">plpgsql</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="err">$$</span>

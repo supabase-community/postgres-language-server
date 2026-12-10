@@ -1372,8 +1372,8 @@ that has no effect: often a sign that another parameter or a variable is used wh
 one was meant, or a leftover of a changed signature.</p>
 <p>The rule only reports a parameter that certainly isn't used: any name in an expression
 that may be the parameter counts as a use, also where it is a column, a field or a
-variable of the same name, and so does <code>$n</code>. Nothing is reported in a body that reads a
-name of an <code>ALIAS FOR</code> declaration. <code>OUT</code> parameters are reported by
+variable of the same name, and so do <code>$n</code> and a name of an <code>ALIAS FOR</code> declaration that
+may name it. <code>OUT</code> parameters are reported by
 <code>noUnassignedOutParameters</code>. A parameter that a signature requires but the body doesn't
 need, like one an overload or a caller expects, can be left unnamed.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>

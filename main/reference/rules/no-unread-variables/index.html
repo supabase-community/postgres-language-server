@@ -1372,10 +1372,10 @@ never used, so the work that computes them is wasted: often a sign that the vari
 was meant to be returned or tested, or that another variable is read in its place.</p>
 <p>The rule only reports a variable that certainly isn't read: any name in an expression that
 may be the variable counts as a read, also where it is a column, a field or a function of
-the same name. Variables that PL/pgSQL declares itself, like <code>FOUND</code>, the variable of an
-integer <code>FOR</code> loop and the arguments of a cursor aren't reported, nor any variable of a
-body that reads a name of an <code>ALIAS FOR</code> declaration. Parameters are reported by
-<code>noUnreadParameters</code>.</p>
+the same name, and a name of an <code>ALIAS FOR</code> declaration reads the variables it may name.
+Variables that PL/pgSQL declares itself, like <code>FOUND</code>, the variable of an integer <code>FOR</code>
+loop, the record of a <code>FOR</code> loop over a cursor and the arguments of a cursor aren't
+reported. Parameters are reported by <code>noUnreadParameters</code>.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">create</span><span class="w"> </span><span class="k">function</span><span class="w"> </span><span class="n">archive</span><span class="p">(</span><span class="n">id</span><span class="w"> </span><span class="nb">int</span><span class="p">)</span><span class="w"> </span><span class="k">returns</span><span class="w"> </span><span class="n">void</span><span class="w"> </span><span class="k">language</span><span class="w"> </span><span class="n">plpgsql</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="err">$$</span>
