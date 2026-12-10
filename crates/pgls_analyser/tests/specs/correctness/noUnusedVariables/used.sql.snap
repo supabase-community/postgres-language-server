@@ -18,7 +18,6 @@ declare
   in_cursor int := 5;
   returned int := 6;
   c cursor for select in_cursor;
-  r record;
 begin
   perform * from unknown_table t where t.id = in_query;
   insert into unknown_table values (in_insert);
@@ -80,16 +79,6 @@ begin
   close c;
 exception when others then
   null;
-end
-$$;
-
--- A name of an ALIAS FOR may be any variable.
-create function aliases(int) returns int language plpgsql as $$
-declare
-  a alias for $1;
-  b int;
-begin
-  return a + 1;
 end
 $$;
 

@@ -14,8 +14,8 @@ one was meant, or a leftover of a changed signature.
 
 The rule only reports a parameter that certainly isn't used: any name in an expression
 that may be the parameter counts as a use, also where it is a column, a field or a
-variable of the same name, and so does `$n`. Nothing is reported in a body that reads a
-name of an `ALIAS FOR` declaration. `OUT` parameters are reported by
+variable of the same name, and so do `$n` and a name of an `ALIAS FOR` declaration that
+may name it. `OUT` parameters are reported by
 `noUnassignedOutParameters`. A parameter that a signature requires but the body doesn't
 need, like one an overload or a caller expects, can be left unnamed.
 

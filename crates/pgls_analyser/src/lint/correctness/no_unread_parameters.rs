@@ -13,8 +13,8 @@ declare_lint_rule! {
     ///
     /// The rule only reports a parameter that certainly isn't read: any name in an expression
     /// that may be the parameter counts as a read, also where it is a column, a field or a
-    /// variable of the same name, and so does `$n`. Nothing is reported in a body that reads a
-    /// name of an `ALIAS FOR` declaration. An `INOUT` parameter of a procedure isn't reported:
+    /// variable of the same name, and so do `$n` and a name of an `ALIAS FOR` declaration that
+    /// may name it. An `INOUT` parameter of a procedure isn't reported:
     /// it may only return a value.
     ///
     /// ## Examples
