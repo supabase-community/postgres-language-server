@@ -4,7 +4,7 @@
  * Run it with `bun run test:tear`, after the WASM build.
  */
 
-import { choice, expect, host, knownBug, test, type Choice } from "@anomaly/tear/mbt";
+import { choice, expect, host, test, type Choice } from "@anomaly/tear/mbt";
 
 import type * as Common from "../src/common";
 import type { PGLSModule } from "../src/types";
@@ -73,7 +73,6 @@ export default test<Act, undefined, { loader: typeof loaderHost }>({
   },
   check(w) {
     const { instances, pending, callers } = w.snapshots.loader;
-    if (instances.length > 1) knownBug("load-wasm-instantiates-per-caller", { issue: "#1725" });
     expect(instances.length <= 1, "one-module-instance").toEqual(true);
     expect(
       instances.map((i) => i.inits),
