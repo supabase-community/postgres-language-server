@@ -543,8 +543,21 @@ jobs:
         with:
           tool: cargo-nextest
 
+      # A snapshot that changed is written next to the old one as `.snap.new` and kept as an
+      # artifact, so that a snapshot of a Postgres major the developer doesn't run can be updated
+      # from it, like `plpgsql_check_oracle_<major>`.
       - name: Run tests
         run: cargo nextest run --workspace --profile ci
+        env:
+          INSTA_UPDATE: new
+
+      - name: Keep the changed snapshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: snapshots-${{ matrix.os }}-postgres-${{ matrix.postgres }}
+          path: crates/**/*.snap.new
+          if-no-files-found: ignore
 
       # nextest doesn't run doctests. `cargo test --doc` ignores `doctest = false`, so only the
       # packages that keep their doctests on.

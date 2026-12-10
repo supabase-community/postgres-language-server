@@ -1,0 +1,990 @@
+---
+source: crates/pgls_analyser/tests/postgres_regress.rs
+expression: "format!(\"{}, plpgsql_check {extension}: {regress}\\nlibpg_query's PL/pgSQL regression files: \\\n                 {libpg_query}; skipped {skipped}\\n\\n{}\",\nversion.tag, oracle.report())"
+---
+REL_16_15, plpgsql_check 2.11: 437 PL/pgSQL functions, 430 checked
+libpg_query's PL/pgSQL regression files: 118 PL/pgSQL functions, 118 checked; skipped plpgsql_copy (copies from and to data files of Postgres' source tree, named by psql variables)
+
+Rule (plpgsql_check checks): both, extension only, static only
+assignmentTypeMismatch (assign-cast-no-assign, assign-cast-none, composite-to-scalar, scalar-to-composite): 0, 17, 0
+intoTargetMismatch (into-target-count): 0, 1, 0
+invalidCallArgument (call-out-not-writable): 0, 0, 0
+invalidFormatString (format-too-few-args, format-unterminated, format-bad-specifier, format-arg-zero, format-width-dollar, format-out-of-range): 0, 0, 0
+invalidSequenceReference (not-a-sequence): 0, 0, 0
+noAutomaticVariableAssignment (modified-auto-variable): 0, 0, 0
+noCompositeOutParameter (composite-out-not-single): 0, 0, 0
+noConstantAssignment (assign-constant): 0, 2, 0
+noConstantExecute (execute-constant): 23, 0, 4
+noCopyClientInFunction (copy-client): 0, 0, 0
+noImplicitAssignmentCast (assign-cast-perf): 5, 31, 2
+noIntoWithoutReturning (into-without-data): 0, 0, 0
+noLabeledExpression (expression-label): 0, 0, 0
+noMultiColumnExpression (expr-column-count): 0, 0, 0
+noQueryInExpression (impure-expression): 8, 0, 0
+noRefcursorName (refcursor-name): 5, 1, 0
+noReraiseOutsideHandler (raise-outside-handler): 1, 0, 0
+noReservedKeywordNames (reserved-keyword-param, reserved-keyword-variable, reserved-keyword-label): 1, 0, 0
+noShadowedParameters (shadowed-parameter): 11, 0, 0
+noShadowedVariables (shadowed-variable): 8, 0, 1
+noStackedDiagnosticsOutsideHandler (getdiag-outside-handler): 1, 0, 0
+noTransactionControlInFunction (commit-in-function, commit-in-subtransaction, sql-transaction-stmt): 2, 0, 0
+noUnassignedOutParameters (unmodified-out): 2, 4, 0
+noUnassignedRecord (record-not-assigned): 0, 10, 0
+noUndefinedExecuteParameters (execute-missing-param): 0, 0, 0
+noUnreachableCode (unreachable-code): 0, 0, 1
+noUnreadParameters (never-read-parameter): 0, 0, 0
+noUnreadVariables (never-read-variable): 15, 5, 0
+noUnsafeDynamicSql (sql-injection): 13, 3, 0
+noUnusedExecuteParameters (execute-unused-using): 0, 0, 0
+noUnusedFormatArguments (format-unused-args): 0, 0, 0
+noUnusedParameters (unused-parameter): 18, 5, 0
+noUnusedVariables (unused-variable): 18, 8, 0
+noWriteInStableFunction (write-in-readonly): 0, 0, 0
+plpgsqlReturnTypeMismatch (return-composite-mismatch, return-query-structure, return-next-type): 5, 5, 0
+plpgsqlTypeMismatch (foreach-not-array): 0, 0, 1
+preferAssignment (select-into-assign): 2, 0, 1
+preferLowerVolatility (volatility-too-high): 107, 150, 0
+requireFunctionSearchPath (no-search-path, search-path-catalog-first, search-path-pg-temp): 0, 0, 548
+requireReturn (missing-return): 5, 8, 0
+requireSelectInto (no-destination): 0, 0, 0
+unknownColumn (record-no-field): 0, 1, 4
+volatilityMismatch (volatility-too-low): 1, 1, 0
+
+plpgsql_check findings that no rule ports, by SQLSTATE and message
+    2 00000 cannot determinate a result of dynamic SQL
+    1 20000 case not found
+    6 22012 division by zero
+    1 39P03 pg_event_trigger_table_rewrite_oid() can only be called in a table_rewrite event trigger function
+    4 42703 column "%s" does not exist
+    1 42703 could not identify column "%s" in record data type
+    1 42704 type "%s" does not exist
+    1 42883 function fipshash(text) does not exist
+    1 42883 function leaker_%d(boolean) does not exist
+    1 42883 function make_tuple_indirect(indtoasttest) does not exist
+    1 42883 function sql_recurse(double precision) does not exist
+    1 42883 function test_bytea_to_text(bytea) does not exist
+    2 42883 function test_enc_conversion(bytea, text, text, boolean) does not exist
+    1 42883 function test_valid_server_encoding(text) does not exist
+    1 42883 function test_wchars_to_text(text, integer[]) does not exist
+    2 42883 function tg_backlink_set(character, character) does not exist
+    2 42883 function tg_backlink_unset(character, character) does not exist
+    3 42883 function tg_hub_adjustslots(character, integer, integer) does not exist
+    4 42883 function tg_slotlink_set(character, character) does not exist
+    2 42883 function tg_slotlink_unset(character, character) does not exist
+    1 42883 function wslot_slotlink_view(character) does not exist
+   44 42P01 relation "%s" does not exist
+    2 XX000 expression does not return data
+    1 XX000 returned row from not a CallStmt
+
+Extension only
+aggregates.sql:1012 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+aggregates.sql:1017 noImplicitAssignmentCast: target type is different type than source type
+aggregates.sql:1038 noImplicitAssignmentCast: target type is different type than source type
+aggregates.sql:1049 noImplicitAssignmentCast: target type is different type than source type
+aggregates.sql:1142 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+aggregates.sql:1283 noImplicitAssignmentCast: target type is different type than source type
+alter_table.sql:1666 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
+alter_table.sql:3009 noUnreadVariables: never read variable "r"
+alter_table.sql:3011 plpgsql_check 42P01: relation "old" does not exist
+alter_table.sql:3012 noUnassignedRecord: record "r" is not assigned yet
+alter_table.sql:3012 noUnassignedRecord: record "r" is not assigned yet
+case.sql:207 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+conversion.sql:70 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+conversion.sql:77 plpgsql_check 42883: function test_enc_conversion(bytea, text, text, boolean) does not exist
+conversion.sql:82 plpgsql_check 42883: function test_enc_conversion(bytea, text, text, boolean) does not exist
+copy2.sql:380 volatilityMismatch: routine is marked as IMMUTABLE, but expression is STABLE
+create_index.sql:1021 noUnassignedOutParameters: OUT variable "relkind" is maybe unmodified
+create_index.sql:1021 noUnassignedOutParameters: OUT variable "relname" is maybe unmodified
+create_index.sql:1021 noUnassignedOutParameters: OUT variable "state" is maybe unmodified
+create_index.sql:1021 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
+domain.sql:574 noImplicitAssignmentCast: target type is different type than source type
+domain.sql:581 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+domain.sql:582 noImplicitAssignmentCast: target type is different type than source type
+domain.sql:584 noImplicitAssignmentCast: target type is different type than source type
+domain.sql:712 assignmentTypeMismatch: target type is different type than source type
+encoding.sql:103 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+encoding.sql:115 plpgsql_check 42883: function test_valid_server_encoding(text) does not exist
+encoding.sql:116 plpgsql_check 42883: function test_bytea_to_text(bytea) does not exist
+encoding.sql:117 plpgsql_check 42883: function test_wchars_to_text(text, integer[]) does not exist
+enum.sql:239 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
+event_trigger.sql:190 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+explain.sql:16 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+explain.sql:40 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+explain.sql:150 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+expressions.sql:107 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
+expressions.sql:113 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
+fast_default.sql:43 plpgsql_check 39P03: pg_event_trigger_table_rewrite_oid() can only be called in a table_rewrite event…
+fast_default.sql:171 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
+gin.sql:84 noUnassignedOutParameters: OUT variable "explain_line" is maybe unmodified
+incremental_sort.sql:20 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+incremental_sort.sql:36 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
+indirect_toast.sql:51 plpgsql_check 42883: function make_tuple_indirect(indtoasttest) does not exist
+insert_conflict.sql:565 noUnreadVariables: never read variable "r"
+insert_conflict.sql:567 plpgsql_check 42P01: relation "inserted" does not exist
+insert_conflict.sql:568 noUnassignedRecord: record "r" is not assigned yet
+insert_conflict.sql:568 noUnassignedRecord: record "r" is not assigned yet
+insert_conflict.sql:568 noUnassignedRecord: record "r" is not assigned yet
+join_hash.sql:49 assignmentTypeMismatch: target type is different type than source type
+join_hash.sql:50 assignmentTypeMismatch: target type is different type than source type
+libpg_query/plpgsql_cache.sql:33 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_cache.sql:34 noUnreadVariables: never read variable "r"
+libpg_query/plpgsql_cache.sql:37 plpgsql_check 00000: cannot determinate a result of dynamic SQL
+libpg_query/plpgsql_cache.sql:38 noUnassignedRecord: record "r" is not assigned yet
+libpg_query/plpgsql_cache.sql:39 noUnassignedRecord: record "r" is not assigned yet
+libpg_query/plpgsql_call.sql:168 noImplicitAssignmentCast: target type is different type than source type
+libpg_query/plpgsql_call.sql:183 noImplicitAssignmentCast: target type is different type than source type
+libpg_query/plpgsql_control.sql:216 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_control.sql:231 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_control.sql:385 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_control.sql:400 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_control.sql:415 noImplicitAssignmentCast: target type is different type than source type
+libpg_query/plpgsql_control.sql:415 noImplicitAssignmentCast: target type is different type than source type
+libpg_query/plpgsql_control.sql:419 noImplicitAssignmentCast: target type is different type than source type
+libpg_query/plpgsql_control.sql:419 noImplicitAssignmentCast: target type is different type than source type
+libpg_query/plpgsql_control.sql:460 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_control.sql:461 plpgsql_check 20000: case not found
+libpg_query/plpgsql_domain.sql:9 noImplicitAssignmentCast: target type is different type than source type
+libpg_query/plpgsql_domain.sql:19 noImplicitAssignmentCast: target type is different type than source type
+libpg_query/plpgsql_domain.sql:44 noImplicitAssignmentCast: target type is different type than source type
+libpg_query/plpgsql_domain.sql:60 noImplicitAssignmentCast: target type is different type than source type
+libpg_query/plpgsql_domain.sql:70 noImplicitAssignmentCast: target type is different type than source type
+libpg_query/plpgsql_domain.sql:100 noImplicitAssignmentCast: target type is different type than source type
+libpg_query/plpgsql_domain.sql:108 noImplicitAssignmentCast: target type is different type than source type
+libpg_query/plpgsql_domain.sql:124 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:132 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:133 noImplicitAssignmentCast: target type is different type than source type
+libpg_query/plpgsql_domain.sql:142 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:162 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:178 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:189 noImplicitAssignmentCast: target type is different type than source type
+libpg_query/plpgsql_domain.sql:228 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:259 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:260 assignmentTypeMismatch: target type is different type than source type
+libpg_query/plpgsql_domain.sql:269 noUnusedParameters: unused parameter "z"
+libpg_query/plpgsql_domain.sql:269 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_domain.sql:270 assignmentTypeMismatch: target type is different type than source type
+libpg_query/plpgsql_record.sql:12 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:17 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:27 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:32 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:36 plpgsqlReturnTypeMismatch: returned record type does not match expected record type
+libpg_query/plpgsql_record.sql:40 plpgsqlReturnTypeMismatch: returned record type does not match expected record type
+libpg_query/plpgsql_record.sql:40 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:46 intoTargetMismatch: too many attributes for composite variable
+libpg_query/plpgsql_record.sql:46 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:259 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:268 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:280 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:289 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:298 noUnassignedRecord: record "x" is not assigned yet
+libpg_query/plpgsql_record.sql:298 noUnusedParameters: unused parameter "x"
+libpg_query/plpgsql_record.sql:313 plpgsql_check 42703: could not identify column "f2" in record data type
+libpg_query/plpgsql_record.sql:331 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:349 noUnassignedRecord: record "r" is not assigned yet
+libpg_query/plpgsql_record.sql:371 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:385 noUnusedParameters: unused parameter "x"
+libpg_query/plpgsql_record.sql:385 unknownColumn: record "x" has no field "f3"
+libpg_query/plpgsql_record.sql:400 plpgsql_check 42704: type "mutable2" does not exist
+libpg_query/plpgsql_record.sql:460 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_record.sql:495 assignmentTypeMismatch: target type is different type than source type
+libpg_query/plpgsql_record.sql:495 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_simple.sql:34 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_simple.sql:73 plpgsql_check 22012: division by zero
+libpg_query/plpgsql_transaction.sql:153 plpgsql_check XX000: returned row from not a CallStmt
+libpg_query/plpgsql_trap.sql:6 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+libpg_query/plpgsql_trap.sql:38 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
+memoize.sql:10 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
+memoize.sql:15 noUnsafeDynamicSql: text type variable is not sanitized
+multirangetypes.sql:869 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+partition_prune.sql:547 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
+partition_prune.sql:575 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
+partition_prune.sql:580 noUnsafeDynamicSql: text type variable is not sanitized
+plancache.sql:60 noUnusedParameters: unused parameter "$1"
+plancache.sql:63 plpgsql_check 42P01: relation "t1" does not exist
+plancache.sql:64 plpgsql_check 42P01: relation "t1" does not exist
+plancache.sql:65 plpgsql_check 42P01: relation "t1" does not exist
+plancache.sql:66 plpgsql_check 42P01: relation "t1" does not exist
+plancache.sql:67 plpgsql_check 42P01: relation "t1" does not exist
+plancache.sql:83 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
+plancache.sql:152 plpgsql_check 42P01: relation "vv" does not exist
+plpgsql.sql:213 noUnreadVariables: never read variable "pfrec"
+plpgsql.sql:278 requireReturn: control reached end of function without RETURN
+plpgsql.sql:283 plpgsql_check 42883: function tg_hub_adjustslots(character, integer, integer) does not exist
+plpgsql.sql:290 plpgsql_check 42883: function tg_hub_adjustslots(character, integer, integer) does not exist
+plpgsql.sql:294 plpgsql_check 42883: function tg_hub_adjustslots(character, integer, integer) does not exist
+plpgsql.sql:651 requireReturn: control reached end of function without RETURN
+plpgsql.sql:656 plpgsql_check 42883: function tg_backlink_set(character, character) does not exist
+plpgsql.sql:663 plpgsql_check 42883: function tg_backlink_unset(character, character) does not exist
+plpgsql.sql:666 plpgsql_check 42883: function tg_backlink_set(character, character) does not exist
+plpgsql.sql:670 plpgsql_check 42883: function tg_slotlink_set(character, character) does not exist
+plpgsql.sql:677 plpgsql_check 42883: function tg_backlink_unset(character, character) does not exist
+plpgsql.sql:757 requireReturn: control reached end of function without RETURN
+plpgsql.sql:803 requireReturn: control reached end of function without RETURN
+plpgsql.sql:808 plpgsql_check 42883: function tg_slotlink_set(character, character) does not exist
+plpgsql.sql:815 plpgsql_check 42883: function tg_slotlink_unset(character, character) does not exist
+plpgsql.sql:818 plpgsql_check 42883: function tg_slotlink_set(character, character) does not exist
+plpgsql.sql:822 plpgsql_check 42883: function tg_slotlink_set(character, character) does not exist
+plpgsql.sql:829 plpgsql_check 42883: function tg_slotlink_unset(character, character) does not exist
+plpgsql.sql:945 requireReturn: control reached end of function without RETURN
+plpgsql.sql:1011 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
+plpgsql.sql:1044 plpgsql_check 42883: function wslot_slotlink_view(character) does not exist
+plpgsql.sql:1046 noImplicitAssignmentCast: target type is different type than source type
+plpgsql.sql:1082 noImplicitAssignmentCast: target type is different type than source type
+plpgsql.sql:1132 noImplicitAssignmentCast: target type is different type than source type
+plpgsql.sql:1516 noUnusedVariables: unused variable "i"
+plpgsql.sql:1880 noUnreadVariables: never read variable "x"
+plpgsql.sql:1882 noRefcursorName: obsolete setting of refcursor or cursor variable
+plpgsql.sql:1884 noUnassignedRecord: record "x" is not assigned yet
+plpgsql.sql:1918 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
+plpgsql.sql:1941 noConstantAssignment: variable "rc" is declared CONSTANT
+plpgsql.sql:1952 assignmentTypeMismatch: target type is different type than source type
+plpgsql.sql:1953 noConstantAssignment: variable "rc" is declared CONSTANT
+plpgsql.sql:1964 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
+plpgsql.sql:1984 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
+plpgsql.sql:2041 plpgsql_check 42P01: relation "tenk1" does not exist
+plpgsql.sql:2042 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2043 noUnusedVariables: unused variable "p1"
+plpgsql.sql:2043 noUnusedVariables: unused variable "p2"
+plpgsql.sql:2046 plpgsql_check 22012: division by zero
+plpgsql.sql:2053 plpgsql_check 42P01: relation "tenk1" does not exist
+plpgsql.sql:2054 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2055 noUnusedVariables: unused variable "p1"
+plpgsql.sql:2055 noUnusedVariables: unused variable "p2"
+plpgsql.sql:2067 plpgsql_check 42P01: relation "tenk1" does not exist
+plpgsql.sql:2068 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2069 noUnusedVariables: unused variable "debug"
+plpgsql.sql:2069 noUnusedVariables: unused variable "p1"
+plpgsql.sql:2069 noUnusedVariables: unused variable "p2"
+plpgsql.sql:2099 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2111 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2168 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2193 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2204 plpgsql_check 00000: cannot determinate a result of dynamic SQL
+plpgsql.sql:2222 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2223 plpgsql_check 42703: column "sqlerrm" does not exist
+plpgsql.sql:2223 plpgsql_check 42703: column "sqlstate" does not exist
+plpgsql.sql:2230 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2233 plpgsql_check 42703: column "sqlerrm" does not exist
+plpgsql.sql:2233 plpgsql_check 42703: column "sqlstate" does not exist
+plpgsql.sql:2241 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2248 plpgsql_check 22012: division by zero
+plpgsql.sql:2262 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2262 requireReturn: control reached end of function without RETURN
+plpgsql.sql:2263 plpgsql_check 22012: division by zero
+plpgsql.sql:2275 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2279 assignmentTypeMismatch: target type is different type than source type
+plpgsql.sql:2279 noImplicitAssignmentCast: target type is different type than source type
+plpgsql.sql:2292 noUnusedParameters: unused parameter "p1"
+plpgsql.sql:2292 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2296 plpgsql_check 42P01: relation "tenk1" does not exist
+plpgsql.sql:2568 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2581 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2594 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2616 assignmentTypeMismatch: target type is different type than source type
+plpgsql.sql:2711 plpgsql_check 42P01: relation "int4_tbl" does not exist
+plpgsql.sql:2712 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2728 plpgsql_check 42P01: relation "int4_tbl" does not exist
+plpgsql.sql:2729 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2746 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2750 plpgsql_check 42P01: relation "int4_tbl" does not exist
+plpgsql.sql:2762 plpgsql_check 42P01: relation "int4_tbl" does not exist
+plpgsql.sql:2763 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2779 plpgsql_check 42P01: relation "int4_tbl" does not exist
+plpgsql.sql:2780 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2798 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2820 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2841 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2863 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2877 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2878 plpgsql_check 42883: function fipshash(text) does not exist
+plpgsql.sql:2887 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2902 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2924 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:2989 assignmentTypeMismatch: target type is different type than source type
+plpgsql.sql:3039 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3056 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
+plpgsql.sql:3090 noImplicitAssignmentCast: target type is different type than source type
+plpgsql.sql:3121 plpgsqlReturnTypeMismatch: returned record type does not match expected record type
+plpgsql.sql:3129 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3163 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3179 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3180 plpgsqlReturnTypeMismatch: cannot return non-composite value from function returning composite type
+plpgsql.sql:3203 noImplicitAssignmentCast: target type is different type than source type
+plpgsql.sql:3204 plpgsqlReturnTypeMismatch: returned record type does not match expected record type
+plpgsql.sql:3212 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3213 assignmentTypeMismatch: cannot return composite value from function returning number
+plpgsql.sql:3227 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3241 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3254 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3268 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3281 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3293 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3301 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3309 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3317 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3326 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3335 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3344 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3353 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3360 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3404 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3424 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3425 plpgsql_check 22012: division by zero
+plpgsql.sql:3441 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3473 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3541 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3565 plpgsql_check XX000: expression does not return data
+plpgsql.sql:3574 plpgsql_check XX000: expression does not return data
+plpgsql.sql:3588 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3592 plpgsql_check 42883: function leaker_2(boolean) does not exist
+plpgsql.sql:3666 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3668 plpgsql_check 42883: function sql_recurse(double precision) does not exist
+plpgsql.sql:3710 noImplicitAssignmentCast: target type is different type than source type
+plpgsql.sql:3742 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3743 plpgsql_check 22012: division by zero
+plpgsql.sql:3757 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3766 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3777 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3786 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3924 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3935 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3967 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3981 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:3983 assignmentTypeMismatch: target type is different type than source type
+plpgsql.sql:3996 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:4011 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:4031 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:4033 assignmentTypeMismatch: cannot assign scalar variable to composite target
+plpgsql.sql:4045 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:4047 assignmentTypeMismatch: cannot assign scalar variable to composite target
+plpgsql.sql:4060 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:4062 assignmentTypeMismatch: target type is different type than source type
+plpgsql.sql:4082 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+plpgsql.sql:4123 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
+plpgsql.sql:4129 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
+plpgsql.sql:4393 plpgsql_check 42P01: relation "newtable" does not exist
+plpgsql.sql:4430 plpgsql_check 42P01: relation "oldtable" does not exist
+plpgsql.sql:4491 plpgsql_check 42P01: relation "p" does not exist
+plpgsql.sql:4513 plpgsql_check 42P01: relation "i" does not exist
+plpgsql.sql:4539 plpgsql_check 42P01: relation "i" does not exist
+plpgsql.sql:4589 plpgsql_check 42P01: relation "dx" does not exist
+plpgsql.sql:4646 plpgsql_check 42P01: relation "d" does not exist
+plpgsql.sql:4647 plpgsql_check 42P01: relation "i" does not exist
+plpgsql.sql:4694 plpgsql_check 42P01: relation "new_test" does not exist
+plpgsql.sql:4697 plpgsql_check 42P01: relation "new_test" does not exist
+plpgsql.sql:4736 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
+polymorphism.sql:556 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+psql.sql:1327 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+psql.sql:1409 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+random.sql:36 noImplicitAssignmentCast: target type is different type than source type
+random.sql:82 noImplicitAssignmentCast: target type is different type than source type
+rowsecurity.sql:41 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+rowsecurity.sql:2139 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+select_parallel.sql:227 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+select_parallel.sql:232 plpgsql_check 42P01: relation "tenk1" does not exist
+select_parallel.sql:272 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+select_parallel.sql:356 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+select_views.sql:19 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+sqljson.sql:414 preferLowerVolatility: routine is marked as STABLE, should be IMMUTABLE
+stats.sql:132 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+stats.sql:134 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+stats_ext.sql:13 preferLowerVolatility: routine is marked as VOLATILE, should be STABLE
+stats_ext.sql:19 noUnsafeDynamicSql: text type variable is not sanitized
+subselect.sql:786 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+transactions.sql:414 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+transactions.sql:422 plpgsql_check 42P01: relation "new_table" does not exist
+triggers.sql:1633 assignmentTypeMismatch: target type is different type than source type
+triggers.sql:1633 assignmentTypeMismatch: target type is different type than source type
+triggers.sql:1991 plpgsql_check 42P01: relation "new_table" does not exist
+triggers.sql:2001 plpgsql_check 42P01: relation "old_table" does not exist
+triggers.sql:2002 plpgsql_check 42P01: relation "new_table" does not exist
+triggers.sql:2012 plpgsql_check 42P01: relation "old_table" does not exist
+triggers.sql:2203 plpgsql_check 42P01: relation "new_table" does not exist
+triggers.sql:2211 plpgsql_check 42P01: relation "old_table" does not exist
+triggers.sql:2759 plpgsql_check 42P01: relation "old_table" does not exist
+triggers.sql:2770 plpgsql_check 42P01: relation "new_table" does not exist
+triggers.sql:2787 plpgsql_check 42P01: relation "old_table" does not exist
+triggers.sql:2788 plpgsql_check 42P01: relation "new_table" does not exist
+truncate.sql:251 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+truncate.sql:252 plpgsql_check 42P01: relation "truncprim" does not exist
+truncate.sql:253 plpgsql_check 42P01: relation "truncpart" does not exist
+truncate.sql:258 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+truncate.sql:261 plpgsql_check 42P01: relation "truncprim" does not exist
+updatable_views.sql:319 requireReturn: control reached end of function without RETURN
+updatable_views.sql:1120 requireReturn: control reached end of function without RETURN
+updatable_views.sql:1195 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
+update.sql:271 plpgsql_check 42P01: relation "old_table" does not exist
+update.sql:272 plpgsql_check 42P01: relation "new_table" does not exist
+
+Static only
+aggregates.sql:1010 requireFunctionSearchPath: avg_transfn
+aggregates.sql:1032 requireFunctionSearchPath: avg_finalfn
+aggregates.sql:1043 requireFunctionSearchPath: sum_finalfn
+aggregates.sql:1140 requireFunctionSearchPath: sum_transfn
+aggregates.sql:1160 requireFunctionSearchPath: halfsum_finalfn
+aggregates.sql:1195 requireFunctionSearchPath: balkifnull
+aggregates.sql:1222 requireFunctionSearchPath: balkifnull
+aggregates.sql:1256 requireFunctionSearchPath: rwagg_sfunc
+aggregates.sql:1263 requireFunctionSearchPath: rwagg_finalfunc
+aggregates.sql:1280 requireFunctionSearchPath: eatarray
+alter_table.sql:407 requireFunctionSearchPath: boo
+alter_table.sql:1663 requireFunctionSearchPath: check_ddl_rewrite
+alter_table.sql:2958 requireFunctionSearchPath: func_part_attach
+alter_table.sql:3005 requireFunctionSearchPath: xtrig
+case.sql:190 requireFunctionSearchPath: vol
+case.sql:206 requireFunctionSearchPath: volfoo
+case.sql:226 requireFunctionSearchPath: make_ad
+case.sql:233 requireFunctionSearchPath: ad_eq
+collate.icu.utf8.sql:275 requireFunctionSearchPath: mylt_plpgsql
+collate.icu.utf8.sql:292 requireFunctionSearchPath: mylt2
+collate.icu.utf8.sql:304 requireFunctionSearchPath: mylt2
+collate.linux.utf8.sql:286 requireFunctionSearchPath: mylt_plpgsql
+collate.linux.utf8.sql:303 requireFunctionSearchPath: mylt2
+collate.linux.utf8.sql:315 requireFunctionSearchPath: mylt2
+conversion.sql:60 requireFunctionSearchPath: test_conv
+copy.sql:107 requireFunctionSearchPath: part_ins_func
+copy.sql:153 requireFunctionSearchPath: notice_after_tab_progress_reporting
+copy2.sql:9 requireFunctionSearchPath: fn_x_before
+copy2.sql:16 requireFunctionSearchPath: fn_x_after
+copy2.sql:316 requireFunctionSearchPath: truncate_in_subxact
+copy2.sql:378 requireFunctionSearchPath: check_con_function
+copy2.sql:462 requireFunctionSearchPath: fun_instead_of_insert_tbl
+copydml.sql:74 requireFunctionSearchPath: qqq_trig
+create_index.sql:511 requireFunctionSearchPath: predicate_stable
+create_index.sql:1005 requireFunctionSearchPath: create_relfilenode_part
+create_index.sql:1018 requireFunctionSearchPath: compare_relfilenode_part
+create_table.sql:690 requireFunctionSearchPath: func_part_create
+create_view.sql:576 requireFunctionSearchPath: tt14f
+domain.sql:564 requireFunctionSearchPath: doubledecrement
+domain.sql:572 requireFunctionSearchPath: doubledecrement
+domain.sql:580 requireFunctionSearchPath: doubledecrement
+domain.sql:653 requireFunctionSearchPath: array_elem_check
+domain.sql:666 requireFunctionSearchPath: array_elem_check
+domain.sql:679 requireFunctionSearchPath: array_elem_check
+domain.sql:709 requireFunctionSearchPath: array_elem_check
+domain.sql:728 requireFunctionSearchPath: dom_check
+domain.sql:748 requireFunctionSearchPath: dom_check
+drop_if_exists.sql:287 requireFunctionSearchPath: test_ambiguous_procname
+drop_if_exists.sql:288 requireFunctionSearchPath: test_ambiguous_procname
+encoding.sql:100 requireFunctionSearchPath: test_encoding
+enum.sql:238 requireFunctionSearchPath: echo_me
+event_trigger.sql:7 requireFunctionSearchPath: test_event_trigger
+event_trigger.sql:113 requireFunctionSearchPath: f1
+event_trigger.sql:122 requireFunctionSearchPath: p1
+event_trigger.sql:188 requireFunctionSearchPath: schema_two.add
+event_trigger.sql:218 requireFunctionSearchPath: undroppable
+event_trigger.sql:241 requireFunctionSearchPath: test_evtrig_dropped_objects
+event_trigger.sql:289 requireFunctionSearchPath: event_trigger_report_dropped
+event_trigger.sql:308 requireFunctionSearchPath: event_trigger_report_end
+event_trigger.sql:354 requireFunctionSearchPath: event_trigger_report_dropped
+event_trigger.sql:369 requireFunctionSearchPath: event_trigger_dummy_trigger
+event_trigger.sql:404 requireFunctionSearchPath: test_evtrig_no_rewrite
+event_trigger.sql:421 requireFunctionSearchPath: test_evtrig_no_rewrite
+event_trigger.sql:453 requireFunctionSearchPath: test_evtrig_no_rewrite
+event_trigger.sql:478 requireFunctionSearchPath: start_command
+event_trigger.sql:485 requireFunctionSearchPath: end_command
+event_trigger.sql:492 requireFunctionSearchPath: drop_sql_command
+explain.sql:13 requireFunctionSearchPath: explain_filter
+explain.sql:37 requireFunctionSearchPath: explain_filter_to_json
+explain.sql:149 requireFunctionSearchPath: pg_temp.mysin
+expressions.sql:106 requireFunctionSearchPath: return_int_input
+expressions.sql:112 requireFunctionSearchPath: return_text_input
+expressions.sql:155 requireFunctionSearchPath: myinteq
+expressions.sql:165 requireFunctionSearchPath: myintne
+expressions.sql:228 requireFunctionSearchPath: myinteq
+expressions.sql:265 requireFunctionSearchPath: myinteq
+fast_default.sql:10 requireFunctionSearchPath: set
+fast_default.sql:22 requireFunctionSearchPath: comp
+fast_default.sql:36 requireFunctionSearchPath: log_rewrite
+fast_default.sql:170 requireFunctionSearchPath: foo
+fast_default.sql:423 requireFunctionSearchPath: test_trigger
+foreign_data.sql:598 requireFunctionSearchPath: dummy_trigger
+foreign_key.sql:2107 requireFunctionSearchPath: fkpart11.print_row
+generated.sql:545 requireFunctionSearchPath: gtest_trigger_func
+generated.sql:606 requireFunctionSearchPath: gtest_trigger_func3
+generated.sql:626 requireFunctionSearchPath: gtest_trigger_func4
+gin.sql:80 requireFunctionSearchPath: explain_query_json
+gin.sql:91 requireFunctionSearchPath: execute_text_query_index
+gin.sql:103 requireFunctionSearchPath: execute_text_query_heap
+groupingsets.sql:44 requireFunctionSearchPath: gstest_data
+incremental_sort.sql:16 requireFunctionSearchPath: explain_analyze_without_memory
+incremental_sort.sql:32 requireFunctionSearchPath: explain_analyze_inc_sort_nodes
+incremental_sort.sql:69 requireFunctionSearchPath: explain_analyze_inc_sort_nodes_without_memory
+incremental_sort.sql:92 requireFunctionSearchPath: explain_analyze_inc_sort_nodes_verify_invariants
+indirect_toast.sql:47 requireFunctionSearchPath: update_using_indirect
+inherit.sql:106 requireFunctionSearchPath: some_tab_stmt_trig_func
+insert.sql:402 requireFunctionSearchPath: mlparted11_trig_fn
+insert.sql:453 requireFunctionSearchPath: mlparted5abrtrig_func
+insert.sql:592 requireFunctionSearchPath: brtrigpartcon1trigf
+insert.sql:622 requireFunctionSearchPath: donothingbrtrig_func
+insert_conflict.sql:563 requireFunctionSearchPath: parted_conflict_update_func
+join.sql:1369 requireFunctionSearchPath: f_immutable_int4
+join_hash.sql:15 requireFunctionSearchPath: find_hash
+join_hash.sql:37 requireFunctionSearchPath: hash_join_batches
+join_hash.sql:49 noImplicitAssignmentCast: original := hash_node->>'Original Hash Batches';
+join_hash.sql:50 noImplicitAssignmentCast: final := hash_node->>'Hash Batches';
+libpg_query/plpgsql_cache.sql:15 requireFunctionSearchPath: c_sillyaddone
+libpg_query/plpgsql_cache.sql:31 requireFunctionSearchPath: show_result_type
+libpg_query/plpgsql_cache.sql:38 preferAssignment: select pg_typeof(r.a) into t;
+libpg_query/plpgsql_call.sql:5 requireFunctionSearchPath: test_proc1
+libpg_query/plpgsql_call.sql:28 requireFunctionSearchPath: test_proc3
+libpg_query/plpgsql_call.sql:44 requireFunctionSearchPath: test_proc3a
+libpg_query/plpgsql_call.sql:62 requireFunctionSearchPath: test_proc4
+libpg_query/plpgsql_call.sql:82 requireFunctionSearchPath: test_proc5
+libpg_query/plpgsql_call.sql:93 requireFunctionSearchPath: test_proc6
+libpg_query/plpgsql_call.sql:162 requireFunctionSearchPath: test_proc7
+libpg_query/plpgsql_call.sql:178 requireFunctionSearchPath: test_proc7c
+libpg_query/plpgsql_call.sql:188 requireFunctionSearchPath: test_proc7cc
+libpg_query/plpgsql_call.sql:203 requireFunctionSearchPath: test_proc8a
+libpg_query/plpgsql_call.sql:228 requireFunctionSearchPath: test_proc8b
+libpg_query/plpgsql_call.sql:251 requireFunctionSearchPath: test_proc8c
+libpg_query/plpgsql_call.sql:298 requireFunctionSearchPath: test_proc9
+libpg_query/plpgsql_call.sql:316 requireFunctionSearchPath: test_proc10
+libpg_query/plpgsql_call.sql:360 requireFunctionSearchPath: test_proc11
+libpg_query/plpgsql_call.sql:380 requireFunctionSearchPath: test_proc12
+libpg_query/plpgsql_call.sql:413 requireFunctionSearchPath: triggerfunc1
+libpg_query/plpgsql_call.sql:442 requireFunctionSearchPath: p1
+libpg_query/plpgsql_call.sql:492 requireFunctionSearchPath: inner_p
+libpg_query/plpgsql_call.sql:501 requireFunctionSearchPath: outer_p
+libpg_query/plpgsql_call.sql:509 requireFunctionSearchPath: outer_f
+libpg_query/plpgsql_call.sql:531 requireFunctionSearchPath: f_get_x
+libpg_query/plpgsql_call.sql:540 requireFunctionSearchPath: f_print_x
+libpg_query/plpgsql_control.sql:70 requireFunctionSearchPath: continue_test1
+libpg_query/plpgsql_control.sql:215 requireFunctionSearchPath: exit_block1
+libpg_query/plpgsql_control.sql:221 noUnreachableCode: raise exception 'should not get here';
+libpg_query/plpgsql_control.sql:230 requireFunctionSearchPath: end_label1
+libpg_query/plpgsql_control.sql:384 requireFunctionSearchPath: return_from_while
+libpg_query/plpgsql_control.sql:399 requireFunctionSearchPath: for_vect
+libpg_query/plpgsql_control.sql:429 requireFunctionSearchPath: case_test
+libpg_query/plpgsql_control.sql:459 requireFunctionSearchPath: catch
+libpg_query/plpgsql_control.sql:471 requireFunctionSearchPath: case_test
+libpg_query/plpgsql_control.sql:491 requireFunctionSearchPath: case_comment
+libpg_query/plpgsql_domain.sql:7 requireFunctionSearchPath: test_argresult_booltrue
+libpg_query/plpgsql_domain.sql:17 requireFunctionSearchPath: test_assign_booltrue
+libpg_query/plpgsql_domain.sql:32 requireFunctionSearchPath: test_argresult_uint2
+libpg_query/plpgsql_domain.sql:42 requireFunctionSearchPath: test_assign_uint2
+libpg_query/plpgsql_domain.sql:58 requireFunctionSearchPath: test_argresult_nnint
+libpg_query/plpgsql_domain.sql:68 requireFunctionSearchPath: test_assign_nnint
+libpg_query/plpgsql_domain.sql:87 requireFunctionSearchPath: test_argresult_array_domain
+libpg_query/plpgsql_domain.sql:97 requireFunctionSearchPath: test_argresult_array_domain_check_violation
+libpg_query/plpgsql_domain.sql:106 requireFunctionSearchPath: test_assign_ordered_pair_domain
+libpg_query/plpgsql_domain.sql:123 requireFunctionSearchPath: test_read_uint2_array
+libpg_query/plpgsql_domain.sql:131 requireFunctionSearchPath: test_build_uint2_array
+libpg_query/plpgsql_domain.sql:140 requireFunctionSearchPath: test_argresult_domain_array
+libpg_query/plpgsql_domain.sql:150 requireFunctionSearchPath: test_argresult_domain_array2
+libpg_query/plpgsql_domain.sql:160 requireFunctionSearchPath: test_argresult_array_domain_array
+libpg_query/plpgsql_domain.sql:176 requireFunctionSearchPath: test_result_nnint_container
+libpg_query/plpgsql_domain.sql:186 requireFunctionSearchPath: test_assign_nnint_container
+libpg_query/plpgsql_domain.sql:203 requireFunctionSearchPath: test_assign_nnint_container2
+libpg_query/plpgsql_domain.sql:227 requireFunctionSearchPath: read_ordered_named_pair
+libpg_query/plpgsql_domain.sql:236 requireFunctionSearchPath: build_ordered_named_pair
+libpg_query/plpgsql_domain.sql:245 requireFunctionSearchPath: test_assign_ordered_named_pair
+libpg_query/plpgsql_domain.sql:258 requireFunctionSearchPath: build_ordered_named_pairs
+libpg_query/plpgsql_domain.sql:267 requireFunctionSearchPath: test_assign_ordered_named_pairs
+libpg_query/plpgsql_domain.sql:281 requireFunctionSearchPath: test_null_ordered_named_pair
+libpg_query/plpgsql_record.sql:11 requireFunctionSearchPath: retc
+libpg_query/plpgsql_record.sql:16 requireFunctionSearchPath: retc
+libpg_query/plpgsql_record.sql:21 requireFunctionSearchPath: retc
+libpg_query/plpgsql_record.sql:26 requireFunctionSearchPath: retc
+libpg_query/plpgsql_record.sql:31 requireFunctionSearchPath: retc
+libpg_query/plpgsql_record.sql:35 requireFunctionSearchPath: retc
+libpg_query/plpgsql_record.sql:39 requireFunctionSearchPath: retc
+libpg_query/plpgsql_record.sql:45 requireFunctionSearchPath: retc
+libpg_query/plpgsql_record.sql:106 requireFunctionSearchPath: getq1
+libpg_query/plpgsql_record.sql:258 requireFunctionSearchPath: returnsrecord
+libpg_query/plpgsql_record.sql:267 requireFunctionSearchPath: returnsrecord
+libpg_query/plpgsql_record.sql:279 requireFunctionSearchPath: returnsrecord
+libpg_query/plpgsql_record.sql:288 requireFunctionSearchPath: returnsrecord
+libpg_query/plpgsql_record.sql:297 requireFunctionSearchPath: getf1
+libpg_query/plpgsql_record.sql:312 requireFunctionSearchPath: getf2
+libpg_query/plpgsql_record.sql:329 requireFunctionSearchPath: returnssetofholes
+libpg_query/plpgsql_record.sql:345 requireFunctionSearchPath: returnssetofholes
+libpg_query/plpgsql_record.sql:353 requireFunctionSearchPath: returnssetofholes
+libpg_query/plpgsql_record.sql:360 requireFunctionSearchPath: returnssetofholes
+libpg_query/plpgsql_record.sql:370 requireFunctionSearchPath: sillyaddone
+libpg_query/plpgsql_record.sql:384 requireFunctionSearchPath: getf3
+libpg_query/plpgsql_record.sql:399 requireFunctionSearchPath: sillyaddtwo
+libpg_query/plpgsql_record.sql:419 requireFunctionSearchPath: sillytrig
+libpg_query/plpgsql_record.sql:435 requireFunctionSearchPath: sillytrig
+libpg_query/plpgsql_record.sql:443 requireFunctionSearchPath: sillytrig
+libpg_query/plpgsql_record.sql:459 requireFunctionSearchPath: read_ordered_int8s
+libpg_query/plpgsql_record.sql:466 requireFunctionSearchPath: build_ordered_int8s
+libpg_query/plpgsql_record.sql:473 requireFunctionSearchPath: build_ordered_int8s_2
+libpg_query/plpgsql_record.sql:480 requireFunctionSearchPath: build_ordered_int8s_3
+libpg_query/plpgsql_record.sql:487 requireFunctionSearchPath: build_ordered_int8s_4
+libpg_query/plpgsql_record.sql:494 requireFunctionSearchPath: build_ordered_int8s_a
+libpg_query/plpgsql_record.sql:572 requireFunctionSearchPath: compresult
+libpg_query/plpgsql_simple.sql:9 requireFunctionSearchPath: simplecaller
+libpg_query/plpgsql_simple.sql:30 requireFunctionSearchPath: simple1.simpletarget
+libpg_query/plpgsql_simple.sql:33 requireFunctionSearchPath: simpletarget
+libpg_query/plpgsql_simple.sql:36 requireFunctionSearchPath: simplecaller
+libpg_query/plpgsql_simple.sql:69 requireFunctionSearchPath: simplecaller
+libpg_query/plpgsql_simple.sql:87 requireFunctionSearchPath: simplecaller
+libpg_query/plpgsql_transaction.sql:4 requireFunctionSearchPath: transaction_test1
+libpg_query/plpgsql_transaction.sql:57 requireFunctionSearchPath: transaction_test2
+libpg_query/plpgsql_transaction.sql:79 requireFunctionSearchPath: transaction_test3
+libpg_query/plpgsql_transaction.sql:94 requireFunctionSearchPath: transaction_test4
+libpg_query/plpgsql_transaction.sql:107 requireFunctionSearchPath: transaction_test5
+libpg_query/plpgsql_transaction.sql:120 requireFunctionSearchPath: transaction_test5b
+libpg_query/plpgsql_transaction.sql:135 requireFunctionSearchPath: transaction_test6
+libpg_query/plpgsql_transaction.sql:149 requireFunctionSearchPath: transaction_test7
+libpg_query/plpgsql_transaction.sql:161 requireFunctionSearchPath: transaction_test8
+libpg_query/plpgsql_transaction.sql:436 requireFunctionSearchPath: cursor_fail_during_commit
+libpg_query/plpgsql_transaction.sql:455 requireFunctionSearchPath: cursor_fail_during_rollback
+libpg_query/plpgsql_transaction.sql:536 requireFunctionSearchPath: transaction_test9b
+libpg_query/plpgsql_transaction.sql:555 requireFunctionSearchPath: transaction_test10a
+libpg_query/plpgsql_transaction.sql:566 requireFunctionSearchPath: transaction_test10b
+libpg_query/plpgsql_transaction.sql:579 requireFunctionSearchPath: transaction_test11
+libpg_query/plpgsql_trap.sql:5 requireFunctionSearchPath: trap_zero_divide
+libpg_query/plpgsql_trap.sql:37 requireFunctionSearchPath: trap_matching_test
+libpg_query/plpgsql_trap.sql:65 requireFunctionSearchPath: subxact_rollback_semantics
+libpg_query/plpgsql_trap.sql:86 requireFunctionSearchPath: trap_timeout
+libpg_query/plpgsql_trap.sql:107 requireFunctionSearchPath: test_variable_storage
+libpg_query/plpgsql_trap.sql:136 requireFunctionSearchPath: trap_foreign_key
+libpg_query/plpgsql_trap.sql:148 requireFunctionSearchPath: trap_foreign_key_2
+libpg_query/plpgsql_trigger.sql:5 requireFunctionSearchPath: testtr_trigger
+matview.sql:236 requireFunctionSearchPath: mvtest_drop_the_index
+matview.sql:253 requireFunctionSearchPath: mvtest_func
+memoize.sql:7 requireFunctionSearchPath: explain_memoize
+multirangetypes.sql:868 requireFunctionSearchPath: mr_polymorphic
+object_address.sql:36 requireFunctionSearchPath: addr_nsp.trig
+partition_prune.sql:547 requireFunctionSearchPath: list_part_fn
+partition_prune.sql:572 requireFunctionSearchPath: explain_parallel_append
+plancache.sql:59 requireFunctionSearchPath: cache_test
+plancache.sql:82 requireFunctionSearchPath: cache_test_2
+plancache.sql:146 requireFunctionSearchPath: cachebug
+plpgsql.sql:130 requireFunctionSearchPath: tg_room_au
+plpgsql.sql:147 requireFunctionSearchPath: tg_room_ad
+plpgsql.sql:162 requireFunctionSearchPath: tg_wslot_biu
+plpgsql.sql:179 requireFunctionSearchPath: tg_pfield_au
+plpgsql.sql:196 requireFunctionSearchPath: tg_pfield_ad
+plpgsql.sql:211 requireFunctionSearchPath: tg_pslot_biu
+plpgsql.sql:232 requireFunctionSearchPath: tg_system_au
+plpgsql.sql:249 requireFunctionSearchPath: tg_iface_biu
+plpgsql.sql:277 requireFunctionSearchPath: tg_hub_a
+plpgsql.sql:307 requireFunctionSearchPath: tg_hub_adjustslots
+plpgsql.sql:337 requireFunctionSearchPath: tg_hslot_biu
+plpgsql.sql:374 requireFunctionSearchPath: tg_hslot_bd
+plpgsql.sql:397 requireFunctionSearchPath: tg_chkslotname
+plpgsql.sql:426 requireFunctionSearchPath: tg_chkslotlink
+plpgsql.sql:455 requireFunctionSearchPath: tg_chkbacklink
+plpgsql.sql:478 requireFunctionSearchPath: tg_pslot_bu
+plpgsql.sql:507 requireFunctionSearchPath: tg_wslot_bu
+plpgsql.sql:536 requireFunctionSearchPath: tg_pline_bu
+plpgsql.sql:565 requireFunctionSearchPath: tg_iface_bu
+plpgsql.sql:594 requireFunctionSearchPath: tg_hslot_bu
+plpgsql.sql:623 requireFunctionSearchPath: tg_phone_bu
+plpgsql.sql:650 requireFunctionSearchPath: tg_backlink_a
+plpgsql.sql:699 requireFunctionSearchPath: tg_backlink_set
+plpgsql.sql:755 requireFunctionSearchPath: tg_backlink_unset
+plpgsql.sql:802 requireFunctionSearchPath: tg_slotlink_a
+plpgsql.sql:857 requireFunctionSearchPath: tg_slotlink_set
+plpgsql.sql:943 requireFunctionSearchPath: tg_slotlink_unset
+plpgsql.sql:1009 requireFunctionSearchPath: pslot_backlink_view
+plpgsql.sql:1054 requireFunctionSearchPath: pslot_slotlink_view
+plpgsql.sql:1090 requireFunctionSearchPath: wslot_slotlink_view
+plpgsql.sql:1429 requireFunctionSearchPath: recursion_test
+plpgsql.sql:1447 requireFunctionSearchPath: test_found
+plpgsql.sql:1490 requireFunctionSearchPath: test_table_func_rec
+plpgsql.sql:1502 requireFunctionSearchPath: test_table_func_row
+plpgsql.sql:1514 requireFunctionSearchPath: test_ret_set_scalar
+plpgsql.sql:1526 requireFunctionSearchPath: test_ret_set_rec_dyn
+plpgsql.sql:1545 requireFunctionSearchPath: test_ret_rec_dyn
+plpgsql.sql:1565 requireFunctionSearchPath: f1
+plpgsql.sql:1575 requireFunctionSearchPath: f1
+plpgsql.sql:1584 requireFunctionSearchPath: f1
+plpgsql.sql:1595 requireFunctionSearchPath: f1
+plpgsql.sql:1612 requireFunctionSearchPath: f1
+plpgsql.sql:1621 requireFunctionSearchPath: f1
+plpgsql.sql:1630 requireFunctionSearchPath: f1
+plpgsql.sql:1647 requireFunctionSearchPath: f1
+plpgsql.sql:1656 requireFunctionSearchPath: f1
+plpgsql.sql:1688 requireFunctionSearchPath: f1
+plpgsql.sql:1697 requireFunctionSearchPath: f1
+plpgsql.sql:1707 requireFunctionSearchPath: f1
+plpgsql.sql:1720 requireFunctionSearchPath: f1
+plpgsql.sql:1732 requireFunctionSearchPath: f1
+plpgsql.sql:1746 requireFunctionSearchPath: duplic
+plpgsql.sql:1758 requireFunctionSearchPath: duplic
+plpgsql.sql:1779 requireFunctionSearchPath: perform_simple_func
+plpgsql.sql:1789 requireFunctionSearchPath: perform_test_func
+plpgsql.sql:1821 requireFunctionSearchPath: sp_id_user
+plpgsql.sql:1834 requireFunctionSearchPath: sp_add_user
+plpgsql.sql:1868 requireFunctionSearchPath: return_unnamed_refcursor
+plpgsql.sql:1877 requireFunctionSearchPath: use_refcursor
+plpgsql.sql:1890 requireFunctionSearchPath: return_refcursor
+plpgsql.sql:1897 requireFunctionSearchPath: refcursor_test1
+plpgsql.sql:1917 requireFunctionSearchPath: refcursor_test2
+plpgsql.sql:1937 requireFunctionSearchPath: constant_refcursor
+plpgsql.sql:1949 requireFunctionSearchPath: constant_refcursor
+plpgsql.sql:1963 requireFunctionSearchPath: namedparmcursor_test1
+plpgsql.sql:1983 requireFunctionSearchPath: namedparmcursor_test2
+plpgsql.sql:2041 requireFunctionSearchPath: namedparmcursor_test7
+plpgsql.sql:2053 requireFunctionSearchPath: namedparmcursor_test8
+plpgsql.sql:2067 requireFunctionSearchPath: namedparmcursor_test9
+plpgsql.sql:2098 requireFunctionSearchPath: raise_test3
+plpgsql.sql:2110 requireFunctionSearchPath: reraise_test
+plpgsql.sql:2167 requireFunctionSearchPath: void_return_expr
+plpgsql.sql:2175 requireFunctionSearchPath: missing_return_expr
+plpgsql.sql:2192 requireFunctionSearchPath: execute_into_test
+plpgsql.sql:2221 requireFunctionSearchPath: excpt_test1
+plpgsql.sql:2223 unknownColumn: sqlerrm
+plpgsql.sql:2223 unknownColumn: sqlstate
+plpgsql.sql:2229 requireFunctionSearchPath: excpt_test2
+plpgsql.sql:2233 unknownColumn: sqlerrm
+plpgsql.sql:2233 unknownColumn: sqlstate
+plpgsql.sql:2240 requireFunctionSearchPath: excpt_test3
+plpgsql.sql:2261 requireFunctionSearchPath: excpt_test4
+plpgsql.sql:2274 requireFunctionSearchPath: raise_exprs
+plpgsql.sql:2291 requireFunctionSearchPath: multi_datum_use
+plpgsql.sql:2312 requireFunctionSearchPath: stricttest
+plpgsql.sql:2322 requireFunctionSearchPath: stricttest
+plpgsql.sql:2332 requireFunctionSearchPath: stricttest
+plpgsql.sql:2342 requireFunctionSearchPath: stricttest
+plpgsql.sql:2354 requireFunctionSearchPath: stricttest
+plpgsql.sql:2364 requireFunctionSearchPath: stricttest
+plpgsql.sql:2374 requireFunctionSearchPath: stricttest
+plpgsql.sql:2384 requireFunctionSearchPath: stricttest
+plpgsql.sql:2394 requireFunctionSearchPath: stricttest
+plpgsql.sql:2404 requireFunctionSearchPath: stricttest
+plpgsql.sql:2420 requireFunctionSearchPath: stricttest
+plpgsql.sql:2433 requireFunctionSearchPath: stricttest
+plpgsql.sql:2446 requireFunctionSearchPath: stricttest
+plpgsql.sql:2459 requireFunctionSearchPath: stricttest
+plpgsql.sql:2469 requireFunctionSearchPath: stricttest
+plpgsql.sql:2479 requireFunctionSearchPath: stricttest
+plpgsql.sql:2489 requireFunctionSearchPath: stricttest
+plpgsql.sql:2499 requireFunctionSearchPath: stricttest
+plpgsql.sql:2516 requireFunctionSearchPath: stricttest
+plpgsql.sql:2542 requireFunctionSearchPath: shadowtest
+plpgsql.sql:2554 requireFunctionSearchPath: shadowtest
+plpgsql.sql:2566 requireFunctionSearchPath: shadowtest
+plpgsql.sql:2579 requireFunctionSearchPath: shadowtest
+plpgsql.sql:2592 requireFunctionSearchPath: shadowtest
+plpgsql.sql:2596 noShadowedVariables: f1
+plpgsql.sql:2614 requireFunctionSearchPath: shadowtest
+plpgsql.sql:2711 requireFunctionSearchPath: sc_test
+plpgsql.sql:2728 requireFunctionSearchPath: sc_test
+plpgsql.sql:2745 requireFunctionSearchPath: sc_test
+plpgsql.sql:2762 requireFunctionSearchPath: sc_test
+plpgsql.sql:2767 noConstantExecute: 'select f1 from int4_tbl'
+plpgsql.sql:2779 requireFunctionSearchPath: sc_test
+plpgsql.sql:2784 noConstantExecute: 'select f1 from int4_tbl'
+plpgsql.sql:2797 requireFunctionSearchPath: sc_test
+plpgsql.sql:2819 requireFunctionSearchPath: sc_test
+plpgsql.sql:2840 requireFunctionSearchPath: pl_qual_names
+plpgsql.sql:2862 requireFunctionSearchPath: ret_query1
+plpgsql.sql:2876 requireFunctionSearchPath: ret_query2
+plpgsql.sql:2886 requireFunctionSearchPath: exc_using
+plpgsql.sql:2901 requireFunctionSearchPath: exc_using
+plpgsql.sql:2923 requireFunctionSearchPath: forc01
+plpgsql.sql:2969 requireFunctionSearchPath: forc01
+plpgsql.sql:2985 requireFunctionSearchPath: forc01
+plpgsql.sql:3037 requireFunctionSearchPath: return_dquery
+plpgsql.sql:3054 requireFunctionSearchPath: returnqueryf
+plpgsql.sql:3086 requireFunctionSearchPath: compos
+plpgsql.sql:3098 requireFunctionSearchPath: compos
+plpgsql.sql:3110 requireFunctionSearchPath: compos
+plpgsql.sql:3119 requireFunctionSearchPath: compos
+plpgsql.sql:3128 requireFunctionSearchPath: compos
+plpgsql.sql:3139 requireFunctionSearchPath: composrec
+plpgsql.sql:3151 requireFunctionSearchPath: composrec
+plpgsql.sql:3162 requireFunctionSearchPath: compos
+plpgsql.sql:3178 requireFunctionSearchPath: compos
+plpgsql.sql:3187 requireFunctionSearchPath: compos
+plpgsql.sql:3199 requireFunctionSearchPath: compos
+plpgsql.sql:3211 requireFunctionSearchPath: compos
+plpgsql.sql:3226 requireFunctionSearchPath: raise_test
+plpgsql.sql:3240 requireFunctionSearchPath: raise_test
+plpgsql.sql:3253 requireFunctionSearchPath: raise_test
+plpgsql.sql:3267 requireFunctionSearchPath: raise_test
+plpgsql.sql:3280 requireFunctionSearchPath: raise_test
+plpgsql.sql:3292 requireFunctionSearchPath: raise_test
+plpgsql.sql:3300 requireFunctionSearchPath: raise_test
+plpgsql.sql:3308 requireFunctionSearchPath: raise_test
+plpgsql.sql:3316 requireFunctionSearchPath: raise_test
+plpgsql.sql:3325 requireFunctionSearchPath: raise_test
+plpgsql.sql:3334 requireFunctionSearchPath: raise_test
+plpgsql.sql:3343 requireFunctionSearchPath: raise_test
+plpgsql.sql:3352 requireFunctionSearchPath: zero_divide
+plpgsql.sql:3359 requireFunctionSearchPath: raise_test
+plpgsql.sql:3367 requireFunctionSearchPath: stacked_diagnostics_test
+plpgsql.sql:3385 requireFunctionSearchPath: stacked_diagnostics_test
+plpgsql.sql:3403 requireFunctionSearchPath: stacked_diagnostics_test
+plpgsql.sql:3423 requireFunctionSearchPath: raise_test
+plpgsql.sql:3440 requireFunctionSearchPath: stacked_diagnostics_test
+plpgsql.sql:3471 requireFunctionSearchPath: vari
+plpgsql.sql:3486 requireFunctionSearchPath: pleast
+plpgsql.sql:3503 requireFunctionSearchPath: pleast
+plpgsql.sql:3518 requireFunctionSearchPath: tftest
+plpgsql.sql:3526 requireFunctionSearchPath: tftest
+plpgsql.sql:3539 requireFunctionSearchPath: rttest
+plpgsql.sql:3562 requireFunctionSearchPath: rttest
+plpgsql.sql:3571 requireFunctionSearchPath: rttest
+plpgsql.sql:3587 requireFunctionSearchPath: leaker_1
+plpgsql.sql:3600 requireFunctionSearchPath: leaker_2
+plpgsql.sql:3621 requireFunctionSearchPath: nonsimple_expr_test
+plpgsql.sql:3640 requireFunctionSearchPath: nonsimple_expr_test
+plpgsql.sql:3664 requireFunctionSearchPath: recurse
+plpgsql.sql:3684 requireFunctionSearchPath: error2
+plpgsql.sql:3708 requireFunctionSearchPath: cast_invoker
+plpgsql.sql:3741 requireFunctionSearchPath: fail
+plpgsql.sql:3756 requireFunctionSearchPath: strtest
+plpgsql.sql:3765 requireFunctionSearchPath: strtest
+plpgsql.sql:3776 requireFunctionSearchPath: strtest
+plpgsql.sql:3785 requireFunctionSearchPath: strtest
+plpgsql.sql:3923 requireFunctionSearchPath: unreserved_test
+plpgsql.sql:3934 requireFunctionSearchPath: unreserved_test
+plpgsql.sql:3945 requireFunctionSearchPath: unreserved_test
+plpgsql.sql:3965 requireFunctionSearchPath: foreach_test
+plpgsql.sql:3979 requireFunctionSearchPath: foreach_test
+plpgsql.sql:3983 plpgsqlTypeMismatch: foreach x slice 1 in array $1 loop
+plpgsql.sql:3994 requireFunctionSearchPath: foreach_test
+plpgsql.sql:4009 requireFunctionSearchPath: foreach_test
+plpgsql.sql:4029 requireFunctionSearchPath: foreach_test
+plpgsql.sql:4043 requireFunctionSearchPath: foreach_test
+plpgsql.sql:4058 requireFunctionSearchPath: foreach_test
+plpgsql.sql:4081 requireFunctionSearchPath: arrayassign1
+plpgsql.sql:4099 requireFunctionSearchPath: testoa
+plpgsql.sql:4121 requireFunctionSearchPath: returns_rw_array
+plpgsql.sql:4127 requireFunctionSearchPath: consumes_rw_array
+plpgsql.sql:4168 requireFunctionSearchPath: inner_func
+plpgsql.sql:4182 requireFunctionSearchPath: outer_func
+plpgsql.sql:4194 requireFunctionSearchPath: outer_outer_func
+plpgsql.sql:4215 requireFunctionSearchPath: inner_func
+plpgsql.sql:4237 requireFunctionSearchPath: outer_func
+plpgsql.sql:4249 requireFunctionSearchPath: outer_outer_func
+plpgsql.sql:4270 requireFunctionSearchPath: current_function
+plpgsql.sql:4344 requireFunctionSearchPath: plpgsql_domain_check
+plpgsql.sql:4366 requireFunctionSearchPath: plpgsql_arr_domain_check
+plpgsql.sql:4393 requireFunctionSearchPath: transition_table_base_ins_func
+plpgsql.sql:4403 noConstantExecute: $q$ EXPLAIN (TIMING off, COSTS off, VERBOSE on) SELECT * FROM newtable $q$
+plpgsql.sql:4430 requireFunctionSearchPath: transition_table_base_upd_func
+plpgsql.sql:4440 noConstantExecute: $q$ EXPLAIN (TIMING off, COSTS off, VERBOSE on) SELECT * FROM oldtable ot FULL J…
+plpgsql.sql:4485 requireFunctionSearchPath: transition_table_level1_ri_parent_del_func
+plpgsql.sql:4505 requireFunctionSearchPath: transition_table_level1_ri_parent_upd_func
+plpgsql.sql:4534 requireFunctionSearchPath: transition_table_level2_ri_child_insupd_func
+plpgsql.sql:4584 requireFunctionSearchPath: transition_table_level2_bad_usage_func
+plpgsql.sql:4640 requireFunctionSearchPath: alter_table_under_transition_tables_upd_func
+plpgsql.sql:4691 requireFunctionSearchPath: multi_test_trig
+plpgsql.sql:4734 requireFunctionSearchPath: list_partitioned_table
+polymorphism.sql:555 requireFunctionSearchPath: bleat
+polymorphism.sql:587 requireFunctionSearchPath: add_group
+privileges.sql:1448 requireFunctionSearchPath: terminate_nothrow
+psql.sql:1324 requireFunctionSearchPath: psql_df_plpgsql
+psql.sql:1407 requireFunctionSearchPath: warn
+publication.sql:215 requireFunctionSearchPath: testpub_rf_func2
+random.sql:29 requireFunctionSearchPath: ks_test_uniform_random
+random.sql:75 requireFunctionSearchPath: ks_test_normal_random
+rangefuncs.sql:174 requireFunctionSearchPath: getrngfunc8
+rangefuncs.sql:185 requireFunctionSearchPath: getrngfunc9
+rangefuncs.sql:237 requireFunctionSearchPath: rngfunc_mat
+rangefuncs.sql:492 requireFunctionSearchPath: noticetrigger
+rowsecurity.sql:39 requireFunctionSearchPath: f_leak
+rowsecurity.sql:2138 requireFunctionSearchPath: op_leak
+select_distinct.sql:131 requireFunctionSearchPath: distinct_func
+select_distinct.sql:142 requireFunctionSearchPath: distinct_func
+select_parallel.sql:5 requireFunctionSearchPath: sp_parallel_restricted
+select_parallel.sql:224 requireFunctionSearchPath: explain_parallel_sort_stats
+select_parallel.sql:270 requireFunctionSearchPath: sp_simple_func
+select_parallel.sql:353 requireFunctionSearchPath: make_record
+select_parallel.sql:443 requireFunctionSearchPath: make_some_array
+select_views.sql:17 requireFunctionSearchPath: f_leak
+sqljson.sql:413 requireFunctionSearchPath: volatile_one
+sqljson.sql:414 requireFunctionSearchPath: stable_one
+stats.sql:132 requireFunctionSearchPath: stats_test_func1
+stats.sql:134 requireFunctionSearchPath: stats_test_func2
+stats.sql:779 requireFunctionSearchPath: wait_for_hot_stats
+stats_ext.sql:10 requireFunctionSearchPath: check_estimated_rows
+subselect.sql:784 requireFunctionSearchPath: tattle
+subselect.sql:841 requireFunctionSearchPath: explain_sq_limit
+transactions.sql:322 requireFunctionSearchPath: max_xacttest
+transactions.sql:330 requireFunctionSearchPath: max_xacttest
+transactions.sql:358 requireFunctionSearchPath: inverse
+transactions.sql:413 requireFunctionSearchPath: invert
+transactions.sql:416 requireFunctionSearchPath: create_temp_tab
+triggers.sql:154 requireFunctionSearchPath: f1_times_10
+triggers.sql:304 requireFunctionSearchPath: trigger_func
+triggers.sql:430 requireFunctionSearchPath: dummy_update_func
+triggers.sql:487 requireFunctionSearchPath: trigtest
+triggers.sql:534 requireFunctionSearchPath: trigger_data
+triggers.sql:607 requireFunctionSearchPath: mytrigger
+triggers.sql:630 requireFunctionSearchPath: mytrigger
+triggers.sql:650 requireFunctionSearchPath: serializable_update_trig
+triggers.sql:892 requireFunctionSearchPath: city_insert
+triggers.sql:922 requireFunctionSearchPath: city_delete
+triggers.sql:933 requireFunctionSearchPath: city_update
+triggers.sql:994 requireFunctionSearchPath: no_op_trig_fn
+triggers.sql:1063 requireFunctionSearchPath: depth_a_tf
+triggers.sql:1075 requireFunctionSearchPath: depth_b_tf
+triggers.sql:1095 requireFunctionSearchPath: depth_c_tf
+triggers.sql:1137 requireFunctionSearchPath: parent_upd_func
+triggers.sql:1151 requireFunctionSearchPath: parent_del_func
+triggers.sql:1162 requireFunctionSearchPath: child_ins_func
+triggers.sql:1173 requireFunctionSearchPath: child_del_func
+triggers.sql:1200 requireFunctionSearchPath: parent_del_func
+triggers.sql:1233 requireFunctionSearchPath: self_ref_trigger_ins_func
+triggers.sql:1247 requireFunctionSearchPath: self_ref_trigger_del_func
+triggers.sql:1285 requireFunctionSearchPath: update_stmt_notice
+triggers.sql:1315 requireFunctionSearchPath: trigger_ddl_func
+triggers.sql:1326 requireFunctionSearchPath: trigger_ddl_func
+triggers.sql:1343 requireFunctionSearchPath: upsert_before_func
+triggers.sql:1364 requireFunctionSearchPath: upsert_after_func
+triggers.sql:1413 requireFunctionSearchPath: trigger_nothing
+triggers.sql:1487 requireFunctionSearchPath: trigger_notice
+triggers.sql:1596 requireFunctionSearchPath: trigger_notice
+triggers.sql:1629 requireFunctionSearchPath: trigger_notice
+triggers.sql:1651 requireFunctionSearchPath: bark
+triggers.sql:1653 requireFunctionSearchPath: trigger_notice_ab
+triggers.sql:1693 requireFunctionSearchPath: parted_trigfunc
+triggers.sql:1704 requireFunctionSearchPath: parted_trigfunc
+triggers.sql:1712 requireFunctionSearchPath: parted_trigfunc
+triggers.sql:1730 requireFunctionSearchPath: parted_trigfunc2
+triggers.sql:1750 requireFunctionSearchPath: parted_trigfunc
+triggers.sql:1888 requireFunctionSearchPath: trig_nothing
+triggers.sql:1949 requireFunctionSearchPath: tgf
+triggers.sql:1986 requireFunctionSearchPath: dump_insert
+triggers.sql:1996 requireFunctionSearchPath: dump_update
+triggers.sql:2007 requireFunctionSearchPath: dump_delete
+triggers.sql:2141 requireFunctionSearchPath: intercept_insert
+triggers.sql:2199 requireFunctionSearchPath: dump_update_new
+triggers.sql:2207 requireFunctionSearchPath: dump_update_old
+triggers.sql:2642 requireFunctionSearchPath: funcA
+triggers.sql:2648 requireFunctionSearchPath: funcB
+triggers.sql:2726 requireFunctionSearchPath: trigger_parted_trigfunc
+triggers.sql:2752 requireFunctionSearchPath: convslot_trig1
+triggers.sql:2763 requireFunctionSearchPath: convslot_trig2
+triggers.sql:2780 requireFunctionSearchPath: convslot_trig3
+triggers.sql:2818 requireFunctionSearchPath: convslot_trig4
+triggers.sql:2843 requireFunctionSearchPath: f
+truncate.sql:136 requireFunctionSearchPath: trunctrigger
+truncate.sql:250 requireFunctionSearchPath: tp_ins_data
+truncate.sql:256 requireFunctionSearchPath: tp_chk_data
+txid.sql:88 requireFunctionSearchPath: test_future_xid_status
+union.sql:512 requireFunctionSearchPath: expensivefunc
+updatable_views.sql:316 requireFunctionSearchPath: rw_view1_trig_fn
+updatable_views.sql:778 requireFunctionSearchPath: rw_view1_trig_fn
+updatable_views.sql:1089 requireFunctionSearchPath: base_tbl_trig_fn
+updatable_views.sql:1117 requireFunctionSearchPath: rw_view1_trig_fn
+updatable_views.sql:1192 requireFunctionSearchPath: snoop
+updatable_views.sql:1202 requireFunctionSearchPath: leakproof
+updatable_views.sql:1671 requireFunctionSearchPath: base_tab_def_view_instrig_func
+update.sql:266 requireFunctionSearchPath: trans_updatetrigfunc
+update.sql:307 requireFunctionSearchPath: func_parted_mod_b
+update.sql:355 requireFunctionSearchPath: func_d_1_15
+update.sql:426 requireFunctionSearchPath: trigfunc
+update.sql:594 requireFunctionSearchPath: func_parted_mod_b
+update.sql:613 requireFunctionSearchPath: func_parted_mod_b
+update.sql:642 requireFunctionSearchPath: dummy_hashint4
+with.sql:1560 requireFunctionSearchPath: y_trigger
+with.sql:1601 requireFunctionSearchPath: y_trigger
+xid.sql:157 requireFunctionSearchPath: test_future_xid_status
+
+Not checked
+enum.sql:229 failed: error returned from database: anyenumtype option should be specified (anyenum ty…
+guc.sql:244 failed: error returned from database: permission denied for schema public
+guc.sql:261 failed: error returned from database: permission denied for schema public
+guc.sql:274 failed: error returned from database: permission denied for schema public
+plpgsql.sql:4721 not checked: a trigger function no trigger uses, or a `%TYPE` argument
+triggers.sql:713 not checked: a trigger function no trigger uses, or a `%TYPE` argument
+triggers.sql:1402 not checked: a trigger function no trigger uses, or a `%TYPE` argument
