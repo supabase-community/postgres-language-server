@@ -118,6 +118,10 @@ Before the [`typecheck` rules](../features/type_checking.md), the language serve
 - The language server connects to the database only to load its schema, not to check a file. Saving a file no longer runs anything.
 - `typecheck.enabled` and `linter.groups.typecheck` stay, and only govern the `typecheck` rules. `-- pgls-ignore typecheck` still suppresses them.
 
+## `requireConcurrentIndexCreation` is recommended
+
+[`requireConcurrentIndexCreation`](../reference/rules/require-concurrent-index-creation.md) is in the recommended preset in 1.0: it flags `CREATE INDEX` without `CONCURRENTLY`, unless the table was created earlier in the same transaction. `--fix` only adds `CONCURRENTLY` where the statement surely runs outside a transaction block, see the rule's page. Turn it off with `"requireConcurrentIndexCreation": "off"` in `linter.rules`.
+
 ## The formatter is no longer a preview
 
 The [formatter](../features/formatting.md) is no longer a preview in 1.0. It is still off by default: turn it on with `format.enabled`.
