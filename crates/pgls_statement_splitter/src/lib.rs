@@ -1176,6 +1176,26 @@ SELECT 1",
             .expect_statements(vec!["insert into tbl (id) select 1", "select 3"]);
     }
 
+    /// `TABLE u` is a query, so it's the query of an `INSERT INTO`, and a `SELECT` after it starts
+    /// a statement. Found by the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn insert_with_table() {
+        for insert in [
+            "insert into t table u",
+            "insert into t (a) table u",
+            "insert into t table only u",
+            "insert into t table u *",
+            "insert into t overriding system value table s.u",
+            "with c as (select 1) insert into t table u",
+            "create table t as table u",
+        ] {
+            Tester::from(format!("{insert}\nselect a").as_str())
+                .expect_statements(vec![insert, "select a"]);
+        }
+        Tester::from("insert into s.table select 1")
+            .expect_statements(vec!["insert into s.table select 1"]);
+    }
+
     #[test]
     fn insert_with_cte() {
         let insert = "INSERT INTO target (id)
