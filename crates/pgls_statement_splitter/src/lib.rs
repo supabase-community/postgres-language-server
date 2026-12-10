@@ -1060,18 +1060,37 @@ END;";
         }
     }
 
-    /// No expression holds a `SELECT` or `CREATE` outside parentheses, so one after a finished
-    /// statement ends an open `CASE` outside `BEGIN ATOMIC`. A `case` after a keyword that is a
-    /// name, e.g. the column `int` in `select#int case`, opened a block that took the statement
-    /// after it up to the next `;`. Found by the `splitter_vs_parser` fuzz target.
+    /// A statement keyword after a finished statement ends an open `CASE` outside `BEGIN
+    /// ATOMIC`, as a statement that ends in an open `CASE` doesn't parse. A `case` after a keyword
+    /// that is a name, e.g. the column `int` in `select#int case`, opened a block that took the
+    /// statement after it up to the next `;`. Found by the `splitter_vs_parser` fuzz target.
     #[test]
     fn statement_keyword_ends_an_open_case() {
         for (first, next) in [
             ("select#int case", "SELECT ''"),
             ("select before case from t", "select 1;"),
             ("select before case", "create table t ();"),
+            ("select class case", "INSERT INTO t SELECT 1;"),
+            ("select before case from t", "update t set a = 1"),
+            ("select before case", "delete from t;"),
+            ("select before case", "alter table t add c int;"),
+            (
+                "select before case",
+                "with x as (select 1) select * from x;",
+            ),
+            (
+                "select case when a then b end case",
+                "insert into t select 1;",
+            ),
         ] {
             Tester::from(format!("{first}\n{next}").as_str()).expect_statements(vec![first, next]);
+        }
+        for sql in [
+            "select case when insert then 1 end from t;",
+            "select case when update between 1 and 2 then 1 end from t;",
+            "select case when a\ninsert into t select 1;",
+        ] {
+            Tester::from(sql).assert_single_statement();
         }
         Tester::from("select case when a in (select 1) then (select 2) end from t\nselect 1")
             .expect_statements(vec![
