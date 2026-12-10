@@ -24,15 +24,11 @@ use super::{StatementId, analysis::DocumentAnalysis};
 use crate::workspace::ProjectKey;
 
 mod budget;
-#[cfg(feature = "db")]
-mod database;
 mod parse;
 mod tree;
 mod walk;
 
 pub(crate) use budget::CacheBudget;
-#[cfg(feature = "db")]
-pub(crate) use database::{DatabaseDiagnostics, DatabaseResults, StatementDatabaseResult};
 pub(crate) use parse::{Embedded, ParseResult};
 use parse::{ParseEntries, PgQueryStore};
 use tree::TreeSitterStore;

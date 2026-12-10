@@ -16,7 +16,7 @@ use crate::{
     WorkspaceError,
     settings::{PathSettings, Settings, WorkspaceSettings},
     workspace::{
-        NestedSettingsError, ProjectKey, SchemaCacheScope, UpdateNestedSettingsParams,
+        NestedSettingsError, ProjectKey, SnapshotScope, UpdateNestedSettingsParams,
         UpdateNestedSettingsResult, UpdateSettingsParams,
     },
 };
@@ -27,7 +27,6 @@ use super::{
     backoff::BackoffDurations,
     catalogs::{CatalogError, CatalogStatus, LoadId},
     connection_key::ConnectionKey,
-    document_cache::DatabaseResults,
 };
 use super::{
     document::{Document, DocumentSettings, Generations},
@@ -61,19 +60,8 @@ pub(super) enum Event {
     /// A statement executed on the connection of `key` may have changed its schema.
     #[cfg(feature = "db")]
     SchemaMayHaveChanged { key: ConnectionKey },
-    /// A request asks to check the document at `path` of `generation` against the database.
-    #[cfg(feature = "db")]
-    Check { path: PgLSPath, generation: u64 },
-    /// The checks of [`Effect::CheckDatabase`] of the document at `path` of `generation` found
-    /// `results`. They're dropped if the document changed since.
-    #[cfg(feature = "db")]
-    DatabaseChecked {
-        path: PgLSPath,
-        generation: u64,
-        results: DatabaseResults,
-    },
     /// The client asked to load the catalogs of `scope` again.
-    InvalidateCatalog { scope: SchemaCacheScope },
+    InvalidateCatalog { scope: SnapshotScope },
     /// The catalog from JSON was set or cleared.
     SchemaJson(Option<Arc<Snapshot>>),
     /// A deadline of [`WorkspaceState::next_deadline`] passed.
@@ -91,10 +79,6 @@ pub(super) enum Effect {
     /// Close the pools of the connection of `key`: no settings use it, or it was idle.
     #[cfg(feature = "db")]
     DropConnection { key: ConnectionKey },
-    /// Check the document at `path` of `generation` against the database (typecheck), and step [`Event::DatabaseChecked`]. The checks stop starting statements
-    /// once the document changed.
-    #[cfg(feature = "db")]
-    CheckDatabase { path: PgLSPath, generation: u64 },
 }
 
 /// The documents, the settings and the catalogs of a workspace. Plain data, without locks, I/O
@@ -200,25 +184,6 @@ impl WorkspaceState {
             }
             #[cfg(feature = "db")]
             Event::SchemaMayHaveChanged { key } => self.catalogs.schema_may_have_changed(&key),
-            #[cfg(feature = "db")]
-            Event::Check { path, generation } => {
-                if self.has_generation(&path, generation) {
-                    effects.push(Effect::CheckDatabase { path, generation });
-                }
-            }
-            #[cfg(feature = "db")]
-            Event::DatabaseChecked {
-                path,
-                generation,
-                results,
-            } => {
-                // Results of a previous content would be reused for the statements of this one.
-                if let Some(doc) = self.documents.get_mut(&path)
-                    && doc.generation() == generation
-                {
-                    Arc::make_mut(doc).set_database_results(results);
-                }
-            }
             Event::InvalidateCatalog { scope } => self.catalogs.invalidate(scope),
             Event::SchemaJson(json) => self.catalogs.set_json(json),
             #[cfg(feature = "db")]
@@ -308,9 +273,6 @@ impl WorkspaceState {
             )
                 .hash(state);
             std::mem::discriminant(&doc.migration_tool()).hash(state);
-            let results = doc.database_results().reuse(doc.top_level_statements());
-            let spans: Vec<_> = results.diagnostics.iter().map(|d| d.span()).collect();
-            (spans, results.unchecked).hash(state);
         }
         self.catalogs.fingerprint(state, loads);
     }
@@ -659,110 +621,6 @@ impl WorkspaceState {
         assert!(
             pools.is_empty() || self.next_deadline().is_some(),
             "W5: pools without a deadline"
-        );
-    }
-}
-
-#[cfg(all(test, feature = "db"))]
-mod tests {
-    use super::*;
-
-    /// The results of the database checks are only kept for the content they checked: a check of
-    /// content that changed doesn't start, and results that arrive after a change are dropped.
-    /// Results of the current content are kept and reused for the statements that later edits
-    /// leave unchanged, while a read that took the document before keeps what it had.
-    #[test]
-    fn database_results_are_only_kept_for_the_checked_content() {
-        use pgls_text_size::TextRange;
-
-        use super::super::{StatementId, document_cache::StatementDatabaseResult};
-
-        let path = PgLSPath::new("file.sql");
-        let mut state = WorkspaceState::default();
-        let project_key = state.register_project(PathBuf::new(), None);
-        drop(
-            state
-                .open(project_key, path.clone(), "select a;".into(), 1)
-                .1,
-        );
-
-        let generation = |state: &WorkspaceState| state.document(&path).unwrap().generation();
-        let check = |state: &mut WorkspaceState, generation: u64| {
-            let mut effects = Vec::new();
-            let check = Event::Check {
-                path: path.clone(),
-                generation,
-            };
-            state.step(Duration::ZERO, check, &mut effects);
-            effects
-        };
-        let checked = |state: &mut WorkspaceState, generation: u64| {
-            // A diagnostic over `select a;`.
-            let results = DatabaseResults::new([(
-                StatementId::new("select a;"),
-                TextRange::new(0.into(), 9.into()),
-                StatementDatabaseResult::checked_with_diagnostic(TextRange::new(
-                    0.into(),
-                    9.into(),
-                )),
-            )]);
-            let checked = Event::DatabaseChecked {
-                path: path.clone(),
-                generation,
-                results,
-            };
-            state.step(Duration::ZERO, checked, &mut Vec::new());
-        };
-        let reused = |doc: &Document| {
-            doc.database_results()
-                .reuse(doc.top_level_statements())
-                .diagnostics
-                .iter()
-                .filter_map(|diagnostic| diagnostic.span())
-                .collect::<Vec<_>>()
-        };
-        let edit = |state: &mut WorkspaceState, content: &str, version: i32| {
-            for stale in state
-                .change(project_key, &path, content.into(), version)
-                .1
-                .into_iter()
-                .flatten()
-            {
-                stale.drop_in_background();
-            }
-        };
-
-        // An edit between the check and its results drops them.
-        let first = generation(&state);
-        assert_eq!(
-            check(&mut state, first),
-            [Effect::CheckDatabase {
-                path: path.clone(),
-                generation: first,
-            }]
-        );
-        edit(&mut state, "select a;\n", 2);
-        checked(&mut state, first);
-        assert!(reused(&state.document(&path).unwrap()).is_empty());
-        // A check of content that changed doesn't start.
-        assert!(check(&mut state, first).is_empty());
-
-        let current = generation(&state);
-        assert_eq!(check(&mut state, current).len(), 1);
-        let read = state.document(&path).unwrap();
-        checked(&mut state, current);
-        assert_eq!(
-            reused(&state.document(&path).unwrap()),
-            [TextRange::new(0.into(), 9.into())]
-        );
-        assert!(reused(&read).is_empty());
-        assert_eq!(generation(&state), current);
-
-        // An edit of another statement keeps them, at the statement's new place.
-        edit(&mut state, "select 1;\nselect a;\n", 3);
-        assert_eq!(
-            reused(&state.document(&path).unwrap()),
-            [TextRange::new(10.into(), 19.into())]
         );
     }
 }

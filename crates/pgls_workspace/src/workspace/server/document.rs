@@ -21,8 +21,6 @@ use pgls_templating::Template;
 use crate::diagnostics::FileTooLarge;
 use crate::workspace::ProjectKey;
 
-#[cfg(feature = "db")]
-use super::document_cache::DatabaseResults;
 use super::{
     document_cache::{ContentChange, DocumentCache, DocumentCacheStats, ParseResult, StaleEntries},
     statement_identifier::StatementId,
@@ -64,13 +62,6 @@ pub(crate) struct Document {
     /// Whether the content is larger than `max_size`. Then it is neither split nor parsed: the
     /// document has no statements, and its only diagnostic is [`FileTooLarge`].
     too_large: bool,
-    /// What the last run of the database checks found per statement. Only the core sets it, from
-    /// [`super::state::Event::DatabaseChecked`] of the document's generation. Unlike the cache,
-    /// only checking against the database again recomputes it. An edit drops the results of the
-    /// statements it removed, and the next run replaces all of it. The language server runs the
-    /// checks again whenever the settings or the database schema change.
-    #[cfg(feature = "db")]
-    database: DatabaseResults,
 }
 
 /// Hands out the generations of documents, see [`Document::generation`]. The open documents get
@@ -156,8 +147,6 @@ impl Document {
             edited_at: None,
             max_size,
             too_large: false,
-            #[cfg(feature = "db")]
-            database: DatabaseResults::default(),
         };
         document.read();
         document
@@ -225,8 +214,6 @@ impl Document {
             self.text(),
             &self.split.ranges,
         );
-        #[cfg(feature = "db")]
-        self.database.remove(&removed);
         self.cache.remove_statements(removed);
         stale
     }
@@ -288,22 +275,6 @@ impl Document {
             },
             self.generation,
         );
-        // The statements around the change are new to the checks against the database, which
-        // only run on save, see `DatabaseResults`.
-        #[cfg(feature = "db")]
-        {
-            let after = old_split.ranges.len().saturating_sub(changed.end);
-            let added = changed.start..self.split.ranges.len().saturating_sub(after);
-            let text = text(&self.content, self.migration_script.preprocessed.as_ref());
-            self.database.edited(
-                self.split
-                    .ranges
-                    .get(added)
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|range| text.get(std::ops::Range::<usize>::from(*range))),
-            );
-        }
         // The statements around the change that are no longer in the document drop what was
         // cached for them, with the statements of their function bodies. The other statements
         // have the same text as before.
@@ -318,8 +289,6 @@ impl Document {
             self.text(),
             &self.split.ranges,
         );
-        #[cfg(feature = "db")]
-        self.database.remove(&removed);
         self.cache.remove_statements(removed);
         stale
     }
@@ -351,19 +320,6 @@ impl Document {
     /// What is cached for the document.
     pub(crate) fn cache(&self) -> &DocumentCache {
         &self.cache
-    }
-
-    /// What the last run of the database checks found, see [`DatabaseResults::reuse`].
-    #[cfg(feature = "db")]
-    pub(crate) fn database_results(&self) -> &DatabaseResults {
-        &self.database
-    }
-
-    /// Keeps what the database checks found for this content, see
-    /// [`super::state::Event::DatabaseChecked`].
-    #[cfg(feature = "db")]
-    pub(crate) fn set_database_results(&mut self, results: DatabaseResults) {
-        self.database = results;
     }
 
     /// Applies the migration tool, the template syntax and the size limit of `settings`. Returns
@@ -423,8 +379,6 @@ impl Document {
                 self.text(),
                 &self.split.ranges,
             );
-            #[cfg(feature = "db")]
-            self.database.remove(&removed);
             self.cache.remove_statements(removed);
         }
         stale
@@ -493,16 +447,6 @@ impl Document {
     /// The ranges of the top-level statements, in file order.
     pub(crate) fn statement_ranges(&self) -> &[TextRange] {
         &self.split.ranges
-    }
-
-    /// The text and the range of each top-level statement, in file order.
-    #[cfg(feature = "db")]
-    pub(crate) fn top_level_statements(&self) -> impl Iterator<Item = (&str, TextRange)> {
-        let text = self.text();
-        self.split
-            .ranges
-            .iter()
-            .filter_map(|range| Some((text.get(std::ops::Range::<usize>::from(*range))?, *range)))
     }
 
     pub(crate) fn get_document_content(&self) -> &str {
