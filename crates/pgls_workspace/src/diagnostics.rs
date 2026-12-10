@@ -38,7 +38,7 @@ pub enum WorkspaceError {
     ProtectedFile(ProtectedFile),
     /// Raised when there's an issue around the VCS integration
     Vcs(VcsDiagnostic),
-    /// Error in the async runtime
+    /// An internal error, e.g. a task that panicked or a schema that doesn't parse
     RuntimeError(RuntimeError),
     /// Error during formatting
     FormatError(FormatError),
@@ -199,7 +199,10 @@ pub struct DisabledVcs {}
 #[diagnostic(
     category = "internalError/runtime",
     severity = Error,
-    message = "An error occurred in the async runtime."
+    message(
+        message({self.message}),
+        description = "{message}"
+    )
 )]
 pub struct RuntimeError {
     message: String,
@@ -414,5 +417,30 @@ Use the `files.maxSize` configuration to change the maximum size of files proces
 impl From<CantLoadExtendFile> for WorkspaceError {
     fn from(value: CantLoadExtendFile) -> Self {
         WorkspaceError::Configuration(ConfigurationDiagnostic::CantLoadExtendFile(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pgls_console::StdDisplay;
+    use pgls_diagnostics::PrintDiagnostic;
+
+    use super::WorkspaceError;
+
+    /// The CLI prints the message and the WASM build shows the description, so both carry the
+    /// cause the caller passed.
+    #[test]
+    fn a_runtime_error_shows_its_message() {
+        let error = WorkspaceError::runtime("Invalid schema JSON: expected value at line 1");
+
+        let printed = StdDisplay(PrintDiagnostic::simple(&error)).to_string();
+        assert!(
+            printed.contains("Invalid schema JSON: expected value at line 1"),
+            "{printed}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "Invalid schema JSON: expected value at line 1"
+        );
     }
 }

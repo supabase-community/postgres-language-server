@@ -625,18 +625,25 @@ impl Document {
         let body = if stmt.is_embedded() {
             None
         } else {
-            self.cache
-                .plpgsql(&stmt.id, self.generation)
+            // The body of a `DO` block has no embedded statements: it is completed as written.
+            let parsed = self.parse(&stmt);
+            let creates_function = matches!(
+                parsed.as_ref(),
+                Ok(ast) if matches!(ast.as_ref(), pgls_query::NodeEnum::CreateFunctionStmt(_))
+            );
+            creates_function
+                .then(|| self.cache.plpgsql(&stmt.id, self.generation))
+                .flatten()
                 .filter(|body| (body.range() + stmt.range.start()).contains_inclusive(position))
+                .map(|body| (parsed, body))
         };
-        let Some(body) = body else {
+        let Some((parsed, body)) = body else {
             let tree = self.tree(&stmt);
             return Some((stmt, tree));
         };
         if body.function().is_some() {
             return None;
         }
-        let parsed = self.parse(&stmt);
         let ast = parsed.as_ref().as_ref().ok()?;
         let UncompiledStatement { statement, blocks } =
             body.uncompiled_at(position - stmt.range.start())?;
@@ -710,21 +717,14 @@ impl Document {
     }
 
     /// The body of the PL/pgSQL function that `stmt` creates, or of the PL/pgSQL `DO` block it
-    /// is, split and compiled, see [`PlpgsqlBody::of`]. That of a function is the one the walk
-    /// and the analyser read, cached per text of the statement; that of a `DO` block, which
-    /// isn't cached, is read again. `None` for other statements and where the body isn't found.
+    /// is, split and compiled, see [`PlpgsqlBody::of`]: the one the walk and the analyser read,
+    /// cached per text of the statement. `None` for other statements and where the body isn't
+    /// found.
     ///
-    /// Cost: a lookup for a function whose body was read; else a scan of the statement, a split
-    /// of the body and one compilation (two for a type that libpg_query doesn't know).
+    /// Cost: a lookup for a body that was read; else a scan of the statement, a split of the
+    /// body and one compilation (two for a type that libpg_query doesn't know).
     pub(crate) fn plpgsql_body(&self, stmt: &DocumentStatement) -> Option<Arc<PlpgsqlBody>> {
-        let parsed = self.parse(stmt);
-        let ast = parsed.as_ref().as_ref().ok()?;
-        match ast.as_ref() {
-            pgls_query::NodeEnum::CreateFunctionStmt(_) => {
-                self.cache.plpgsql(&stmt.id, self.generation)
-            }
-            _ => PlpgsqlBody::of(ast, self.sql(stmt)).map(Arc::new),
-        }
+        self.cache.plpgsql(&stmt.id, self.generation)
     }
 
     /// Where the variables of the PL/pgSQL function that the top-level statement `stmt` creates
@@ -1500,6 +1500,28 @@ $$;";
             format!("{:?}", diagnostic.as_ref().unwrap().message),
             "Invalid statement: syntax error at or near \"DECLAR\""
         );
+    }
+
+    /// The body of a `DO` block is read once: the walk, the analyser and the formatter share it.
+    #[test]
+    fn a_do_block_body_is_compiled_once() {
+        let input = "do $$\nbegin\n  retrun;\nend $$;";
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
+
+        let results = d.walk_inputs();
+
+        assert_eq!(results.len(), 1);
+        let walked = results[0].analysable.as_ref().unwrap().plpgsql.clone();
+        let stmt = d.statements().next().unwrap();
+        let formatted = d.plpgsql_body(&stmt);
+        assert!(
+            walked
+                .zip(formatted)
+                .is_some_and(|(walked, formatted)| Arc::ptr_eq(&walked, &formatted))
+        );
+        let diagnostic = results[0].syntax_error.as_ref().expect("a syntax error");
+        let span = diagnostic.location().span.expect("a span");
+        assert_eq!(&input[span], "retrun");
     }
 
     #[test]

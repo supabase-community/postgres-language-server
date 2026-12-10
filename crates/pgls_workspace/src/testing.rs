@@ -149,18 +149,28 @@ impl TemplateFormat {
         let actual = NormalizedStatements::of(&program(&rendered_formatted));
         // libpg_query reads a named parameter after a type name, like psql's `at :x`, as the
         // typed literal `at $1`, which has the tree of `cast(:x as at)`. To psql, it is the value
-        // of the variable after `at`, like an alias, so the formatter must keep it.
+        // of the variable after `at`, like an alias, so the formatter must keep it. The text is
+        // converted as a whole, so a parameter written in it, like the `$1` of `sysid $1`, may
+        // have the number of a named parameter of another statement: only the ones that the
+        // conversion wrote are placeholders.
         let literal_placeholders = |text: &str| {
             if !converted {
                 return 0;
             }
             let conversion = pgls_lexer::convert_to_positional_params_with_metadata(text);
+            let written = |param: &pgls_query::protobuf::ParamRef| {
+                let Ok(start) = usize::try_from(param.location) else {
+                    return false;
+                };
+                let end = start + format!("${}", param.number).len();
+                text.get(start..end) == conversion.sql.get(start..end)
+            };
             pgls_query::parse(&conversion.sql).map_or(0, |parsed| {
                 parsed
                     .stmts()
                     .iter()
                     .flat_map(|stmt| stmt.literal_parameters())
-                    .filter(|param| conversion.replaces_value(param.number))
+                    .filter(|param| conversion.replaces_value(param.number) && !written(param))
                     .count()
             })
         };
@@ -262,5 +272,19 @@ mod tests {
             format.format("select at :'x' from t", None),
             "select cast(:'x' as at) from t;"
         );
+    }
+
+    /// A parameter written in the text after a type name, like the `$1` of `sysid $1`, is a typed
+    /// literal, also when a psql variable of another statement, like `:ame`, is converted to `$1`.
+    /// Found by the `formatter_roundtrip` fuzz target.
+    #[test]
+    fn a_written_parameter_after_a_type_name_is_a_typed_literal() {
+        let format = TemplateFormat::new(Template::None);
+        let sql = "select a =sysid $1;\nselect n:ame;";
+        assert_eq!(
+            format.format(sql, None),
+            "select a = cast($1 as sysid);\nselect n:ame;"
+        );
+        assert_eq!(format.changed_program(sql, None), Ok(None));
     }
 }
