@@ -9,7 +9,7 @@
 
 A variable of a PL/pgSQL function or `DO` block that has the name of a variable of an enclosing block.
 
-Where the inner variable is in scope, the name means it, and the outer variable can only be read qualified with the label of its block, like `outer.total`. Reading or assigning the plain name there is easily meant for the outer one. The variables are those declared in a block, the variable of an integer or cursor `FOR` loop and the arguments of a cursor; the shadowed ones also include those PL/pgSQL declares itself, like `FOUND` and the `SQLERRM` of an exception handler. Postgres warns about the same declarations with `plpgsql.extra_warnings = 'shadowed_variables'` ([`decl_varname`](<https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L713>)). Parameters are reported by `noShadowedParameters`.
+Where the inner variable is in scope, the name means it, and the outer variable can only be read qualified with the label of its block, like `outer.total`. Reading or assigning the plain name there is easily meant for the outer one. The variables are those declared in a block, the variable of an integer or cursor `FOR` loop, the arguments of a cursor and the names that `ALIAS FOR` declares; the shadowed ones also include those PL/pgSQL declares itself, like `FOUND` and the `SQLERRM` of an exception handler. Postgres warns about the same declarations with `plpgsql.extra_warnings = 'shadowed_variables'` ([`decl_varname`](<https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L713>)). Parameters are reported by `noShadowedParameters`.
 
 ## Examples
 

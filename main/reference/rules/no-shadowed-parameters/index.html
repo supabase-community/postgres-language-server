@@ -1397,7 +1397,8 @@
 <p>Where the variable is in scope, the name means the variable, and the parameter can only be
 read qualified with the function's name, like <code>add_tax.amount</code>. Reading or assigning the
 plain name there is easily meant for the parameter. The variables are those declared in a
-block, the variable of an integer or cursor <code>FOR</code> loop and the arguments of a cursor.
+block, the variable of an integer or cursor <code>FOR</code> loop, the arguments of a cursor and the
+names that <code>ALIAS FOR</code> declares.
 A parameter named <code>found</code> is shadowed in the whole body by the variable <code>FOUND</code> that
 PL/pgSQL declares itself, and is reported at the parameter.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>

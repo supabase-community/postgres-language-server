@@ -7,9 +7,9 @@
 
 ## Description
 
-A parameter, variable or label of a PL/pgSQL function or `DO` block whose name is a reserved keyword of SQL.
+A parameter, variable, alias or label of a PL/pgSQL function or `DO` block whose name is a reserved keyword of SQL.
 
-PL/pgSQL accepts names like `user`, `order` or `outer` for its variables and labels, but the SQL statements and expressions of the body read them as the keyword: `user` there is the current user, not the variable, and `order.id` doesn't parse. The name has to be quoted to mean the variable, which is easily forgotten. The keywords are those that can't be the name of a column ([`kwlist.h`](<https://github.com/postgres/postgres/blob/REL_18_6/src/include/parser/kwlist.h>)): the reserved ones and those that name types or functions, like `outer` or `left`.
+PL/pgSQL accepts names like `user`, `order` or `outer` for its variables, the names that `ALIAS FOR` declares and labels, but the SQL statements and expressions of the body read them as the keyword: `user` there is the current user, not the variable, and `order.id` doesn't parse. The name has to be quoted to mean the variable, which is easily forgotten. The keywords are those that can't be the name of a column ([`kwlist.h`](<https://github.com/postgres/postgres/blob/REL_18_6/src/include/parser/kwlist.h>)): the reserved ones and those that name types or functions, like `outer` or `left`.
 
 ## Examples
 

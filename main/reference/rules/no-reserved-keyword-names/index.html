@@ -1393,9 +1393,10 @@
 <strong>Diagnostic</strong> <code>lint/noReservedKeywordNames</code></p>
 <p><strong>Sources</strong>: inspired by <a href="https://github.com/okbob/plpgsql_check"><code>plpgsql_check/reserved-keyword-param</code></a>, <a href="https://github.com/okbob/plpgsql_check"><code>plpgsql_check/reserved-keyword-variable</code></a>, <a href="https://github.com/okbob/plpgsql_check"><code>plpgsql_check/reserved-keyword-label</code></a></p>
 <h2 id="description">Description<a class="headerlink" href="#description" title="Permanent link">&para;</a></h2>
-<p>A parameter, variable or label of a PL/pgSQL function or <code>DO</code> block whose name is a
-reserved keyword of SQL.</p>
-<p>PL/pgSQL accepts names like <code>user</code>, <code>order</code> or <code>outer</code> for its variables and labels, but
+<p>A parameter, variable, alias or label of a PL/pgSQL function or <code>DO</code> block whose name is
+a reserved keyword of SQL.</p>
+<p>PL/pgSQL accepts names like <code>user</code>, <code>order</code> or <code>outer</code> for its variables, the names that
+<code>ALIAS FOR</code> declares and labels, but
 the SQL statements and expressions of the body read them as the keyword: <code>user</code> there is
 the current user, not the variable, and <code>order.id</code> doesn't parse. The name has to be quoted
 to mean the variable, which is easily forgotten. The keywords are those that can't be the
