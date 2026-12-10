@@ -1,0 +1,33 @@
+---
+source: crates/pgls_cli/tests/assert_migrate.rs
+expression: sort_diagnostics(&output)
+---
+Processed 1 file in <duration>. Fixed 1 file.
+Found 2 errors.
+Found 1 info.
+<project>/node_modules/acme/base.jsonc migrate ━━━
+
+  × The configuration file is outside the project, so `migrate` doesn't write it: other projects may use it with a release before 1.0. Migrate it where it is maintained, or with `postgres-language-server migrate --write --config-path <project>/node_modules/acme/base.jsonc`
+  
+    1   │ - {·"migrations":·{·"sectionMarkers":·"dbmate"·}·}
+      1 │ + {·"migrations":·{·"tool":·"dbmate"·}·}
+    2 2 │   
+  
+
+<root>/shared.jsonc migrate ━━━
+
+  × The configuration file is outside the project, so `migrate` doesn't write it: other projects may use it with a release before 1.0. Migrate it where it is maintained, or with `postgres-language-server migrate --write --config-path <root>/shared.jsonc`
+  
+    1   │ - {·"typecheck":·{·"searchPath":·["app"]·}·}
+      1 │ + {·"db":·{·"searchPath":·["app"]·}·}
+    2 2 │   
+  
+
+migrate ━━━
+
+  i `migrate` doesn't rewrite the scripts that run the CLI. 1.0 removed the flags `--section-markers` (use `--migration-tool`), `--search_path` (use `--search-path`), `--conn_timeout_secs` (use `--conn-timeout-secs`), `--allow_statement_executions_against` (use `--allow-statement-executions-against`); they fail with an error that names their replacement.
+  
+
+migrate ━━━
+
+  × Some errors were emitted while running checks.

@@ -36,7 +36,7 @@ declare_lint_rule! {
         name: "requireConcurrentIndexCreation",
         severity: Severity::Warning,
         fix_kind: FixKind::Safe,
-        recommended: false,
+        recommended: true,
         applies_to: pgls_analyse::AppliesTo::Migration,
         sources: &[RuleSource::Squawk("require-concurrent-index-creation")],
     }
