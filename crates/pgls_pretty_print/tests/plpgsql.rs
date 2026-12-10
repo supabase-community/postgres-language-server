@@ -62,3 +62,14 @@ fn plpgsql_bodies(fixture: Fixture<&str>) {
         });
     }
 }
+
+/// `\u{85}` is whitespace to Rust but an identifier character to Postgres, so the type as written
+/// gets no space after it that the source doesn't have.
+#[test]
+fn no_space_after_non_ascii_whitespace_in_a_type() {
+    let sql = "do $$ declare x\u{85} int; y x\u{85}%type; begin end $$";
+    let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+    let body = PlpgsqlBody::of(&ast, sql).unwrap();
+    let formatted = format_plpgsql_body(&ast, &body, &FormatConfig::default()).unwrap();
+    assert!(formatted.contains("  y x\u{85}%type;"), "{formatted:?}");
+}

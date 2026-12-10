@@ -30,7 +30,7 @@ use pgls_query::protobuf::{
     CreateFunctionStmt, PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, Token,
     p_lpg_sql_datum, p_lpg_sql_stmt::Node,
 };
-use pgls_query::{CASE_VARIABLE_PREFIX, Identifier};
+use pgls_query::{CASE_VARIABLE_PREFIX, Identifier, Whitespace};
 use pgls_statement_splitter::plpgsql::{
     PlpgsqlDeclarationKind, PlpgsqlKeyword, PlpgsqlPieceKind, PlpgsqlSplit, PlpgsqlStatementKind,
     PlpgsqlToken,
@@ -365,8 +365,8 @@ impl PlpgsqlBody {
     /// The range in the statement of the body without the whitespace around it.
     pub fn content_range(&self) -> Option<TextRange> {
         let value = self.value.as_str();
-        let start = value.len() - value.trim_ascii_start().len();
-        let end = value.trim_ascii_end().len().max(start);
+        let start = value.len() - value.trim_start_matches(Whitespace::CHARS).len();
+        let end = value.trim_end_matches(Whitespace::CHARS).len().max(start);
         Some(self.to_statement(TextRange::new(
             TextSize::try_from(start).ok()?,
             TextSize::try_from(end).ok()?,
@@ -1565,6 +1565,8 @@ impl PlpgsqlBody {
         // An empty piece starts after the space after the token before it. Its statement starts
         // at the end of that token, like a statement of the document ends before the space after
         // it, so a cursor after the space is ready to write the next token for the completions.
+        // That token is punctuation or a PL/pgSQL keyword, which ends in no Unicode whitespace,
+        // so `trim_end` stops at it like Postgres' whitespace would.
         let range = if piece.range.is_empty() {
             let before = self
                 .value
@@ -2913,6 +2915,15 @@ end $$";
             uncompiled(declarations, "  outer_v := 1\n  outer_v := outer_|"),
             at("SELECT outer_", "outer_", &["outer_v int"])
         );
+    }
+
+    /// Postgres skips a vertical tab around the body like any other whitespace.
+    #[test]
+    fn the_content_is_without_postgres_whitespace() {
+        let sql = "do $$\x0b begin end \x0b$$";
+        let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let body = PlpgsqlBody::of(&ast, sql).expect("a PL/pgSQL body");
+        assert_eq!(&sql[body.content_range().unwrap()], "begin end");
     }
 
     #[test]
