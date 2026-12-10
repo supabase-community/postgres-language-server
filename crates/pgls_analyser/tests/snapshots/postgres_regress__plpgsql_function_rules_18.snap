@@ -121,12 +121,14 @@ plpgsql.sql:1877 noUnusedParameters: rc
 plpgsql.sql:1879 noShadowedParameters: rc
 plpgsql.sql:1895 preferLowerVolatility: language
 plpgsql.sql:1920 noUnreadVariables: nonsense
+plpgsql.sql:1931 preferLowerVolatility: language
 plpgsql.sql:1944 preferLowerVolatility: language
 plpgsql.sql:1941 noConstantAssignment: open rc for select a from rc_test;
 plpgsql.sql:1956 preferLowerVolatility: language
 plpgsql.sql:1951 noRefcursorName: 'my_cursor_name'
 plpgsql.sql:1966 noUnreadVariables: nonsense
 plpgsql.sql:1986 noUnreadVariables: nonsense
+plpgsql.sql:1997 preferLowerVolatility: language
 plpgsql.sql:2043 noUnreadVariables: c1
 plpgsql.sql:2069 noShadowedParameters: p1
 plpgsql.sql:2177 requireReturn: begin
