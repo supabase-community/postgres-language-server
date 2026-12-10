@@ -601,10 +601,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#deprecated-linterrulessafety-form" class="md-nav__link">
+  <a href="#removed-linterrulessafety-form" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
-        Deprecated <code>linter.rules.safety</code> form
+        Removed <code>linter.rules.safety</code> form
       </span>
     </span>
   </a>
@@ -1415,6 +1415,33 @@
   
   
     <li class="md-nav__item">
+      <a href="../guides/upgrading_to_1_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Upgrading to 1.0
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../guides/upgrading_to_0_27/" class="md-nav__link">
         
   
@@ -1562,10 +1589,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#deprecated-linterrulessafety-form" class="md-nav__link">
+  <a href="#removed-linterrulessafety-form" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
-        Deprecated <code>linter.rules.safety</code> form
+        Removed <code>linter.rules.safety</code> form
       </span>
     </span>
   </a>
@@ -1731,8 +1758,8 @@
 <li><code>linter.groups.&lt;group&gt;</code> — group level</li>
 <li><code>linter.rules.recommended</code> / <code>linter.rules.all</code> preset (nursery never enabled)</li>
 </ol>
-<h3 id="deprecated-linterrulessafety-form">Deprecated <code>linter.rules.safety</code> form<a class="headerlink" href="#deprecated-linterrulessafety-form" title="Permanent link">&para;</a></h3>
-<p>The nested form <code>linter.rules.safety.&lt;rule&gt;</code> from before 0.27 still works but prints a deprecation warning. See <a href="../guides/upgrading_to_0_27/">Upgrading to 0.27</a> for the new form and the removed rules.</p>
+<h3 id="removed-linterrulessafety-form">Removed <code>linter.rules.safety</code> form<a class="headerlink" href="#removed-linterrulessafety-form" title="Permanent link">&para;</a></h3>
+<p>The nested form <code>linter.rules.safety.&lt;rule&gt;</code> from before 0.27 is an error since 1.0. <code>postgres-language-server migrate</code> rewrites it, see <a href="../guides/upgrading_to_1_0/">Upgrading to 1.0</a>.</p>
 <h2 id="where-the-configuration-is-loaded-from">Where the configuration is loaded from<a class="headerlink" href="#where-the-configuration-is-loaded-from" title="Permanent link">&para;</a></h2>
 <p>The configuration is resolved in this order, and the first match wins:</p>
 <ol>

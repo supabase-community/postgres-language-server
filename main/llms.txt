@@ -43,6 +43,7 @@ One binary, `postgres-language-server`, runs both the CLI and the language serve
 - [Database Linter Rules](<https://pg-language-server.com/main/reference/database_rules/index.md>): All database lint rules
 - [Environment Variables](<https://pg-language-server.com/main/reference/env_variables/index.md>)
 - [Editor Integration API](<https://pg-language-server.com/main/reference/editor_integration/index.md>)
+- [Upgrading to 1.0](<https://pg-language-server.com/main/guides/upgrading_to_1_0/index.md>): Run `migrate`, and every name 1.0 removed with its replacement
 - [Upgrading to 0.27](<https://pg-language-server.com/main/guides/upgrading_to_0_27/index.md>)
 
 ## Optional

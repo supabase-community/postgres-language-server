@@ -1,0 +1,2034 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="A collection of language tools and a Language Server Protocol (LSP) implementation for Postgres, focusing on developer experience and reliable SQL tooling.">
+      
+      
+      
+        <link rel="canonical" href="https://pg-language-server.com/main/guides/upgrading_to_1_0/">
+      
+      
+        <link rel="prev" href="../../reference/editor_integration/">
+      
+      
+        <link rel="next" href="../upgrading_to_0_27/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="zensical-0.0.67">
+    
+    
+      
+        <title>Upgrading to 1.0 - Postgres Language Server</title>
+      
+    
+    
+      
+        
+      
+      <link rel="stylesheet" href="../../assets/stylesheets/modern/main.4ae390e2.min.css">
+      
+        
+          
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/modern/palette.96d1a7e4.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Inter:300,300i,400,400i,500,500i,700,700i%7CJetBrains+Mono:400,400i,700,700i&amp;display=fallback">
+        <style>:root{--md-text-font:"Inter";--md-code-font:"JetBrains Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../../stylesheets/extra.css">
+    
+    <script>__md_scope=new URL("../..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce(((e,t)=>(e<<5)-e+t.charCodeAt(0)),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer" aria-label="Navigation"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#upgrading-to-10" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="Postgres Language Server" class="md-header__button md-logo" aria-label="Postgres Language Server" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-book-open" viewBox="0 0 24 24"><path d="M12 5v16M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer" aria-label="Navigation">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-menu" viewBox="0 0 24 24"><path d="M4 5h16M4 12h16M4 19h16"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Postgres Language Server
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Upgrading to 1.0
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-moon" viewBox="0 0 24 24"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search" aria-label="Search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog" aria-label="Search">
+  <button type="button" class="md-search__button">
+    Search
+  </button>
+</div>
+      
+    
+    <div class="md-header__source">
+      
+        <a href="https://github.com/supabase-community/postgres-language-server" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M216.5 362.5c-66-8-112.5-55.5-112.5-117 0-25 9-52 24-70-6.5-16.5-5.5-51.5 2-66 20-2.5 47 8 63 22.5 19-6 39-9 63.5-9s44.5 3 62.5 8.5c15.5-14 43-24.5 63-22 7 13.5 8 48.5 1.5 65.5 16 19 24.5 44.5 24.5 70.5 0 61.5-46.5 108-113.5 116.5 17 11 28.5 35 28.5 62.5v52c0 15 12.5 23.5 27.5 17.5C441 459.5 512 369 512 257 512 115.5 397 0 255.5 0S0 115.5 0 257c0 111 70.5 203 165.5 237.5 13.5 5 26.5-4 26.5-17.5v-40c-7 3-16 5-24 5-33 0-52.5-18-66.5-51.5-5.5-13.5-11.5-21.5-23-23-6-.5-8-3-8-6 0-6 10-10.5 20-10.5 14.5 0 27 9 40 27.5 10 14.5 20.5 21 33 21s20.5-4.5 32-16c8.5-8.5 15-16 21-21"/></svg>
+  </div>
+  <div class="md-source__repository">
+    supabase-community/postgres-language-server
+  </div>
+</a>
+      
+    </div>
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="Postgres Language Server" class="md-nav__button md-logo" aria-label="Postgres Language Server" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-book-open" viewBox="0 0 24 24"><path d="M12 5v16M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z"/></svg>
+
+    </a>
+    Postgres Language Server
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/supabase-community/postgres-language-server" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M216.5 362.5c-66-8-112.5-55.5-112.5-117 0-25 9-52 24-70-6.5-16.5-5.5-51.5 2-66 20-2.5 47 8 63 22.5 19-6 39-9 63.5-9s44.5 3 62.5 8.5c15.5-14 43-24.5 63-22 7 13.5 8 48.5 1.5 65.5 16 19 24.5 44.5 24.5 70.5 0 61.5-46.5 108-113.5 116.5 17 11 28.5 35 28.5 62.5v52c0 15 12.5 23.5 27.5 17.5C441 459.5 512 369 512 257 512 115.5 397 0 255.5 0S0 115.5 0 257c0 111 70.5 203 165.5 237.5 13.5 5 26.5-4 26.5-17.5v-40c-7 3-16 5-24 5-33 0-52.5-18-66.5-51.5-5.5-13.5-11.5-21.5-23-23-6-.5-8-3-8-6 0-6 10-10.5 20-10.5 14.5 0 27 9 40 27.5 10 14.5 20.5 21 33 21s20.5-4.5 32-16c8.5-8.5 15-16 21-21"/></svg>
+  </div>
+  <div class="md-source__repository">
+    supabase-community/postgres-language-server
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_1" >
+        
+          
+          <label class="md-nav__link" for="__nav_1" id="__nav_1_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Getting Started
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_1_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_1">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Getting Started
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../installation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Installation
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../getting_started/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Quick Start
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ide_setup/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Use in your IDE
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../coding_agents/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Use with Coding Agents
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Configuration
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Configuration
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Configuration File
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configure_database/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Database Connection
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../vcs_integration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Files and VCS
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../suppressions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Suppressions
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Features
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_3">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Features
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../features/syntax_diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Syntax Diagnostics
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../features/linting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Linting
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../features/database_linting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Database Linting
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../features/type_checking/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Type Checking
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../features/formatting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Formatting
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../features/plpgsql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  PL/pgSQL Support
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../features/editor_features/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Editor Features
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Guides
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_4">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Guides
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../checking_migrations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Checking Migrations
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../continuous_integration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Continuous Integration
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../formatting_declarative_schemas/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Formatting Declarative Schemas
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../sql_templates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  SQL Templates in Go and Rust
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../browser/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Use in the browser
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Reference
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="true">
+            <label class="md-nav__title" for="__nav_5">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Reference
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/cli/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  CLI Commands
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/rules/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Linter Rules
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/database_rules/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Database Linter Rules
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/env_variables/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Environment Variables
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/editor_integration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Editor Integration API
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Upgrading to 1.0
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="././" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Upgrading to 1.0
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#migrate-your-project" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Migrate your project
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#removed-names" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Removed names
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Removed names">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#packages-and-binaries" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Packages and binaries
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#configuration" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Configuration
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#suppression-comments" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Suppression comments
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#command-line" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Command line
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#environment-variables" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Environment variables
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#editor-and-api" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Editor and API
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-explain-based-type-check" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        The <code>EXPLAIN</code>-based type check
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-formatter-is-no-longer-a-preview" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        The formatter is no longer a preview
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#ci-and-editors" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        CI and editors
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../upgrading_to_0_27/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Upgrading to 0.27
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  
+                    
+                    
+                    
+                      
+                    
+                    
+                      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+                      <div class="md-sidebar-button__wrapper">
+                        <label class="md-sidebar-button" for="__toc"></label>
+                      </div>
+                    
+                  
+                  <div class="md-sidebar__inner">
+                    
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#migrate-your-project" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Migrate your project
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#removed-names" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Removed names
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Removed names">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#packages-and-binaries" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Packages and binaries
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#configuration" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Configuration
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#suppression-comments" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Suppression comments
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#command-line" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Command line
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#environment-variables" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Environment variables
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#editor-and-api" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Editor and API
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-explain-based-type-check" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        The <code>EXPLAIN</code>-based type check
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-formatter-is-no-longer-a-preview" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        The formatter is no longer a preview
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#ci-and-editors" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        CI and editors
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+  
+  
+
+
+<h1 id="upgrading-to-10">Upgrading to 1.0<a class="headerlink" href="#upgrading-to-10" title="Permanent link">&para;</a></h1>
+<p>Version 1.0 removes every name that earlier releases kept working with a deprecation warning: the names from before the rename from PostgresTools, the rule names from before 0.27, and the settings of the <code>plpgsql_check</code> integration. It also removes the <code>EXPLAIN</code>-based type check. A removed name is never ignored silently: using one fails with an error that names its replacement.</p>
+<h2 id="migrate-your-project">Migrate your project<a class="headerlink" href="#migrate-your-project" title="Permanent link">&para;</a></h2>
+<ol>
+<li>
+<p>Install 1.0 under its package name. The <code>@postgrestools/postgrestools</code> package and the <code>postgrestools</code> binary are not released anymore:</p>
+<div class="highlight"><pre><span></span><code>pnpm<span class="w"> </span>remove<span class="w"> </span>@postgrestools/postgrestools
+pnpm<span class="w"> </span>add<span class="w"> </span>-D<span class="w"> </span>-E<span class="w"> </span>@postgres-language-server/cli
+</code></pre></div>
+<p>See <a href="../../installation/">Installation</a> for the other ways to install it.</p>
+</li>
+<li>
+<p>In the folder of your configuration file, run <code>migrate</code> to see what it changes:</p>
+<div class="highlight"><pre><span></span><code>postgres-language-server<span class="w"> </span>migrate
+</code></pre></div>
+<p>It prints a diff of each file it would change, and fails while there are changes left. It finds the configuration files like the other commands do, including the ones in subfolders, and the suppression comments in the SQL files that the configuration doesn't ignore. Pass paths to only migrate those.</p>
+</li>
+<li>
+<p>Write the changes:</p>
+<div class="highlight"><pre><span></span><code>postgres-language-server<span class="w"> </span>migrate<span class="w"> </span>--write
+</code></pre></div>
+<p>It renames <code>postgrestools.jsonc</code> to <code>postgres-language-server.jsonc</code>, rewrites the removed settings, and rewrites the suppression comments. Comments and formatting of the configuration files stay. Running it again changes nothing.</p>
+</li>
+<li>
+<p>Change what <code>migrate</code> reports but doesn't rewrite: <code>plpgsql_check</code> suppressions, <code>PGT_*</code> environment variables set where you ran it, a folder with both <code>postgrestools.jsonc</code> and <code>postgres-language-server.jsonc</code>, and the removed flags. <code>migrate</code> doesn't edit scripts, CI workflows or editor settings, so look for the binary name, the flags and the environment variables of the <a href="#removed-names">table below</a> there.</p>
+</li>
+</ol>
+<h2 id="removed-names">Removed names<a class="headerlink" href="#removed-names" title="Permanent link">&para;</a></h2>
+<p>The last column says whether <code>migrate</code> rewrites the name.</p>
+<h3 id="packages-and-binaries">Packages and binaries<a class="headerlink" href="#packages-and-binaries" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Removed</th>
+<th>Replacement</th>
+<th><code>migrate</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>The <code>postgrestools</code> binary</td>
+<td><code>postgres-language-server</code></td>
+<td>No</td>
+</tr>
+<tr>
+<td>Release assets <code>postgrestools_&lt;target&gt;</code></td>
+<td><code>postgres-language-server_&lt;target&gt;</code></td>
+<td>No</td>
+</tr>
+<tr>
+<td>npm <code>@postgrestools/postgrestools</code></td>
+<td><code>@postgres-language-server/cli</code></td>
+<td>No</td>
+</tr>
+<tr>
+<td>npm <code>@postgrestools/backend-jsonrpc</code></td>
+<td><code>@postgres-language-server/backend-jsonrpc</code></td>
+<td>No</td>
+</tr>
+</tbody>
+</table>
+<p>The published versions of the <code>@postgrestools/*</code> packages stay, but they get no 1.0.</p>
+<h3 id="configuration">Configuration<a class="headerlink" href="#configuration" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Removed</th>
+<th>Replacement</th>
+<th><code>migrate</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>postgrestools.jsonc</code></td>
+<td><code>postgres-language-server.jsonc</code></td>
+<td>Yes. With both in one folder, only the new one applies, and <code>migrate</code> reports the old one.</td>
+</tr>
+<tr>
+<td><code>$schema</code> <code>./node_modules/@postgrestools/postgrestools/schema.json</code></td>
+<td><code>./node_modules/@postgres-language-server/cli/schema.json</code></td>
+<td>Yes, and <code>https://pgtools.dev/...</code> becomes <code>https://pg-language-server.com/...</code></td>
+</tr>
+<tr>
+<td><code>linter.rules.safety.&lt;rule&gt;</code></td>
+<td><code>linter.rules.&lt;rule&gt;</code></td>
+<td>Yes. A rule that <code>linter.rules</code> sets as well keeps that setting, which took precedence before too.</td>
+</tr>
+<tr>
+<td><code>linter.rules.safety.recommended</code>, <code>linter.rules.safety.all</code></td>
+<td><code>linter.rules.recommended</code>, <code>linter.rules.all</code>, or <code>linter.groups.&lt;group&gt;</code></td>
+<td>Yes</td>
+</tr>
+<tr>
+<td><code>linter.rules.safety.preferBigintOverInt</code>, <code>linter.rules.safety.preferBigintOverSmallint</code></td>
+<td><code>linter.rules.preferBigInt</code> with the options <code>checkInt</code> and <code>checkSmallint</code></td>
+<td>Yes</td>
+</tr>
+<tr>
+<td><code>linter.rules.safety.concurrentRefreshMatviewLock</code></td>
+<td><code>linter.rules.requireConcurrentRefreshMatview</code></td>
+<td>Yes</td>
+</tr>
+<tr>
+<td><code>typecheck.searchPath</code></td>
+<td><code>db.searchPath</code></td>
+<td>Yes</td>
+</tr>
+<tr>
+<td><code>migrations.sectionMarkers</code></td>
+<td><code>migrations.tool</code></td>
+<td>Yes. If <code>migrations.tool</code> is set too, it applied before and stays.</td>
+</tr>
+<tr>
+<td><code>plpgsqlCheck</code></td>
+<td>The <a href="../../features/plpgsql/">PL/pgSQL rules</a>. To keep plpgsql_check's other default warnings, turn on <code>noShadowedParameters</code>, <code>noShadowedVariables</code>, <code>noReservedKeywordNames</code>, <code>noQueryInExpression</code>, <code>noAutomaticVariableAssignment</code>, <code>noUnusedFormatArguments</code>, <code>noUnusedExecuteParameters</code>, <code>noUnreadParameters</code> and <code>volatilityMismatch</code>.</td>
+<td>Deletes it and prints the rules</td>
+</tr>
+</tbody>
+</table>
+<p>A configuration with a removed setting fails to load, with an error at the setting that names its replacement.</p>
+<h3 id="suppression-comments">Suppression comments<a class="headerlink" href="#suppression-comments" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Removed</th>
+<th>Replacement</th>
+<th><code>migrate</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>-- pgt-ignore</code>, <code>-- pgt-ignore-all</code>, <code>-- pgt-ignore-start</code>, <code>-- pgt-ignore-end</code></td>
+<td><code>-- pgls-ignore</code>, <code>-- pgls-ignore-all</code>, <code>-- pgls-ignore-start</code>, <code>-- pgls-ignore-end</code></td>
+<td>Yes</td>
+</tr>
+<tr>
+<td><code>lint/&lt;group&gt;/&lt;rule&gt;</code>, e.g. <code>lint/safety/banDropColumn</code></td>
+<td><code>&lt;rule&gt;</code>, e.g. <code>banDropColumn</code></td>
+<td>Yes</td>
+</tr>
+<tr>
+<td><code>lint/&lt;group&gt;</code>, e.g. <code>lint/destructive</code></td>
+<td><code>&lt;group&gt;</code>, e.g. <code>destructive</code></td>
+<td>Yes</td>
+</tr>
+<tr>
+<td><code>lint/safety</code>, which meant every lint rule</td>
+<td><code>lint</code></td>
+<td>Yes</td>
+</tr>
+<tr>
+<td><code>preferBigintOverInt</code>, <code>preferBigintOverSmallint</code></td>
+<td><code>preferBigInt</code></td>
+<td>Yes</td>
+</tr>
+<tr>
+<td><code>concurrentRefreshMatviewLock</code></td>
+<td><code>requireConcurrentRefreshMatview</code></td>
+<td>Yes</td>
+</tr>
+<tr>
+<td><code>plpgsql_check</code></td>
+<td>The rule that reports the finding, e.g. <code>-- pgls-ignore noUnusedVariables</code></td>
+<td>Reports it</td>
+</tr>
+</tbody>
+</table>
+<p>A suppression comment with a removed name is an error at the comment and suppresses nothing. <code>migrate</code> also rewrites the comments in function bodies. <code>safety</code> alone stays the <code>safety</code> group.</p>
+<h3 id="command-line">Command line<a class="headerlink" href="#command-line" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Removed</th>
+<th>Replacement</th>
+<th><code>migrate</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>--only</code> / <code>--skip</code> with <code>&lt;group&gt;/&lt;rule&gt;</code> or <code>lint/&lt;group&gt;/&lt;rule&gt;</code></td>
+<td><code>&lt;rule&gt;</code></td>
+<td>No</td>
+</tr>
+<tr>
+<td><code>--only</code> / <code>--skip</code> with <code>lint/&lt;group&gt;</code></td>
+<td><code>&lt;group&gt;</code></td>
+<td>No</td>
+</tr>
+<tr>
+<td><code>--only</code> / <code>--skip</code> with <code>safety</code> or <code>lint/safety</code>, which meant every lint rule</td>
+<td><code>lint</code></td>
+<td>No</td>
+</tr>
+<tr>
+<td><code>--search_path</code></td>
+<td><code>--search-path</code></td>
+<td>Lists it</td>
+</tr>
+<tr>
+<td><code>--conn_timeout_secs</code></td>
+<td><code>--conn-timeout-secs</code></td>
+<td>Lists it</td>
+</tr>
+<tr>
+<td><code>--allow_statement_executions_against</code></td>
+<td><code>--allow-statement-executions-against</code></td>
+<td>Lists it</td>
+</tr>
+<tr>
+<td><code>--section-markers</code></td>
+<td><code>--migration-tool</code></td>
+<td>Lists it</td>
+</tr>
+</tbody>
+</table>
+<p>The CLI rejects a removed flag or selector before it runs, with an error that names the replacement. <code>--only=safety</code> is an error rather than the <code>safety</code> group, which would silently check fewer rules.</p>
+<h3 id="environment-variables">Environment variables<a class="headerlink" href="#environment-variables" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Removed</th>
+<th>Replacement</th>
+<th><code>migrate</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>PGT_LOG_PATH</code>, <code>PGT_LOG_LEVEL</code>, <code>PGT_LOG_KIND</code>, <code>PGT_LOG_PREFIX_NAME</code>, <code>PGT_CONFIG_PATH</code></td>
+<td><code>PGLS_LOG_PATH</code>, <code>PGLS_LOG_LEVEL</code>, <code>PGLS_LOG_KIND</code>, <code>PGLS_LOG_PREFIX_NAME</code>, <code>PGLS_CONFIG_PATH</code></td>
+<td>Reports the ones set where it runs</td>
+</tr>
+<tr>
+<td><code>PGT_VERSION</code>, when building from source</td>
+<td><code>PGLS_VERSION</code></td>
+<td>No</td>
+</tr>
+</tbody>
+</table>
+<p>Every command, including <code>lsp-proxy</code>, stops at startup while a removed variable is set. <code>migrate</code> reports them instead. See <a href="../../reference/env_variables/">Environment Variables</a>.</p>
+<h3 id="editor-and-api">Editor and API<a class="headerlink" href="#editor-and-api" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Removed</th>
+<th>Replacement</th>
+<th><code>migrate</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>LSP command <code>pgls.invalidateSchemaCache</code></td>
+<td><code>pgls.invalidateSnapshot</code></td>
+<td>No</td>
+</tr>
+<tr>
+<td>Workspace method <code>pgls/invalidate_schema_cache</code></td>
+<td><code>pgls/invalidate_snapshot</code></td>
+<td>No</td>
+</tr>
+<tr>
+<td>WASM type <code>SchemaCache</code>, <code>schema-cache.d.ts</code></td>
+<td><code>Snapshot</code>, <code>snapshot.d.ts</code></td>
+<td>No</td>
+</tr>
+<tr>
+<td>A schema JSON without <code>typing_metadata</code>, exported before 0.27</td>
+<td>Export it again with <code>postgres-language-server schema-export</code></td>
+<td>No</td>
+</tr>
+<tr>
+<td><code>PullFileDiagnosticsParams.databaseChecks</code> and <code>DatabaseChecks</code></td>
+<td>Nothing: the database checks are gone, see below</td>
+<td>No</td>
+</tr>
+<tr>
+<td>Diagnostic category <code>plpgsql_check</code></td>
+<td>The categories of the PL/pgSQL rules</td>
+<td>No</td>
+</tr>
+</tbody>
+</table>
+<h2 id="the-explain-based-type-check">The <code>EXPLAIN</code>-based type check<a class="headerlink" href="#the-explain-based-type-check" title="Permanent link">&para;</a></h2>
+<p>Before the <a href="../../features/type_checking/"><code>typecheck</code> rules</a>, the language server checked statements by running <code>EXPLAIN</code> on them against the database. 1.0 removes this check. The <code>typecheck</code> rules, like <code>unknownColumn</code> and <code>invalidCast</code>, report what Postgres certainly rejects, from the database schema and the statements of the file.</p>
+<ul>
+<li>There are no more diagnostics with the category <code>typecheck</code> from <code>EXPLAIN</code>.</li>
+<li>The language server connects to the database only to load its schema, not to check a file. Saving a file no longer runs anything.</li>
+<li><code>typecheck.enabled</code> and <code>linter.groups.typecheck</code> stay, and only govern the <code>typecheck</code> rules. <code>-- pgls-ignore typecheck</code> still suppresses them.</li>
+</ul>
+<h2 id="the-formatter-is-no-longer-a-preview">The formatter is no longer a preview<a class="headerlink" href="#the-formatter-is-no-longer-a-preview" title="Permanent link">&para;</a></h2>
+<p>The <a href="../../features/formatting/">formatter</a> is no longer a preview in 1.0. It is still off by default: turn it on with <code>format.enabled</code>.</p>
+<h2 id="ci-and-editors">CI and editors<a class="headerlink" href="#ci-and-editors" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>GitHub Actions</strong>: <a href="https://github.com/supabase-community/postgres-language-server-cli-action"><code>supabase-community/postgres-language-server-cli-action</code></a> installs 1.0 with <code>version: latest</code>. A pinned <code>version</code> needs <code>1.0.0</code> or later, and a workflow that runs <code>postgrestools</code> has to run <code>postgres-language-server</code>. See <a href="../continuous_integration/">Continuous Integration</a>.</li>
+<li><strong>VS Code and Cursor</strong>: update the extension (its ID is still <code>Supabase.postgrestools</code>) to its latest version. Older versions call <code>pgls.invalidateSchemaCache</code>, which 1.0 removed.</li>
+<li><strong>Other editors</strong>: run <code>postgres-language-server lsp-proxy</code>. Rename <code>PGT_*</code> variables in the editor's settings. See <a href="../ide_setup/">Use in your IDE</a>.</li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-circle-arrow-up" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m16 12-4-4-4 4M12 16V8"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../../reference/editor_integration/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Editor Integration API">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-arrow-left" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7M19 12H5"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                Editor Integration API
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../upgrading_to_0_27/" class="md-footer__link md-footer__link--next" aria-label="Next: Upgrading to 0.27">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Upgrading to 0.27
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://zensical.org/" target="_blank" rel="noopener">
+      Zensical
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog" role="status" aria-atomic="true">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      
+      
+        
+        
+          
+        
+      <script id="__config" type="application/json">{"annotate":null,"base":"../..","features":["content.code.copy","content.tabs.link","navigation.footer","navigation.sections","navigation.top","navigation.tracking","search.highlight"],"redirect":"../../redirect.json","search":"../../assets/javascripts/workers/search.7d14d953.min.js","tags":null,"translations":{"clipboard.copied":"Copied to clipboard","clipboard.copy":"Copy to clipboard","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 more on this page","search.result.more.other":"# more on this page","search.result.none":"No matching documents","search.result.one":"1 matching document","search.result.other":"# matching documents","search.result.placeholder":"Type to start searching","search.result.term.missing":"Missing","select.version":"Select version"},"version":{"provider":"mike"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.67a597eb.min.js"></script>
+      
+    
+  </body>
+</html>
