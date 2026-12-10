@@ -8,7 +8,6 @@ declare
   c cursor (k int, unused int) for select k;
   d cursor (never int) for select 1;
   e cursor (q int) for select e.q;
-  r record;
   v int;
 begin
   open c(1, 2);
