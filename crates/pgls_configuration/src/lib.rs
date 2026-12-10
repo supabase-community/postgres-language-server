@@ -206,7 +206,7 @@ impl PartialConfiguration {
                 ..Default::default()
             }),
             format: Some(PartialFormatConfiguration {
-                enabled: Some(false), // Disabled by default during beta
+                enabled: Some(false), // Disabled by default
                 ..Default::default()
             }),
             pglinter: Some(PartialPglinterConfiguration {

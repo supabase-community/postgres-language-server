@@ -48,7 +48,7 @@ check:
   lint/requireTableSchema: 30
   lint/requireTypeSchema: 186
   lint/transactionNesting: 34
-  syntax: 9
+  syntax: 18
 format:
   would reformat: 571
 format errors: 0

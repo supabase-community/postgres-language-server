@@ -653,22 +653,39 @@ jobs:
         with:
           name: wasm
 
+      # The Bun of the other jobs, not the Nix shell's: the flake's Bun 1.2.17 fails about 1 in 330 runs with
+      # "Out of bounds memory access" inside the module, like oven-sh/bun#22551.
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.11"
+
+      - name: Show the Bun version
+        run: bun --version
+
       - name: Install JS dependencies
-        run: nix develop --command bun install
+        run: bun install
 
       # Without regenerating the schema types first, as `bun run build` does: "Check Codegen"
-      # checks that the committed ones are current.
+      # checks that the committed ones are current. Emscripten and cargo come from the Nix shell.
       - name: Build WASM package
-        run: nix develop --command bash -c "cd packages/@postgres-language-server/wasm && bun run build:wasm && bun run build:ts:release-assets"
+        # `nix develop` puts its own Bun first on the PATH, so this puts the pinned one back in front.
+        run: |
+          bun_dir="$(dirname "$(command -v bun)")"
+          nix develop --command bash -c "export PATH=\"$bun_dir:\$PATH\" && echo \"bun \$(bun --version)\" \\
+            && cd packages/@postgres-language-server/wasm && bun run build:wasm && bun run build:ts:release-assets"
 
       - name: Run WASM unit tests
-        run: nix develop --command bash -c "cd packages/@postgres-language-server/wasm && bun test"
+        working-directory: packages/@postgres-language-server/wasm
+        run: bun test
 
       - name: Install Playwright
-        run: nix develop --command bash -c "cd packages/@postgres-language-server/wasm && bun run test:e2e:install"
+        working-directory: packages/@postgres-language-server/wasm
+        run: bun run test:e2e:install
 
       - name: Run WASM e2e tests
-        run: nix develop --command bash -c "cd packages/@postgres-language-server/wasm && bun run test:e2e"
+        working-directory: packages/@postgres-language-server/wasm
+        run: bun run test:e2e
 
   codegen:
     name: Check Codegen
