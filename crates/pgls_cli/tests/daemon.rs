@@ -87,7 +87,7 @@ fn stop(pids: &BTreeSet<i32>) {
 
 #[test]
 fn start_ends_its_output() {
-    let cache = tempfile::tempdir().unwrap();
+    let cache = cache();
 
     let mut start = run("start", cache.path(), Stdio::piped());
     let mut stdout = start.stdout.take().unwrap();
