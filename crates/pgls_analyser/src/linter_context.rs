@@ -13,7 +13,8 @@ use rustc_hash::FxHashMap;
 use pgls_query::Identifier;
 use pgls_query::protobuf::{
     AConst, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlRowField, PLpgSqlStmt, PLpgSqlTrigtype, RangeVar,
-    ScanToken, SelectStmt, Token, p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
+    ScanToken, SelectStmt, Token, TypeName, p_lpg_sql_datum::Node as Datum,
+    p_lpg_sql_stmt::Node as Stmt,
 };
 use pgls_query_ext::plpgsql_body::{PlpgsqlBody, PlpgsqlLocations};
 use pgls_query_ext::plpgsql_flow::PlpgsqlFlow;
@@ -896,6 +897,73 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                 })
             })
             .collect()
+    }
+
+    /// The type of the row that the variable `dno`, declared `record`, holds at the statement
+    /// `statement`: that of the row of an assignment `dno := row` before it in the same list of
+    /// statements, if no statement between them assigns the record or a field of it. A variable
+    /// declared `record` takes the type of the row assigned to it ([`exec_assign_value`],
+    /// [`exec_move_row_from_datum`]); control reaches a statement of a list only through the
+    /// statements before it. `None` for other variables, an unreachable statement, and a value
+    /// that isn't a row of a certain type.
+    ///
+    /// Cost: O(statements of the function), to index them and to walk back from `statement` to
+    /// the assignment, and [`Self::resolved`] of the assignment.
+    ///
+    /// [`exec_assign_value`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L5185
+    /// [`exec_move_row_from_datum`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L7577
+    pub fn record_type_at(
+        &self,
+        dno: usize,
+        statement: usize,
+        file_context: &AnalysedFileContext,
+    ) -> Option<Type> {
+        let datums = &self.function.datums;
+        let Some(Datum::Rec(_)) = &datums.get(dno)?.node else {
+            return None;
+        };
+        let declared = self
+            .locations()?
+            .variables
+            .get(dno)?
+            .declared_type
+            .as_deref()?;
+        if !TypeName::parse(declared).is_some_and(|ty| ty.is_record()) {
+            return None;
+        }
+        let flow = &self.flow().statements;
+        if !flow.get(statement)?.reachable {
+            return None;
+        }
+        let statements: Vec<&PLpgSqlStmt> = self.function.statements().collect();
+        let mut current = statement;
+        let assign = loop {
+            current = flow.get(current)?.previous?;
+            if let Some(Stmt::StmtAssign(assign)) = &statements.get(current)?.node
+                && usize::try_from(assign.varno).ok() == Some(dno)
+            {
+                break assign;
+            }
+        };
+        // The statements between them are those of the list and the statements nested in them.
+        let assigns_record = |stmt: &&PLpgSqlStmt| {
+            stmt.targets().into_iter().any(|target| {
+                target == dno
+                    || datums
+                        .get(target)
+                        .is_some_and(|datum| datum.members().contains(&dno))
+            })
+        };
+        if statements
+            .get(current + 1..statement)?
+            .iter()
+            .any(assigns_record)
+        {
+            return None;
+        }
+        let value = self.resolved(assign.expr.as_ref()?, file_context)?;
+        let ty = value.value_type().filter(|_| !value.is_null())?;
+        (type_is_rowtype(file_context.catalog(), ty) == Decision::Known(true)).then(|| ty.clone())
     }
 
     /// The columns of the result of the function, or of each row of a `SETOF` function, if they

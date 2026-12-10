@@ -41,7 +41,7 @@ noUnusedFormatArguments (format-unused-args): 0, 0, 0
 noUnusedParameters (unused-parameter): 19, 4, 0
 noUnusedVariables (unused-variable): 19, 7, 0
 noWriteInStableFunction (write-in-readonly): 0, 0, 0
-plpgsqlReturnTypeMismatch (return-composite-mismatch, return-query-structure, return-next-type): 6, 4, 0
+plpgsqlReturnTypeMismatch (return-composite-mismatch, return-query-structure, return-next-type): 8, 2, 0
 plpgsqlTypeMismatch (foreach-not-array): 0, 0, 1
 preferAssignment (select-into-assign): 2, 0, 1
 preferLowerVolatility (volatility-too-high): 120, 137, 0
@@ -52,7 +52,7 @@ unknownColumn (record-no-field, SQLSTATE 42703): 4, 2, 0
 unknownFunction (SQLSTATE 42883): 4, 19, 0
 unknownRelation (SQLSTATE 42P01): 0, 44, 0
 unknownType (SQLSTATE 42704): 0, 1, 0
-volatilityMismatch (volatility-too-low): 1, 1, 0
+volatilityMismatch (volatility-too-low): 2, 0, 0
 
 plpgsql_check findings that no rule ports, by SQLSTATE and message
     2 00000 cannot determinate a result of dynamic SQL
@@ -74,7 +74,6 @@ alter_table.sql:3012 noUnassignedRecord: record "r" is not assigned yet
 alter_table.sql:3012 noUnassignedRecord: record "r" is not assigned yet
 case.sql:207 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 conversion.sql:70 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-copy2.sql:380 volatilityMismatch: routine is marked as IMMUTABLE, but expression is STABLE
 create_index.sql:1021 noUnassignedOutParameters: OUT variable "relkind" is maybe unmodified
 create_index.sql:1021 noUnassignedOutParameters: OUT variable "relname" is maybe unmodified
 create_index.sql:1021 noUnassignedOutParameters: OUT variable "state" is maybe unmodified
@@ -135,8 +134,6 @@ libpg_query/plpgsql_record.sql:12 preferLowerVolatility: routine is marked as VO
 libpg_query/plpgsql_record.sql:17 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_record.sql:27 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_record.sql:32 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
-libpg_query/plpgsql_record.sql:36 plpgsqlReturnTypeMismatch: returned record type does not match expected record type
-libpg_query/plpgsql_record.sql:40 plpgsqlReturnTypeMismatch: returned record type does not match expected record type
 libpg_query/plpgsql_record.sql:40 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE
 libpg_query/plpgsql_record.sql:46 intoTargetMismatch: too many attributes for composite variable
 libpg_query/plpgsql_record.sql:46 preferLowerVolatility: routine is marked as VOLATILE, should be IMMUTABLE

@@ -36,6 +36,8 @@ unknownType 42704: 88
 unknownType 42P01: 2
 
 Known artefacts
+copy2.sql:431:1 (body)
+  `check_con_function` is declared IMMUTABLE while `row_to_json` is STABLE, for a check constraint that the test needs
 plpgsql.sql:1937:1
   `constant_refcursor()` tests that `OPEN` of a `CONSTANT` refcursor without a value fails when it runs
 plpgsql.sql:2221:1 (body)

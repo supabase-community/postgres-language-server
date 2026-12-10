@@ -38,6 +38,8 @@ unknownType 42P01: 2
 Known artefacts
 constraints.sql:868:1
   `ALTER COLUMN a ADD GENERATED ALWAYS AS IDENTITY` fails because `a` has an invalid NOT NULL constraint, so `a` is no identity column
+copy2.sql:435:1 (body)
+  `check_con_function` is declared IMMUTABLE while `row_to_json` is STABLE, for a check constraint that the test needs
 foreign_key.sql:1193:1
   `CREATE TEMP TABLE fktable2 (fk int references pktable ENFORCED NOT ENFORCED)` fails, so no temporary `fktable2` shadows the one created later
 plpgsql.sql:1937:1

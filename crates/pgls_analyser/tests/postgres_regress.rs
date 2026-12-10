@@ -118,6 +118,12 @@ const KNOWN_ARTEFACTS: &[(&str, &str, &str)] = &[
         "`mood_to_json` is declared IMMUTABLE while `to_json` is STABLE, for a cast that the test \
          needs",
     ),
+    (
+        "copy2",
+        "create function check_con_function",
+        "`check_con_function` is declared IMMUTABLE while `row_to_json` is STABLE, for a check \
+         constraint that the test needs",
+    ),
 ];
 
 /// Known false positives in the bodies of functions Postgres accepted: the file, a snippet of
