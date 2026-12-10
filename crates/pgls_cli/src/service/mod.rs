@@ -508,8 +508,7 @@ mod tests {
     };
     use pgls_workspace::features::completions::GetCompletionsParams;
     use pgls_workspace::features::diagnostics::{
-        CheckDatabaseConnectionParams, DatabaseChecks, PullDatabaseDiagnosticsParams,
-        PullFileDiagnosticsParams,
+        CheckDatabaseConnectionParams, PullDatabaseDiagnosticsParams, PullFileDiagnosticsParams,
     };
     use pgls_workspace::features::format::PullFileFormattingParams;
     use pgls_workspace::features::goto_definition::GoToDefinitionParams;
@@ -519,10 +518,9 @@ mod tests {
     use pgls_workspace::features::semantic_tokens::PullSemanticTokensParams;
     use pgls_workspace::workspace::{
         ChangeFileParams, CloseFileParams, FindProjectParams, GetFileContentParams,
-        InvalidateSchemaCacheParams, IsPathIgnoredParams, OpenFileParams,
-        RegisterProjectFolderParams, SchemaCacheScope, StatementId, TransportRequest,
-        UnregisterProjectFolderParams, UpdateNestedSettingsParams, UpdateSettingsParams,
-        WorkspaceClient, WorkspaceTransport,
+        InvalidateSnapshotParams, IsPathIgnoredParams, OpenFileParams, RegisterProjectFolderParams,
+        SnapshotScope, StatementId, TransportRequest, UnregisterProjectFolderParams,
+        UpdateNestedSettingsParams, UpdateSettingsParams, WorkspaceClient, WorkspaceTransport,
     };
     use pgls_workspace::{DynRef, TransportError, Workspace};
     use serde::Serialize;
@@ -668,7 +666,6 @@ mod tests {
                 max_diagnostics: 100,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Reuse,
             })
             .unwrap();
         let formatting = client
@@ -776,8 +773,8 @@ mod tests {
             .unwrap();
         client.execute_statement(execute).unwrap();
         client
-            .invalidate_schema_cache(InvalidateSchemaCacheParams {
-                scope: SchemaCacheScope::Connections,
+            .invalidate_snapshot(InvalidateSnapshotParams {
+                scope: SnapshotScope::Connections,
             })
             .unwrap();
 

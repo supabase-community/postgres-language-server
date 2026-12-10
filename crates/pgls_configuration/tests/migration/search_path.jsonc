@@ -1,0 +1,7 @@
+{
+  "$schema": "./node_modules/@postgrestools/postgrestools/schema.json",
+  "typecheck": {
+    "searchPath": ["app", "public"]
+  },
+  "linter": { "enabled": true }
+}

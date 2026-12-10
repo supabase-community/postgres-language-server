@@ -24,6 +24,8 @@ pub(crate) fn process(
             fix, only, skip, ..
         } => check(session, config, payload, *fix, only.clone(), skip.clone()),
         ExecutionMode::Format { .. } => format(session, config, payload),
+        // `migrate` has no `--stdin-file-path`.
+        ExecutionMode::Migrate { .. } => Ok(Vec::new()),
     }?;
     Ok(Report::new(diagnostics, start.elapsed(), 0, None))
 }

@@ -306,8 +306,9 @@ pub fn apply_nested_configurations(
     })
 }
 
-/// The folders with a configuration file that [NestedConfigurationSearch] asks for.
-fn find_nested_configurations(
+/// The folders with a configuration file that [NestedConfigurationSearch] asks for, without
+/// loading them, and whether the search looked at every folder.
+pub fn find_nested_configurations(
     fs: &DynRef<'_, dyn FileSystem>,
     root: &Path,
     paths: Option<&[PathBuf]>,
@@ -516,6 +517,22 @@ fn load_config(
         should_error,
     )? {
         let AutoSearchResult { content, file_path } = auto_search_result;
+        // The search prefers the current name in the same folder, so this is the nearest
+        // configuration file. Ignoring it would silently apply another one.
+        if file_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(ConfigName::is_removed)
+        {
+            return Err(ConfigurationDiagnostic::invalid_configuration(format!(
+                "The configuration file {} has the name `{}`, which 1.0 removed. Rename it to `{}`. \
+                 `postgres-language-server migrate` can rewrite it.",
+                file_path.display(),
+                ConfigName::removed_jsonc(),
+                ConfigName::pgls_jsonc(),
+            ))
+            .into());
+        }
 
         let deserialized = parse_configuration(&content, Some(file_path.as_path()))?;
 
@@ -583,9 +600,7 @@ pub fn create_config(
         }
     })?;
 
-    // we now check if postgres-language-server or postgrestools is installed inside `node_modules` and if so, we use the schema from there
-    let postgrestools_node_schema_path =
-        Path::new("./node_modules/@postgrestools/postgrestools/schema.json");
+    // we now check if postgres-language-server is installed inside `node_modules` and if so, we use the schema from there
     let pgls_node_schema_path =
         Path::new("./node_modules/@postgres-language-server/cli/schema.json");
     // The schema path is relative to the configuration file.
@@ -597,14 +612,6 @@ pub fn create_config(
         .is_ok()
     {
         configuration.schema = pgls_node_schema_path.to_str().map(String::from);
-    } else if fs
-        .open_with_options(
-            &directory.join(postgrestools_node_schema_path),
-            OpenOptions::default().read(true),
-        )
-        .is_ok()
-    {
-        configuration.schema = postgrestools_node_schema_path.to_str().map(String::from);
     } else if VERSION == "0.0.0" {
         // VERSION is 0.0.0 if it has not been explicitly set (e.g local dev, as fallback)
         configuration.schema = Some(format!("{PGLS_WEBSITE}/latest/schema.json"));
@@ -637,8 +644,9 @@ pub fn parse_configuration(
     content: &str,
     path: Option<&Path>,
 ) -> Result<PartialConfiguration, ConfigurationDiagnostic> {
-    serde_json::from_str(&strip_jsonc(content, path)?)
-        .map_err(|error| ConfigurationDiagnostic::deserialization(path, content, &error))
+    let json = strip_jsonc(content, path)?;
+    serde_json::from_str(&json)
+        .map_err(|error| ConfigurationDiagnostic::deserialization(path, content, &json, &error))
 }
 
 /// Strips JSONC comments and trailing commas from input, returning valid JSON. They are replaced
@@ -1186,6 +1194,35 @@ mod tests {
         )
         .expect_err("too deep");
         assert!(error.to_string().contains("levels"), "{error}");
+    }
+
+    /// A configuration file with the name from before 1.0 is an error that names the new name,
+    /// also when a parent folder has a configuration file that would apply instead. With both
+    /// names in one folder, the new one applies.
+    #[test]
+    fn removed_file_name_is_an_error() {
+        let project = |with_new_name: bool| {
+            let mut fs = file_system();
+            fs.insert(project_directory().join(ConfigName::pgls_jsonc()), "{}");
+            let db = project_directory().join("db");
+            fs.insert(db.join(ConfigName::removed_jsonc()), "{}");
+            if with_new_name {
+                fs.insert(db.join(ConfigName::pgls_jsonc()), files_config(7));
+            }
+            fs
+        };
+        let hint = || ConfigurationPathHint::FromWorkspace(project_directory().join("db"));
+        let error = load_configuration(&DynRef::Owned(Box::new(project(false))), hint())
+            .expect_err("removed file name");
+        assert!(
+            error
+                .to_string()
+                .contains("Rename it to `postgres-language-server.jsonc`"),
+            "{error}"
+        );
+
+        let loaded = load(project(true), hint());
+        assert_eq!(max_file_size(&loaded), Some(7));
     }
 
     #[test]

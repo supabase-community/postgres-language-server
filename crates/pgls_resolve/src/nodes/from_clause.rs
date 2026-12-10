@@ -30,7 +30,6 @@ pub(super) fn resolve_from_item(r: &mut Resolver, node: &Node, preceding: &Level
         Some(NodeEnum::JoinExpr(n)) => return resolve_join_expr(r, n, preceding),
         _ => {
             // TABLESAMPLE, XMLTABLE, JSON_TABLE, ...: we don't know what they expose.
-            r.depends_on_file();
             record_unresolved_node(r, node, true);
             return Level {
                 items: vec![Item::named(None, None, false)],

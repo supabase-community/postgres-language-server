@@ -6,7 +6,7 @@ The Postgres Language Server reads its settings from CLI options or a configurat
 
 Settings apply from lowest to highest precedence: the built-in defaults, the configuration file, the environment (`DATABASE_URL`, `PGHOST` and the related variables), then the overrides of the editor (see [Configuration overrides](reference/editor_integration.md#configuration-overrides)) or the options of the CLI.
 
-The options of the CLI, such as `--search_path` or `--host`, take the place of the client override for a run of the CLI, with the same precedence and the same rules: a list replaces the list of the configuration file instead of being appended to it, so `--search_path app` searches `app` only, and a connection option (`--host`, `--port`, `--username`, `--password`, `--database`) replaces its part of a `db.connectionString` of the configuration file or the environment and keeps the rest, so `--database app_test` connects to the same server with the same credentials, unless `--connection-string` is passed too.
+The options of the CLI, such as `--search-path` or `--host`, take the place of the client override for a run of the CLI, with the same precedence and the same rules: a list replaces the list of the configuration file instead of being appended to it, so `--search-path app` searches `app` only, and a connection option (`--host`, `--port`, `--username`, `--password`, `--database`) replaces its part of a `db.connectionString` of the configuration file or the environment and keeps the rest, so `--database app_test` connects to the same server with the same credentials, unless `--connection-string` is passed too.
 
 ## Configuration file structure
 
@@ -78,8 +78,8 @@ Available groups: `correctness`, `safety`, `destructive`, `style`, `typecheck`, 
 
 The rules in the `typecheck` group need a database connection. Two settings affect them:
 
-- `typecheck.enabled: false` turns typechecking off entirely: the `typecheck` rules and the [legacy `EXPLAIN`-based check](features/type_checking.md#legacy-explain-based-checking).
-- `linter.groups.typecheck` sets the level of the `typecheck` rules, like any other group. Setting it to `"off"` turns the rules off, but leaves the legacy `EXPLAIN`-based check on.
+- `typecheck.enabled: false` turns the `typecheck` rules off.
+- `linter.groups.typecheck` sets the level of the `typecheck` rules, like any other group.
 
 ### Precedence
 
@@ -90,16 +90,16 @@ From highest to lowest:
 3. `linter.groups.<group>` — group level
 4. `linter.rules.recommended` / `linter.rules.all` preset (nursery never enabled)
 
-### Deprecated `linter.rules.safety` form
+### Removed `linter.rules.safety` form
 
-The nested form `linter.rules.safety.<rule>` from before 0.27 still works but prints a deprecation warning. See [Upgrading to 0.27](guides/upgrading_to_0_27.md) for the new form and the removed rules.
+The nested form `linter.rules.safety.<rule>` from before 0.27 is an error since 1.0. `postgres-language-server migrate` rewrites it, see [Upgrading to 1.0](guides/upgrading_to_1_0.md).
 
 ## Where the configuration is loaded from
 
 The configuration is resolved in this order, and the first match wins:
 
 1. The path passed with `--config-path`, or the configuration path set in your editor. The language server (`lsp-proxy`, `start`) also reads it from `PGLS_CONFIG_PATH`; `check` and `format` only take `--config-path`. Not finding a configuration file there is an error.
-2. A `postgres-language-server.jsonc` (or the deprecated `postgrestools.jsonc`) in the project directory or any of its parent directories. The project directory is the working directory of the CLI, or the workspace folder in an editor.
+2. A `postgres-language-server.jsonc` in the project directory or any of its parent directories. A `postgrestools.jsonc`, the name from before 1.0, is an error. The project directory is the working directory of the CLI, or the workspace folder in an editor.
 3. The user configuration, a `postgres-language-server.jsonc` in your configuration directory:
 
    | Platform | Location |

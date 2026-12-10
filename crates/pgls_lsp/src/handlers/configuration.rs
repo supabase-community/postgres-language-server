@@ -1,6 +1,7 @@
 use crate::session::SessionHandle;
 use crate::session_state::Event;
 use pgls_configuration::PartialConfiguration;
+use pgls_configuration::removed::RemovedSetting;
 use serde::Deserialize;
 use tower_lsp_server::jsonrpc::{Error, Result as LspResult};
 use tower_lsp_server::ls_types::DidChangeConfigurationParams;
@@ -40,12 +41,15 @@ pub(crate) async fn did_change_configuration(
     session: &SessionHandle,
     params: DidChangeConfigurationParams,
 ) {
-    match serde_json::from_value::<PartialConfiguration>(params.settings) {
+    match PartialConfiguration::deserialize(&params.settings) {
         Ok(configuration) => {
             session.set_client_overrides(Some(configuration)).await;
         }
         Err(error) => {
-            tracing::info!("Ignoring invalid workspace/didChangeConfiguration settings: {error}");
+            tracing::info!(
+                "Ignoring invalid workspace/didChangeConfiguration settings: {}",
+                RemovedSetting::error_message(&params.settings, &error)
+            );
             session.reload_workspace_settings().await;
             session.send(Event::Refresh.into()).await;
         }

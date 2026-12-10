@@ -83,7 +83,7 @@ Configure the workspace like a project, with an object in the shape of
 
 ```typescript
 const workspace = await createWorkspace({
-  configuration: { migrations: { sectionMarkers: "dbmate" } },
+  configuration: { migrations: { tool: "dbmate" } },
 });
 
 // Later: replaces the configuration above
@@ -97,11 +97,12 @@ options of `format` and `formatSql` go on top of the `format` section.
 
 ### With Schema
 
-For schema-aware completions and hover, provide your database schema.
-TypeScript types exported as `SchemaCache`:
+For schema-aware completions and hover, provide your database schema, as
+`postgres-language-server schema-export` writes it. A schema without `typing_metadata: true`,
+exported by a version before 0.27, is rejected. TypeScript types exported as `Snapshot`:
 
 ```typescript
-import type { SchemaCache } from '@postgres-language-server/wasm';
+import type { Snapshot } from '@postgres-language-server/wasm';
 
 const workspace = await createWorkspace();
 
@@ -113,7 +114,8 @@ workspace.setSchema(JSON.stringify({
   functions: [],
   types: [],
   // ...
-} satisfies SchemaCache));
+  typing_metadata: true,
+} satisfies Snapshot));
 
 workspace.insertFile('/query.sql', 'SELECT * FROM ');
 const completions = workspace.complete('/query.sql', 14);
@@ -174,7 +176,7 @@ Use the `pgls/setSchema` notification:
 lsp.handleMessage({
   jsonrpc: "2.0",
   method: "pgls/setSchema",
-  params: { schema: JSON.stringify(schemaCache) },
+  params: { schema: JSON.stringify(snapshot) },
 });
 ```
 
@@ -189,7 +191,7 @@ configuration is reported with `window/showMessage` and ignored.
 lsp.handleMessage({
   jsonrpc: "2.0",
   method: "workspace/didChangeConfiguration",
-  params: { settings: { migrations: { sectionMarkers: "dbmate" } } },
+  params: { settings: { migrations: { tool: "dbmate" } } },
 });
 ```
 
