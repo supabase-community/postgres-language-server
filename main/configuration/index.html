@@ -1720,8 +1720,8 @@
 <h3 id="typecheck-group">Typecheck group<a class="headerlink" href="#typecheck-group" title="Permanent link">&para;</a></h3>
 <p>The rules in the <code>typecheck</code> group need a database connection. Two settings affect them:</p>
 <ul>
-<li><code>typecheck.enabled: false</code> turns typechecking off entirely: the <code>typecheck</code> rules and the <a href="../features/type_checking/#legacy-explain-based-checking">legacy <code>EXPLAIN</code>-based check</a>.</li>
-<li><code>linter.groups.typecheck</code> sets the level of the <code>typecheck</code> rules, like any other group. Setting it to <code>"off"</code> turns the rules off, but leaves the legacy <code>EXPLAIN</code>-based check on.</li>
+<li><code>typecheck.enabled: false</code> turns the <code>typecheck</code> rules off.</li>
+<li><code>linter.groups.typecheck</code> sets the level of the <code>typecheck</code> rules, like any other group.</li>
 </ul>
 <h3 id="precedence">Precedence<a class="headerlink" href="#precedence" title="Permanent link">&para;</a></h3>
 <p>From highest to lowest:</p>
