@@ -666,6 +666,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                     catalog: file_context.catalog(),
                     search_path: file_context.session().search_path(),
                     function: Some(trigger_context.as_ref().unwrap_or(function)),
+                    transition_tables: None,
                     sql: None,
                     collect_references: false,
                     collect_lookups: false,
@@ -1063,7 +1064,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     /// table, or if a later statement of the file creates, alters or drops a table of the name,
     /// which may change the row the function gets when the trigger fires.
     ///
-    /// Cost: a pass over the statements of the file and the triggers of the database.
+    /// Cost: [`AnalysedFileContext::triggers_of`] and a pass over the triggers of the database.
     pub fn trigger_relation(&self, file_context: &AnalysedFileContext) -> Option<RelationInfo> {
         if self.function.fn_is_trigger() != PLpgSqlTrigtype::PlpgsqlDmlTrigger {
             return None;
@@ -1077,17 +1078,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
         // The tables, by schema and name, and whether every trigger fires for each row.
         let mut tables: Vec<(Option<String>, String)> = Vec::new();
         let mut every_row = true;
-        let stmts = file_context
-            .previous_stmts()
-            .iter()
-            .chain(file_context.later_stmts());
-        for stmt in stmts {
-            let NodeEnum::CreateTrigStmt(trigger) = stmt else {
-                continue;
-            };
-            if QualifiedName::of(&trigger.funcname).is_none_or(|name| name.name != function.name) {
-                continue;
-            }
+        for trigger in file_context.triggers_of(function.name) {
             let relation = trigger.relation.as_ref()?;
             let name = QualifiedName::of_range_var(relation);
             every_row &= trigger.row;

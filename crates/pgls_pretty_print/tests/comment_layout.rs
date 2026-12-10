@@ -1238,3 +1238,33 @@ fn a_comment_that_may_be_before_a_name_refuses_the_statement() {
         );
     }
 }
+
+#[test]
+fn a_non_ascii_name_before_a_comment_places_it_like_an_ascii_one() {
+    // Postgres reads `\u{85}` and `\u{a0}` as names, not as whitespace: the comments trail them, as
+    // they would trail `x`.
+    for (sql, expected) in [
+        (
+            "select 1,\u{a0} -- c\nfrom t",
+            "select\n  1,\n  \u{a0} -- c\nfrom\n  t;",
+        ),
+        (
+            "select a,\n\u{85} -- c\n, b from t",
+            "select\n  a,\n  \u{85} -- c\n  ,\n  b\nfrom\n  t;",
+        ),
+    ] {
+        assert_eq!(
+            format_idempotently(sql, &FormatConfig::default()),
+            expected,
+            "{sql:?}"
+        );
+    }
+}
+
+#[test]
+fn a_line_comment_keeps_its_trailing_non_ascii_character() {
+    assert_eq!(
+        format_idempotently("select 1 -- c\u{a0}\n", &FormatConfig::default()),
+        "select\n  1 -- c\u{a0}\n;"
+    );
+}

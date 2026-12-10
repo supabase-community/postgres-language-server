@@ -747,7 +747,7 @@ pub const LINTER_RULES: &[LinterRuleMetadata] = &[
     LinterRuleMetadata {
         group: "safety",
         name: "requireConcurrentIndexCreation",
-        recommended: false,
+        recommended: true,
         severity: Severity::Warning,
     },
     LinterRuleMetadata {

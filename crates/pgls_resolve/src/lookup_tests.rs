@@ -29,6 +29,7 @@ fn lookups_in(
         catalog: &catalog,
         search_path: &search_path,
         function,
+        transition_tables: None,
         sql: Some(sql),
         collect_references: false,
         collect_lookups: true,

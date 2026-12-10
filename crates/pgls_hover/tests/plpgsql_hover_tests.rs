@@ -70,6 +70,7 @@ impl FunctionHover {
                 catalog: &catalog,
                 search_path: &[],
                 function: function.as_ref(),
+                transition_tables: None,
                 sql: Some(&stmt.sql),
                 collect_references: true,
                 collect_lookups: false,
