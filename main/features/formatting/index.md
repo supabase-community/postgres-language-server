@@ -1,11 +1,5 @@
 # Formatting
 
-> [!NOTE]
->
-> **Preview**
->
-> The formatter is in preview. Please report unexpected output on [GitHub](<https://github.com/supabase-community/postgres-language-server/issues>).
-
 The language server provides SQL formatting that produces consistent, readable code. Built on Postgres' own parser, the formatter ensures 100% syntax compatibility with your SQL.
 
 ## What the formatter changes
