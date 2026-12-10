@@ -378,14 +378,18 @@ fn migrate_reports_extends_of_a_renamed_file() {
     ]);
     let (success, output) = migrate_in(root.path(), &["--write"]);
     assert!(!success, "{output}");
+    // The project's path is printed as the process sees it, like `C:\Users\RUNNER~1\...` on
+    // Windows, so only the part below the project is compared.
+    let renamed = Path::new("nested").join("postgrestools.jsonc");
     assert!(
-        output.contains(
-            "`extends` names <project>/nested/postgrestools.jsonc, which `migrate` renames to \
-             `postgres-language-server.jsonc`. Change the entry to the new name, and run \
-             `migrate` again."
-        ),
+        output.contains(&format!(
+            "{}, which `migrate` renames to `postgres-language-server.jsonc`. Change the entry to \
+             the new name, and run `migrate` again.",
+            renamed.display()
+        )),
         "{output}"
     );
+    assert!(output.contains("`extends` names "), "{output}");
     assert!(root.path().join("nested/postgrestools.jsonc").exists());
     assert_eq!(
         read(root.path(), "a.sql"),
