@@ -558,8 +558,10 @@ impl Workspaces {
     fn schema_json(&mut self, set: bool) {
         for workspace in self.both() {
             if set {
-                // An empty catalog: every field has a default.
-                workspace.set_schema_json("{}").unwrap();
+                // An empty catalog: every other field has a default.
+                workspace
+                    .set_schema_json(r#"{"typing_metadata": true}"#)
+                    .unwrap();
             } else {
                 workspace.clear_schema();
             }

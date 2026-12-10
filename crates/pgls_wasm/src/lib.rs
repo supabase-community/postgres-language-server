@@ -14,7 +14,7 @@
 //! ```ignore
 //! // JavaScript/TypeScript usage (via Emscripten bindings)
 //! const workspace = new Workspace();
-//! workspace.configure('{"migrations":{"sectionMarkers":"dbmate"}}');
+//! workspace.configure('{"migrations":{"tool":"dbmate"}}');
 //! workspace.set_schema(schemaJson);
 //! workspace.insert_file("/query.sql", "SELECT * FROM users;");
 //! const errors = workspace.parse("SELECT * FROM users;");
@@ -242,7 +242,7 @@ impl Workspace {
     }
 
     /// Set the configuration, in the shape of `postgres-language-server.jsonc`, e.g.
-    /// `{"migrations":{"sectionMarkers":"dbmate"}}`. It replaces the previous configuration;
+    /// `{"migrations":{"tool":"dbmate"}}`. It replaces the previous configuration;
     /// an empty string goes back to the defaults.
     ///
     /// There is no project folder, so `migrationsDir` and `after` don't apply: every file can be a
@@ -879,7 +879,7 @@ mod tests {
         assert_eq!(safe_fixes(&workspace, "/dbmate.sql"), DBMATE_MIGRATION);
 
         workspace
-            .configure(r#"{"migrations":{"sectionMarkers":"dbmate"}}"#)
+            .configure(r#"{"migrations":{"tool":"dbmate"}}"#)
             .unwrap();
         assert_eq!(
             safe_fixes(&workspace, "/dbmate.sql"),
@@ -888,7 +888,7 @@ mod tests {
 
         // Comments and trailing commas are allowed, like in the configuration file.
         workspace
-            .configure("{\n  // goose\n  \"migrations\": { \"sectionMarkers\": \"goose\" },\n}")
+            .configure("{\n  // goose\n  \"migrations\": { \"tool\": \"goose\" },\n}")
             .unwrap();
         assert_eq!(
             safe_fixes(&workspace, "/goose.sql"),
@@ -901,12 +901,12 @@ mod tests {
         let mut workspace = Workspace::new();
         workspace.insert_file("/dbmate.sql", DBMATE_MIGRATION);
         workspace
-            .configure(r#"{"migrations":{"sectionMarkers":"dbmate"}}"#)
+            .configure(r#"{"migrations":{"tool":"dbmate"}}"#)
             .unwrap();
 
         // An invalid configuration keeps the previous one.
         assert!(matches!(
-            workspace.configure(r#"{"migrations":{"sectionMarkers":"flyway"}}"#),
+            workspace.configure(r#"{"migrations":{"tool":"flyway"}}"#),
             Err(WasmError::InvalidConfiguration(_))
         ));
         assert!(matches!(
@@ -934,9 +934,7 @@ mod tests {
         let mut workspace = Workspace::new();
         workspace.insert_file("/dbmate.sql", DBMATE_MIGRATION);
         workspace
-            .configure(
-                r#"{"format":{"keywordCase":"upper"},"migrations":{"sectionMarkers":"dbmate"}}"#,
-            )
+            .configure(r#"{"format":{"keywordCase":"upper"},"migrations":{"tool":"dbmate"}}"#)
             .unwrap();
 
         // The options of a call go on top of the `format` section of the configuration.

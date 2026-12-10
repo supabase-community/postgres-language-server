@@ -123,10 +123,7 @@ impl<'a> SuppressionsParser<'a> {
             };
 
             match Suppression::from_line(line, &offset) {
-                Ok(suppr) => {
-                    self.diagnostics.extend(suppr.to_legacy_diagnostic());
-                    self.file_suppressions.push(suppr);
-                }
+                Ok(suppr) => self.file_suppressions.push(suppr),
                 Err(diag) => self.diagnostics.push(diag),
             }
         }
@@ -145,7 +142,6 @@ impl<'a> SuppressionsParser<'a> {
                     continue;
                 }
             };
-            self.diagnostics.extend(suppr.to_legacy_diagnostic());
 
             match suppr.kind {
                 SuppressionKind::File => {

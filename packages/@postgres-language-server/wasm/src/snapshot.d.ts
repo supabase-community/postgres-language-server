@@ -17,7 +17,7 @@ export interface Snapshot {
   triggers?: Trigger[];
   types?: PostgresType[];
   /**
-   * Whether typing metadata was collected (false for legacy JSON snapshots).
+   * Whether typing metadata was collected. A snapshot of a database has it. Schema JSON without it, exported by a version before 0.27, doesn't load.
    */
   typing_metadata?: boolean;
   version?: Version;

@@ -99,17 +99,6 @@
         }
       ]
     },
-    "plpgsqlCheck": {
-      "description": "Deprecated and ignored: PL/pgSQL bodies are checked by the linter's rules, see docs/features/plpgsql.md.",
-      "anyOf": [
-        {
-          "$ref": "#/definitions/PlPgSqlCheckConfiguration"
-        },
-        {
-          "type": "null"
-        }
-      ]
-    },
     "semanticTokens": {
       "description": "The configuration for semantic highlighting in editors",
       "anyOf": [
@@ -2629,17 +2618,6 @@
             "null"
           ]
         },
-        "sectionMarkers": {
-          "description": "Deprecated: use `tool`, which wins if both are set.",
-          "anyOf": [
-            {
-              "$ref": "#/definitions/MigrationTool"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "tool": {
           "description": "The migration tool that runs the migration files: \"supabase\", \"dbmate\", \"goose\" or \"none\". The marker comments of the tool split a migration file into up and down sections, which are analysed as migrations of their own: `-- migrate:up` and `-- migrate:down` of dbmate, `-- +goose Up` and `-- +goose Down` of goose. The Supabase CLI runs every file as one migration. Default: \"none\", every file is one migration.",
           "anyOf": [
@@ -2847,109 +2825,6 @@
             {
               "type": "null"
             }
-          ]
-        }
-      },
-      "additionalProperties": false
-    },
-    "PlPgSqlCheckConfiguration": {
-      "description": "Deprecated and ignored: PL/pgSQL bodies are checked by the linter's rules, see docs/features/plpgsql.md.",
-      "type": "object",
-      "properties": {
-        "allWarnings": {
-          "description": "Deprecated and ignored. Turned all of plpgsql_check's warnings on.",
-          "deprecated": true,
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "compatibilityWarnings": {
-          "description": "Deprecated and ignored. Showed plpgsql_check's compatibility warnings.",
-          "deprecated": true,
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "constantTracing": {
-          "description": "Deprecated and ignored. Traced constant values in plpgsql_check.",
-          "deprecated": true,
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "enabled": {
-          "description": "Deprecated and ignored. Turned the plpgsql_check integration on or off.",
-          "deprecated": true,
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "extraWarnings": {
-          "description": "Deprecated and ignored. Showed plpgsql_check's extra warnings.",
-          "deprecated": true,
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "fatalErrors": {
-          "description": "Deprecated and ignored. Stopped plpgsql_check at the first error.",
-          "deprecated": true,
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "incommentOptionsUsageWarning": {
-          "description": "Deprecated and ignored. Warned about plpgsql_check's in-comment options.",
-          "deprecated": true,
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "otherWarnings": {
-          "description": "Deprecated and ignored. Showed plpgsql_check's other warnings.",
-          "deprecated": true,
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "performanceWarnings": {
-          "description": "Deprecated and ignored. Showed plpgsql_check's performance warnings.",
-          "deprecated": true,
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "securityWarnings": {
-          "description": "Deprecated and ignored. Showed plpgsql_check's security warnings.",
-          "deprecated": true,
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "useIncommentOptions": {
-          "description": "Deprecated and ignored. Read plpgsql_check's in-comment options.",
-          "deprecated": true,
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "withoutWarnings": {
-          "description": "Deprecated and ignored. Turned all of plpgsql_check's warnings off.",
-          "deprecated": true,
-          "type": [
-            "boolean",
-            "null"
           ]
         }
       },
