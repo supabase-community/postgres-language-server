@@ -596,6 +596,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                     catalog: file_context.catalog(),
                     search_path: file_context.session().search_path(),
                     function: Some(&scope.dynamic_sql()),
+                    transition_tables: None,
                     sql: None,
                     collect_references: false,
                     collect_lookups: false,
