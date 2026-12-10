@@ -218,6 +218,19 @@ begin
 end $$"
 );
 hover_test!(
+    plpgsql_alias_of_a_variable,
+    "create function f() returns int language plpgsql as $$
+declare
+  total int := 0;
+begin
+  declare
+    t alias for total;
+  begin
+    return t{} + 1;
+  end;
+end $$"
+);
+hover_test!(
     sql_function_parameter,
     "create function add_one(n int) returns int language sql as $$ select n{} + 1 $$"
 );

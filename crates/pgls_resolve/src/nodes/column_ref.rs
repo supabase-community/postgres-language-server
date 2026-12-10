@@ -218,6 +218,16 @@ fn resolve_qualified_column(r: &mut Resolver, qualifier: &str, name: &str, locat
                 r.check_field(row.as_ref(), qualifier, name, location);
                 return;
             }
+            // An alias of a parameter.
+            Some(PlpgsqlName::Param(index)) => {
+                let param = r.function.and_then(|function| function.params.get(index));
+                let row = match param.and_then(|param| param.type_in(r.catalog, r.search_path)) {
+                    Some(Type::Named(id)) => Some(id),
+                    _ => None,
+                };
+                r.check_field(row.as_ref(), qualifier, name, location);
+                return;
+            }
             Some(PlpgsqlName::Alias) => return,
             None if scope.has_label(qualifier) && function_name != Some(qualifier) => return,
             None => {}

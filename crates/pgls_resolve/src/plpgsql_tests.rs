@@ -449,17 +449,52 @@ fn loop_labels_qualify_loop_variables() {
 }
 
 #[test]
-fn aliases_are_unknown() {
-    Body::new(
-        "create function f(int8) returns int8 language plpgsql as $$
+fn aliases_name_their_target() {
+    let body = Body::new(
+        "create function f(a int8, p int8) returns int8 language plpgsql as $$
         declare
           x alias for $1;
           \"Y\" alias for x;
+          n int;
+          q alias for f.p;
         begin
-          return (select x + \"Y\" + $1 from users where id = x);
+          declare m alias for n; begin perform m; end;
+          perform x, \"Y\", q;
+          return (select x from users where id = x);
         end $$",
-    )
-    .assert_valid();
+    );
+    body.assert_valid();
+    let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+    assert_eq!(
+        body.references(),
+        [
+            ("SELECT m".to_owned(), names(&["n"])),
+            ("SELECT x, \"Y\", q".to_owned(), names(&["$a", "$a", "$p"])),
+            (
+                "SELECT (select x from users where id = x)".to_owned(),
+                names(&["$a", "$a"])
+            ),
+        ]
+    );
+    assert_eq!(
+        body.output_types()[..2],
+        [vec![int4()], vec![int8(), int8(), int8()]]
+    );
+}
+
+#[test]
+fn aliases_are_names_of_their_block() {
+    let body = Body::new(
+        "create function f() returns void language plpgsql as $$
+        declare
+          x int;
+          a int8;
+        begin
+          declare a alias for x; begin perform a; end;
+          perform a;
+        end $$",
+    );
+    assert_eq!(body.output_types(), [vec![int4()], vec![int8()]]);
 }
 
 #[test]

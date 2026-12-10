@@ -1579,7 +1579,7 @@ export interface LinterRules {
    */
   noReraiseOutsideHandler?: RuleConfiguration_for_Null;
   /**
-   * A parameter, variable or label of a PL/pgSQL function or DO block whose name is a reserved keyword of SQL.
+   * A parameter, variable, alias or label of a PL/pgSQL function or DO block whose name is a reserved keyword of SQL.
    */
   noReservedKeywordNames?: RuleConfiguration_for_Null;
   /**
