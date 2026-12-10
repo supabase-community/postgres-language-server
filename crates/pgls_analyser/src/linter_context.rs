@@ -7,6 +7,7 @@ use pgls_query::{NodeEnum, QualifiedName};
 use pgls_resolve::{
     DeclaredResult, Finding, FunctionContext, PlpgsqlNames, PlpgsqlScopes, PlpgsqlUsage,
     QueryOutput, Reference, Resolution, ResolveParams, ResultShape, SearchPathLookup,
+    TransitionTable,
 };
 use rustc_hash::FxHashMap;
 
@@ -308,6 +309,7 @@ pub struct PlpgsqlFunctionContext<'a> {
     resolved: OnceCell<Vec<OnceCell<Option<ResolvedExpression>>>>,
     datum_types: OnceCell<Vec<Option<Type>>>,
     result: OnceCell<Option<ResultShape>>,
+    transition_tables: OnceCell<Option<Vec<TransitionTable>>>,
 }
 
 /// A statement of a PL/pgSQL function that assigns the rows of a query to a list of variables,
@@ -445,6 +447,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             resolved: OnceCell::new(),
             datum_types: OnceCell::new(),
             result: OnceCell::new(),
+            transition_tables: OnceCell::new(),
         })
     }
 
@@ -666,7 +669,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                     catalog: file_context.catalog(),
                     search_path: file_context.session().search_path(),
                     function: Some(trigger_context.as_ref().unwrap_or(function)),
-                    transition_tables: None,
+                    transition_tables: self.transition_tables(file_context),
                     sql: None,
                     collect_references: false,
                     collect_lookups: false,
@@ -1050,6 +1053,21 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             }
             types
         })
+    }
+
+    /// The transition tables of the triggers that run this trigger function, to resolve the
+    /// statements of its body with, see [`AnalysedFileContext::transition_tables`]. `None` for a
+    /// function that isn't a trigger function for `INSERT`, `UPDATE` and `DELETE`, and if they
+    /// aren't known.
+    ///
+    /// Cost: [`AnalysedFileContext::transition_tables`], once.
+    pub fn transition_tables(
+        &self,
+        file_context: &AnalysedFileContext,
+    ) -> Option<&[TransitionTable]> {
+        self.transition_tables
+            .get_or_init(|| file_context.transition_tables(self.dml_trigger_name()?))
+            .as_deref()
     }
 
     /// The table that the triggers that run this trigger function are on, if it is one for all
