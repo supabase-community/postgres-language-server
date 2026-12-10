@@ -156,6 +156,27 @@ impl PlpgsqlVariable {
         }
         info.id.map(Type::Named)
     }
+
+    /// The composite type of the variable, if the declaration names one that the catalog
+    /// knows: a composite type, like `v users`, or the row type of a relation, like
+    /// `v users%rowtype` ([`plpgsql_parse_wordrowtype`]). PL/pgSQL compiles both as a record of
+    /// that type. `None` for `record`, `NEW` and `OLD`, and any other type.
+    ///
+    /// Cost: a parse of the declared type and a type lookup.
+    ///
+    /// [`plpgsql_parse_wordrowtype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1667
+    pub(crate) fn row_type(&self, catalog: &Catalog, search_path: &[String]) -> Option<TypeId> {
+        let declared = self.declared_type.as_deref()?;
+        // A relation shares its name with its row type.
+        let declared = match declared.rsplit_once('%') {
+            Some((relation, suffix)) if suffix.trim().eq_ignore_ascii_case("rowtype") => {
+                relation.trim()
+            }
+            _ => declared,
+        };
+        let (id, kind) = FunctionContext::declared_type(declared, catalog, search_path)?;
+        (kind == Some(TypeKind::Composite)).then_some(id)
+    }
 }
 
 /// The names that a PL/pgSQL function declares, shared by the scopes of its expressions.
@@ -226,6 +247,7 @@ impl PlpgsqlNames {
                         names: names.clone(),
                         block,
                         declared_before,
+                        trigger_row: None,
                     }),
                     volatility,
                 };
@@ -337,6 +359,9 @@ pub struct PlpgsqlScope {
     /// Only variables with a lower `dno` are declared before the expression: the default value
     /// of a variable only sees the variables declared before it in its block.
     declared_before: usize,
+    /// The row type of `NEW` and `OLD`, if the caller knows the table of the triggers that run
+    /// the function, see [`FunctionContext::with_trigger_row`].
+    trigger_row: Option<TypeId>,
 }
 
 /// What a name in a PL/pgSQL expression can mean besides a column.
@@ -365,6 +390,7 @@ impl PlpgsqlScope {
             }),
             block: 0,
             declared_before: 0,
+            trigger_row: None,
         }
     }
 
@@ -483,6 +509,23 @@ impl PlpgsqlScope {
     pub(crate) fn variable(&self, index: usize) -> Option<&PlpgsqlVariable> {
         self.names.variables.get(index)
     }
+
+    /// The composite type of the record variable at `index`, if it is certain: `NEW` and `OLD`
+    /// have the row type of the table of the triggers, if the caller knows it, the others the
+    /// type their declaration names, see [`PlpgsqlVariable::row_type`].
+    pub(crate) fn row_type(
+        &self,
+        index: usize,
+        catalog: &Catalog,
+        search_path: &[String],
+    ) -> Option<TypeId> {
+        let variable = self.variable(index)?;
+        // The only records that PL/pgSQL declares itself.
+        if variable.kind == PlpgsqlVariableKind::Special && variable.record {
+            return self.trigger_row.clone();
+        }
+        variable.row_type(catalog, search_path)
+    }
 }
 
 impl FunctionContext {
@@ -511,6 +554,19 @@ impl FunctionContext {
         locations: &[VariableLocation<'_>],
     ) -> Option<Vec<(&'f PLpgSqlExpr, FunctionContext)>> {
         PlpgsqlNames::of(stmt, body, locations).map(|scopes| scopes.expressions)
+    }
+
+    /// The context with `row` as the type of `NEW` and `OLD` of a trigger function: the row
+    /// type of the table of the triggers that run it, which only the statements of the file and
+    /// the database's triggers tell.
+    ///
+    /// Cost: a copy of the parameters.
+    pub fn with_trigger_row(&self, row: TypeId) -> Self {
+        let mut context = self.clone();
+        if let Some(scope) = &mut context.plpgsql {
+            scope.trigger_row = Some(row);
+        }
+        context
     }
 
     /// The statements and expressions of `body`, the PL/pgSQL body of `stmt`, where
@@ -719,6 +775,7 @@ impl FunctionContext {
                 names: Arc::new(names),
                 block,
                 declared_before: usize::MAX,
+                trigger_row: None,
             }),
             volatility,
         })

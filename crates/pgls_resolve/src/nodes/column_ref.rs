@@ -5,13 +5,14 @@ use super::Resolver;
 use crate::{
     FindingKind, Reference, VariableConflict,
     lookups::LookupKind,
+    plpgsql::PlpgsqlName,
     resolver::FunctionName,
     scope::{
         ColumnLookup, Item, find_column, find_column_item, find_item, find_qualified_item,
-        has_opaque_items, may_be_output_name,
+        has_opaque_items, is_system_column, may_be_output_name,
     },
 };
-use pgls_catalog::Lookup;
+use pgls_catalog::typing::{Type, TypeId};
 
 /// Reports a column reference that matches no column, or columns of several FROM items, and a
 /// qualifier that matches no FROM item. Port of the lookups of [`transformColumnRef`]:
@@ -204,10 +205,22 @@ fn resolve_qualified_column(r: &mut Resolver, qualifier: &str, name: &str, locat
         // A field of a record variable, or a label other than the function's name, whose
         // parameters are looked up below.
         let function_name = r.function.map(|function| function.function_name.as_str());
-        if (scope.has_label(qualifier) && function_name != Some(qualifier))
-            || scope.lookup(qualifier).is_some()
-        {
-            return;
+        match scope.lookup(qualifier) {
+            Some(PlpgsqlName::Variable(index)) => {
+                if r.collects_references() {
+                    r.record(Reference::Variable {
+                        location,
+                        span: r.token_span(location),
+                        index,
+                    });
+                }
+                let row = scope.row_type(index, r.catalog, r.search_path);
+                r.check_field(row.as_ref(), qualifier, name, location);
+                return;
+            }
+            Some(PlpgsqlName::Alias) => return,
+            None if scope.has_label(qualifier) && function_name != Some(qualifier) => return,
+            None => {}
         }
     }
 
@@ -221,29 +234,11 @@ fn resolve_qualified_column(r: &mut Resolver, qualifier: &str, name: &str, locat
         }
         // A field of a composite parameter.
         if let Some(param) = r.function_param(qualifier) {
-            if param.is_array {
-                return;
-            }
-            let attributes = match r.catalog.type_(
-                param.type_schema.as_deref(),
-                &param.type_name,
-                r.search_path,
-            ) {
-                Lookup::Found(type_info) => type_info.attributes,
+            let row = match param.type_in(r.catalog, r.search_path) {
+                Some(Type::Named(id)) => Some(id),
                 _ => None,
             };
-            if let Some(attributes) = attributes
-                && !attributes.iter().any(|attribute| attribute.name == name)
-                && !r.may_be_function_call(name)
-            {
-                r.report(
-                    FindingKind::UnknownColumn {
-                        relation: Some(qualifier.to_owned()),
-                        column: name.to_owned(),
-                    },
-                    location,
-                );
-            }
+            r.check_field(row.as_ref(), qualifier, name, location);
             return;
         }
     }
@@ -321,6 +316,60 @@ fn column_reference(
         source,
         column,
     })
+}
+
+impl Resolver<'_> {
+    /// Reports `name` if it is no field of the record `qualifier`, a parameter or variable of
+    /// the function whose type is `row`, a composite type whose fields the catalog knows.
+    /// PL/pgSQL raises `record "r" has no field "x"` when it runs the statement
+    /// ([`exec_eval_datum`]), and a SQL function finds no such column ([`ParseComplexProjection`]).
+    /// System columns and names of functions are left out.
+    ///
+    /// [`exec_eval_datum`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L5288
+    /// [`ParseComplexProjection`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c#L1967
+    fn check_field(&mut self, row: Option<&TypeId>, qualifier: &str, name: &str, location: i32) {
+        let Some(fields) = row.and_then(|row| self.catalog.type_by_id(row).found()?.attributes)
+        else {
+            return;
+        };
+        if fields.iter().any(|field| field.name == name)
+            || is_system_column(name)
+            || self.may_be_function_call(name)
+        {
+            return;
+        }
+        self.report(
+            FindingKind::UnknownColumn {
+                relation: Some(qualifier.to_owned()),
+                column: name.to_owned(),
+            },
+            location,
+        );
+    }
+
+    /// The type of `qualifier.name` if PL/pgSQL certainly reads it as the field `name` of the
+    /// record variable `qualifier`, whose type is certain, see
+    /// [`crate::PlpgsqlScope::row_type`]: no FROM item or column takes the name, and no block
+    /// label.
+    pub(crate) fn plpgsql_field_type(&self, qualifier: &str, name: &str) -> Option<Type> {
+        let levels = self.levels();
+        if find_item(levels, qualifier).is_some()
+            || find_column(levels, qualifier) != ColumnLookup::NotFound
+            || has_opaque_items(levels)
+        {
+            return None;
+        }
+        let scope = self.plpgsql()?;
+        if scope.labelled_variable(qualifier, name).is_some() {
+            return None;
+        }
+        let Some(PlpgsqlName::Variable(index)) = scope.lookup(qualifier) else {
+            return None;
+        };
+        let row = scope.row_type(index, self.catalog, self.search_path)?;
+        let fields = self.catalog.type_by_id(&row).found()?.attributes?;
+        fields.into_iter().find(|field| field.name == name)?.ty
+    }
 }
 
 fn record(r: &mut Resolver, reference: Option<Reference>) {
