@@ -1,0 +1,111 @@
+name: Source Tarball
+
+# Homebrew builds the CLI from source without network access and links its own libpg_query. The
+# build scripts of pgls_query_macros, pgls_pretty_print_codegen and pgls_tokenizer read the
+# libpg_query submodule, which GitHub's tag archives leave out, so the release attaches this
+# tarball. This workflow builds and checks it the way Homebrew's formula does
+# (https://github.com/Homebrew/homebrew-core/blob/main/Formula/p/postgres-language-server.rb).
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".gitmodules"
+      - "crates/pgls_query/vendor/libpg_query"
+      - "crates/pgls_query/build.rs"
+      - "crates/pgls_query_macros/build.rs"
+      - "crates/pgls_pretty_print_codegen/build.rs"
+      - "crates/pgls_tokenizer/build.rs"
+      - ".github/workflows/source_tarball.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  source_tarball:
+    name: Build & Check Source Tarball
+    # libpg_query uses `strlcpy` from glibc 2.38+ (Homebrew patches it out on older systems).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      NAME: postgres-language-server-${{ inputs.version || '0.0.0' }}
+      VERSION: ${{ inputs.version || '0.0.0' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      # Every tracked file, including the submodule's, with fixed names, order, owners and times,
+      # so the same commit always gives the same checksum.
+      - name: Create the tarball
+        run: |
+          git ls-files --recurse-submodules -z | LC_ALL=C sort -z \
+            | tar --create --null --no-recursion \
+                --transform "s,^,$NAME/,SH" \
+                --mtime="@$(git log -1 --format=%ct)" \
+                --owner=0 --group=0 --numeric-owner --mode='a+rX,go-w' \
+                --files-from=- \
+            | gzip -9 -n > "$NAME-src.tar.gz"
+          ls -l "$NAME-src.tar.gz"
+          sha256sum "$NAME-src.tar.gz" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Extract the tarball
+        run: tar -xzf "$NAME-src.tar.gz" -C "$RUNNER_TEMP"
+
+      # Like Homebrew's libpg_query formula, from the tarball's own submodule.
+      - name: Install libpg_query
+        working-directory: ${{ runner.temp }}/${{ env.NAME }}/crates/pgls_query/vendor/libpg_query
+        run: |
+          make -j"$(nproc)"
+          make install prefix="$RUNNER_TEMP/libpg_query"
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+
+      - uses: actions/cache@v5
+        with:
+          path: ~/.cargo/bin/tree-sitter
+          key: ${{ runner.os }}-${{ runner.arch }}-tree-sitter-cli-${{ hashFiles('.tree-sitter-cli-version') }}
+
+      - name: Setup tree-sitter
+        run: command -v tree-sitter || cargo install tree-sitter-cli --version "$(cat .tree-sitter-cli-version)" --locked
+
+      - name: Fetch dependencies
+        working-directory: ${{ runner.temp }}/${{ env.NAME }}
+        run: cargo fetch --locked
+
+      - name: Build offline
+        working-directory: ${{ runner.temp }}/${{ env.NAME }}
+        run: cargo install --locked --path crates/pgls_cli --root "$RUNNER_TEMP/pgls"
+        env:
+          CARGO_NET_OFFLINE: "true"
+          PGLS_VERSION: ${{ env.VERSION }}
+          LIBPG_QUERY_PATH: ${{ runner.temp }}/libpg_query
+
+      # The formula's test.
+      - name: Test the binary
+        working-directory: ${{ runner.temp }}
+        run: |
+          echo "selet 1;" > test.sql
+          status=0
+          output="$(pgls/bin/postgres-language-server check test.sql 2>&1)" || status=$?
+          echo "$output"
+          [[ "$status" == 1 ]]
+          grep -q "Checked 1 file" <<<"$output"
+          pgls/bin/postgres-language-server --version | tee /dev/stderr | grep -qF "$VERSION"
+        env:
+          LD_LIBRARY_PATH: ${{ runner.temp }}/libpg_query/lib
+
+      - name: Upload the tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-tarball
+          path: ${{ env.NAME }}-src.tar.gz
+          compression-level: 0
+          if-no-files-found: error

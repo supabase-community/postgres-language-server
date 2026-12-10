@@ -15,75 +15,95 @@ struct Layout {
     build_root: PathBuf, // base where vendor/protobuf live
 }
 
-fn system_layout(prefix: &Path) -> Result<Layout, String> {
-    let include = prefix.join("include");
-    let lib = prefix.join("lib");
-    let header = include.join(format!("{LIB_NAME}.h"));
-    if !header.exists() {
-        return Err(format!(
-            "LIBPG_QUERY_PATH set, but header not found: {}",
-            header.display()
-        ));
-    }
-    let sys_proto = prefix.join("protobuf").join(format!("{LIB_NAME}.proto"));
-    Ok(Layout {
-        include_dir: include,
-        lib_dir: Some(lib),
-        header,
-        proto: sys_proto.exists().then_some(sys_proto),
-        c_src_roots: vec![],
-        extra_includes: vec![],
-        build_root: prefix.to_path_buf(),
-    })
-}
-
-fn vendored_layout(vendor_root: &Path) -> Result<Layout, String> {
-    // Ensure submodule content exists
-    if !vendor_root.join("src").exists() {
-        return Err(
-            "libpg_query submodule not found. Run: git submodule update --init --recursive".into(),
-        );
-    }
-
-    // Compile straight from the submodule, so that no file of another libpg_query version (e.g.
-    // a copy in a cached `OUT_DIR`) ends up in the build. Rerun when its sources change, e.g.
-    // when the submodule moves to another commit.
-    for input in [
-        format!("{LIB_NAME}.h"),
-        "postgres_deparse.h".into(),
-        "pg_query_scan_tokens.h".into(),
-        "src".into(),
-        "protobuf".into(),
-        "vendor".into(),
-    ] {
-        println!(
-            "cargo:rerun-if-changed={}",
-            vendor_root.join(input).display()
-        );
+impl Layout {
+    /// libpg_query installed at `prefix` by `make install prefix=...`, e.g. by Homebrew.
+    fn system(prefix: &Path, vendor_root: &Path) -> Result<Layout, String> {
+        let include = prefix.join("include");
+        let lib = prefix.join("lib");
+        let header = include.join(format!("{LIB_NAME}.h"));
+        if !header.exists() {
+            return Err(format!(
+                "LIBPG_QUERY_PATH set, but header not found: {}",
+                header.display()
+            ));
+        }
+        let sys_proto = include.join(LIB_NAME).join(format!("{LIB_NAME}.proto"));
+        println!("cargo:rerun-if-changed={}", sys_proto.display());
+        // The committed `protobuf.rs` and the nodes of `pgls_query_macros` follow the submodule's
+        // proto, so a library of another version would have its parse trees decoded wrongly.
+        let vendored_proto = vendor_root
+            .join("protobuf")
+            .join(format!("{LIB_NAME}.proto"));
+        if let (Ok(installed), Ok(vendored)) =
+            (std::fs::read(&sys_proto), std::fs::read(&vendored_proto))
+            && installed != vendored
+        {
+            return Err(format!(
+                "{} differs from {}: LIBPG_QUERY_PATH must point to the libpg_query version the submodule pins",
+                sys_proto.display(),
+                vendored_proto.display()
+            ));
+        }
+        Ok(Layout {
+            include_dir: include,
+            lib_dir: Some(lib),
+            header,
+            proto: sys_proto.exists().then_some(sys_proto),
+            c_src_roots: vec![],
+            extra_includes: vec![],
+            build_root: prefix.to_path_buf(),
+        })
     }
 
-    let root = vendor_root.to_path_buf();
-    let header = root.join(format!("{LIB_NAME}.h"));
-    let proto = root.join("protobuf").join(format!("{LIB_NAME}.proto"));
+    fn vendored(vendor_root: &Path) -> Result<Layout, String> {
+        // Ensure submodule content exists
+        if !vendor_root.join("src").exists() {
+            return Err(
+                "libpg_query submodule not found. Run: git submodule update --init --recursive"
+                    .into(),
+            );
+        }
 
-    let extra_includes = vec![
-        root.join("."),
-        root.join("vendor"),
-        root.join("vendor/upb"),
-        root.join("vendor/upb/third_party/utf8_range"),
-        root.join("src/postgres/include"),
-        root.join("src/include"),
-    ];
+        // Compile straight from the submodule, so that no file of another libpg_query version (e.g.
+        // a copy in a cached `OUT_DIR`) ends up in the build. Rerun when its sources change, e.g.
+        // when the submodule moves to another commit.
+        for input in [
+            format!("{LIB_NAME}.h"),
+            "postgres_deparse.h".into(),
+            "pg_query_scan_tokens.h".into(),
+            "src".into(),
+            "protobuf".into(),
+            "vendor".into(),
+        ] {
+            println!(
+                "cargo:rerun-if-changed={}",
+                vendor_root.join(input).display()
+            );
+        }
 
-    Ok(Layout {
-        include_dir: root.clone(),
-        lib_dir: None,
-        header,
-        proto: proto.exists().then_some(proto),
-        c_src_roots: vec![root.join("src"), root.join("src/postgres")],
-        extra_includes,
-        build_root: root,
-    })
+        let root = vendor_root.to_path_buf();
+        let header = root.join(format!("{LIB_NAME}.h"));
+        let proto = root.join("protobuf").join(format!("{LIB_NAME}.proto"));
+
+        let extra_includes = vec![
+            root.join("."),
+            root.join("vendor"),
+            root.join("vendor/upb"),
+            root.join("vendor/upb/third_party/utf8_range"),
+            root.join("src/postgres/include"),
+            root.join("src/include"),
+        ];
+
+        Ok(Layout {
+            include_dir: root.clone(),
+            lib_dir: None,
+            header,
+            proto: proto.exists().then_some(proto),
+            c_src_roots: vec![root.join("src"), root.join("src/postgres")],
+            extra_includes,
+            build_root: root,
+        })
+    }
 }
 
 fn run_bindgen(
@@ -284,13 +304,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-env-changed=LIBPG_QUERY_PATH");
     println!("cargo:rustc-link-search=native={}", out_dir.display());
 
+    let vendor_root = manifest_dir.join("vendor").join("libpg_query");
     let layout = if let Ok(p) = env::var("LIBPG_QUERY_PATH") {
         println!("using system libpg_query at {p}");
-        system_layout(Path::new(&p))?
+        Layout::system(Path::new(&p), &vendor_root)?
     } else {
         println!("using vendored libpg_query (submodule)");
-        let vendor_root = manifest_dir.join("vendor").join("libpg_query");
-        vendored_layout(&vendor_root)?
+        Layout::vendored(&vendor_root)?
     };
 
     if let Some(lib_dir) = &layout.lib_dir {
