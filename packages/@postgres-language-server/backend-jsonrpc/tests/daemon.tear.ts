@@ -521,7 +521,6 @@ export default test<Act, undefined, { daemon: typeof daemonHost }>({
     const { clients: snaps, calls, daemons } = w.snapshots.daemon;
     if (daemons !== null) {
       const connected = clients.some((c) => snaps[c].connected);
-      if (daemons > 1) knownBug("concurrent-starts-orphan-a-daemon", { issue: "#1727" });
       expect(daemons, "one-daemon-while-connected").toEqual(connected ? 1 : 0);
     }
     for (const call of calls) {
