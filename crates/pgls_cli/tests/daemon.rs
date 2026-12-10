@@ -51,9 +51,15 @@ fn daemon_pids(cache: &Path) -> BTreeSet<i32> {
     pids
 }
 
+/// A cache folder in `/tmp`: in the temporary folder of macOS, the path of the socket would be
+/// longer than a socket's path can be.
+fn cache() -> tempfile::TempDir {
+    tempfile::tempdir_in("/tmp").unwrap()
+}
+
 #[test]
 fn concurrent_starts_start_one_daemon() {
-    let cache = tempfile::tempdir().unwrap();
+    let cache = cache();
 
     let mut starts = [
         run("__print_socket", cache.path(), Stdio::null()),
