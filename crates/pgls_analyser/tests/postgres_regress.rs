@@ -61,6 +61,11 @@ const KNOWN_ARTEFACTS: &[(&str, &str, &str)] = &[
     ),
     (
         "plpgsql",
+        "declare x int;\nbegin\n  foreach x slice 1 in array $1",
+        "`foreach_test` tests that `FOREACH ... SLICE` into an integer variable fails when it runs",
+    ),
+    (
+        "plpgsql",
         "declare x int := 42;\nbegin\n  return x;",
         "`compos()` tests that returning an integer variable from a function returning \
          `compostype` fails when it runs",
@@ -487,6 +492,7 @@ const PLPGSQL_FUNCTION_RULES: &[RuleFilter<'static>] = &[
     RuleFilter::Rule("performance", "noConstantExecute"),
     RuleFilter::Rule("typecheck", "intoTargetMismatch"),
     RuleFilter::Rule("performance", "noImplicitAssignmentCast"),
+    RuleFilter::Rule("correctness", "noUnassignedRecord"),
 ];
 
 /// The typecheck rules of [`PLPGSQL_FUNCTION_RULES`], which report functions Postgres accepts.

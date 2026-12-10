@@ -742,6 +742,10 @@ export interface LinterRules {
    */
   intoTargetMismatch?: RuleConfiguration_for_Null;
   /**
+   * A CALL in a PL/pgSQL function or DO block passes something other than a variable to an output parameter of the procedure.
+   */
+  invalidCallArgument?: RuleConfiguration_for_Null;
+  /**
    * An explicit cast is not permitted between the source and target types.
    */
   invalidCast?: RuleConfiguration_for_Null;
@@ -846,6 +850,10 @@ export interface LinterRules {
    */
   noUnassignedOutParameters?: RuleConfiguration_for_Null;
   /**
+   * A record variable of a PL/pgSQL function or DO block whose fields are used, but that is never assigned.
+   */
+  noUnassignedRecord?: RuleConfiguration_for_Null;
+  /**
    * A $n in the SQL of a PL/pgSQL EXECUTE that its USING clause passes no value for.
    */
   noUndefinedExecuteParameters?: RuleConfiguration_for_Null;
@@ -893,6 +901,10 @@ export interface LinterRules {
    * A PL/pgSQL function returns a row that doesn't match its declared result.
    */
   plpgsqlReturnTypeMismatch?: RuleConfiguration_for_Null;
+  /**
+   * A FOREACH loop of a PL/pgSQL function or DO block over a value that isn't an array, or with a loop variable that doesn't match its SLICE.
+   */
+  plpgsqlTypeMismatch?: RuleConfiguration_for_Null;
   /**
    * SELECT expr INTO variable without a FROM in a PL/pgSQL function or DO block, where an assignment variable := expr does the same.
    */

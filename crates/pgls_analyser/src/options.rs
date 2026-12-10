@@ -102,6 +102,8 @@ pub type InsertColumnMismatch =
     <lint::typecheck::insert_column_mismatch::InsertColumnMismatch as crate::LinterRule>::Options;
 pub type IntoTargetMismatch =
     <lint::typecheck::into_target_mismatch::IntoTargetMismatch as crate::LinterRule>::Options;
+pub type InvalidCallArgument =
+    <lint::typecheck::invalid_call_argument::InvalidCallArgument as crate::LinterRule>::Options;
 pub type InvalidCast = <lint::typecheck::invalid_cast::InvalidCast as crate::LinterRule>::Options;
 pub type InvalidDropTypeSignature = < lint :: correctness :: invalid_drop_type_signature :: InvalidDropTypeSignature as crate :: LinterRule > :: Options ;
 pub type InvalidFormatString =
@@ -141,6 +143,8 @@ pub type NoShadowedVariables =
 pub type NoStackedDiagnosticsOutsideHandler = < lint :: correctness :: no_stacked_diagnostics_outside_handler :: NoStackedDiagnosticsOutsideHandler as crate :: LinterRule > :: Options ;
 pub type NoTransactionControlInFunction = < lint :: correctness :: no_transaction_control_in_function :: NoTransactionControlInFunction as crate :: LinterRule > :: Options ;
 pub type NoUnassignedOutParameters = < lint :: correctness :: no_unassigned_out_parameters :: NoUnassignedOutParameters as crate :: LinterRule > :: Options ;
+pub type NoUnassignedRecord =
+    <lint::correctness::no_unassigned_record::NoUnassignedRecord as crate::LinterRule>::Options;
 pub type NoUndefinedExecuteParameters = < lint :: correctness :: no_undefined_execute_parameters :: NoUndefinedExecuteParameters as crate :: LinterRule > :: Options ;
 pub type NoUnreachableCode =
     <lint::correctness::no_unreachable_code::NoUnreachableCode as crate::LinterRule>::Options;
@@ -160,6 +164,8 @@ pub type NoWriteInStableFunction = < lint :: correctness :: no_write_in_stable_f
 pub type OperatorTypeMismatch =
     <lint::typecheck::operator_type_mismatch::OperatorTypeMismatch as crate::LinterRule>::Options;
 pub type PlpgsqlReturnTypeMismatch = < lint :: typecheck :: plpgsql_return_type_mismatch :: PlpgsqlReturnTypeMismatch as crate :: LinterRule > :: Options ;
+pub type PlpgsqlTypeMismatch =
+    <lint::typecheck::plpgsql_type_mismatch::PlpgsqlTypeMismatch as crate::LinterRule>::Options;
 pub type PreferAssignment =
     <lint::performance::prefer_assignment::PreferAssignment as crate::LinterRule>::Options;
 pub type PreferBigInt = <lint::style::prefer_big_int::PreferBigInt as crate::LinterRule>::Options;

@@ -273,7 +273,8 @@ in the same registry, configuration and walk as the other rules. `ctx.stmt()` is
   variable, so "not read" is certain. `variable_range(dno)` and `parameter_range(index, tokens)`
   are where to report a variable or parameter.
 - `resolved(expr, file_context)`: an expression parsed as its statement (`PLpgSqlExpr::statement`)
-  and resolved against the catalog with those names, with what its query returns.
+  and resolved against the catalog with those names, with what its query returns. `scope(expr)`:
+  the names in scope at it, to resolve it again, like with references.
   `datum_types(file_context)`: the types of the parameters and variables by `dno`, where certain.
 - `assignments()` and `row_targets()`: the values assigned to typed variables (`x := value`,
   defaults, `INTO`, `FOR` over a query) or returned as a scalar result, and the statements that

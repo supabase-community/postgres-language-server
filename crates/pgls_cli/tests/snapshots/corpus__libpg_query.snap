@@ -25,6 +25,7 @@ check:
   lint/noQueryInExpression: 5
   lint/noShadowedVariables: 3
   lint/noTransactionControlInFunction: 7
+  lint/noUnassignedRecord: 1
   lint/noUnreachableCode: 13
   lint/noUnreadVariables: 16
   lint/noUnsafeDynamicSql: 1

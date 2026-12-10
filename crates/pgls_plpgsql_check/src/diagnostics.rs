@@ -318,6 +318,31 @@ impl PlPgSqlCheckIssue {
             _ if message.starts_with("cannot cast composite value of ") => {
                 Some(category!("lint/assignmentTypeMismatch"))
             }
+            // `record "%s" has no field "%s"`, and `record "%s" is not assigned yet`.
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/assign.c#L221
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1010
+            _ if message.starts_with("record \"") && message.contains("\" has no field \"") => {
+                Some(category!("lint/unknownColumn"))
+            }
+            _ if message.starts_with("record \"")
+                && (message.ends_with("\" is not assigned yet")
+                    || message.ends_with("\" is not assigned to tuple structure")) =>
+            {
+                Some(category!("lint/noUnassignedRecord"))
+            }
+            // FOREACH, and a CALL argument for an output parameter.
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/typdesc.c#L466
+            // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/typdesc.c#L115
+            _ if message.starts_with("FOREACH expression must yield an array, not type ") => {
+                Some(category!("lint/plpgsqlTypeMismatch"))
+            }
+            _ if message.starts_with("procedure parameter ")
+                && message.ends_with(
+                    " is an output parameter but corresponding argument is not writable",
+                ) =>
+            {
+                Some(category!("lint/invalidCallArgument"))
+            }
             // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L2682
             // https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/assign.c#L655
             "too few attributes for target variables"
@@ -865,7 +890,7 @@ mod tests {
     }
 
     /// plpgsql_check's warnings on assignments are the findings of two rules, by their hint, and
-    /// its errors on the structure of results that of `plpgsqlReturnTypeMismatch`.
+    /// its errors on types those of the type rules.
     #[test]
     fn assignment_casts_are_relabelled_by_their_hint() {
         let issue = |message: &str, hint: Option<&str>| PlPgSqlCheckIssue {
@@ -902,6 +927,16 @@ mod tests {
                     "structure of query does not match function result type",
                     None,
                 ),
+                issue("record \"r\" has no field \"x\"", None),
+                issue("record \"r\" is not assigned yet", None),
+                issue(
+                    "FOREACH expression must yield an array, not type integer",
+                    None,
+                ),
+                issue(
+                    "procedure parameter \"b\" is an output parameter but corresponding argument is not writable",
+                    None,
+                ),
             ],
         };
         let sql = "create function f() returns int language plpgsql as $$declare x int;\nbegin x := 1;\n return x;\nend$$";
@@ -919,7 +954,11 @@ mod tests {
                 "lint/assignmentTypeMismatch",
                 "lint/assignmentTypeMismatch",
                 "lint/intoTargetMismatch",
-                "lint/plpgsqlReturnTypeMismatch"
+                "lint/plpgsqlReturnTypeMismatch",
+                "lint/unknownColumn",
+                "lint/noUnassignedRecord",
+                "lint/plpgsqlTypeMismatch",
+                "lint/invalidCallArgument"
             ]
         );
     }

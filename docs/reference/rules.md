@@ -35,6 +35,7 @@ Code that fails at runtime for reasons other than names or types.
 | [noStackedDiagnosticsOutsideHandler](./rules/no-stacked-diagnostics-outside-handler.md) ✅ | `GET STACKED DIAGNOSTICS` outside an exception handler. | [plpgsql_check/getdiag-outside-handler](https://github.com/okbob/plpgsql_check) |
 | [noTransactionControlInFunction](./rules/no-transaction-control-in-function.md) ✅ | Transaction control that PL/pgSQL rejects when it runs. | [plpgsql_check/commit-in-function](https://github.com/okbob/plpgsql_check), [plpgsql_check/commit-in-subtransaction](https://github.com/okbob/plpgsql_check), [plpgsql_check/sql-transaction-stmt](https://github.com/okbob/plpgsql_check) |
 | [noUnassignedOutParameters](./rules/no-unassigned-out-parameters.md) | `OUT` parameters of a PL/pgSQL function or procedure that its body never assigns. | [plpgsql_check/unmodified-out](https://github.com/okbob/plpgsql_check) |
+| [noUnassignedRecord](./rules/no-unassigned-record.md) ✅ | A `record` variable of a PL/pgSQL function or `DO` block whose fields are used, but that is never assigned. | [plpgsql_check/record-not-assigned](https://github.com/okbob/plpgsql_check) |
 | [noUndefinedExecuteParameters](./rules/no-undefined-execute-parameters.md) ✅ | A `$n` in the SQL of a PL/pgSQL `EXECUTE` that its `USING` clause passes no value for. | [plpgsql_check/execute-missing-param](https://github.com/okbob/plpgsql_check) |
 | [noUnreachableCode](./rules/no-unreachable-code.md) ✅ | Statements that control can never reach in a PL/pgSQL function or `DO` block. | [plpgsql_check/unreachable-code](https://github.com/okbob/plpgsql_check) |
 | [noUnreadParameters](./rules/no-unread-parameters.md) | Parameters of a PL/pgSQL function or procedure that its body assigns but never reads. | [plpgsql_check/never-read-parameter](https://github.com/okbob/plpgsql_check) |
@@ -184,6 +185,7 @@ Code that fails at runtime because of names or types.
 | [generatedColumnAssignment](./rules/generated-column-assignment.md) ✅ 🔌 | An `INSERT` or `UPDATE` assigns a value to a generated column or a `GENERATED ALWAYS` identity column. |  |
 | [insertColumnMismatch](./rules/insert-column-mismatch.md) ✅ 🔌 | An `INSERT` has a different number of target columns than values. |  |
 | [intoTargetMismatch](./rules/into-target-mismatch.md) 🔌 | A query of a PL/pgSQL function or `DO` block returns more or fewer columns than the variables it is assigned to. | [plpgsql_check/into-target-count](https://github.com/okbob/plpgsql_check) |
+| [invalidCallArgument](./rules/invalid-call-argument.md) ✅ 🔌 | A `CALL` in a PL/pgSQL function or `DO` block passes something other than a variable to an output parameter of the procedure. | [plpgsql_check/call-out-not-writable](https://github.com/okbob/plpgsql_check) |
 | [invalidCast](./rules/invalid-cast.md) ✅ 🔌 | An explicit cast is not permitted between the source and target types. |  |
 | [invalidMerge](./rules/invalid-merge.md) ✅ 🔌 | A `MERGE`, or `merge_action()`, that Postgres rejects. |  |
 | [invalidSelectInto](./rules/invalid-select-into.md) ✅ 🔌 | A `SELECT ... INTO` that Postgres rejects. |  |
@@ -191,7 +193,8 @@ Code that fails at runtime because of names or types.
 | [noConstantAssignment](./rules/no-constant-assignment.md) ✅ 🔌 | A `CONSTANT` variable passed to an output parameter of a procedure. | [plpgsql_check/assign-constant](https://github.com/okbob/plpgsql_check) |
 | [operatorTypeMismatch](./rules/operator-type-mismatch.md) ✅ 🔌 | An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates. |  |
 | [plpgsqlReturnTypeMismatch](./rules/plpgsql-return-type-mismatch.md) ✅ 🔌 | A PL/pgSQL function returns a row that doesn't match its declared result. | [plpgsql_check/return-composite-mismatch](https://github.com/okbob/plpgsql_check), [plpgsql_check/return-query-structure](https://github.com/okbob/plpgsql_check), [plpgsql_check/return-next-type](https://github.com/okbob/plpgsql_check) |
-| [unknownColumn](./rules/unknown-column.md) ✅ 🔌 | A column does not exist on the relation or record it is taken from. |  |
+| [plpgsqlTypeMismatch](./rules/plpgsql-type-mismatch.md) ✅ 🔌 | A `FOREACH` loop of a PL/pgSQL function or `DO` block over a value that isn't an array, or with a loop variable that doesn't match its `SLICE`. | [plpgsql_check/foreach-not-array](https://github.com/okbob/plpgsql_check) |
+| [unknownColumn](./rules/unknown-column.md) ✅ 🔌 | A column does not exist on the relation or record it is taken from. | [plpgsql_check/record-no-field](https://github.com/okbob/plpgsql_check) |
 | [unknownFunction](./rules/unknown-function.md) ✅ 🔌 | No function with this name accepts this number of arguments. |  |
 | [unknownRelation](./rules/unknown-relation.md) ✅ 🔌 | A table, view, or materialized view does not exist. |  |
 | [unknownSchema](./rules/unknown-schema.md) ✅ 🔌 | A schema does not exist. |  |
