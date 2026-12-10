@@ -120,7 +120,7 @@ Before the [`typecheck` rules](../features/type_checking.md), the language serve
 
 ## `requireConcurrentIndexCreation` is recommended
 
-[`requireConcurrentIndexCreation`](../reference/rules/require-concurrent-index-creation.md) is in the recommended preset in 1.0: it flags `CREATE INDEX` without `CONCURRENTLY`, unless the table was created earlier in the same transaction. Turn it off with `"requireConcurrentIndexCreation": "off"` in `linter.rules`.
+[`requireConcurrentIndexCreation`](../reference/rules/require-concurrent-index-creation.md) is in the recommended preset in 1.0: it flags `CREATE INDEX` without `CONCURRENTLY`, unless the table was created earlier in the same transaction. `--fix` only adds `CONCURRENTLY` where the statement surely runs outside a transaction block, see the rule's page. Turn it off with `"requireConcurrentIndexCreation": "off"` in `linter.rules`.
 
 ## The formatter is no longer a preview
 
