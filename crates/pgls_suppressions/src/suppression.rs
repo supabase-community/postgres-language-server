@@ -360,8 +360,8 @@ impl SuppressionDiagnostic {
         Self {
             span,
             message: MessageAndDescription::from(format!(
-                "`{removed}` was removed in 1.0, so this comment suppresses nothing. Write \
-                 `{replacement}` instead; `postgres-language-server migrate` can rewrite it."
+                "`{removed}` was removed in 1.0, so this comment suppresses nothing. Use \
+                 `{replacement}` instead. `postgres-language-server migrate` can rewrite it."
             )),
             severity: Severity::Error,
         }
@@ -649,8 +649,8 @@ mod tests {
             assert_eq!(
                 error.message.to_string(),
                 format!(
-                    "`{removed}` was removed in 1.0, so this comment suppresses nothing. Write \
-                     `{replacement}` instead; `postgres-language-server migrate` can rewrite it."
+                    "`{removed}` was removed in 1.0, so this comment suppresses nothing. Use \
+                     `{replacement}` instead. `postgres-language-server migrate` can rewrite it."
                 ),
                 "{line}"
             );

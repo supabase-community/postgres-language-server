@@ -100,7 +100,7 @@ impl FromStr for RuleSelector {
         };
         if let Some(replacement) = replacement {
             return Err(format!(
-                "`{selector}` was removed in 1.0. Write `{replacement}` instead; \
+                "`{selector}` was removed in 1.0. Use `{replacement}` instead. \
                  `postgres-language-server migrate` can rewrite it."
             ));
         }
@@ -234,7 +234,7 @@ mod tests {
             assert_eq!(
                 RuleSelector::from_str(selector),
                 Err(format!(
-                    "`{selector}` was removed in 1.0. Write `{replacement}` instead; \
+                    "`{selector}` was removed in 1.0. Use `{replacement}` instead. \
                      `postgres-language-server migrate` can rewrite it."
                 )),
                 "{selector}"

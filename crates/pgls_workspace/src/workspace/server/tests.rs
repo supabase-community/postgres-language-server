@@ -618,8 +618,7 @@ ALTER TABLE users DROP COLUMN deprecated_field;"#;
     );
     assert!(
         diagnostics.iter().any(|d| d.severity() == Severity::Error
-            && d.description_text()
-                .contains("Write `banDropColumn` instead")),
+            && d.description_text().contains("Use `banDropColumn` instead")),
         "{diagnostics:#?}"
     );
 }

@@ -164,7 +164,7 @@ fn generate_lint_mod_file(tool: &ToolConfig) -> Result<String> {
     } else if tool.name == "linter" {
         quote! {
             mod resolved;
-            pub use resolved::{LinterRuleSettings, RemovedSafetyRules};
+            pub use resolved::LinterRuleSettings;
         }
     } else {
         quote! {}
@@ -376,8 +376,7 @@ const LINTER_GROUPS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Generates the flat linter configuration: `linter.rules.<rule>` and `linter.groups.<group>`,
-/// plus the `linter.rules.safety` that 1.0 removed, which fails with an error.
+/// Generates the flat linter configuration: `linter.rules.<rule>` and `linter.groups.<group>`.
 ///
 /// The precedence of these settings is implemented by hand in
 /// `pgls_configuration/src/linter/resolved.rs`.
@@ -456,7 +455,6 @@ fn generate_flat_linter_rules_file(
     let content = quote! {
         //! Generated file, do not edit by hand, see `xtask/codegen`
 
-        use super::RemovedSafetyRules;
         use crate::rules::{RuleConfiguration, RulePlainConfiguration};
         use pgls_analyser::RuleOptions;
         use pgls_configuration_macros::Merge;
@@ -495,10 +493,6 @@ fn generate_flat_linter_rules_file(
 
             #( #rule_fields, )*
 
-            /// Removed in 1.0: setting it is an error, see [`RemovedSafetyRules`].
-            #[serde(skip_serializing)]
-            #[cfg_attr(feature = "schema", schemars(skip))]
-            pub safety: Option<RemovedSafetyRules>,
         }
 
         impl Rules {

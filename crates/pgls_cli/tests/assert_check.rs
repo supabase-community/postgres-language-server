@@ -1802,7 +1802,7 @@ fn only_safety_is_an_error() {
     let (success, output) = check_in(root.path(), &["--disable-db", "--only=safety", "."], &[]);
     assert!(!success, "{output}");
     assert!(
-        output.contains("`safety` was removed in 1.0. Write `lint` instead"),
+        output.contains("`safety` was removed in 1.0. Use `lint` instead."),
         "{output}"
     );
 }

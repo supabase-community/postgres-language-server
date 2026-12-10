@@ -524,8 +524,8 @@ fn load_config(
             .is_some_and(ConfigName::is_removed)
         {
             return Err(ConfigurationDiagnostic::invalid_configuration(format!(
-                "The configuration file {} has the name `{}`, which 1.0 removed. Rename it to `{}`; \
-                 `postgres-language-server migrate` can rename it.",
+                "The configuration file {} has the name `{}`, which 1.0 removed. Rename it to `{}`. \
+                 `postgres-language-server migrate` can rewrite it.",
                 file_path.display(),
                 ConfigName::removed_jsonc(),
                 ConfigName::pgls_jsonc(),
@@ -643,8 +643,9 @@ pub fn parse_configuration(
     content: &str,
     path: Option<&Path>,
 ) -> Result<PartialConfiguration, ConfigurationDiagnostic> {
-    serde_json::from_str(&strip_jsonc(content, path)?)
-        .map_err(|error| ConfigurationDiagnostic::deserialization(path, content, &error))
+    let json = strip_jsonc(content, path)?;
+    serde_json::from_str(&json)
+        .map_err(|error| ConfigurationDiagnostic::deserialization(path, content, &json, &error))
 }
 
 /// Strips JSONC comments and trailing commas from input, returning valid JSON. They are replaced

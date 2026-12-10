@@ -15,6 +15,7 @@ pub mod linter;
 pub mod migrations;
 pub mod pglinter;
 pub mod plpgsql_check;
+pub mod removed;
 pub mod rules;
 pub mod semantic_tokens;
 pub mod splinter;

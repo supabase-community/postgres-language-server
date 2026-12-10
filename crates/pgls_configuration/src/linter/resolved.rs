@@ -109,29 +109,6 @@ impl<'a> LinterRuleSettings<'a> {
     }
 }
 
-/// The nested `linter.rules.safety` from before rule IDs were flat, which 1.0 removed. It isn't
-/// in the JSON schema, and setting it fails with an error that names what replaces it, since the
-/// rules it configures would otherwise silently fall back to their defaults.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct RemovedSafetyRules;
-
-impl RemovedSafetyRules {
-    /// The error for a configuration that sets it.
-    pub const ERROR: &str = "`linter.rules.safety` was removed in 1.0. Configure the rules \
-        directly in `linter.rules`, and groups in `linter.groups`; \
-        `postgres-language-server migrate` can rewrite it.";
-}
-
-impl<'de> serde::Deserialize<'de> for RemovedSafetyRules {
-    fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
-        Err(serde::de::Error::custom(Self::ERROR))
-    }
-}
-
-impl crate::Merge for RemovedSafetyRules {
-    fn merge_with(&mut self, _: Self) {}
-}
-
 fn find_rule(rule: &str) -> Option<&'static LinterRuleMetadata> {
     LINTER_RULES
         .binary_search_by(|metadata| metadata.name.cmp(rule))
@@ -254,18 +231,6 @@ mod tests {
         assert_eq!(
             settings.get_severity_from_code(category!("lint/banTruncate")),
             find_rule("banTruncate").map(|rule| rule.severity)
-        );
-    }
-
-    #[test]
-    fn removed_safety_rules_are_an_error() {
-        let error = serde_json::from_value::<Rules>(serde_json::json!({
-            "safety": { "banDropColumn": "off" }
-        }))
-        .unwrap_err();
-        assert!(
-            error.to_string().starts_with(RemovedSafetyRules::ERROR),
-            "{error}"
         );
     }
 }

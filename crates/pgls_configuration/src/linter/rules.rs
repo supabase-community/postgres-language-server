@@ -1,7 +1,6 @@
 //! Generated file, do not edit by hand, see `xtask/codegen`
 
 #![doc = r" Generated file, do not edit by hand, see `xtask/codegen`"]
-use super::RemovedSafetyRules;
 use crate::rules::{RuleConfiguration, RulePlainConfiguration};
 use pgls_analyser::RuleOptions;
 use pgls_configuration_macros::Merge;
@@ -1430,10 +1429,6 @@ pub struct Rules {
     #[doc = "A query in an IMMUTABLE or STABLE function that is more volatile than the function."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volatility_mismatch: Option<RuleConfiguration<pgls_analyser::options::VolatilityMismatch>>,
-    #[doc = r" Removed in 1.0: setting it is an error, see [`RemovedSafetyRules`]."]
-    #[serde(skip_serializing)]
-    #[cfg_attr(feature = "schema", schemars(skip))]
-    pub safety: Option<RemovedSafetyRules>,
 }
 impl Rules {
     #[doc = r" The level configured for a rule, if any."]
