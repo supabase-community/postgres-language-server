@@ -190,6 +190,7 @@ Code that fails at runtime because of names or types.
 | [invalidCast](./rules/invalid-cast.md) ✅ 🔌 | An explicit cast is not permitted between the source and target types. |  |
 | [invalidMerge](./rules/invalid-merge.md) ✅ 🔌 | A `MERGE`, or `merge_action()`, that Postgres rejects. |  |
 | [invalidSelectInto](./rules/invalid-select-into.md) ✅ 🔌 | A `SELECT ... INTO` that Postgres rejects. |  |
+| [invalidSequenceReference](./rules/invalid-sequence-reference.md) ✅ 🔌 | `nextval`, `currval` or `setval` of a relation that isn't a sequence. | [plpgsql_check/not-a-sequence](https://github.com/okbob/plpgsql_check) |
 | [missingFromClauseEntry](./rules/missing-from-clause-entry.md) ✅ 🔌 | A column is qualified with a name that is not in the `FROM` clause. |  |
 | [noConstantAssignment](./rules/no-constant-assignment.md) ✅ 🔌 | A `CONSTANT` variable passed to an output parameter of a procedure. | [plpgsql_check/assign-constant](https://github.com/okbob/plpgsql_check) |
 | [operatorTypeMismatch](./rules/operator-type-mismatch.md) ✅ 🔌 | An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates. |  |

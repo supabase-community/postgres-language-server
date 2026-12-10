@@ -151,6 +151,7 @@ export type Category =
   | "lint/invalidFormatString"
   | "lint/invalidMerge"
   | "lint/invalidSelectInto"
+  | "lint/invalidSequenceReference"
   | "lint/lockTimeoutWarning"
   | "lint/missingFromClauseEntry"
   | "lint/multipleAlterTable"
@@ -1513,6 +1514,10 @@ export interface LinterRules {
    * A SELECT ... INTO that Postgres rejects.
    */
   invalidSelectInto?: RuleConfiguration_for_Null;
+  /**
+   * nextval, currval or setval of a relation that isn't a sequence.
+   */
+  invalidSequenceReference?: RuleConfiguration_for_Null;
   /**
    * Taking a dangerous lock without setting a lock timeout can cause indefinite blocking.
    */

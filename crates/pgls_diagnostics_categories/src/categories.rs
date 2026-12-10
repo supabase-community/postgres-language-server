@@ -85,6 +85,7 @@ define_categories! {
     "lint/invalidFormatString": "https://pg-language-server.com/latest/reference/rules/invalid-format-string/",
     "lint/invalidMerge": "https://pg-language-server.com/latest/reference/rules/invalid-merge/",
     "lint/invalidSelectInto": "https://pg-language-server.com/latest/reference/rules/invalid-select-into/",
+    "lint/invalidSequenceReference": "https://pg-language-server.com/latest/reference/rules/invalid-sequence-reference/",
     "lint/lockTimeoutWarning": "https://pg-language-server.com/latest/reference/rules/lock-timeout-warning/",
     "lint/missingFromClauseEntry": "https://pg-language-server.com/latest/reference/rules/missing-from-clause-entry/",
     "lint/multipleAlterTable": "https://pg-language-server.com/latest/reference/rules/multiple-alter-table/",

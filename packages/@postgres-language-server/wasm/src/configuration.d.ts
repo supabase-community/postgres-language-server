@@ -766,6 +766,10 @@ export interface LinterRules {
    */
   invalidSelectInto?: RuleConfiguration_for_Null;
   /**
+   * nextval, currval or setval of a relation that isn't a sequence.
+   */
+  invalidSequenceReference?: RuleConfiguration_for_Null;
+  /**
    * Taking a dangerous lock without setting a lock timeout can cause indefinite blocking.
    */
   lockTimeoutWarning?: RuleConfiguration_for_Null;
