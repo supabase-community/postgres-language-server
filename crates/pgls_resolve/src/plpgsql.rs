@@ -297,6 +297,7 @@ impl PlpgsqlNames {
                         block,
                         declared_before,
                         trigger_row: None,
+                        dynamic_params: Vec::new(),
                     }),
                     volatility,
                 };
@@ -563,6 +564,54 @@ pub struct PlpgsqlScope {
     /// The row type of `NEW` and `OLD`, if the caller knows the table of the triggers that run
     /// the function, see [`FunctionContext::with_trigger_row`].
     trigger_row: Option<TypeId>,
+    /// The values that dynamic SQL reads as `$1`, `$2` and so on, see
+    /// [`FunctionContext::dynamic_sql`]. Empty elsewhere.
+    dynamic_params: Vec<DynamicParam>,
+}
+
+/// A value of the `USING` clause of a PL/pgSQL statement that runs dynamic SQL, which the SQL
+/// reads as `$n`, see [`FunctionContext::dynamic_sql`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DynamicParam {
+    value: PLpgSqlExpr,
+    /// The names in scope at the value.
+    context: FunctionContext,
+}
+
+// `PLpgSqlExpr` has no floats.
+impl Eq for DynamicParam {}
+
+impl DynamicParam {
+    /// The type of the `$n` of the value: the type of the value, and `text` for an unknown
+    /// literal ([`exec_eval_using_params`]), which the parser gives the parameter
+    /// ([`paramlist_param_ref`]). `None` if it isn't certain, or is an anonymous row.
+    ///
+    /// The value's context has no dynamic parameters, so this resolves one level deep.
+    ///
+    /// Cost: a parse and a resolution of the value.
+    ///
+    /// [`exec_eval_using_params`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L8877
+    /// [`paramlist_param_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/nodes/params.c#L131
+    pub(crate) fn type_in(&self, catalog: &Catalog, search_path: &[String]) -> Option<Type> {
+        let statement = self.value.statement()?;
+        let output = crate::resolve(crate::ResolveParams {
+            stmt: &statement,
+            catalog,
+            search_path,
+            function: Some(&self.context),
+            transition_tables: None,
+            sql: None,
+            collect_references: false,
+            collect_lookups: false,
+        })
+        .output?;
+        let [column] = output.columns()?.try_into().ok()?;
+        match column.ty? {
+            Type::Named(id) => Some(Type::Named(id)),
+            Type::UnknownLiteral => catalog.builtin_type("text").map(Type::Named),
+            Type::Record(_) => None,
+        }
+    }
 }
 
 /// What a name in a PL/pgSQL expression can mean besides a column.
@@ -583,7 +632,7 @@ impl PlpgsqlScope {
     /// the function ([`exec_dynquery_with_params`]).
     ///
     /// [`exec_dynquery_with_params`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L8959
-    fn without_names() -> Self {
+    fn without_names(dynamic_params: Vec<DynamicParam>) -> Self {
         Self {
             names: Arc::new(PlpgsqlNames {
                 variables: Vec::new(),
@@ -595,7 +644,14 @@ impl PlpgsqlScope {
             block: 0,
             declared_before: 0,
             trigger_row: None,
+            dynamic_params,
         }
+    }
+
+    /// The value that dynamic SQL reads as the parameter at `index`, `$1` at 0, see
+    /// [`FunctionContext::dynamic_sql`].
+    pub(crate) fn dynamic_param(&self, index: usize) -> Option<&DynamicParam> {
+        self.dynamic_params.get(index)
     }
 
     /// The blocks around the expression, innermost first.
@@ -725,14 +781,34 @@ impl FunctionContext {
         PlpgsqlNames::of(stmt, body, locations).map(|scopes| scopes.expressions)
     }
 
-    /// The context of the dynamic SQL that the PL/pgSQL function of `self`, the context of one
-    /// of its expressions, runs, like `select 1` in `EXECUTE 'select 1'`: none of the function's
-    /// names or parameters, see [`EmbeddedKind::PlpgsqlDynamicStatement`].
-    pub fn dynamic_sql(&self) -> FunctionContext {
+    /// The context of the dynamic SQL that `stmt`, a statement of the PL/pgSQL function of
+    /// `self`, the context of one of its expressions, runs, like `select $1` in
+    /// `EXECUTE 'select $1' USING n`: none of the function's names or parameters, see
+    /// [`EmbeddedKind::PlpgsqlDynamicStatement`], and the values of its `USING` clause as `$n`,
+    /// see [`DynamicParam`], each with the names in scope at it, `context_of`. If one has no
+    /// context, all `$n` are unknown.
+    ///
+    /// Cost: a copy of the context of each value of `USING`.
+    pub fn dynamic_sql(
+        &self,
+        stmt: &PLpgSqlStmt,
+        context_of: impl Fn(&PLpgSqlExpr) -> Option<FunctionContext>,
+    ) -> FunctionContext {
+        let dynamic_params = stmt
+            .dynamic_parameters()
+            .iter()
+            .map(|value| {
+                Some(DynamicParam {
+                    value: value.clone(),
+                    context: context_of(value)?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
         FunctionContext {
             function_name: self.function_name.clone(),
             params: Vec::new(),
-            plpgsql: Some(PlpgsqlScope::without_names()),
+            plpgsql: Some(PlpgsqlScope::without_names(dynamic_params)),
             // The function runs the dynamic SQL, with its volatility.
             volatility: self.volatility,
         }
@@ -774,13 +850,31 @@ impl FunctionContext {
                 .into_iter()
                 .map(|(expr, context)| (std::ptr::from_ref(expr), context))
                 .collect();
-        let dynamic = contexts.values().next().map(Self::dynamic_sql);
+        // The context of the dynamic SQL of each statement, by its query.
+        let dynamic: FxHashMap<*const PLpgSqlExpr, FunctionContext> = match contexts.values().next()
+        {
+            Some(context) => locations
+                .statements
+                .iter()
+                .filter(|location| !location.dynamic_sql.is_empty())
+                .filter_map(|location| {
+                    let query = location.stmt.dynamic_query()?;
+                    let dynamic = context.dynamic_sql(location.stmt, |value| {
+                        contexts.get(&std::ptr::from_ref(value)).cloned()
+                    });
+                    Some((std::ptr::from_ref(query), dynamic))
+                })
+                .collect(),
+            None => FxHashMap::default(),
+        };
         locations
             .into_embedded()
             .into_iter()
             .map(|(expr, embedded)| {
                 let context = match embedded.kind {
-                    EmbeddedKind::PlpgsqlDynamicStatement => dynamic.clone(),
+                    EmbeddedKind::PlpgsqlDynamicStatement => {
+                        dynamic.get(&std::ptr::from_ref(expr)).cloned()
+                    }
                     _ => contexts.remove(&std::ptr::from_ref(expr)),
                 };
                 (embedded, context)
@@ -958,6 +1052,7 @@ impl FunctionContext {
                 block,
                 declared_before: usize::MAX,
                 trigger_row: None,
+                dynamic_params: Vec::new(),
             }),
             volatility,
         })
