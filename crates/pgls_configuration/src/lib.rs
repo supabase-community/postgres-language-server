@@ -205,7 +205,6 @@ impl PartialConfiguration {
             }),
             typecheck: Some(PartialTypecheckConfiguration {
                 enabled: Some(true),
-                ..Default::default()
             }),
             db: Some(PartialDatabaseConfiguration {
                 connection_string: None,
@@ -214,6 +213,7 @@ impl PartialConfiguration {
                 username: Some("postgres".to_string()),
                 password: Some("postgres".to_string()),
                 database: Some("postgres".to_string()),
+                search_path: None,
                 allow_statement_executions_against: Default::default(),
                 conn_timeout_secs: Some(10),
                 statement_timeout_secs: None,

@@ -355,8 +355,6 @@ Exports the database schema to JSON for use with WASM bindings. Writes to stdout
   If `true`, the terminating semicolon goes on its own line when the statement spans several lines. Default: `false`.
 - **`--skip-fn-bodies`**=_`<true|false>`_ &mdash; 
   If `true`, skip formatting of SQL and PL/pgSQL function and `DO` bodies (keep them verbatim). Default: `false`.
-- **`--search_path`**=_`ARG`_ &mdash; 
-  Default search path schemas for type checking. Can be a list of schema names or glob patterns like ["public", "app_*"]. If not specified, defaults to ["public"].
 - **`--connection-string`**=_`ARG`_ &mdash; 
   A connection string that encodes the full connection setup. When provided, it takes precedence over the individual fields. Can also be set via the `DATABASE_URL` environment variable.
 - **`--host`**=_`ARG`_ &mdash; 
@@ -369,9 +367,11 @@ Exports the database schema to JSON for use with WASM bindings. Writes to stdout
   The password to connect to the database. Can also be set via the `PGPASSWORD` environment variable.
 - **`--database`**=_`ARG`_ &mdash; 
   The name of the database. Can also be set via the `PGDATABASE` environment variable.
-- **`--allow_statement_executions_against`**=_`ARG`_ &mdash; 
+- **`--search-path`**=_`ARG`_ &mdash; 
+  The schemas that unqualified names are looked up in, like the `search_path` of Postgres. Schema names or glob patterns like `["public", "app_*"]`. Default: `["public"]`.
+- **`--allow-statement-executions-against`**=_`ARG`_ &mdash; 
   Glob patterns of the databases that code actions may execute statements against, matched against `host:port/database`. A pattern without a port, e.g. `localhost/*`, is matched against `host/database` and allows every port.
-- **`--conn_timeout_secs`**=_`ARG`_ &mdash; 
+- **`--conn-timeout-secs`**=_`ARG`_ &mdash; 
   The connection timeout in seconds.
   Default: `10`.
 - **`--disable-db`** &mdash; 

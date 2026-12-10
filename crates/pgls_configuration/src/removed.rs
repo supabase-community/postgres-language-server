@@ -33,6 +33,10 @@ impl RemovedSetting {
             path: &["migrations", "sectionMarkers"],
             replacement: "Use `migrations.tool` instead.",
         },
+        Self {
+            path: &["typecheck", "searchPath"],
+            replacement: "Use `db.searchPath` instead.",
+        },
     ];
 
     /// The removed setting that `error` is about, if it is serde's unknown field error for one
@@ -80,10 +84,24 @@ pub struct RemovedFlag {
 }
 
 impl RemovedFlag {
-    pub const ALL: &[Self] = &[Self {
-        flag: "--section-markers",
-        replacement: "--migration-tool",
-    }];
+    pub const ALL: &[Self] = &[
+        Self {
+            flag: "--section-markers",
+            replacement: "--migration-tool",
+        },
+        Self {
+            flag: "--search_path",
+            replacement: "--search-path",
+        },
+        Self {
+            flag: "--conn_timeout_secs",
+            replacement: "--conn-timeout-secs",
+        },
+        Self {
+            flag: "--allow_statement_executions_against",
+            replacement: "--allow-statement-executions-against",
+        },
+    ];
 
     /// The first removed flag in `args`, the arguments of a command line without the program,
     /// up to `--`. A flag counts with and without `=` and its value. O(args).
@@ -141,6 +159,11 @@ mod tests {
             error(r#"{ "plpgsqlCheck": { "enabled": true } }"#)
                 .starts_with("`plpgsqlCheck` was removed in 1.0. PL/pgSQL bodies are checked")
         );
+        assert_eq!(
+            error(r#"{ "typecheck": { "searchPath": ["app"] } }"#),
+            "`typecheck.searchPath` was removed in 1.0. Use `db.searchPath` instead. \
+             `postgres-language-server migrate` can rewrite it."
+        );
     }
 
     /// Only the unknown field error of the setting at its path names a replacement.
@@ -153,6 +176,9 @@ mod tests {
             r#"{ "safety": {} }"#,
             r#"{ "linter": { "safety": {} } }"#,
             r#"{ "linter": { "rules": { "banDropColumn": 1, "safety": {} } } }"#,
+            r#"{ "searchPath": ["app"] }"#,
+            r#"{ "typecheck": { "enabled": 1, "searchPath": ["app"] } }"#,
+            r#"{ "linter": { "searchPath": ["app"] } }"#,
         ] {
             assert!(!error(json).contains("removed in 1.0"), "{json}");
         }
@@ -171,5 +197,15 @@ mod tests {
         );
         assert_eq!(find(&["check", "--migration-tool", "dbmate"]), None);
         assert_eq!(find(&["check", "--", "--section-markers"]), None);
+        assert_eq!(
+            find(&["check", "--search_path", "app", "a.sql"]),
+            Some("--search_path")
+        );
+        assert_eq!(
+            find(&["check", "--conn_timeout_secs=5"]),
+            Some("--conn_timeout_secs")
+        );
+        assert_eq!(find(&["check", "--search-path", "app"]), None);
+        assert_eq!(find(&["check", "--", "--search_path"]), None);
     }
 }
