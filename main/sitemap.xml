@@ -349,6 +349,9 @@
         <loc>https://pg-language-server.com/main/reference/rules/into-target-mismatch/</loc>
       </url>
       <url>
+        <loc>https://pg-language-server.com/main/reference/rules/invalid-call-argument/</loc>
+      </url>
+      <url>
         <loc>https://pg-language-server.com/main/reference/rules/invalid-cast/</loc>
       </url>
       <url>
@@ -427,6 +430,9 @@
         <loc>https://pg-language-server.com/main/reference/rules/no-unassigned-out-parameters/</loc>
       </url>
       <url>
+        <loc>https://pg-language-server.com/main/reference/rules/no-unassigned-record/</loc>
+      </url>
+      <url>
         <loc>https://pg-language-server.com/main/reference/rules/no-undefined-execute-parameters/</loc>
       </url>
       <url>
@@ -461,6 +467,9 @@
       </url>
       <url>
         <loc>https://pg-language-server.com/main/reference/rules/plpgsql-return-type-mismatch/</loc>
+      </url>
+      <url>
+        <loc>https://pg-language-server.com/main/reference/rules/plpgsql-type-mismatch/</loc>
       </url>
       <url>
         <loc>https://pg-language-server.com/main/reference/rules/prefer-assignment/</loc>

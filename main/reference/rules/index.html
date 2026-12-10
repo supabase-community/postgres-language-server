@@ -1629,6 +1629,11 @@
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/unmodified-out</a></td>
 </tr>
 <tr>
+<td><a href=".././rules/no-unassigned-record/">noUnassignedRecord</a> ✅</td>
+<td>A <code>record</code> variable of a PL/pgSQL function or <code>DO</code> block whose fields are used, but that is never assigned.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/record-not-assigned</a></td>
+</tr>
+<tr>
 <td><a href=".././rules/no-undefined-execute-parameters/">noUndefinedExecuteParameters</a> ✅</td>
 <td>A <code>$n</code> in the SQL of a PL/pgSQL <code>EXECUTE</code> that its <code>USING</code> clause passes no value for.</td>
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/execute-missing-param</a></td>
@@ -2251,6 +2256,11 @@
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/into-target-count</a></td>
 </tr>
 <tr>
+<td><a href=".././rules/invalid-call-argument/">invalidCallArgument</a> ✅ 🔌</td>
+<td>A <code>CALL</code> in a PL/pgSQL function or <code>DO</code> block passes something other than a variable to an output parameter of the procedure.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/call-out-not-writable</a></td>
+</tr>
+<tr>
 <td><a href=".././rules/invalid-cast/">invalidCast</a> ✅ 🔌</td>
 <td>An explicit cast is not permitted between the source and target types.</td>
 <td></td>
@@ -2286,9 +2296,14 @@
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/return-composite-mismatch</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/return-query-structure</a>, <a href="https://github.com/okbob/plpgsql_check">plpgsql_check/return-next-type</a></td>
 </tr>
 <tr>
+<td><a href=".././rules/plpgsql-type-mismatch/">plpgsqlTypeMismatch</a> ✅ 🔌</td>
+<td>A <code>FOREACH</code> loop of a PL/pgSQL function or <code>DO</code> block over a value that isn't an array, or with a loop variable that doesn't match its <code>SLICE</code>.</td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/foreach-not-array</a></td>
+</tr>
+<tr>
 <td><a href=".././rules/unknown-column/">unknownColumn</a> ✅ 🔌</td>
 <td>A column does not exist on the relation or record it is taken from.</td>
-<td></td>
+<td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/record-no-field</a></td>
 </tr>
 <tr>
 <td><a href=".././rules/unknown-function/">unknownFunction</a> ✅ 🔌</td>
