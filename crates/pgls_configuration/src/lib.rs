@@ -11,6 +11,7 @@ pub mod diagnostics;
 pub mod files;
 pub mod format;
 pub mod inlay_hints;
+mod legacy;
 pub mod linter;
 pub mod migrations;
 pub mod pglinter;
@@ -27,6 +28,7 @@ pub use utils::merge::Merge;
 pub use utils::string_set::StringSet;
 
 pub use crate::diagnostics::ConfigurationDiagnostic;
+pub use crate::legacy::ConfigurationMigration;
 
 use std::path::PathBuf;
 

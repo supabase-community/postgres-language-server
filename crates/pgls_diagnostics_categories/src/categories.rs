@@ -219,6 +219,7 @@ define_categories! {
     "check",
     "dblint",
     "format",
+    "migrate",
     "configuration",
     "database/connection",
     "internalError/io",

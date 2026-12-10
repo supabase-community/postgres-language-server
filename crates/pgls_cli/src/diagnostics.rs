@@ -6,6 +6,7 @@ use pgls_diagnostics::{
     category,
 };
 use pgls_text_edit::TextEdit;
+use pgls_text_size::TextRange;
 use pgls_workspace::WorkspaceError;
 use std::fmt::{self, Formatter};
 use std::path::Path;
@@ -433,6 +434,82 @@ impl Diagnostic for FormatDiffDiagnostic {
 
     fn advices(&self, visitor: &mut dyn Visit) -> std::io::Result<()> {
         visitor.record_diff_with_offset(&self.diff, self.start_line)
+    }
+}
+
+/// What `migrate` reports about a file: a change that `--write` makes, or something it doesn't
+/// rewrite.
+#[derive(Debug)]
+pub(crate) struct MigrateDiagnostic {
+    pub file_name: Option<String>,
+    pub span: Option<TextRange>,
+    pub message: String,
+    pub severity: Severity,
+    /// The change of the file without `--write`.
+    pub diff: Option<TextEdit>,
+}
+
+impl MigrateDiagnostic {
+    /// The change that `--write` makes to the file.
+    pub(crate) fn diff(file_name: &str, message: impl Into<String>, old: &str, new: &str) -> Self {
+        Self {
+            file_name: Some(file_name.to_string()),
+            span: None,
+            message: message.into(),
+            severity: Severity::Error,
+            diff: (old != new).then(|| TextEdit::from_unicode_words(old, new)),
+        }
+    }
+
+    /// Something that `migrate` doesn't rewrite, which the user has to change.
+    pub(crate) fn manual(file_name: Option<&str>, message: impl Into<String>) -> Self {
+        Self {
+            file_name: file_name.map(str::to_string),
+            span: None,
+            message: message.into(),
+            severity: Severity::Warning,
+            diff: None,
+        }
+    }
+
+    /// What the user should know about a change.
+    pub(crate) fn note(file_name: &str, message: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Information,
+            ..Self::manual(Some(file_name), message)
+        }
+    }
+}
+
+impl Diagnostic for MigrateDiagnostic {
+    fn category(&self) -> Option<&'static Category> {
+        Some(category!("migrate"))
+    }
+
+    fn severity(&self) -> Severity {
+        self.severity
+    }
+
+    fn location(&self) -> pgls_diagnostics::Location<'_> {
+        pgls_diagnostics::Location::builder()
+            .resource(&self.file_name)
+            .span(&self.span)
+            .build()
+    }
+
+    fn description(&self, fmt: &mut Formatter<'_>) -> fmt::Result {
+        fmt.write_str(&self.message)
+    }
+
+    fn message(&self, fmt: &mut pgls_console::fmt::Formatter<'_>) -> std::io::Result<()> {
+        fmt.write_str(&self.message)
+    }
+
+    fn advices(&self, visitor: &mut dyn Visit) -> std::io::Result<()> {
+        match &self.diff {
+            Some(diff) => visitor.record_diff_with_offset(diff, 0),
+            None => Ok(()),
+        }
     }
 }
 

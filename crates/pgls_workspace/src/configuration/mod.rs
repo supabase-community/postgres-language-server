@@ -306,8 +306,9 @@ pub fn apply_nested_configurations(
     })
 }
 
-/// The folders with a configuration file that [NestedConfigurationSearch] asks for.
-fn find_nested_configurations(
+/// The folders with a configuration file that [NestedConfigurationSearch] asks for, without
+/// loading them, and whether the search looked at every folder.
+pub fn find_nested_configurations(
     fs: &DynRef<'_, dyn FileSystem>,
     root: &Path,
     paths: Option<&[PathBuf]>,

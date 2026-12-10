@@ -137,6 +137,15 @@ impl<'app> CliSession<'app> {
                     write,
                 },
             ),
+            PgLSCommand::Migrate {
+                cli_options,
+                write,
+                paths,
+            } => commands::migrate::migrate(
+                self,
+                &cli_options,
+                commands::migrate::MigrateArgs { write, paths },
+            ),
             PgLSCommand::Parse {
                 templating,
                 config_path,

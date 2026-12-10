@@ -1,0 +1,87 @@
+---
+source: crates/pgls_cli/tests/assert_migrate.rs
+expression: sort_diagnostics(&output)
+---
+Processed 2 files in <duration>.
+Found 4 errors.
+Found 1 warning.
+Found 1 info.
+<project>/migrations/0001_init.sql migrate ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Suppression comments could be migrated using `--write`
+  
+    1   │ - --·pgt-ignore-all·lint/safety
+      1 │ + --·pgls-ignore-all·lint
+    2 2 │   alter table t drop column c;
+    3 3 │   create function f() returns void as $$
+  
+
+<project>/migrations/0001_init.sql:5:3 migrate ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  ! `plpgsql_check` was removed in 1.0, and only you know which rule replaces it here. Suppress the rule that reports the finding instead, like `-- pgls-ignore noUnusedVariables`.
+  
+    3 │ create function f() returns void as $$
+    4 │ begin
+  > 5 │   -- pgls-ignore plpgsql_check
+      │   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    6 │   perform 1;
+    7 │ end;
+  
+
+<project>/nested/0002.sql migrate ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Suppression comments could be migrated using `--write`
+  
+    1 1 │   -- migrate:up
+    2   │ - --·pgt-ignore·lint/safety/preferBigintOverInt:·legacy·table
+      2 │ + --·pgls-ignore·preferBigInt:·legacy·table
+    3 3 │   create table u (id int);
+    4 4 │   
+  
+
+<project>/nested/postgrestools.jsonc migrate ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The configuration file could be renamed to `postgres-language-server.jsonc` and migrated using `--write`
+  
+    1 1 │   {
+    2 2 │     // The tool of the nested migrations.
+    3   │ - ··"migrations":·{·"sectionMarkers":·"dbmate"·}
+      3 │ + ··"migrations":·{·"tool":·"dbmate"·}
+    4 4 │   }
+    5 5 │   
+  
+
+<project>/postgrestools.jsonc migrate ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The configuration file could be renamed to `postgres-language-server.jsonc` and migrated using `--write`
+  
+     1  1 │   {
+     2    │ - ··"$schema":·"./node_modules/@postgrestools/postgrestools/schema.json",
+     3    │ - ··"files":·{·"ignore":·["ignored/**"]·},
+     4    │ - ··"typecheck":·{
+     5    │ - ····"searchPath":·["app"]
+     6    │ - ··},
+        2 │ + ··"$schema":·"./node_modules/@postgres-language-server/cli/schema.json",
+        3 │ + ··"files":·{·"ignore":·["ignored/**"]·},
+     7  4 │     "linter": {
+     8  5 │       "rules": {
+     9  6 │         // Dropping columns is fine here.
+    10    │ - ······"safety":·{·"banDropColumn":·"off"·}
+    11    │ - ····}
+    12    │ - ··}
+        7 │ + ······"banDropColumn":·"off"
+        8 │ + ····}
+        9 │ + ··},
+       10 │ + ··"db":·{·"searchPath":·["app"]·}
+    13 11 │   }
+    14 12 │   
+  
+
+migrate ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  i `migrate` doesn't rewrite the scripts that run the CLI. 1.0 removed the flags `--section-markers` (use `--migration-tool`), `--search_path` (use `--search-path`), `--conn_timeout_secs` (use `--conn-timeout-secs`), `--allow_statement_executions_against` (use `--allow-statement-executions-against`); they fail with an error that names their replacement.
+  
+
+migrate ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Some errors were emitted while running checks.

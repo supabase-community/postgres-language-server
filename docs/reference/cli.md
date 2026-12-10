@@ -31,6 +31,8 @@ Postgres Language Server official CLI. Use it to check the health of your projec
   Runs everything to the requested files.
 - **`format`** &mdash; 
   Formats the requested files.
+- **`migrate`** &mdash; 
+  Migrates the configuration and suppression comments to 1.0. Without `--write`, shows the diff.
 - **`start`** &mdash; 
   Starts the daemon server process.
 - **`stop`** &mdash; 
@@ -145,6 +147,29 @@ Takes the [configuration options](#configuration-options) and the [global option
   When set to true, only the files that have been changed compared to your `defaultBranch` configuration will be formatted. This option should be used in CI environments.
 - **`--since`**=_`REF`_ &mdash; 
   Use this to specify the base branch to compare against when you're using the --changed flag and the `defaultBranch` is not set in your `postgres-language-server.jsonc`
+- **`-h`**, **`--help`** &mdash; 
+  Prints help information
+
+
+## postgres-language-server migrate
+
+Migrates the configuration and suppression comments to 1.0. Without `--write`, shows the diff.
+
+**Usage**: **`postgres-language-server`** **`migrate`** \[**`--write`**\] \[_`PATH`_\]...
+
+Takes the [global options](#global-options).
+
+**Available positional items:**
+
+- _`PATH`_ &mdash; 
+  Single file, single path or list of paths
+
+
+
+**Available options:**
+
+- **`--write`** &mdash; 
+  Write the changes to the files.
 - **`-h`**, **`--help`** &mdash; 
   Prints help information
 

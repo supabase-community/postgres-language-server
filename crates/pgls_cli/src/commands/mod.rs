@@ -20,6 +20,7 @@ pub(crate) mod daemon;
 pub(crate) mod dblint;
 pub(crate) mod format;
 pub(crate) mod init;
+pub(crate) mod migrate;
 pub(crate) mod parse;
 pub(crate) mod schema_export;
 pub(crate) mod version;
@@ -139,6 +140,21 @@ pub enum PgLSCommand {
         /// flag and the `defaultBranch` is not set in your `postgres-language-server.jsonc`
         #[bpaf(long("since"), argument("REF"))]
         since: Option<String>,
+
+        /// Single file, single path or list of paths
+        #[bpaf(positional("PATH"), many)]
+        paths: Vec<OsString>,
+    },
+
+    /// Migrates the configuration and suppression comments to 1.0. Without `--write`, shows the diff.
+    #[bpaf(command)]
+    Migrate {
+        #[bpaf(external, hide_usage)]
+        cli_options: CliOptions,
+
+        /// Write the changes to the files.
+        #[bpaf(long("write"), switch)]
+        write: bool,
 
         /// Single file, single path or list of paths
         #[bpaf(positional("PATH"), many)]
@@ -293,7 +309,8 @@ impl PgLSCommand {
             PgLSCommand::Version(cli_options)
             | PgLSCommand::Check { cli_options, .. }
             | PgLSCommand::Dblint { cli_options, .. }
-            | PgLSCommand::Format { cli_options, .. } => Some(cli_options),
+            | PgLSCommand::Format { cli_options, .. }
+            | PgLSCommand::Migrate { cli_options, .. } => Some(cli_options),
             PgLSCommand::LspProxy { .. }
             | PgLSCommand::Start { .. }
             | PgLSCommand::Stop

@@ -24,6 +24,25 @@ pub(crate) enum SuppressionKind {
     End,
 }
 
+impl SuppressionKind {
+    /// The kind of a suppression with the tag `tag`, like `pgls-ignore-all`.
+    pub(crate) fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "pgls-ignore-all" => Some(Self::File),
+            "pgls-ignore-start" => Some(Self::Start),
+            "pgls-ignore-end" => Some(Self::End),
+            "pgls-ignore" => Some(Self::Line),
+            _ => None,
+        }
+    }
+
+    /// The tag that replaces `tag`, a tag that 1.0 removed like `pgt-ignore-all`.
+    pub(crate) fn replacement_of_removed_tag(tag: &str) -> Option<String> {
+        let replacement = format!("pgls-{}", tag.strip_prefix("pgt-")?);
+        Self::from_tag(&replacement).map(|_| replacement)
+    }
+}
+
 #[derive(Debug, PartialEq, Clone, Eq)]
 /// Represents the suppressed rule, as written in the suppression comment.
 /// e.g. `banDropColumn`, or `lint/safety`, or just `lint`.
@@ -222,27 +241,18 @@ impl Suppression {
 
         let _ = parts.next();
         // The line starts with `-- pgt-ignore` or `-- pgls-ignore`, so the tag is there.
-        let kind = match parts.next().unwrap_or_default() {
-            "pgls-ignore-all" => SuppressionKind::File,
-            "pgls-ignore-start" => SuppressionKind::Start,
-            "pgls-ignore-end" => SuppressionKind::End,
-            "pgls-ignore" => SuppressionKind::Line,
-            tag @ ("pgt-ignore-all" | "pgt-ignore-start" | "pgt-ignore-end" | "pgt-ignore") => {
-                return Err(SuppressionDiagnostic::removed(
-                    span,
-                    tag,
-                    &tag.replacen("pgt-", "pgls-", 1),
-                ));
+        let tag = parts.next().unwrap_or_default();
+        let Some(kind) = SuppressionKind::from_tag(tag) else {
+            if let Some(replacement) = SuppressionKind::replacement_of_removed_tag(tag) {
+                return Err(SuppressionDiagnostic::removed(span, tag, &replacement));
             }
-            k => {
-                return Err(SuppressionDiagnostic {
-                    span,
-                    message: MessageAndDescription::from(format!(
-                        "'{k}' is not a valid suppression tag.",
-                    )),
-                    severity: Severity::Warning,
-                });
-            }
+            return Err(SuppressionDiagnostic {
+                span,
+                message: MessageAndDescription::from(format!(
+                    "'{tag}' is not a valid suppression tag.",
+                )),
+                severity: Severity::Warning,
+            });
         };
 
         let specifier_str = match parts.next() {
