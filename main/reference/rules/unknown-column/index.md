@@ -9,7 +9,7 @@
 
 A column does not exist on the relation or record it is taken from.
 
-Columns are resolved against the relations in scope: tables, views, subqueries, CTEs, functions in `FROM`, and the parameters of SQL functions. In a PL/pgSQL function, a field of a parameter of a composite type fails when the statement runs: `record "p" has no  field "x"`, and so does a field of `NEW` or `OLD` in a trigger function that the table of its triggers doesn't have, where all of them are on one table and fire for each row. The fields of other record and `%ROWTYPE` variables aren't checked.
+Columns are resolved against the relations in scope: tables, views, subqueries, CTEs, functions in `FROM`, and the parameters of SQL functions. In a PL/pgSQL function, a field of a parameter or variable of a composite type, or of a `%ROWTYPE` variable, fails when the statement runs: `record "p" has no field "x"`, and so does a field of `NEW` or `OLD` in a trigger function that the table of its triggers doesn't have, where all of them are on one table and fire for each row. The fields of `record` variables aren't checked.
 
 Postgres raises `42703 undefined_column` for these statements.
 

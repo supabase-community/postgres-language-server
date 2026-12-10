@@ -1396,9 +1396,10 @@
 <p>A column does not exist on the relation or record it is taken from.</p>
 <p>Columns are resolved against the relations in scope: tables, views, subqueries, CTEs,
 functions in <code>FROM</code>, and the parameters of SQL functions. In a PL/pgSQL function, a field
-of a parameter of a composite type fails when the statement runs: <code>record "p" has no  field "x"</code>, and so does a field of <code>NEW</code> or <code>OLD</code> in a trigger function that the table of
-its triggers doesn't have, where all of them are on one table and fire for each row. The
-fields of other record and <code>%ROWTYPE</code> variables aren't checked.</p>
+of a parameter or variable of a composite type, or of a <code>%ROWTYPE</code> variable, fails when
+the statement runs: <code>record "p" has no field "x"</code>, and so does a field of <code>NEW</code> or <code>OLD</code>
+in a trigger function that the table of its triggers doesn't have, where all of them are
+on one table and fire for each row. The fields of <code>record</code> variables aren't checked.</p>
 <p>Postgres raises <code>42703 undefined_column</code> for these statements.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
