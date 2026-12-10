@@ -26,8 +26,8 @@ pub(crate) type Embedded = (EmbeddedStatement, Option<Arc<FunctionContext>>);
 pub(super) struct PgQueryStore {
     /// The tree is in an `Arc` of its own, so that the analyser can share it.
     ast_db: Mutex<FxHashMap<StatementId, Arc<ParseResult>>>,
-    /// The body of each PL/pgSQL function, split and compiled once, which the features, the walk
-    /// and the analyser share. `None` where the body can't be found, see [`PlpgsqlBody::of`].
+    /// The body of each PL/pgSQL function and `DO` block, split and compiled once, which the
+    /// features, the walk and the analyser share. `None` where the body can't be found, see [`PlpgsqlBody::of`].
     plpgsql_db: Mutex<FxHashMap<StatementId, Option<Arc<PlpgsqlBody>>>>,
     /// The statements embedded in each top-level statement, like those of a SQL function body.
     embedded_db: Mutex<FxHashMap<StatementId, Arc<[Embedded]>>>,
@@ -135,23 +135,25 @@ impl PgQueryStore {
         let sql = statement.content();
         let embedded: Arc<[Embedded]> = match self.get_or_cache_ast(statement, &may_insert).as_ref()
         {
-            Ok(ast) => match self.get_or_cache_plpgsql(statement, &may_insert) {
-                Some(body) => FunctionContext::plpgsql_statements(ast, &body)
-                    .into_iter()
-                    .map(|(embedded, context)| (embedded, context.map(Arc::new)))
-                    .collect(),
-                None => {
-                    let context = match ast.as_ref() {
-                        pgls_query::NodeEnum::CreateFunctionStmt(create_fn) => {
-                            FunctionContext::from_create_function(create_fn).map(Arc::new)
+            // The body of a `DO` block has no embedded statements.
+            Ok(ast) => match ast.as_ref() {
+                pgls_query::NodeEnum::CreateFunctionStmt(create_fn) => {
+                    match self.get_or_cache_plpgsql(statement, &may_insert) {
+                        Some(body) => FunctionContext::plpgsql_statements(ast, &body)
+                            .into_iter()
+                            .map(|(embedded, context)| (embedded, context.map(Arc::new)))
+                            .collect(),
+                        None => {
+                            let context =
+                                FunctionContext::from_create_function(create_fn).map(Arc::new);
+                            sql_function_body(ast, sql)
+                                .into_iter()
+                                .map(|embedded| (embedded, context.clone()))
+                                .collect()
                         }
-                        _ => None,
-                    };
-                    sql_function_body(ast, sql)
-                        .into_iter()
-                        .map(|embedded| (embedded, context.clone()))
-                        .collect()
+                    }
                 }
+                _ => Arc::default(),
             },
             Err(_) => Arc::default(),
         };
@@ -191,9 +193,9 @@ impl PgQueryStore {
         r
     }
 
-    /// The body of the PL/pgSQL function that `statement` creates, split and compiled, see
-    /// [`PlpgsqlBody::of`]. `None` if `statement` doesn't create a PL/pgSQL function, or its
-    /// body can't be found. It is only cached if `may_insert` returns `true`, see
+    /// The body of the PL/pgSQL function that `statement` creates, or of the PL/pgSQL `DO` block
+    /// it is, split and compiled, see [`PlpgsqlBody::of`]. `None` for other statements, and if
+    /// the body can't be found. It is only cached if `may_insert` returns `true`, see
     /// [`get_or_cache_ast`](Self::get_or_cache_ast).
     ///
     /// Cost: a scan of the statement, a split of the body and one compilation (two for a type
@@ -208,11 +210,7 @@ impl PgQueryStore {
         let Ok(stmt) = ast.as_ref() else {
             return None;
         };
-        let pgls_query::NodeEnum::CreateFunctionStmt(create_fn) = stmt.as_ref() else {
-            return None;
-        };
-
-        if Language::of(create_fn) != Some(Language::PlPgSql) {
+        if Language::of_statement(stmt) != Some(Language::PlPgSql) {
             return None;
         }
 
