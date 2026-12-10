@@ -1540,6 +1540,54 @@ fn test_plpgsql_syntax_errors_of_several_functions() {
     );
 }
 
+/// A syntax error of the body of a `DO` block is at its token, like that of a function, also in
+/// a body with escaped quotes.
+#[test]
+fn test_plpgsql_syntax_errors_of_do_blocks() {
+    for (content, near) in [
+        ("do $$\nbegin\n  retrun;\nend $$;\n", "retrun"),
+        (
+            "select 1;\ndo 'begin\n  raise notice ''x'' ''y'';\nend';\n",
+            "''y''",
+        ),
+        (
+            "do language plpgsql $$\ndecare r text;\nbegin\nend $$;\n",
+            "decare",
+        ),
+        // Postgres reads `r` as a record. The error names no token, so it covers the body.
+        (
+            "do $$ declare r record; x int; begin select 1, 2 into r, x; end $$;\n",
+            " declare r record; x int; begin select 1, 2 into r, x; end ",
+        ),
+    ] {
+        let (workspace, project_key) = get_offline_test_workspace("{}");
+        let diagnostics = pull_diagnostics_of(&workspace, project_key, content);
+
+        assert_eq!(diagnostics.len(), 1, "{content}: {diagnostics:?}");
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic.category().map(|c| c.name()), Some("syntax"));
+        let span = diagnostic.location().span.expect("Expected a span");
+        assert_eq!(&content[span], near, "{content}");
+    }
+}
+
+/// A valid `DO` block has no diagnostic, nor has one whose error libpg_query raises only
+/// because it compiles without a catalog, like a variable of a type it doesn't know in an
+/// `INTO` list, which it reads as a record.
+#[test]
+fn test_do_blocks_without_syntax_errors() {
+    for content in [
+        "do $$\ndeclare\n  n int := 1;\nbegin\n  raise notice '%', n;\nend $$;\n",
+        "do $$ declare m mood; x int; begin select 'sad', 1 into m, x; end $$;\n",
+        "do $$ declare u auth.users; begin u.id := 1; end $$;\n",
+    ] {
+        let (workspace, project_key) = get_offline_test_workspace("{}");
+        let diagnostics = pull_diagnostics_of(&workspace, project_key, content);
+
+        assert!(diagnostics.is_empty(), "{content}: {diagnostics:?}");
+    }
+}
+
 #[pgls_test_utils::db_test]
 async fn test_plpgsql_assign_composite_types(test_db: PgPool) {
     let conf = PartialConfiguration::init();
