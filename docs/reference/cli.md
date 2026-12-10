@@ -31,6 +31,8 @@ Postgres Language Server official CLI. Use it to check the health of your projec
   Runs everything to the requested files.
 - **`format`** &mdash; 
   Formats the requested files.
+- **`migrate`** &mdash; 
+  Migrates the configuration and suppression comments to 1.0. Without `--write`, shows the diff.
 - **`start`** &mdash; 
   Starts the daemon server process.
 - **`stop`** &mdash; 
@@ -107,7 +109,7 @@ Takes the [configuration options](#configuration-options) and the [global option
 - **`--unsafe`** &mdash; 
   Also apply the unsafe fixes, which may change what a statement does. Implies `--fix`.
 - **`--only`**=_`<GROUP|RULE>`_ &mdash; 
-  Only run the given lint rule or group, e.g. `--only=requireConcurrentIndexCreation` or `--only=style`, also if the configuration disables it. Can be repeated. With `--fix`, only its fixes are applied.
+  Only run the given lint rule or group, e.g. `--only=requireConcurrentIndexCreation` or `--only=style`, or every lint rule with `--only=lint`, also if the configuration disables it. Can be repeated. With `--fix`, only its fixes are applied.
 - **`--skip`**=_`<GROUP|RULE>`_ &mdash; 
   Skip the given lint rule or group, e.g. `--skip=preferRobustStmts`. Can be repeated.
 - **`-h`**, **`--help`** &mdash; 
@@ -145,6 +147,29 @@ Takes the [configuration options](#configuration-options) and the [global option
   When set to true, only the files that have been changed compared to your `defaultBranch` configuration will be formatted. This option should be used in CI environments.
 - **`--since`**=_`REF`_ &mdash; 
   Use this to specify the base branch to compare against when you're using the --changed flag and the `defaultBranch` is not set in your `postgres-language-server.jsonc`
+- **`-h`**, **`--help`** &mdash; 
+  Prints help information
+
+
+## postgres-language-server migrate
+
+Migrates the configuration and suppression comments to 1.0. Without `--write`, shows the diff.
+
+**Usage**: **`postgres-language-server`** **`migrate`** \[**`--write`**\] \[_`PATH`_\]...
+
+Takes the [global options](#global-options).
+
+**Available positional items:**
+
+- _`PATH`_ &mdash; 
+  Single file, single path or list of paths
+
+
+
+**Available options:**
+
+- **`--write`** &mdash; 
+  Write the changes to the files.
 - **`-h`**, **`--help`** &mdash; 
   Prints help information
 
@@ -355,8 +380,6 @@ Exports the database schema to JSON for use with WASM bindings. Writes to stdout
   If `true`, the terminating semicolon goes on its own line when the statement spans several lines. Default: `false`.
 - **`--skip-fn-bodies`**=_`<true|false>`_ &mdash; 
   If `true`, skip formatting of SQL and PL/pgSQL function and `DO` bodies (keep them verbatim). Default: `false`.
-- **`--search_path`**=_`ARG`_ &mdash; 
-  Default search path schemas for type checking. Can be a list of schema names or glob patterns like ["public", "app_*"]. If not specified, defaults to ["public"].
 - **`--connection-string`**=_`ARG`_ &mdash; 
   A connection string that encodes the full connection setup. When provided, it takes precedence over the individual fields. Can also be set via the `DATABASE_URL` environment variable.
 - **`--host`**=_`ARG`_ &mdash; 
@@ -369,9 +392,11 @@ Exports the database schema to JSON for use with WASM bindings. Writes to stdout
   The password to connect to the database. Can also be set via the `PGPASSWORD` environment variable.
 - **`--database`**=_`ARG`_ &mdash; 
   The name of the database. Can also be set via the `PGDATABASE` environment variable.
-- **`--allow_statement_executions_against`**=_`ARG`_ &mdash; 
+- **`--search-path`**=_`ARG`_ &mdash; 
+  The schemas that unqualified names are looked up in, like the `search_path` of Postgres. Schema names or glob patterns like `["public", "app_*"]`. Default: `["public"]`.
+- **`--allow-statement-executions-against`**=_`ARG`_ &mdash; 
   Glob patterns of the databases that code actions may execute statements against, matched against `host:port/database`. A pattern without a port, e.g. `localhost/*`, is matched against `host/database` and allows every port.
-- **`--conn_timeout_secs`**=_`ARG`_ &mdash; 
+- **`--conn-timeout-secs`**=_`ARG`_ &mdash; 
   The connection timeout in seconds.
   Default: `10`.
 - **`--disable-db`** &mdash; 

@@ -8,10 +8,6 @@
 //! joins of items whose columns are not known, `XMLTABLE`/`JSON_TABLE` and `TABLESAMPLE`, the
 //! `ORDER BY` of set operations, recursive CTEs, and statements with psql identifier parameters
 //! (`:schema.table`).
-//!
-//! It also decides whether a statement is [`Resolution::database_only`]: whether everything it
-//! references comes unchanged from the database, so that checking it against the database gives
-//! the right answer.
 
 mod column_name;
 #[cfg(test)]
@@ -288,9 +284,6 @@ pub struct Finding {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Resolution {
     pub findings: Vec<Finding>,
-    /// `true` if every relation, function, and type the statement references exists unchanged
-    /// in the database, and the statement contains nothing the resolver doesn't understand.
-    pub database_only: bool,
     /// The names that resolve to exactly one object, in the order the resolver visits them.
     /// Empty unless [`ResolveParams::collect_references`] is set.
     pub references: Vec<Reference>,
@@ -535,9 +528,8 @@ pub fn resolve(params: ResolveParams<'_>) -> Resolution {
         }
     }
     roles_and_schemas::record_roles_and_schemas(&mut resolver, params.stmt);
-    resolver.check_function_params();
 
-    resolver.into_resolution(output, supports_database_check(params.stmt))
+    resolver.into_resolution(output)
 }
 
 /// The output columns of `query`, like the query of a view, `CREATE TABLE AS` or `SELECT INTO`,
@@ -611,21 +603,4 @@ fn resolves_variables(stmt: &NodeEnum) -> bool {
             | NodeEnum::DeleteStmt(_)
             | NodeEnum::MergeStmt(_)
     )
-}
-
-/// Whether the statement kind can be checked against the database with `EXPLAIN`.
-fn supports_database_check(stmt: &NodeEnum) -> bool {
-    match stmt {
-        NodeEnum::SelectStmt(select) => select.into_clause_of_query().is_none(),
-        NodeEnum::InsertStmt(_)
-        | NodeEnum::UpdateStmt(_)
-        | NodeEnum::DeleteStmt(_)
-        | NodeEnum::MergeStmt(_) => true,
-        NodeEnum::CreateTableAsStmt(stmt) => matches!(
-            stmt.query.as_deref().and_then(|query| query.node.as_ref()),
-            Some(NodeEnum::SelectStmt(_))
-        ),
-        NodeEnum::ViewStmt(_) => true,
-        _ => false,
-    }
 }

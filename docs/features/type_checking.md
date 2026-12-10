@@ -41,17 +41,17 @@ The `typecheck` rules are configured like any other linter rule or group:
 
 `typecheck.enabled: false` turns type checking off entirely.
 
-You can configure the schemas included in the search path for type checking:
+You can configure the schemas included in the search path with `db.searchPath`:
 
 ```json
 {
-  "typecheck": {
+  "db": {
     "searchPath": ["public", "app_*", "auth"]
   }
 }
 ```
 
-The `searchPath` supports:
+It was `typecheck.searchPath` before 1.0. `db.searchPath` supports:
 
 - Exact schema names (e.g., `"public"`)
 - Glob patterns (e.g., `"app_*"` to match `app_users`, `app_products`, etc.)
@@ -62,10 +62,3 @@ Even if not specified, the LSP will always search `"public"` in last position. A
 ## Requirements
 
 Type checking needs a database connection to load the schema. Without one, the `typecheck` rules are skipped. The rules never send your statements to the database.
-
-## Legacy: `EXPLAIN`-based checking
-
-Before the `typecheck` rules, the language server checked statements by running `EXPLAIN` on them. This check still runs for top-level `SELECT`, `INSERT`, `UPDATE`, and `DELETE` statements that only reference objects that exist unchanged in the database, and reports the errors Postgres returns. Statements in the body of a `LANGUAGE sql` function are only checked by the `typecheck` rules. It needs permission to prepare statements in your database.
-
-!!! warning
-    The `EXPLAIN`-based check is deprecated and will be removed in the next major release. The `typecheck` rules replace it.

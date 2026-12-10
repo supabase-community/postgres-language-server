@@ -75,7 +75,6 @@ pub(super) fn infer_func_call(
 /// [`ParseFuncOrColumn`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c#L279
 /// [`transformCallStmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L3253
 pub(crate) fn resolve_procedure_call(r: &mut Resolver<'_>, n: &pgls_query::protobuf::FuncCall) {
-    r.depends_on_file();
     let args = r.without_findings(|r| call_args(r, n));
     let Some(QualifiedName { schema, name, .. }) = QualifiedName::of(&n.funcname) else {
         return;
