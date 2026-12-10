@@ -19,7 +19,9 @@ declare_lint_rule! {
     /// whatever the values of the conditions: an `IF` without `ELSE`, a `WHILE` or `FOR` loop,
     /// which may run zero times unless its condition is `true` or its bounds are constants that
     /// make it run, an `EXIT` from a labelled block, or an exception handler that
-    /// doesn't return. Such a function only fails for the values that take that path, like a
+    /// doesn't return. Constants are literals and what Postgres certainly folds to one without a
+    /// catalog, like `NOT false` and `1::int`, but not an operator like `1 + 1`, which can be
+    /// redefined. Such a function only fails for the values that take that path, like a
     /// trigger function that handles `INSERT` and `UPDATE` but is also fired on `DELETE`. With
     /// the option `report` set to `"certain"`, it only reports the functions that always fail.
     ///

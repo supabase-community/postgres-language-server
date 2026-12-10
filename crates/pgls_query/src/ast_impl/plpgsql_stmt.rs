@@ -333,42 +333,42 @@ impl PLpgSqlStmtRaise {
 }
 
 impl PLpgSqlStmtWhile {
-    /// Whether the loop only ends by an `EXIT`, like a `LOOP`: its condition is the constant
-    /// `true` ([`exec_stmt_while`]).
+    /// The value of the condition if it is a constant, see [`PLpgSqlExpr::constant`]: with
+    /// `true` the loop only ends by an `EXIT`, like a `LOOP`, and with `false` it never runs its
+    /// body ([`exec_stmt_while`]).
     ///
     /// Cost: a parse of the condition.
     ///
     /// [`exec_stmt_while`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2665
-    pub fn is_endless(&self) -> bool {
-        matches!(
-            self.cond.as_ref().and_then(PLpgSqlExpr::constant),
-            Some(a_const::Val::Boolval(Boolean { boolval: true }))
-        )
+    pub fn constant_condition(&self) -> Option<bool> {
+        match self.cond.as_ref()?.constant()? {
+            a_const::Val::Boolval(Boolean { boolval }) => Some(boolval),
+            _ => None,
+        }
     }
 }
 
 impl PLpgSqlStmtFori {
-    /// Whether the loop runs its body at least once, unless it raises an error: its bounds are
-    /// integer constants and the lower one is at most the upper one, or with `REVERSE` at least
-    /// ([`exec_stmt_fori`]).
+    /// Whether the loop runs its body, if its bounds are integer constants, see
+    /// [`PLpgSqlExpr::constant`]: at least once, unless it raises an error, if the lower one is
+    /// at most the upper one, or with `REVERSE` at least, and never otherwise
+    /// ([`exec_stmt_fori`]). `None` for other bounds.
     ///
     /// Cost: a parse of each bound.
     ///
     /// [`exec_stmt_fori`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2776
-    pub fn runs_body(&self) -> bool {
+    pub fn runs_body(&self) -> Option<bool> {
         let bound = |bound: Option<&PLpgSqlExpr>| match bound?.constant()? {
             a_const::Val::Ival(Integer { ival }) => Some(ival),
             _ => None,
         };
-        let (Some(lower), Some(upper)) = (bound(self.lower.as_ref()), bound(self.upper.as_ref()))
-        else {
-            return false;
-        };
-        if self.reverse != 0 {
+        let lower = bound(self.lower.as_ref())?;
+        let upper = bound(self.upper.as_ref())?;
+        Some(if self.reverse != 0 {
             lower >= upper
         } else {
             lower <= upper
-        }
+        })
     }
 }
 
