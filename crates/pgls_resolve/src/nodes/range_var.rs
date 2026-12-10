@@ -59,9 +59,22 @@ pub(super) fn resolve_range_var(r: &mut Resolver, n: &RangeVar) -> Item {
         }
         return item;
     }
-    // Its columns are those of the table of the trigger, which isn't followed.
-    if is_unqualified && r.is_transition_table(&n.relname) {
-        return Item::named(Some(ref_name(n).to_owned()), None, false);
+    // A known transition table has the columns of the table of its triggers
+    // ([`SPI_register_trigger_data`]), but no system columns, and isn't that table.
+    //
+    // [`SPI_register_trigger_data`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L3364
+    if is_unqualified && let Some(transition) = r.transition_table(&n.relname) {
+        let columns = transition.table.as_ref().and_then(|(schema, name)| {
+            let relation = r.catalog.relation(Some(schema.as_str()), name, r.search_path);
+            relation.found()?.columns
+        });
+        let columns: Columns = columns.map(|columns| columns.into_iter().map(Into::into).collect());
+        let types_known = columns.is_some();
+        return Item::named(
+            Some(ref_name(n).to_owned()),
+            apply_alias(columns, alias),
+            types_known,
+        );
     }
     let mut item = resolve_target_relation(r, n);
     // A transition table hides the relation of the same name, with other columns.

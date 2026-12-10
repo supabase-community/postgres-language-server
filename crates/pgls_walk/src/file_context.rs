@@ -5,9 +5,9 @@ use std::cell::OnceCell;
 use pgls_catalog::{Catalog, Session};
 use pgls_query::{
     NodeEnum, QualifiedName,
-    protobuf::{AlterTableType, CreateTrigStmt},
+    protobuf::{AlterTableType, CreateTrigStmt, RangeVar},
 };
-use pgls_resolve::{FunctionContext, Resolution, ResolveParams, resolve};
+use pgls_resolve::{FunctionContext, Resolution, ResolveParams, TransitionTable, resolve};
 use pgls_text_size::TextSize;
 
 use crate::{AnalysableStatement, is_plain_query};
@@ -215,11 +215,7 @@ impl<'a> AnalysedFileContext<'a> {
                 .resolve_options
                 .collect_references
                 .of(function.is_some());
-            let transition_tables = self
-                .body
-                .as_ref()
-                .and_then(|body| body.transition_tables.as_deref());
-            let function = function.map(|function| (function, transition_tables));
+            let function = function.map(|function| (function, self.body_transition_tables()));
             let mut resolution =
                 self.resolve_with(&stmt.root, self.catalog(), function, sql, references);
             if stmt.is_plpgsql() && !resolution.findings.is_empty() {
@@ -241,13 +237,13 @@ impl<'a> AnalysedFileContext<'a> {
         })
     }
 
-    /// `function` is the function whose body `stmt` is in, with the names of the transition
-    /// tables of its triggers, see [`BodyFunction::transition_tables`].
+    /// `function` is the function whose body `stmt` is in, with the transition tables of its
+    /// triggers, see [`BodyFunction::transition_tables`].
     fn resolve_with(
         &self,
         stmt: &NodeEnum,
         catalog: &Catalog,
-        function: Option<(&FunctionContext, Option<&[String]>)>,
+        function: Option<(&FunctionContext, Option<&[TransitionTable]>)>,
         sql: Option<&str>,
         collect_references: bool,
     ) -> Resolution {
@@ -263,42 +259,105 @@ impl<'a> AnalysedFileContext<'a> {
         })
     }
 
-    /// The names of the transition tables of the triggers that run `function`, a PL/pgSQL trigger
-    /// function for `INSERT`, `UPDATE` and `DELETE`: those of the `CREATE TRIGGER` statements of
-    /// the file that run a function of its name, before or after it, and of the triggers of the
-    /// database ([`CreateTrigger`]). `None` for other functions, and if neither is known: without
-    /// a database and without such a statement, or after a statement the catalog can't model, a
-    /// trigger may give any name to its transition tables.
+    /// The transition tables of the triggers that run `function`, a PL/pgSQL trigger function for
+    /// `INSERT`, `UPDATE` and `DELETE`, of its name: those of the `CREATE TRIGGER` statements of
+    /// the file, before or after it, and of the triggers of the database ([`CreateTrigger`]).
+    /// `None` if no trigger that runs it is known, like when a later migration creates it, or
+    /// after a statement the catalog can't model: a trigger may give any name to its transition
+    /// tables.
     ///
-    /// Cost: [`Self::triggers_of`], and a pass over the triggers of the database, once per
-    /// function, see [`Self::begin_body`].
+    /// A transition table has the columns of the table of its trigger. Its
+    /// [`TransitionTable::table`] is only set if every trigger that names it is on that table, as
+    /// the function sees it, and no later statement of the file changes a table of its name, like
+    /// [`Self::changes_relation_later`].
+    ///
+    /// Cost: [`Self::triggers_of`], a pass over the triggers of the database, a lookup of the
+    /// table of each trigger with transition tables, and [`Self::changes_relation_later`] once
+    /// per table.
     ///
     /// [`CreateTrigger`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/trigger.c#L161
-    fn transition_tables(&self, function: &FunctionContext) -> Option<Vec<String>> {
-        if !function
-            .plpgsql
-            .as_ref()
-            .is_some_and(|scope| scope.names.dml_trigger)
-        {
-            return None;
-        }
+    pub fn transition_tables(&self, function: &str) -> Option<Vec<TransitionTable>> {
         let catalog = self.catalog();
-        let name = function.function_name.as_str();
-        let mut file = self.triggers_of(name).peekable();
-        if catalog.is_tainted() || (!catalog.has_base() && file.peek().is_none()) {
+        if catalog.is_tainted() {
             return None;
         }
-        let mut names: Vec<String> = file
-            .flat_map(|trigger| &trigger.transition_rels)
-            .filter_map(|relation| match &relation.node {
-                Some(NodeEnum::TriggerTransition(transition)) => Some(transition.name.clone()),
-                _ => None,
-            })
-            .collect();
-        for trigger in catalog.snapshot_triggers_of(name) {
-            names.extend(trigger.old_table.iter().chain(&trigger.new_table).cloned());
+        let search_path = self.session.search_path();
+        let mut triggers = 0usize;
+        let mut tables: Vec<TransitionTable> = Vec::new();
+        let mut add = |name: &str, table: &Option<(String, String)>| {
+            match tables.iter_mut().find(|known| known.name == name) {
+                Some(known) if known.table != *table => known.table = None,
+                Some(_) => {}
+                None => tables.push(TransitionTable {
+                    name: name.to_owned(),
+                    table: table.clone(),
+                }),
+            }
+        };
+        // The table of a trigger, by schema and name, as the function sees it.
+        let table_of = |schema: Option<&str>, name: &str| {
+            let relation = catalog.relation(schema, name, search_path).found()?;
+            Some((relation.schema, relation.name))
+        };
+        for trigger in self.triggers_of(function) {
+            triggers += 1;
+            if trigger.transition_rels.is_empty() {
+                continue;
+            }
+            let table = trigger.relation.as_ref().and_then(|relation| {
+                let name = QualifiedName::of_range_var(relation);
+                table_of(name.schema, name.name)
+            });
+            for relation in &trigger.transition_rels {
+                if let Some(NodeEnum::TriggerTransition(transition)) = &relation.node {
+                    add(&transition.name, &table);
+                }
+            }
         }
-        Some(names)
+        for trigger in catalog.snapshot_triggers_of(function) {
+            triggers += 1;
+            if trigger.old_table.is_none() && trigger.new_table.is_none() {
+                continue;
+            }
+            let table = table_of(Some(&trigger.table_schema), &trigger.table_name);
+            for name in trigger.old_table.iter().chain(&trigger.new_table) {
+                add(name, &table);
+            }
+        }
+        if triggers == 0 {
+            return None;
+        }
+        for transition in &mut tables {
+            if transition
+                .table
+                .as_ref()
+                .is_some_and(|(_, name)| self.changes_relation_later(name))
+            {
+                transition.table = None;
+            }
+        }
+        Some(tables)
+    }
+
+    /// Whether a statement after the current one creates, alters, renames or drops a relation
+    /// named `name`, in any schema, which may change the rows of the table that a trigger
+    /// function gets when its trigger fires.
+    ///
+    /// Cost: a pass over the later statements.
+    pub fn changes_relation_later(&self, name: &str) -> bool {
+        self.later_stmts().iter().any(|stmt| {
+            let named =
+                |relation: Option<&RangeVar>| relation.is_some_and(|relation| relation.relname == name);
+            match stmt {
+                NodeEnum::CreateStmt(create) => named(create.relation.as_ref()),
+                NodeEnum::AlterTableStmt(alter) => named(alter.relation.as_ref()),
+                NodeEnum::RenameStmt(rename) => named(rename.relation.as_ref()),
+                NodeEnum::DropStmt(_) => stmt.iter().any(
+                    |node| matches!(node, pgls_query::NodeRef::String(string) if string.sval == name),
+                ),
+                _ => false,
+            }
+        })
     }
 
     /// The `CREATE TRIGGER` statements of the file, or of its section, that execute a function
@@ -382,10 +441,23 @@ impl<'a> AnalysedFileContext<'a> {
     /// Cost: [`Self::transition_tables`] at the first statement of the body.
     pub fn begin_body(&mut self, function: &FunctionContext) {
         if self.body.is_none() {
+            let dml_trigger = function
+                .plpgsql
+                .as_ref()
+                .is_some_and(|scope| scope.names.dml_trigger);
             self.body = Some(BodyFunction {
-                transition_tables: self.transition_tables(function),
+                transition_tables: dml_trigger
+                    .then(|| self.transition_tables(&function.function_name))
+                    .flatten(),
             });
         }
+    }
+
+    /// The transition tables of the triggers that run the function whose PL/pgSQL body the
+    /// current statement is in, if it is a trigger function for `INSERT`, `UPDATE` and `DELETE`
+    /// and they are known, see [`Self::transition_tables`].
+    fn body_transition_tables(&self) -> Option<&[TransitionTable]> {
+        self.body.as_ref()?.transition_tables.as_deref()
     }
 
     /// The statements of a PL/pgSQL body ended: the next statement sees the catalog of the file.
@@ -424,9 +496,9 @@ impl<'a> AnalysedFileContext<'a> {
 /// What the statements of a PL/pgSQL body share of their function, see
 /// [`AnalysedFileContext::begin_body`].
 struct BodyFunction {
-    /// The names of the transition tables of the triggers that run the function, see
+    /// The transition tables of the triggers that run the function, see
     /// [`AnalysedFileContext::transition_tables`].
-    transition_tables: Option<Vec<String>>,
+    transition_tables: Option<Vec<TransitionTable>>,
 }
 
 /// Whether `stmt` creates a relation whose columns are the output columns of its query.

@@ -13,7 +13,7 @@ use pgls_query::{
 
 use super::{
     Finding, FindingKind, FunctionContext, FunctionParam, PlpgsqlScope, Reference, Resolution,
-    ResolvedCallArgument, VariableConflict,
+    ResolvedCallArgument, TransitionTable, VariableConflict,
     column_name::target_name_with,
     lookups::{LookupKind, SearchPathLookup},
     output::QueryOutput,
@@ -59,7 +59,7 @@ pub(super) struct Resolver<'a> {
     /// [`Resolver::reporting_variable_conflicts`].
     variable_conflicts: bool,
     /// See [`Resolver::with_transition_tables`].
-    transition_tables: Option<&'a [String]>,
+    transition_tables: Option<&'a [TransitionTable]>,
 }
 
 /// What a name in a function body that may not be a column means: a parameter, a variable of a
@@ -112,10 +112,10 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Sets the names of the transition tables of the triggers that run the PL/pgSQL trigger
-    /// function being resolved, if they are known, see [`Self::may_be_transition_table`].
-    pub(crate) fn with_transition_tables(mut self, names: Option<&'a [String]>) -> Self {
-        self.transition_tables = names;
+    /// Sets the transition tables of the triggers that run the PL/pgSQL trigger function being
+    /// resolved, if they are known, see [`Self::may_be_transition_table`].
+    pub(crate) fn with_transition_tables(mut self, tables: Option<&'a [TransitionTable]>) -> Self {
+        self.transition_tables = tables;
         self
     }
 
@@ -367,13 +367,18 @@ impl<'a> Resolver<'a> {
             && self.plpgsql().is_some_and(|scope| scope.names.dml_trigger)
             && self
                 .transition_tables
-                .is_none_or(|names| names.iter().any(|known| known == name))
+                .is_none_or(|tables| tables.iter().any(|table| table.name == name))
     }
 
-    /// Whether an unqualified relation is one of the known transition tables of the triggers that
-    /// call the PL/pgSQL trigger function being resolved, see [`Self::may_be_transition_table`].
-    pub(crate) fn is_transition_table(&self, name: &str) -> bool {
-        self.transition_tables.is_some() && self.may_be_transition_table(None, name)
+    /// The known transition table that an unqualified relation is, of the triggers that call the
+    /// PL/pgSQL trigger function being resolved, see [`Self::may_be_transition_table`].
+    pub(crate) fn transition_table(&self, name: &str) -> Option<&'a TransitionTable> {
+        if !self.plpgsql().is_some_and(|scope| scope.names.dml_trigger) {
+            return None;
+        }
+        self.transition_tables?
+            .iter()
+            .find(|table| table.name == name)
     }
 
     /// The type of what `name` means, if it is certain.

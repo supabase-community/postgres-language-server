@@ -116,6 +116,16 @@ pub struct FunctionContext {
     pub volatility: Option<pgls_catalog::Behavior>,
 }
 
+/// A transition table of the triggers that run a PL/pgSQL trigger function, like `new_table` in
+/// `REFERENCING NEW TABLE AS new_table`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransitionTable {
+    pub name: String,
+    /// The table of the triggers that name it, by schema and name, whose columns it has. `None`
+    /// if they are on different tables, or the table isn't certain.
+    pub table: Option<(String, String)>,
+}
+
 pub struct ResolveParams<'a> {
     pub stmt: &'a NodeEnum,
     pub catalog: &'a Catalog,
@@ -123,10 +133,9 @@ pub struct ResolveParams<'a> {
     pub search_path: &'a [String],
     /// Set when the statement is in the body of a SQL or PL/pgSQL function.
     pub function: Option<&'a FunctionContext>,
-    /// The names of the transition tables of the triggers that run the PL/pgSQL trigger function
-    /// of `function`, like `new_table` in `REFERENCING NEW TABLE AS new_table`. `None` if they
-    /// aren't known, so that any name may be one.
-    pub transition_tables: Option<&'a [String]>,
+    /// The transition tables of the triggers that run the PL/pgSQL trigger function of
+    /// `function`. `None` if they aren't known, so that any name may be one.
+    pub transition_tables: Option<&'a [TransitionTable]>,
     /// The statement text, used to compute the spans of findings and references.
     pub sql: Option<&'a str>,
     /// Whether to collect the [`Resolution::references`].
