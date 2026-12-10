@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 
-use crate::Whitespace;
 use crate::protobuf::{
     PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, p_lpg_sql_datum, p_lpg_sql_stmt::Node,
 };
@@ -274,7 +273,7 @@ impl PLpgSqlFunction {
         }
         if let Some(expr) = self
             .expressions()
-            .find(|expr| expr.query.trim_matches(Whitespace::CHARS).is_empty())
+            .find(|expr| expr.query.trim_matches(crate::Whitespace::CHARS).is_empty())
         {
             return Some(format!("an empty expression: {expr:?}"));
         }
