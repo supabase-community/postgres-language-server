@@ -64,4 +64,30 @@ do $$ begin raise notice 'done'; end $$;
 -- Other languages are not looked at.
 create function f() returns int language sql as $$ select 1 $$;
 
+-- WHILE true only ends by an EXIT, like LOOP.
+create function f() returns int language plpgsql as $$
+begin
+  while true loop
+    return 1;
+  end loop;
+end
+$$;
+
+-- An integer FOR with constant bounds runs at least once.
+create function f() returns int language plpgsql as $$
+begin
+  for i in 1..3 loop
+    return i;
+  end loop;
+end
+$$;
+
+create function f() returns int language plpgsql as $$
+begin
+  for i in reverse 3..1 loop
+    return i;
+  end loop;
+end
+$$;
+
 ```

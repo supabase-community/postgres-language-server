@@ -145,10 +145,12 @@ fn postgres_error_codes(docs: &str) -> Vec<&str> {
         let Some((code, condition)) = span.split_once(' ') else {
             continue;
         };
+        // Every SQLSTATE has a digit, unlike keywords such as `WHILE true` or `WHERE true`.
         let is_code = code.len() == 5
             && code
                 .chars()
-                .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase());
+                .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+            && code.chars().any(|c| c.is_ascii_digit());
         let is_condition = !condition.is_empty()
             && condition
                 .chars()

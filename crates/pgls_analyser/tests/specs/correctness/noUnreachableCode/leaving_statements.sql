@@ -4,6 +4,8 @@
 -- expect_lint/noUnreachableCode
 -- expect_lint/noUnreachableCode
 -- expect_lint/noUnreachableCode
+-- expect_lint/noUnreachableCode
+-- expect_lint/noUnreachableCode
 create function f(a int) returns int language plpgsql as $$
 begin
   if a = 1 then
@@ -41,6 +43,25 @@ $$;
 do $$
 begin
   loop
+    perform pg_sleep(1);
+  end loop;
+  raise notice 'never';
+end
+$$;
+
+-- A FOR with constant bounds runs at least once, and WHILE true only ends by an EXIT.
+create function g() returns int language plpgsql as $$
+begin
+  for i in 1..3 loop
+    return i;
+  end loop;
+  raise notice 'never';
+end
+$$;
+
+do $$
+begin
+  while true loop
     perform pg_sleep(1);
   end loop;
   raise notice 'never';

@@ -1,5 +1,6 @@
 //! A declaration of a PL/pgSQL variable, record or cursor.
 
+use pgls_query::Whitespace;
 use pgls_query::protobuf::PLpgSqlExpr;
 use pgls_statement_splitter::plpgsql::{PlpgsqlDeclaration, PlpgsqlDeclarationKind};
 use pgls_text_size::TextRange;
@@ -36,7 +37,7 @@ impl Word {
                     .get(..usize::from(token.range.start()))?
                     .chars()
                     .next_back()
-                    .is_some_and(char::is_whitespace);
+                    .is_some_and(|c| Whitespace::CHARS.contains(&c));
                 Some(Word {
                     text: text.to_string(),
                     space_before,
