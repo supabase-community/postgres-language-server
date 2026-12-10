@@ -41,7 +41,6 @@ pub(super) fn resolve_range_function(
         for entry in &n.functions {
             // Each entry is a list of the function call and its column definitions.
             let Some(NodeEnum::List(entry)) = entry.node.as_ref() else {
-                r.depends_on_file();
                 columns = None;
                 continue;
             };

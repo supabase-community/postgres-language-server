@@ -1015,7 +1015,6 @@ async fn references_are_only_collected_on_request(test_db: PgPool) {
     assert!(without.references.is_empty());
     assert_eq!(with.references.len(), 3);
     assert_eq!(with.findings, without.findings);
-    assert_eq!(with.database_only, without.database_only);
 
     // `CALL` only gives references, never findings.
     let sql = "call do_it(nope(1), 1 + 'x')";
@@ -1033,5 +1032,4 @@ async fn references_are_only_collected_on_request(test_db: PgPool) {
     let with = resolve(params(true));
     assert!(with.findings.is_empty());
     assert_eq!(with.findings, without.findings);
-    assert_eq!(with.database_only, without.database_only);
 }

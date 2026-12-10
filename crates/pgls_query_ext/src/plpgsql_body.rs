@@ -13,10 +13,12 @@
 //! - writes `SELECT` for the `PERFORM` of a `PERFORM` statement ([`stmt_perform`]),
 //! - writes the `WHEN` values of a `CASE` with a test expression as `"__Case__Variable_N__" IN
 //!   (values)` ([`make_case`]),
-//! - and builds the query of the arguments of a cursor from their texts ([`read_cursor_args`]).
+//! - and builds the query of the arguments of a cursor from the texts of their values
+//!   ([`read_cursor_args`]).
 //!
-//! The first three are mapped by the [`OffsetMap`] of the expression; the arguments of a cursor
-//! aren't located.
+//! All four are mapped by the [`OffsetMap`] of the expression. The arguments of a cursor are
+//! located when their values are in the order of the cursor's parameters, see
+//! `PlpgsqlBody::cursor_arguments`.
 //!
 //! [`plpgsql_location_to_lineno`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_scanner.c#L551
 //! [`make_execsql_stmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3042
@@ -30,7 +32,7 @@ use pgls_query::protobuf::{
     CreateFunctionStmt, PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, Token,
     p_lpg_sql_datum, p_lpg_sql_stmt::Node,
 };
-use pgls_query::{CASE_VARIABLE_PREFIX, Identifier};
+use pgls_query::{CASE_VARIABLE_PREFIX, Identifier, Whitespace};
 use pgls_statement_splitter::plpgsql::{
     PlpgsqlDeclarationKind, PlpgsqlKeyword, PlpgsqlPieceKind, PlpgsqlSplit, PlpgsqlStatementKind,
     PlpgsqlToken,
@@ -208,7 +210,8 @@ impl StatementLocation<'_> {
 pub struct ExpressionLocation<'f> {
     pub expr: &'f PLpgSqlExpr,
     /// The expression's query, where it is in the statement and how their offsets map. `None`
-    /// where it wasn't found, like the arguments of a cursor, which PL/pgSQL rewrites.
+    /// where it wasn't found, like the arguments of a cursor named out of the order of its
+    /// parameters, which PL/pgSQL reorders.
     pub statement: Option<EmbeddedStatement>,
 }
 
@@ -365,8 +368,8 @@ impl PlpgsqlBody {
     /// The range in the statement of the body without the whitespace around it.
     pub fn content_range(&self) -> Option<TextRange> {
         let value = self.value.as_str();
-        let start = value.len() - value.trim_ascii_start().len();
-        let end = value.trim_ascii_end().len().max(start);
+        let start = value.len() - value.trim_start_matches(Whitespace::CHARS).len();
+        let end = value.trim_end_matches(Whitespace::CHARS).len().max(start);
         Some(self.to_statement(TextRange::new(
             TextSize::try_from(start).ok()?,
             TextSize::try_from(end).ok()?,
@@ -885,6 +888,8 @@ impl PlpgsqlBody {
             self.split.tree_statements(function).collect();
         let mut next = 0;
         let mut statements = Vec::new();
+        // The statements that pass arguments to a cursor, with their piece.
+        let mut with_arguments = Vec::new();
         for stmt in function.statements() {
             if statements.len() == STATEMENTS_MAX {
                 tracing::warn!(
@@ -895,6 +900,11 @@ impl PlpgsqlBody {
             let piece = self.statement_piece(stmt, &body_statements, &mut next);
             if let Some(piece) = piece.and_then(|piece| paired.get_mut(piece)) {
                 *piece = Some(Paired::Statement(statements.len()));
+            }
+            if let Some(piece) = piece
+                && stmt.cursor_arguments().is_some()
+            {
+                with_arguments.push((statements.len(), piece));
             }
             let mut expressions = stmt.expressions();
             // The parameters of `RAISE` come before its options.
@@ -1025,7 +1035,165 @@ impl PlpgsqlBody {
             }
             debug_assert!(index > parent, "a parent comes before its pieces");
         }
+
+        // The arguments of cursors, which aren't pieces: PL/pgSQL builds their query.
+        for (at, piece) in with_arguments {
+            let Some(location) = statements.get_mut(at) else {
+                continue;
+            };
+            let Some(arguments) = location.stmt.cursor_arguments() else {
+                continue;
+            };
+            let found = self.cursor_arguments(location.stmt, function, piece);
+            if let Some(found) = found
+                && let Some(expression) = location
+                    .expressions
+                    .iter_mut()
+                    .find(|expression| std::ptr::eq(expression.expr, arguments))
+            {
+                expression.statement = Some(self.expression(arguments, found));
+            }
+        }
         PlpgsqlLocations::new(statements, variables)
+    }
+
+    /// The arguments of the cursor that `stmt`, an `OPEN` or a `FOR` loop over a cursor at
+    /// `piece` of the split, passes, as the query that PL/pgSQL builds of them
+    /// ([`read_cursor_args`]): the text of each value, from its first token to its last, in the
+    /// order of the cursor's parameters, each followed by ` AS name` if any argument is named, as
+    /// in `x := 1`, separated by `, `. The query is the values' text, with the text between them,
+    /// like `, x := `, and the ` AS name` after the last one replaced. `None` if `stmt` passes
+    /// no arguments, and if the values aren't in the order of the parameters: an offset map
+    /// keeps the order of the text, and if the query isn't made of the values.
+    ///
+    /// Takes O(statement).
+    ///
+    /// [`read_cursor_args`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3908
+    fn cursor_arguments(
+        &self,
+        stmt: &PLpgSqlStmt,
+        function: &PLpgSqlFunction,
+        piece: usize,
+    ) -> Option<Found> {
+        let (curvar, query) = match stmt.node.as_ref()? {
+            Node::StmtOpen(open) => (open.curvar, open.argquery.as_ref()?),
+            Node::StmtForc(forc) => (forc.curvar, forc.argquery.as_ref()?),
+            _ => return None,
+        };
+        let datum = |dno: i32| {
+            function
+                .datums
+                .get(usize::try_from(dno).ok()?)?
+                .node
+                .as_ref()
+        };
+        let Some(p_lpg_sql_datum::Node::Var(cursor)) = datum(curvar) else {
+            return None;
+        };
+        let Some(p_lpg_sql_datum::Node::Row(parameters)) = datum(cursor.cursor_explicit_argrow)
+        else {
+            return None;
+        };
+        let parameters = &parameters.fields;
+        let range = self.split.pieces.get(piece)?.range;
+        let end = self.split.token_index(range.end());
+        let kind = |i: usize| self.split.tokens.get(i).map(|token| token.kind);
+        // The `(` after the name of the cursor.
+        let mut start = (self.split.token_index(range.start())..end)
+            .find(|&i| kind(i) == Some(SyntaxKind::L_PAREN))?
+            + 1;
+
+        // The value of each parameter: an argument is a value or `name := value`, up to a `,`
+        // or the `)` outside of parentheses.
+        let mut values = vec![None; parameters.len()];
+        let mut any_named = false;
+        for position in 0..parameters.len() {
+            let mut depth = 0usize;
+            let terminator = (start..end).find(|&i| {
+                match kind(i) {
+                    Some(SyntaxKind::L_PAREN) => depth += 1,
+                    Some(SyntaxKind::R_PAREN) if depth == 0 => return true,
+                    Some(SyntaxKind::R_PAREN) => depth -= 1,
+                    Some(SyntaxKind::COMMA) => return depth == 0,
+                    _ => {}
+                }
+                false
+            })?;
+            let mut first = self.skip_comments(start, terminator)?;
+            let mut position = position;
+            if kind(first) == Some(SyntaxKind::IDENT)
+                && let Some(operator) = self.skip_comments(first + 1, terminator)
+                && matches!(self.token_text(operator), ":=" | "=>")
+            {
+                let name = Identifier::new(self.token_text(first)).name();
+                position = parameters
+                    .iter()
+                    .position(|parameter| parameter.name == name)?;
+                first = self.skip_comments(operator + 1, terminator)?;
+                any_named = true;
+            }
+            let last = (first..terminator).rev().find(|&i| !self.is_comment(i))?;
+            let value = TextRange::new(
+                self.split.tokens.get(first)?.range.start(),
+                self.split.tokens.get(last)?.range.end(),
+            );
+            *values.get_mut(position)? = Some(value);
+            start = terminator + 1;
+        }
+
+        // The query, with the text between the values replaced.
+        let query = query.query.as_str();
+        let size = |offset: usize| TextSize::try_from(offset).ok();
+        let base = (*values.first()?)?.start();
+        let mut replaced = Vec::new();
+        let mut at = 0;
+        // Where the text after the previous value starts in the query, and that value.
+        let mut previous: Option<(usize, TextRange)> = None;
+        for (index, (value, parameter)) in values.iter().zip(parameters).enumerate() {
+            let value = (*value)?;
+            let text = self.text(value);
+            if !query.get(at..)?.starts_with(text) {
+                return None;
+            }
+            if let Some((after, before)) = previous {
+                if value.start() < before.end() {
+                    return None;
+                }
+                replaced.push(Escape {
+                    statement: TextRange::new(size(after)?, size(at)?),
+                    source: TextRange::new(before.end() - base, value.start() - base),
+                });
+            }
+            at += text.len();
+            let after = at;
+            if any_named {
+                let rest = query.get(at..)?.strip_prefix(" AS ")?;
+                // The name, quoted unless it is a lower case name that isn't a keyword:
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ruleutils.c#L13062
+                let quoted = format!("\"{}\"", parameter.name.replace('"', "\"\""));
+                let name = [quoted.as_str(), parameter.name.as_str()]
+                    .into_iter()
+                    .find(|name| rest.starts_with(name))?;
+                at += " AS ".len() + name.len();
+            }
+            if index + 1 < parameters.len() {
+                query.get(at..)?.strip_prefix(", ")?;
+                at += ", ".len();
+            }
+            previous = Some((after, value));
+        }
+        let (after, last) = previous?;
+        if at != query.len() {
+            return None;
+        }
+        let range = TextRange::new(base, last.end());
+        if after < at {
+            replaced.push(Escape {
+                statement: TextRange::new(size(after)?, size(at)?),
+                source: TextRange::empty(range.len()),
+            });
+        }
+        Some(Found { range, replaced })
     }
 
     /// The statement of the body that `stmt`, a statement of the tree, is: the first of
@@ -1565,6 +1733,8 @@ impl PlpgsqlBody {
         // An empty piece starts after the space after the token before it. Its statement starts
         // at the end of that token, like a statement of the document ends before the space after
         // it, so a cursor after the space is ready to write the next token for the completions.
+        // That token is punctuation or a PL/pgSQL keyword, which ends in no Unicode whitespace,
+        // so `trim_end` stops at it like Postgres' whitespace would.
         let range = if piece.range.is_empty() {
             let before = self
                 .value
@@ -1652,7 +1822,8 @@ impl PlpgsqlBody {
 impl PlpgsqlBody {
     /// The expressions of `locations` whose text in the body isn't their query, each with the
     /// text: the oracle of [`Self::locate`]. The text of an expression is its query, except for
-    /// the parts that PL/pgSQL rewrites, see the module documentation.
+    /// the parts that PL/pgSQL rewrites, see the module documentation. Of the arguments of a
+    /// cursor, each token maps to its own text, see [`Self::maps_arguments`].
     pub fn misplaced<'l>(&self, locations: &'l PlpgsqlLocations<'_>) -> Vec<(&'l str, String)> {
         let expressions = locations
             .variables
@@ -1664,21 +1835,76 @@ impl PlpgsqlBody {
                     .iter()
                     .flat_map(|stmt| &stmt.expressions),
             );
+        let arguments: std::collections::HashSet<*const PLpgSqlExpr> = locations
+            .statements
+            .iter()
+            .filter_map(|stmt| stmt.stmt.cursor_arguments())
+            .map(std::ptr::from_ref)
+            .collect();
         expressions
             .filter_map(|expression| {
-                let range = expression.statement.as_ref()?.range;
-                let start = self
-                    .offsets
-                    .to_statement(range.start() - self.range.start());
-                let end = self.offsets.to_statement(range.end() - self.range.start());
-                let text = self
-                    .value
-                    .get(usize::from(start)..usize::from(end))
-                    .unwrap_or_default();
+                let statement = expression.statement.as_ref()?;
+                let text = self.value_text(statement.range);
                 let query = expression.expr.query.as_str();
-                (!Self::is_copy(query, text)).then(|| (query, text.to_owned()))
+                let placed = if arguments.contains(&std::ptr::from_ref(expression.expr)) {
+                    self.maps_arguments(statement)
+                } else {
+                    Self::is_copy(query, text)
+                };
+                (!placed).then(|| (query, text.to_owned()))
             })
             .collect()
+    }
+
+    /// The text in the body's value of `range` of the statement.
+    fn value_text(&self, range: TextRange) -> &str {
+        let start = self
+            .offsets
+            .to_statement(range.start() - self.range.start());
+        let end = self.offsets.to_statement(range.end() - self.range.start());
+        self.text(TextRange::new(start, end))
+    }
+
+    /// Whether each token of `arguments`, the arguments of a cursor found in the body, maps to
+    /// its own text, but for the `SELECT` before them, and the `,` between them and the
+    /// ` AS name` after each that PL/pgSQL writes.
+    fn maps_arguments(&self, arguments: &EmbeddedStatement) -> bool {
+        let sql = arguments.sql.as_str();
+        let Ok(scanned) = pgls_query::scan(sql) else {
+            return false;
+        };
+        let tokens: Vec<_> = scanned
+            .tokens
+            .iter()
+            .filter(|token| !matches!(token.token(), Token::SqlComment | Token::CComment))
+            .collect();
+        let mut depth = 0usize;
+        for (index, token) in tokens.iter().enumerate().skip(1) {
+            match token.token() {
+                Token::Ascii40 => depth += 1,
+                Token::Ascii41 => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            let (Some(range), Some(text)) = (token.range(), token.text(sql)) else {
+                return false;
+            };
+            if self.value_text(arguments.source_range(range)) == text {
+                continue;
+            }
+            let kind = |index: usize| tokens.get(index).map(|token| token.token());
+            let written = depth == 0
+                && match token.token() {
+                    Token::Ascii44 | Token::As => true,
+                    _ => {
+                        kind(index - 1) == Some(Token::As)
+                            && matches!(kind(index + 1), None | Some(Token::Ascii44))
+                    }
+                };
+            if !written {
+                return false;
+            }
+        }
+        true
     }
 
     /// Whether `query` is the query that PL/pgSQL makes of `text`.
@@ -1771,20 +1997,101 @@ end $$";
             .expressions()
             .map(|expr| locations.expression(expr).map(|stmt| &sql[stmt.range]))
             .collect();
-        // PL/pgSQL writes the arguments of a cursor, so they aren't found. `RETURN x` returns the
-        // variable, without an expression.
+        // `RETURN x` returns the variable, without an expression.
         assert_eq!(
             found,
             [
                 Some("a + 1"),
                 Some("select k"),
-                None,
+                Some("1"),
                 Some("x > 0"),
                 Some("x := x * 2"),
             ]
         );
         let other = pgls_query::protobuf::PLpgSqlExpr::default();
         assert_eq!(locations.expression(&other), None);
+    }
+
+    /// PL/pgSQL builds the query of the arguments of a cursor from the texts of their values, in
+    /// the order of the cursor's parameters, each with `AS` and its name if any is named. The
+    /// values map to their text, and values out of the order of the parameters aren't found.
+    #[test]
+    fn locates_the_arguments_of_cursors() {
+        let sql = "create function f(a int) returns void language plpgsql as $$
+declare
+  c cursor (x int, \"Y\" text) for select x, \"Y\";
+begin
+  open c(a + 1 /* one */ , 'b,c');
+  close c;
+  open c(x := a, \"Y\" => (select 'd'));
+  close c;
+  for r in c( -- first
+      a, \"Y\" := 'e') loop end loop;
+  open c(\"Y\" => 'f', x := 2);
+end $$";
+        let (body, function) = parse(sql);
+        let locations = body.locate(&function);
+        let found: Vec<_> = locations
+            .statements
+            .iter()
+            .filter_map(|stmt| Some(stmt.expression(stmt.stmt.cursor_arguments()?)))
+            .map(|found| {
+                found.map(|statement| {
+                    // Where each value of the query is in the statement.
+                    let values: Vec<_> = ["a + 1", "'b,c'", "a", "(select 'd')", "'e'"]
+                        .into_iter()
+                        .filter_map(|value| {
+                            let start = statement.sql.find(value)?;
+                            let range = pgls_text_size::TextRange::at(
+                                TextSize::try_from(start).unwrap(),
+                                TextSize::of(value),
+                            );
+                            Some(&sql[statement.source_range(range)])
+                        })
+                        .collect();
+                    (statement.sql.as_str(), &sql[statement.range], values)
+                })
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                Some((
+                    "SELECT a + 1, 'b,c'",
+                    "a + 1 /* one */ , 'b,c'",
+                    vec!["a + 1", "'b,c'", "a"],
+                )),
+                Some((
+                    "SELECT a AS x, (select 'd') AS \"Y\"",
+                    "a, \"Y\" => (select 'd')",
+                    vec!["a", "(select 'd')"],
+                )),
+                Some((
+                    "SELECT a AS x, 'e' AS \"Y\"",
+                    "a, \"Y\" := 'e'",
+                    vec!["a", "'e'"],
+                )),
+                None,
+            ]
+        );
+    }
+
+    /// The arguments of a cursor in a body that escapes its quotes.
+    #[test]
+    fn locates_the_arguments_of_cursors_in_a_quoted_body() {
+        let sql = "create function f() returns void language plpgsql as '
+declare
+  c cursor (x text) for select x;
+begin
+  open c(''it''''s'');
+end'";
+        assert_eq!(
+            expressions(sql),
+            [
+                ("select x".to_string(), "select x".to_string()),
+                ("SELECT 'it''s'".to_string(), "''it''''s''".to_string()),
+            ]
+        );
     }
 
     /// The expressions that were found, as their query and their text.
@@ -2293,12 +2600,11 @@ end $$";
                 (Some("j"), vec![]),
             ]
         );
-        // The arguments of a cursor are rewritten.
         assert_eq!(
             statements(sql),
             owned(&[
-                ("open c(1);", &["-"]),
-                ("for r in c(2) loop", &["-"]),
+                ("open c(1);", &["1"]),
+                ("for r in c(2) loop", &["2"]),
                 ("for j in 1..ä loop", &["1", "ä"]),
                 ("-", &[]),
             ])
@@ -2913,6 +3219,15 @@ end $$";
             uncompiled(declarations, "  outer_v := 1\n  outer_v := outer_|"),
             at("SELECT outer_", "outer_", &["outer_v int"])
         );
+    }
+
+    /// Postgres skips a vertical tab around the body like any other whitespace.
+    #[test]
+    fn the_content_is_without_postgres_whitespace() {
+        let sql = "do $$\x0b begin end \x0b$$";
+        let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let body = PlpgsqlBody::of(&ast, sql).expect("a PL/pgSQL body");
+        assert_eq!(&sql[body.content_range().unwrap()], "begin end");
     }
 
     #[test]

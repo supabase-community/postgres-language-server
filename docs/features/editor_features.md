@@ -11,7 +11,7 @@ All these features need:
 - A configured database connection. See the [database configuration guide](../guides/configure_database.md).
 - A database user that can read the schema.
 
-Without a database connection, they are not available. The language server caches the schema when it connects. Run the `pgls.invalidateSchemaCache` command after changing the schema outside the editor.
+Without a database connection, they are not available. The language server caches the schema when it connects. Run the `pgls.invalidateSnapshot` command after changing the schema outside the editor.
 
 ## Autocompletion
 

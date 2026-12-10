@@ -45,7 +45,7 @@ impl ExecutionConfig {
     pub(crate) fn allows_writes(&self) -> bool {
         match &self.mode {
             ExecutionMode::Check { fix, .. } => fix.is_some(),
-            ExecutionMode::Format { write } => *write,
+            ExecutionMode::Format { write } | ExecutionMode::Migrate { write } => *write,
         }
     }
 
@@ -66,6 +66,10 @@ pub(crate) enum ExecutionMode {
         skip: Vec<RuleSelector>,
     },
     Format {
+        write: bool,
+    },
+    /// Rewrites the suppression comments in the forms that 1.0 removed.
+    Migrate {
         write: bool,
     },
 }

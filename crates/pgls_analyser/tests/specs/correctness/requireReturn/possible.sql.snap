@@ -11,6 +11,9 @@ expression: snapshot
 -- expect_lint/requireReturn
 -- expect_lint/requireReturn
 -- expect_lint/requireReturn
+-- expect_lint/requireReturn
+-- expect_lint/requireReturn
+-- expect_lint/requireReturn
 -- Every path ends without a RETURN.
 create function f() returns int language plpgsql as $$
 begin
@@ -18,11 +21,38 @@ begin
 end
 $$;
 
--- Some path ends without a RETURN. Loops other than LOOP may run zero times.
+-- Some path ends without a RETURN: a WHILE runs zero times when its condition is false.
 create function f(n int) returns int language plpgsql as $$
 begin
   while n > 0 loop
     return n;
+  end loop;
+end
+$$;
+
+-- An EXIT leaves a WHILE true loop.
+create function f(n int) returns int language plpgsql as $$
+begin
+  while true loop
+    exit when n > 0;
+    return n;
+  end loop;
+end
+$$;
+
+-- A FOR whose lower bound is above the upper one runs zero times, and with REVERSE one below.
+create function f() returns int language plpgsql as $$
+begin
+  for i in 3..1 loop
+    return i;
+  end loop;
+end
+$$;
+
+create function f() returns int language plpgsql as $$
+begin
+  for i in reverse 1..3 loop
+    return i;
   end loop;
 end
 $$;
@@ -75,6 +105,36 @@ $$;
 lint/requireReturn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
   × Control reaches the end of this function without a RETURN.
+  
+  i The end of the function's body.
+  
+  i Postgres raises an error when a function ends without a RETURN. Return a value, or raise an exception, on every path.
+  
+
+
+lint/requireReturn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Control can reach the end of this function without a RETURN.
+  
+  i The end of the function's body.
+  
+  i Postgres raises an error when a function ends without a RETURN. Return a value, or raise an exception, on every path.
+  
+
+
+lint/requireReturn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Control can reach the end of this function without a RETURN.
+  
+  i The end of the function's body.
+  
+  i Postgres raises an error when a function ends without a RETURN. Return a value, or raise an exception, on every path.
+  
+
+
+lint/requireReturn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Control can reach the end of this function without a RETURN.
   
   i The end of the function's body.
   
