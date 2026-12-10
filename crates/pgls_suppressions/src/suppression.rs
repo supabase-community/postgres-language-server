@@ -2,18 +2,18 @@ use pgls_analyse::{PlpgsqlCheckSwitches, RegistryVisitor, RuleFilter, RuleGroup,
 use pgls_diagnostics::{Category, Diagnostic, MessageAndDescription, Severity};
 use pgls_text_size::{TextRange, TextSize};
 
-/// A problem with a suppression comment. A warning, unless the suppression uses a name that was
-/// removed, like `plpgsql_check`.
+/// A problem with a suppression comment. A warning, except for a comment in a form that 1.0
+/// removed, which is an error, since it suppresses nothing.
 #[derive(Clone, Debug, Diagnostic, PartialEq)]
 #[diagnostic(category = "lint")]
 pub struct SuppressionDiagnostic {
     #[location(span)]
     pub span: TextRange,
-    #[severity]
-    pub severity: Severity,
     #[description]
     #[message]
     pub message: MessageAndDescription,
+    #[severity]
+    pub severity: Severity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,25 +143,6 @@ impl From<&Category> for RuleSpecifier {
     }
 }
 
-/// The rule that replaces `rule`, if it was merged into another rule, or `rule` itself.
-fn removed(rule: &str) -> &str {
-    pgls_analyser::replacement_of_removed_rule(rule).unwrap_or(rule)
-}
-
-/// The flat form of a specifier from before rule IDs were flat, if `value` is one.
-///
-/// All rules used to be in `lint/safety`, so `lint/safety` stands for every lint rule. The
-/// `safety` group of today is written without the `lint/` prefix.
-fn legacy_replacement(value: &str) -> Option<String> {
-    match value.split('/').collect::<Vec<_>>().as_slice() {
-        ["lint", "safety"] => Some("lint".into()),
-        ["lint", group] if RuleSpecifier::is_lint_group(group) => Some((*group).into()),
-        ["lint", _group, rule] => Some(removed(rule).into()),
-        ["lint", rule] | [rule] if removed(rule) != *rule => Some(removed(rule).into()),
-        _ => None,
-    }
-}
-
 impl TryFrom<&str> for RuleSpecifier {
     type Error = String;
 
@@ -170,32 +151,19 @@ impl TryFrom<&str> for RuleSpecifier {
         let parts: Vec<_> = value.split('/').collect();
         match parts.as_slice() {
             ["lint"] => Ok(Self::Category("lint".into())),
-            ["lint", group] if RuleSpecifier::is_lint_group(group) => {
-                Ok(Self::Group("lint".into(), (*group).into()))
-            }
             ["lint", rule] => {
-                let rule = removed(rule);
                 if pgls_analyser::METADATA.group_of(rule).is_none() {
                     return Err(invalid());
                 }
-                Ok(Self::Rule("lint".into(), String::new(), rule.into()))
-            }
-            ["lint", _group, rule] => {
-                let rule = removed(rule);
-                if pgls_analyser::METADATA.group_of(rule).is_none() {
-                    return Err(invalid());
-                }
-                Ok(Self::Rule("lint".into(), String::new(), rule.into()))
+                Ok(Self::Rule("lint".into(), String::new(), (*rule).into()))
             }
             ["typecheck"] => Ok(Self::Category("typecheck".into())),
             [group] if RuleSpecifier::is_lint_group(group) => {
                 Ok(Self::Group("lint".into(), (*group).into()))
             }
-            [rule] if pgls_analyser::METADATA.group_of(removed(rule)).is_some() => Ok(Self::Rule(
-                "lint".into(),
-                String::new(),
-                removed(rule).into(),
-            )),
+            [rule] if pgls_analyser::METADATA.group_of(rule).is_some() => {
+                Ok(Self::Rule("lint".into(), String::new(), (*rule).into()))
+            }
             [_] | [_, _] | [_, _, _] => value
                 .parse::<&Category>()
                 .map(RuleSpecifier::from)
@@ -212,13 +180,12 @@ pub(crate) struct Suppression {
     pub(crate) rule_specifier: RuleSpecifier,
     #[allow(dead_code, reason = "parsed and tested, but not shown to the user yet")]
     pub(crate) explanation: Option<String>,
-    /// The flat form of a legacy specifier.
-    pub(crate) legacy_replacement: Option<String>,
 }
 
 impl Suppression {
     /// The suppression comment on `line`: the line without its leading whitespace, if it then
-    /// starts with `-- pgt-ignore` or `-- pgls-ignore`. Whitespace is any Unicode whitespace, so
+    /// starts with `-- pgls-ignore`, or with the `-- pgt-ignore` that 1.0 removed, which
+    /// [`Suppression::from_line`] reports. Whitespace is any Unicode whitespace, so
     /// that a comment indented with a non-breaking space (e.g. pasted from a web page) is a
     /// suppression too. The parser and [`Suppression::from_line`] both use this, so they agree on
     /// which lines are suppressions.
@@ -234,10 +201,10 @@ impl Suppression {
         let Some(start_trimmed) = Self::comment_on(line) else {
             return Err(SuppressionDiagnostic {
                 span: TextRange::at(*offset, TextSize::of(line)),
-                severity: Severity::Warning,
                 message: MessageAndDescription::from(
                     "This is not a suppression comment.".to_string(),
                 ),
+                severity: Severity::Warning,
             });
         };
         let leading_whitespace_offset = TextSize::of(line) - TextSize::of(start_trimmed);
@@ -256,17 +223,24 @@ impl Suppression {
         let _ = parts.next();
         // The line starts with `-- pgt-ignore` or `-- pgls-ignore`, so the tag is there.
         let kind = match parts.next().unwrap_or_default() {
-            "pgt-ignore-all" | "pgls-ignore-all" => SuppressionKind::File,
-            "pgt-ignore-start" | "pgls-ignore-start" => SuppressionKind::Start,
-            "pgt-ignore-end" | "pgls-ignore-end" => SuppressionKind::End,
-            "pgt-ignore" | "pgls-ignore" => SuppressionKind::Line,
+            "pgls-ignore-all" => SuppressionKind::File,
+            "pgls-ignore-start" => SuppressionKind::Start,
+            "pgls-ignore-end" => SuppressionKind::End,
+            "pgls-ignore" => SuppressionKind::Line,
+            tag @ ("pgt-ignore-all" | "pgt-ignore-start" | "pgt-ignore-end" | "pgt-ignore") => {
+                return Err(SuppressionDiagnostic::removed(
+                    span,
+                    tag,
+                    &tag.replacen("pgt-", "pgls-", 1),
+                ));
+            }
             k => {
                 return Err(SuppressionDiagnostic {
                     span,
-                    severity: Severity::Warning,
                     message: MessageAndDescription::from(format!(
                         "'{k}' is not a valid suppression tag.",
                     )),
+                    severity: Severity::Warning,
                 });
             }
         };
@@ -276,10 +250,10 @@ impl Suppression {
             None => {
                 return Err(SuppressionDiagnostic {
                     span,
-                    severity: Severity::Warning,
                     message: MessageAndDescription::from(
                         "You must specify which lints to suppress.".to_string(),
                     ),
+                    severity: Severity::Warning,
                 });
             }
         };
@@ -288,45 +262,36 @@ impl Suppression {
         if specifier_str == "plpgsql_check" {
             return Err(SuppressionDiagnostic {
                 span,
-                severity: Severity::Error,
                 message: MessageAndDescription::from(
                     "`plpgsql_check` was removed in 1.0: the plpgsql_check integration no longer \
                      runs, and the rules that port its checks report under their own names. \
                      Suppress the rule that reports the finding instead, like \
-                     `-- pgls-ignore noUnusedVariables`. `postgres-language-server migrate` can \
-                     rewrite it."
+                     `-- pgls-ignore noUnusedVariables`."
                         .to_string(),
                 ),
+                severity: Severity::Error,
             });
         }
 
-        let legacy_replacement = legacy_replacement(specifier_str);
-        let rule_specifier = match legacy_replacement.as_deref() {
-            Some("lint") => RuleSpecifier::Category("lint".into()),
-            _ => RuleSpecifier::try_from(specifier_str).map_err(|e| SuppressionDiagnostic {
+        if let Some(replacement) = pgls_analyser::replacement_of_removed_id(specifier_str) {
+            return Err(SuppressionDiagnostic::removed(
                 span,
-                severity: Severity::Warning,
+                specifier_str,
+                &replacement,
+            ));
+        }
+        let rule_specifier =
+            RuleSpecifier::try_from(specifier_str).map_err(|e| SuppressionDiagnostic {
+                span,
                 message: MessageAndDescription::from(e),
-            })?,
-        };
+                severity: Severity::Warning,
+            })?;
 
         Ok(Self {
             rule_specifier,
             kind,
             suppression_range: span,
             explanation: explanation.map(|e| e.to_string()),
-            legacy_replacement,
-        })
-    }
-
-    /// A deprecation warning if the suppression uses a legacy specifier.
-    pub(crate) fn to_legacy_diagnostic(&self) -> Option<SuppressionDiagnostic> {
-        let replacement = self.legacy_replacement.as_ref()?;
-        let message = format!("This rule specifier is deprecated. Use `{replacement}` instead.");
-        Some(SuppressionDiagnostic {
-            span: self.suppression_range,
-            severity: Severity::Warning,
-            message: MessageAndDescription::from(message),
         })
     }
 
@@ -370,11 +335,27 @@ impl Suppression {
     pub(crate) fn to_disabled_diagnostic(&self) -> SuppressionDiagnostic {
         SuppressionDiagnostic {
             span: self.suppression_range,
-            severity: Severity::Warning,
             message: MessageAndDescription::from(
                 "This rule has been disabled via the configuration. The suppression has no effect."
                     .to_string(),
             ),
+            severity: Severity::Warning,
+        }
+    }
+}
+
+impl SuppressionDiagnostic {
+    /// The error for a suppression comment that writes `removed`, a form that 1.0 removed, where
+    /// it now writes `replacement`. The comment suppresses nothing, so the diagnostics it meant to
+    /// suppress are reported too.
+    fn removed(span: TextRange, removed: &str, replacement: &str) -> Self {
+        Self {
+            span,
+            message: MessageAndDescription::from(format!(
+                "`{removed}` was removed in 1.0, so this comment suppresses nothing. Use \
+                 `{replacement}` instead. `postgres-language-server migrate` can rewrite it."
+            )),
+            severity: Severity::Error,
         }
     }
 }
@@ -392,7 +373,7 @@ mod tests {
 
     #[test]
     fn test_suppression_from_line_rule() {
-        let line = "-- pgt-ignore banDropColumn: explanation";
+        let line = "-- pgls-ignore banDropColumn: explanation";
         let offset = &TextSize::new(0);
         let suppression = Suppression::from_line(line, offset).unwrap();
 
@@ -410,7 +391,7 @@ mod tests {
 
     #[test]
     fn test_suppression_from_line_group() {
-        let line = "-- pgt-ignore safety: explanation";
+        let line = "-- pgls-ignore safety: explanation";
         let offset = &TextSize::new(0);
         let suppression = Suppression::from_line(line, offset).unwrap();
 
@@ -424,7 +405,7 @@ mod tests {
 
     #[test]
     fn test_suppression_from_line_category() {
-        let line = "-- pgt-ignore lint";
+        let line = "-- pgls-ignore lint";
         let offset = &TextSize::new(0);
         let suppression = Suppression::from_line(line, offset).unwrap();
 
@@ -437,7 +418,7 @@ mod tests {
 
     #[test]
     fn test_suppression_from_line_category_with_explanation() {
-        let line = "-- pgt-ignore lint: explanation";
+        let line = "-- pgls-ignore lint: explanation";
         let offset = &TextSize::new(0);
         let suppression = Suppression::from_line(line, offset).unwrap();
 
@@ -451,7 +432,7 @@ mod tests {
 
     #[test]
     fn test_suppression_from_line_file_kind() {
-        let line = "-- pgt-ignore-all banDropColumn: explanation";
+        let line = "-- pgls-ignore-all banDropColumn: explanation";
         let offset = &TextSize::new(0);
         let suppression = Suppression::from_line(line, offset).unwrap();
 
@@ -469,7 +450,7 @@ mod tests {
 
     #[test]
     fn test_suppression_from_line_start_kind() {
-        let line = "-- pgt-ignore-start banDropColumn: explanation";
+        let line = "-- pgls-ignore-start banDropColumn: explanation";
         let offset = &TextSize::new(0);
         let suppression = Suppression::from_line(line, offset).unwrap();
 
@@ -487,7 +468,7 @@ mod tests {
 
     #[test]
     fn test_suppression_from_line_end_kind() {
-        let line = "-- pgt-ignore-end banDropColumn: explanation";
+        let line = "-- pgls-ignore-end banDropColumn: explanation";
         let offset = &TextSize::new(0);
         let suppression = Suppression::from_line(line, offset).unwrap();
 
@@ -524,7 +505,7 @@ mod tests {
 
     #[test]
     fn test_suppression_span_with_offset() {
-        let line = "    \n-- pgt-ignore banDropColumn: explanation";
+        let line = "    \n-- pgls-ignore banDropColumn: explanation";
         let offset = TextSize::new(5);
         let suppression = Suppression::from_line(line, &offset).unwrap();
 
@@ -540,10 +521,10 @@ mod tests {
     #[test]
     fn test_suppression_from_line_invalid_tag_and_missing_specifier() {
         let lines = vec![
-            "-- pgt-ignore-foo banDropColumn: explanation",
-            "-- pgt-ignore foo banDropColumn: explanation",
-            "-- pgt-ignore xyz banDropColumn: explanation",
-            "-- pgt-ignore",
+            "-- pgls-ignore-foo banDropColumn: explanation",
+            "-- pgls-ignore foo banDropColumn: explanation",
+            "-- pgls-ignore xyz banDropColumn: explanation",
+            "-- pgls-ignore",
         ];
         let offset = &TextSize::new(0);
         for line in lines {
@@ -556,15 +537,15 @@ mod tests {
     fn test_suppression_matches() {
         let cases = vec![
             // the category works for all groups & rules
-            ("-- pgt-ignore lint", "lint/banDropNotNull", true),
-            ("-- pgt-ignore lint", "lint/banDropColumn", true),
+            ("-- pgls-ignore lint", "lint/banDropNotNull", true),
+            ("-- pgls-ignore lint", "lint/banDropColumn", true),
             // the group works for all rules in that group
-            ("-- pgt-ignore lint/destructive", "lint/banDropColumn", true),
-            ("-- pgt-ignore lint", "typecheck", false),
-            ("-- pgt-ignore lint/safety", "typecheck", false),
+            ("-- pgls-ignore destructive", "lint/banDropColumn", true),
+            ("-- pgls-ignore lint", "typecheck", false),
+            ("-- pgls-ignore safety", "typecheck", false),
             // a specific supppression only works for that same rule
-            ("-- pgt-ignore banDropColumn", "lint/banDropColumn", true),
-            ("-- pgt-ignore banDropColumn", "lint/banDropTable", false),
+            ("-- pgls-ignore banDropColumn", "lint/banDropColumn", true),
+            ("-- pgls-ignore banDropColumn", "lint/banDropTable", false),
         ];
 
         let offset = &TextSize::new(0);
@@ -581,26 +562,10 @@ mod tests {
     }
 
     #[test]
-    fn flat_and_legacy_specifiers_are_normalized_and_validated() {
+    fn flat_specifiers_are_normalized_and_validated() {
         assert_eq!(
             RuleSpecifier::try_from("banDropColumn").unwrap(),
             RuleSpecifier::try_from("lint/banDropColumn").unwrap()
-        );
-        assert_eq!(
-            RuleSpecifier::try_from("lint/safety/banDropColumn").unwrap(),
-            RuleSpecifier::try_from("banDropColumn").unwrap()
-        );
-        assert_eq!(
-            RuleSpecifier::try_from("preferBigintOverInt").unwrap(),
-            RuleSpecifier::try_from("preferBigInt").unwrap()
-        );
-        assert_eq!(
-            RuleSpecifier::try_from("preferBigintOverSmallint").unwrap(),
-            RuleSpecifier::try_from("preferBigInt").unwrap()
-        );
-        assert_eq!(
-            RuleSpecifier::try_from("lint/safety/concurrentRefreshMatviewLock").unwrap(),
-            RuleSpecifier::try_from("requireConcurrentRefreshMatview").unwrap()
         );
         assert!(RuleSpecifier::try_from("notARule").is_err());
         assert_eq!(
@@ -608,81 +573,117 @@ mod tests {
             RuleSpecifier::Group("lint".into(), "destructive".into())
         );
         assert_eq!(
-            RuleSpecifier::try_from("lint/nursery").unwrap(),
+            RuleSpecifier::try_from("nursery").unwrap(),
             RuleSpecifier::Group("lint".into(), "nursery".into())
         );
     }
 
     #[test]
-    fn legacy_specifiers_are_deprecated() {
+    fn removed_forms_are_errors_that_name_the_replacement() {
         let cases = [
+            ("-- pgt-ignore banDropColumn", "pgt-ignore", "pgls-ignore"),
+            (
+                "-- pgt-ignore-all lint",
+                "pgt-ignore-all",
+                "pgls-ignore-all",
+            ),
+            (
+                "-- pgt-ignore-start lint",
+                "pgt-ignore-start",
+                "pgls-ignore-start",
+            ),
+            (
+                "-- pgt-ignore-end lint",
+                "pgt-ignore-end",
+                "pgls-ignore-end",
+            ),
             (
                 "-- pgls-ignore lint/safety/banDropColumn",
-                Some("banDropColumn"),
+                "lint/safety/banDropColumn",
+                "banDropColumn",
             ),
             (
                 "-- pgls-ignore lint/destructive/banDropColumn",
-                Some("banDropColumn"),
+                "lint/destructive/banDropColumn",
+                "banDropColumn",
             ),
-            ("-- pgls-ignore preferBigintOverInt", Some("preferBigInt")),
+            (
+                "-- pgls-ignore lint/safety/concurrentRefreshMatviewLock",
+                "lint/safety/concurrentRefreshMatviewLock",
+                "requireConcurrentRefreshMatview",
+            ),
+            (
+                "-- pgls-ignore preferBigintOverInt",
+                "preferBigintOverInt",
+                "preferBigInt",
+            ),
             (
                 "-- pgls-ignore lint/preferBigintOverSmallint",
-                Some("preferBigInt"),
+                "lint/preferBigintOverSmallint",
+                "preferBigInt",
             ),
-            ("-- pgls-ignore lint/safety", Some("lint")),
-            ("-- pgls-ignore lint/destructive", Some("destructive")),
-            ("-- pgls-ignore banDropColumn", None),
-            ("-- pgls-ignore lint/banDropColumn", None),
-            ("-- pgls-ignore safety", None),
-            ("-- pgls-ignore lint", None),
-            ("-- pgls-ignore typecheck", None),
+            // All rules used to be in `lint/safety`.
+            ("-- pgls-ignore lint/safety", "lint/safety", "lint"),
+            (
+                "-- pgls-ignore lint/destructive",
+                "lint/destructive",
+                "destructive",
+            ),
+            (
+                "-- pgls-ignore lint/typecheck",
+                "lint/typecheck",
+                "typecheck",
+            ),
         ];
-        for (line, replacement) in cases {
-            let suppression = Suppression::from_line(line, &TextSize::new(0)).unwrap();
+        for (line, removed, replacement) in cases {
+            let error = Suppression::from_line(line, &TextSize::new(0)).unwrap_err();
+            assert_eq!(error.severity, Severity::Error, "{line}");
             assert_eq!(
-                suppression.legacy_replacement.as_deref(),
-                replacement,
+                error.message.to_string(),
+                format!(
+                    "`{removed}` was removed in 1.0, so this comment suppresses nothing. Use \
+                     `{replacement}` instead. `postgres-language-server migrate` can rewrite it."
+                ),
                 "{line}"
             );
-            assert_eq!(
-                suppression.to_legacy_diagnostic().is_some(),
-                replacement.is_some(),
+        }
+        // A former rule ID of a rule that doesn't exist names nothing to write instead.
+        let error =
+            Suppression::from_line("-- pgls-ignore lint/safety/notARule", &TextSize::new(0))
+                .unwrap_err();
+        assert_eq!(error.severity, Severity::Warning);
+        for line in [
+            "-- pgls-ignore banDropColumn",
+            "-- pgls-ignore lint/banDropColumn",
+            "-- pgls-ignore safety",
+            "-- pgls-ignore lint",
+            "-- pgls-ignore typecheck",
+        ] {
+            assert!(
+                Suppression::from_line(line, &TextSize::new(0)).is_ok(),
                 "{line}"
             );
         }
     }
 
     #[test]
-    fn legacy_safety_group_suppresses_every_lint_rule() {
-        // All rules used to be in `lint/safety`.
-        let legacy =
-            Suppression::from_line("-- pgls-ignore lint/safety", &TextSize::new(0)).unwrap();
+    fn safety_group_suppresses_only_its_rules() {
         let group = Suppression::from_line("-- pgls-ignore safety", &TextSize::new(0)).unwrap();
         let destructive = RuleSpecifier::try_from("lint/banDropColumn").unwrap();
-        assert!(legacy.matches(&destructive));
         assert!(!group.matches(&destructive));
     }
 
     #[test]
     fn typecheck_specifier_matches_category_and_lint_group() {
         let category = RuleSpecifier::try_from("typecheck").unwrap();
-        let group = RuleSpecifier::try_from("lint/typecheck").unwrap();
         let explain_diagnostic = RuleSpecifier::Category("typecheck".into());
         let lint_diagnostic =
             RuleSpecifier::Rule("lint".into(), "typecheck".into(), "futureRule".into());
         let category_suppression =
             Suppression::from_line("-- pgls-ignore typecheck", &TextSize::new(0)).unwrap();
-        let group_suppression =
-            Suppression::from_line("-- pgls-ignore lint/typecheck", &TextSize::new(0)).unwrap();
         assert!(category_suppression.matches(&explain_diagnostic));
         assert!(category_suppression.matches(&lint_diagnostic));
-        assert!(group_suppression.matches(&explain_diagnostic));
-        assert!(group_suppression.matches(&lint_diagnostic));
         assert_eq!(category, RuleSpecifier::Category("typecheck".into()));
-        assert_eq!(
-            group,
-            RuleSpecifier::Group("lint".into(), "typecheck".into())
-        );
     }
 
     #[test]

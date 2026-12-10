@@ -3,10 +3,6 @@ import type { Transport } from "./transport";
 export interface PullFileDiagnosticsParams {
   categories: RuleCategories;
   /**
-   * Whether to check the statements against the database. Defaults to [`DatabaseChecks::Run`].
-   */
-  database_checks?: DatabaseChecks;
-  /**
    * At most this many diagnostics are returned, the most severe first.
    */
   max_diagnostics: number;
@@ -16,10 +12,6 @@ export interface PullFileDiagnosticsParams {
   skip: RuleCode[];
 }
 export type RuleCategories = RuleCategory[];
-/**
- * Whether a diagnostics pull checks the statements against the database: EXPLAIN for the statements whose references all come unchanged from the database. The checks take a round trip per statement, seconds on long files, so the language server runs them when a file is opened or saved, and reuses their results while the user types.
- */
-export type DatabaseChecks = "run" | "reuse";
 export type RuleCode = string;
 /**
  * A path of a file of the workspace.
@@ -494,7 +486,7 @@ export interface RangeEdit {
   new_text: string;
   range: TextRange;
 }
-export type CommandActionCategory = "InvalidateSchemaCache" | { ExecuteStatement: StatementId };
+export type CommandActionCategory = "InvalidateSnapshot" | { ExecuteStatement: StatementId };
 /**
  * The sub-category of a refactor code action.
 
@@ -1721,10 +1713,6 @@ export interface LinterRules {
    */
   runningStatementWhileHoldingAccessExclusive?: RuleConfiguration_for_Null;
   /**
-   * Deprecated: configure rules directly in `linter.rules`, and groups in `linter.groups`.
-   */
-  safety?: Safety;
-  /**
    * Detects problematic transaction nesting that could lead to unexpected behavior.
    */
   transactionNesting?: RuleConfiguration_for_Null;
@@ -1799,65 +1787,6 @@ export type RuleConfiguration_for_PreferBigIntOptions =
 export type RuleConfiguration_for_RequireReturnOptions =
   | RulePlainConfiguration
   | RuleWithOptions_for_RequireReturnOptions;
-/**
- * The former `linter.rules.safety` group, which contained all rules at the time.
- */
-export interface Safety {
-  addSerialColumn?: RuleConfiguration_for_Null;
-  addingFieldWithDefault?: RuleConfiguration_for_Null;
-  addingForeignKeyConstraint?: RuleConfiguration_for_Null;
-  addingNotNullField?: RuleConfiguration_for_Null;
-  addingPrimaryKeyConstraint?: RuleConfiguration_for_Null;
-  addingRequiredField?: RuleConfiguration_for_Null;
-  all?: boolean;
-  avoidAddingExclusionConstraint?: RuleConfiguration_for_Null;
-  avoidAlterEnumAddValue?: RuleConfiguration_for_Null;
-  avoidAttachingPartition?: RuleConfiguration_for_Null;
-  avoidCreateTrigger?: RuleConfiguration_for_Null;
-  avoidEnableDisableTrigger?: RuleConfiguration_for_Null;
-  avoidWideLockWindow?: RuleConfiguration_for_Null;
-  banCharField?: RuleConfiguration_for_Null;
-  banConcurrentIndexCreationInTransaction?: RuleConfiguration_for_Null;
-  banDeleteWithoutWhere?: RuleConfiguration_for_Null;
-  banDropColumn?: RuleConfiguration_for_Null;
-  banDropDatabase?: RuleConfiguration_for_Null;
-  banDropNotNull?: RuleConfiguration_for_Null;
-  banDropSchema?: RuleConfiguration_for_Null;
-  banDropTable?: RuleConfiguration_for_Null;
-  banDropTrigger?: RuleConfiguration_for_Null;
-  banTruncate?: RuleConfiguration_for_Null;
-  banTruncateCascade?: RuleConfiguration_for_Null;
-  banUpdateWithoutWhere?: RuleConfiguration_for_Null;
-  banVacuumFull?: RuleConfiguration_for_Null;
-  changingColumnType?: RuleConfiguration_for_Null;
-  concurrentRefreshMatviewLock?: RuleConfiguration_for_Null;
-  constraintMissingNotValid?: RuleConfiguration_for_Null;
-  creatingEnum?: RuleConfiguration_for_Null;
-  disallowUniqueConstraint?: RuleConfiguration_for_Null;
-  lockTimeoutWarning?: RuleConfiguration_for_Null;
-  multipleAlterTable?: RuleConfiguration_for_Null;
-  preferBigInt?: RuleConfiguration_for_PreferBigIntOptions;
-  preferBigintOverInt?: RuleConfiguration_for_Null;
-  preferBigintOverSmallint?: RuleConfiguration_for_Null;
-  preferIdentity?: RuleConfiguration_for_Null;
-  preferJsonb?: RuleConfiguration_for_Null;
-  preferRobustStmts?: RuleConfiguration_for_Null;
-  preferTextField?: RuleConfiguration_for_Null;
-  preferTimestamptz?: RuleConfiguration_for_Null;
-  recommended?: boolean;
-  renamingColumn?: RuleConfiguration_for_Null;
-  renamingTable?: RuleConfiguration_for_Null;
-  requireConcurrentDetachPartition?: RuleConfiguration_for_Null;
-  requireConcurrentIndexCreation?: RuleConfiguration_for_Null;
-  requireConcurrentIndexDeletion?: RuleConfiguration_for_Null;
-  requireConcurrentRefreshMatview?: RuleConfiguration_for_Null;
-  requireConcurrentReindex?: RuleConfiguration_for_Null;
-  requireIdleInTransactionTimeout?: RuleConfiguration_for_Null;
-  requireSeparateConstraintValidation?: RuleConfiguration_for_Null;
-  requireStatementTimeout?: RuleConfiguration_for_Null;
-  runningStatementWhileHoldingAccessExclusive?: RuleConfiguration_for_Null;
-  transactionNesting?: RuleConfiguration_for_Null;
-}
 /**
  * A list of rules that belong to this group
  */
@@ -2309,13 +2238,13 @@ export interface ExecuteStatementError {
    */
   position?: TextSize;
 }
-export interface InvalidateSchemaCacheParams {
-  scope: SchemaCacheScope;
+export interface InvalidateSnapshotParams {
+  scope: SnapshotScope;
 }
 /**
- * The schemas that `invalidate_schema_cache` clears.
+ * The schemas that `invalidate_snapshot` clears.
  */
-export type SchemaCacheScope = "connections" | "all";
+export type SnapshotScope = "connections" | "all";
 export type Configuration = PartialConfiguration;
 export interface Workspace {
   pullFileDiagnostics(params: PullFileDiagnosticsParams): Promise<PullDiagnosticsResult>;
@@ -2344,7 +2273,7 @@ export interface Workspace {
   isPathIgnored(params: IsPathIgnoredParams): Promise<boolean>;
   executeStatement(params: ExecuteStatementParams): Promise<ExecuteStatementResult>;
   cancelStatementExecution(params: ExecuteStatementParams): Promise<void>;
-  invalidateSchemaCache(params: InvalidateSchemaCacheParams): Promise<void>;
+  invalidateSnapshot(params: InvalidateSnapshotParams): Promise<void>;
   destroy(): void;
 }
 export function createWorkspace(transport: Transport): Workspace {
@@ -2421,8 +2350,8 @@ export function createWorkspace(transport: Transport): Workspace {
     cancelStatementExecution(params) {
       return transport.request("pgls/cancel_statement_execution", params);
     },
-    invalidateSchemaCache(params) {
-      return transport.request("pgls/invalidate_schema_cache", params);
+    invalidateSnapshot(params) {
+      return transport.request("pgls/invalidate_snapshot", params);
     },
     destroy() {
       transport.destroy();

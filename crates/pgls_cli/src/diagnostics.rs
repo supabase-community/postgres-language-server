@@ -46,6 +46,8 @@ pub enum CliDiagnostic {
     NoFilesWereProcessed(NoFilesWereProcessed),
     /// Emitted when there's an error emitted when using stdin mode
     Stdin(StdinDiagnostic),
+    /// An environment variable is set under the name it had before 1.0
+    RemovedEnvVariable(RemovedEnvVariable),
 }
 
 #[derive(Debug, Diagnostic)]
@@ -169,6 +171,20 @@ pub struct IoDiagnostic {
     message = "No running instance of the daemon server was found."
 )]
 pub struct ServerNotRunning;
+
+#[derive(Debug, Diagnostic)]
+#[diagnostic(
+    category = "flags/invalid",
+    severity = Error,
+    message(
+        description = "The environment variable {removed} was removed in 1.0. Set {replacement} instead.",
+        message("The environment variable "<Emphasis>{self.removed}</Emphasis>" was removed in 1.0. Set "<Emphasis>{self.replacement}</Emphasis>" instead.")
+    )
+)]
+pub struct RemovedEnvVariable {
+    removed: &'static str,
+    replacement: &'static str,
+}
 
 #[derive(Debug, Diagnostic)]
 #[diagnostic(
@@ -314,6 +330,15 @@ impl CliDiagnostic {
     /// Emitted when the server is not running
     pub fn server_not_running() -> Self {
         Self::ServerNotRunning(ServerNotRunning)
+    }
+
+    /// Emitted when the environment variable `removed`, the name of `replacement` before 1.0,
+    /// is set
+    pub fn removed_env_variable(removed: &'static str, replacement: &'static str) -> Self {
+        Self::RemovedEnvVariable(RemovedEnvVariable {
+            removed,
+            replacement,
+        })
     }
 
     /// Emitted when the end configuration (`postgres-language-server.jsonc` file + CLI arguments + LSP configuration)

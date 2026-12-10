@@ -22,14 +22,7 @@ function platformArchCombinations() {
   const SUPPORTED_ARCHITECTURES = ["x86_64", "aarch64"];
 
   return SUPPORTED_PLATFORMS.flatMap((platform) => {
-    return SUPPORTED_ARCHITECTURES.flatMap((arch) => {
-      // we do not support MUSL builds on aarch64, as this would
-      // require difficult cross compilation and most aarch64 users should
-      // have sufficiently modern glibc versions
-      if (platform.endsWith("musl") && arch === "aarch64") {
-        return [];
-      }
-
+    return SUPPORTED_ARCHITECTURES.map((arch) => {
       return {
         platform,
         arch,

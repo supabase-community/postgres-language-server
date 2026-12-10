@@ -196,7 +196,7 @@ impl PartialConfiguration {
                 ..Default::default()
             }),
             format: Some(PartialFormatConfiguration {
-                enabled: Some(false), // Disabled by default during beta
+                enabled: Some(false), // Disabled by default
                 ..Default::default()
             }),
             pglinter: Some(PartialPglinterConfiguration {
@@ -224,16 +224,9 @@ impl PartialConfiguration {
         }
     }
 
-    /// A message for each deprecated setting in use.
+    /// A message for each deprecated setting in use. 1.0 has none.
     pub fn deprecations(&self) -> Vec<String> {
-        match &self.linter {
-            Some(linter) => {
-                let rules = linter.get_rules();
-                let groups = linter.groups.clone().unwrap_or_default();
-                LinterRuleSettings::new(&rules, &groups).deprecations()
-            }
-            None => Vec::new(),
-        }
+        Vec::new()
     }
 }
 

@@ -24,15 +24,11 @@ use super::{StatementId, analysis::DocumentAnalysis};
 use crate::workspace::ProjectKey;
 
 mod budget;
-#[cfg(feature = "db")]
-mod database;
 mod parse;
 mod tree;
 mod walk;
 
 pub(crate) use budget::CacheBudget;
-#[cfg(feature = "db")]
-pub(crate) use database::{DatabaseDiagnostics, DatabaseResults, StatementDatabaseResult};
 pub(crate) use parse::{Embedded, ParseResult};
 use parse::{ParseEntries, PgQueryStore};
 use tree::TreeSitterStore;
@@ -345,8 +341,8 @@ impl DocumentCache {
             .get_or_cache_ast(id, || self.is_current(generation))
     }
 
-    /// The body of the PL/pgSQL function that `id` creates, split and compiled, if it creates
-    /// one, see [`PgQueryStore::get_or_cache_plpgsql`].
+    /// The body of the PL/pgSQL function that `id` creates, or of the PL/pgSQL `DO` block it is,
+    /// split and compiled, see [`PgQueryStore::get_or_cache_plpgsql`].
     pub(crate) fn plpgsql(&self, id: &StatementId, generation: u64) -> Option<Arc<PlpgsqlBody>> {
         self.parses
             .get_or_cache_plpgsql(id, || self.is_current(generation))

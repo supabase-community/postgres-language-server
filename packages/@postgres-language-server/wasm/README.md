@@ -99,10 +99,10 @@ options of `format` and `formatSql` go on top of the `format` section.
 
 For schema-aware completions and hover, provide your database schema, as
 `postgres-language-server schema-export` writes it. A schema without `typing_metadata: true`,
-exported by a version before 0.27, is rejected. TypeScript types exported as `SchemaCache`:
+exported by a version before 0.27, is rejected. TypeScript types exported as `Snapshot`:
 
 ```typescript
-import type { SchemaCache } from '@postgres-language-server/wasm';
+import type { Snapshot } from '@postgres-language-server/wasm';
 
 const workspace = await createWorkspace();
 
@@ -115,7 +115,7 @@ workspace.setSchema(JSON.stringify({
   types: [],
   // ...
   typing_metadata: true,
-} satisfies SchemaCache));
+} satisfies Snapshot));
 
 workspace.insertFile('/query.sql', 'SELECT * FROM ');
 const completions = workspace.complete('/query.sql', 14);
@@ -176,7 +176,7 @@ Use the `pgls/setSchema` notification:
 lsp.handleMessage({
   jsonrpc: "2.0",
   method: "pgls/setSchema",
-  params: { schema: JSON.stringify(schemaCache) },
+  params: { schema: JSON.stringify(snapshot) },
 });
 ```
 

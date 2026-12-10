@@ -3,7 +3,7 @@
  */
 
 import type { PartialConfiguration } from "./configuration";
-import type { SchemaCache } from "./schema-cache";
+import type { Snapshot } from "./snapshot";
 
 /**
  * A diagnostic message from the linter.
@@ -38,9 +38,9 @@ export interface CompletionItem {
 }
 
 /**
- * Schema cache type generated from Rust `SchemaCache` via schemars.
+ * The database snapshot, generated from Rust `Snapshot` via schemars.
  */
-export type { SchemaCache } from "./schema-cache";
+export type { Snapshot } from "./snapshot";
 
 /**
  * The configuration, in the shape of `postgres-language-server.jsonc`. Generated from Rust
@@ -55,8 +55,8 @@ export type Configuration = PartialConfiguration;
  * Options for initializing the workspace.
  */
 export interface WorkspaceOptions {
-  /** Optional schema cache to preload */
-  schema?: SchemaCache | string;
+  /** Optional database snapshot to preload */
+  schema?: Snapshot | string;
   /** Optional configuration, as an object or as the text of a configuration file */
   configuration?: Configuration | string;
 }

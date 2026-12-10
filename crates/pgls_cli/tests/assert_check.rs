@@ -1777,6 +1777,36 @@ fn check_fix_writes_safe_fixes() {
     );
 }
 
+/// A variable under its name from before 1.0 stops the run with an error that names the new
+/// name, instead of being ignored.
+#[test]
+fn removed_env_variable_is_an_error() {
+    let root = tempfile::tempdir().unwrap();
+    let (success, output) = check_in(
+        root.path(),
+        &["--disable-db", "."],
+        &[("PGT_LOG_LEVEL", "info")],
+    );
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("PGT_LOG_LEVEL was removed in 1.0. Set PGLS_LOG_LEVEL instead."),
+        "{output}"
+    );
+}
+
+/// `safety` selected every rule before 1.0, so selecting only the group now would silently
+/// check less.
+#[test]
+fn only_safety_is_an_error() {
+    let root = tempfile::tempdir().unwrap();
+    let (success, output) = check_in(root.path(), &["--disable-db", "--only=safety", "."], &[]);
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("`safety` was removed in 1.0. Use `lint` instead."),
+        "{output}"
+    );
+}
+
 /// A setting that 1.0 removed fails the run, with an error that names its replacement.
 #[test]
 fn removed_section_markers_fail_with_their_replacement() {

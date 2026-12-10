@@ -16,6 +16,11 @@ pub struct RemovedSetting {
 impl RemovedSetting {
     pub const ALL: &[Self] = &[
         Self {
+            path: &["linter", "rules", "safety"],
+            replacement: "Configure the rules directly in `linter.rules`, and groups in \
+                `linter.groups`.",
+        },
+        Self {
             path: &["plpgsqlCheck"],
             replacement: "PL/pgSQL bodies are checked by the linter's rules (see \
                 docs/features/plpgsql.md). Remove it, and to keep plpgsql_check's other default \
@@ -122,6 +127,12 @@ mod tests {
     #[test]
     fn removed_settings_name_their_replacement() {
         assert_eq!(
+            error(r#"{ "linter": { "rules": { "safety": { "banDropColumn": "off" } } } }"#),
+            "`linter.rules.safety` was removed in 1.0. Configure the rules directly in \
+             `linter.rules`, and groups in `linter.groups`. `postgres-language-server migrate` \
+             can rewrite it."
+        );
+        assert_eq!(
             error(r#"{ "migrations": { "sectionMarkers": "goose" } }"#),
             "`migrations.sectionMarkers` was removed in 1.0. Use `migrations.tool` instead. \
              `postgres-language-server migrate` can rewrite it."
@@ -139,6 +150,9 @@ mod tests {
             r#"{ "sectionMarkers": "goose" }"#,
             r#"{ "migrations": { "tool": "flyway", "sectionMarkers": "goose" } }"#,
             r#"{ "linter": { "plpgsqlCheck": true } }"#,
+            r#"{ "safety": {} }"#,
+            r#"{ "linter": { "safety": {} } }"#,
+            r#"{ "linter": { "rules": { "banDropColumn": 1, "safety": {} } } }"#,
         ] {
             assert!(!error(json).contains("removed in 1.0"), "{json}");
         }

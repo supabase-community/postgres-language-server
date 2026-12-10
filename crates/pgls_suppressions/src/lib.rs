@@ -5,32 +5,13 @@ use std::ops::Range;
 
 use pgls_analyse::RuleFilter;
 use pgls_analyser::PlpgsqlCheckScope;
-use pgls_diagnostics::{Category, Diagnostic, Location, MessageAndDescription, Severity};
+use pgls_diagnostics::{Diagnostic, MessageAndDescription, Severity};
 use pgls_text_size::{TextRange, TextSize};
 
 use crate::{
     parser::SuppressionsParser,
     suppression::{RangeSuppression, RuleSpecifier, Suppression, SuppressionDiagnostic},
 };
-
-/// A diagnostic that a check may still report, e.g. a check against the database of a statement
-/// that changed since it last ran. A suppression it would match isn't reported as unused, since
-/// whether it is used isn't known yet.
-#[derive(Debug, Clone, Copy)]
-pub struct PendingDiagnostic {
-    pub span: TextRange,
-    pub category: &'static Category,
-}
-
-impl Diagnostic for PendingDiagnostic {
-    fn category(&self) -> Option<&'static Category> {
-        Some(self.category)
-    }
-
-    fn location(&self) -> Location<'_> {
-        Location::builder().span(&self.span).build()
-    }
-}
 
 /// The suppressions of a file.
 ///
@@ -140,17 +121,14 @@ impl Suppressions {
     ///
     /// One pass over the diagnostics marks the line suppressions that match each: O(D log L) for
     /// D diagnostics and L line suppressions, plus the suppressions within each diagnostic's lines.
-    ///
-    /// A suppression that one of `pending` would match isn't unused yet.
     pub fn get_unused_suppressions_as_errors<D: Diagnostic>(
         &self,
         diagnostics: &[D],
-        pending: &[PendingDiagnostic],
     ) -> Vec<SuppressionDiagnostic> {
         // Users may use many suppressions for a single diagnostic, like so:
         // ```
-        // -- pgt-ignore banDropTable
-        // -- pgt-ignore banDropColumn
+        // -- pgls-ignore banDropTable
+        // -- pgls-ignore banDropColumn
         // <statement causing two diagnostics>
         // ```
         // All of them target the first line that isn't a suppression.
@@ -162,9 +140,6 @@ impl Suppressions {
         for diagnostic in diagnostics {
             self.mark_line_suppressions_used(&mut used, diagnostic);
         }
-        for diagnostic in pending {
-            self.mark_line_suppressions_used(&mut used, diagnostic);
-        }
 
         self.line_suppressions
             .iter()
@@ -172,8 +147,8 @@ impl Suppressions {
             .filter(|(_, used)| !used)
             .map(|(line, _)| SuppressionDiagnostic {
                 span: line.suppression.suppression_range,
-                severity: Severity::Warning,
                 message: MessageAndDescription::from("This suppression has no effect.".to_string()),
+                severity: Severity::Warning,
             })
             .collect()
     }
@@ -301,7 +276,7 @@ mod tests {
     #[test]
     fn correctly_suppresses_diagnostics_at_top_level() {
         let doc = r#"
-        -- pgt-ignore-all lint
+        -- pgls-ignore-all lint
 
         select 1;
         "#;
@@ -320,7 +295,7 @@ mod tests {
         let doc = r#"
             select 2;
 
-            -- pgt-ignore lint
+            -- pgls-ignore lint
             select 1;
             "#;
 
@@ -377,7 +352,7 @@ mod tests {
 
     #[test]
     fn correctly_suppresses_diagnostics_when_target_line_is_inside_multiline_span() {
-        let doc = "alter table users\n-- pgt-ignore lint\ndrop column deprecated_field;";
+        let doc = "alter table users\n-- pgls-ignore lint\ndrop column deprecated_field;";
 
         let suppressions = super::Suppressions::from(doc);
 
@@ -388,26 +363,26 @@ mod tests {
         assert!(suppressions.is_suppressed(&diagnostic));
         assert!(
             suppressions
-                .get_unused_suppressions_as_errors(&[diagnostic], &[])
+                .get_unused_suppressions_as_errors(&[diagnostic])
                 .is_empty()
         );
     }
 
     #[test]
     fn line_suppression_above_a_statement_applies_to_all_of_its_lines() {
-        let doc = "-- pgt-ignore lint\ncreate table users (\n    id bigint,\n    name text\n);\nselect 1;";
-        let next = TextRange::new(72.into(), 81.into());
+        let doc = "-- pgls-ignore lint\ncreate table users (\n    id bigint,\n    name text\n);\nselect 1;";
+        let next = TextRange::new(73.into(), 82.into());
         let suppressions = super::Suppressions::from(doc)
-            .with_statements(vec![TextRange::new(19.into(), 71.into()), next]);
+            .with_statements(vec![TextRange::new(20.into(), 72.into()), next]);
 
         let on_a_later_line = TestDiagnostic {
-            span: TextRange::new(59.into(), 63.into()),
+            span: TextRange::new(60.into(), 64.into()),
         };
         assert_eq!(&doc[on_a_later_line.span], "name");
         assert!(suppressions.is_suppressed(&on_a_later_line));
         assert!(
             suppressions
-                .get_unused_suppressions_as_errors(&[on_a_later_line], &[])
+                .get_unused_suppressions_as_errors(&[on_a_later_line])
                 .is_empty()
         );
 
@@ -415,7 +390,7 @@ mod tests {
         assert!(!suppressions.is_suppressed(&TestDiagnostic { span: next }));
         assert!(
             !super::Suppressions::from(doc).is_suppressed(&TestDiagnostic {
-                span: TextRange::new(59.into(), 63.into()),
+                span: TextRange::new(60.into(), 64.into()),
             })
         );
     }
@@ -447,7 +422,7 @@ mod tests {
         for (i, diagnostic) in diagnostics.iter().enumerate() {
             assert_eq!(suppressions.is_suppressed(diagnostic), i % 2 == 0, "{i}");
         }
-        let unused = suppressions.get_unused_suppressions_as_errors(&diagnostics, &[]);
+        let unused = suppressions.get_unused_suppressions_as_errors(&diagnostics);
         assert_eq!(unused.len(), 50);
         assert!(
             unused
@@ -462,8 +437,8 @@ mod tests {
         let doc = r#"
             select 2;
 
-            -- pgt-ignore lint
-            -- pgt-ignore syntax
+            -- pgls-ignore lint
+            -- pgls-ignore syntax
             select 1;
             "#;
 
@@ -479,9 +454,9 @@ mod tests {
         let doc = r#"
             select 2;
 
-            -- pgt-ignore-start lint
+            -- pgls-ignore-start lint
             select 1;
-            -- pgt-ignore-end lint
+            -- pgls-ignore-end lint
             "#;
 
         let suppressions = super::Suppressions::from(doc);
@@ -496,7 +471,7 @@ mod tests {
         let doc = r#"
             select 2;
 
-            -- pgt-ignore banDropTable
+            -- pgls-ignore banDropTable
             select 1;
             "#;
 
@@ -511,9 +486,9 @@ mod tests {
         assert_eq!(
             disabled_diagnostics[0],
             SuppressionDiagnostic {
-                span: TextRange::new(36.into(), 62.into()),
+                span: TextRange::new(36.into(), 63.into()),
+                message: MessageAndDescription::from("This rule has been disabled via the configuration. The suppression has no effect.".to_string()),
                 severity: Severity::Warning,
-                message: MessageAndDescription::from("This rule has been disabled via the configuration. The suppression has no effect.".to_string())
             }
         );
     }
@@ -523,7 +498,7 @@ mod tests {
         let doc = r#"
             select 2;
 
-            -- pgt-ignore lint
+            -- pgls-ignore lint
             select 1;
             "#;
 
@@ -532,16 +507,16 @@ mod tests {
 
         let suppressions = super::Suppressions::from(doc);
 
-        let unused_diagnostics = suppressions.get_unused_suppressions_as_errors(&diagnostics, &[]);
+        let unused_diagnostics = suppressions.get_unused_suppressions_as_errors(&diagnostics);
 
         assert_eq!(unused_diagnostics.len(), 1);
 
         assert_eq!(
             unused_diagnostics[0],
             SuppressionDiagnostic {
-                span: TextRange::new(36.into(), 54.into()),
+                span: TextRange::new(36.into(), 55.into()),
+                message: MessageAndDescription::from("This suppression has no effect.".to_string()),
                 severity: Severity::Warning,
-                message: MessageAndDescription::from("This suppression has no effect.".to_string())
             }
         );
     }

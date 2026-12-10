@@ -88,14 +88,12 @@ We would like to set the options in the `postgres-language-server.jsonc` configu
 {
   "linter": {
     "rules": {
-      "safety": {
-        "myRule": {
-          "level": "warn",
-          "options": {
-            "behavior": "A",
-            "threshold": 20,
-            "behaviorExceptions": ["one", "two"]
-          }
+      "myRule": {
+        "level": "warn",
+        "options": {
+          "behavior": "A",
+          "threshold": 20,
+          "behaviorExceptions": ["one", "two"]
         }
       }
     }

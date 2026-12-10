@@ -57,6 +57,14 @@ fn main() -> ExitCode {
 }
 
 fn run_workspace(console: &mut EnvConsole, command: PgLSCommand) -> Result<(), CliDiagnostic> {
+    // The names from before 1.0 aren't read anymore, so a set one would be ignored silently.
+    if let Some((variable, removed)) = pgls_env::EnvVariable::removed_name_in_use() {
+        return Err(CliDiagnostic::removed_env_variable(
+            removed,
+            variable.name(),
+        ));
+    }
+
     // If the `--use-server` CLI flag is set, try to open a connection to an
     // existing server socket
     let workspace = if command.should_use_server() {
