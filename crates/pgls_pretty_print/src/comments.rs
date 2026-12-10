@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use pgls_query::{NodeEnum, NodeRef, protobuf::BoolExprType, protobuf::Token};
+use pgls_query::{NodeEnum, NodeRef, Whitespace, protobuf::BoolExprType, protobuf::Token};
 
 use crate::codegen::node_location::node_location;
 use crate::source::Source;
@@ -109,7 +109,10 @@ pub(crate) fn attach_comments(source: &Source<'_>, ast: &NodeEnum) -> AttachedCo
             .rfind(['\n', '\r'])
             .map_or(0, |offset| offset + 1);
         let line_prefix = &sql[line_start..source_comment.start];
-        source_comment.comment.own_line = line_prefix.trim().is_empty();
+        // Without Postgres' whitespace before the comment, not Unicode's: a non-ASCII character
+        // like `\u{a0}` is a name, which the comment trails.
+        let line_code = line_prefix.trim_end_matches(Whitespace::CHARS);
+        source_comment.comment.own_line = line_code.is_empty();
         source_comment.comment.ends_statement =
             end.is_some_and(|(last_token_end, terminator_start)| {
                 last_token_end <= source_comment.start && source_comment.end <= terminator_start
@@ -117,7 +120,7 @@ pub(crate) fn attach_comments(source: &Source<'_>, ast: &NodeEnum) -> AttachedCo
 
         // A line comment written after a terminator documents the next statement, not this one.
         // Attaching it here would move it across a statement boundary.
-        if source_comment.comment.line_comment && line_prefix.trim_end().ends_with(';') {
+        if source_comment.comment.line_comment && line_code.ends_with(';') {
             attached.unattached.push(source_comment.comment);
             continue;
         }
@@ -126,7 +129,7 @@ pub(crate) fn attach_comments(source: &Source<'_>, ast: &NodeEnum) -> AttachedCo
         // emitter holds it back until that comma is written.
         source_comment.comment.after_separator = source_comment.comment.line_comment
             && !source_comment.comment.own_line
-            && line_prefix.trim_end().ends_with(',');
+            && line_code.ends_with(',');
 
         let next = locations
             .iter()
@@ -141,12 +144,11 @@ pub(crate) fn attach_comments(source: &Source<'_>, ast: &NodeEnum) -> AttachedCo
         // node before them. A comment after them belongs to that node, like after any other token
         // of it, so that it doesn't move past what the parent prints before the next node.
         let ends_empty_brackets = bracket_starts
-            .get(&(line_start + line_prefix.trim_end().len()))
+            .get(&(line_start + line_code.len()))
             .is_some_and(|start| previous.is_none_or(|location| (location as usize) < *start));
 
         // A column named like a clause keyword, as `set` in `(set -- x\n::int)`, isn't one.
-        let last_word = line_prefix.trim_end();
-        let last_word_start = last_word
+        let last_word_start = line_code
             .char_indices()
             .rev()
             .find(|(_, c)| !(c.is_alphanumeric() || *c == '_'))
@@ -156,7 +158,7 @@ pub(crate) fn attach_comments(source: &Source<'_>, ast: &NodeEnum) -> AttachedCo
 
         let leads = !source_comment.comment.after_separator
             && (!source_comment.comment.line_comment
-                || line_prefix.trim().is_empty()
+                || line_code.is_empty()
                 || (ends_with_clause_header(line_prefix) && !names_a_column)
                 || (ends_with_structural_separator(line_prefix) && !ends_empty_brackets));
 
@@ -252,14 +254,20 @@ fn ends_with_clause_header(line_prefix: &str) -> bool {
         "EXCEPT",
     ];
 
-    let normalized = line_prefix.trim_end().to_ascii_uppercase();
+    let normalized = line_prefix
+        .trim_end_matches(Whitespace::CHARS)
+        .to_ascii_uppercase();
 
     HEADERS.iter().any(|header| {
         let Some(prefix) = normalized.strip_suffix(header) else {
             return false;
         };
 
-        prefix.is_empty() || prefix.chars().last().is_some_and(char::is_whitespace)
+        prefix.is_empty()
+            || prefix
+                .chars()
+                .last()
+                .is_some_and(|c| Whitespace::CHARS.contains(&c))
     })
 }
 
@@ -273,7 +281,10 @@ fn ends_with_clause_header(line_prefix: &str) -> bool {
 /// expression rather than to the next node.
 fn ends_with_structural_separator(line_prefix: &str) -> bool {
     matches!(
-        line_prefix.trim_end().chars().last(),
+        line_prefix
+            .trim_end_matches(Whitespace::CHARS)
+            .chars()
+            .last(),
         Some(',' | '(' | ']' | '}')
     )
 }
@@ -385,7 +396,10 @@ fn collect_comments(source: &Source<'_>) -> Vec<SourceComment> {
 
             let range = token.range()?;
             let (start, end) = (usize::from(range.start()), usize::from(range.end()));
-            let text = token.text(source.sql)?.trim_end().to_string();
+            let text = token
+                .text(source.sql)?
+                .trim_end_matches(Whitespace::CHARS)
+                .to_string();
 
             Some(SourceComment {
                 start,
