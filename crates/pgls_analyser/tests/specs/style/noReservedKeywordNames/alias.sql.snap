@@ -1,0 +1,24 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noReservedKeywordNames
+-- A name that ALIAS FOR declares.
+create function greet(text) returns text language plpgsql as $$
+declare
+  "user" alias for $1;
+begin
+  return 'hello ' || "user";
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noReservedKeywordNames ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The name of the alias user is a reserved keyword.
+  
+  i SQL reads the name as the keyword unless it is quoted. Choose another name.
