@@ -2992,8 +2992,8 @@
       "type": "object",
       "properties": {
         "report": {
-          "description": "Which functions to report: `\"certain\"`, those in which no `RETURN` of the body can be reached (the default), or `\"possible\"`, also those in which some path reaches the end.",
-          "default": "certain",
+          "description": "Which functions to report: `\"certain\"`, those in which no `RETURN` of the body can be reached, or `\"possible\"`, also those in which some path reaches the end (the default).",
+          "default": "possible",
           "allOf": [
             {
               "$ref": "#/definitions/RequireReturnReport"

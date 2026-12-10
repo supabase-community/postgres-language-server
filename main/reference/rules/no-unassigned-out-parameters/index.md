@@ -1,6 +1,6 @@
 # noUnassignedOutParameters
 
-**Group** [`correctness`](<https://pg-language-server.com/main/reference/rules/#correctness>) · **Since** `Unreleased`  
+**Group** [`correctness`](<https://pg-language-server.com/main/reference/rules/#correctness>) · **Recommended** · **Since** `Unreleased`  
 **Diagnostic** `lint/noUnassignedOutParameters`
 
 **Sources**: inspired by [`plpgsql_check/unmodified-out`](<https://github.com/okbob/plpgsql_check>)
