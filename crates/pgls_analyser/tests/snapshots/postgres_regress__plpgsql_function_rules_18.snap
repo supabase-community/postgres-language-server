@@ -65,10 +65,15 @@ plpgsql.sql:164 noQueryInExpression: count(*) = 0 from Room where roomno = new.r
 plpgsql.sql:252 noUnreadVariables: sysrec
 plpgsql.sql:280 noUnreadVariables: dummy
 plpgsql.sql:279 noUnusedVariables: hname
+plpgsql.sql:278 requireReturn: declare
 plpgsql.sql:351 noQueryInExpression: count(*) > 0 from Hub where name = old.hubname
 plpgsql.sql:340 noUnusedVariables: xname
 plpgsql.sql:652 noUnreadVariables: dummy
+plpgsql.sql:651 requireReturn: declare
+plpgsql.sql:757 requireReturn: declare
 plpgsql.sql:804 noUnreadVariables: dummy
+plpgsql.sql:803 requireReturn: declare
+plpgsql.sql:945 requireReturn: declare
 plpgsql.sql:1011 noReservedKeywordNames: <<outer>>
 plpgsql.sql:1027 noShadowedVariables: rec
 plpgsql.sql:1074 noQueryInExpression: retval := comment from Hub H, HSlot HS
@@ -121,6 +126,7 @@ plpgsql.sql:2209 noConstantExecute: 'select 1,2'
 plpgsql.sql:2202 noUnsafeDynamicSql: $1
 plpgsql.sql:2205 noUnsafeDynamicSql: $1
 plpgsql.sql:2207 noUnsafeDynamicSql: $1
+plpgsql.sql:2263 requireReturn: begin
 plpgsql.sql:2337 noConstantExecute: 'insert into foo values(5,6) returning *'
 plpgsql.sql:2347 noConstantExecute: 'insert into foo values(7,8),(9,10) returning *'
 plpgsql.sql:2389 noConstantExecute: 'select * from foo where f1 = 3'
@@ -248,4 +254,6 @@ triggers.sql:1226 requireReturn: begin
   an empty trigger function that the test attaches to partitioned tables to check how triggers are created and dropped, and never fires
 triggers.sql:2558 requireReturn: begin
   an empty trigger function that the test leaves attached to an empty table for other tests, and never fires
+updatable_views.sql:421 requireReturn: BEGIN
+updatable_views.sql:1424 requireReturn: BEGIN
 updatable_views.sql:1514 noUnusedParameters: anyelement

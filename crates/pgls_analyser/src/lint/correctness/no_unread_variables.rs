@@ -50,7 +50,7 @@ declare_lint_rule! {
         version: "next",
         name: "noUnreadVariables",
         severity: Severity::Warning,
-        recommended: false,
+        recommended: true,
         sources: &[RuleSource::PlpgsqlCheck("never-read-variable")],
     }
 }

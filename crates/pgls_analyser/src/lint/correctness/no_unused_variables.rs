@@ -47,7 +47,7 @@ declare_lint_rule! {
         version: "next",
         name: "noUnusedVariables",
         severity: Severity::Warning,
-        recommended: false,
+        recommended: true,
         sources: &[RuleSource::PlpgsqlCheck("unused-variable")],
     }
 }

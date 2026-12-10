@@ -43,7 +43,7 @@ declare_lint_rule! {
         version: "next",
         name: "noUnusedParameters",
         severity: Severity::Warning,
-        recommended: false,
+        recommended: true,
         sources: &[RuleSource::PlpgsqlCheck("unused-parameter")],
     }
 }

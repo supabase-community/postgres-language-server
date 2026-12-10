@@ -2196,7 +2196,7 @@ export interface PreferBigIntOptions {
 }
 export interface RequireReturnOptions {
   /**
-   * Which functions to report: `"certain"`, those in which no `RETURN` of the body can be reached (the default), or `"possible"`, also those in which some path reaches the end.
+   * Which functions to report: `"certain"`, those in which no `RETURN` of the body can be reached, or `"possible"`, also those in which some path reaches the end (the default).
    */
   report?: RequireReturnReport;
 }
