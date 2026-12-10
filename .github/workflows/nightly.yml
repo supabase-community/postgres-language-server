@@ -191,20 +191,22 @@ jobs:
   seeded-simulation:
     name: Seeded Simulation
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Free Disk Space
-        uses: ./.github/actions/free-disk-space
       - name: Install toolchain
         uses: moonrepo/setup-rust@v1
         with:
-          cache-base: main
+          cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-seeded-simulation
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
