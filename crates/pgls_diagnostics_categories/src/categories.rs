@@ -219,6 +219,7 @@ define_categories! {
     "check",
     "dblint",
     "format",
+    "migrate",
     "configuration",
     "database/connection",
     "internalError/io",
@@ -227,11 +228,6 @@ define_categories! {
     "flags/invalid",
     "project",
     "typecheck",
-    // Deprecated: the plpgsql_check integration is removed, and nothing reports this category.
-    // It stays for one release so that `-- pgls-ignore plpgsql_check` remains a valid
-    // suppression, see `RuleSpecifier::is_plpgsql_check`. Remove it with the `plpgsqlCheck`
-    // configuration.
-    "plpgsql_check",
     "internalError/panic",
     "syntax",
     "migrations/psqlSyntax",

@@ -54,9 +54,6 @@ pub struct DebounceDurations {
     /// If another change arrives within the window the previous task is cancelled
     /// and the timer resets, so only one analysis run fires per burst.
     pub diagnostics: Duration,
-    /// Debounce delay for the checks against the database after `textDocument/didSave`, so that
-    /// a burst of saves, e.g. by an editor that saves automatically, runs them once.
-    pub database_checks: Duration,
     /// How long the server waits after a configuration file changed before it reloads the
     /// configuration, so that a burst of changes causes one reload.
     pub configuration_reload: Duration,
@@ -66,7 +63,6 @@ impl Default for DebounceDurations {
     fn default() -> Self {
         Self {
             diagnostics: Duration::from_millis(300),
-            database_checks: Duration::from_millis(500),
             configuration_reload: Duration::from_millis(200),
         }
     }
@@ -94,9 +90,6 @@ pub(crate) struct Session {
     /// A flag to notify a message to the user when the configuration is broken, and the LSP attempts
     /// to update the diagnostics
     notified_broken_configuration: AtomicBool,
-
-    /// A flag to notify a message to the user when they are using the deprecated config filename
-    notified_deprecated_config: AtomicBool,
 
     /// Whether the user was told about deprecated settings in the configuration.
     notified_deprecated_settings: AtomicBool,
@@ -262,7 +255,6 @@ impl Session {
             cancellation,
             config_path: None,
             notified_broken_configuration: AtomicBool::new(false),
-            notified_deprecated_config: AtomicBool::new(false),
             notified_deprecated_settings: AtomicBool::new(false),
             environment,
             client_overrides: RwLock::default(),
@@ -1000,21 +992,6 @@ impl Session {
                         ),
                     )
                     .await;
-            }
-            ConfigurationNotice::DeprecatedFileName(_) => {
-                if !self
-                    .notified_deprecated_config
-                    .swap(true, Ordering::Relaxed)
-                {
-                    self.client
-                        .show_message(
-                            MessageType::WARNING,
-                            "You are using the deprecated config filename 'postgrestools.jsonc'. \
-                             Please rename it to 'postgres-language-server.jsonc'. \
-                             Support for the old filename will be removed in a future version.",
-                        )
-                        .await;
-                }
             }
             ConfigurationNotice::DeprecatedSettings(deprecations) => {
                 if !self

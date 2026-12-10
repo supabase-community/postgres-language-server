@@ -18,10 +18,7 @@ use pgls_templating::Template;
 use pgls_test_utils::scaling::{CpuTime, LinearTime};
 use pgls_workspace::{
     Workspace,
-    features::{
-        diagnostics::{DatabaseChecks, PullFileDiagnosticsParams},
-        semantic_tokens::PullSemanticTokensParams,
-    },
+    features::{diagnostics::PullFileDiagnosticsParams, semantic_tokens::PullSemanticTokensParams},
     testing::TemplateFormat,
     workspace::{
         ChangeFileParams, OpenFileParams, ProjectKey, RegisterProjectFolderParams,
@@ -171,7 +168,6 @@ impl EditedFile {
                 max_diagnostics: u32::MAX,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Reuse,
             })
             .unwrap();
     }

@@ -23,10 +23,7 @@ use pgls_configuration::{
 use pgls_fs::PgLSPath;
 use pgls_workspace::{
     Workspace,
-    features::{
-        diagnostics::{DatabaseChecks, PullFileDiagnosticsParams},
-        format::PullFileFormattingParams,
-    },
+    features::{diagnostics::PullFileDiagnosticsParams, format::PullFileFormattingParams},
     workspace::{
         ChangeFileParams, OpenFileParams, RegisterProjectFolderParams, UpdateSettingsParams,
         server::WorkspaceServer,
@@ -96,7 +93,6 @@ fn costs(statements: usize) -> [(usize, usize); 4] {
                 max_diagnostics: u32::MAX,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Run,
             })
             .unwrap();
     };
