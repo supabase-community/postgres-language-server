@@ -47,8 +47,8 @@ impl CollectReferences {
 pub struct AnalysedFileContext<'a> {
     pub stmts: &'a [&'a pgls_query::NodeEnum],
     pos: usize,
-    /// The `CREATE FUNCTION` and `ALTER FUNCTION` statements, as the name of the function
-    /// without its schema and the position of the statement, sorted, see
+    /// The `CREATE FUNCTION` and `ALTER FUNCTION` statements that the file runs, as the name of
+    /// the function without its schema and the position of the statement, sorted, see
     /// [`Self::later_function_stmts`].
     function_stmts: Vec<(&'a str, usize)>,
     stmt_count: usize,
@@ -106,6 +106,14 @@ impl<'a> AnalysedFileContext<'a> {
         }
     }
 
+    /// Leaves the statements of function bodies, by position, out of
+    /// [`Self::later_function_stmts`]: they run when the function is called, not with the file.
+    pub fn without_body_stmts(mut self, in_body: impl Fn(usize) -> bool) -> Self {
+        self.function_stmts
+            .retain(|&(_, position)| !in_body(position));
+        self
+    }
+
     /// Sets what the resolution of each statement collects.
     pub fn with_resolve_options(mut self, resolve_options: ResolveOptions) -> Self {
         self.resolve_options = resolve_options;
@@ -152,8 +160,8 @@ impl<'a> AnalysedFileContext<'a> {
         self.stmts.get(self.pos + 1..).unwrap_or_default()
     }
 
-    /// The `CREATE FUNCTION` and `ALTER FUNCTION` statements after the current one of the
-    /// functions named `name` in any schema, in order.
+    /// The `CREATE FUNCTION` and `ALTER FUNCTION` statements that the file runs after the current
+    /// one, of the functions named `name` in any schema, in order.
     ///
     /// Cost: a binary search over the function statements of the file.
     pub fn later_function_stmts<'s>(

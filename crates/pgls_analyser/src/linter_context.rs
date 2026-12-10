@@ -204,7 +204,8 @@ where
                         actions.push(alter.actions.as_slice());
                     }
                 }
-                NodeEnum::CreateFunctionStmt(replacing) => {
+                // Without `OR REPLACE`, Postgres rejects the statement and the function stays.
+                NodeEnum::CreateFunctionStmt(replacing) if replacing.replace => {
                     let inputs = Some(replacing.input_types());
                     if catalog.is_function_of(create, &replacing.funcname, inputs, search_path) {
                         return None;

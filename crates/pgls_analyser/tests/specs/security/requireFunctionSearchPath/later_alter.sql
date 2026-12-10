@@ -3,6 +3,8 @@
 -- expect_lint/requireFunctionSearchPath
 -- expect_lint/requireFunctionSearchPath
 -- expect_lint/requireFunctionSearchPath
+-- expect_lint/requireFunctionSearchPath
+-- expect_lint/requireFunctionSearchPath
 -- Set by a later ALTER FUNCTION, which may spell the argument types differently or leave them out.
 create function app.a(x int) returns int language sql as 'select x';
 alter function app.a(integer) set search_path = pg_catalog, pg_temp;
@@ -36,3 +38,15 @@ create or replace function app.h() returns int language sql set search_path = pg
 -- Set by a later ALTER FUNCTION without pg_temp, reported at the CREATE.
 create function app.i() returns int language sql as 'select 1';
 alter function app.i() set search_path = '';
+
+-- A later CREATE without OR REPLACE fails, so it replaces nothing.
+create function app.j() returns int language sql as 'select 1';
+create function app.j() returns int language sql set search_path = pg_catalog, pg_temp as 'select 1';
+
+-- A CREATE OR REPLACE in a function body runs when the function is called, not with the file.
+create function app.k() returns int language sql as 'select 1';
+create function app.replace_k() returns void language plpgsql set search_path = pg_catalog, pg_temp as $$
+begin
+  create or replace function app.k() returns int language sql set search_path = pg_catalog, pg_temp as 'select 1';
+end
+$$;
