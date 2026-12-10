@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use pgls_configuration::{ConfigurationPathHint, PartialConfiguration};
-use pgls_fs::{ConfigName, FileSystem};
+use pgls_fs::FileSystem;
 use tracing::info;
 
 use crate::{
@@ -63,8 +63,6 @@ pub struct AppliedConfiguration {
 /// their interface does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigurationNotice {
-    /// The configuration file has a deprecated name.
-    DeprecatedFileName(PathBuf),
     /// The user configuration applies to the folder, which has no configuration file.
     UserConfiguration {
         file_path: PathBuf,
@@ -154,12 +152,6 @@ pub fn configure_project(
 /// What the user should know about a configuration file.
 fn file_notices(loaded: &LoadedConfiguration) -> Vec<ConfigurationNotice> {
     let mut notices = Vec::new();
-    if let Some(file_path) = &loaded.file_path
-        && let Some(file_name) = file_path.file_name().and_then(|name| name.to_str())
-        && ConfigName::is_deprecated(file_name)
-    {
-        notices.push(ConfigurationNotice::DeprecatedFileName(file_path.clone()));
-    }
     if loaded.is_user_configuration
         && let (Some(file_path), Some(directory)) = (&loaded.file_path, &loaded.directory_path)
     {

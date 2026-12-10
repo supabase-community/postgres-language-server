@@ -1,6 +1,6 @@
 use std::{panic::RefUnwindSafe, path::Path, sync::Arc, time::Duration};
 #[cfg(feature = "db")]
-use std::{path::PathBuf, sync::atomic::Ordering, time::Instant};
+use std::{path::PathBuf, time::Instant};
 
 #[cfg(feature = "db")]
 use crate::diagnostics::DatabaseConnectionError;
@@ -10,12 +10,8 @@ use crate::features::code_actions::execute_statement::{
     running::{RUNNING_STATEMENTS_MAX, RunningStatements},
 };
 #[cfg(feature = "db")]
-use crate::features::diagnostics::DatabaseChecks;
-#[cfg(feature = "db")]
 use analyser::AnalyserVisitorBuilder;
 use analysis::AnalysisRequest;
-#[cfg(feature = "db")]
-use analysis::DocumentAnalysis;
 #[cfg(feature = "db")]
 use catalogs::{CatalogError, CatalogStatus, LoadId};
 #[cfg(feature = "db")]
@@ -23,18 +19,12 @@ use database::Database;
 use document::Document;
 use document_cache::{CacheBudget, CacheKey, ResolvedStatement};
 pub use document_cache::{DOCUMENT_CACHE_ENTRIES_MAX, DocumentCacheStats};
-#[cfg(feature = "db")]
-use document_cache::{DatabaseDiagnostics, DatabaseResults, StatementDatabaseResult};
-#[cfg(feature = "db")]
-use futures::{StreamExt, TryStreamExt, stream};
 use parking_lot::Mutex;
 #[cfg(feature = "db")]
 use parking_lot::{Condvar, MutexGuard};
 #[cfg(feature = "db")]
 use pgls_analyse::AnalysisFilter;
 use pgls_catalog::CatalogBase;
-#[cfg(feature = "db")]
-use pgls_lexer::convert_to_positional_params_with_metadata;
 #[cfg(feature = "db")]
 use sqlx::PgPool;
 
@@ -45,11 +35,7 @@ use pgls_diagnostics::{
     Diagnostic, DiagnosticExt, Error, Severity, serde::Diagnostic as SDiagnostic,
 };
 use pgls_fs::{ConfigName, PgLSPath};
-#[cfg(not(feature = "db"))]
-use pgls_suppressions::PendingDiagnostic;
 use pgls_text_size::{TextRange, TextSize};
-#[cfg(feature = "db")]
-use pgls_typecheck::TypecheckParams;
 use pgls_workspace_macros::ignored_path;
 use tracing::{debug, info};
 
@@ -76,7 +62,7 @@ use crate::{
 };
 
 use super::{
-    ChangeFileResult, FindProjectParams, GetFileContentParams, InvalidateSchemaCacheParams,
+    ChangeFileResult, FindProjectParams, GetFileContentParams, InvalidateSnapshotParams,
     IsPathIgnoredParams, OpenFileParams, OpenFileResult, ProjectKey, RegisterProjectFolderParams,
     ServerInfo, UnregisterProjectFolderParams, UpdateNestedSettingsParams,
     UpdateNestedSettingsResult, UpdateSettingsParams, Workspace,
@@ -290,7 +276,7 @@ impl WorkspaceServer {
     }
 
     /// The open document at `path`. The lock is only held to look it up.
-    #[cfg(any(test, all(feature = "db", feature = "testing")))]
+    #[cfg(test)]
     fn document(&self, path: &PgLSPath) -> Result<Arc<Document>, WorkspaceError> {
         self.state
             .lock()
@@ -385,17 +371,15 @@ impl WorkspaceServer {
 
     /// Does the effects of a step while the state is still locked. A [`Effect::DropConnection`]
     /// closes the pools then, which doesn't wait for anything, so that no request takes the pools
-    /// of a connection the state dropped. A [`Effect::LoadCatalog`] or [`Effect::CheckDatabase`]
-    /// is returned, for the request that stepped it to do without the lock.
+    /// of a connection the state dropped. A [`Effect::LoadCatalog`] is returned, for the request
+    /// that stepped it to do without the lock.
     #[cfg(feature = "db")]
     fn run(&self, effects: Vec<Effect>) -> Option<Effect> {
         let mut request = None;
         for effect in effects {
             match effect {
                 Effect::DropConnection { key } => self.database.drop_connection(&key),
-                Effect::LoadCatalog { .. } | Effect::CheckDatabase { .. } => {
-                    request = Some(effect);
-                }
+                Effect::LoadCatalog { .. } => request = Some(effect),
             }
         }
         request
@@ -689,8 +673,7 @@ impl WorkspaceServer {
     /// Load schema from JSON string.
     /// This allows setting a database snapshot without a database connection.
     pub fn set_schema_json(&self, json: &str) -> Result<(), WorkspaceError> {
-        let schema: Snapshot = serde_json::from_str(json)
-            .map_err(|e| WorkspaceError::runtime(&format!("Invalid schema JSON: {e}")))?;
+        let schema = Snapshot::from_json(json).map_err(|e| WorkspaceError::runtime(&e))?;
         let now = self.now();
         self.step(
             &mut self.state.lock(),
@@ -772,220 +755,6 @@ impl WorkspaceServer {
                 code_actions::expand_star::expand_star_action(reference, content, stmt_start)
             })
             .collect()
-    }
-
-    /// Diagnostics from the database: EXPLAIN for top-level statements whose references are all
-    /// unchanged database objects. With [`DatabaseChecks::Run`] it steps
-    /// [`Event::Check`], does the core's [`Effect::CheckDatabase`] (see [`Self::check_database`])
-    /// and steps its results back, which the core keeps in the document unless it changed
-    /// meanwhile. With [`DatabaseChecks::Reuse`] it returns what the last run found for the
-    /// statements that are unchanged since.
-    ///
-    /// `None` if the document changed or the request's `should_stop` stopped it.
-    #[cfg(feature = "db")]
-    fn database_diagnostics(
-        &self,
-        settings: &Settings,
-        path: &PgLSPath,
-        doc: &Document,
-        analysis: &DocumentAnalysis,
-        checks: DatabaseChecks,
-        request: &AnalysisRequest,
-    ) -> Result<Option<DatabaseDiagnostics>, WorkspaceError> {
-        // The statements that a run checks: the top-level ones outside the migration sections
-        // that aren't linted. A reuse reads the results of the same ones, so that the occurrences
-        // of a statement match and the current sections apply.
-        let checked_statements = || {
-            doc.top_level_statements()
-                .filter(|(_, range)| !analysis.is_skipped(range.start()))
-        };
-        if checks == DatabaseChecks::Reuse {
-            return Ok(Some(doc.database_results().reuse(checked_statements())));
-        }
-
-        let check = Event::Check {
-            path: path.clone(),
-            generation: doc.generation(),
-        };
-        let Some(Effect::CheckDatabase { path, generation }) =
-            self.step(&mut self.state.lock(), request.now, check)
-        else {
-            return Ok(None);
-        };
-        let Some(results) = self.check_database(settings, &path, doc, analysis, request)? else {
-            return Ok(None);
-        };
-        // The diagnostics of this pull are the results it keeps, at the statements' places.
-        let diagnostics = results.reuse(checked_statements());
-        let checked = Event::DatabaseChecked {
-            path,
-            generation,
-            results,
-        };
-        self.step(&mut self.state.lock(), request.now, checked);
-        Ok(Some(diagnostics))
-    }
-
-    /// Does an [`Effect::CheckDatabase`] of `doc` at `path`: checks its statements. No results if
-    /// the checks are disabled or the database is unavailable.
-    ///
-    /// `None` if the request's `should_stop` stopped it: no new check starts then, and the ones
-    /// that run finish, since a query can't be stopped half way through.
-    #[cfg(feature = "db")]
-    fn check_database(
-        &self,
-        settings: &Settings,
-        path: &PgLSPath,
-        doc: &Document,
-        analysis: &DocumentAnalysis,
-        request: &AnalysisRequest,
-    ) -> Result<Option<DatabaseResults>, WorkspaceError> {
-        let AnalysisRequest {
-            should_stop, now, ..
-        } = *request;
-        if !settings.typecheck.enabled {
-            return Ok(Some(DatabaseResults::default()));
-        }
-
-        match self.catalog(&settings.db, now) {
-            Some(Ok(_)) => {}
-            Some(Err(err)) if !matches!(err, WorkspaceError::DatabaseConnectionError(_)) => {
-                return Err(err);
-            }
-            unavailable => {
-                if let Some(Err(err)) = unavailable {
-                    debug!("Skipping database-backed diagnostics: {err}");
-                }
-                return Ok(Some(DatabaseResults::default()));
-            }
-        }
-        #[cfg(feature = "testing")]
-        if let Some(simulated) = &self.database.simulated {
-            let statements = doc
-                .statements()
-                .filter(|stmt| !stmt.id().is_child() && !analysis.is_skipped(stmt.range().start()))
-                .map(|stmt| (stmt.id().clone(), stmt.range()))
-                .collect();
-            let checked = self.with_connection(&settings.db, now, || {
-                Some(simulated.check(&settings.db, statements))
-            });
-            return match checked {
-                Some(Ok(checked)) => Ok(Some(DatabaseResults::new(checked))),
-                None | Some(Err(WorkspaceError::DatabaseConnectionError(_))) => {
-                    Ok(Some(DatabaseResults::default()))
-                }
-                Some(Err(err)) => Err(err),
-            };
-        }
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let db_diagnostics = self.with_pools(&settings.db, now, |pools| {
-            // Only top-level statements are checked: the static typecheck rules cover the
-            // statements of SQL function bodies, whose parameters they resolve.
-            let input = doc
-                .statements()
-                .filter(|stmt| !stmt.id().is_child() && !analysis.is_skipped(stmt.range().start()))
-                .map(|stmt| {
-                    let range = stmt.range();
-                    let ast = doc.parse(&stmt).as_ref().as_ref().ok().cloned();
-                    let cst = doc.tree(&stmt);
-                    let statement = analysis.statement(range).cloned();
-                    (stmt.id().clone(), range, ast, cst, statement)
-                })
-                .collect::<Vec<_>>();
-            // The typecheck prepares statements, which the statement pool's connections don't
-            // cache, see `TypecheckParams::conn`.
-            let statement_pool = pools.statement_pool.clone();
-            let path = path.clone();
-            let stopped = Arc::clone(&stop);
-
-            self.database
-                .runtime
-                .run_until(
-                    async move {
-                        stream::iter(input)
-                            .take_while(move |_| {
-                                std::future::ready(!stopped.load(Ordering::Relaxed))
-                            })
-                            .map(|(id, range, ast, cst, statement)| {
-                                let statement_pool = statement_pool.clone();
-                                let path = path.clone();
-
-                                async move {
-                                    let mut result = StatementDatabaseResult::default();
-                                    // The spans are relative to the statement, see `DatabaseResults`.
-                                    let relative = |span: TextRange| {
-                                        span.checked_sub(range.start())
-                                            .unwrap_or(TextRange::up_to(range.len()))
-                                    };
-                                    let path = path.as_path().display().to_string();
-                                    let Some(ast) = ast else {
-                                        return Ok((id, range, result));
-                                    };
-
-                                    let statement =
-                                        statement.filter(|statement| statement.database_only);
-                                    if let Some(statement) = statement {
-                                        let conversion = convert_to_positional_params_with_metadata(
-                                            id.content(),
-                                        );
-
-                                        if !conversion.has_identifier_parameters {
-                                            let typecheck =
-                                                pgls_typecheck::check_sql(TypecheckParams {
-                                                    conn: &statement_pool,
-                                                    sql: conversion.sql.as_str(),
-                                                    ast: &ast,
-                                                    tree: &cst,
-                                                    search_path: &statement.search_path,
-                                                    duplicate_assignments_reported: statement
-                                                        .reported_database_error,
-                                                })
-                                                .await?;
-
-                                            if let Some(diagnostic) = typecheck {
-                                                let span = database_span(
-                                                    diagnostic.location().span,
-                                                    id.content(),
-                                                    range,
-                                                );
-                                                result.diagnostics.push(SDiagnostic::new(
-                                                    diagnostic
-                                                        .with_file_path(path.clone())
-                                                        .with_file_span(relative(span)),
-                                                ));
-                                            }
-                                        }
-                                    }
-
-                                    Ok::<_, sqlx::Error>((id, range, result))
-                                }
-                            })
-                            // In document order, for `DatabaseResults`.
-                            .buffered(10)
-                            .try_collect::<Vec<_>>()
-                            .await
-                    },
-                    &stop,
-                    should_stop,
-                )?
-                .map_err(WorkspaceError::from)
-        });
-        if stop.load(Ordering::Relaxed) {
-            return Ok(None);
-        }
-
-        match db_diagnostics {
-            None => Ok(Some(DatabaseResults::default())),
-            Some(Ok(checked)) => Ok(Some(DatabaseResults::new(checked))),
-            Some(Err(err @ WorkspaceError::DatabaseConnectionError(_))) => {
-                // Database-backed diagnostics are best-effort. If the connection is
-                // unreachable, keep publishing parser/static diagnostics instead of
-                // failing the whole edit-triggered diagnostics request.
-                debug!("Skipping database-backed diagnostics: {err}");
-                Ok(Some(DatabaseResults::default()))
-            }
-            Some(Err(err)) => Err(err),
-        }
     }
 
     /// Check whether a file is a configuration file
@@ -1213,7 +982,7 @@ impl Workspace for WorkspaceServer {
         let invalidate_disabled_reason: Option<String> =
             Some("Database support not enabled.".into());
 
-        actions.push(code_actions::schema_cache::invalidate_schema_cache_action(
+        actions.push(code_actions::snapshot::invalidate_snapshot_action(
             invalidate_disabled_reason,
         ));
 
@@ -1414,10 +1183,7 @@ impl Workspace for WorkspaceServer {
         Ok(())
     }
 
-    fn invalidate_schema_cache(
-        &self,
-        params: InvalidateSchemaCacheParams,
-    ) -> Result<(), WorkspaceError> {
+    fn invalidate_snapshot(&self, params: InvalidateSnapshotParams) -> Result<(), WorkspaceError> {
         let now = self.now();
         self.step(
             &mut self.state.lock(),
@@ -1505,33 +1271,6 @@ impl Workspace for WorkspaceServer {
             })
             .collect();
 
-        /*
-         * Checks against the database: statements that reference only objects that exist
-         * unchanged in the database are typechecked with EXPLAIN.
-         */
-        #[cfg(feature = "db")]
-        let pending_diagnostics = {
-            let Some(database) = self.database_diagnostics(
-                &settings,
-                &params.path,
-                doc,
-                &analysis,
-                params.database_checks,
-                &request,
-            )?
-            else {
-                // The document changed or the request was cancelled.
-                return Ok(PullDiagnosticsResult::stopped());
-            };
-            // A statement that the checks haven't checked since an edit may still need its
-            // suppressions of them.
-            let pending = database.pending();
-            diagnostics.extend(database.diagnostics);
-            pending
-        };
-        #[cfg(not(feature = "db"))]
-        let pending_diagnostics: Vec<PendingDiagnostic> = Vec::new();
-
         // Ignore a syntax error if we already have more specialized diagnostics for the same
         // statement. The spans are sorted
         // by their start, so that each syntax error only looks at the diagnostics that start in
@@ -1570,7 +1309,7 @@ impl Workspace for WorkspaceServer {
             suppressions.get_disabled_diagnostic_suppressions_as_errors(analysis.disabled_rules());
 
         let mut unused_suppression_errors =
-            suppressions.get_unused_suppressions_as_errors(&diagnostics, &pending_diagnostics);
+            suppressions.get_unused_suppressions_as_errors(&diagnostics);
         unused_suppression_errors.retain(|error| !analysis.is_skipped(error.span.start()));
 
         let suppression_errors: Vec<Error> = suppressions
@@ -2253,21 +1992,6 @@ impl Workspace for WorkspaceServer {
         self.charge_document_caches(&params.path, doc);
         Ok(PullSemanticTokensResult { tokens })
     }
-}
-
-/// Moves the span of a diagnostic from the database, which is relative to the text of the
-/// statement at `range`, into the file. The span is computed from positions that the database
-/// reports, so it may not fit the statement as we have it, e.g. after the file changed. A span
-/// that isn't inside the statement or not on char boundaries of its text becomes the statement.
-#[cfg(feature = "db")]
-fn database_span(span: Option<TextRange>, statement: &str, range: TextRange) -> TextRange {
-    span.filter(|span| {
-        span.end() <= range.len()
-            && statement
-                .get(std::ops::Range::<usize>::from(*span))
-                .is_some()
-    })
-    .map_or(range, |span| span + range.start())
 }
 
 // Two attributes, because clippy only exempts tests from the panic lints under a plain `cfg(test)`.

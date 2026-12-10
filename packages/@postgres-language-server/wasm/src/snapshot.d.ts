@@ -2,7 +2,7 @@
 /**
  * The objects of the connected database, loaded from the database or from JSON.
  */
-export interface SchemaCache {
+export interface Snapshot {
   casts?: PostgresCast[];
   columns?: Column[];
   extensions?: Extension[];
@@ -17,7 +17,7 @@ export interface SchemaCache {
   triggers?: Trigger[];
   types?: PostgresType[];
   /**
-   * Whether typing metadata was collected (false for legacy JSON snapshots).
+   * Whether typing metadata was collected. A snapshot of a database has it. Schema JSON without it, exported by a version before 0.27, doesn't load.
    */
   typing_metadata?: boolean;
   version?: Version;

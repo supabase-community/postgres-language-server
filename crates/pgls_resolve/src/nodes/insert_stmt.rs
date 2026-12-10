@@ -39,7 +39,6 @@ pub(super) fn resolve_insert_stmt(r: &mut Resolver, n: &InsertStmt) -> Option<Qu
 
 fn resolve_insert(r: &mut Resolver, n: &InsertStmt) -> Option<QueryOutput> {
     let Some(relation) = &n.relation else {
-        r.depends_on_file();
         return None;
     };
     let target = resolve_target_relation(r, relation);
@@ -134,7 +133,6 @@ pub(super) fn insert_target_columns<'a>(
     let mut targets = Vec::new();
     for column in columns {
         let Some(NodeEnum::ResTarget(column)) = &column.node else {
-            r.depends_on_file();
             continue;
         };
         check_target_column(r, target, &column.name, column.location);

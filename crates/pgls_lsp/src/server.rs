@@ -242,15 +242,6 @@ impl LanguageServer for LSPServer {
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
-    async fn did_save(&self, params: DidSaveTextDocumentParams) {
-        let _handled = self.session.activity.notification();
-        let event = Event::DidSave {
-            uri: params.text_document.uri,
-        };
-        self.session.send(event.into()).await;
-    }
-
-    #[tracing::instrument(level = "trace", skip_all)]
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         let _handled = self.session.activity.notification();
         let event = Event::DidClose {

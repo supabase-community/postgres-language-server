@@ -40,10 +40,6 @@ export interface PartialConfiguration {
    */
   pglinter?: PartialPglinterConfiguration;
   /**
-   * Deprecated and ignored: PL/pgSQL bodies are checked by the linter's rules, see docs/features/plpgsql.md.
-   */
-  plpgsqlCheck?: PartialPlPgSqlCheckConfiguration;
-  /**
    * The configuration for semantic highlighting in editors
    */
   semanticTokens?: PartialSemanticTokensConfiguration;
@@ -256,10 +252,6 @@ export interface PartialMigrationsConfiguration {
    */
   migrationsDir?: string;
   /**
-   * Deprecated: use `tool`, which wins if both are set.
-   */
-  sectionMarkers?: MigrationTool;
-  /**
    * The migration tool that runs the migration files: "supabase", "dbmate", "goose" or "none". The marker comments of the tool split a migration file into up and down sections, which are analysed as migrations of their own: `-- migrate:up` and `-- migrate:down` of dbmate, `-- +goose Up` and `-- +goose Down` of goose. The Supabase CLI runs every file as one migration. Default: "none", every file is one migration.
    */
   tool?: MigrationTool;
@@ -273,59 +265,6 @@ export interface PartialPglinterConfiguration {
    * List of rules
    */
   rules?: PglinterRules;
-}
-/**
- * Deprecated and ignored: PL/pgSQL bodies are checked by the linter's rules, see docs/features/plpgsql.md.
- */
-export interface PartialPlPgSqlCheckConfiguration {
-  /**
-   * Deprecated and ignored. Turned all of plpgsql_check's warnings on.
-   */
-  allWarnings?: boolean;
-  /**
-   * Deprecated and ignored. Showed plpgsql_check's compatibility warnings.
-   */
-  compatibilityWarnings?: boolean;
-  /**
-   * Deprecated and ignored. Traced constant values in plpgsql_check.
-   */
-  constantTracing?: boolean;
-  /**
-   * Deprecated and ignored. Turned the plpgsql_check integration on or off.
-   */
-  enabled?: boolean;
-  /**
-   * Deprecated and ignored. Showed plpgsql_check's extra warnings.
-   */
-  extraWarnings?: boolean;
-  /**
-   * Deprecated and ignored. Stopped plpgsql_check at the first error.
-   */
-  fatalErrors?: boolean;
-  /**
-   * Deprecated and ignored. Warned about plpgsql_check's in-comment options.
-   */
-  incommentOptionsUsageWarning?: boolean;
-  /**
-   * Deprecated and ignored. Showed plpgsql_check's other warnings.
-   */
-  otherWarnings?: boolean;
-  /**
-   * Deprecated and ignored. Showed plpgsql_check's performance warnings.
-   */
-  performanceWarnings?: boolean;
-  /**
-   * Deprecated and ignored. Showed plpgsql_check's security warnings.
-   */
-  securityWarnings?: boolean;
-  /**
-   * Deprecated and ignored. Read plpgsql_check's in-comment options.
-   */
-  useIncommentOptions?: boolean;
-  /**
-   * Deprecated and ignored. Turned all of plpgsql_check's warnings off.
-   */
-  withoutWarnings?: boolean;
 }
 /**
  * The configuration for semantic highlighting.
@@ -1034,10 +973,6 @@ export interface LinterRules {
    */
   runningStatementWhileHoldingAccessExclusive?: RuleConfiguration_for_Null;
   /**
-   * Deprecated: configure rules directly in `linter.rules`, and groups in `linter.groups`.
-   */
-  safety?: Safety;
-  /**
    * Detects problematic transaction nesting that could lead to unexpected behavior.
    */
   transactionNesting?: RuleConfiguration_for_Null;
@@ -1112,65 +1047,6 @@ export type RuleConfiguration_for_PreferBigIntOptions =
 export type RuleConfiguration_for_RequireReturnOptions =
   | RulePlainConfiguration
   | RuleWithOptions_for_RequireReturnOptions;
-/**
- * The former `linter.rules.safety` group, which contained all rules at the time.
- */
-export interface Safety {
-  addSerialColumn?: RuleConfiguration_for_Null;
-  addingFieldWithDefault?: RuleConfiguration_for_Null;
-  addingForeignKeyConstraint?: RuleConfiguration_for_Null;
-  addingNotNullField?: RuleConfiguration_for_Null;
-  addingPrimaryKeyConstraint?: RuleConfiguration_for_Null;
-  addingRequiredField?: RuleConfiguration_for_Null;
-  all?: boolean;
-  avoidAddingExclusionConstraint?: RuleConfiguration_for_Null;
-  avoidAlterEnumAddValue?: RuleConfiguration_for_Null;
-  avoidAttachingPartition?: RuleConfiguration_for_Null;
-  avoidCreateTrigger?: RuleConfiguration_for_Null;
-  avoidEnableDisableTrigger?: RuleConfiguration_for_Null;
-  avoidWideLockWindow?: RuleConfiguration_for_Null;
-  banCharField?: RuleConfiguration_for_Null;
-  banConcurrentIndexCreationInTransaction?: RuleConfiguration_for_Null;
-  banDeleteWithoutWhere?: RuleConfiguration_for_Null;
-  banDropColumn?: RuleConfiguration_for_Null;
-  banDropDatabase?: RuleConfiguration_for_Null;
-  banDropNotNull?: RuleConfiguration_for_Null;
-  banDropSchema?: RuleConfiguration_for_Null;
-  banDropTable?: RuleConfiguration_for_Null;
-  banDropTrigger?: RuleConfiguration_for_Null;
-  banTruncate?: RuleConfiguration_for_Null;
-  banTruncateCascade?: RuleConfiguration_for_Null;
-  banUpdateWithoutWhere?: RuleConfiguration_for_Null;
-  banVacuumFull?: RuleConfiguration_for_Null;
-  changingColumnType?: RuleConfiguration_for_Null;
-  concurrentRefreshMatviewLock?: RuleConfiguration_for_Null;
-  constraintMissingNotValid?: RuleConfiguration_for_Null;
-  creatingEnum?: RuleConfiguration_for_Null;
-  disallowUniqueConstraint?: RuleConfiguration_for_Null;
-  lockTimeoutWarning?: RuleConfiguration_for_Null;
-  multipleAlterTable?: RuleConfiguration_for_Null;
-  preferBigInt?: RuleConfiguration_for_PreferBigIntOptions;
-  preferBigintOverInt?: RuleConfiguration_for_Null;
-  preferBigintOverSmallint?: RuleConfiguration_for_Null;
-  preferIdentity?: RuleConfiguration_for_Null;
-  preferJsonb?: RuleConfiguration_for_Null;
-  preferRobustStmts?: RuleConfiguration_for_Null;
-  preferTextField?: RuleConfiguration_for_Null;
-  preferTimestamptz?: RuleConfiguration_for_Null;
-  recommended?: boolean;
-  renamingColumn?: RuleConfiguration_for_Null;
-  renamingTable?: RuleConfiguration_for_Null;
-  requireConcurrentDetachPartition?: RuleConfiguration_for_Null;
-  requireConcurrentIndexCreation?: RuleConfiguration_for_Null;
-  requireConcurrentIndexDeletion?: RuleConfiguration_for_Null;
-  requireConcurrentRefreshMatview?: RuleConfiguration_for_Null;
-  requireConcurrentReindex?: RuleConfiguration_for_Null;
-  requireIdleInTransactionTimeout?: RuleConfiguration_for_Null;
-  requireSeparateConstraintValidation?: RuleConfiguration_for_Null;
-  requireStatementTimeout?: RuleConfiguration_for_Null;
-  runningStatementWhileHoldingAccessExclusive?: RuleConfiguration_for_Null;
-  transactionNesting?: RuleConfiguration_for_Null;
-}
 /**
  * A list of rules that belong to this group
  */

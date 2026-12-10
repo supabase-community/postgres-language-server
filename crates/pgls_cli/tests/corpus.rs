@@ -92,7 +92,7 @@ const FORMAT_ERROR_KINDS: [(&str, &str); 8] = [
     ),
     ("Failed to parse formatted output", "output doesn't parse"),
     ("Failed to render", "rendering failed"),
-    ("Formatter (beta)", "output changes the AST"),
+    ("would not parse to the same tree", "output changes the AST"),
     ("doesn't keep an empty string", "empty string lost"),
 ];
 

@@ -107,7 +107,7 @@ Takes the [configuration options](#configuration-options) and the [global option
 - **`--unsafe`** &mdash; 
   Also apply the unsafe fixes, which may change what a statement does. Implies `--fix`.
 - **`--only`**=_`<GROUP|RULE>`_ &mdash; 
-  Only run the given lint rule or group, e.g. `--only=requireConcurrentIndexCreation` or `--only=style`, also if the configuration disables it. Can be repeated. With `--fix`, only its fixes are applied.
+  Only run the given lint rule or group, e.g. `--only=requireConcurrentIndexCreation` or `--only=style`, or every lint rule with `--only=lint`, also if the configuration disables it. Can be repeated. With `--fix`, only its fixes are applied.
 - **`--skip`**=_`<GROUP|RULE>`_ &mdash; 
   Skip the given lint rule or group, e.g. `--skip=preferRobustStmts`. Can be repeated.
 - **`-h`**, **`--help`** &mdash; 

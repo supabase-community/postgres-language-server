@@ -136,7 +136,7 @@ impl DocumentState {
 /// `initializationOptions` of `initialize`, or as the `settings` of
 /// `workspace/didChangeConfiguration`, which replaces it:
 /// ```json
-/// {"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"migrations":{"sectionMarkers":"dbmate"}}}}
+/// {"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"migrations":{"tool":"dbmate"}}}}
 /// ```
 pub struct LspHandler {
     workspace: Workspace,
@@ -1154,7 +1154,7 @@ mod tests {
                 "method": "initialize",
                 "params": {
                     "capabilities": {},
-                    "initializationOptions": { "migrations": { "sectionMarkers": "dbmate" } }
+                    "initializationOptions": { "migrations": { "tool": "dbmate" } }
                 }
             })
             .to_string(),
@@ -1218,7 +1218,7 @@ mod tests {
 
         let msgs = change_configuration(
             &mut handler,
-            serde_json::json!({ "migrations": { "sectionMarkers": "dbmate" } }),
+            serde_json::json!({ "migrations": { "tool": "dbmate" } }),
         );
         assert_eq!(msgs.len(), 1, "{msgs:?}");
         assert_eq!(msgs[0]["method"], "textDocument/publishDiagnostics");
@@ -1232,7 +1232,7 @@ mod tests {
         // An invalid configuration is reported and keeps the previous one.
         let msgs = change_configuration(
             &mut handler,
-            serde_json::json!({ "migrations": { "sectionMarkers": "flyway" } }),
+            serde_json::json!({ "migrations": { "tool": "flyway" } }),
         );
         assert_eq!(msgs.len(), 1, "{msgs:?}");
         assert_eq!(msgs[0]["method"], "window/showMessage");

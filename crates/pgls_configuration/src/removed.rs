@@ -14,10 +14,30 @@ pub struct RemovedSetting {
 }
 
 impl RemovedSetting {
-    pub const ALL: &[Self] = &[Self {
-        path: &["typecheck", "searchPath"],
-        replacement: "Use `db.searchPath` instead.",
-    }];
+    pub const ALL: &[Self] = &[
+        Self {
+            path: &["linter", "rules", "safety"],
+            replacement: "Configure the rules directly in `linter.rules`, and groups in \
+                `linter.groups`.",
+        },
+        Self {
+            path: &["plpgsqlCheck"],
+            replacement: "PL/pgSQL bodies are checked by the linter's rules (see \
+                docs/features/plpgsql.md). Remove it, and to keep plpgsql_check's other default \
+                warnings, turn on `noShadowedParameters`, `noShadowedVariables`, \
+                `noReservedKeywordNames`, `noQueryInExpression`, `noAutomaticVariableAssignment`, \
+                `noUnusedFormatArguments`, `noUnusedExecuteParameters`, `noUnreadParameters` and \
+                `volatilityMismatch`.",
+        },
+        Self {
+            path: &["migrations", "sectionMarkers"],
+            replacement: "Use `migrations.tool` instead.",
+        },
+        Self {
+            path: &["typecheck", "searchPath"],
+            replacement: "Use `db.searchPath` instead.",
+        },
+    ];
 
     /// The removed setting that `error` is about, if it is serde's unknown field error for one
     /// that `configuration` sets. `error` is the error of deserializing `configuration`.
@@ -65,6 +85,10 @@ pub struct RemovedFlag {
 
 impl RemovedFlag {
     pub const ALL: &[Self] = &[
+        Self {
+            flag: "--section-markers",
+            replacement: "--migration-tool",
+        },
         Self {
             flag: "--search_path",
             replacement: "--search-path",
@@ -121,6 +145,21 @@ mod tests {
     #[test]
     fn removed_settings_name_their_replacement() {
         assert_eq!(
+            error(r#"{ "linter": { "rules": { "safety": { "banDropColumn": "off" } } } }"#),
+            "`linter.rules.safety` was removed in 1.0. Configure the rules directly in \
+             `linter.rules`, and groups in `linter.groups`. `postgres-language-server migrate` \
+             can rewrite it."
+        );
+        assert_eq!(
+            error(r#"{ "migrations": { "sectionMarkers": "goose" } }"#),
+            "`migrations.sectionMarkers` was removed in 1.0. Use `migrations.tool` instead. \
+             `postgres-language-server migrate` can rewrite it."
+        );
+        assert!(
+            error(r#"{ "plpgsqlCheck": { "enabled": true } }"#)
+                .starts_with("`plpgsqlCheck` was removed in 1.0. PL/pgSQL bodies are checked")
+        );
+        assert_eq!(
             error(r#"{ "typecheck": { "searchPath": ["app"] } }"#),
             "`typecheck.searchPath` was removed in 1.0. Use `db.searchPath` instead. \
              `postgres-language-server migrate` can rewrite it."
@@ -131,6 +170,12 @@ mod tests {
     #[test]
     fn other_errors_keep_their_message() {
         for json in [
+            r#"{ "sectionMarkers": "goose" }"#,
+            r#"{ "migrations": { "tool": "flyway", "sectionMarkers": "goose" } }"#,
+            r#"{ "linter": { "plpgsqlCheck": true } }"#,
+            r#"{ "safety": {} }"#,
+            r#"{ "linter": { "safety": {} } }"#,
+            r#"{ "linter": { "rules": { "banDropColumn": 1, "safety": {} } } }"#,
             r#"{ "searchPath": ["app"] }"#,
             r#"{ "typecheck": { "enabled": 1, "searchPath": ["app"] } }"#,
             r#"{ "linter": { "searchPath": ["app"] } }"#,
@@ -142,6 +187,16 @@ mod tests {
     #[test]
     fn removed_flags_are_found_before_the_end_of_the_options() {
         let find = |args: &[&str]| RemovedFlag::find(args).map(|flag| flag.flag);
+        assert_eq!(
+            find(&["check", "--section-markers", "dbmate", "a.sql"]),
+            Some("--section-markers")
+        );
+        assert_eq!(
+            find(&["check", "--section-markers=dbmate"]),
+            Some("--section-markers")
+        );
+        assert_eq!(find(&["check", "--migration-tool", "dbmate"]), None);
+        assert_eq!(find(&["check", "--", "--section-markers"]), None);
         assert_eq!(
             find(&["check", "--search_path", "app", "a.sql"]),
             Some("--search_path")

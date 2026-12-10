@@ -1777,23 +1777,65 @@ fn check_fix_writes_safe_fixes() {
     );
 }
 
-/// The deprecated `migrations.sectionMarkers` still selects the migration tool, with a warning.
+/// A variable under its name from before 1.0 stops the run with an error that names the new
+/// name, instead of being ignored.
 #[test]
-fn deprecated_section_markers_still_select_the_migration_tool() {
+fn removed_env_variable_is_an_error() {
+    let root = tempfile::tempdir().unwrap();
+    let (success, output) = check_in(
+        root.path(),
+        &["--disable-db", "."],
+        &[("PGT_LOG_LEVEL", "info")],
+    );
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("PGT_LOG_LEVEL was removed in 1.0. Set PGLS_LOG_LEVEL instead."),
+        "{output}"
+    );
+}
+
+/// `safety` selected every rule before 1.0, so selecting only the group now would silently
+/// check less.
+#[test]
+fn only_safety_is_an_error() {
+    let root = tempfile::tempdir().unwrap();
+    let (success, output) = check_in(root.path(), &["--disable-db", "--only=safety", "."], &[]);
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("`safety` was removed in 1.0. Use `lint` instead."),
+        "{output}"
+    );
+}
+
+/// A setting that 1.0 removed fails the run, with an error that names its replacement.
+#[test]
+fn removed_section_markers_fail_with_their_replacement() {
     let content = "-- migrate:up transaction:false\nreindex index my_index;\n";
     let (fixed, output) = check_file(
-        "fix-section-markers",
+        "removed-section-markers",
         r#""migrations": {"sectionMarkers": "dbmate"}"#,
         &["--fix"],
         content,
     );
-    assert_eq!(
-        fixed, "-- migrate:up transaction:false\nreindex index concurrently my_index;\n",
+    assert_eq!(fixed, content, "{output}");
+    assert!(
+        output.contains("`migrations.sectionMarkers` was removed in 1.0. Use `migrations.tool`"),
         "{output}"
     );
+}
+
+/// A flag that 1.0 removed fails the run, with an error that names its replacement.
+#[test]
+fn removed_section_markers_flag_fails_with_its_replacement() {
+    let content = "select 1;\n";
+    let (_, output) = check_file(
+        "removed-section-markers-flag",
+        "",
+        &["--section-markers", "dbmate"],
+        content,
+    );
     assert!(
-        output
-            .contains("`migrations.sectionMarkers` is deprecated. Use `migrations.tool` instead."),
+        output.contains("`--section-markers` was removed in 1.0. Use `--migration-tool` instead."),
         "{output}"
     );
 }
