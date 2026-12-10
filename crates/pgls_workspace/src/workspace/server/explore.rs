@@ -316,9 +316,8 @@ impl World {
             (request.doc, request.now, request.changes, version).hash(&mut state);
             (rank(request.generation), request.settings_version).hash(&mut state);
             (std::mem::discriminant(&request.tool), request.fingerprint).hash(&mut state);
-            match request.phase {
-                Phase::Loading { load, changes } => (load_rank(load), changes).hash(&mut state),
-                _ => {}
+            if let Phase::Loading { load, changes } = request.phase {
+                (load_rank(load), changes).hash(&mut state);
             }
             std::mem::discriminant(&request.phase).hash(&mut state);
         }

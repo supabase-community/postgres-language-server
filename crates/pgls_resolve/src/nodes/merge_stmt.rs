@@ -72,11 +72,8 @@ fn resolve_merge(r: &mut Resolver, n: &MergeStmt) -> Option<QueryOutput> {
     }
 
     for clause in &n.merge_when_clauses {
-        match clause.node.as_ref() {
-            Some(NodeEnum::MergeWhenClause(clause)) => {
-                resolve_when_clause(r, clause, &target, &source, &source_by_name);
-            }
-            _ => {}
+        if let Some(NodeEnum::MergeWhenClause(clause)) = clause.node.as_ref() {
+            resolve_when_clause(r, clause, &target, &source, &source_by_name);
         }
     }
 

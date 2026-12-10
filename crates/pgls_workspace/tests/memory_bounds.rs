@@ -228,9 +228,10 @@ async fn open_documents_stay_within_the_budget(test_db: PgPool) {
         mib(cli_retained),
     );
 
-    // Every statement has a parse result and a tree, and so does the body of each function. The
-    // requests at the end of the file resolve a few statements and record a few checkpoints.
-    let entries_per_document = 2 * 5 * groups;
+    // Every statement has a parse result, and so does the body of each function. The requests at
+    // the end of the file parse a tree and resolve a few statements, and record a few
+    // checkpoints.
+    let entries_per_document = 5 * groups;
     let cached_documents = DOCUMENT_CACHE_ENTRIES_MAX / entries_per_document + 1;
     // A document whose caches were dropped still has its text, statement ranges and
     // suppressions.
