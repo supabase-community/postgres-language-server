@@ -1,15 +1,16 @@
 use pgls_analyse::{PlpgsqlCheckSwitches, RegistryVisitor, RuleFilter, RuleGroup, RuleMeta};
-use pgls_diagnostics::{Category, Diagnostic, MessageAndDescription};
+use pgls_diagnostics::{Category, Diagnostic, MessageAndDescription, Severity};
 use pgls_text_size::{TextRange, TextSize};
 
-/// A specialized diagnostic for the typechecker.
-///
-/// Type diagnostics are always **errors**.
+/// A problem with a suppression comment. A warning, unless the suppression uses a name that was
+/// removed, like `plpgsql_check`.
 #[derive(Clone, Debug, Diagnostic, PartialEq)]
-#[diagnostic(category = "lint", severity = Warning)]
+#[diagnostic(category = "lint")]
 pub struct SuppressionDiagnostic {
     #[location(span)]
     pub span: TextRange,
+    #[severity]
+    pub severity: Severity,
     #[description]
     #[message]
     pub message: MessageAndDescription,
@@ -59,13 +60,6 @@ impl RuleSpecifier {
     /// The rule specifier of a diagnostic's category, if it has one that a suppression can name.
     pub(crate) fn of<D: Diagnostic>(diagnostic: &D) -> Option<Self> {
         Self::try_from(diagnostic.category()?.name()).ok()
-    }
-
-    /// Whether the specifier is `plpgsql_check`, the category of the removed plpgsql_check
-    /// integration. Its suppressions stay valid for one release and suppress nothing, see
-    /// [`Suppression::to_legacy_diagnostic`]. Remove with the `plpgsql_check` category.
-    pub(crate) fn is_plpgsql_check(&self) -> bool {
-        matches!(self, RuleSpecifier::Category(category) if category == "plpgsql_check")
     }
 
     fn is_lint_group(group: &str) -> bool {
@@ -240,6 +234,7 @@ impl Suppression {
         let Some(start_trimmed) = Self::comment_on(line) else {
             return Err(SuppressionDiagnostic {
                 span: TextRange::at(*offset, TextSize::of(line)),
+                severity: Severity::Warning,
                 message: MessageAndDescription::from(
                     "This is not a suppression comment.".to_string(),
                 ),
@@ -268,6 +263,7 @@ impl Suppression {
             k => {
                 return Err(SuppressionDiagnostic {
                     span,
+                    severity: Severity::Warning,
                     message: MessageAndDescription::from(format!(
                         "'{k}' is not a valid suppression tag.",
                     )),
@@ -280,6 +276,7 @@ impl Suppression {
             None => {
                 return Err(SuppressionDiagnostic {
                     span,
+                    severity: Severity::Warning,
                     message: MessageAndDescription::from(
                         "You must specify which lints to suppress.".to_string(),
                     ),
@@ -287,11 +284,28 @@ impl Suppression {
             }
         };
 
+        // The category of the plpgsql_check integration, which 1.0 removed.
+        if specifier_str == "plpgsql_check" {
+            return Err(SuppressionDiagnostic {
+                span,
+                severity: Severity::Error,
+                message: MessageAndDescription::from(
+                    "`plpgsql_check` was removed in 1.0: the plpgsql_check integration no longer \
+                     runs, and the rules that port its checks report under their own names. \
+                     Suppress the rule that reports the finding instead, like \
+                     `-- pgls-ignore noUnusedVariables`. `postgres-language-server migrate` can \
+                     rewrite it."
+                        .to_string(),
+                ),
+            });
+        }
+
         let legacy_replacement = legacy_replacement(specifier_str);
         let rule_specifier = match legacy_replacement.as_deref() {
             Some("lint") => RuleSpecifier::Category("lint".into()),
             _ => RuleSpecifier::try_from(specifier_str).map_err(|e| SuppressionDiagnostic {
                 span,
+                severity: Severity::Warning,
                 message: MessageAndDescription::from(e),
             })?,
         };
@@ -305,18 +319,13 @@ impl Suppression {
         })
     }
 
-    /// A deprecation warning if the suppression uses a legacy specifier, or `plpgsql_check`.
+    /// A deprecation warning if the suppression uses a legacy specifier.
     pub(crate) fn to_legacy_diagnostic(&self) -> Option<SuppressionDiagnostic> {
-        let message = if self.rule_specifier.is_plpgsql_check() {
-            "`plpgsql_check` is deprecated and suppresses nothing: plpgsql_check no longer runs. \
-             Suppress the lint rule that reports the finding instead."
-                .to_string()
-        } else {
-            let replacement = self.legacy_replacement.as_ref()?;
-            format!("This rule specifier is deprecated. Use `{replacement}` instead.")
-        };
+        let replacement = self.legacy_replacement.as_ref()?;
+        let message = format!("This rule specifier is deprecated. Use `{replacement}` instead.");
         Some(SuppressionDiagnostic {
             span: self.suppression_range,
+            severity: Severity::Warning,
             message: MessageAndDescription::from(message),
         })
     }
@@ -361,6 +370,7 @@ impl Suppression {
     pub(crate) fn to_disabled_diagnostic(&self) -> SuppressionDiagnostic {
         SuppressionDiagnostic {
             span: self.suppression_range,
+            severity: Severity::Warning,
             message: MessageAndDescription::from(
                 "This rule has been disabled via the configuration. The suppression has no effect."
                     .to_string(),

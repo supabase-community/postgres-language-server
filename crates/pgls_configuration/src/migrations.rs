@@ -29,10 +29,6 @@ pub struct MigrationsConfiguration {
     #[partial(bpaf(long("migration-tool")))]
     pub tool: Option<MigrationTool>,
 
-    /// Deprecated: use `tool`, which wins if both are set.
-    #[partial(bpaf(long("section-markers"), hide))]
-    pub section_markers: Option<MigrationTool>,
-
     /// If `false`, the down sections of migration files are not linted. Default: `true`.
     #[partial(bpaf(long("lint-down"), argument("true|false")))]
     pub lint_down: bool,
@@ -44,23 +40,22 @@ impl Default for MigrationsConfiguration {
             migrations_dir: String::new(),
             after: MigrationVersion::default(),
             tool: None,
-            section_markers: None,
             lint_down: true,
         }
     }
 }
 
 impl MigrationsConfiguration {
-    /// The migration tool, from `tool` or the deprecated `sectionMarkers`.
+    /// The migration tool, or "none" if `tool` isn't set.
     pub fn migration_tool(&self) -> MigrationTool {
-        self.tool.or(self.section_markers).unwrap_or_default()
+        self.tool.unwrap_or_default()
     }
 }
 
 impl PartialMigrationsConfiguration {
-    /// The migration tool, from `tool` or the deprecated `sectionMarkers`.
+    /// The migration tool, or "none" if `tool` isn't set.
     pub fn migration_tool(&self) -> MigrationTool {
-        self.tool.or(self.section_markers).unwrap_or_default()
+        self.tool.unwrap_or_default()
     }
 }
 
@@ -157,29 +152,10 @@ mod tests {
     }
 
     #[test]
-    fn section_markers_still_select_the_tool() {
-        let config: PartialMigrationsConfiguration =
-            serde_json::from_str(r#"{ "sectionMarkers": "dbmate" }"#)
-                .expect("migrations configuration should deserialize");
-        assert_eq!(config.migration_tool(), MigrationTool::Dbmate);
-        assert_eq!(
-            MigrationsConfiguration::from(config).migration_tool(),
-            MigrationTool::Dbmate
-        );
-
-        let config: PartialMigrationsConfiguration =
-            serde_json::from_str(r#"{ "tool": "goose", "sectionMarkers": "dbmate" }"#)
-                .expect("migrations configuration should deserialize");
-        assert_eq!(config.migration_tool(), MigrationTool::Goose);
-    }
-
-    #[test]
     fn rejects_unknown_tools() {
-        for config in [
-            r#"{ "tool": "flyway" }"#,
-            r#"{ "sectionMarkers": "flyway" }"#,
-        ] {
-            assert!(serde_json::from_str::<PartialMigrationsConfiguration>(config).is_err());
-        }
+        assert!(
+            serde_json::from_str::<PartialMigrationsConfiguration>(r#"{ "tool": "flyway" }"#)
+                .is_err()
+        );
     }
 }

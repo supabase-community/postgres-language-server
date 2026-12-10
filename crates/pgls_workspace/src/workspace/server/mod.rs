@@ -689,8 +689,7 @@ impl WorkspaceServer {
     /// Load schema from JSON string.
     /// This allows setting a database snapshot without a database connection.
     pub fn set_schema_json(&self, json: &str) -> Result<(), WorkspaceError> {
-        let schema: Snapshot = serde_json::from_str(json)
-            .map_err(|e| WorkspaceError::runtime(&format!("Invalid schema JSON: {e}")))?;
+        let schema = Snapshot::from_json(json).map_err(|e| WorkspaceError::runtime(&e))?;
         let now = self.now();
         self.step(
             &mut self.state.lock(),

@@ -1777,23 +1777,19 @@ fn check_fix_writes_safe_fixes() {
     );
 }
 
-/// The deprecated `migrations.sectionMarkers` still selects the migration tool, with a warning.
+/// A setting that 1.0 removed fails the run, with an error that names its replacement.
 #[test]
-fn deprecated_section_markers_still_select_the_migration_tool() {
+fn removed_section_markers_fail_with_their_replacement() {
     let content = "-- migrate:up transaction:false\nreindex index my_index;\n";
     let (fixed, output) = check_file(
-        "fix-section-markers",
+        "removed-section-markers",
         r#""migrations": {"sectionMarkers": "dbmate"}"#,
         &["--fix"],
         content,
     );
-    assert_eq!(
-        fixed, "-- migrate:up transaction:false\nreindex index concurrently my_index;\n",
-        "{output}"
-    );
+    assert_eq!(fixed, content, "{output}");
     assert!(
-        output
-            .contains("`migrations.sectionMarkers` is deprecated. Use `migrations.tool` instead."),
+        output.contains("`migrations.sectionMarkers` was removed in 1.0. Use `migrations.tool`"),
         "{output}"
     );
 }

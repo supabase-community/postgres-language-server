@@ -360,7 +360,7 @@ describe("Configuration", () => {
 
   test("an invalid configuration throws", () => {
     expect(() =>
-      workspace.configure({ migrations: { sectionMarkers: "flyway" } } as unknown as Configuration),
+      workspace.configure({ migrations: { tool: "flyway" } } as unknown as Configuration),
     ).toThrow("Invalid configuration");
   });
 
@@ -547,7 +547,7 @@ describe("LanguageServer API", () => {
     // Without section markers, the fix is unsafe.
     expect(fixAll()).toEqual([]);
 
-    const messages = changeConfiguration({ migrations: { sectionMarkers: "dbmate" } });
+    const messages = changeConfiguration({ migrations: { tool: "dbmate" } });
     expect(messages.map((m) => m.method)).toContain("textDocument/publishDiagnostics");
     const actions = fixAll();
     expect(actions.map((action) => action.title)).toEqual(["Apply all safe fixes"]);
@@ -746,6 +746,7 @@ const TEST_SCHEMA = {
   extensions: [],
   triggers: [],
   roles: [],
+  typing_metadata: true,
 };
 
 describe("Schema-based Workspace completions and hover", () => {

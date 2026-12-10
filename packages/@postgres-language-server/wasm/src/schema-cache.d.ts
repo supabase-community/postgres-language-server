@@ -17,7 +17,7 @@ export interface SchemaCache {
   triggers?: Trigger[];
   types?: PostgresType[];
   /**
-   * Whether typing metadata was collected (false for legacy JSON snapshots).
+   * Whether typing metadata was collected: true for a snapshot of a database, false for the partial snapshots of tests and examples. [`Snapshot::from_json`] rejects a snapshot without it.
    */
   typing_metadata?: boolean;
   version?: Version;

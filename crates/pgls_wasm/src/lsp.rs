@@ -18,6 +18,8 @@ use std::collections::HashMap;
 use std::str::FromStr;
 
 use lsp_types::*;
+use pgls_configuration::PartialConfiguration;
+use pgls_configuration::removed::RemovedSetting;
 use pgls_line_index::{LineIndex, PositionEncoding, WideEncoding, WideLineCol, changed_range};
 use pgls_text_size::TextSize;
 use serde::{Deserialize, Serialize};
@@ -134,7 +136,7 @@ impl DocumentState {
 /// `initializationOptions` of `initialize`, or as the `settings` of
 /// `workspace/didChangeConfiguration`, which replaces it:
 /// ```json
-/// {"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"migrations":{"sectionMarkers":"dbmate"}}}}
+/// {"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"migrations":{"tool":"dbmate"}}}}
 /// ```
 pub struct LspHandler {
     workspace: Workspace,
@@ -698,8 +700,9 @@ impl LspHandler {
     /// Replaces the configuration with `configuration`, in the shape of
     /// `postgres-language-server.jsonc`.
     fn configure(&mut self, configuration: Value) -> Result<(), WasmError> {
-        let configuration = serde_json::from_value(configuration)
-            .map_err(|e| WasmError::InvalidConfiguration(e.to_string()))?;
+        let configuration = PartialConfiguration::deserialize(&configuration).map_err(|e| {
+            WasmError::InvalidConfiguration(RemovedSetting::error_message(&configuration, &e))
+        })?;
         self.workspace.set_configuration(configuration)
     }
 
@@ -1151,7 +1154,7 @@ mod tests {
                 "method": "initialize",
                 "params": {
                     "capabilities": {},
-                    "initializationOptions": { "migrations": { "sectionMarkers": "dbmate" } }
+                    "initializationOptions": { "migrations": { "tool": "dbmate" } }
                 }
             })
             .to_string(),
@@ -1215,7 +1218,7 @@ mod tests {
 
         let msgs = change_configuration(
             &mut handler,
-            serde_json::json!({ "migrations": { "sectionMarkers": "dbmate" } }),
+            serde_json::json!({ "migrations": { "tool": "dbmate" } }),
         );
         assert_eq!(msgs.len(), 1, "{msgs:?}");
         assert_eq!(msgs[0]["method"], "textDocument/publishDiagnostics");
@@ -1229,7 +1232,7 @@ mod tests {
         // An invalid configuration is reported and keeps the previous one.
         let msgs = change_configuration(
             &mut handler,
-            serde_json::json!({ "migrations": { "sectionMarkers": "flyway" } }),
+            serde_json::json!({ "migrations": { "tool": "flyway" } }),
         );
         assert_eq!(msgs.len(), 1, "{msgs:?}");
         assert_eq!(msgs[0]["method"], "window/showMessage");

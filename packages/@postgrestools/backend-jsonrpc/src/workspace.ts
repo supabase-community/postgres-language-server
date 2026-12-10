@@ -281,7 +281,6 @@ export type Category =
   | "flags/invalid"
   | "project"
   | "typecheck"
-  | "plpgsql_check"
   | "internalError/panic"
   | "syntax"
   | "migrations/psqlSyntax"
@@ -789,10 +788,6 @@ export interface PartialConfiguration {
    */
   pglinter?: PartialPglinterConfiguration;
   /**
-   * Deprecated and ignored: PL/pgSQL bodies are checked by the linter's rules, see docs/features/plpgsql.md.
-   */
-  plpgsqlCheck?: PartialPlPgSqlCheckConfiguration;
-  /**
    * The configuration for semantic highlighting in editors
    */
   semanticTokens?: PartialSemanticTokensConfiguration;
@@ -1001,10 +996,6 @@ export interface PartialMigrationsConfiguration {
    */
   migrationsDir?: string;
   /**
-   * Deprecated: use `tool`, which wins if both are set.
-   */
-  sectionMarkers?: MigrationTool;
-  /**
    * The migration tool that runs the migration files: "supabase", "dbmate", "goose" or "none". The marker comments of the tool split a migration file into up and down sections, which are analysed as migrations of their own: `-- migrate:up` and `-- migrate:down` of dbmate, `-- +goose Up` and `-- +goose Down` of goose. The Supabase CLI runs every file as one migration. Default: "none", every file is one migration.
    */
   tool?: MigrationTool;
@@ -1018,59 +1009,6 @@ export interface PartialPglinterConfiguration {
    * List of rules
    */
   rules?: PglinterRules;
-}
-/**
- * Deprecated and ignored: PL/pgSQL bodies are checked by the linter's rules, see docs/features/plpgsql.md.
- */
-export interface PartialPlPgSqlCheckConfiguration {
-  /**
-   * Deprecated and ignored. Turned all of plpgsql_check's warnings on.
-   */
-  allWarnings?: boolean;
-  /**
-   * Deprecated and ignored. Showed plpgsql_check's compatibility warnings.
-   */
-  compatibilityWarnings?: boolean;
-  /**
-   * Deprecated and ignored. Traced constant values in plpgsql_check.
-   */
-  constantTracing?: boolean;
-  /**
-   * Deprecated and ignored. Turned the plpgsql_check integration on or off.
-   */
-  enabled?: boolean;
-  /**
-   * Deprecated and ignored. Showed plpgsql_check's extra warnings.
-   */
-  extraWarnings?: boolean;
-  /**
-   * Deprecated and ignored. Stopped plpgsql_check at the first error.
-   */
-  fatalErrors?: boolean;
-  /**
-   * Deprecated and ignored. Warned about plpgsql_check's in-comment options.
-   */
-  incommentOptionsUsageWarning?: boolean;
-  /**
-   * Deprecated and ignored. Showed plpgsql_check's other warnings.
-   */
-  otherWarnings?: boolean;
-  /**
-   * Deprecated and ignored. Showed plpgsql_check's performance warnings.
-   */
-  performanceWarnings?: boolean;
-  /**
-   * Deprecated and ignored. Showed plpgsql_check's security warnings.
-   */
-  securityWarnings?: boolean;
-  /**
-   * Deprecated and ignored. Read plpgsql_check's in-comment options.
-   */
-  useIncommentOptions?: boolean;
-  /**
-   * Deprecated and ignored. Turned all of plpgsql_check's warnings off.
-   */
-  withoutWarnings?: boolean;
 }
 /**
  * The configuration for semantic highlighting.

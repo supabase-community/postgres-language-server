@@ -637,8 +637,9 @@ pub fn parse_configuration(
     content: &str,
     path: Option<&Path>,
 ) -> Result<PartialConfiguration, ConfigurationDiagnostic> {
-    serde_json::from_str(&strip_jsonc(content, path)?)
-        .map_err(|error| ConfigurationDiagnostic::deserialization(path, content, &error))
+    let json = strip_jsonc(content, path)?;
+    serde_json::from_str(&json)
+        .map_err(|error| ConfigurationDiagnostic::deserialization(path, content, &json, &error))
 }
 
 /// Strips JSONC comments and trailing commas from input, returning valid JSON. They are replaced
