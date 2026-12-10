@@ -207,6 +207,30 @@ hover_test!(plpgsql_declared_refcursor, &at("c2 refcursor", 0, 1));
 hover_test!(plpgsql_declared_loop_variable, &at("i in 1..", 0, 0));
 hover_test!(plpgsql_type_is_not_a_variable, &at("int4 := 0", 0, 1));
 hover_test!(
+    plpgsql_record_of_a_field,
+    "create function f() returns void language plpgsql as $$
+declare
+  r record;
+begin
+  for r in select 1 as id loop
+    perform r{}.id;
+  end loop;
+end $$"
+);
+hover_test!(
+    plpgsql_alias_of_a_variable,
+    "create function f() returns int language plpgsql as $$
+declare
+  total int := 0;
+begin
+  declare
+    t alias for total;
+  begin
+    return t{} + 1;
+  end;
+end $$"
+);
+hover_test!(
     sql_function_parameter,
     "create function add_one(n int) returns int language sql as $$ select n{} + 1 $$"
 );

@@ -295,6 +295,7 @@ impl<'a> Resolver<'a> {
         let variable = self.plpgsql().and_then(|scope| scope.lookup(name));
         match variable {
             Some(PlpgsqlName::Variable(index)) => Some(FunctionName::Variable(index)),
+            Some(PlpgsqlName::Param(index)) => Some(FunctionName::Param(index)),
             // An alias may shadow a parameter of the same name.
             Some(PlpgsqlName::Alias) => Some(FunctionName::Alias),
             None => self.function_param_index(name).map(FunctionName::Param),
