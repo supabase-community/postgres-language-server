@@ -20,11 +20,11 @@ check:
   lint/lockTimeoutWarning: 2
   lint/multipleAlterTable: 3
   lint/noConstantExecute: 8
-  lint/noCopyClientInFunction: 2
+  lint/noCopyClientInFunction: 4
   lint/noMultiColumnExpression: 1
   lint/noQueryInExpression: 5
   lint/noShadowedVariables: 3
-  lint/noTransactionControlInFunction: 7
+  lint/noTransactionControlInFunction: 8
   lint/noUnassignedRecord: 1
   lint/noUnreachableCode: 13
   lint/noUnreadVariables: 16
@@ -40,7 +40,7 @@ check:
   lint/requireColumnQualifier: 61
   lint/requireConcurrentIndexCreation: 1
   lint/requireFunctionSchema: 278
-  lint/requireFunctionSearchPath: 136
+  lint/requireFunctionSearchPath: 116
   lint/requireIdleInTransactionTimeout: 31
   lint/requireOperatorSchema: 144
   lint/requireRelationSchema: 112

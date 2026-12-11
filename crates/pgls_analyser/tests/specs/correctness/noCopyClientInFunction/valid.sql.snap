@@ -10,8 +10,9 @@ begin
   copy t from '/tmp/t.csv' with (format csv);
   copy t to '/tmp/t.csv';
   copy t to program 'gzip > /tmp/t.gz';
-  -- Dynamic SQL isn't checked.
-  execute 'copy t to stdout';
+  execute 'copy t to ''/tmp/t.csv''';
+  -- Only constant dynamic SQL is checked.
+  execute 'copy t to ' || 'stdout';
 end
 $$;
 

@@ -51,6 +51,10 @@ impl CollectReferences {
 pub struct AnalysedFileContext<'a> {
     pub stmts: &'a [&'a pgls_query::NodeEnum],
     pos: usize,
+    /// The `CREATE FUNCTION` and `ALTER FUNCTION` statements that the file runs, as the name of
+    /// the function without its schema and the position of the statement, sorted, see
+    /// [`Self::later_function_stmts`].
+    function_stmts: Vec<(&'a str, usize)>,
     stmt_count: usize,
     catalog: Catalog,
     /// The catalog that the statements of a PL/pgSQL body see, once one of them changed it: the
@@ -81,10 +85,26 @@ pub struct AnalysedFileContext<'a> {
 }
 
 impl<'a> AnalysedFileContext<'a> {
+    /// Cost: a pass over the statements, and sorting the `CREATE FUNCTION` and `ALTER FUNCTION`
+    /// statements by name.
     pub fn new(stmts: &'a [&'a pgls_query::NodeEnum], catalog: Catalog, session: Session) -> Self {
+        let mut function_stmts: Vec<(&'a str, usize)> = stmts
+            .iter()
+            .enumerate()
+            .filter_map(|(position, stmt)| {
+                let name = match stmt {
+                    NodeEnum::CreateFunctionStmt(create) => &create.funcname,
+                    NodeEnum::AlterFunctionStmt(alter) => &alter.func.as_ref()?.objname,
+                    _ => return None,
+                };
+                Some((QualifiedName::of(name)?.name, position))
+            })
+            .collect();
+        function_stmts.sort_unstable();
         Self {
             stmts,
             pos: 0,
+            function_stmts,
             stmt_count: stmts.len(),
             catalog,
             body_catalog: None,
@@ -99,6 +119,14 @@ impl<'a> AnalysedFileContext<'a> {
             triggers: OnceCell::new(),
             relation_changes: OnceCell::new(),
         }
+    }
+
+    /// Leaves the statements of function bodies, by position, out of
+    /// [`Self::later_function_stmts`]: they run when the function is called, not with the file.
+    pub fn without_body_stmts(mut self, in_body: impl Fn(usize) -> bool) -> Self {
+        self.function_stmts
+            .retain(|&(_, position)| !in_body(position));
+        self
     }
 
     /// Sets what the resolution of each statement collects.
@@ -145,6 +173,25 @@ impl<'a> AnalysedFileContext<'a> {
     /// The statements after the current one.
     pub fn later_stmts(&self) -> &[&'a pgls_query::NodeEnum] {
         self.stmts.get(self.pos + 1..).unwrap_or_default()
+    }
+
+    /// The `CREATE FUNCTION` and `ALTER FUNCTION` statements that the file runs after the current
+    /// one, of the functions named `name` in any schema, in order.
+    ///
+    /// Cost: a binary search over the function statements of the file.
+    pub fn later_function_stmts<'s>(
+        &'s self,
+        name: &'s str,
+    ) -> impl Iterator<Item = &'a NodeEnum> + 's {
+        let start = self
+            .function_stmts
+            .partition_point(|&(other, position)| (other, position) <= (name, self.pos));
+        self.function_stmts
+            .get(start..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(move |&&(other, _)| other == name)
+            .filter_map(|&(_, position)| self.stmts.get(position).copied())
     }
 
     /// The number of statements that the file runs, including those that don't parse.

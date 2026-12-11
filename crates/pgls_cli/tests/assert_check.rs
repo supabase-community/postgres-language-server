@@ -1962,3 +1962,88 @@ fn check_skips_build_output_and_dependencies() {
     assert!(success, "{output}");
     assert!(!output.contains("banDropColumn"), "{output}");
 }
+
+/// With `--disable-db`, `check` type-checks against the schema file of `--schema-file`, relative
+/// to the working directory, or of `db.schemaFile`, relative to the configuration file.
+#[cfg(target_os = "linux")]
+#[pgls_test_utils::db_test]
+async fn check_type_checks_against_a_schema_file_without_a_database(test_db: PgPool) {
+    sqlx::query("create table items (id int, name text)")
+        .execute(&test_db)
+        .await
+        .unwrap();
+    let root = write_tree(&[
+        ("sql/a.sql", "select nmae from items;\nselect length(1);\n"),
+        (
+            "sql/postgres-language-server.jsonc",
+            r#"{ "db": { "schemaFile": "../schema.json" } }"#,
+        ),
+    ]);
+    let output = cargo_bin_cmd!("postgres-language-server")
+        .args(["schema-export", "--connection-string"])
+        .arg(get_database_url(&test_db))
+        .arg("--output")
+        .arg(root.path().join("schema.json"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let checks: [(&Path, &[&str]); 2] = [
+        (
+            root.path(),
+            &["--disable-db", "--schema-file", "schema.json", "sql/a.sql"],
+        ),
+        (&root.path().join("sql"), &["--disable-db", "a.sql"]),
+    ];
+    for (cwd, args) in checks {
+        let (success, output) = check_in(cwd, args, &[]);
+        assert!(!success, "{output}");
+        assert!(output.contains("lint/unknownColumn"), "{output}");
+        assert!(output.contains("lint/functionArgumentMismatch"), "{output}");
+        assert!(!output.contains("database/connection"), "{output}");
+    }
+}
+
+/// A schema file that is missing or was exported before 0.27 fails `check` with an error that
+/// says why. `dblint` needs a database connection, which a schema file doesn't replace.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_schema_file_that_cannot_be_loaded_fails_check() {
+    let root = write_tree(&[
+        ("a.sql", "select 1;\n"),
+        ("old.json", r#"{ "schemas": [] }"#),
+        ("empty.json", r#"{ "typing_metadata": true }"#),
+    ]);
+    for (schema_file, reason) in [
+        ("missing.json", "os error 2"),
+        ("old.json", "exported by a version before 0.27"),
+    ] {
+        let (success, output) = check_in(
+            root.path(),
+            &["--disable-db", "--schema-file", schema_file, "a.sql"],
+            &[],
+        );
+        assert!(!success, "{output}");
+        assert!(output.contains("db.schemaFile"), "{output}");
+        assert!(output.contains(reason), "{output}");
+    }
+
+    let output = cargo_bin_cmd!("postgres-language-server")
+        .current_dir(root.path())
+        .args([
+            "dblint",
+            "--log-level",
+            "none",
+            "--disable-db",
+            "--schema-file",
+            "empty.json",
+        ])
+        .output()
+        .unwrap();
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.contains("needs a database connection"), "{output}");
+}

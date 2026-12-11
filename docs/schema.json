@@ -450,6 +450,13 @@
           "format": "uint16",
           "minimum": 0.0
         },
+        "schemaFile": {
+          "description": "A schema file that `postgres-language-server schema-export` wrote, relative to the configuration file, or to the working directory as an argument. Type checks, completions and hover use it when no database is connected, or when the connection fails. A connected database takes precedence.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "searchPath": {
           "description": "The schemas that unqualified names are looked up in, like the `search_path` of Postgres. Schema names or glob patterns like `[\"public\", \"app_*\"]`. Default: `[\"public\"]`.",
           "anyOf": [
@@ -1844,7 +1851,7 @@
           ]
         },
         "noIntoWithoutReturning": {
-          "description": "INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING, or RETURN QUERY of a statement that returns no rows.",
+          "description": "INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING, or RETURN QUERY or a cursor over a statement that returns no rows.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
