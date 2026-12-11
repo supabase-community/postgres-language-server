@@ -1410,11 +1410,13 @@ also for the constant string of <code>OPEN ... FOR EXECUTE</code> and <code>FOR 
 does <code>INTO</code> on the constant string of an <code>EXECUTE</code>
 (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4553"><code>exec_stmt_dynexecute</code></a>).
 The query of a bound cursor is checked where an <code>OPEN</code> or a <code>FOR</code> loop opens the cursor.</p>
-<p>Transaction commands and <code>COPY</code> return no rows either, so a cursor and <code>RETURN QUERY</code>
-can't run them, and a cursor can't be opened over a constant string with several
-statements ("cannot open multi-query plan as cursor"). <code>RETURN QUERY EXECUTE</code> runs each
-statement of the string, which must all return rows, and the <code>INTO</code> of an <code>EXECUTE</code> takes
-the rows of the last one.</p>
+<p>Utility statements return no rows either, except <code>EXPLAIN</code>, <code>SHOW</code>, and <code>CALL</code>, <code>FETCH</code>
+and <code>EXECUTE</code> depending on what they run
+(<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/backend/tcop/utility.c#L2044"><code>UtilityReturnsTuples</code></a>).
+So a cursor and <code>RETURN QUERY</code> can't run a transaction command, <code>COPY</code> or DDL, and a
+cursor can't be opened over a constant string with several statements ("cannot open
+multi-query plan as cursor"). <code>RETURN QUERY EXECUTE</code> runs each statement of the string,
+which must all return rows, and the <code>INTO</code> of an <code>EXECUTE</code> takes the rows of the last one.</p>
 <p><code>EXECUTE</code> fails on a <code>SELECT INTO</code> as the last statement of the string, which sets its
 result: "EXECUTE of SELECT ... INTO is not implemented"
 (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4505"><code>exec_stmt_dynexecute</code></a>).
