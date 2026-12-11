@@ -24,7 +24,7 @@
   },
   "scripts": {
     "test": "bun test && bun run test:tear",
-    "test:tear": "tear test tests/transport.tear.ts --runs 200",
+    "test:tear": "tear test tests/transport.tear.ts --runs 200 && tear test tests/daemon.tear.ts --runs 100",
     "test:ci": "bun build && bun test",
     "build": "bun build ./src/index.ts --outdir ./dist --target node"
   },

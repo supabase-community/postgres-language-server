@@ -6,7 +6,7 @@
  * `src/worker.ts`. Run it with `bun run test:tear`, after the WASM build.
  */
 
-import { choice, expect, host, knownBug, test, type Choice } from "@anomaly/tear/mbt";
+import { choice, expect, host, test, type Choice } from "@anomaly/tear/mbt";
 
 import { type Handled, ModuleBoundary, importFresh, settle } from "./module-boundary";
 
@@ -118,13 +118,6 @@ export default test<Act, undefined, { worker: typeof workerHost }>({
     const arrived = script.slice(0, handled.length).map((m) => ({ method: m.method, id: m.id }));
     const order = handled.map((h) => ({ method: h.method, id: h.id }));
     const modules = [...new Set(handled.map((h) => h.module))];
-    if (
-      instances.length > 1 ||
-      modules.length > 1 ||
-      JSON.stringify(order) !== JSON.stringify(arrived)
-    ) {
-      knownBug("worker-handles-messages-on-several-modules", { issue: "#1725" });
-    }
     expect(instances.length <= 1, "one-module-instance").toEqual(true);
     expect(order, "handled-in-arrival-order").toEqual(arrived);
     expect(modules.length <= 1, "handled-by-one-module").toEqual(true);
