@@ -749,7 +749,7 @@ export interface LinterRules {
    */
   noImplicitAssignmentCast?: RuleConfiguration_for_Null;
   /**
-   * INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING, or RETURN QUERY or a cursor over a statement that returns no rows.
+   * INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING, RETURN QUERY or a cursor over a statement that returns no rows, or EXECUTE of a SELECT INTO.
    */
   noIntoWithoutReturning?: RuleConfiguration_for_Null;
   /**
