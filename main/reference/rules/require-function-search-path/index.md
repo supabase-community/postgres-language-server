@@ -17,7 +17,7 @@ The rule reports a function that:
 - lists `pg_catalog` after another schema, which can then shadow built-in functions, operators and types;
 - doesn't list `pg_temp`, so Postgres searches the temporary schema of the session first, before every other schema, for tables, views and types ([`finalNamespacePath`](<https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/namespace.c#L4236-L4237>)). This includes `SET search_path = ''`.
 
-The rule reads the function as the file leaves it: an `ALTER FUNCTION` after it, matched by name and argument types, sets or resets its `search_path` too, also under the name that a later `RENAME TO` or `SET SCHEMA` gives it, and a `CREATE OR REPLACE` after it replaces its options, so only that statement is checked. Statements after a `DROP FUNCTION` of it are of another function.
+The rule reads the function as the file leaves it: an `ALTER FUNCTION` after it, matched by name and argument types, sets or resets its `search_path` too, also under the name that a later `RENAME TO` or `SET SCHEMA` gives it, and a `CREATE OR REPLACE` after it replaces its options, so only that statement is checked. Statements after a `DROP FUNCTION` of it or a `DROP SCHEMA ... CASCADE` of its schema are of another function. A statement for a procedure, like `ALTER PROCEDURE`, doesn't change a function, nor the reverse.
 
 A `search_path` set `FROM CURRENT` is the one of the session that creates the function, which the rule doesn't know, so only a missing one is reported there. A SQL function with a SQL-standard body (`BEGIN ATOMIC` or `RETURN`) is skipped: Postgres resolves its names when it creates the function. Functions in other languages are skipped.
 

@@ -1411,8 +1411,9 @@ and the statements of dynamic SQL whose query is a constant string, like
 <p>The volatility is the one the file leaves the function with: an <code>ALTER FUNCTION</code> after it,
 matched by name and argument types, changes it too, also under the name that a later
 <code>RENAME TO</code> or <code>SET SCHEMA</code> gives it, and a <code>CREATE OR REPLACE</code> after it replaces the
-function, so only that statement is checked. Statements after a <code>DROP FUNCTION</code> of it
-are of another function.</p>
+function, so only that statement is checked. Statements after a <code>DROP FUNCTION</code> of it or
+a <code>DROP SCHEMA ... CASCADE</code> of its schema are of another function. A statement for a
+procedure, like <code>ALTER PROCEDURE</code>, doesn't change a function, nor the reverse.</p>
 <p>Postgres accepts the function, so the mistake only shows when the statement runs. Other
 dynamic SQL and the functions that the statements call aren't checked.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>

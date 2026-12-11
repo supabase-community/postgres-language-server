@@ -1413,7 +1413,8 @@ This includes <code>SET search_path = ''</code>.</li>
 by name and argument types, sets or resets its <code>search_path</code> too, also under the name that
 a later <code>RENAME TO</code> or <code>SET SCHEMA</code> gives it, and a <code>CREATE OR REPLACE</code> after it replaces
 its options, so only that statement is checked. Statements after a <code>DROP FUNCTION</code> of it
-are of another function.</p>
+or a <code>DROP SCHEMA ... CASCADE</code> of its schema are of another function. A statement for a
+procedure, like <code>ALTER PROCEDURE</code>, doesn't change a function, nor the reverse.</p>
 <p>A <code>search_path</code> set <code>FROM CURRENT</code> is the one of the session that creates the function,
 which the rule doesn't know, so only a missing one is reported there. A SQL function with a
 SQL-standard body (<code>BEGIN ATOMIC</code> or <code>RETURN</code>) is skipped: Postgres resolves its names when
