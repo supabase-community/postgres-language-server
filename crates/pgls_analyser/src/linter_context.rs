@@ -365,6 +365,9 @@ pub struct PlpgsqlDynamicQuery {
     /// Where the statement is in the string constant.
     pub range: TextRange,
     pub root: NodeEnum,
+    /// The index of the statement of the function that runs it in
+    /// [`PLpgSqlFunction::statements`].
+    statement: usize,
     /// What it returns, resolved on first use, see [`PlpgsqlFunctionContext::dynamic_output`].
     output: OnceCell<Option<QueryOutput>>,
 }
@@ -596,7 +599,8 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             locations
                 .statements
                 .iter()
-                .map(|location| {
+                .enumerate()
+                .map(|(statement, location)| {
                     location
                         .dynamic_sql
                         .iter()
@@ -604,6 +608,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                             Some(PlpgsqlDynamicQuery {
                                 range: embedded.range,
                                 root: pgls_query::parse(&embedded.sql).ok()?.into_root()?,
+                                statement,
                                 output: OnceCell::new(),
                             })
                         })
@@ -627,9 +632,11 @@ impl<'a> PlpgsqlFunctionContext<'a> {
 
     /// What `query`, a statement of [`Self::dynamic_queries`], returns, resolved against the
     /// catalog before the statement without the names of the function, like Postgres parses it
-    /// when it runs. `None` if the function's parameters can't be read.
+    /// when it runs, and with the values of the `USING` clause of its statement as `$n`, see
+    /// [`FunctionContext::dynamic_sql`]. `None` if the function's parameters can't be read.
     ///
-    /// Cost: a resolution of the statement, once.
+    /// Cost: a resolution of the statement, once, and one of the value of `USING` that each
+    /// `$n` reads.
     pub fn dynamic_output<'q>(
         &self,
         query: &'q PlpgsqlDynamicQuery,
@@ -638,12 +645,18 @@ impl<'a> PlpgsqlFunctionContext<'a> {
         query
             .output
             .get_or_init(|| {
-                let (_, scope) = self.expressions().first()?;
+                let expressions = self.expressions();
+                let (_, scope) = expressions.first()?;
+                let stmt = self.locations()?.statements.get(query.statement)?.stmt;
+                let function = scope.dynamic_sql(stmt, |value| {
+                    let (_, context) = expressions.get(self.expression_index(value)?)?;
+                    Some(context.clone())
+                });
                 pgls_resolve::resolve(ResolveParams {
                     stmt: &query.root,
                     catalog: file_context.catalog(),
                     search_path: file_context.session().search_path(),
-                    function: Some(&scope.dynamic_sql()),
+                    function: Some(&function),
                     transition_tables: None,
                     sql: None,
                     collect_references: false,

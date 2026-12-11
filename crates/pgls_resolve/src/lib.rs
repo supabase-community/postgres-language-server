@@ -23,8 +23,8 @@ mod output;
 pub use output::{QueryOutput, Star, TargetOutput};
 mod plpgsql;
 pub use plpgsql::{
-    PlpgsqlAlias, PlpgsqlNames, PlpgsqlScope, PlpgsqlScopes, PlpgsqlShadowed, PlpgsqlVariable,
-    PlpgsqlVariableKind, VariableConflict,
+    DynamicParam, PlpgsqlAlias, PlpgsqlNames, PlpgsqlScope, PlpgsqlScopes, PlpgsqlShadowed,
+    PlpgsqlVariable, PlpgsqlVariableKind, VariableConflict,
 };
 #[cfg(test)]
 mod plpgsql_tests;
