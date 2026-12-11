@@ -24,8 +24,10 @@ declare_lint_rule! {
     /// `EXECUTE 'INSERT ...'`.
     ///
     /// The volatility is the one the file leaves the function with: an `ALTER FUNCTION` after it,
-    /// matched by name and argument types, changes it too, and a `CREATE OR REPLACE` after it
-    /// replaces the function, so only that statement is checked.
+    /// matched by name and argument types, changes it too, also under the name that a later
+    /// `RENAME TO` or `SET SCHEMA` gives it, and a `CREATE OR REPLACE` after it replaces the
+    /// function, so only that statement is checked. Statements after a `DROP FUNCTION` of it
+    /// are of another function.
     ///
     /// Postgres accepts the function, so the mistake only shows when the statement runs. Other
     /// dynamic SQL and the functions that the statements call aren't checked.
@@ -101,15 +103,11 @@ impl LinterRule for NoWriteInStableFunction {
         let Some(later) = ctx.later_function_actions(create) else {
             return Vec::new();
         };
-        // Procedures and `DO` blocks are volatile.
-        let volatility = later
-            .iter()
-            .rev()
-            .chain([&create.options.as_slice()])
-            .find_map(|options| Behavior::of_options(options));
-        let Some(volatility @ (Behavior::Stable | Behavior::Immutable)) = volatility else {
+        // Procedures are volatile.
+        let volatility = Behavior::of_function(create, &later);
+        if volatility == Behavior::Volatile {
             return Vec::new();
-        };
+        }
         let volatility = volatility.keyword();
         writes
             .into_iter()
@@ -234,6 +232,25 @@ mod tests {
                 end $$"
             ),
             ["open c;", "insert into t values (1)"]
+        );
+    }
+
+    /// Later statements follow the function to its new name, and stop at its drop.
+    #[test]
+    fn follows_renames_until_a_drop() {
+        assert_eq!(
+            spans(
+                "create function renamed() returns void stable language plpgsql as $$
+                begin insert into t values (1); end $$;
+                alter function renamed() rename to other_name;
+                alter function other_name() volatile;
+                create function dropped() returns void stable language plpgsql as $$
+                begin delete from t; end $$;
+                drop function dropped();
+                create or replace function dropped() returns void language plpgsql as $$
+                begin update t set a = 1; end $$;"
+            ),
+            ["delete from t;"]
         );
     }
 }

@@ -27,6 +27,10 @@ only when its body reads no table, every function and operator it calls is certa
 `IMMUTABLE`, it casts only literals, and no value of it has a type that Postgres may
 convert with a function that isn't `IMMUTABLE`, like `timestamptz`, `date` or `regclass`.
 
+The volatility is the one the file leaves the function with, like for
+`noWriteInStableFunction`: a later `ALTER FUNCTION` changes it, and a later
+`CREATE OR REPLACE` replaces the function, so only that statement is checked.
+
 A `STABLE` function sees the snapshot of the statement that calls it, not the changes
 that statement makes. Check that the callers don't rely on them before you change it.
 

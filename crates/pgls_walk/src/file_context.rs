@@ -51,9 +51,9 @@ impl CollectReferences {
 pub struct AnalysedFileContext<'a> {
     pub stmts: &'a [&'a pgls_query::NodeEnum],
     pos: usize,
-    /// The `CREATE FUNCTION` and `ALTER FUNCTION` statements that the file runs, as the name of
-    /// the function without its schema and the position of the statement, sorted, see
-    /// [`Self::later_function_stmts`].
+    /// The `CREATE FUNCTION` statements that the file runs, and those that alter, rename, move or
+    /// drop a function ([`NodeEnum::function_objects`]), as the name of the function without its
+    /// schema and the position of the statement, sorted, see [`Self::later_function_stmts`].
     function_stmts: Vec<(&'a str, usize)>,
     stmt_count: usize,
     catalog: Catalog,
@@ -85,22 +85,28 @@ pub struct AnalysedFileContext<'a> {
 }
 
 impl<'a> AnalysedFileContext<'a> {
-    /// Cost: a pass over the statements, and sorting the `CREATE FUNCTION` and `ALTER FUNCTION`
-    /// statements by name.
+    /// Cost: a pass over the statements, and sorting the statements of functions by name.
     pub fn new(stmts: &'a [&'a pgls_query::NodeEnum], catalog: Catalog, session: Session) -> Self {
         let mut function_stmts: Vec<(&'a str, usize)> = stmts
             .iter()
             .enumerate()
-            .filter_map(|(position, stmt)| {
-                let name = match stmt {
-                    NodeEnum::CreateFunctionStmt(create) => &create.funcname,
-                    NodeEnum::AlterFunctionStmt(alter) => &alter.func.as_ref()?.objname,
-                    _ => return None,
+            .flat_map(|(position, stmt)| {
+                let created = match stmt {
+                    NodeEnum::CreateFunctionStmt(create) => Some(create.funcname.as_slice()),
+                    _ => None,
                 };
-                Some((QualifiedName::of(name)?.name, position))
+                created
+                    .into_iter()
+                    .chain(
+                        stmt.function_objects()
+                            .map(|object| object.objname.as_slice()),
+                    )
+                    .filter_map(move |name| Some((QualifiedName::of(name)?.name, position)))
             })
             .collect();
         function_stmts.sort_unstable();
+        // A `DROP FUNCTION` may name the function twice, as overloads.
+        function_stmts.dedup();
         Self {
             stmts,
             pos: 0,
@@ -175,23 +181,26 @@ impl<'a> AnalysedFileContext<'a> {
         self.stmts.get(self.pos + 1..).unwrap_or_default()
     }
 
-    /// The `CREATE FUNCTION` and `ALTER FUNCTION` statements that the file runs after the current
-    /// one, of the functions named `name` in any schema, in order.
+    /// The statements that create, alter, rename, move or drop a function named `name`, in any
+    /// schema, that the file runs after the current one, or after the one at `after`, a position
+    /// that this iterator returned, in order with their positions.
     ///
     /// Cost: a binary search over the function statements of the file.
     pub fn later_function_stmts<'s>(
         &'s self,
         name: &'s str,
-    ) -> impl Iterator<Item = &'a NodeEnum> + 's {
+        after: Option<usize>,
+    ) -> impl Iterator<Item = (usize, &'a NodeEnum)> + 's {
+        let after = after.map_or(self.pos, |after| after.max(self.pos));
         let start = self
             .function_stmts
-            .partition_point(|&(other, position)| (other, position) <= (name, self.pos));
+            .partition_point(|&(other, position)| (other, position) <= (name, after));
         self.function_stmts
             .get(start..)
             .unwrap_or_default()
             .iter()
             .take_while(move |&&(other, _)| other == name)
-            .filter_map(|&(_, position)| self.stmts.get(position).copied())
+            .filter_map(|&(_, position)| Some((position, *self.stmts.get(position)?)))
     }
 
     /// The number of statements that the file runs, including those that don't parse.
