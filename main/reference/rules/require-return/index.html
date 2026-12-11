@@ -1401,12 +1401,12 @@
 end without one: PL/pgSQL returns there for them (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L691"><code>plpgsql_compile_callback</code></a>).</p>
 <p>The rule reports a function when no <code>RETURN</code> of its body can be reached, so that every
 call that doesn't raise an error fails, and when some path reaches the end of the body,
-whatever the values of the conditions: an <code>IF</code> without <code>ELSE</code>, a <code>WHILE</code> or <code>FOR</code> loop,
-which may run zero times unless its condition is <code>true</code> or its bounds are constants that
-make it run, an <code>EXIT</code> from a labelled block, or an exception handler that
-doesn't return. Constants are literals and what Postgres certainly folds to one without a
-catalog, like <code>NOT false</code> and <code>1::int</code>, but not an operator like <code>1 + 1</code>, which can be
-redefined. Such a function only fails for the values that take that path, like a
+whatever the values of the conditions: an <code>IF</code> without <code>ELSE</code>, unless a condition is
+<code>true</code>, a <code>WHILE</code> or <code>FOR</code> loop, which may run zero times unless its condition is <code>true</code> or
+its bounds are constants that make it run, an <code>EXIT</code> from a labelled block, or an exception
+handler that doesn't return. Constants are literals and what Postgres certainly folds to
+one without a catalog, like <code>NOT false</code> and <code>1::int</code>, but not an operator like <code>1 + 1</code>,
+which can be redefined. A branch whose condition is <code>false</code> or <code>NULL</code> is never taken. Such a function only fails for the values that take that path, like a
 trigger function that handles <code>INSERT</code> and <code>UPDATE</code> but is also fired on <code>DELETE</code>. With
 the option <code>report</code> set to <code>"certain"</code>, it only reports the functions that always fail.</p>
 <div class="highlight"><pre><span></span><code><span class="p">{</span>
