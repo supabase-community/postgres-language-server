@@ -9161,3 +9161,112 @@ end $$;
     // The parameter in the same statement is.
     assert_eq!(file.definition(file.at("n;", 0)), [(1, "n")]);
 }
+
+/// Without a connection, the catalog of `db.schemaFile` serves the type checks and hover, with
+/// the DDL of the file applied on top. A schema file that can't be read, or that was exported
+/// before 0.27, fails the configuration, which keeps the settings it had.
+#[pgls_test_utils::db_test]
+async fn the_schema_file_serves_requests_without_a_database(test_db: PgPool) {
+    test_db
+        .execute("create table schema_file_items (id int, name text);")
+        .await
+        .expect("Failed to setup test database");
+    let snapshot = pgls_catalog::Snapshot::load(&test_db).await.unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(
+        folder.path().join("schema.json"),
+        serde_json::to_string(&snapshot).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(folder.path().join("old.json"), r#"{ "schemas": [] }"#).unwrap();
+
+    let workspace = WorkspaceServer::new();
+    let project_key = workspace
+        .register_project_folder(RegisterProjectFolderParams {
+            path: Some(folder.path().to_path_buf()),
+            real_path: None,
+        })
+        .unwrap();
+    let configure = |schema_file: &str| {
+        workspace.update_settings(UpdateSettingsParams {
+            project_key,
+            configuration: PartialConfiguration {
+                db: Some(PartialDatabaseConfiguration {
+                    disable_connection: Some(true),
+                    schema_file: Some(schema_file.to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            gitignore_matches: vec![],
+            vcs_base_path: None,
+            workspace_directory: Some(folder.path().to_path_buf()),
+            replace: true,
+        })
+    };
+    configure("schema.json").unwrap();
+
+    let path = PgLSPath::new(folder.path().join("a.sql"));
+    let content = "create table schema_file_orders (id int);\n\
+        select nmae from schema_file_items;\n\
+        select id from schema_file_orders;\n\
+        select length(1);\n";
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .unwrap();
+    // The type checks, with `schema_file_orders` from the file.
+    let typecheck_categories = || {
+        let mut categories: Vec<String> = workspace
+            .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+                project_key,
+                path: path.clone(),
+                categories: RuleCategories::all(),
+                max_diagnostics: 100,
+                only: vec![],
+                skip: vec![],
+            })
+            .unwrap()
+            .diagnostics
+            .iter()
+            .filter_map(|diagnostic| diagnostic.category())
+            .map(|category| category.name().to_string())
+            .filter(|name| {
+                name.starts_with("lint/unknown") || name == "lint/functionArgumentMismatch"
+            })
+            .collect();
+        categories.sort();
+        categories
+    };
+    let expected = ["lint/functionArgumentMismatch", "lint/unknownColumn"];
+    assert_eq!(typecheck_categories(), expected);
+
+    let offset = content.find("schema_file_items;").unwrap() + 2;
+    let blocks = workspace
+        .on_hover(OnHoverParams {
+            generation: None,
+            project_key,
+            path: path.clone(),
+            position: u32::try_from(offset).unwrap().into(),
+        })
+        .unwrap()
+        .markdown_blocks;
+    assert!(
+        blocks.iter().any(|block| block.contains("- name: text")),
+        "{blocks:?}"
+    );
+
+    for (schema_file, reason) in [
+        ("missing.json", "os error 2"),
+        ("old.json", "exported by a version before 0.27"),
+    ] {
+        let error = configure(schema_file).unwrap_err().to_string();
+        assert!(error.contains("`db.schemaFile`"), "{error}");
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(typecheck_categories(), expected);
+    }
+}

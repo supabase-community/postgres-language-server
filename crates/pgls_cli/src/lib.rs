@@ -383,6 +383,10 @@ fn resolve_path_arguments(configuration: &mut PartialConfiguration, working_dire
             .as_mut()
             .and_then(|migrations| migrations.migrations_dir.as_mut()),
         configuration.vcs.as_mut().and_then(|vcs| vcs.root.as_mut()),
+        configuration
+            .db
+            .as_mut()
+            .and_then(|db| db.schema_file.as_mut()),
     ];
     for path in paths.into_iter().flatten() {
         if !path.is_empty() && Path::new(path.as_str()).is_relative() {
