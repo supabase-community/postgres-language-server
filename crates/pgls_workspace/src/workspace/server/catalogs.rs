@@ -650,7 +650,7 @@ mod tests {
     use super::{CATALOG_IDLE_TIMEOUT, CatalogError, CatalogStatus, LoadId, POOL_IDLE_TIMEOUT};
     use crate::{
         diagnostics::DatabaseConnectionError,
-        settings::DatabaseSettings,
+        settings::{DatabaseSettings, SchemaFiles},
         workspace::{ProjectKey, SnapshotScope, UpdateSettingsParams},
     };
 
@@ -980,7 +980,7 @@ mod tests {
             replace: true,
         };
         core.state
-            .update_settings(without_database, &mut effects)
+            .update_settings(without_database, &SchemaFiles::default(), &mut effects)
             .expect("valid settings");
         assert_eq!(effects, [Effect::DropConnection { key: key() }]);
         // The load in flight is kept until it returns, so that a request with the settings from

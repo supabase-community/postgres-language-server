@@ -5411,6 +5411,90 @@ async fn a_change_of_an_extended_file_reloads_the_configuration() -> Result<()> 
     Ok(())
 }
 
+/// Writes the schema of `pool` to `path`, like `schema-export`.
+async fn export_schema(pool: &PgPool, path: &Path) -> Result<()> {
+    let snapshot = pgls_catalog::Snapshot::load(pool).await?;
+    std::fs::write(path, serde_json::to_string(&snapshot)?)?;
+    Ok(())
+}
+
+/// Without a database, the type checks use the catalog of `db.schemaFile`, and a change of the
+/// file reloads it.
+#[pgls_test_utils::db_test]
+async fn a_change_of_the_schema_file_reloads_it(test_db: PgPool) -> Result<()> {
+    test_db
+        .execute("create table schema_file_items (id int)")
+        .await?;
+    let root = tempfile::tempdir()?;
+    let schema_file = root.path().join("schema.json");
+    export_schema(&test_db, &schema_file).await?;
+    std::fs::write(
+        root.path().join(ConfigName::pgls_jsonc()),
+        r#"{ "db": { "disableConnection": true, "schemaFile": "schema.json" } }"#,
+    )?;
+
+    let factory = ServerFactory::default();
+    let (service, client) = factory
+        .create_with_fs(
+            None,
+            DynRef::Owned(Box::new(OsFileSystem::new(root.path().to_path_buf()))),
+        )
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+
+    server
+        .initialize_with_root(Uri::from_file_path(root.path()).unwrap())
+        .await?;
+    server.initialized().await?;
+
+    let document = Uri::from_file_path(root.path().join("a.sql")).unwrap();
+    server
+        .open_named_document(
+            "select name from schema_file_items;",
+            document.clone(),
+            "sql",
+        )
+        .await?;
+    let unknown_column =
+        |diagnostics: &[lsp::Diagnostic]| diagnostics.iter().any(is_database_backed);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !unknown_column(&wait_for_diagnostics_of(&mut receiver, &document).await?) {}
+        anyhow::Ok(())
+    })
+    .await
+    .context("the type checks didn't use the schema file")??;
+
+    test_db
+        .execute("alter table schema_file_items add column name text")
+        .await?;
+    export_schema(&test_db, &schema_file).await?;
+    drain_notifications(&mut receiver);
+    server
+        .notify(
+            "workspace/didChangeWatchedFiles",
+            DidChangeWatchedFilesParams {
+                changes: vec![FileEvent {
+                    uri: Uri::from_file_path(&schema_file).unwrap(),
+                    typ: FileChangeType::CHANGED,
+                }],
+            },
+        )
+        .await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while unknown_column(&wait_for_diagnostics_of(&mut receiver, &document).await?) {}
+        anyhow::Ok(())
+    })
+    .await
+    .context("the schema file wasn't reloaded")??;
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
 /// The user configuration and the files a configuration extends are watched too.
 #[tokio::test]
 async fn the_user_configuration_and_extended_files_are_watched() -> Result<()> {

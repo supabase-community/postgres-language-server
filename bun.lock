@@ -15,6 +15,9 @@
     },
     "packages/@postgres-language-server/backend-jsonrpc": {
       "name": "@postgres-language-server/backend-jsonrpc",
+      "devDependencies": {
+        "@anomaly/tear": "0.3.0",
+      },
       "optionalDependencies": {
         "@postgres-language-server/cli-darwin-arm64": "<placeholder>",
         "@postgres-language-server/cli-darwin-x64": "<placeholder>",
@@ -44,12 +47,27 @@
       "name": "@postgres-language-server/wasm",
       "version": "0.0.0",
       "devDependencies": {
+        "@anomaly/tear": "0.3.0",
         "@playwright/test": "^1.50.0",
         "typescript": "^5.0.0",
       },
     },
   },
   "packages": {
+    "@anomaly/tear": ["@anomaly/tear@0.3.0", "", { "optionalDependencies": { "@anomaly/tear-cli-darwin-arm64": "0.3.0", "@anomaly/tear-cli-darwin-x64": "0.3.0", "@anomaly/tear-cli-linux-arm64": "0.3.0", "@anomaly/tear-cli-linux-x64": "0.3.0", "@anomaly/tear-cli-win32-arm64": "0.3.0", "@anomaly/tear-cli-win32-x64": "0.3.0" }, "peerDependencies": { "@jest/globals": ">=29.0.0", "effect": "^4.0.0", "jest": ">=29.0.0", "jest-environment-node": ">=29.0.0", "jest-runner": ">=29.0.0", "typescript": ">=5.0.0", "vitest": ">=1.0.0" }, "optionalPeers": ["@jest/globals", "effect", "jest", "jest-environment-node", "jest-runner", "typescript", "vitest"], "bin": { "tear": "bin/tear.mjs" } }, "sha512-yqQzf/uuQ4JKgnU/M2a3+4Wa7IUlueaO+mES8IXvg9Dxxb6VhgImEoODmkyCmDwyk0V0tmWg20TAimGz0qIeQg=="],
+
+    "@anomaly/tear-cli-darwin-arm64": ["@anomaly/tear-cli-darwin-arm64@0.3.0", "", { "os": "darwin", "cpu": "arm64" }, "sha512-feIaSqSA+0r/Azwbf4wMBbj7TtA5TE/jLebJLpiwyr9eARbHMiMEZOfQXuQ/LjNDGKVbtmr09NFMRfbEHrwCpw=="],
+
+    "@anomaly/tear-cli-darwin-x64": ["@anomaly/tear-cli-darwin-x64@0.3.0", "", { "os": "darwin", "cpu": "x64" }, "sha512-XPVhTfxao+ZL5NyyNUalH2qPX3d3f//WKFcUJAtCC3RF01fIslv/irvaCLoisppixhSH2wV/Oc5LXMt98+hXhw=="],
+
+    "@anomaly/tear-cli-linux-arm64": ["@anomaly/tear-cli-linux-arm64@0.3.0", "", { "os": "linux", "cpu": "arm64" }, "sha512-fWSvL8/yLmARP9LdT9+FgzKz4Rk28X54uOpAPp/X97SQYGnm6d9FqHmXH//oq+yymT/DuwuEO6h19SpGD5xy2A=="],
+
+    "@anomaly/tear-cli-linux-x64": ["@anomaly/tear-cli-linux-x64@0.3.0", "", { "os": "linux", "cpu": "x64" }, "sha512-9miG+yqRiNztWOBYnpUypsxHx7AOZlufhrlys7clrhCbKrkeRt5bMz+VYQd0xkeT9mhLgqy2+zqGkUnl+u6OXw=="],
+
+    "@anomaly/tear-cli-win32-arm64": ["@anomaly/tear-cli-win32-arm64@0.3.0", "", { "os": "win32", "cpu": "arm64" }, "sha512-e9bbW1XxtfsUcv4Uk3gPMfYM4o/TLmHXe/AOjUcd1AoOfaZ7D06d8ZyIBHptdOO9l9Yh3JO6wK8pZU9Hd7fXPw=="],
+
+    "@anomaly/tear-cli-win32-x64": ["@anomaly/tear-cli-win32-x64@0.3.0", "", { "os": "win32", "cpu": "x64" }, "sha512-snCyQKtQmW2IoI6M52TAxXwbgB6UXiK5sApBr/gRPX30XrPelgyB/E4Eh+NXWSlhamRIVqtwxUP8Ya3c6gLlZw=="],
+
     "@oxfmt/binding-android-arm-eabi": ["@oxfmt/binding-android-arm-eabi@0.34.0", "", { "os": "android", "cpu": "arm" }, "sha512-sqkqjh/Z38l+duOb1HtVqJTAj1grt2ttkobCopC/72+a4Xxz4xUgZPFyQ4HxrYMvyqO/YA0tvM1QbfOu70Gk1Q=="],
 
     "@oxfmt/binding-android-arm64": ["@oxfmt/binding-android-arm64@0.34.0", "", { "os": "android", "cpu": "arm64" }, "sha512-1KRCtasHcVcGOMwfOP9d5Bus2NFsN8yAYM5cBwi8LBg5UtXC3C49WHKrlEa8iF1BjOS6CR2qIqiFbGoA0DJQNQ=="],

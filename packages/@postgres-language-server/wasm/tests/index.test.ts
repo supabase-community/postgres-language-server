@@ -823,3 +823,16 @@ describe("Schema-based Workspace completions and hover", () => {
     expect(hoverWithoutSchema).toBeNull();
   });
 });
+
+// =============================================================================
+// Loading Tests
+// =============================================================================
+
+describe("loadWasm", () => {
+  test("concurrent callers share one module", async () => {
+    // A fresh copy of common.ts, whose module isn't loaded yet.
+    const { loadWasm } = await import("../src/common.ts?concurrent-callers");
+    const [first, second] = await Promise.all([loadWasm(), loadWasm()]);
+    expect(first).toBe(second);
+  });
+});

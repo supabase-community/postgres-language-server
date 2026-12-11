@@ -50,12 +50,14 @@
     "build:ts": "bun run gen:schema-types && tsc -p tsconfig.build.json && cp src/snapshot.d.ts src/configuration.d.ts dist/ && cp wasm/pgls.wasm wasm/pgls.js dist/",
     "build:ts:release-assets": "tsc -p tsconfig.build.json && cp src/snapshot.d.ts src/configuration.d.ts dist/ && cp wasm/pgls.wasm wasm/pgls.js dist/",
     "build:types": "bun run gen:schema-types && tsc --declaration --emitDeclarationOnly --outDir dist && cp src/snapshot.d.ts src/configuration.d.ts dist/",
-    "test": "bun test",
+    "test": "bun test && bun run test:tear",
+    "test:tear": "tear test tests/load-wasm.tear.ts tests/worker.tear.ts --runs 200 && TEAR_CALL_TIMEOUT_MS=60000 tear test tests/workspace.tear.ts --runs 100",
     "test:e2e": "playwright test",
     "test:e2e:ui": "playwright test --ui",
     "test:e2e:install": "playwright install chromium"
   },
   "devDependencies": {
+    "@anomaly/tear": "0.3.0",
     "@playwright/test": "^1.50.0",
     "typescript": "^5.0.0"
   }
