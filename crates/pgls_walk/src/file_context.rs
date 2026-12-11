@@ -67,6 +67,9 @@ pub struct AnalysedFileContext<'a> {
     body_catalog: Option<Catalog>,
     /// The function whose PL/pgSQL body the current statement is in, see [`Self::begin_body`].
     body: Option<BodyFunction>,
+    /// The `DO` block that ran last, until the next statement that runs: the statements of its
+    /// body come after it, and see the catalog from before it, see [`Self::in_do_block`].
+    do_block: Option<&'a NodeEnum>,
     /// The catalog with the statements after the current one applied, once a statement of a
     /// PL/pgSQL body had a finding, see [`Self::resolution`].
     later_catalog: OnceCell<Catalog>,
@@ -128,6 +131,7 @@ impl<'a> AnalysedFileContext<'a> {
             catalog,
             body_catalog: None,
             body: None,
+            do_block: None,
             later_catalog: OnceCell::new(),
             session,
             starts: Vec::new(),
@@ -294,13 +298,14 @@ impl<'a> AnalysedFileContext<'a> {
     /// that looks at the statement: lint rules, the editor features, and the catalog, which gets
     /// the columns of the relation a view or `CREATE TABLE AS` creates from its output.
     ///
-    /// A PL/pgSQL body runs when its function is called, after the statements of the file that
-    /// come after the function, like the `CREATE TABLE` of a table it fills, or the function it
-    /// calls. A finding of a statement of a body is only kept if it is also one with the catalog
-    /// after the rest of the file, see [`Self::later_catalog`].
+    /// A PL/pgSQL function body runs when the function is called, after the statements of the
+    /// file that come after the function, like the `CREATE TABLE` of a table it fills, or the
+    /// function it calls. A finding of a statement of a function body is only kept if it is also
+    /// one with the catalog after the rest of the file, see [`Self::later_catalog`]. The body of a
+    /// `DO` block runs in place, see [`Self::in_do_block`].
     ///
     /// Cost: one resolution of the statement, see [`resolve`], and a second one for a statement
-    /// of a PL/pgSQL body with findings.
+    /// of a PL/pgSQL function body with findings.
     pub fn resolution(&self, stmt: &AnalysableStatement) -> &Resolution {
         debug_assert!(
             self.stmts
@@ -328,7 +333,7 @@ impl<'a> AnalysedFileContext<'a> {
                 .map(|function| (function, self.body_transition_tables()));
             let mut resolution =
                 self.resolve_with(&stmt.root, self.catalog(), function, sql, references);
-            if stmt.is_plpgsql() && !resolution.findings.is_empty() {
+            if stmt.is_plpgsql() && !self.in_do_block() && !resolution.findings.is_empty() {
                 // Only for the findings.
                 let later =
                     self.resolve_with(&stmt.root, self.later_catalog(), function, sql, false);
@@ -668,10 +673,24 @@ impl<'a> AnalysedFileContext<'a> {
         self.body.as_ref()?.transition_tables.as_deref()
     }
 
-    /// The statements of a PL/pgSQL body ended: the next statement sees the catalog of the file.
+    /// Whether the current statement is one of the body of a `DO` block. Postgres compiles and
+    /// runs the body when the `DO` runs ([`plpgsql_inline_handler`]), so its statements see the
+    /// catalog from before the `DO`, and the `DO` changes the catalog of the file after them, see
+    /// [`Self::end_body`].
+    ///
+    /// [`plpgsql_inline_handler`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_handler.c#L316
+    pub fn in_do_block(&self) -> bool {
+        self.do_block.is_some()
+    }
+
+    /// The statements of a PL/pgSQL body ended: the next statement sees the catalog of the file,
+    /// after the `DO` block whose body they were, if they were one.
     pub fn end_body(&mut self) {
         self.body_catalog = None;
         self.body = None;
+        if let Some(stmt) = self.do_block.take() {
+            self.catalog.apply(stmt, self.session.search_path(), None);
+        }
     }
 
     /// Moves to the next statement.
@@ -679,7 +698,8 @@ impl<'a> AnalysedFileContext<'a> {
     /// A statement that `runs` updates the session, and the catalog too if `updates_catalog`.
     /// Statements in the bodies of SQL functions are only analysed, not executed. A statement on
     /// placeholder names, like psql's `:name`, still takes its locks and changes the transaction,
-    /// but the catalog can't follow it.
+    /// but the catalog can't follow it. A `DO` block changes the catalog after the statements of
+    /// its body, see [`Self::in_do_block`].
     ///
     /// A view, `CREATE TABLE AS` or `SELECT INTO` creates a relation with the output columns of
     /// its query, from the statement's [`Self::resolution`]. If nothing resolved the statement,
@@ -687,7 +707,9 @@ impl<'a> AnalysedFileContext<'a> {
     /// function context.
     pub fn next(&mut self, runs: bool, updates_catalog: bool) {
         if runs && let Some(stmt) = self.stmts.get(self.pos) {
-            if updates_catalog {
+            if updates_catalog && matches!(stmt, NodeEnum::DoStmt(_)) {
+                self.do_block = Some(stmt);
+            } else if updates_catalog {
                 let output = creates_relation_from_query(stmt)
                     .then(|| self.resolve(stmt).output.as_ref()?.columns())
                     .flatten();
