@@ -44,7 +44,7 @@ Postgres Language Server official CLI. Use it to check the health of your projec
 - **`parse`** &mdash; 
   Parses a SQL file (or standard input) and writes the parse tree as a protobuf `ParseResult` message.
 - **`schema-export`** &mdash; 
-  Exports the database schema to JSON for use with WASM bindings.
+  Exports the database schema to JSON, for `db.schemaFile` and the WASM bindings.
 
 
 ## postgres-language-server version
@@ -275,7 +275,7 @@ Parses a SQL file (or standard input) and writes the parse tree as a protobuf `P
 
 ## postgres-language-server schema-export
 
-Exports the database schema to JSON for use with WASM bindings. Writes to stdout by default, or to a file if --output is specified.
+Exports the database schema to JSON, for `db.schemaFile` and the WASM bindings. Writes to stdout by default, or to a file if --output is specified.
 
 **Usage**: **`postgres-language-server`** **`schema-export`** \[**`-c`**=_`URL`_\] \[**`-o`**=_`PATH`_\]
 
@@ -399,6 +399,8 @@ Exports the database schema to JSON for use with WASM bindings. Writes to stdout
 - **`--conn-timeout-secs`**=_`ARG`_ &mdash; 
   The connection timeout in seconds.
   Default: `10`.
+- **`--schema-file`**=_`PATH`_ &mdash; 
+  A schema file that `postgres-language-server schema-export` wrote, relative to the configuration file, or to the working directory as an argument. Type checks, completions and hover use it when no database is connected, or when the connection fails. A connected database takes precedence.
 - **`--disable-db`** &mdash; 
   Actively disable all database-related features.
 

@@ -833,6 +833,10 @@ export interface PartialDatabaseConfiguration {
    */
   port?: number;
   /**
+   * A schema file that `postgres-language-server schema-export` wrote, relative to the configuration file, or to the working directory as an argument. Type checks, completions and hover use it when no database is connected, or when the connection fails. A connected database takes precedence.
+   */
+  schemaFile?: string;
+  /**
    * The schemas that unqualified names are looked up in, like the `search_path` of Postgres. Schema names or glob patterns like `["public", "app_*"]`. Default: `["public"]`.
    */
   searchPath?: StringSet;

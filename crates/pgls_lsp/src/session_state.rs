@@ -528,13 +528,17 @@ impl SessionState {
                 }
                 // The session doesn't know which database a document has. The other documents
                 // checked without theirs are probed: those of this database find it and are
-                // checked again, those of a database that is still down are not.
+                // checked again, those of a database that is still down are not. As any other
+                // probe, it starts the count of the probes after a backoff again: one during the
+                // backoff of a database that is back would leave a document past its probes stale.
                 for other in 0..self.slots.len() {
                     let flagged = self
                         .slots
-                        .get(other)
+                        .get_mut(other)
                         .filter(|s| other != slot as usize && s.open && s.checked_without_database);
-                    if let Some(uri) = flagged.map(|s| s.uri.clone()) {
+                    if let Some(s) = flagged {
+                        s.retries = 0;
+                        let uri = s.uri.clone();
                         self.probe(uri, effects);
                     }
                 }
@@ -1397,6 +1401,95 @@ mod tests {
             retry_after: None,
         };
         assert_eq!(run_of(&step(&mut state, reachable)).0, state.by_uri[&down]);
+    }
+
+    /// Round 91 of the `lsp_steps` fuzz target: a database stays down past the probes after its
+    /// backoffs. The probe after a run of a document of another database probes the document
+    /// (#1692) during the backoff, which didn't start its count again, so it got no probe after
+    /// the backoff. Nothing probed it again, and it kept its diagnostics without the database
+    /// after the database came back.
+    #[test]
+    fn a_document_past_its_probes_is_probed_again_after_another_probe() {
+        let document =
+            |name: &str| Uri::from_str(&format!("file:///workspace/{name}.sql")).unwrap();
+        let (up, down) = (document("up"), document("down"));
+        let backoff = Duration::from_secs(5);
+        // Steps `event` at `now` and does the effects as a workspace would whose database of
+        // `down` is reachable if `back`, until nothing is left to do. Returns the runs of `down`.
+        let drive = |state: &mut SessionState, now: Duration, event: Event, back: bool| {
+            let (mut events, mut runs) = (VecDeque::from([event]), 0);
+            for _ in 0..1_000 {
+                let Some(event) = events.pop_front() else {
+                    return runs;
+                };
+                let mut effects = Vec::new();
+                state.step(now, event, |w| generation_of(&w), &mut effects);
+                for effect in effects {
+                    events.push_back(match effect {
+                        Effect::Analyse(analyse) => {
+                            runs += usize::from(analyse.uri == down);
+                            Event::Analysed {
+                                slot: analyse.slot,
+                                run: analyse.run,
+                                diagnostics: Some(Vec::new()),
+                                without_database: analyse.uri == down && !back,
+                            }
+                        }
+                        Effect::Send { .. } => Event::Sent,
+                        Effect::Probe { uri } => {
+                            let reachable = uri == up || back;
+                            Event::Probed {
+                                reachable,
+                                retry_after: (!reachable).then_some(backoff),
+                            }
+                        }
+                        Effect::RefreshEditorFeatures => continue,
+                    });
+                }
+            }
+            panic!("the session never settles");
+        };
+        // Fires the timers until none is left. Returns the runs of `down`.
+        let timers = |state: &mut SessionState, now: &mut Duration, back: bool| {
+            let mut runs = 0;
+            for _ in 0..2 * PROBE_RETRIES_MAX {
+                let Some(at) = state.next_deadline() else {
+                    return runs;
+                };
+                *now = at;
+                runs += drive(state, at, Event::Timer, back);
+            }
+            panic!("the timers never stop");
+        };
+
+        let mut state = state();
+        let mut now = Duration::ZERO;
+        for uri in [&up, &down] {
+            let opened = Event::DidOpen {
+                uri: uri.clone(),
+                version: 0,
+                text: "select 1;".into(),
+            };
+            drive(&mut state, now, opened, false);
+        }
+        // `down`'s database stays down past every probe after a backoff.
+        timers(&mut state, &mut now, false);
+        // `up` changes. The probe after its run finds its database, and probes `down`, whose
+        // database is still down.
+        let changed = Event::DidChange {
+            uri: up.clone(),
+            version: 1,
+            text: "select 2;".into(),
+        };
+        drive(&mut state, now, changed, false);
+        now = state.next_deadline().expect("the change is debounced");
+        drive(&mut state, now, Event::Timer, false);
+        // `down`'s database is back: `down` is checked again after the backoff.
+        assert_eq!(
+            timers(&mut state, &mut now, true),
+            1,
+            "a document checked without its database isn't checked again"
+        );
     }
 
     /// A closed document's slot is reused once its clear is sent.
