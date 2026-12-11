@@ -11,8 +11,8 @@ use crate::{
         has_opaque_items, is_system_column, may_be_output_name,
     },
 };
-use pgls_catalog::TypeInfo;
 use pgls_catalog::typing::Type;
+use pgls_catalog::{TypeInfo, TypeKind};
 
 /// Reports a column reference that matches no column, or columns of several FROM items, and a
 /// qualifier that matches no FROM item. Port of the lookups of [`transformColumnRef`]:
@@ -217,14 +217,20 @@ fn resolve_qualified_column(r: &mut Resolver, qualifier: &str, name: &str, locat
             r.record_function_name(declared, location, 2);
             return;
         }
-        // The lookup matches any parameter, whose type it doesn't know.
-        Some((declared, _)) if !r.is_scalar_plpgsql_name(declared) => {
-            r.record_function_name(declared, location, 1);
+        Some((declared, _)) => {
             let row = r.function_name_row_type(declared);
-            r.check_field(row, qualifier, name, location);
-            return;
+            // The lookup matches any parameter, whose type it doesn't know, and PL/pgSQL skips a
+            // scalar one.
+            let composite = row
+                .as_ref()
+                .is_some_and(|row| row.kind == Some(TypeKind::Composite));
+            if composite || !r.is_scalar_plpgsql_name(declared) {
+                r.record_function_name(declared, location, 1);
+                r.check_field(row, qualifier, name, location);
+                return;
+            }
         }
-        Some(_) | None => {}
+        None => {}
     }
     // A label or the function's name without the name, a variable or parameter that may be a
     // record, or a common table expression that isn't in FROM.

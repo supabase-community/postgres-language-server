@@ -19,7 +19,7 @@ use pgls_query::protobuf::{
     PLpgSqlStmt, PLpgSqlStmtBlock, PLpgSqlTrigtype, PLpgSqlTypeType, PLpgSqlVar, TypeName,
     p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
 };
-use pgls_query::{CASE_VARIABLE_PREFIX, Identifier, NameParts, NodeEnum, QualifiedName};
+use pgls_query::{CASE_VARIABLE_PREFIX, Identifier, NodeEnum, QualifiedName};
 use pgls_query_ext::{
     function_body::{EmbeddedKind, EmbeddedStatement},
     plpgsql_body::{DeclaredVariable, PlpgsqlBody, VariableLocation},
@@ -656,8 +656,7 @@ impl PlpgsqlNames {
     /// row type, as do three names. Runs after [`Self::scope_aliases`], since `x` may be an alias.
     /// `params` are the function's parameters.
     ///
-    /// Cost: O(variables × variables of the blocks around them × aliases), once per function,
-    /// and a parse of each qualified name.
+    /// Cost: O(variables × variables of the blocks around them × aliases), once per function.
     ///
     /// [`plpgsql_parse_wordtype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1514
     /// [`plpgsql_parse_cwordtype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1555
@@ -685,28 +684,24 @@ impl PlpgsqlNames {
             else {
                 continue;
             };
-            let copied = if word.contains('.') {
-                FunctionContext::parse_declared_type(word).and_then(|type_name| {
-                    let names = NameParts::of(&type_name.names)?;
-                    let [first, second] = names.as_slice() else {
-                        return None;
-                    };
-                    let block = block?;
-                    match self.lookup_qualified_at(block, variable.dno, &[first, second], params) {
-                        Some((found, 2)) => Some(found),
-                        _ => None,
-                    }
-                })
-            } else {
-                let word = Identifier::new(word).name();
-                block
-                    .and_then(|block| self.lookup_at(block, variable.dno, &word))
+            let names = Identifier::split_names(word).unwrap_or_default();
+            let copied = match names.as_slice() {
+                [word] => block
+                    .and_then(|block| self.lookup_at(block, variable.dno, word))
                     .or_else(|| {
                         params
                             .iter()
                             .position(|param| param.name.as_deref() == Some(word.as_str()))
                             .map(PlpgsqlName::Param)
+                    }),
+                // `label.x` or `function.param`, unless it is a column `table.column`.
+                [first, second] => block
+                    .and_then(|block| {
+                        let names = [first.as_str(), second.as_str()];
+                        self.lookup_qualified_at(block, variable.dno, &names, params)
                     })
+                    .and_then(|(found, used)| (used == 2).then_some(found)),
+                _ => None,
             };
             let copied = copied.filter(|&copied| copied != PlpgsqlName::Alias);
             let row_type_name = match copied {
