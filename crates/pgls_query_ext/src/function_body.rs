@@ -553,14 +553,15 @@ fn statement_range(body: &str, stmt: &pgls_query::protobuf::RawStmt) -> Option<T
     ))
 }
 
-/// The string constant after an `AS` token whose value is the `AS` option of the function. A
-/// default of a parameter can have the same text, so the value alone doesn't locate it.
+/// The string constant after an `AS` token whose value is the string body of the function, see
+/// [`CreateFunctionStmt::string_body`]. A default of a parameter can have the same text, so the
+/// value alone doesn't locate it.
 pub(crate) fn string_body(
     create_fn: &CreateFunctionStmt,
     tokens: &[ScanToken],
     sql: &str,
 ) -> Option<StringBody> {
-    let value = create_fn.option_value("as")?;
+    let value = create_fn.string_body()?;
     tokens.iter().enumerate().find_map(|(i, as_token)| {
         if as_token.token() != Token::As {
             return None;

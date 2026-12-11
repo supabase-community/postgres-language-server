@@ -2153,6 +2153,19 @@ async fn plpgsql_bodies_are_formatted() {
     );
 }
 
+/// A function with both a string body and a `RETURN` body, which Postgres rejects, is formatted
+/// with its string as written: it isn't read as a PL/pgSQL body.
+#[tokio::test]
+async fn a_plpgsql_function_with_a_string_and_a_return_body_is_formatted() {
+    let content =
+        "create function f() returns int language plpgsql as ' begin return 1; end' return 1;\n";
+
+    assert_eq!(
+        format_content(content),
+        "create function f()\nreturns int\nlanguage plpgsql\nas $$ begin return 1; end$$\nreturn 1;\n"
+    );
+}
+
 #[tokio::test]
 async fn a_plpgsql_body_with_a_comment_is_left_as_written() {
     let content = "create function f() returns int language plpgsql as $$\nbegin\n  -- the answer\n  return 42;\nend $$;\n";
