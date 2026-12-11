@@ -3,8 +3,9 @@
 //! fuzz target.
 //!
 //! A session is a list of the editor's actions: it opens, edits, replaces, saves and closes
-//! documents, sends requests and cancels some of them, waits, and changes the configuration. With
-//! a database, it also breaks the database and repairs it. The session also seeds random pauses
+//! documents, sends requests and cancels some of them, waits, and changes the settings that
+//! switch the server's paths ([`Setting`]). With a database, it also breaks the database and
+//! repairs it. The session also seeds random pauses
 //! of the client before it reads the server's messages ([`ReadPauses`]). The orders of the
 //! session's own events are explored by the scheduler's tests; this one checks the shell around
 //! them: the transport, the blocking pool and a slow client. [`Session::generate`] reads a
@@ -53,6 +54,8 @@ use std::time::{Duration, Instant};
 
 use arbitrary::Unstructured;
 use pgls_configuration::database::PartialDatabaseConfiguration;
+use pgls_configuration::inlay_hints::ParameterNameHints;
+use pgls_configuration::templating::Template;
 use pgls_configuration::{Merge, PartialConfiguration};
 use pgls_fs::MemoryFileSystem;
 use pgls_workspace::DynRef;
@@ -161,6 +164,9 @@ pub const SNIPPETS: &[&str] = &[
     "", " ", ";", "\n", "\r\n", "\r", "(", ")", "'", "$$", "é", "😀", "select", " from t", "1",
     ",", "--", "/*", "*/", "table",
 ];
+
+/// What edits insert too: the placeholders of the template syntaxes, see [`Setting::Template`].
+const PLACEHOLDERS: &[&str] = &["%s", "%[1]d", "%%", "{}", "{0}", "{name}", "{{"];
 
 /// The panics of this test binary so far, see [`Simulation::count_panics`].
 static PANICS: AtomicUsize = AtomicUsize::new(0);
@@ -457,6 +463,81 @@ pub(super) enum DatabaseFault {
     PermissionDenied,
 }
 
+/// A setting of the configuration that the client overrides. Each switches a path of the server:
+/// a feature on or off, or the way it reads or writes the documents. A session that kept the
+/// defaults never formatted a document (#1735).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Setting {
+    Linter(bool),
+    Formatter(bool),
+    /// Whether the formatter leaves the bodies of functions as written.
+    SkipFnBodies(bool),
+    Typecheck(bool),
+    InlayHints(bool),
+    ParameterNames(ParameterNameHints),
+    SemanticTokens(bool),
+    /// The template syntax of every document. Edits insert the [`PLACEHOLDERS`] of each.
+    Template(Template),
+}
+
+impl Setting {
+    /// The weights of the settings, in the order of the variants. The linter as often as the
+    /// others together: its changes rerun the analysis of every document.
+    const WEIGHTS: [u32; 8] = [7, 1, 1, 1, 1, 1, 1, 1];
+
+    fn generate(u: &mut Unstructured) -> arbitrary::Result<Setting> {
+        let kind = Action::weighted(u, &Self::WEIGHTS)?;
+        Self::generate_kind(u, kind)
+    }
+
+    /// A value of every setting, read from `seed`: the settings a session starts with, so that
+    /// every value is as likely as the defaults from the first action on.
+    fn initial(seed: u64) -> Vec<Setting> {
+        let bytes = seed.to_le_bytes();
+        let mut u = Unstructured::new(&bytes);
+        (0..Self::WEIGHTS.len())
+            .map(|kind| Self::generate_kind(&mut u, kind))
+            .collect::<arbitrary::Result<_>>()
+            .unwrap_or_default()
+    }
+
+    /// A setting of the `kind`th variant.
+    fn generate_kind(u: &mut Unstructured, kind: usize) -> arbitrary::Result<Setting> {
+        Ok(match kind {
+            0 => Setting::Linter(u.arbitrary()?),
+            1 => Setting::Formatter(u.arbitrary()?),
+            2 => Setting::SkipFnBodies(u.arbitrary()?),
+            3 => Setting::Typecheck(u.arbitrary()?),
+            4 => Setting::InlayHints(u.arbitrary()?),
+            5 => Setting::ParameterNames(*u.choose(&[
+                ParameterNameHints::All,
+                ParameterNameHints::Literals,
+                ParameterNameHints::None,
+            ])?),
+            6 => Setting::SemanticTokens(u.arbitrary()?),
+            _ => Setting::Template(*u.choose(&[
+                Template::None,
+                Template::GoPrintf,
+                Template::RustFmt,
+            ])?),
+        })
+    }
+
+    /// The section and the key of the setting in the configuration, and its value.
+    fn entry(self) -> (&'static str, &'static str, Value) {
+        match self {
+            Self::Linter(enabled) => ("linter", "enabled", json!(enabled)),
+            Self::Formatter(enabled) => ("format", "enabled", json!(enabled)),
+            Self::SkipFnBodies(skip) => ("format", "skipFnBodies", json!(skip)),
+            Self::Typecheck(enabled) => ("typecheck", "enabled", json!(enabled)),
+            Self::InlayHints(enabled) => ("inlayHints", "enabled", json!(enabled)),
+            Self::ParameterNames(names) => ("inlayHints", "parameterNames", json!(names)),
+            Self::SemanticTokens(enabled) => ("semanticTokens", "enabled", json!(enabled)),
+            Self::Template(syntax) => ("templating", "syntax", json!(syntax)),
+        }
+    }
+}
+
 /// What the editor does. `document` picks one of the open documents, modulo their number, and
 /// `start`, `end` and `at` pick characters modulo the length of its text.
 #[derive(Clone, Debug)]
@@ -504,10 +585,8 @@ pub(super) enum Action {
     Wait {
         millis: u64,
     },
-    /// Sets the configuration overrides of the client.
-    SetLinter {
-        enabled: bool,
-    },
+    /// Sets one of the configuration overrides of the client.
+    Configure(Setting),
     /// Tells the server that the configuration file changed.
     ReloadConfiguration,
     /// Checks the server as the end of the session does, see [`Simulation::settle`].
@@ -522,7 +601,7 @@ impl Action {
     /// The actions without a database and their weights, see [`Action::generate`]. Waits,
     /// configuration changes and settles are frequent: the server's concurrent work interleaves
     /// at them, and a settle checks the result before later actions replace it.
-    const EDITOR_WEIGHTS: [u32; 11] = [3, 8, 1, 1, 1, 1, 6, 4, 3, 2, 2];
+    const EDITOR_WEIGHTS: [u32; 11] = [3, 8, 1, 1, 1, 1, 6, 4, 6, 2, 2];
 
     /// The most characters an edit replaces.
     const EDIT_LENGTH_MAX: usize = 4;
@@ -540,9 +619,13 @@ impl Action {
         Ok(text)
     }
 
-    /// What an edit inserts: a snippet three times as often as a statement.
+    /// What an edit inserts: a snippet three times as often as a statement or a placeholder.
     fn snippet(u: &mut Unstructured) -> arbitrary::Result<String> {
-        let choices = if u.ratio(3, 4)? { SNIPPETS } else { STATEMENTS };
+        let choices = match Self::weighted(u, &[3, 1, 1])? {
+            0 => SNIPPETS,
+            1 => STATEMENTS,
+            _ => PLACEHOLDERS,
+        };
         Ok(u.choose(choices)?.to_string())
     }
 
@@ -613,9 +696,7 @@ impl Action {
             7 => Action::Wait {
                 millis: u.int_in_range(0..=WAIT_MILLIS_MAX - 1)?,
             },
-            8 => Action::SetLinter {
-                enabled: u.arbitrary()?,
-            },
+            8 => Action::Configure(Setting::generate(u)?),
             9 => Action::ReloadConfiguration,
             _ => Action::Settle,
         })
@@ -625,7 +706,8 @@ impl Action {
 /// The actions of a session, and the pauses of the client before it reads.
 #[derive(Clone, Debug)]
 pub struct Session {
-    /// The seed of the client's [`ReadPauses`].
+    /// The seed of the client's [`ReadPauses`] and of the settings the session starts with
+    /// ([`Setting::initial`]).
     seed: u64,
     /// The longest of the client's [`ReadPauses`]; zero without pauses.
     delay_max: Duration,
@@ -793,20 +875,24 @@ impl TestDatabase {
     }
 }
 
-/// The overrides the client sets: the linter and the database fault.
-#[derive(Clone, Copy, Debug, Default)]
+/// The overrides the client sets: the settings and the database fault.
+#[derive(Clone, Debug, Default)]
 struct Overrides {
-    linter: Option<bool>,
+    /// The sections of the configuration with the settings set so far.
+    sections: serde_json::Map<String, Value>,
     database: DatabaseFault,
 }
 
 impl Overrides {
+    fn set(&mut self, setting: Setting) {
+        let (section, key, value) = setting.entry();
+        let section = self.sections.entry(section).or_insert_with(|| json!({}));
+        section[key] = value;
+    }
+
     /// The parameters of `pgls/set_configuration_overrides`.
-    fn params(self, database: Option<&TestDatabase>) -> Value {
-        let mut overrides = serde_json::Map::new();
-        if let Some(enabled) = self.linter {
-            overrides.insert("linter".to_string(), json!({ "enabled": enabled }));
-        }
+    fn params(&self, database: Option<&TestDatabase>) -> Value {
+        let mut overrides = self.sections.clone();
         if let Some(db) = database.and_then(|database| database.overrides(self.database)) {
             overrides.insert("db".to_string(), db);
         }
@@ -1052,7 +1138,7 @@ impl Connection {
     /// pauses its reading as `pauses` says.
     async fn start(
         database: Option<&TestDatabase>,
-        overrides: Overrides,
+        overrides: &Overrides,
         pauses: Option<ReadPauses>,
     ) -> Self {
         let factory = ServerFactory::default()
@@ -1223,7 +1309,7 @@ impl Connection {
         }
     }
 
-    async fn set_overrides(&mut self, overrides: Overrides, database: Option<&TestDatabase>) {
+    async fn set_overrides(&mut self, overrides: &Overrides, database: Option<&TestDatabase>) {
         self.request(
             "pgls/set_configuration_overrides",
             overrides.params(database),
@@ -1379,7 +1465,8 @@ impl Simulation {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let mut simulation = Self::start(database, session.pauses()).await;
+            let settings = Setting::initial(session.seed);
+            let mut simulation = Self::start(database, session.pauses(), settings).await;
             for action in session.actions {
                 simulation.act(action).await;
                 simulation.check_panics();
@@ -1408,15 +1495,22 @@ impl Simulation {
         );
     }
 
-    async fn start(database: Option<TestDatabase>, pauses: ReadPauses) -> Self {
-        let connection =
-            Connection::start(database.as_ref(), Overrides::default(), Some(pauses)).await;
+    async fn start(
+        database: Option<TestDatabase>,
+        pauses: ReadPauses,
+        settings: Vec<Setting>,
+    ) -> Self {
+        let mut overrides = Overrides::default();
+        for setting in settings {
+            overrides.set(setting);
+        }
+        let connection = Connection::start(database.as_ref(), &overrides, Some(pauses)).await;
         Self {
             connection,
             database,
             uris: std::array::from_fn(|index| Server::uri(&format!("simulation/{index}.sql"))),
             documents: Default::default(),
-            overrides: Overrides::default(),
+            overrides,
             requests: HashMap::new(),
             panics: PANICS.load(Ordering::SeqCst),
         }
@@ -1628,17 +1722,17 @@ impl Simulation {
             Action::Wait { millis } => {
                 tokio::time::sleep(Duration::from_millis(millis)).await;
             }
-            Action::SetLinter { enabled } => {
-                self.overrides.linter = Some(enabled);
+            Action::Configure(setting) => {
+                self.overrides.set(setting);
                 self.connection
-                    .set_overrides(self.overrides, self.database.as_ref())
+                    .set_overrides(&self.overrides, self.database.as_ref())
                     .await;
             }
             Action::ReloadConfiguration => self.reload_configuration().await,
             Action::SetDatabase(fault) => {
                 self.overrides.database = fault;
                 self.connection
-                    .set_overrides(self.overrides, self.database.as_ref())
+                    .set_overrides(&self.overrides, self.database.as_ref())
                     .await;
             }
             Action::TerminateBackends => {
@@ -1743,7 +1837,7 @@ impl Simulation {
         if self.database.is_some() {
             self.overrides.database = DatabaseFault::None;
             self.connection
-                .set_overrides(self.overrides, self.database.as_ref())
+                .set_overrides(&self.overrides, self.database.as_ref())
                 .await;
             // A fault can fail a catalog load that is still in flight, e.g. `TerminateBackends`
             // kills its connections, and its backoff starts only when it returns. Once the server
@@ -1756,7 +1850,7 @@ impl Simulation {
         self.receive_until_idle().await;
 
         // The fresh server is the reference, without delays.
-        let mut fresh = Connection::start(self.database.as_ref(), self.overrides, None).await;
+        let mut fresh = Connection::start(self.database.as_ref(), &self.overrides, None).await;
         for (index, slot) in self.documents.iter().enumerate() {
             if let Some(document) = slot.open() {
                 fresh
