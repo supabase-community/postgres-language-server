@@ -21,6 +21,7 @@ mod plpgsql_type;
 mod reindex_stmt;
 mod select_stmt;
 mod star;
+mod transaction_stmt;
 mod type_cast;
 mod type_name;
 mod vacuum_stmt;

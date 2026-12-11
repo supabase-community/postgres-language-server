@@ -106,13 +106,18 @@ impl LinterRule for PreferLowerVolatility {
             return Vec::new();
         }
         // The queries and expressions of the body, as the analyser parsed them for the rules
-        // that run on each. One of them that wasn't found or doesn't parse is unknown.
+        // that run on each. One of them that wasn't found or doesn't parse is unknown. The
+        // arguments of a cursor are one statement each.
         let body: Vec<_> = plpgsql
             .body_statements()
             .iter()
             .filter(|stmt| stmt.is_plpgsql())
             .collect();
-        if body.len() != function.expressions().count() {
+        let arguments: usize = function
+            .statements()
+            .filter_map(|stmt| Some(function.cursor_parameters(stmt)?.len().saturating_sub(1)))
+            .sum();
+        if body.len() != function.expressions().count() + arguments {
             return Vec::new();
         }
         let search_path = ctx.session().search_path();
@@ -222,6 +227,7 @@ impl PreferLowerVolatility {
                 catalog: ctx.catalog(),
                 search_path,
                 function: stmt.function.as_ref(),
+                // Trigger functions return nothing, so they aren't checked.
                 transition_tables: None,
                 sql: stmt.sql.as_deref(),
                 collect_references: true,

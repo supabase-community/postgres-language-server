@@ -1,0 +1,82 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- Transaction commands and COPY where rows are needed: a cursor or RETURN QUERY.
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+create table items (id int);
+create procedure p() language plpgsql as $$
+declare
+  r record;
+  c refcursor;
+begin
+  for r in execute 'commit' loop
+    null;
+  end loop;
+  open c for execute 'copy items to stdout';
+  open c for execute 'start transaction';
+  open c for rollback;
+end
+$$;
+create function f() returns setof int language plpgsql as $$
+begin
+  return query execute 'copy items from ''/tmp/items''';
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This FOR loop opens a cursor over a statement that returns no rows.
+  
+  i Postgres fails with "cannot open COMMIT query as cursor" when it runs it.
+  
+  i Open the cursor over a query, and run the statement on its own.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This OPEN opens a cursor over a statement that returns no rows.
+  
+  i Postgres fails with "cannot open COPY query as cursor" when it runs it.
+  
+  i Open the cursor over a query, and run the statement on its own.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This OPEN opens a cursor over a statement that returns no rows.
+  
+  i Postgres fails with "cannot open START TRANSACTION query as cursor" when it runs it.
+  
+  i Open the cursor over a query, and run the statement on its own.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This OPEN opens a cursor over a statement that returns no rows.
+  
+  i Postgres fails with "cannot open ROLLBACK query as cursor" when it runs it.
+  
+  i Open the cursor over a query, and run the statement on its own.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This RETURN QUERY runs a COPY, which returns no rows.
+  
+  i Postgres fails with "COPY query does not return tuples" when it runs it.
+  
+  i Return the rows of a query, and run the statement on its own.

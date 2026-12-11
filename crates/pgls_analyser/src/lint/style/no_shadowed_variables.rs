@@ -2,6 +2,7 @@ use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, RuleScope};
 use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
+use pgls_resolve::PlpgsqlShadowed;
 
 declare_lint_rule! {
     /// A variable of a PL/pgSQL function or `DO` block that has the name of a variable of an
@@ -12,7 +13,8 @@ declare_lint_rule! {
     /// plain name there is easily meant for the outer one. The variables are those declared in a
     /// block, the variable of an integer or cursor `FOR` loop, the arguments of a cursor and the
     /// names that `ALIAS FOR` declares; the shadowed ones also include those PL/pgSQL declares
-    /// itself, like `FOUND` and the `SQLERRM` of an exception handler. Postgres warns about the same declarations with
+    /// itself, like `FOUND` and the `SQLERRM` of an exception handler, and for an alias, the
+    /// aliases of enclosing blocks. Postgres warns about the same declarations with
     /// `plpgsql.extra_warnings = 'shadowed_variables'` ([`decl_varname`]). Parameters are
     /// reported by `noShadowedParameters`.
     ///
@@ -112,18 +114,32 @@ impl LinterRule for NoShadowedVariables {
                 continue;
             };
             let name = &alias.name;
-            let diagnostic = LinterDiagnostic::new(
-                rule_category!(),
-                Some(span),
-                markup! { "The alias "<Emphasis>{name}</Emphasis>" shadows a variable of an enclosing block." },
-            );
-            let diagnostic = match name_range(shadowed.dno) {
-                Some(shadowed) => diagnostic.detail(Some(shadowed), "The shadowed variable is declared here."),
-                None => diagnostic.note(markup! { "PL/pgSQL declares the variable "<Emphasis>{name}</Emphasis>" itself." }),
+            let diagnostic = match shadowed {
+                PlpgsqlShadowed::Variable(shadowed) => {
+                    let diagnostic = LinterDiagnostic::new(
+                        rule_category!(),
+                        Some(span),
+                        markup! { "The alias "<Emphasis>{name}</Emphasis>" shadows a variable of an enclosing block." },
+                    );
+                    match name_range(shadowed.dno) {
+                        Some(shadowed) => diagnostic.detail(Some(shadowed), "The shadowed variable is declared here."),
+                        None => diagnostic.note(markup! { "PL/pgSQL declares the variable "<Emphasis>{name}</Emphasis>" itself." }),
+                    }
+                }
+                PlpgsqlShadowed::Alias(shadowed) => LinterDiagnostic::new(
+                    rule_category!(),
+                    Some(span),
+                    markup! { "The alias "<Emphasis>{name}</Emphasis>" shadows an alias of an enclosing block." },
+                )
+                .detail(shadowed.declaration, "The shadowed alias is declared here."),
             };
-            diagnostics.push(diagnostic.note(
-                "Where the alias is in scope, the outer variable can only be read qualified with the label of its block. Rename the alias.",
-            ));
+            let outer = match shadowed {
+                PlpgsqlShadowed::Variable(_) => "variable",
+                PlpgsqlShadowed::Alias(_) => "alias",
+            };
+            diagnostics.push(diagnostic.note(format!(
+                "Where the alias is in scope, the outer {outer} can only be read qualified with the label of its block. Rename the alias."
+            )));
         }
         diagnostics
     }

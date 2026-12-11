@@ -6,7 +6,7 @@
 **Sources**: inspired by [`plpgsql_check/into-without-data`](https://github.com/okbob/plpgsql_check)
 
 ## Description
-`INTO` on an `INSERT`, `UPDATE`, `DELETE` or `MERGE` without `RETURNING`, or `RETURN QUERY` or a cursor over a statement that returns no rows.
+`INTO` on an `INSERT`, `UPDATE`, `DELETE` or `MERGE` without `RETURNING`, `RETURN QUERY` or a cursor over a statement that returns no rows, or `EXECUTE` of a `SELECT INTO`.
 
 In PL/pgSQL, `INTO` stores the first row that a statement returns in variables. An
 `INSERT`, `UPDATE`, `DELETE` or `MERGE` only returns rows with `RETURNING`, so with `INTO`
@@ -26,6 +26,17 @@ also for the constant string of `OPEN ... FOR EXECUTE` and `FOR ... IN EXECUTE`,
 does `INTO` on the constant string of an `EXECUTE`
 ([`exec_stmt_dynexecute`](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4553)).
 The query of a bound cursor is checked where an `OPEN` or a `FOR` loop opens the cursor.
+
+Transaction commands and `COPY` return no rows either, so a cursor and `RETURN QUERY`
+can't run them, and a cursor can't be opened over a constant string with several
+statements ("cannot open multi-query plan as cursor"). `RETURN QUERY EXECUTE` runs each
+statement of the string, which must all return rows, and the `INTO` of an `EXECUTE` takes
+the rows of the last one.
+
+`EXECUTE` fails on a `SELECT INTO` as the last statement of the string, which sets its
+result: "EXECUTE of SELECT ... INTO is not implemented"
+([`exec_stmt_dynexecute`](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4505)).
+Use `EXECUTE ... INTO` to store the row in variables, or `CREATE TABLE ... AS`.
 
 To count the rows that the statement changed, use `GET DIAGNOSTICS ... = ROW_COUNT`.
 
