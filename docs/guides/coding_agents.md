@@ -59,7 +59,7 @@ The agent may still skip the check. `check` exits with a non-zero code when it f
 
 `--changed` compares the commits of the branch with the base branch, so it doesn't see changes that aren't committed yet. Set `vcs.defaultBranch` in `postgres-language-server.jsonc` to leave out `--since` (see [Files and VCS](vcs_integration.md#process-only-changed-files)).
 
-Without a database, `check` fails with a `database/connection` error when a connection is configured. Add `--disable-db` to run only the checks that don't need one (see [Connection failures](configure_database.md#connection-failures)).
+Without a database, `check` fails with a `database/connection` error when a connection is configured. Add `--disable-db` to run only the checks that don't need one (see [Connection failures](configure_database.md#connection-failures)). For an agent without database credentials, commit a schema file that `schema-export` wrote and set `db.schemaFile`: the type checks then run against it, with the same results on every run (see [Type checking without a database](../features/type_checking.md#without-a-database)).
 
 ## Reporters
 
