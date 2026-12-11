@@ -484,8 +484,7 @@ pub(super) enum Action {
         line: u32,
         character: u32,
     },
-    /// Saves a document. The server doesn't ask for saves, and ignores one a client sends
-    /// anyway.
+    /// Saves a document, which probes its database if it was checked without it.
     Save {
         document: usize,
     },
@@ -1190,9 +1189,8 @@ impl Connection {
 
     /// Sends a notification, without waiting for its handler.
     async fn notify(&mut self, method: &str, params: impl Serialize) {
-        // tower-lsp handles the protocol's `$/` notifications itself, and drops `didSave`, which
-        // the server has no handler for.
-        if !method.starts_with("$/") && method != "textDocument/didSave" {
+        // tower-lsp handles the protocol's `$/` notifications itself.
+        if !method.starts_with("$/") {
             self.notifications_sent += 1;
         }
         let message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
