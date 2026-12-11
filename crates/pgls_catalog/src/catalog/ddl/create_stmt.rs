@@ -4,7 +4,7 @@ use pgls_query::{
     protobuf::{CreateStmt, TableLikeOption},
 };
 
-use crate::catalog::{Catalog, key, overlay::column_info};
+use crate::catalog::{Catalog, Key, key, overlay::column_info};
 use crate::lookup::{ColumnInfo, Origin, RelationInfo, RelationKind};
 use crate::{Generated, Identity};
 
@@ -44,7 +44,50 @@ pub(super) fn create_table(
     if c.skip_existing_relation(&new_key, n.if_not_exists) {
         return;
     }
+    let table = new_table(c, n, new_key, kind, search_path);
+    // A column of an inheritance child that is also defined by the table or inherited from
+    // another parent is kept when the parent drops it. Partitions have a single parent and no
+    // columns of their own.
+    let new_key = key(&table.relation.schema, &table.relation.name);
+    if table.merged && n.partbound.is_none() && !table.parents.is_empty() {
+        c.children_with_own_columns.insert(new_key.clone());
+    }
+    for parent in table.parents {
+        c.children.push(parent, new_key.clone());
+    }
+    c.define_relation(table.relation);
+}
 
+impl Catalog {
+    /// The table that the `CREATE TABLE` `n` creates, as the catalog sees it before the
+    /// statement, without creating it. `None` if it creates none, like without a schema to
+    /// create it in. With `IF NOT EXISTS`, the table may already exist, which this doesn't
+    /// check.
+    ///
+    /// Cost: that of applying the statement, without changing the catalog.
+    pub fn created_table(&self, n: &CreateStmt, search_path: &[String]) -> Option<RelationInfo> {
+        let new_key = self.relation_creation_key(n.relation.as_ref()?, search_path)?;
+        Some(new_table(self, n, new_key, RelationKind::Table, search_path).relation)
+    }
+}
+
+/// What `CREATE TABLE` defines.
+struct NewTable {
+    relation: RelationInfo,
+    /// The tables that it inherits from.
+    parents: Vec<Key>,
+    /// Whether a column is defined more than once, or an unknown one might be.
+    merged: bool,
+}
+
+/// The table that `n` creates at `new_key`, as `c` sees it before the statement.
+fn new_table(
+    c: &Catalog,
+    n: &CreateStmt,
+    new_key: Key,
+    kind: RelationKind,
+    search_path: &[String],
+) -> NewTable {
     let mut columns: Option<Vec<ColumnInfo>> = Some(Vec::new());
     // Whether a column is defined more than once, or an unknown one might be.
     let mut merged = false;
@@ -127,28 +170,22 @@ pub(super) fn create_table(
         }
     }
 
-    // A column of an inheritance child that is also defined by the table or inherited from
-    // another parent is kept when the parent drops it. Partitions have a single parent and no
-    // columns of their own.
-    if merged && n.partbound.is_none() && !parents.is_empty() {
-        c.children_with_own_columns.insert(new_key.clone());
-    }
-    for parent in parents {
-        c.children.push(parent, new_key.clone());
-    }
-
     let kind = if n.partspec.is_some() {
         RelationKind::PartitionedTable
     } else {
         kind
     };
-    c.define_relation(RelationInfo {
-        schema: new_key.0,
-        name: new_key.1,
-        kind,
-        columns,
-        origin: Origin::File,
-    });
+    NewTable {
+        relation: RelationInfo {
+            schema: new_key.0,
+            name: new_key.1,
+            kind,
+            columns,
+            origin: Origin::File,
+        },
+        parents,
+        merged,
+    }
 }
 
 /// Merges a column definition into an earlier one with the same name: an inherited column

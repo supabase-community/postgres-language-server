@@ -6,7 +6,7 @@ use pgls_catalog::typing::Type;
 use pgls_catalog::{Catalog, CatalogBase, Snapshot};
 use pgls_postgres_regress::Verdict;
 use pgls_query::{NodeEnum, protobuf::PLpgSqlExpr};
-use pgls_query_ext::plpgsql_body::PlpgsqlBody;
+use pgls_query_ext::{function_body::EmbeddedKind, plpgsql_body::PlpgsqlBody};
 
 use super::tests::database;
 use super::*;
@@ -158,6 +158,19 @@ impl<'a> Body<'a> {
     fn with_variable_conflict_setting(mut self, setting: Option<&str>) -> Self {
         let mut snapshot = database().snapshot().as_ref().clone();
         snapshot.version.plpgsql_variable_conflict = setting.map(str::to_owned);
+        self.database = Some(Arc::new(CatalogBase::new(Arc::new(snapshot))));
+        self
+    }
+
+    /// The function in the test database whose types in `pg_catalog` have their kinds: `record`
+    /// a pseudo-type, the others base types.
+    fn with_type_kinds(mut self) -> Self {
+        let mut snapshot = database().snapshot().as_ref().clone();
+        for ty in &mut snapshot.types {
+            if ty.schema == "pg_catalog" {
+                ty.typtype = if ty.name == "record" { "p" } else { "b" }.into();
+            }
+        }
         self.database = Some(Arc::new(CatalogBase::new(Arc::new(snapshot))));
         self
     }
@@ -438,7 +451,7 @@ fn known_transition_tables_hide_only_their_names() {
         end $$";
     let tables = [TransitionTable {
         name: "users".to_owned(),
-        table: None,
+        columns: None,
     }];
     let body = Body::new(sql).with_transition_tables(&tables);
     assert_eq!(
@@ -471,7 +484,6 @@ fn known_transition_tables_hide_only_their_names() {
 
 #[test]
 fn known_transition_tables_have_the_columns_of_their_table() {
-    let setup = "create table events (a int, b text)";
     let sql = "create function tg() returns trigger language plpgsql as $$
         begin
           perform new_rows.a, b from new_rows;
@@ -479,14 +491,27 @@ fn known_transition_tables_have_the_columns_of_their_table() {
           perform r.c from new_rows as r (x);
           return null;
         end $$";
+    // The columns of the table as the trigger sees it, like a table created after the function,
+    // which the catalog of the function doesn't have.
+    let search_path = vec!["public".to_owned()];
+    let mut catalog = Catalog::from_base(database());
+    for stmt in pgls_query::parse("create table events (a int, b text);")
+        .expect("valid setup")
+        .stmts()
+    {
+        crate::apply_resolved(&mut catalog, stmt, &search_path);
+    }
+    let columns = catalog
+        .relation(Some("public"), "events", &search_path)
+        .found()
+        .and_then(|relation| relation.columns);
+    assert!(columns.is_some());
     let tables = [TransitionTable {
         name: "new_rows".to_owned(),
-        table: Some(("public".to_owned(), "events".to_owned())),
+        columns,
     }];
     assert_eq!(
-        Body::after(setup, sql)
-            .with_transition_tables(&tables)
-            .findings(),
+        Body::new(sql).with_transition_tables(&tables).findings(),
         [
             FindingKind::UnknownColumn {
                 relation: None,
@@ -501,9 +526,9 @@ fn known_transition_tables_have_the_columns_of_their_table() {
     // Without the table of its triggers, its columns aren't known.
     let tables = [TransitionTable {
         name: "new_rows".to_owned(),
-        table: None,
+        columns: None,
     }];
-    Body::after(setup, sql)
+    Body::new(sql)
         .with_transition_tables(&tables)
         .assert_valid();
 }
@@ -729,7 +754,10 @@ end $$";
         .map(|(declared, shadowed)| {
             (
                 format!("{}@{}", declared.name, declared.lineno),
-                shadowed.map(|shadowed| shadowed.lineno),
+                shadowed.map(|shadowed| match shadowed {
+                    PlpgsqlShadowed::Variable(shadowed) => shadowed.lineno,
+                    PlpgsqlShadowed::Alias(_) => -1,
+                }),
             )
         })
         .collect();
@@ -1168,6 +1196,150 @@ fn fields_of_domain_parameters_are_checked() {
 }
 
 #[test]
+fn qualified_type_copies_name_variables_and_parameters() {
+    let body = Body::after(
+        "create table items (id int8, label text);",
+        "create function f(p items) returns void language plpgsql as $$
+        <<top>>
+        declare
+          it items;
+        begin
+          declare it int; c1 top.it%type; c2 f.p%type; c3 c1%type; begin
+            perform c1.id, c2.label, c3.id;
+            perform c1.nope, c2.nope, c3.nope;
+          end;
+        end $$",
+    );
+    let unknown = |relation: &str| FindingKind::UnknownColumn {
+        relation: Some(relation.to_owned()),
+        column: "nope".to_owned(),
+    };
+    assert_eq!(
+        body.findings(),
+        [unknown("c1"), unknown("c2"), unknown("c3")]
+    );
+    assert_eq!(body.output_types()[0], [int8(), text(), int8()]);
+}
+
+#[test]
+fn type_copies_of_rows_have_their_row_type() {
+    let setup = "create table items (id int8, label text);";
+    let sql = "create function f(p items) returns void language plpgsql as $$
+        <<top>>
+        declare
+          it items;
+          c1 it%type;
+          c2 top.it%type;
+          c3 p%type;
+          c4 c1%type;
+          r record;
+          c5 r%type;
+        begin
+        end $$";
+    let search_path = vec!["public".to_owned()];
+    let mut catalog = Catalog::from_base(database());
+    for stmt in pgls_query::parse(setup).expect("valid setup").stmts() {
+        crate::apply_resolved(&mut catalog, stmt, &search_path);
+    }
+    let items = catalog
+        .type_(Some("public"), "items", &search_path)
+        .found()
+        .and_then(|info| info.id)
+        .map(Type::Named);
+    let stmt = pgls_query::parse(sql)
+        .expect("valid sql")
+        .into_root()
+        .expect("one statement");
+    let body = PlpgsqlBody::of(&stmt, sql).expect("a PL/pgSQL body");
+    let function = body.function().expect("a valid PL/pgSQL function");
+    let locations = body.locate(function);
+    let scopes = PlpgsqlNames::of(&stmt, &body, &locations.variables).expect("the names");
+    let types = FunctionContext::plpgsql_datum_types(
+        &stmt,
+        function,
+        &locations.variables,
+        Some(&scopes.names),
+        &catalog,
+        &search_path,
+    );
+    let of = |name: &str| {
+        let variable = scopes
+            .names
+            .variables
+            .iter()
+            .find(|variable| variable.name == name)
+            .expect("the variable");
+        types.get(variable.dno).cloned().flatten()
+    };
+    assert!(items.is_some());
+    for name in ["it", "c1", "c2", "c3", "c4"] {
+        assert_eq!(of(name), items, "{name}");
+    }
+    assert_eq!(of("c5"), None);
+}
+
+#[test]
+fn scalar_qualifiers_are_missing_from_clause_entries() {
+    let body = Body::after(
+        "create table items (id int8, label text); create domain pos as int;",
+        "create function f(p int, q items) returns void language plpgsql as $$
+        <<top>>
+        declare
+          n int;
+          r record;
+          d pos;
+          a alias for n;
+        begin
+          perform n.x, p.x, a.x;
+          perform top.x, r.x, d.x, f.x;
+          perform n.id from items n;
+          perform n.x from (select 1 as n) s;
+          declare r int; q int; begin perform r.x, q.id; end;
+        end $$",
+    )
+    .with_type_kinds();
+    let missing = |name: &str| FindingKind::MissingFromClauseEntry {
+        name: name.to_owned(),
+    };
+    assert_eq!(body.findings(), [missing("n"), missing("p"), missing("a")]);
+}
+
+#[test]
+fn declarations_know_the_aliases_they_shadow() {
+    let sql = "create function f() returns void language plpgsql as $$
+declare x int; a alias for x;
+begin
+  declare a int; b int; begin null; end;
+end $$";
+    let stmt = pgls_query::parse(sql).unwrap().into_root().unwrap();
+    let body = PlpgsqlBody::of(&stmt, sql).unwrap();
+    let function = body.function().unwrap();
+    let locations = body.locate(function);
+    let scopes = PlpgsqlNames::of(&stmt, &body, &locations.variables).unwrap();
+    let declarations: Vec<_> = scopes
+        .names
+        .declared_variables()
+        .into_iter()
+        .filter(|(declared, _)| declared.lineno > 0)
+        .map(|(declared, shadowed)| {
+            let shadowed = shadowed.map(|shadowed| match shadowed {
+                PlpgsqlShadowed::Variable(variable) => format!("variable {}", variable.name),
+                PlpgsqlShadowed::Alias(alias) => format!("alias {}", alias.name),
+            });
+            (declared.name.clone(), shadowed)
+        })
+        .collect();
+    assert_eq!(
+        declarations,
+        [
+            ("x".to_owned(), None),
+            ("a".to_owned(), Some("alias a".to_owned())),
+            ("b".to_owned(), None),
+        ]
+    );
+}
+
+#[test]
 fn fields_of_trigger_rows_have_the_types_of_the_table() {
     let search_path = vec!["public".to_owned()];
     let mut catalog = Catalog::from_base(database());
@@ -1221,6 +1393,63 @@ fn fields_of_trigger_rows_have_the_types_of_the_table() {
             }]
         )]
     );
+}
+
+#[test]
+fn dynamic_parameters_of_trigger_rows_have_the_types_of_the_table() {
+    let search_path = vec!["public".to_owned()];
+    let mut catalog = Catalog::from_base(database());
+    for stmt in pgls_query::parse("create table orders (id int8, total numeric);")
+        .expect("valid setup")
+        .stmts()
+    {
+        crate::apply_resolved(&mut catalog, stmt, &search_path);
+    }
+    let row = catalog
+        .type_(Some("public"), "orders", &search_path)
+        .found()
+        .and_then(|info| info.id)
+        .expect("the row type of orders");
+    let sql = "create function tg() returns trigger language plpgsql as $$
+        begin
+          execute 'select $1' using new.id;
+          return new;
+        end $$";
+    let stmt = pgls_query::parse(sql)
+        .expect("valid sql")
+        .into_root()
+        .expect("one statement");
+    let body = PlpgsqlBody::of(&stmt, sql).expect("a PL/pgSQL body");
+    let (dynamic, function) = FunctionContext::plpgsql_statements(&stmt, &body)
+        .into_iter()
+        .find(|(statement, _)| statement.kind == EmbeddedKind::PlpgsqlDynamicStatement)
+        .expect("the dynamic SQL");
+    let function = function.expect("its context");
+    let root = pgls_query::parse(&dynamic.sql)
+        .expect("valid sql")
+        .into_root()
+        .expect("one statement");
+    let types = |function: &FunctionContext| -> Vec<Option<Type>> {
+        resolve(ResolveParams {
+            stmt: &root,
+            catalog: &catalog,
+            search_path: &search_path,
+            function: Some(function),
+            transition_tables: None,
+            sql: None,
+            collect_references: false,
+            collect_lookups: false,
+        })
+        .output
+        .and_then(|output| output.columns())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|column| column.ty)
+        .collect()
+    };
+    assert_eq!(types(&function.with_trigger_row(row)), [int8()]);
+    // Without the table of the triggers, `new.id` has no type.
+    assert_eq!(types(&function), [None]);
 }
 
 /// Counts of what the expressions of the PL/pgSQL functions in the regression suite reference.

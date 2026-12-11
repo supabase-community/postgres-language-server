@@ -1,0 +1,42 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- The statements of a DO block run in its transaction, after those before them. Postgres can't
+-- create an index concurrently in it.
+do $$
+begin
+  -- expect_lint/lockTimeoutWarning
+  create index authors_email_idx on authors (email);
+end $$;
+
+do $$
+begin
+  -- expect_lint/lockTimeoutWarning
+  alter table authors add column email text;
+  set local lock_timeout = '1s';
+  alter table books add column isbn text;
+end $$;
+
+```
+
+# Diagnostics
+lint/lockTimeoutWarning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Statement takes SHARE lock on public.authors while creating index authors_email_idx without lock timeout set.
+  
+  i This blocks writes to the table indefinitely if another transaction holds a conflicting lock.
+  
+  i Run 'SET LOCAL lock_timeout = '2s';' before this statement.
+  
+
+
+lint/lockTimeoutWarning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Statement takes ACCESS EXCLUSIVE lock on public.authors without lock timeout set.
+  
+  i This can block all operations on the table indefinitely if another transaction holds a conflicting lock.
+  
+  i Run 'SET LOCAL lock_timeout = '2s';' before this statement and retry the migration if it times out.

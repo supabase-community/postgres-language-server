@@ -69,7 +69,8 @@ pub(super) mod faults;
 
 use super::Server;
 use super::simulation::{
-    Action, ClientDocument, ClientText, DOCUMENTS, DatabaseFault, DocumentSlot, Session, SplitMix64,
+    Action, ClientDocument, ClientText, DOCUMENTS, DatabaseFault, DocumentSlot, Session, Setting,
+    SplitMix64,
 };
 use crate::documents::Document;
 use crate::session::{DebounceDurations, document_path};
@@ -1178,7 +1179,7 @@ impl World {
                     self.request(doc);
                 }
             }
-            Action::SetLinter { enabled } => self.configure(enabled, workspaces),
+            Action::Configure(Setting::Linter(enabled)) => self.configure(enabled, workspaces),
             Action::SetDatabase(fault) => self.database = matches!(fault, DatabaseFault::None),
             Action::ReloadConfiguration => self.send(Message::Refresh),
             _ => {}

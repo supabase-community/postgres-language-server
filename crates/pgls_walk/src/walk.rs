@@ -116,7 +116,9 @@ pub struct Walk {
 ///   [`CatalogFunctions`].
 /// - The statements and expressions of PL/pgSQL bodies are visited with the function's variables
 ///   in scope. They don't run either, but each sees the changes of the statements of its body
-///   before it, see [`AnalysedFileContext::apply_body_statement`].
+///   before it, see [`AnalysedFileContext::apply_body_statement`]. Those of a `DO` block see the
+///   catalog from before it, which it taints after them, and change the session, since they run
+///   with the `DO`, see [`AnalysedFileContext::in_do_block`].
 /// - The names of a statement with identifier parameters, like psql's `:name`, are placeholders.
 ///   Such a statement is visited and applied to the session (its locks and its effect on the
 ///   transaction), but if it may change the catalog, it taints it instead of being applied to it.
@@ -970,6 +972,50 @@ select * from scratch;";
                 .relation(None, "scratch", &["public".into()])
                 .found()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn do_bodies_see_the_catalog_from_before_the_do() {
+        let sql = "do $$
+begin
+  create temp table scratch (a int);
+  insert into scratch values (1);
+end $$;
+select 1;";
+        let mut seen = Vec::new();
+        walk_file(sql, |stmt, file_context| {
+            let catalog = file_context.catalog();
+            let scratch = catalog
+                .relation(None, "scratch", &["public".into()])
+                .found()
+                .is_some();
+            seen.push((
+                stmt.sql.clone().unwrap(),
+                file_context.in_do_block(),
+                catalog.is_tainted(),
+                scratch,
+            ));
+        });
+        let seen: Vec<_> = seen
+            .iter()
+            .map(|(sql, in_do_block, tainted, scratch)| {
+                (
+                    sql.lines().next().unwrap(),
+                    *in_do_block,
+                    *tainted,
+                    *scratch,
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("do $$", false, false, false),
+                ("create temp table scratch (a int)", true, false, false),
+                ("insert into scratch values (1)", true, false, true),
+                ("select 1;", false, true, false),
+            ]
         );
     }
 

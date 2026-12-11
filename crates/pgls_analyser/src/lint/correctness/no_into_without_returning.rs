@@ -4,6 +4,7 @@ use pgls_console::markup;
 use pgls_diagnostics::Severity;
 use pgls_query::{NodeEnum, protobuf::p_lpg_sql_stmt::Node};
 use pgls_text_size::TextRange;
+use std::borrow::Cow;
 
 declare_lint_rule! {
     /// `INTO` on an `INSERT`, `UPDATE`, `DELETE` or `MERGE` without `RETURNING`, `RETURN QUERY` or a cursor over a statement that returns no rows, or `EXECUTE` of a `SELECT INTO`.
@@ -27,11 +28,13 @@ declare_lint_rule! {
     /// ([`exec_stmt_dynexecute`](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4553)).
     /// The query of a bound cursor is checked where an `OPEN` or a `FOR` loop opens the cursor.
     ///
-    /// Transaction commands and `COPY` return no rows either, so a cursor and `RETURN QUERY`
-    /// can't run them, and a cursor can't be opened over a constant string with several
-    /// statements ("cannot open multi-query plan as cursor"). `RETURN QUERY EXECUTE` runs each
-    /// statement of the string, which must all return rows, and the `INTO` of an `EXECUTE` takes
-    /// the rows of the last one.
+    /// Utility statements return no rows either, except `EXPLAIN`, `SHOW`, and `CALL`, `FETCH`
+    /// and `EXECUTE` depending on what they run
+    /// ([`UtilityReturnsTuples`](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/tcop/utility.c#L2044)).
+    /// So a cursor and `RETURN QUERY` can't run a transaction command, `COPY` or DDL, and a
+    /// cursor can't be opened over a constant string with several statements ("cannot open
+    /// multi-query plan as cursor"). `RETURN QUERY EXECUTE` runs each statement of the string,
+    /// which must all return rows, and the `INTO` of an `EXECUTE` takes the rows of the last one.
     ///
     /// `EXECUTE` fails on a `SELECT INTO` as the last statement of the string, which sets its
     /// result: "EXECUTE of SELECT ... INTO is not implemented"
@@ -126,15 +129,13 @@ impl NoIntoWithoutReturning {
     }
 
     /// The command of a statement that a cursor or `RETURN QUERY` can't run: one of
-    /// [`Self::command_without_rows`], a transaction command or a `COPY`, which have no result
-    /// either ([`UtilityReturnsTuples`]).
-    ///
-    /// [`UtilityReturnsTuples`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/tcop/utility.c#L2044
-    fn command_without_tuples(root: &NodeEnum) -> Option<&'static str> {
-        match root {
-            NodeEnum::TransactionStmt(stmt) => stmt.command_tag(),
-            NodeEnum::CopyStmt(_) => Some("COPY"),
-            _ => Self::command_without_rows(root),
+    /// [`Self::command_without_rows`], or the command tag of a utility statement without a
+    /// result, see [`NodeEnum::utility_returns_tuples`].
+    fn command_without_tuples(root: &NodeEnum) -> Option<Cow<'static, str>> {
+        match root.utility_returns_tuples() {
+            None => Self::command_without_rows(root).map(Cow::Borrowed),
+            Some(true) => None,
+            Some(false) => root.command_tag(),
         }
     }
 
@@ -237,7 +238,7 @@ impl NoIntoWithoutReturning {
         }
         let (root, range) = Self::query(plpgsql, index)?;
         let command = Self::command_without_tuples(root)?;
-        let note = match command {
+        let note = match command.as_ref() {
             "INSERT" | "UPDATE" | "DELETE" | "MERGE" => {
                 "Add RETURNING with the values to loop over, or run the statement on its own."
             }
@@ -288,7 +289,7 @@ impl NoIntoWithoutReturning {
             LinterDiagnostic::new(
                 rule_category!(),
                 range,
-                markup! { "This RETURN QUERY runs a "{command}", which returns no rows." },
+                markup! { "This RETURN QUERY runs a statement that returns no rows." },
             )
             .detail(
                 None,
@@ -306,23 +307,26 @@ mod tests {
     }
 
     /// A cursor over several statements is reported on all of them, a `SELECT INTO` and the
-    /// statement of an `INTO` on the last one.
+    /// statement of an `INTO` on the last one, and `RETURN QUERY EXECUTE` on the first statement
+    /// without rows.
     #[test]
     fn points_at_the_statements_in_the_string() {
         assert_eq!(
             spans(
-                "create function f() returns void language plpgsql as $$
+                "create function f() returns setof int language plpgsql as $$
                 declare c refcursor; r record;
                 begin
                   open c for execute 'select 1; select 2';
                   execute 'select 1; select 2 into t';
                   execute 'select 1; insert into t values (1)' into r;
+                  return query execute 'select 1; vacuum; analyze';
                 end $$"
             ),
             [
                 "select 1; select 2",
                 "select 2 into t",
-                "insert into t values (1)"
+                "insert into t values (1)",
+                "vacuum;"
             ]
         );
     }

@@ -1,0 +1,31 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- The table of the trigger is created after the function: a transition table has its columns,
+-- with their types, as the trigger sees them.
+-- expect_lint/assignmentTypeMismatch
+create function orders_added() returns trigger language plpgsql as $$
+declare
+  n int;
+begin
+  select created into n from new_orders limit 1;
+  return null;
+end
+$$;
+create table orders (id int, created date);
+create trigger orders_added after insert on orders
+  referencing new table as new_orders for each statement execute function orders_added();
+
+```
+
+# Diagnostics
+lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable n is of type integer but the value is of type date.
+  
+  i There is no assignment cast from date to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
+  
+  i Convert the value explicitly, or change the type of the variable or of the result.

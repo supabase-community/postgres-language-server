@@ -8,9 +8,9 @@ check:
   lint/avoidCreateTrigger: 19
   lint/avoidWideLockWindow: 4
   lint/banAlterExtension: 1
-  lint/banAlterFunctionOptions: 4
+  lint/banAlterFunctionOptions: 12
   lint/banAlterGeneratedExpression: 3
-  lint/banAlterRoleOptions: 31
+  lint/banAlterRoleOptions: 32
   lint/banAlterRowLevelSecurity: 2
   lint/banAlterViewOptions: 1
   lint/banCharField: 2
@@ -25,8 +25,9 @@ check:
   lint/banDropTrigger: 15
   lint/banDropType: 5
   lint/banDropView: 10
-  lint/banReplaceViewFunction: 52
+  lint/banReplaceViewFunction: 53
   lint/banReplicaIdentity: 1
+  lint/banSetSchema: 1
   lint/banUpdateWithoutWhere: 1
   lint/creatingEnum: 4
   lint/lockTimeoutWarning: 6

@@ -1,6 +1,21 @@
 use crate::protobuf::ObjectType;
 
 impl ObjectType {
+    /// Whether a statement that names a routine as this kind, `FUNCTION`, `PROCEDURE` or
+    /// `ROUTINE`, finds a procedure if `is_procedure`, else a function. Postgres rejects a
+    /// procedure as a `FUNCTION` and a function as a `PROCEDURE`, "... is not a function"
+    /// ([`LookupFuncWithArgs`]), and skips it for a name without arguments.
+    ///
+    /// [`LookupFuncWithArgs`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c#L2404
+    pub fn finds_routine(self, is_procedure: bool) -> bool {
+        match self {
+            ObjectType::ObjectFunction => !is_procedure,
+            ObjectType::ObjectProcedure => is_procedure,
+            ObjectType::ObjectRoutine => true,
+            _ => false,
+        }
+    }
+
     /// The object type as a noun with its article, e.g. "a view", for diagnostic messages.
     pub fn noun(self) -> &'static str {
         match self {

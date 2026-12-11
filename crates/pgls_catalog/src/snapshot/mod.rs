@@ -30,7 +30,7 @@ pub use roles::*;
 pub use schemas::Schema;
 pub use sequences::Sequence;
 pub use tables::{ReplicaIdentity, Table, TableKind};
-pub use triggers::{Trigger, TriggerAffected, TriggerEvent};
+pub use triggers::{Trigger, TriggerAffected, TriggerEvent, TriggerTiming};
 pub use types::{PostgresType, PostgresTypeAttribute, TypeAttributes};
 pub use versions::Version;
 

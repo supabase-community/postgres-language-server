@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use pgls_query_ext::function_body::{EmbeddedStatement, Language, OffsetMap};
+use pgls_query_ext::function_body::{EmbeddedKind, EmbeddedStatement, Language, OffsetMap};
 use pgls_query_ext::plpgsql_body::PlpgsqlBody;
 use pgls_resolve::FunctionContext;
 use pgls_text_size::{TextRange, TextSize};
@@ -19,6 +19,9 @@ pub struct AnalysableStatement {
     /// [`Self::is_plpgsql`]. Body statements are analysed, but they don't change the catalog of
     /// the file or the session.
     pub function: Option<FunctionContext>,
+    /// What the statement is in the statement that contains it, like an expression of a PL/pgSQL
+    /// body. `None` for a top-level statement.
+    pub kind: Option<EmbeddedKind>,
     /// Set when identifiers of the statement are client-side parameters, like psql's
     /// `:schema.table`. The parsed names are placeholders, so the statement isn't typechecked.
     pub has_identifier_parameters: bool,
@@ -42,6 +45,7 @@ impl AnalysableStatement {
             range,
             sql: None,
             function: None,
+            kind: None,
             has_identifier_parameters: false,
             has_unknown_values: false,
             offsets: OffsetMap::default(),
@@ -58,6 +62,7 @@ impl AnalysableStatement {
     ) -> Self {
         Self {
             offsets: embedded.offsets.clone(),
+            kind: Some(embedded.kind),
             ..Self::new(root, embedded.range + parent_start).with_sql(embedded.sql.as_str())
         }
     }

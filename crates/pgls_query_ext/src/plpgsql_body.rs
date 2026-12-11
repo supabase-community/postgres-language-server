@@ -1938,6 +1938,20 @@ mod tests {
     }
 
     /// Each expression of the function is found by its address, at the location that has it.
+    /// Postgres rejects a function with both a string body and a `BEGIN ATOMIC` or `RETURN` body,
+    /// whose tree has no string body, see [`pgls_query::NodeEnum::string_body`].
+    #[test]
+    fn a_function_with_a_sql_body_has_no_plpgsql_body() {
+        for sql in [
+            "create function f() returns int language plpgsql as ' begin return 1; end' return 1",
+            "create function f() returns int language plpgsql as ' begin return 1; end' begin atomic select 1; end",
+        ] {
+            let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+            assert_eq!(ast.string_body(), None, "{sql}");
+            assert!(PlpgsqlBody::of(&ast, sql).is_none(), "{sql}");
+        }
+    }
+
     #[test]
     fn finds_the_location_of_an_expression() {
         let sql = "create function f(a int) returns int language plpgsql as $$

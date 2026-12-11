@@ -1,0 +1,30 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noShadowedVariables
+-- A variable shadows an alias of an enclosing block.
+create function count_items(n int) returns int language plpgsql as $$
+declare
+  total alias for n;
+begin
+  declare
+    total int := 1;
+  begin
+    return total;
+  end;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noShadowedVariables ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The variable total shadows an alias of an enclosing block.
+  
+  i The shadowed alias is declared here.
+  
+  i Where the variable is in scope, the outer alias can only be read qualified with the label of its block. Rename the variable.

@@ -28,7 +28,8 @@ The rule reads the function as the file leaves it: an `ALTER FUNCTION` after it,
 by name and argument types, sets or resets its `search_path` too, also under the name that
 a later `RENAME TO` or `SET SCHEMA` gives it, and a `CREATE OR REPLACE` after it replaces
 its options, so only that statement is checked. Statements after a `DROP FUNCTION` of it
-are of another function.
+or a `DROP SCHEMA ... CASCADE` of its schema are of another function. A statement for a
+procedure, like `ALTER PROCEDURE`, doesn't change a function, nor the reverse.
 
 A `search_path` set `FROM CURRENT` is the one of the session that creates the function,
 which the rule doesn't know, so only a missing one is reported there. A SQL function with a
