@@ -132,6 +132,11 @@ pub(crate) enum Event {
         version: i32,
         text: String,
     },
+    /// A `didSave`: a document checked without its database is probed again, also once its
+    /// probes after a backoff stopped (see [`PROBE_RETRIES_MAX`]).
+    DidSave {
+        uri: Uri,
+    },
     DidClose {
         uri: Uri,
     },
@@ -385,6 +390,16 @@ impl SessionState {
                 // The run of the old text stays current until the debounce fires, and its
                 // diagnostics are dropped.
                 s.wanted = Some(at);
+            }
+            Event::DidSave { uri } => {
+                let flagged = self
+                    .open_slot(&uri)
+                    .and_then(|slot| self.slots.get_mut(slot as usize))
+                    .filter(|s| s.checked_without_database);
+                if let Some(s) = flagged {
+                    s.retries = 0;
+                    self.probe(uri, effects);
+                }
             }
             Event::DidClose { uri } => {
                 let Some(slot) = self.open_slot(&uri) else {
@@ -1490,6 +1505,68 @@ mod tests {
             1,
             "a document checked without its database isn't checked again"
         );
+    }
+
+    /// Round 93 of the `lsp_steps` fuzz target: a document's database stays down past its probes
+    /// after a backoff, and comes back while nothing else of the document happens. A save of the
+    /// document didn't probe it since #1699 dropped `didSave`, so the document kept its
+    /// diagnostics without the database. A save of a document that wasn't checked without its
+    /// database probes nothing.
+    #[test]
+    fn a_save_probes_a_document_past_its_probes() {
+        let backoff = Duration::from_secs(5);
+        let unreachable = || Event::Probed {
+            reachable: false,
+            retry_after: Some(backoff),
+        };
+        let saved = |state: &mut SessionState| step(state, Event::DidSave { uri: uri() });
+
+        let mut state = state();
+        let (slot, run) = open(&mut state, 0);
+        analysed(&mut state, (slot, run));
+        step(
+            &mut state,
+            Event::Probed {
+                reachable: true,
+                retry_after: None,
+            },
+        );
+        assert!(saved(&mut state).is_empty());
+
+        let run = run_of(&step(&mut state, Event::Refresh));
+        let without = Event::Analysed {
+            slot,
+            run: run.1,
+            diagnostics: Some(Vec::new()),
+            without_database: true,
+        };
+        step(&mut state, without);
+        step(&mut state, unreachable());
+        for _ in 0..PROBE_RETRIES_MAX {
+            timer(&mut state);
+            step(&mut state, unreachable());
+        }
+        assert_eq!(
+            state.next_deadline(),
+            None,
+            "the probes after a backoff stop"
+        );
+        // The database is back.
+        assert!(
+            matches!(saved(&mut state).as_slice(), [Effect::Probe { .. }]),
+            "a save of a document checked without its database doesn't probe it"
+        );
+        let back = step(
+            &mut state,
+            Event::Probed {
+                reachable: true,
+                retry_after: None,
+            },
+        );
+        assert!(matches!(
+            back.as_slice(),
+            [Effect::Analyse(_), Effect::RefreshEditorFeatures]
+        ));
     }
 
     /// A closed document's slot is reused once its clear is sent.

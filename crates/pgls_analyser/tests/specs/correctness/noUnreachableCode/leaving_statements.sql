@@ -6,6 +6,8 @@
 -- expect_lint/noUnreachableCode
 -- expect_lint/noUnreachableCode
 -- expect_lint/noUnreachableCode
+-- expect_lint/noUnreachableCode
+-- expect_lint/noUnreachableCode
 create function f(a int) returns int language plpgsql as $$
 begin
   if a = 1 then
@@ -63,6 +65,25 @@ do $$
 begin
   while true loop
     perform pg_sleep(1);
+  end loop;
+  raise notice 'never';
+end
+$$;
+
+-- Constants without operators: NOT on a boolean and a cast to boolean, and a cast to int.
+do $$
+begin
+  while not false::boolean loop
+    perform pg_sleep(1);
+  end loop;
+  raise notice 'never';
+end
+$$;
+
+create function h() returns int language plpgsql as $$
+begin
+  for i in (1)::int..3 loop
+    return i;
   end loop;
   raise notice 'never';
 end

@@ -4,6 +4,9 @@
 -- expect_lint/requireReturn
 -- expect_lint/requireReturn
 -- expect_lint/requireReturn
+-- expect_lint/requireReturn
+-- expect_lint/requireReturn
+-- expect_lint/requireReturn
 -- No path returns.
 create function f() returns int language plpgsql as $$
 begin
@@ -66,5 +69,31 @@ begin
   return t::regproc;
 exception when undefined_function then
   raise notice 'no function %', t;
+end
+$$;
+
+-- A FOR whose lower bound is above the upper one, and with REVERSE below, never runs its body,
+-- nor does a WHILE whose condition is false.
+create function f() returns int language plpgsql as $$
+begin
+  for i in 3..1 loop
+    return i;
+  end loop;
+end
+$$;
+
+create function f() returns int language plpgsql as $$
+begin
+  for i in reverse -1..(1) loop
+    return i;
+  end loop;
+end
+$$;
+
+create function f() returns int language plpgsql as $$
+begin
+  while not true loop
+    return 1;
+  end loop;
 end
 $$;
