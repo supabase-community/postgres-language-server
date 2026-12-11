@@ -7,7 +7,7 @@ use tracing::info;
 use crate::{
     DynRef, Workspace, WorkspaceError,
     configuration::{ConfigurationLayers, LoadedConfiguration, load_configuration},
-    settings::{FilesSettings, connection_string_error},
+    settings::{FilesSettings, SchemaFile, connection_string_error},
     workspace::{ProjectKey, RegisterProjectFolderParams, UpdateSettingsParams},
 };
 
@@ -39,8 +39,8 @@ pub struct ConfiguredProject {
     pub project_key: ProjectKey,
     /// The folder the project was registered with. Empty for a project without a folder.
     pub folder: PathBuf,
-    /// The files the settings come from: the configuration file and the files it extends. Set
-    /// even if the configuration could not be applied.
+    /// The files the settings come from: the configuration file, the files it extends and its
+    /// schema file. Set even if the configuration could not be applied.
     pub configuration_files: Vec<PathBuf>,
     /// What the user should know about the configuration.
     pub notices: Vec<ConfigurationNotice>,
@@ -133,6 +133,7 @@ pub fn configure_project(
             (directory, _) => directory.or_else(|| folder.clone()),
         };
         let configuration = layers.apply(loaded.configuration);
+        configuration_files.extend(SchemaFile::path_in(&configuration, directory.as_deref()));
         // An invalid connection string only disables the database features, so the user would
         // not notice it otherwise.
         if let Some(error) = configuration.db.as_ref().and_then(connection_string_error) {

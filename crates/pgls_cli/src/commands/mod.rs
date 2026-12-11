@@ -220,7 +220,7 @@ pub enum PgLSCommand {
     /// Cleans the logs emitted by the daemon.
     Clean,
 
-    /// Exports the database schema to JSON for use with WASM bindings.
+    /// Exports the database schema to JSON, for `db.schemaFile` and the WASM bindings.
     /// Writes to stdout by default, or to a file if --output is specified.
     #[bpaf(command("schema-export"))]
     SchemaExport {

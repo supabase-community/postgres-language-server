@@ -1,6 +1,9 @@
 use crate::{
     NodeEnum,
-    protobuf::{CreateFunctionStmt, DefElem, VariableSetKind, VariableSetStmt},
+    protobuf::{
+        CreateFunctionStmt, DefElem, FunctionParameterMode, Node, TypeName, VariableSetKind,
+        VariableSetStmt,
+    },
 };
 
 impl CreateFunctionStmt {
@@ -43,13 +46,17 @@ impl CreateFunctionStmt {
     /// The `SET search_path` clause that the function runs with, and its option, which has the
     /// location of `SET`. The `SET` and `RESET` clauses apply in order, like in
     /// [`update_proconfig_value`]: `RESET search_path`, `SET search_path TO DEFAULT` and
-    /// `RESET ALL` remove the setting. `None` if the function runs with the search path of the
-    /// session that calls it.
+    /// `RESET ALL` remove the setting. After the clauses of the function come those of `later`,
+    /// the actions of the `ALTER FUNCTION` statements after it. `None` if the function runs with
+    /// the search path of the session that calls it.
     ///
     /// [`update_proconfig_value`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/functioncmds.c#L660
-    pub fn search_path_setting(&self) -> Option<(&DefElem, &VariableSetStmt)> {
+    pub fn search_path_setting<'a>(
+        &'a self,
+        later: &[&'a [Node]],
+    ) -> Option<(&'a DefElem, &'a VariableSetStmt)> {
         let mut setting = None;
-        for option in &self.options {
+        for option in self.options.iter().chain(later.iter().copied().flatten()) {
             let Some(NodeEnum::DefElem(def)) = option.node.as_ref() else {
                 continue;
             };
@@ -72,6 +79,26 @@ impl CreateFunctionStmt {
             }
         }
         setting
+    }
+
+    /// The types of the input parameters, which identify the function with its name: those that
+    /// aren't `OUT` or `TABLE` ([`interpret_function_parameter_list`]).
+    ///
+    /// [`interpret_function_parameter_list`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/functioncmds.c#L183
+    pub fn input_types(&self) -> impl Iterator<Item = &TypeName> + Clone {
+        self.parameters
+            .iter()
+            .filter_map(|parameter| match parameter.node.as_ref()? {
+                NodeEnum::FunctionParameter(parameter)
+                    if !matches!(
+                        parameter.mode(),
+                        FunctionParameterMode::FuncParamOut | FunctionParameterMode::FuncParamTable
+                    ) =>
+                {
+                    parameter.arg_type.as_ref()
+                }
+                _ => None,
+            })
     }
 }
 
@@ -132,7 +159,7 @@ mod tests {
 
     fn search_path(sql: &str) -> Option<Option<Vec<String>>> {
         let create_fn = create_function(sql);
-        let (_, stmt) = create_fn.search_path_setting()?;
+        let (_, stmt) = create_fn.search_path_setting(&[])?;
         Some(stmt.string_values().map(|values| {
             values
                 .into_iter()

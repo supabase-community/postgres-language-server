@@ -107,18 +107,22 @@ impl Splitter<'_> {
                 // finished.
                 // https://github.com/postgres/postgres/blob/REL_18_6/src/fe_utils/psqlscan.l#L1077
                 SyntaxKind::SEMICOLON if !atomic => break,
-                // Nor does one hold the reserved `SELECT` or `CREATE` outside parentheses, as a
-                // query in an expression is in parentheses, other than as a label after `AS` or a
-                // `.`. If the statement up to it parses, the `case` was a column label, e.g. the
-                // `case` after the column `int` in `select#int case SELECT 1`, and the caller
-                // decides whether the keyword starts a statement. If not, the `CASE` isn't
-                // finished, e.g. `select case when select 2`, and stays one statement.
+                // At a statement keyword outside parentheses, other than as a label after `AS` or
+                // a `.`, a statement that ends in an open `CASE` doesn't parse. If the statement
+                // up to it parses, the `case` was a column label, e.g. the `case` after the column
+                // `int` in `select#int case SELECT 1` or after `class` in `select class case
+                // INSERT INTO t ...`, and the caller decides whether the keyword starts a
+                // statement. If not, the `CASE` isn't finished, e.g. `select case when select 2`,
+                // and stays one statement. No expression holds the reserved `SELECT` or `CREATE`
+                // outside parentheses, as a query in an expression is in parentheses, nor an
+                // unreserved one before the token that makes it a statement start, e.g. `INSERT
+                // INTO`, see [`Splitter::statement_start`], so valid SQL rarely costs a parse.
                 // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L15557
-                SyntaxKind::SELECT_KW | SyntaxKind::CREATE_KW
-                    if !atomic
-                        && paren_depth == 0
-                        && !self.at_label()
-                        && self.after_finished_statement() =>
+                _ if !atomic
+                    && paren_depth == 0
+                    && self.statement_start(&[]).is_some()
+                    && !self.at_label()
+                    && self.after_finished_statement() =>
                 {
                     break;
                 }
