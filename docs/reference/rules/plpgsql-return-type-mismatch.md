@@ -11,7 +11,8 @@ A PL/pgSQL function returns a row that doesn't match its declared result.
 A function that returns a composite type, like a table's row type or several `OUT`
 parameters, fails when it returns a value that isn't a row ([`exec_stmt_return`](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L3197)), unless
 the value is `NULL`. A row it returns with `RETURN` or `RETURN NEXT`, and the rows of
-`RETURN QUERY`, must have the declared columns: as many, and each of exactly the declared
+`RETURN QUERY`, also of `RETURN QUERY EXECUTE` of a constant string, must have the declared
+columns: as many, and each of exactly the declared
 type, not one that converts to it ([`build_attrmap_by_position`](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/common/attmap.c#L75)). Otherwise the function
 fails with `42804 datatype_mismatch` when the statement runs, also for a query that
 returns no rows. A `RETURN NEXT` of a single variable fails in a function whose rows have

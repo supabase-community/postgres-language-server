@@ -18,9 +18,9 @@ use crate::typing::{Type, TypeId};
 impl Catalog {
     /// The database snapshot with the changes of the file applied.
     ///
-    /// Objects created by the file only carry what the file says about them: names, kinds, and
-    /// column types. Objects the catalog can't follow keep their database definition. `None`
-    /// without a database snapshot.
+    /// Objects created by the file only carry what the file says about them: names, kinds,
+    /// column types, and the arguments and results of functions. Objects the catalog can't
+    /// follow keep their database definition. `None` without a database snapshot.
     pub fn snapshot(&self) -> Option<Arc<Snapshot>> {
         let base = self.base.as_ref()?;
         if self.schemas.is_empty()
@@ -88,7 +88,7 @@ impl Catalog {
                 builder.define_type(key, type_);
             }
         }
-        builder.add_file_functions(&self.functions);
+        builder.add_file_functions(self);
 
         let mut replaced_indexes = FxHashSet::default();
         let mut defined_indexes = Vec::new();
@@ -472,19 +472,22 @@ impl Builder {
         });
     }
 
-    /// Adds the functions the file created.
-    fn add_file_functions(&mut self, functions: &FxHashMap<Key, Entry<Vec<FunctionInfo>>>) {
-        for (key, entry) in functions {
+    /// Adds the functions the file created to the snapshot of `catalog`.
+    fn add_file_functions(&mut self, catalog: &Catalog) {
+        for (key, entry) in catalog.functions.iter() {
             if let Entry::Defined(overloads) = entry {
                 for function in overloads.iter().filter(|function| function.id.is_none()) {
-                    self.add_function(key, function);
+                    self.add_function(catalog, key, function);
                 }
             }
         }
     }
 
-    fn add_function(&mut self, (schema, name): &Key, info: &FunctionInfo) {
+    fn add_function(&mut self, catalog: &Catalog, (schema, name): &Key, info: &FunctionInfo) {
         let signature = info.signature.as_ref();
+        let procedure = info.kind == FunctionKind::Procedure;
+        let argument_types =
+            signature.and_then(|signature| signature.arguments_text(catalog, procedure));
         let args = signature
             .map(|signature| {
                 signature
@@ -524,6 +527,9 @@ impl Builder {
                 .and_then(|s| s.return_type.as_ref())
                 .and_then(|id| self.id_for(id)),
             args: crate::snapshot::FunctionArgs { args },
+            identity_argument_types: argument_types.clone(),
+            argument_types,
+            return_type: signature.and_then(|signature| signature.result_text(catalog, procedure)),
             behavior: info.volatility.unwrap_or_default(),
             ..Default::default()
         });
