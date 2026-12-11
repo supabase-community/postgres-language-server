@@ -2,10 +2,9 @@ use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, PlpgsqlFunctionCont
 use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
-use pgls_query::NodeRef;
 use pgls_query::protobuf::{p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt};
 use pgls_resolve::FindingKind;
-use pgls_text_size::{TextRange, TextSize};
+use pgls_text_size::TextRange;
 
 declare_lint_rule! {
     /// A column does not exist on the relation or record it is taken from.
@@ -78,12 +77,15 @@ impl LinterRule for UnknownColumn {
 }
 
 impl UnknownColumn {
-    /// The fields of `NEW` and `OLD` that a trigger function reads or assigns, but the table of
-    /// its triggers doesn't have, see [`PlpgsqlFunctionContext::trigger_relation`]. PL/pgSQL
-    /// raises `record "new" has no field "x"` when it runs the statement ([`exec_eval_datum`]).
+    /// The fields of `NEW` and `OLD` that a trigger function assigns, like `new.total := 0`, but
+    /// the table of its triggers doesn't have, see [`PlpgsqlFunctionContext::trigger_relation`].
+    /// PL/pgSQL raises `record "new" has no field "x"` when it runs the statement
+    /// ([`exec_eval_datum`]). The targets of assignments aren't SQL; the fields that the
+    /// statements and expressions of the body read are findings of their resolution, which
+    /// knows the table too, see [`pgls_walk::AnalysedFileContext::trigger_row`].
     ///
-    /// Cost: [`PlpgsqlFunctionContext::trigger_relation`], and a parse and scan of each
-    /// expression of the body of a trigger function whose table is known.
+    /// Cost: [`PlpgsqlFunctionContext::trigger_relation`], and a pass over the statements of the
+    /// body of a trigger function whose table is known.
     ///
     /// [`exec_eval_datum`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L5288
     fn trigger_row_fields(
@@ -141,78 +143,6 @@ impl UnknownColumn {
                     plpgsql.statement_range(index),
                     record,
                     &field.fieldname,
-                ));
-            }
-        }
-        // The fields that the queries and expressions read, like `new.total` in `new.total > 0`.
-        let Some(locations) = plpgsql.locations() else {
-            return diagnostics;
-        };
-        let embedded = locations
-            .statements
-            .iter()
-            .flat_map(|statement| &statement.expressions)
-            .filter_map(|expression| expression.statement.as_ref());
-        for embedded in embedded {
-            let Some(root) = pgls_query::parse(&embedded.sql)
-                .ok()
-                .and_then(|parsed| parsed.into_root())
-            else {
-                continue;
-            };
-            // A FROM item of the name makes `new.x` its column.
-            let shadowed = |record: &str| {
-                root.iter().any(|node| match node {
-                    NodeRef::RangeVar(range_var) => {
-                        range_var.relname == record
-                            || range_var
-                                .alias
-                                .as_ref()
-                                .is_some_and(|alias| alias.aliasname == record)
-                    }
-                    NodeRef::RangeSubselect(subselect) => subselect
-                        .alias
-                        .as_ref()
-                        .is_some_and(|alias| alias.aliasname == record),
-                    NodeRef::RangeFunction(function) => function
-                        .alias
-                        .as_ref()
-                        .is_some_and(|alias| alias.aliasname == record),
-                    NodeRef::CommonTableExpr(cte) => cte.ctename == record,
-                    _ => false,
-                })
-            };
-            for node in root.iter() {
-                let NodeRef::ColumnRef(column) = node else {
-                    continue;
-                };
-                let [record, field] = column.fields.as_slice() else {
-                    continue;
-                };
-                let (Some(record), Some(field)) = (record.string_value(), field.string_value())
-                else {
-                    continue;
-                };
-                if !missing(record, field) || shadowed(record) {
-                    continue;
-                }
-                let span =
-                    TextSize::try_from(usize::try_from(column.location).unwrap_or(usize::MAX))
-                        .ok()
-                        .and_then(|start| {
-                            let len =
-                                embedded.sql.get(usize::from(start)..)?.find(field)? + field.len();
-                            Some(
-                                embedded.source_range(TextRange::at(
-                                    start,
-                                    TextSize::try_from(len).ok()?,
-                                )),
-                            )
-                        });
-                diagnostics.push(diagnostic(
-                    span.or_else(|| plpgsql.body_range()),
-                    record,
-                    field,
                 ));
             }
         }
