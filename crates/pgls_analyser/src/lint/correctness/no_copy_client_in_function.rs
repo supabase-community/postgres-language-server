@@ -12,8 +12,12 @@ declare_lint_rule! {
     /// ([`_SPI_execute_plan`](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L2636)).
     /// Postgres accepts the function, so the mistake only shows when the statement runs.
     ///
+    /// The same holds for a constant string of `EXECUTE`, like `EXECUTE 'COPY t TO STDOUT'`
+    /// ([`exec_stmt_dynexecute`](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4524)).
+    /// Other dynamic SQL isn't checked.
+    ///
     /// `COPY` from or to a file or a program on the server works, as the server reads or writes
-    /// it. Dynamic SQL, like `EXECUTE 'COPY ...'`, isn't checked.
+    /// it.
     ///
     /// ## Examples
     ///
@@ -56,23 +60,40 @@ impl LinterRule for NoCopyClientInFunction {
             return Vec::new();
         };
         let queries = plpgsql.queries();
-        plpgsql
-            .function()
-            .statements()
-            .enumerate()
-            .filter(|(index, stmt)| {
-                // Without a file name, `COPY` reads from or writes to the client. `PROGRAM` has
-                // the command as its file name.
-                matches!(stmt.node, Some(Node::StmtExecsql(_)))
-                    && matches!(
-                        queries.get(*index),
-                        Some(Some(NodeEnum::CopyStmt(copy))) if copy.filename.is_empty()
-                    )
-            })
-            .map(|(index, _)| {
+        let dynamic = plpgsql.dynamic_queries();
+        // Without a file name, `COPY` reads from or writes to the client. `PROGRAM` has the
+        // command as its file name.
+        let is_client_copy =
+            |root: &NodeEnum| matches!(root, NodeEnum::CopyStmt(copy) if copy.filename.is_empty());
+        let mut ranges = Vec::new();
+        for (index, stmt) in plpgsql.function().statements().enumerate() {
+            match stmt.node {
+                Some(Node::StmtExecsql(_)) => {
+                    if queries
+                        .get(index)
+                        .and_then(Option::as_ref)
+                        .is_some_and(is_client_copy)
+                    {
+                        ranges.push(plpgsql.statement_range(index));
+                    }
+                }
+                Some(Node::StmtDynexecute(_)) => ranges.extend(
+                    dynamic
+                        .get(index)
+                        .into_iter()
+                        .flatten()
+                        .filter(|query| is_client_copy(&query.root))
+                        .map(|query| Some(query.range)),
+                ),
+                _ => {}
+            }
+        }
+        ranges
+            .into_iter()
+            .map(|range| {
                 LinterDiagnostic::new(
                     rule_category!(),
-                    plpgsql.statement_range(index),
+                    range,
                     markup! { "PL/pgSQL can't COPY from or to the client." },
                 )
                 .detail(

@@ -13,8 +13,8 @@ or through text when there is no assignment cast ([`transformPLAssignStmt`](http
 [`get_cast_hashentry`](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L7942)). The conversion runs on every assignment, in a loop on every
 iteration, where a variable of the value's type, or a value of the variable's type, needs
 none. The rule checks assignments (`x := value`), the defaults of variables, the
-variables of `INTO` and of a `FOR` loop over a query, and the values that `RETURN` and
-`RETURN NEXT` return as a scalar result.
+variables of `INTO` and of a `FOR` loop over a query, also of a constant `EXECUTE` string,
+and the values that `RETURN` and `RETURN NEXT` return as a scalar result.
 
 Values whose type is binary coercible to the variable's, like `varchar` to `text`, need
 no conversion, and the cast of a constant assigned to a variable, like `x numeric := 1`,

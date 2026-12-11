@@ -692,6 +692,7 @@ fn analyse(catalog: &Catalog, sql: &str) -> (Vec<FindingKind>, Option<Vec<Option
         catalog,
         search_path: &search_path,
         function: None,
+        transition_tables: None,
         sql: Some(sql),
         collect_references: false,
         collect_lookups: false,

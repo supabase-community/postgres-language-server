@@ -50,6 +50,7 @@ use super::catalogs::{CatalogError, CatalogStatus, LoadId};
 use super::connection_key::ConnectionKey;
 use super::state::{Effect, Event, FileSnapshot, WorkspaceState};
 use crate::diagnostics::DatabaseConnectionError;
+use crate::settings::SchemaFiles;
 use crate::workspace::{ProjectKey, SnapshotScope, UpdateSettingsParams};
 
 /// The most states an exploration visits; the bounds of the tests stay below.
@@ -253,7 +254,11 @@ impl World {
         let mut state = WorkspaceState::with_backoff(BackoffDurations::default());
         let project_key = state.register_project(PathBuf::new(), None);
         state
-            .update_settings(Configuration::Initial.params(project_key), &mut Vec::new())
+            .update_settings(
+                Configuration::Initial.params(project_key),
+                &SchemaFiles::default(),
+                &mut Vec::new(),
+            )
             .expect("valid settings");
         let key = ConnectionKey::from(&state.settings().get_settings(project_key).unwrap().db);
         Self {
@@ -432,7 +437,11 @@ impl World {
                 self.configuration = configuration;
                 let mut effects = Vec::new();
                 self.state
-                    .update_settings(configuration.params(self.project_key), &mut effects)
+                    .update_settings(
+                        configuration.params(self.project_key),
+                        &SchemaFiles::default(),
+                        &mut effects,
+                    )
                     .expect("valid settings");
                 assert!(self.run(effects).is_none());
             }

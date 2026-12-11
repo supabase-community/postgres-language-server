@@ -176,7 +176,6 @@ impl TryFrom<&str> for RuleSpecifier {
                 }
                 Ok(Self::Rule("lint".into(), String::new(), (*rule).into()))
             }
-            ["typecheck"] => Ok(Self::Category("typecheck".into())),
             [group] if RuleSpecifier::is_lint_group(group) => {
                 Ok(Self::Group("lint".into(), (*group).into()))
             }
@@ -311,22 +310,13 @@ impl Suppression {
         let d_rule = diagnostic_specifier.rule();
 
         match &self.rule_specifier {
-            RuleSpecifier::Category(cat) if cat == "typecheck" => {
-                d_category == "typecheck"
-                    || (d_category == "lint"
-                        && (d_group == Some("typecheck")
-                            || d_rule.is_some_and(|rule| {
-                                pgls_analyser::METADATA.group_of(rule) == Some("typecheck")
-                            })))
-            }
             RuleSpecifier::Category(cat) => cat == d_category,
             RuleSpecifier::Group(cat, group) if cat == "lint" => {
-                (d_category == "typecheck" && group == "typecheck")
-                    || (d_category == "lint"
-                        && (d_group == Some(group.as_str())
-                            || d_rule.is_some_and(|rule| {
-                                pgls_analyser::METADATA.group_of(rule) == Some(group.as_str())
-                            })))
+                d_category == "lint"
+                    && (d_group == Some(group.as_str())
+                        || d_rule.is_some_and(|rule| {
+                            pgls_analyser::METADATA.group_of(rule) == Some(group.as_str())
+                        }))
             }
             RuleSpecifier::Group(cat, group) => {
                 cat == d_category && Some(group.as_str()) == d_group
@@ -551,8 +541,8 @@ mod tests {
             ("-- pgls-ignore lint", "lint/banDropColumn", true),
             // the group works for all rules in that group
             ("-- pgls-ignore destructive", "lint/banDropColumn", true),
-            ("-- pgls-ignore lint", "typecheck", false),
-            ("-- pgls-ignore safety", "typecheck", false),
+            ("-- pgls-ignore typecheck", "lint/unknownColumn", true),
+            ("-- pgls-ignore safety", "lint/unknownColumn", false),
             // a specific supppression only works for that same rule
             ("-- pgls-ignore banDropColumn", "lint/banDropColumn", true),
             ("-- pgls-ignore banDropColumn", "lint/banDropTable", false),
@@ -684,16 +674,17 @@ mod tests {
     }
 
     #[test]
-    fn typecheck_specifier_matches_category_and_lint_group() {
-        let category = RuleSpecifier::try_from("typecheck").unwrap();
-        let explain_diagnostic = RuleSpecifier::Category("typecheck".into());
+    fn typecheck_specifier_is_the_lint_group() {
+        let group = RuleSpecifier::try_from("typecheck").unwrap();
         let lint_diagnostic =
             RuleSpecifier::Rule("lint".into(), "typecheck".into(), "futureRule".into());
-        let category_suppression =
+        let group_suppression =
             Suppression::from_line("-- pgls-ignore typecheck", &TextSize::new(0)).unwrap();
-        assert!(category_suppression.matches(&explain_diagnostic));
-        assert!(category_suppression.matches(&lint_diagnostic));
-        assert_eq!(category, RuleSpecifier::Category("typecheck".into()));
+        assert!(group_suppression.matches(&lint_diagnostic));
+        assert_eq!(
+            group,
+            RuleSpecifier::Group("lint".into(), "typecheck".into())
+        );
     }
 
     #[test]
@@ -773,14 +764,14 @@ mod tests {
         assert_eq!(start_suppression.kind, SuppressionKind::Start);
         assert_eq!(
             start_suppression.rule_specifier,
-            RuleSpecifier::Category("typecheck".to_string())
+            RuleSpecifier::Group("lint".to_string(), "typecheck".to_string())
         );
 
         let end_suppression = Suppression::from_line(end_line, offset).unwrap();
         assert_eq!(end_suppression.kind, SuppressionKind::End);
         assert_eq!(
             end_suppression.rule_specifier,
-            RuleSpecifier::Category("typecheck".to_string())
+            RuleSpecifier::Group("lint".to_string(), "typecheck".to_string())
         );
     }
 }

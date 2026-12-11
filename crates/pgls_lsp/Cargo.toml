@@ -39,6 +39,7 @@ tower-lsp-server         = { version = "0.23.0" }
 tracing                  = { workspace = true, features = ["attributes"] }
 
 [dev-dependencies]
+pgls_catalog            = { workspace = true }
 pgls_lsp                = { workspace = true, features = ["testing"] }
 pgls_statement_splitter = { workspace = true }
 pgls_test_utils         = { workspace = true }

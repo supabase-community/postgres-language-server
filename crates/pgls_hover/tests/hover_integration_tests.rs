@@ -5,8 +5,6 @@
     reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
 )]
 
-use std::sync::Arc;
-
 use pgls_catalog::{Catalog, Snapshot};
 use pgls_hover::{OnHoverParams, on_hover};
 use pgls_resolve::{ResolveParams, resolve};
@@ -26,6 +24,19 @@ async fn test_hover_at_cursor_on(
     test_db: &PgPool,
     version_num: Option<i64>,
 ) {
+    test_hover_in_file(name, "", query, setup, test_db, version_num).await;
+}
+
+/// Like [`test_hover_at_cursor_on`], with the statements of `file` before `query` in the same
+/// file. Like the workspace, hover sees the database with their changes applied.
+async fn test_hover_in_file(
+    name: &str,
+    file: &str,
+    query: String,
+    setup: Option<&str>,
+    test_db: &PgPool,
+    version_num: Option<i64>,
+) {
     if let Some(setup) = setup {
         test_db
             .execute(sqlx::AssertSqlSafe(setup))
@@ -39,7 +50,12 @@ async fn test_hover_at_cursor_on(
     if version_num.is_some() {
         snapshot.version.version_num = version_num;
     }
-    let snapshot = Arc::new(snapshot);
+    let search_path = snapshot.expand_search_path(&["public".to_owned()]);
+    let mut catalog = Catalog::from_snapshot(snapshot);
+    for stmt in pgls_query::parse(file).unwrap().stmts() {
+        catalog.apply(stmt, &search_path, None);
+    }
+    let snapshot = catalog.snapshot().unwrap();
 
     let (position, sql) = QueryWithCursorPosition::from(query).get_text_and_position();
 
@@ -58,12 +74,12 @@ async fn test_hover_at_cursor_on(
     let references = ast
         .as_ref()
         .map(|stmt| {
-            let catalog = Catalog::from_snapshot(Arc::clone(&snapshot));
             resolve(ResolveParams {
                 stmt,
                 catalog: &catalog,
-                search_path: &snapshot.expand_search_path(&["public".to_owned()]),
+                search_path: &search_path,
                 function: None,
+                transition_tables: None,
                 sql: Some(&sql),
                 collect_references: true,
                 collect_lookups: false,
@@ -92,6 +108,7 @@ async fn test_hover_at_cursor_on(
     let mut snapshot = String::new();
     snapshot.push_str("# Input\n");
     snapshot.push_str("```sql\n");
+    snapshot.push_str(file);
     snapshot.push_str(&sql);
     snapshot.push('\n');
 
@@ -194,6 +211,63 @@ async fn test_function_hover_with_schema(test_db: PgPool) {
     );
 
     test_hover_at_cursor("function_with_schema", query, Some(setup), &test_db).await;
+}
+
+#[pgls_test_utils::db_test]
+async fn test_function_hover_chosen_overload_created_in_file(test_db: PgPool) {
+    let file = "create function pick(i integer) returns integer language sql as 'select i';
+create function pick(t text) returns text language sql as 'select t';
+";
+    let query = format!(
+        "select pi{}ck('42');",
+        QueryWithCursorPosition::cursor_marker()
+    );
+
+    test_hover_in_file(
+        "chosen_overload_created_in_file",
+        file,
+        query,
+        None,
+        &test_db,
+        None,
+    )
+    .await;
+}
+
+#[pgls_test_utils::db_test]
+async fn test_function_hover_defaults_and_variadic_created_in_file(test_db: PgPool) {
+    let file = "create function greet(name text, greeting text default 'hi') returns setof text language sql as 'select name';
+create function total(variadic xs integer[]) returns bigint language sql as 'select 1::bigint';
+create function split(s text, out head text, out tail text) language sql as 'select s, s';
+";
+    for (name, query) in [
+        ("defaults_created_in_file", "select gr{}eet('a');"),
+        ("variadic_created_in_file", "select tot{}al(1, 2, 3);"),
+        ("output_arguments_created_in_file", "select spl{}it('a');"),
+    ] {
+        let query = query.replace("{}", &QueryWithCursorPosition::cursor_marker().to_string());
+        test_hover_in_file(name, file, query, None, &test_db, None).await;
+    }
+}
+
+#[pgls_test_utils::db_test]
+async fn test_procedure_hover_created_in_file(test_db: PgPool) {
+    let file = "create procedure bump(amount integer, inout total integer) language sql as 'select total + amount';
+";
+    let query = format!(
+        "call bu{}mp(1, 2);",
+        QueryWithCursorPosition::cursor_marker()
+    );
+
+    test_hover_in_file(
+        "procedure_created_in_file",
+        file,
+        query,
+        None,
+        &test_db,
+        None,
+    )
+    .await;
 }
 
 #[pgls_test_utils::db_test]

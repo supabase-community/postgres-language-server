@@ -37,6 +37,7 @@ pub fn scan(sql: &str) -> Result<protobuf::ScanResult> {
 /// character, like `\u{85}` or `\u{a0}`, as part of an identifier.
 ///
 /// See <https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L208>.
+/// `pgls_tokenizer::CharClass::NonNewlineSpace` and `Newline` split the same set for the lexer.
 pub struct Whitespace;
 
 impl Whitespace {

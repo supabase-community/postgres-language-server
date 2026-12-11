@@ -237,6 +237,11 @@ pub fn walk_statements(
             unit_catalog,
             session,
         )
+        .without_body_stmts(|position| {
+            stmts
+                .get(position)
+                .is_some_and(|stmt| stmt.function.is_some())
+        })
         .with_resolve_options(params.resolve)
         .with_positions(
             stmts.iter().map(|stmt| stmt.range.start()).collect(),
@@ -304,6 +309,11 @@ pub fn walk_statements(
                 }
             }
             skip_unparsable(&mut unparsable, stmt.range.start(), &mut file_context);
+            if stmt.is_plpgsql()
+                && let Some(function) = &stmt.function
+            {
+                file_context.begin_body(function);
+            }
 
             visit(stmt, &file_context);
 

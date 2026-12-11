@@ -83,14 +83,14 @@ With `--stdin-file-path`, `check` reads the SQL from stdin and prints it to stdo
 cat migration.sql | postgres-language-server check --fix --unsafe --stdin-file-path=migration.sql
 ```
 
-The [rules reference](../reference/rules.md) marks the rules with a fix with 🔧, and the page of each rule says whether its fix is safe. Most rules with fixes, like `requireConcurrentIndexCreation`, `preferRobustStmts` or `preferTimestamptz`, aren't in the recommended preset (✅), so enable them first:
+The [rules reference](../reference/rules.md) marks the rules with a fix with 🔧, and the page of each rule says whether its fix is safe. Most rules with fixes, like `requireConcurrentIndexDeletion`, `preferRobustStmts` or `preferTimestamptz`, aren't in the recommended preset (✅), so enable them first:
 
 ```json
 {
   "linter": {
     "rules": {
-      "requireConcurrentIndexCreation": "warn",
-      "requireConcurrentIndexDeletion": "warn"
+      "requireConcurrentIndexDeletion": "warn",
+      "preferRobustStmts": "warn"
     }
   }
 }

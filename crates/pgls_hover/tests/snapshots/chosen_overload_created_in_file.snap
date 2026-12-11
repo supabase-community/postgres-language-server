@@ -1,0 +1,21 @@
+---
+source: crates/pgls_hover/tests/hover_integration_tests.rs
+expression: snapshot
+---
+# Input
+```sql
+create function pick(i integer) returns integer language sql as 'select i';
+create function pick(t text) returns text language sql as 'select t';
+select pick('42');
+         ↑ hovered here
+```
+
+# Hover Results
+**`public.pick(t text) → text`**  
+```plain  
+Function - Security INVOKER  
+```  
+---    
+```sql  
+  
+```

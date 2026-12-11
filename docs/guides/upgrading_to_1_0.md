@@ -19,7 +19,7 @@ Version 1.0 removes every name that earlier releases kept working with a depreca
     postgres-language-server migrate
     ```
 
-    It prints a diff of each file it would change, and fails while there are changes left. It finds the configuration files like the other commands do, including the ones in subfolders, and the suppression comments in the SQL files that the configuration doesn't ignore. Pass paths to only migrate those.
+    It prints a diff of each file it would change, and fails while there are changes left. It finds the configuration files like the other commands do, including the ones in subfolders, the files in their `extends` and the user configuration, and the suppression comments in the SQL files that the configuration doesn't ignore. Pass paths to only migrate those.
 
 3. Write the changes:
 
@@ -29,7 +29,7 @@ Version 1.0 removes every name that earlier releases kept working with a depreca
 
     It renames `postgrestools.jsonc` to `postgres-language-server.jsonc`, rewrites the removed settings, and rewrites the suppression comments. Comments and formatting of the configuration files stay. Running it again changes nothing.
 
-4. Change what `migrate` reports but doesn't rewrite: `plpgsql_check` suppressions, `PGT_*` environment variables set where you ran it, a folder with both `postgrestools.jsonc` and `postgres-language-server.jsonc`, and the removed flags. `migrate` doesn't edit scripts, CI workflows or editor settings, so look for the binary name, the flags and the environment variables of the [table below](#removed-names) there.
+4. Change what `migrate` reports but doesn't rewrite: configuration files outside the project or in `node_modules`, like a shared configuration that `extends` names or the user configuration (it prints their rewrite), `plpgsql_check` suppressions, `PGT_*` environment variables set where you ran it, a folder with both `postgrestools.jsonc` and `postgres-language-server.jsonc`, and the removed flags. `migrate` doesn't edit scripts, CI workflows or editor settings, so look for the binary name, the flags and the environment variables of the [table below](#removed-names) there.
 
 ## Removed names
 
@@ -112,11 +112,15 @@ Every command, including `lsp-proxy`, stops at startup while a removed variable 
 
 ## The `EXPLAIN`-based type check
 
-Before the [`typecheck` rules](../features/type_checking.md), the language server checked statements by running `EXPLAIN` on them against the database. 1.0 removes this check. The `typecheck` rules, like `unknownColumn` and `invalidCast`, report what Postgres certainly rejects, from the database schema and the statements of the file.
+Before the [`typecheck` rules](../features/type_checking.md), the language server checked statements by running `EXPLAIN` on them against the database. 1.0 removes this check. The `typecheck` rules, like `unknownColumn` and `invalidCast`, report what Postgres certainly rejects, from the database schema and the statements of the file. Without a database, they check against a schema file that `schema-export` wrote, in `db.schemaFile` or `check --schema-file` (see [Type checking without a database](../features/type_checking.md#without-a-database)).
 
 - There are no more diagnostics with the category `typecheck` from `EXPLAIN`.
 - The language server connects to the database only to load its schema, not to check a file. Saving a file no longer runs anything.
 - `typecheck.enabled` and `linter.groups.typecheck` stay, and only govern the `typecheck` rules. `-- pgls-ignore typecheck` still suppresses them.
+
+## `requireConcurrentIndexCreation` is recommended
+
+[`requireConcurrentIndexCreation`](../reference/rules/require-concurrent-index-creation.md) is in the recommended preset in 1.0: it flags `CREATE INDEX` without `CONCURRENTLY`, unless the table was created earlier in the same transaction. `--fix` only adds `CONCURRENTLY` where the statement surely runs outside a transaction block, see the rule's page. Turn it off with `"requireConcurrentIndexCreation": "off"` in `linter.rules`.
 
 ## The formatter is no longer a preview
 

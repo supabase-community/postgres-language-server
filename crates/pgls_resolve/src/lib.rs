@@ -23,7 +23,7 @@ mod output;
 pub use output::{QueryOutput, Star, TargetOutput};
 mod plpgsql;
 pub use plpgsql::{
-    PlpgsqlNames, PlpgsqlScope, PlpgsqlScopes, PlpgsqlVariable, PlpgsqlVariableKind,
+    PlpgsqlAlias, PlpgsqlNames, PlpgsqlScope, PlpgsqlScopes, PlpgsqlVariable, PlpgsqlVariableKind,
     VariableConflict,
 };
 #[cfg(test)]
@@ -47,7 +47,7 @@ mod volatility;
 pub use volatility::contains_volatile_functions;
 
 use pgls_catalog::typing::{Type, TypedColumn, resolve_unknown_outputs};
-use pgls_catalog::{Catalog, Lookup, TypeKind};
+use pgls_catalog::{Catalog, Lookup, TypeInfo, TypeKind};
 use pgls_query::{NodeEnum, protobuf};
 use pgls_text_size::TextRange;
 use resolver::Resolver;
@@ -101,6 +101,19 @@ impl FunctionParam {
         }
         info.id.take().map(Type::Named)
     }
+
+    /// The parameter's type if it isn't an array, whose fields are its attributes if it is a
+    /// composite type.
+    ///
+    /// Cost: a type lookup.
+    pub(crate) fn row_type(&self, catalog: &Catalog, search_path: &[String]) -> Option<TypeInfo> {
+        if self.is_array {
+            return None;
+        }
+        catalog
+            .type_(self.type_schema.as_deref(), &self.type_name, search_path)
+            .found()
+    }
 }
 
 /// The function whose body is being resolved. Its parameters are in scope, and in a PL/pgSQL
@@ -123,6 +136,10 @@ pub struct ResolveParams<'a> {
     pub search_path: &'a [String],
     /// Set when the statement is in the body of a SQL or PL/pgSQL function.
     pub function: Option<&'a FunctionContext>,
+    /// The names of the transition tables of the triggers that run the PL/pgSQL trigger function
+    /// of `function`, like `new_table` in `REFERENCING NEW TABLE AS new_table`. `None` if they
+    /// aren't known, so that any name may be one.
+    pub transition_tables: Option<&'a [String]>,
     /// The statement text, used to compute the spans of findings and references.
     pub sql: Option<&'a str>,
     /// Whether to collect the [`Resolution::references`].
@@ -510,6 +527,7 @@ pub fn resolve(params: ResolveParams<'_>) -> Resolution {
         params.sql,
     )
     .collecting(params.collect_references, params.collect_lookups)
+    .with_transition_tables(params.transition_tables)
     .reporting_variable_conflicts(resolves_variables(params.stmt));
     let mut output = nodes::resolve_statement(&mut resolver, params.stmt);
     // Only the entries of a relation's columns need spans, and computing them scans the tokens
@@ -542,6 +560,7 @@ pub fn query_columns(
         catalog,
         search_path,
         function,
+        transition_tables: None,
         sql: None,
         collect_references: false,
         collect_lookups: false,
@@ -562,6 +581,7 @@ pub(crate) fn apply_resolved(
         catalog,
         search_path,
         function: None,
+        transition_tables: None,
         sql: None,
         collect_references: false,
         collect_lookups: false,

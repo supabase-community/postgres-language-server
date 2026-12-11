@@ -37,7 +37,9 @@ impl Expression {
     /// The expressions of the function of `body`, the body of `stmt`, which compiles.
     fn of(stmt: &NodeEnum, body: &PlpgsqlBody) -> Vec<Expression> {
         let function = body.function().expect("a valid PL/pgSQL function");
-        let scopes = FunctionContext::plpgsql(stmt, body, &[]).expect("a PL/pgSQL function");
+        let locations = body.locate(function);
+        let scopes = FunctionContext::plpgsql(stmt, body, &locations.variables)
+            .expect("a PL/pgSQL function");
         // One scope per expression, in their order.
         let order: Vec<_> = function.expressions().map(std::ptr::from_ref).collect();
         let scoped: Vec<_> = scopes
@@ -74,13 +76,19 @@ impl Expression {
         }
     }
 
-    fn resolve(&self, catalog: &Catalog, search_path: &[String]) -> Option<Resolution> {
+    fn resolve(
+        &self,
+        catalog: &Catalog,
+        search_path: &[String],
+        transition_tables: Option<&[String]>,
+    ) -> Option<Resolution> {
         let stmt = pgls_query::parse(&self.sql).ok()?.into_root()?;
         Some(resolve(ResolveParams {
             stmt: &stmt,
             catalog,
             search_path,
             function: Some(&self.function),
+            transition_tables,
             sql: Some(&self.sql),
             collect_references: true,
             collect_lookups: false,
@@ -122,6 +130,8 @@ struct Body<'a> {
     sql: &'a str,
     /// The test database, `None` for a catalog without a database.
     database: Option<Arc<CatalogBase>>,
+    /// The names of the transition tables of the function's triggers, `None` if unknown.
+    transition_tables: Option<&'a [String]>,
 }
 
 impl<'a> Body<'a> {
@@ -134,7 +144,13 @@ impl<'a> Body<'a> {
             setup,
             sql,
             database: Some(database()),
+            transition_tables: None,
         }
+    }
+
+    fn with_transition_tables(mut self, names: &'a [String]) -> Self {
+        self.transition_tables = Some(names);
+        self
     }
 
     /// The function in a database whose `plpgsql.variable_conflict` setting the snapshot read
@@ -169,7 +185,7 @@ impl<'a> Body<'a> {
             .into_iter()
             .map(|expr| {
                 let resolution = expr
-                    .resolve(&catalog, &search_path)
+                    .resolve(&catalog, &search_path, self.transition_tables)
                     .unwrap_or_else(|| panic!("parse {}", expr.sql));
                 (expr, resolution)
             })
@@ -408,6 +424,45 @@ fn transition_tables_hide_relations() {
 }
 
 #[test]
+fn known_transition_tables_hide_only_their_names() {
+    let sql = "create function tg() returns trigger language plpgsql as $$
+        begin
+          perform users.email from users;
+          perform email from posts;
+          perform count(*) from new_table;
+          return null;
+        end $$";
+    let names = ["users".to_owned()];
+    let body = Body::new(sql).with_transition_tables(&names);
+    assert_eq!(
+        body.findings(),
+        [
+            FindingKind::UnknownColumn {
+                relation: None,
+                column: "email".into()
+            },
+            FindingKind::UnknownRelation {
+                schema: None,
+                name: "new_table".into()
+            }
+        ]
+    );
+    // The transition table `users` is not the table: hover and go-to-definition find nothing.
+    let relations: Vec<_> = body
+        .resolve()
+        .into_iter()
+        .flat_map(|(_, resolution)| resolution.references)
+        .filter_map(|reference| match reference {
+            Reference::Relation { relation, .. } => Some(relation.name),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(relations, ["posts"]);
+    // Without the names of the transition tables, any name may be one.
+    Body::new(sql).assert_valid();
+}
+
+#[test]
 fn labels_qualify_variables() {
     let body = Body::new(
         "create function f(p int8) returns int8 language plpgsql as $$
@@ -480,17 +535,52 @@ fn loop_labels_qualify_loop_variables() {
 }
 
 #[test]
-fn aliases_are_unknown() {
-    Body::new(
-        "create function f(int8) returns int8 language plpgsql as $$
+fn aliases_name_their_target() {
+    let body = Body::new(
+        "create function f(a int8, p int8) returns int8 language plpgsql as $$
         declare
           x alias for $1;
           \"Y\" alias for x;
+          n int;
+          q alias for f.p;
         begin
-          return (select x + \"Y\" + $1 from users where id = x);
+          declare m alias for n; begin perform m; end;
+          perform x, \"Y\", q;
+          return (select x from users where id = x);
         end $$",
-    )
-    .assert_valid();
+    );
+    body.assert_valid();
+    let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+    assert_eq!(
+        body.references(),
+        [
+            ("SELECT m".to_owned(), names(&["n"])),
+            ("SELECT x, \"Y\", q".to_owned(), names(&["$a", "$a", "$p"])),
+            (
+                "SELECT (select x from users where id = x)".to_owned(),
+                names(&["$a", "$a"])
+            ),
+        ]
+    );
+    assert_eq!(
+        body.output_types()[..2],
+        [vec![int4()], vec![int8(), int8(), int8()]]
+    );
+}
+
+#[test]
+fn aliases_are_names_of_their_block() {
+    let body = Body::new(
+        "create function f() returns void language plpgsql as $$
+        declare
+          x int;
+          a int8;
+        begin
+          declare a alias for x; begin perform a; end;
+          perform a;
+        end $$",
+    );
+    assert_eq!(body.output_types(), [vec![int4()], vec![int8()]]);
 }
 
 #[test]
@@ -828,6 +918,7 @@ fn sql_functions_dont_change() {
         catalog: &catalog,
         search_path: &["public".to_owned()],
         function: Some(&function),
+        transition_tables: None,
         sql: Some(sql),
         collect_references: false,
         collect_lookups: false,
@@ -847,6 +938,132 @@ fn records_and_rows_from_the_file() {
         end $$",
     )
     .assert_valid();
+}
+
+#[test]
+fn fields_of_row_variables_are_checked() {
+    let body = Body::after(
+        "create table items (id int8, label text); create type pair as (a int, b int);",
+        "create function f() returns void language plpgsql as $$
+        declare
+          it items;
+          u items%rowtype;
+          q public.pair;
+          r record;
+        begin
+          perform it.id, it.ctid, u.label, q.a, r.anything;
+          perform it.nope, u.nope, q.c;
+        end $$",
+    );
+    let unknown = |relation: &str, column: &str| FindingKind::UnknownColumn {
+        relation: Some(relation.to_owned()),
+        column: column.to_owned(),
+    };
+    assert_eq!(
+        body.findings(),
+        [
+            unknown("it", "nope"),
+            unknown("u", "nope"),
+            unknown("q", "c")
+        ]
+    );
+}
+
+#[test]
+fn fields_of_row_variables_reference_them() {
+    let body = Body::after(
+        "create table items (id int8, label text);",
+        "create function f() returns void language plpgsql as $$
+        declare
+          it items;
+          r record;
+        begin
+          perform it.id, r.anything;
+        end $$",
+    );
+    assert_eq!(
+        body.references(),
+        [(
+            "SELECT it.id, r.anything".to_owned(),
+            vec!["it".to_owned(), "r".to_owned()]
+        )]
+    );
+}
+
+#[test]
+fn fields_of_row_variables_have_their_types() {
+    let body = Body::after(
+        "create table items (id int8, label text); create type pair as (a int, b int);",
+        "create function f() returns void language plpgsql as $$
+        declare
+          it items;
+          u items%rowtype;
+          q pair;
+          r record;
+        begin
+          perform it.id, u.id, q.a, r.id, it.nope;
+        end $$",
+    );
+    assert_eq!(
+        body.output_types(),
+        [vec![int8(), int8(), int4(), None, None]]
+    );
+}
+
+#[test]
+fn fields_of_trigger_rows_have_the_types_of_the_table() {
+    let search_path = vec!["public".to_owned()];
+    let mut catalog = Catalog::from_base(database());
+    for stmt in pgls_query::parse("create table orders (id int8, total numeric);")
+        .expect("valid setup")
+        .stmts()
+    {
+        crate::apply_resolved(&mut catalog, stmt, &search_path);
+    }
+    let row = catalog
+        .type_(Some("public"), "orders", &search_path)
+        .found()
+        .and_then(|info| info.id)
+        .expect("the row type of orders");
+    let sql = "create function tg() returns trigger language plpgsql as $$
+        begin
+          perform new.id, old.id, new.nope;
+          return new;
+        end $$";
+    let stmt = pgls_query::parse(sql)
+        .expect("valid sql")
+        .into_root()
+        .expect("one statement");
+    let types: Vec<_> = Expression::all(&stmt, sql)
+        .into_iter()
+        .map(|mut expr| {
+            expr.function = expr.function.with_trigger_row(row.clone());
+            let resolution = expr
+                .resolve(&catalog, &search_path, None)
+                .expect("a resolution");
+            let columns = resolution
+                .output
+                .and_then(|output| output.columns())
+                .unwrap_or_default();
+            let types: Vec<_> = columns.into_iter().map(|column| column.ty).collect();
+            let findings: Vec<_> = resolution
+                .findings
+                .into_iter()
+                .map(|finding| finding.kind)
+                .collect();
+            (types, findings)
+        })
+        .collect();
+    assert_eq!(
+        types,
+        [(
+            vec![int8(), int8(), None],
+            vec![FindingKind::UnknownColumn {
+                relation: Some("new".to_owned()),
+                column: "nope".to_owned(),
+            }]
+        )]
+    );
 }
 
 /// Counts of what the expressions of the PL/pgSQL functions in the regression suite reference.
@@ -909,7 +1126,7 @@ fn reports_nothing_postgres_accepts() {
                     let resolved: Vec<_> = Expression::of(&root, body)
                         .into_iter()
                         .map(|expr| {
-                            let resolution = expr.resolve(&body_catalog, &search_path);
+                            let resolution = expr.resolve(&body_catalog, &search_path, None);
                             expr.apply(&mut body_catalog, &search_path);
                             (expr, resolution)
                         })

@@ -273,7 +273,6 @@ export type Category =
   | "internalError/fs"
   | "flags/invalid"
   | "project"
-  | "typecheck"
   | "internalError/panic"
   | "syntax"
   | "migrations/psqlSyntax"
@@ -833,6 +832,10 @@ export interface PartialDatabaseConfiguration {
    * The port of the database. Can also be set via the `PGPORT` environment variable.
    */
   port?: number;
+  /**
+   * A schema file that `postgres-language-server schema-export` wrote, relative to the configuration file, or to the working directory as an argument. Type checks, completions and hover use it when no database is connected, or when the connection fails. A connected database takes precedence.
+   */
+  schemaFile?: string;
   /**
    * The schemas that unqualified names are looked up in, like the `search_path` of Postgres. Schema names or glob patterns like `["public", "app_*"]`. Default: `["public"]`.
    */
@@ -1486,7 +1489,7 @@ export interface LinterRules {
    */
   noImplicitAssignmentCast?: RuleConfiguration_for_Null;
   /**
-   * INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING, or RETURN QUERY of a statement that returns no rows.
+   * INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING, or RETURN QUERY or a cursor over a statement that returns no rows.
    */
   noIntoWithoutReturning?: RuleConfiguration_for_Null;
   /**
@@ -1510,7 +1513,7 @@ export interface LinterRules {
    */
   noReraiseOutsideHandler?: RuleConfiguration_for_Null;
   /**
-   * A parameter, variable or label of a PL/pgSQL function or DO block whose name is a reserved keyword of SQL.
+   * A parameter, variable, alias or label of a PL/pgSQL function or DO block whose name is a reserved keyword of SQL.
    */
   noReservedKeywordNames?: RuleConfiguration_for_Null;
   /**

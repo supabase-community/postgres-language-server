@@ -1,0 +1,29 @@
+---
+source: crates/pgls_hover/tests/plpgsql_hover_tests.rs
+expression: "FunctionHover ::\nnew(\"create function f() returns int language plpgsql as $$\ndeclare\n  total int := 0;\nbegin\n  declare\n    t alias for total;\n  begin\n    return t{} + 1;\n  end;\nend $$\").snapshot()"
+---
+# Input
+```sql
+create function f() returns int language plpgsql as $$
+declare
+  total int := 0;
+begin
+  declare
+    t alias for total;
+  begin
+    return t↑ + 1;
+  end;
+end $$
+```
+
+# Hover Results
+**`total`**  
+```plain  
+int - variable
+  
+```  
+---    
+```plain  
+Declared on line 3 of function f
+  
+```

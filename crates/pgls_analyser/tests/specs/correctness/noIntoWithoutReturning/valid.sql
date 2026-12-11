@@ -7,8 +7,9 @@ begin
   update t set id = a returning id into x;
   delete from t where id = a returning id into x;
   select a into x;
-  -- Dynamic SQL isn't checked.
-  execute 'update t set id = 1' into x;
+  execute 'update t set id = 1 returning id' into x;
+  -- Only constant dynamic SQL is checked.
+  execute 'update t set id = ' || a into x;
   return x;
 end
 $$;

@@ -3,8 +3,11 @@
 use std::cell::OnceCell;
 
 use pgls_catalog::{Catalog, Session};
-use pgls_query::{NodeEnum, protobuf::AlterTableType};
-use pgls_resolve::{Resolution, ResolveParams, resolve};
+use pgls_query::{
+    NodeEnum, QualifiedName,
+    protobuf::{AlterTableType, CreateTrigStmt},
+};
+use pgls_resolve::{FunctionContext, Resolution, ResolveParams, resolve};
 use pgls_text_size::TextSize;
 
 use crate::{AnalysableStatement, is_plain_query};
@@ -47,12 +50,18 @@ impl CollectReferences {
 pub struct AnalysedFileContext<'a> {
     pub stmts: &'a [&'a pgls_query::NodeEnum],
     pos: usize,
+    /// The `CREATE FUNCTION` and `ALTER FUNCTION` statements that the file runs, as the name of
+    /// the function without its schema and the position of the statement, sorted, see
+    /// [`Self::later_function_stmts`].
+    function_stmts: Vec<(&'a str, usize)>,
     stmt_count: usize,
     catalog: Catalog,
     /// The catalog that the statements of a PL/pgSQL body see, once one of them changed it: the
     /// catalog of the file with the changes of the statements of the body before them, see
     /// [`Self::apply_body_statement`].
     body_catalog: Option<Catalog>,
+    /// The function whose PL/pgSQL body the current statement is in, see [`Self::begin_body`].
+    body: Option<BodyFunction>,
     /// The catalog with the statements after the current one applied, once a statement of a
     /// PL/pgSQL body had a finding, see [`Self::resolution`].
     later_catalog: OnceCell<Catalog>,
@@ -66,16 +75,36 @@ pub struct AnalysedFileContext<'a> {
     resolve_options: ResolveOptions,
     /// The resolution of the current statement, once something asked for it.
     resolution: OnceCell<Resolution>,
+    /// The indices in `stmts` of the `CREATE TRIGGER` statements, once needed, see
+    /// [`Self::triggers_of`].
+    triggers: OnceCell<Vec<usize>>,
 }
 
 impl<'a> AnalysedFileContext<'a> {
+    /// Cost: a pass over the statements, and sorting the `CREATE FUNCTION` and `ALTER FUNCTION`
+    /// statements by name.
     pub fn new(stmts: &'a [&'a pgls_query::NodeEnum], catalog: Catalog, session: Session) -> Self {
+        let mut function_stmts: Vec<(&'a str, usize)> = stmts
+            .iter()
+            .enumerate()
+            .filter_map(|(position, stmt)| {
+                let name = match stmt {
+                    NodeEnum::CreateFunctionStmt(create) => &create.funcname,
+                    NodeEnum::AlterFunctionStmt(alter) => &alter.func.as_ref()?.objname,
+                    _ => return None,
+                };
+                Some((QualifiedName::of(name)?.name, position))
+            })
+            .collect();
+        function_stmts.sort_unstable();
         Self {
             stmts,
             pos: 0,
+            function_stmts,
             stmt_count: stmts.len(),
             catalog,
             body_catalog: None,
+            body: None,
             later_catalog: OnceCell::new(),
             session,
             starts: Vec::new(),
@@ -83,7 +112,16 @@ impl<'a> AnalysedFileContext<'a> {
             terminated: true,
             resolve_options: ResolveOptions::default(),
             resolution: OnceCell::new(),
+            triggers: OnceCell::new(),
         }
+    }
+
+    /// Leaves the statements of function bodies, by position, out of
+    /// [`Self::later_function_stmts`]: they run when the function is called, not with the file.
+    pub fn without_body_stmts(mut self, in_body: impl Fn(usize) -> bool) -> Self {
+        self.function_stmts
+            .retain(|&(_, position)| !in_body(position));
+        self
     }
 
     /// Sets what the resolution of each statement collects.
@@ -130,6 +168,25 @@ impl<'a> AnalysedFileContext<'a> {
     /// The statements after the current one.
     pub fn later_stmts(&self) -> &[&'a pgls_query::NodeEnum] {
         self.stmts.get(self.pos + 1..).unwrap_or_default()
+    }
+
+    /// The `CREATE FUNCTION` and `ALTER FUNCTION` statements that the file runs after the current
+    /// one, of the functions named `name` in any schema, in order.
+    ///
+    /// Cost: a binary search over the function statements of the file.
+    pub fn later_function_stmts<'s>(
+        &'s self,
+        name: &'s str,
+    ) -> impl Iterator<Item = &'a NodeEnum> + 's {
+        let start = self
+            .function_stmts
+            .partition_point(|&(other, position)| (other, position) <= (name, self.pos));
+        self.function_stmts
+            .get(start..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(move |&&(other, _)| other == name)
+            .filter_map(|&(_, position)| self.stmts.get(position).copied())
     }
 
     /// The number of statements that the file runs, including those that don't parse.
@@ -205,6 +262,11 @@ impl<'a> AnalysedFileContext<'a> {
                 .resolve_options
                 .collect_references
                 .of(function.is_some());
+            let transition_tables = self
+                .body
+                .as_ref()
+                .and_then(|body| body.transition_tables.as_deref());
+            let function = function.map(|function| (function, transition_tables));
             let mut resolution =
                 self.resolve_with(&stmt.root, self.catalog(), function, sql, references);
             if stmt.is_plpgsql() && !resolution.findings.is_empty() {
@@ -226,11 +288,13 @@ impl<'a> AnalysedFileContext<'a> {
         })
     }
 
+    /// `function` is the function whose body `stmt` is in, with the names of the transition
+    /// tables of its triggers, see [`BodyFunction::transition_tables`].
     fn resolve_with(
         &self,
         stmt: &NodeEnum,
         catalog: &Catalog,
-        function: Option<&pgls_resolve::FunctionContext>,
+        function: Option<(&FunctionContext, Option<&[String]>)>,
         sql: Option<&str>,
         collect_references: bool,
     ) -> Resolution {
@@ -238,11 +302,80 @@ impl<'a> AnalysedFileContext<'a> {
             stmt,
             catalog,
             search_path: self.session.search_path(),
-            function,
+            function: function.map(|(function, _)| function),
+            transition_tables: function.and_then(|(_, names)| names),
             sql,
             collect_references,
             collect_lookups: self.resolve_options.collect_lookups,
         })
+    }
+
+    /// The names of the transition tables of the triggers that run `function`, a PL/pgSQL trigger
+    /// function for `INSERT`, `UPDATE` and `DELETE`: those of the `CREATE TRIGGER` statements of
+    /// the file that run a function of its name, before or after it, and of the triggers of the
+    /// database ([`CreateTrigger`]). `None` for other functions, and if neither is known: without
+    /// a database and without such a statement, or after a statement the catalog can't model, a
+    /// trigger may give any name to its transition tables.
+    ///
+    /// Cost: [`Self::triggers_of`], and a pass over the triggers of the database, once per
+    /// function, see [`Self::begin_body`].
+    ///
+    /// [`CreateTrigger`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/trigger.c#L161
+    fn transition_tables(&self, function: &FunctionContext) -> Option<Vec<String>> {
+        if !function
+            .plpgsql
+            .as_ref()
+            .is_some_and(|scope| scope.names.dml_trigger)
+        {
+            return None;
+        }
+        let catalog = self.catalog();
+        let name = function.function_name.as_str();
+        let mut file = self.triggers_of(name).peekable();
+        if catalog.is_tainted() || (!catalog.has_base() && file.peek().is_none()) {
+            return None;
+        }
+        let mut names: Vec<String> = file
+            .flat_map(|trigger| &trigger.transition_rels)
+            .filter_map(|relation| match &relation.node {
+                Some(NodeEnum::TriggerTransition(transition)) => Some(transition.name.clone()),
+                _ => None,
+            })
+            .collect();
+        for trigger in catalog.snapshot_triggers_of(name) {
+            names.extend(trigger.old_table.iter().chain(&trigger.new_table).cloned());
+        }
+        Some(names)
+    }
+
+    /// The `CREATE TRIGGER` statements of the file, or of its section, that execute a function
+    /// named `function`, in any schema, before and after the current statement: a trigger
+    /// function runs from the triggers created after it too.
+    ///
+    /// Cost: a pass over the statements once, to find those that create triggers, then a pass
+    /// over them.
+    pub fn triggers_of<'s>(
+        &'s self,
+        function: &'s str,
+    ) -> impl Iterator<Item = &'a CreateTrigStmt> + 's {
+        let stmts = self.stmts;
+        let triggers = self.triggers.get_or_init(|| {
+            stmts
+                .iter()
+                .enumerate()
+                .filter(|(_, stmt)| matches!(stmt, NodeEnum::CreateTrigStmt(_)))
+                .map(|(index, _)| index)
+                .collect()
+        });
+        triggers
+            .iter()
+            .filter_map(move |&index| match stmts.get(index) {
+                Some(NodeEnum::CreateTrigStmt(trigger)) => Some(&**trigger),
+                _ => None,
+            })
+            .filter(move |trigger| {
+                QualifiedName::of(&trigger.funcname).is_some_and(|name| name.name == function)
+            })
     }
 
     /// The catalog of the file with the objects that the statements after the current one
@@ -290,9 +423,22 @@ impl<'a> AnalysedFileContext<'a> {
         catalog.apply(&stmt.root, self.session.search_path(), output.as_deref());
     }
 
+    /// `stmt`, the current statement, is one of the PL/pgSQL body of `function`: the first one
+    /// the walk visits sets up what the statements of the body share of the function.
+    ///
+    /// Cost: [`Self::transition_tables`] at the first statement of the body.
+    pub fn begin_body(&mut self, function: &FunctionContext) {
+        if self.body.is_none() {
+            self.body = Some(BodyFunction {
+                transition_tables: self.transition_tables(function),
+            });
+        }
+    }
+
     /// The statements of a PL/pgSQL body ended: the next statement sees the catalog of the file.
     pub fn end_body(&mut self) {
         self.body_catalog = None;
+        self.body = None;
     }
 
     /// Moves to the next statement.
@@ -320,6 +466,14 @@ impl<'a> AnalysedFileContext<'a> {
         self.resolution = OnceCell::new();
         self.pos += 1;
     }
+}
+
+/// What the statements of a PL/pgSQL body share of their function, see
+/// [`AnalysedFileContext::begin_body`].
+struct BodyFunction {
+    /// The names of the transition tables of the triggers that run the function, see
+    /// [`AnalysedFileContext::transition_tables`].
+    transition_tables: Option<Vec<String>>,
 }
 
 /// Whether `stmt` creates a relation whose columns are the output columns of its query.
