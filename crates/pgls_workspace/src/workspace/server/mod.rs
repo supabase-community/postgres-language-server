@@ -58,7 +58,7 @@ use crate::{
         references::{FindReferencesParams, FindReferencesResult},
         semantic_tokens::{PullSemanticTokensParams, PullSemanticTokensResult, SemanticToken},
     },
-    settings::{Settings, WorkspaceSettings},
+    settings::{SchemaFiles, Settings, WorkspaceSettings},
 };
 
 use super::{
@@ -340,18 +340,53 @@ impl WorkspaceServer {
     }
 
     /// The database snapshot of the database in `settings` for a request that came in at `now`,
-    /// if it is reachable or a snapshot was loaded from JSON.
+    /// if it is reachable, or else the one of `db.schemaFile` or the one loaded from JSON.
     fn database_snapshot(&self, settings: &Settings, now: Duration) -> Option<Arc<Snapshot>> {
-        #[cfg(feature = "db")]
-        let snapshot = self.catalog(&settings.db, now).and_then(Result::ok);
+        self.request_catalog(Some(settings), now, false)
+            .ok()
+            .flatten()
+    }
 
-        #[cfg(not(feature = "db"))]
-        let snapshot = {
-            let _ = (settings, now);
-            self.get_schema()
+    /// The catalog that a request at `now` with `settings` works with: the one of their database,
+    /// which takes precedence, or else the one of their `db.schemaFile`. Without a database
+    /// build, the one loaded from JSON takes precedence. `report_backoff` like
+    /// [`Self::try_catalog`].
+    ///
+    /// ## Errors
+    ///
+    /// The database can't be used and there is no schema file.
+    fn request_catalog(
+        &self,
+        settings: Option<&Settings>,
+        now: Duration,
+        report_backoff: bool,
+    ) -> Result<Option<Arc<Snapshot>>, WorkspaceError> {
+        let schema_file = settings
+            .and_then(|settings| settings.db.schema_file.as_ref())
+            .map(|schema_file| Arc::clone(&schema_file.catalog));
+
+        #[cfg(feature = "db")]
+        let catalog = match settings
+            .and_then(|settings| self.catalog_or_backoff(&settings.db, now, report_backoff))
+        {
+            Some(Ok(catalog)) => Ok(Some(catalog)),
+            Some(Err(error)) => match schema_file {
+                Some(schema_file) => {
+                    debug!("Using the schema file, as the database can't be used: {error}");
+                    Ok(Some(schema_file))
+                }
+                None => Err(error),
+            },
+            None => Ok(schema_file),
         };
 
-        snapshot
+        #[cfg(not(feature = "db"))]
+        let catalog = {
+            let _ = (now, report_backoff);
+            Ok(self.get_schema().or(schema_file))
+        };
+
+        catalog
     }
 
     /// Steps `event` at `now` into the locked `state`, and does its effects, see [`Self::run`].
@@ -734,17 +769,7 @@ impl WorkspaceServer {
             return Vec::new();
         }
 
-        #[cfg(feature = "db")]
-        let snapshot =
-            settings.and_then(|settings| self.catalog(&settings.db, now).and_then(Result::ok));
-
-        #[cfg(not(feature = "db"))]
-        let snapshot = {
-            let _ = now;
-            self.get_schema()
-        };
-
-        let Some(snapshot) = snapshot else {
+        let Some(snapshot) = self.request_catalog(settings, now, false).ok().flatten() else {
             return Vec::new();
         };
         let request = self.editor_request(project_key, path, settings, snapshot, doc);
@@ -814,9 +839,12 @@ impl Workspace for WorkspaceServer {
     /// Update the root settings of a project
     #[tracing::instrument(level = "trace", skip(self), err)]
     fn update_settings(&self, params: UpdateSettingsParams) -> Result<(), WorkspaceError> {
+        // Before taking the lock, which requests wait for.
+        let schema_files =
+            SchemaFiles::load([(&params.configuration, params.workspace_directory.as_deref())]);
         let mut effects = Vec::new();
         let mut state = self.state.lock();
-        state.update_settings(params, &mut effects)?;
+        state.update_settings(params, &schema_files, &mut effects)?;
         self.run(effects);
         Ok(())
     }
@@ -826,9 +854,16 @@ impl Workspace for WorkspaceServer {
         &self,
         params: UpdateNestedSettingsParams,
     ) -> Result<UpdateNestedSettingsResult, WorkspaceError> {
+        // Before taking the lock, which requests wait for.
+        let schema_files = SchemaFiles::load(
+            params
+                .nested
+                .iter()
+                .map(|entry| (&entry.configuration, Some(entry.directory.as_path()))),
+        );
         let mut effects = Vec::new();
         let mut state = self.state.lock();
-        let result = state.update_nested_settings(params, &mut effects)?;
+        let result = state.update_nested_settings(params, &schema_files, &mut effects)?;
         self.run(effects);
         Ok(result)
     }
@@ -1328,7 +1363,7 @@ impl Workspace for WorkspaceServer {
         info!("Pulled {:?} diagnostic(s)", diagnostics.len());
         Ok(PullDiagnosticsResult {
             version: Some(doc.version()),
-            without_database: settings.db.enable_connection && !analysis.with_catalog(),
+            without_database: settings.db.enable_connection && !analysis.with_database(),
             ..PullDiagnosticsResult::limited(diagnostics, params.max_diagnostics)
         })
     }
@@ -1350,6 +1385,18 @@ impl Workspace for WorkspaceServer {
         if !splinter_enabled && !pglinter_enabled {
             debug!("Splinter and pglinter are disabled. Skipping database linting.");
             return Ok(PullDiagnosticsResult::default());
+        }
+        if !settings.db.enable_connection && settings.db.schema_file.is_some() {
+            return Err(WorkspaceError::DatabaseConnectionError(
+                DatabaseConnectionError {
+                    message: format!(
+                        "Database linting {}",
+                        crate::settings::SCHEMA_FILE_NEEDS_DATABASE
+                    ),
+                    code: None,
+                    connection_failure: false,
+                },
+            ));
         }
 
         // A filter per tool, each from its own registry and configuration.
@@ -1609,21 +1656,10 @@ impl Workspace for WorkspaceServer {
             .settings_for(params.project_key, params.path.as_path())
             .map(|settings| settings.settings());
 
-        #[cfg(feature = "db")]
-        let Some(snapshot) = settings
-            .and_then(|settings| {
-                let now = self.now();
-                self.catalog(&settings.db, now)
-            })
-            .transpose()?
-        else {
-            tracing::debug!("No database connection available. Skipping completions.");
-            return Ok(CompletionsResult::default());
-        };
-
-        #[cfg(not(feature = "db"))]
-        let Some(snapshot) = self.get_schema() else {
-            tracing::debug!("No schema loaded. Skipping completions.");
+        let Some(snapshot) = self.request_catalog(settings, self.now(), false)? else {
+            tracing::debug!(
+                "No database connection or schema file available. Skipping completions."
+            );
             return Ok(CompletionsResult::default());
         };
 
@@ -1671,21 +1707,8 @@ impl Workspace for WorkspaceServer {
             .settings_for(params.project_key, params.path.as_path())
             .map(|settings| settings.settings());
 
-        #[cfg(feature = "db")]
-        let Some(snapshot) = settings
-            .and_then(|settings| {
-                let now = self.now();
-                self.catalog(&settings.db, now)
-            })
-            .transpose()?
-        else {
-            tracing::debug!("No database connection available. Skipping hover.");
-            return Ok(OnHoverResult::default());
-        };
-
-        #[cfg(not(feature = "db"))]
-        let Some(snapshot) = self.get_schema() else {
-            tracing::debug!("No schema loaded. Skipping hover.");
+        let Some(snapshot) = self.request_catalog(settings, self.now(), false)? else {
+            tracing::debug!("No database connection or schema file available. Skipping hover.");
             return Ok(OnHoverResult::default());
         };
 
@@ -1734,21 +1757,10 @@ impl Workspace for WorkspaceServer {
             .settings_for(params.project_key, params.path.as_path())
             .map(|settings| settings.settings());
 
-        #[cfg(feature = "db")]
-        let Some(snapshot) = settings
-            .and_then(|settings| {
-                let now = self.now();
-                self.catalog(&settings.db, now)
-            })
-            .transpose()?
-        else {
-            tracing::debug!("No database connection available. Skipping go to definition.");
-            return Ok(GoToDefinitionResult::default());
-        };
-
-        #[cfg(not(feature = "db"))]
-        let Some(snapshot) = self.get_schema() else {
-            tracing::debug!("No schema loaded. Skipping go to definition.");
+        let Some(snapshot) = self.request_catalog(settings, self.now(), false)? else {
+            tracing::debug!(
+                "No database connection or schema file available. Skipping go to definition."
+            );
             return Ok(GoToDefinitionResult::default());
         };
 
@@ -1781,21 +1793,10 @@ impl Workspace for WorkspaceServer {
             .settings_for(params.project_key, params.path.as_path())
             .map(|settings| settings.settings());
 
-        #[cfg(feature = "db")]
-        let Some(snapshot) = settings
-            .and_then(|settings| {
-                let now = self.now();
-                self.catalog(&settings.db, now)
-            })
-            .transpose()?
-        else {
-            tracing::debug!("No database connection available. Skipping find references.");
-            return Ok(FindReferencesResult::default());
-        };
-
-        #[cfg(not(feature = "db"))]
-        let Some(snapshot) = self.get_schema() else {
-            tracing::debug!("No schema loaded. Skipping find references.");
+        let Some(snapshot) = self.request_catalog(settings, self.now(), false)? else {
+            tracing::debug!(
+                "No database connection or schema file available. Skipping find references."
+            );
             return Ok(FindReferencesResult::default());
         };
 
@@ -1838,23 +1839,13 @@ impl Workspace for WorkspaceServer {
             Some(ParameterNameHints::None) | None => return Ok(PullInlayHintsResult::default()),
         };
 
-        // During the reconnect backoff this returns the connection error too, so that the client
-        // is asked to request them again once the database is reachable.
-        #[cfg(feature = "db")]
-        let Some(snapshot) = settings
-            .and_then(|settings| {
-                let now = self.now();
-                self.try_catalog(&settings.db, now)
-            })
-            .transpose()?
-        else {
-            tracing::debug!("No database connection available. Skipping inlay hints.");
-            return Ok(PullInlayHintsResult::default());
-        };
-
-        #[cfg(not(feature = "db"))]
-        let Some(snapshot) = self.get_schema() else {
-            tracing::debug!("No schema loaded. Skipping inlay hints.");
+        // During the reconnect backoff this returns the connection error too, unless a schema
+        // file stands in, so that the client is asked to request them again once the database is
+        // reachable.
+        let Some(snapshot) = self.request_catalog(settings, self.now(), true)? else {
+            tracing::debug!(
+                "No database connection or schema file available. Skipping inlay hints."
+            );
             return Ok(PullInlayHintsResult::default());
         };
 
@@ -1911,23 +1902,13 @@ impl Workspace for WorkspaceServer {
             return Ok(PullSemanticTokensResult::default());
         }
 
-        // During the reconnect backoff this returns the connection error too, so that the client
-        // is asked to request them again once the database is reachable.
-        #[cfg(feature = "db")]
-        let Some(snapshot) = settings
-            .and_then(|settings| {
-                let now = self.now();
-                self.try_catalog(&settings.db, now)
-            })
-            .transpose()?
-        else {
-            tracing::debug!("No database connection available. Skipping semantic tokens.");
-            return Ok(PullSemanticTokensResult::default());
-        };
-
-        #[cfg(not(feature = "db"))]
-        let Some(snapshot) = self.get_schema() else {
-            tracing::debug!("No schema loaded. Skipping semantic tokens.");
+        // During the reconnect backoff this returns the connection error too, unless a schema
+        // file stands in, so that the client is asked to request them again once the database is
+        // reachable.
+        let Some(snapshot) = self.request_catalog(settings, self.now(), true)? else {
+            tracing::debug!(
+                "No database connection or schema file available. Skipping semantic tokens."
+            );
             return Ok(PullSemanticTokensResult::default());
         };
 
