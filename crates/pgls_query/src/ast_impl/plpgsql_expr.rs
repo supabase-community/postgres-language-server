@@ -117,10 +117,20 @@ impl PLpgSqlExpr {
     /// [`Self::constant`]: `true` only if it is `true`, and `false` if it is `false` or `NULL`
     /// ([`exec_stmt_if`]). `None` for any other expression.
     ///
-    /// Cost: a parse of the expression.
+    /// Cost: a parse of the expression, unless it has a character of an operator other than
+    /// `-` ([`scan.l`]), a string or a parameter, like most conditions do: a boolean or `NULL`
+    /// constant has none of them.
     ///
     /// [`exec_stmt_if`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2534
+    /// [`scan.l`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L367
     pub fn constant_condition(&self) -> Option<bool> {
+        const SKIPPED: [char; 18] = [
+            '~', '!', '@', '#', '^', '&', '|', '`', '?', '+', '*', '/', '%', '<', '>', '=', '\'',
+            '$',
+        ];
+        if self.query.contains(SKIPPED) {
+            return None;
+        }
         match self.constant()? {
             FoldedConstant::Bool(value) => Some(value),
             FoldedConstant::Null => Some(false),

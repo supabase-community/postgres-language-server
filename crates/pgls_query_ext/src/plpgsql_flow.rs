@@ -824,8 +824,10 @@ $$",
         assert!(!falls_off_end);
     }
 
-    /// 20,000 statements, 5,000 of them `WHILE` loops whose condition takes a parse, take 210 ms
-    /// in a debug build and 25 ms in a release build.
+    /// 20,000 statements, 5,000 of them `WHILE` loops whose condition takes a parse and 5,000
+    /// `IF`s whose condition has an operator, which takes none, take about 140 ms in a debug build
+    /// and 25 ms in a release build. With conditions without an operator, like `IF found`, that
+    /// take a parse, about 300 ms and 60 ms.
     #[test]
     fn many_statements_are_followed_in_linear_time() {
         let body = format!(
