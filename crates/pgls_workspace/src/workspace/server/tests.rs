@@ -5058,6 +5058,10 @@ async fn test_hover_shows_resolved_references(test_db: PgPool) {
     // Functions created earlier in the file.
     let blocks = hover("file_pick('a'");
     assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert!(
+        blocks[0].contains("public.file_pick(t text) → text"),
+        "{blocks:?}"
+    );
 
     // A column in the body of a SQL function.
     let blocks = hover("label from hover_items");
