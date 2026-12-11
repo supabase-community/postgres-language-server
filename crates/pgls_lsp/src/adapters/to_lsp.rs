@@ -27,16 +27,22 @@ pub(crate) fn range(
     Ok(ls_types::Range::new(start, end))
 }
 
-/// Convert a TextEdit diff to a list of LSP TextEdits.
+/// Convert a TextEdit diff of `old`, the text of `line_index`, to a list of LSP TextEdits.
 ///
 /// A position can't point between the `\r` and the `\n` of a line break, so an edit that starts
 /// or ends there takes in the half of the line break next to it, and keeps it, like
 /// [`pgls_line_index::changed_range`].
 pub(crate) fn text_edits(
     diff: &TextEdit,
+    old: &str,
     line_index: &LineIndex,
     encoding: PositionEncoding,
 ) -> Result<Vec<ls_types::TextEdit>> {
+    debug_assert_eq!(
+        TextSize::of(old),
+        line_index.len(),
+        "the line index is that of the text"
+    );
     // The ranges of the old text that change and their new text, adjacent ones merged.
     let mut edits: Vec<(TextRange, String)> = Vec::new();
     let mut offset = TextSize::from(0u32);
@@ -56,14 +62,8 @@ pub(crate) fn text_edits(
                 (TextRange::new(start, offset), "")
             }
             CompressedOp::EqualLines { line_count } => {
-                let mut line_col = line_index
-                    .line_col(offset)
+                offset += TextEdit::equal_lines_len(old, offset, *line_count)
                     .context("offset out of range while processing diff")?;
-                line_col.line += line_count.get() + 1;
-                line_col.col = 0;
-                offset = line_index
-                    .offset(line_col)
-                    .context("line_col out of range while processing diff")?;
                 continue;
             }
         };
@@ -134,7 +134,7 @@ line 7 new";
         let line_index = LineIndex::new(OLD);
         let diff = TextEdit::from_unicode_words(OLD, NEW);
 
-        let text_edit = text_edits(&diff, &line_index, PositionEncoding::Utf8).unwrap();
+        let text_edit = text_edits(&diff, OLD, &line_index, PositionEncoding::Utf8).unwrap();
 
         assert_eq!(
             text_edit.as_slice(),
@@ -177,7 +177,7 @@ line 7 new";
         let line_index = LineIndex::new(OLD);
         let diff = TextEdit::from_unicode_words(OLD, NEW);
 
-        let text_edit = text_edits(&diff, &line_index, PositionEncoding::Utf8).unwrap();
+        let text_edit = text_edits(&diff, OLD, &line_index, PositionEncoding::Utf8).unwrap();
 
         assert_eq!(
             text_edit.as_slice(),
@@ -240,7 +240,7 @@ line 7 new";
         ] {
             let index = LineIndex::new(old);
             let diff = TextEdit::from_unicode_words(old, new);
-            let edits: Vec<RangeEdit> = text_edits(&diff, &index, encoding)
+            let edits: Vec<RangeEdit> = text_edits(&diff, old, &index, encoding)
                 .unwrap()
                 .into_iter()
                 .map(|edit| {
@@ -251,5 +251,26 @@ line 7 new";
             let applied = RangeEdit::apply_all(old, 0u32.into(), &edits);
             assert_eq!(applied.as_deref(), Some(new), "{edits:?}");
         }
+    }
+
+    /// The diff collapses the lines of a long unchanged stretch, which end at `\n` only. A lone
+    /// `\r` in them, which ends a line of the LSP, doesn't change where the stretch ends.
+    #[test]
+    fn edits_after_unchanged_lines_with_a_lone_cr() {
+        let old = "select  1;\nselect 2;\nselect 3;\nselect 4;\nselect 5;\rselect 6;\nselect 7;\nselect 8;\nselect 9;\nselect  10;\n";
+        let new = old.replace("  ", " ");
+        let index = LineIndex::new(old);
+        let diff = TextEdit::from_unicode_words(old, &new);
+        let encoding = PositionEncoding::Utf8;
+        let edits: Vec<RangeEdit> = text_edits(&diff, old, &index, encoding)
+            .unwrap()
+            .into_iter()
+            .map(|edit| {
+                let range = from_lsp::text_range(&index, edit.range, encoding).unwrap();
+                RangeEdit::new(range, edit.new_text)
+            })
+            .collect();
+        let applied = RangeEdit::apply_all(old, 0u32.into(), &edits);
+        assert_eq!(applied.as_deref(), Some(new.as_str()), "{edits:?}");
     }
 }

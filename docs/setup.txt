@@ -113,7 +113,7 @@ Don't change SQL, add `-- pgls-ignore` comments or disable rules.
   ```
 
 - **Fixes**: `check --fix` applies the safe fixes of the lint rules. `--unsafe` also applies fixes that may change what a statement does. Show the diff to the user.
-- **Formatting**: the formatter is off by default. Enable it with `"format": { "enabled": true }`. `format` without `--write` only reports, `format --write` rewrites the files. See https://pg-language-server.com/latest/features/formatting/
+- **Formatting**: the formatter is on by default. `format` without `--write` only reports, `format --write` rewrites the files. See https://pg-language-server.com/latest/features/formatting/
 
 ## 7. Report back
 

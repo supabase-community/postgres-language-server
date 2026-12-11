@@ -6,7 +6,7 @@ use pgls_catalog::typing::TypeId;
 use pgls_catalog::{Catalog, RelationInfo, Session, TriggerAffected, TypeKind};
 use pgls_query::{
     NodeEnum, QualifiedName,
-    protobuf::{AlterTableType, CreateTrigStmt, RangeVar},
+    protobuf::{AlterTableType, CreateTrigStmt, DropStmt, RangeVar},
 };
 use pgls_query_ext::function_body::EmbeddedKind;
 use pgls_resolve::{FunctionContext, Resolution, ResolveParams, TransitionTable, resolve};
@@ -56,6 +56,10 @@ pub struct AnalysedFileContext<'a> {
     /// drop a function ([`NodeEnum::function_objects`]), as the name of the function without its
     /// schema and the position of the statement, sorted, see [`Self::later_function_stmts`].
     function_stmts: Vec<(&'a str, usize)>,
+    /// The positions of the `DROP SCHEMA ... CASCADE` statements that the file runs, which drop
+    /// the functions in the schemas too ([`DropStmt::cascaded_schemas`]), in order, see
+    /// [`Self::schema_drops_between`].
+    schema_drops: Vec<usize>,
     stmt_count: usize,
     catalog: Catalog,
     /// The catalog that the statements of a PL/pgSQL body see, once one of them changed it: the
@@ -111,10 +115,19 @@ impl<'a> AnalysedFileContext<'a> {
         function_stmts.sort_unstable();
         // A `DROP FUNCTION` may name the function twice, as overloads.
         function_stmts.dedup();
+        let schema_drops = stmts
+            .iter()
+            .enumerate()
+            .filter(|(_, stmt)| {
+                matches!(stmt, NodeEnum::DropStmt(drop) if drop.cascaded_schemas().next().is_some())
+            })
+            .map(|(position, _)| position)
+            .collect();
         Self {
             stmts,
             pos: 0,
             function_stmts,
+            schema_drops,
             stmt_count: stmts.len(),
             catalog,
             body_catalog: None,
@@ -206,6 +219,32 @@ impl<'a> AnalysedFileContext<'a> {
             .iter()
             .take_while(move |&&(other, _)| other == name)
             .filter_map(|&(_, position)| Some((position, *self.stmts.get(position)?)))
+    }
+
+    /// The `DROP SCHEMA ... CASCADE` statements that the file runs after the current one, or
+    /// after the one at `after`, and before the one at `before`, positions that
+    /// [`Self::later_function_stmts`] returned, in order. They drop the functions in the schemas
+    /// too.
+    ///
+    /// Cost: a binary search over the schema drops of the file.
+    pub fn schema_drops_between(
+        &self,
+        after: Option<usize>,
+        before: usize,
+    ) -> impl Iterator<Item = &'a DropStmt> + '_ {
+        let after = after.map_or(self.pos, |after| after.max(self.pos));
+        let start = self
+            .schema_drops
+            .partition_point(|&position| position <= after);
+        self.schema_drops
+            .get(start..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(move |&&position| position < before)
+            .filter_map(|&position| match self.stmts.get(position)? {
+                NodeEnum::DropStmt(drop) => Some(drop),
+                _ => None,
+            })
     }
 
     /// The number of statements that the file runs, including those that don't parse.

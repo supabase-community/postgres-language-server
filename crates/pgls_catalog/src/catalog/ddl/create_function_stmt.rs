@@ -1,7 +1,9 @@
 use pgls_query::{NameParts, QualifiedName};
 use pgls_query::{
     NodeEnum,
-    protobuf::{CreateFunctionStmt, FunctionParameterMode as Mode, Node, TypeName},
+    protobuf::{
+        CreateFunctionStmt, DropStmt, FunctionParameterMode as Mode, Node, ObjectType, TypeName,
+    },
 };
 
 use crate::Behavior;
@@ -187,21 +189,24 @@ pub(super) fn apply_create_function_stmt(
 }
 
 impl Catalog {
-    /// Whether the function `name`, with the input argument types `inputs`, is the one that
-    /// `create` creates, both looked up with `search_path`, like a later `ALTER FUNCTION` or
-    /// `CREATE OR REPLACE FUNCTION` finds it ([`LookupFuncWithArgs`]): the same schema and name,
-    /// and the same input types, like `int` and `integer`. `function` is the name the function
-    /// has by then: that of `create`, or the one a `RENAME TO` or `SET SCHEMA` gave it. `inputs`
-    /// is `None` for a statement that doesn't list them, like `ALTER FUNCTION f`, which Postgres
-    /// only accepts if the name is unique. An unqualified name is taken to be in the schema that
-    /// `create` creates in, and a type the catalog doesn't know only matches a type with the
-    /// same name.
+    /// Whether the function `name` of the kind `kind`, with the input argument types `inputs`, is
+    /// the one that `create` creates, both looked up with `search_path`, like a later
+    /// `ALTER FUNCTION` or `CREATE OR REPLACE FUNCTION` finds it ([`LookupFuncWithArgs`]): of
+    /// that kind (see [`ObjectType::finds_routine`]; `CREATE OR REPLACE` can't change it either,
+    /// [`ProcedureCreate`]), the same schema and name, and the same input types, like `int` and
+    /// `integer`. `function` is the name the function has by then: that of `create`, or the one
+    /// a `RENAME TO` or `SET SCHEMA` gave it. `inputs` is `None` for a statement that doesn't list
+    /// them, like `ALTER FUNCTION f`, which Postgres only accepts if the name is unique. An
+    /// unqualified name is taken to be in the schema that `create` creates in, and a type the
+    /// catalog doesn't know only matches a type with the same name.
     ///
     /// [`LookupFuncWithArgs`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c#L2259
+    /// [`ProcedureCreate`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_proc.c#L412
     pub fn is_function_of<'t>(
         &self,
         create: &CreateFunctionStmt,
         function: QualifiedName,
+        kind: ObjectType,
         name: &[Node],
         inputs: Option<impl Iterator<Item = &'t TypeName> + Clone>,
         search_path: &[String],
@@ -209,6 +214,9 @@ impl Catalog {
         let Some(named) = QualifiedName::of(name) else {
             return false;
         };
+        if !kind.finds_routine(create.is_procedure) {
+            return false;
+        }
         if function.name != named.name
             || self.creation_schema(function.schema, search_path)
                 != self.creation_schema(named.schema, search_path)
@@ -232,6 +240,19 @@ impl Catalog {
                     }
                 }
             })
+    }
+
+    /// Whether `drop`, a `DROP SCHEMA ... CASCADE`, drops the schema of the function named
+    /// `function` by then, and the function with it, see [`DropStmt::cascaded_schemas`]. An
+    /// unqualified name is in the schema it was created in, like in [`Self::is_function_of`].
+    pub fn drops_schema_of(
+        &self,
+        function: QualifiedName,
+        drop: &DropStmt,
+        search_path: &[String],
+    ) -> bool {
+        let schema = self.creation_schema(function.schema, search_path);
+        drop.cascaded_schemas().any(|dropped| dropped == schema)
     }
 }
 

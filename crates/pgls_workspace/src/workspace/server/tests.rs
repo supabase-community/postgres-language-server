@@ -2153,6 +2153,19 @@ async fn plpgsql_bodies_are_formatted() {
     );
 }
 
+/// A function with both a string body and a `RETURN` body, which Postgres rejects, is formatted
+/// with its string as written: it isn't read as a PL/pgSQL body.
+#[tokio::test]
+async fn a_plpgsql_function_with_a_string_and_a_return_body_is_formatted() {
+    let content =
+        "create function f() returns int language plpgsql as ' begin return 1; end' return 1;\n";
+
+    assert_eq!(
+        format_content(content),
+        "create function f()\nreturns int\nlanguage plpgsql\nas $$ begin return 1; end$$\nreturn 1;\n"
+    );
+}
+
 #[tokio::test]
 async fn a_plpgsql_body_with_a_comment_is_left_as_written() {
     let content = "create function f() returns int language plpgsql as $$\nbegin\n  -- the answer\n  return 42;\nend $$;\n";
@@ -8736,6 +8749,41 @@ fn linter_ignore_and_include_select_the_linted_files() {
     assert_eq!(
         diagnostic_categories(&workspace, project_key, "linted.sql", drop_column),
         vec!["lint/banDropColumn"]
+    );
+}
+
+/// The formatter is on by default: a configuration without a `format` section formats, and
+/// `"enabled": false` turns it off.
+#[test]
+fn a_configuration_without_a_format_section_formats() {
+    let format = |configuration: &str| {
+        let configuration = serde_json::from_str::<PartialConfiguration>(configuration).unwrap();
+        let (workspace, project_key) =
+            get_test_workspace(Some(configuration)).expect("Unable to create test workspace");
+        let path = PgLSPath::new("test.sql");
+        workspace
+            .open_file(OpenFileParams {
+                project_key,
+                path: path.clone(),
+                content: "SELECT   1;".into(),
+                version: 1,
+            })
+            .unwrap();
+        workspace
+            .pull_file_formatting(PullFileFormattingParams {
+                generation: None,
+                project_key,
+                path,
+                range: None,
+            })
+            .unwrap()
+            .statements
+            .len()
+    };
+    assert_eq!(format(r#"{ "db": { "disableConnection": true } }"#), 1);
+    assert_eq!(
+        format(r#"{ "db": { "disableConnection": true }, "format": { "enabled": false } }"#),
+        0
     );
 }
 

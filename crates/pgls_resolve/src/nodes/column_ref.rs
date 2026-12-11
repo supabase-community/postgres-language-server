@@ -11,8 +11,8 @@ use crate::{
         has_opaque_items, is_system_column, may_be_output_name,
     },
 };
-use pgls_catalog::TypeInfo;
 use pgls_catalog::typing::Type;
+use pgls_catalog::{TypeInfo, TypeKind};
 
 /// Reports a column reference that matches no column, or columns of several FROM items, and a
 /// qualifier that matches no FROM item. Port of the lookups of [`transformColumnRef`]:
@@ -154,7 +154,13 @@ fn resolve_unqualified_column(r: &mut Resolver, name: &str, location: i32) {
 /// the field ([`resolve_column_ref`]), so a column of the same qualified name is ambiguous as
 /// `#variable_conflict` says, like an unqualified one, see [`resolve_unqualified_column`].
 ///
+/// A qualifier that names no FROM item, label, record or composite parameter is a missing FROM
+/// item ([`transformColumnRef`], [`errorMissingRTE`]), also if it names a scalar variable or
+/// parameter, which PL/pgSQL skips when more names follow.
+///
 /// [`resolve_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1083
+/// [`transformColumnRef`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_expr.c#L509
+/// [`errorMissingRTE`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_relation.c#L3732
 fn resolve_qualified_column(r: &mut Resolver, qualifier: &str, name: &str, location: i32) {
     // PL/pgSQL reads `label.variable` and `record.field` too, before or after columns.
     let plpgsql_qualifier = r.is_plpgsql_qualifier(qualifier);
@@ -212,18 +218,28 @@ fn resolve_qualified_column(r: &mut Resolver, qualifier: &str, name: &str, locat
             return;
         }
         Some((declared, _)) => {
-            r.record_function_name(declared, location, 1);
             let row = r.function_name_row_type(declared);
-            r.check_field(row, qualifier, name, location);
-            return;
+            // The lookup matches any parameter, whose type it doesn't know, and PL/pgSQL skips a
+            // scalar one.
+            let composite = row
+                .as_ref()
+                .is_some_and(|row| row.kind == Some(TypeKind::Composite));
+            if composite || !r.is_scalar_plpgsql_name(declared) {
+                r.record_function_name(declared, location, 1);
+                r.check_field(row, qualifier, name, location);
+                return;
+            }
         }
         None => {}
     }
-    // A label or the function's name without the name, or a scalar variable or parameter.
+    // A label or the function's name without the name, a variable or parameter that may be a
+    // record, or a common table expression that isn't in FROM.
     if r.plpgsql().is_some_and(|scope| scope.has_label(qualifier))
         || r.function
             .is_some_and(|function| function.function_name == qualifier)
-        || r.function_name(qualifier).is_some()
+        || r.function_name(qualifier)
+            .is_some_and(|declared| !r.is_scalar_plpgsql_name(declared))
+        || r.ctes().iter().any(|cte| cte.name == qualifier)
     {
         return;
     }

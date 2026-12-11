@@ -13,8 +13,8 @@ use rustc_hash::FxHashMap;
 
 use pgls_query::Identifier;
 use pgls_query::protobuf::{
-    AConst, CreateFunctionStmt, Node, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlRowField, PLpgSqlStmt,
-    PLpgSqlTrigtype, RangeVar, ScanToken, SelectStmt, Token, TypeName,
+    AConst, CreateFunctionStmt, Node, ObjectType, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlRowField,
+    PLpgSqlStmt, PLpgSqlTrigtype, RangeVar, ScanToken, SelectStmt, Token, TypeName,
     p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
 };
 use pgls_query_ext::function_body::EmbeddedStatement;
@@ -177,14 +177,17 @@ where
     /// The actions of the `ALTER FUNCTION` and `ALTER PROCEDURE` statements after the current
     /// statement, `create`, that alter the function it creates, in order, see
     /// [`Catalog::is_function_of`]. They follow the function when a `RENAME TO` or `SET SCHEMA`
-    /// gives it a new name, and stop at a `DROP FUNCTION` of it: the statements after it are of
-    /// another function. `None` if a later `CREATE OR REPLACE` replaces the function along with
+    /// gives it a new name, and stop at a `DROP FUNCTION` of it or a `DROP SCHEMA ... CASCADE` of
+    /// its schema ([`Catalog::drops_schema_of`]): the statements after it are of another
+    /// function. A statement that names a procedure as a `FUNCTION`, or the reverse, doesn't
+    /// find it. `None` if a later `CREATE OR REPLACE` replaces the function along with
     /// its options ([`ProcedureCreate`]): the rules check that statement instead.
     ///
     /// Cost: a binary search for the later statements of functions with the name, see
     /// [`AnalysedFileContext::later_function_stmts`], and one more for each rename, and a
     /// comparison of their argument types. Each rename starts after the statement that renames,
-    /// so each statement is looked at once at most.
+    /// so each statement is looked at once at most. Before each of them, a binary search for the
+    /// schema drops since the one before, see [`AnalysedFileContext::schema_drops_between`].
     ///
     /// [`ProcedureCreate`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_proc.c#L376
     pub fn later_function_actions<'c>(
@@ -204,13 +207,28 @@ where
         let mut after = None;
         'renamed: loop {
             for (position, stmt) in self.file_context.later_function_stmts(function.name, after) {
+                // The function had its options until its schema was dropped.
+                if self
+                    .file_context
+                    .schema_drops_between(after, position)
+                    .any(|drop| catalog.drops_schema_of(function, drop, search_path))
+                {
+                    break 'renamed;
+                }
+                after = Some(position);
                 if let NodeEnum::CreateFunctionStmt(replacing) = stmt {
                     // Without `OR REPLACE`, Postgres rejects the statement and the function stays.
                     let inputs = Some(replacing.input_types());
+                    let kind = if replacing.is_procedure {
+                        ObjectType::ObjectProcedure
+                    } else {
+                        ObjectType::ObjectFunction
+                    };
                     if replacing.replace
                         && catalog.is_function_of(
                             create,
                             function,
+                            kind,
                             &replacing.funcname,
                             inputs,
                             search_path,
@@ -220,10 +238,14 @@ where
                     }
                     continue;
                 }
+                let Some(kind) = stmt.function_object_type() else {
+                    continue;
+                };
                 let is_function = stmt.function_objects().any(|object| {
                     catalog.is_function_of(
                         create,
                         function,
+                        kind,
                         &object.objname,
                         object.input_types(),
                         search_path,
@@ -236,7 +258,6 @@ where
                     NodeEnum::AlterFunctionStmt(alter) => actions.push(alter.actions.as_slice()),
                     NodeEnum::RenameStmt(rename) => {
                         function.name = &rename.newname;
-                        after = Some(position);
                         continue 'renamed;
                     }
                     NodeEnum::AlterObjectSchemaStmt(stmt) => {
@@ -681,6 +702,29 @@ impl<'a> PlpgsqlFunctionContext<'a> {
         }
     }
 
+    /// The statements of the constant dynamic SQL of the statement at `index`, see
+    /// [`Self::dynamic_queries`], up to the first that may change the catalog: a utility
+    /// statement or a `SELECT INTO`. Postgres parses each statement of the string of `EXECUTE`
+    /// and `RETURN QUERY EXECUTE` only when it runs it, after the ones before it ran
+    /// ([`_SPI_execute_plan`]), and [`Self::dynamic_output`] resolves them against the catalog
+    /// before the function.
+    ///
+    /// [`_SPI_execute_plan`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L2509
+    pub fn typed_dynamic_queries(&self, index: usize) -> &[PlpgsqlDynamicQuery] {
+        let queries = self
+            .dynamic_queries()
+            .get(index)
+            .map_or(&[][..], Vec::as_slice);
+        let end = queries
+            .iter()
+            .position(|query| match &query.root {
+                NodeEnum::SelectStmt(select) => select.into_clause_of_query().is_some(),
+                root => root.utility_returns_tuples().is_some(),
+            })
+            .map_or(queries.len(), |last| last + 1);
+        queries.get(..end).unwrap_or_default()
+    }
+
     /// What `query`, a statement of [`Self::dynamic_queries`], returns, resolved against the
     /// catalog before the statement without the names of the function, like Postgres parses it
     /// when it runs, and with the values of the `USING` clause of its statement as `$n`, see
@@ -931,7 +975,9 @@ impl<'a> PlpgsqlFunctionContext<'a> {
 
     /// The statements that assign the rows of a query to a list of variables: `INTO` of a SQL
     /// statement and the targets of a `FOR` loop over a query, also of constant dynamic SQL, see
-    /// [`Self::dynamic_query`]. A single record target takes the whole row, and isn't one.
+    /// [`Self::dynamic_query`]; for `EXECUTE ... INTO`, of its last statement, whose rows `INTO`
+    /// takes, see [`Self::typed_dynamic_queries`]. A single record target takes the whole row,
+    /// and isn't one.
     ///
     /// Cost: [`Self::resolved`] or [`Self::dynamic_output`] of the query of each such statement.
     pub fn row_targets(&self, file_context: &AnalysedFileContext) -> Vec<PlpgsqlRowTarget<'_>> {
@@ -967,7 +1013,14 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                         self.resolved(query, file_context)?.output.as_ref()?,
                     ),
                     None => {
-                        let query = self.dynamic_query(statement)?;
+                        let query = match stmt.node.as_ref()? {
+                            Stmt::StmtDynexecute(_) => {
+                                let typed = self.typed_dynamic_queries(statement);
+                                let all = self.dynamic_queries().get(statement)?;
+                                typed.last().filter(|_| typed.len() == all.len())?
+                            }
+                            _ => self.dynamic_query(statement)?,
+                        };
                         (Some(query.range), self.dynamic_output(query, file_context)?)
                     }
                 };
@@ -1268,8 +1321,8 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     /// [`FunctionContext::plpgsql_datum_types`]. `NEW` and `OLD` of a trigger function have the
     /// row type of the table of its triggers, see [`AnalysedFileContext::trigger_row`].
     ///
-    /// Cost: a type lookup per parameter and variable, and [`AnalysedFileContext::trigger_row`],
-    /// once.
+    /// Cost: a type lookup per parameter and variable, [`Self::names`] and
+    /// [`AnalysedFileContext::trigger_row`], once.
     pub fn datum_types(&self, file_context: &AnalysedFileContext) -> &[Option<Type>] {
         self.datum_types.get_or_init(|| {
             let catalog = file_context.catalog();
@@ -1279,6 +1332,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                 self.function,
                 self.locations()
                     .map_or(&[][..], |locations| locations.variables.as_slice()),
+                self.names(),
                 catalog,
                 search_path,
             );
