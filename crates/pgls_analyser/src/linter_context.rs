@@ -695,7 +695,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                 root => root.utility_returns_tuples().is_some(),
             })
             .map_or(queries.len(), |last| last + 1);
-        &queries[..end]
+        queries.get(..end).unwrap_or_default()
     }
 
     /// What `query`, a statement of [`Self::dynamic_queries`], returns, resolved against the
