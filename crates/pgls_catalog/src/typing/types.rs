@@ -74,6 +74,25 @@ pub(crate) fn type_category(c: &Catalog, id: &TypeId) -> Decision<(char, bool)> 
     }
 }
 
+/// Port of [`lookup_rowtype_tupdesc_domain`] that doesn't fail: the type whose attributes the
+/// values of `info` have, the base type of a domain, through nested domains, or else the type
+/// itself, like PL/pgSQL's record variables and SQL functions' composite parameters see them.
+/// Its [`TypeInfo::attributes`] are known for a composite type. `None` if a domain's base type
+/// isn't known.
+///
+/// Cost: a lookup per domain, see [`base_type`].
+///
+/// [`lookup_rowtype_tupdesc_domain`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/cache/typcache.c#L1971
+pub fn lookup_rowtype_domain(c: &Catalog, info: TypeInfo) -> Option<TypeInfo> {
+    if info.kind != Some(TypeKind::Domain) {
+        return Some(info);
+    }
+    match base_type(c, info.id.as_ref()?) {
+        Decision::Known(base) => c.type_by_id(&base).found(),
+        Decision::Unknown => None,
+    }
+}
+
 /// Port of [`type_is_rowtype`]: whether the values of the type are rows: `record`, a composite
 /// type, or a domain over one. Unknown for unknown literals and other pseudo-types.
 ///

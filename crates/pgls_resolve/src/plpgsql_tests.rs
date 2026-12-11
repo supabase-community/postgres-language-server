@@ -80,7 +80,7 @@ impl Expression {
         &self,
         catalog: &Catalog,
         search_path: &[String],
-        transition_tables: Option<&[String]>,
+        transition_tables: Option<&[TransitionTable]>,
     ) -> Option<Resolution> {
         let stmt = pgls_query::parse(&self.sql).ok()?.into_root()?;
         Some(resolve(ResolveParams {
@@ -130,8 +130,8 @@ struct Body<'a> {
     sql: &'a str,
     /// The test database, `None` for a catalog without a database.
     database: Option<Arc<CatalogBase>>,
-    /// The names of the transition tables of the function's triggers, `None` if unknown.
-    transition_tables: Option<&'a [String]>,
+    /// The transition tables of the function's triggers, `None` if unknown.
+    transition_tables: Option<&'a [TransitionTable]>,
 }
 
 impl<'a> Body<'a> {
@@ -148,8 +148,8 @@ impl<'a> Body<'a> {
         }
     }
 
-    fn with_transition_tables(mut self, names: &'a [String]) -> Self {
-        self.transition_tables = Some(names);
+    fn with_transition_tables(mut self, tables: &'a [TransitionTable]) -> Self {
+        self.transition_tables = Some(tables);
         self
     }
 
@@ -436,8 +436,11 @@ fn known_transition_tables_hide_only_their_names() {
           perform count(*) from new_table;
           return null;
         end $$";
-    let names = ["users".to_owned()];
-    let body = Body::new(sql).with_transition_tables(&names);
+    let tables = [TransitionTable {
+        name: "users".to_owned(),
+        table: None,
+    }];
+    let body = Body::new(sql).with_transition_tables(&tables);
     assert_eq!(
         body.findings(),
         [
@@ -464,6 +467,45 @@ fn known_transition_tables_hide_only_their_names() {
     assert_eq!(relations, ["posts"]);
     // Without the names of the transition tables, any name may be one.
     Body::new(sql).assert_valid();
+}
+
+#[test]
+fn known_transition_tables_have_the_columns_of_their_table() {
+    let setup = "create table events (a int, b text)";
+    let sql = "create function tg() returns trigger language plpgsql as $$
+        begin
+          perform new_rows.a, b from new_rows;
+          perform c from new_rows;
+          perform r.c from new_rows as r (x);
+          return null;
+        end $$";
+    let tables = [TransitionTable {
+        name: "new_rows".to_owned(),
+        table: Some(("public".to_owned(), "events".to_owned())),
+    }];
+    assert_eq!(
+        Body::after(setup, sql)
+            .with_transition_tables(&tables)
+            .findings(),
+        [
+            FindingKind::UnknownColumn {
+                relation: None,
+                column: "c".into()
+            },
+            FindingKind::UnknownColumn {
+                relation: Some("r".into()),
+                column: "c".into()
+            }
+        ]
+    );
+    // Without the table of its triggers, its columns aren't known.
+    let tables = [TransitionTable {
+        name: "new_rows".to_owned(),
+        table: None,
+    }];
+    Body::after(setup, sql)
+        .with_transition_tables(&tables)
+        .assert_valid();
 }
 
 #[test]
@@ -1056,6 +1098,72 @@ fn fields_of_row_variables_have_their_types() {
     assert_eq!(
         body.output_types(),
         [vec![int8(), int8(), int4(), None, None]]
+    );
+}
+
+#[test]
+fn fields_of_type_copies_and_domains_are_those_of_the_composite() {
+    let body = Body::after(
+        "create table items (id int8, label text); create domain item_row as items;",
+        "create function f(p items, n int) returns void language plpgsql as $$
+        declare
+          it items;
+          a alias for it;
+          c1 it%type;
+          c2 c1%type;
+          c3 a%type;
+          c4 p%type;
+          c5 n%type;
+          d item_row;
+        begin
+          declare it record; c6 it%type; begin perform c6.nope; end;
+          perform c1.id, c2.id, c3.label, c4.id, d.id, d.ctid;
+          perform c1.nope, c2.nope, c3.nope, c4.nope, d.nope;
+        end $$",
+    );
+    let unknown = |relation: &str| FindingKind::UnknownColumn {
+        relation: Some(relation.to_owned()),
+        column: "nope".to_owned(),
+    };
+    assert_eq!(
+        body.findings(),
+        [
+            unknown("c1"),
+            unknown("c2"),
+            unknown("c3"),
+            unknown("c4"),
+            unknown("d")
+        ]
+    );
+    assert_eq!(
+        body.output_types()[1],
+        [int8(), int8(), text(), int8(), int8(), None]
+    );
+}
+
+#[test]
+fn fields_of_domain_parameters_are_checked() {
+    Body::after(
+        "create table items (id int8, label text); create domain item_row as items;",
+        "create function f(p item_row) returns int8 language plpgsql as $$
+        begin
+          return p.id;
+        end $$",
+    )
+    .assert_valid();
+    let body = Body::after(
+        "create table items (id int8, label text); create domain item_row as items;",
+        "create function f(p item_row) returns int8 language plpgsql as $$
+        begin
+          return p.nope;
+        end $$",
+    );
+    assert_eq!(
+        body.findings(),
+        [FindingKind::UnknownColumn {
+            relation: Some("p".to_owned()),
+            column: "nope".to_owned(),
+        }]
     );
 }
 
