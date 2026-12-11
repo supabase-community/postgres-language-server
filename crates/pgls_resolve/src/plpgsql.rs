@@ -19,7 +19,7 @@ use pgls_query::protobuf::{
     PLpgSqlStmt, PLpgSqlStmtBlock, PLpgSqlTrigtype, PLpgSqlTypeType, PLpgSqlVar, TypeName,
     p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
 };
-use pgls_query::{CASE_VARIABLE_PREFIX, Identifier, NodeEnum, QualifiedName};
+use pgls_query::{CASE_VARIABLE_PREFIX, Identifier, NameParts, NodeEnum, QualifiedName};
 use pgls_query_ext::{
     function_body::{EmbeddedKind, EmbeddedStatement},
     plpgsql_body::{DeclaredVariable, PlpgsqlBody, VariableLocation},
@@ -218,6 +218,9 @@ pub struct PlpgsqlNames {
     /// The names that `ALIAS FOR` declarations give to variables, which libpg_query's tree
     /// doesn't keep. `None` without the body's text, so that any name may be one.
     aliases: Option<Vec<PlpgsqlAlias>>,
+    /// The variables declared `x%TYPE`, by their index in [`Self::variables`], in that order,
+    /// with the variable or parameter that `x` names, see [`Self::scope_type_copies`].
+    type_copies: Vec<(usize, PlpgsqlName)>,
     /// What the body's `#variable_conflict` option sets, if it has one. Otherwise the
     /// `plpgsql.variable_conflict` setting applies.
     pub variable_conflict: Option<VariableConflict>,
@@ -312,16 +315,19 @@ impl PlpgsqlNames {
 
     /// The variables that the body declares, in its blocks, as the variable of an integer or
     /// cursor `FOR` loop and as the arguments of a cursor, in the order of their blocks. Each comes
-    /// with the variable of the same name of an enclosing block declared before it that it
-    /// shadows, the innermost one, if there is one: one the body declares, or one that PL/pgSQL
-    /// declares, like `FOUND` or the `SQLERRM` of an exception handler. Postgres warns about them with
-    /// `plpgsql.extra_warnings = 'shadowed_variables'` ([`decl_varname`]). Parameters are not
-    /// variables here, see [`FunctionContext::params`].
+    /// with the variable or alias of the same name of an enclosing block declared before it that
+    /// it shadows, the innermost one, if there is one: a variable the body declares, one that
+    /// PL/pgSQL declares, like `FOUND` or the `SQLERRM` of an exception handler, or an
+    /// `ALIAS FOR` name. Postgres warns about them with
+    /// `plpgsql.extra_warnings = 'shadowed_variables'` ([`decl_varname`]), whose lookup finds
+    /// aliases too ([`plpgsql_ns_lookup`]). Parameters are not variables here, see
+    /// [`FunctionContext::params`].
     ///
-    /// Cost: O(variables × depth of the blocks).
+    /// Cost: O(variables × depth of the blocks × aliases).
     ///
     /// [`decl_varname`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L713
-    pub fn declared_variables(&self) -> Vec<(&PlpgsqlVariable, Option<&PlpgsqlVariable>)> {
+    /// [`plpgsql_ns_lookup`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_funcs.c#L130
+    pub fn declared_variables(&self) -> Vec<(&PlpgsqlVariable, Option<PlpgsqlShadowed<'_>>)> {
         let by_name: FxHashMap<(usize, &str), usize> = self
             .blocks
             .iter()
@@ -345,14 +351,32 @@ impl PlpgsqlNames {
             })
             .filter_map(|(index, variable)| {
                 let declared = self.variables.get(variable)?;
-                let shadowed = self
-                    .enclosing(index)
-                    .skip(1)
-                    .find_map(|(outer, _)| by_name.get(&(outer, declared.name.as_str())))
-                    .and_then(|&shadowed| self.variables.get(shadowed))
-                    // The arguments of a cursor see only the variables of its block declared
-                    // before them.
-                    .filter(|shadowed| shadowed.dno < declared.dno);
+                let shadowed = self.enclosing(index).skip(1).find_map(|(outer, _)| {
+                    if let Some(&shadowed) = by_name.get(&(outer, declared.name.as_str())) {
+                        return Some(self.variables.get(shadowed).map(PlpgsqlShadowed::Variable));
+                    }
+                    self.aliases
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|alias| {
+                            alias.name == declared.name
+                                && alias
+                                    .scope
+                                    .as_ref()
+                                    .is_some_and(|scope| scope.block == outer)
+                        })
+                        .map(|alias| Some(PlpgsqlShadowed::Alias(alias)))
+                });
+                // The arguments of a cursor see only the names of its block declared before
+                // them.
+                let shadowed = shadowed.flatten().filter(|shadowed| match shadowed {
+                    PlpgsqlShadowed::Variable(shadowed) => shadowed.dno < declared.dno,
+                    PlpgsqlShadowed::Alias(alias) => alias
+                        .scope
+                        .as_ref()
+                        .is_some_and(|scope| scope.declared_before(declared.dno)),
+                });
                 Some((declared, shadowed))
             })
             .collect()
@@ -625,14 +649,18 @@ pub enum PlpgsqlShadowed<'a> {
 
 impl PlpgsqlNames {
     /// Gives each variable declared `x%TYPE` the row type of `x`, the variable or parameter that
-    /// the name means where it is declared ([`plpgsql_parse_wordtype`]), so that a copy of a row
-    /// variable has its fields. Runs after [`Self::scope_aliases`], since `x` may be an alias.
-    /// `params` are the function's parameters. Qualified names, like `label.x%TYPE`, may be a
-    /// column of a table and keep no row type.
+    /// the name means where it is declared, so that a copy of a row variable has its fields, and
+    /// records it in [`Self::type_copies`]. `x` is looked up like [`plpgsql_parse_wordtype`] does,
+    /// and `a.b` like [`plpgsql_parse_cwordtype`]: a variable or parameter qualified with the
+    /// label of its block or the function's name, else a column of the table `a`, which keeps no
+    /// row type, as do three names. Runs after [`Self::scope_aliases`], since `x` may be an alias.
+    /// `params` are the function's parameters.
     ///
-    /// Cost: O(variables × variables of the blocks around them × aliases), once per function.
+    /// Cost: O(variables × variables of the blocks around them × aliases), once per function,
+    /// and a parse of each qualified name.
     ///
     /// [`plpgsql_parse_wordtype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1514
+    /// [`plpgsql_parse_cwordtype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1555
     fn scope_type_copies(&mut self, params: &[FunctionParam]) {
         let mut block_of = vec![None; self.variables.len()];
         for (index, block) in self.blocks.iter().enumerate() {
@@ -653,30 +681,48 @@ impl PlpgsqlNames {
                 .and_then(|declared| declared.rsplit_once('%'))
                 .filter(|(_, suffix)| suffix.trim().eq_ignore_ascii_case("type"))
                 .map(|(word, _)| word.trim())
-                .filter(|word| !word.is_empty() && !word.contains('.'))
+                .filter(|word| !word.is_empty())
             else {
                 continue;
             };
-            let word = Identifier::new(word).name();
-            let looked_up = block.and_then(|block| self.lookup_at(block, variable.dno, &word));
-            let param = |index: usize| {
-                params
-                    .get(index)
-                    .filter(|param| !param.is_array)
-                    .map(|param| (param.type_schema.clone(), param.type_name.clone()))
+            let copied = if word.contains('.') {
+                FunctionContext::parse_declared_type(word).and_then(|type_name| {
+                    let names = NameParts::of(&type_name.names)?;
+                    let [first, second] = names.as_slice() else {
+                        return None;
+                    };
+                    let block = block?;
+                    match self.lookup_qualified_at(block, variable.dno, &[first, second], params) {
+                        Some((found, 2)) => Some(found),
+                        _ => None,
+                    }
+                })
+            } else {
+                let word = Identifier::new(word).name();
+                block
+                    .and_then(|block| self.lookup_at(block, variable.dno, &word))
+                    .or_else(|| {
+                        params
+                            .iter()
+                            .position(|param| param.name.as_deref() == Some(word.as_str()))
+                            .map(PlpgsqlName::Param)
+                    })
             };
-            let row_type_name = match looked_up {
+            let copied = copied.filter(|&copied| copied != PlpgsqlName::Alias);
+            let row_type_name = match copied {
                 Some(PlpgsqlName::Variable(of)) => self
                     .variables
                     .get(of)
                     .and_then(|of| of.row_type_name.clone()),
-                Some(PlpgsqlName::Param(of)) => param(of),
-                Some(PlpgsqlName::Alias) => None,
-                None => params
-                    .iter()
-                    .position(|param| param.name.as_deref() == Some(word.as_str()))
-                    .and_then(param),
+                Some(PlpgsqlName::Param(of)) => params
+                    .get(of)
+                    .filter(|param| !param.is_array)
+                    .map(|param| (param.type_schema.clone(), param.type_name.clone())),
+                Some(PlpgsqlName::Alias) | None => None,
             };
+            if let Some(copied) = copied {
+                self.type_copies.push((index, copied));
+            }
             if let Some(variable) = self.variables.get_mut(index) {
                 variable.row_type_name = row_type_name;
             }
@@ -799,6 +845,7 @@ impl PlpgsqlScope {
                 variables: Vec::new(),
                 blocks: Vec::new(),
                 aliases: Some(Vec::new()),
+                type_copies: Vec::new(),
                 variable_conflict: None,
                 dml_trigger: false,
             }),
@@ -1054,25 +1101,30 @@ impl FunctionContext {
     /// variables whose type is certain, see [`PlpgsqlVariable::type_name`], of the variables
     /// declared with a type that libpg_query doesn't know, like a domain, by its name, and of the
     /// records declared with a composite type by its name, like `v users`, which PL/pgSQL
-    /// compiles as a record of that type ([`build_datatype`]). `locations` are where the datums are declared,
-    /// by `dno`, see [`PlpgsqlBody::locate`]; without them, records have no type. `None` for the
+    /// compiles as a record of that type ([`build_datatype`]). A variable declared `x%TYPE` has
+    /// the type of `x` ([`plpgsql_parse_wordtype`]), which `names`, the function's names, tell,
+    /// see [`PlpgsqlNames::scope_type_copies`]. `locations` are where the datums are declared, by
+    /// `dno`, see [`PlpgsqlBody::locate`]; without them, records have no type. `None` for the
     /// others, like `record`, `%ROWTYPE` and rows. Empty if `stmt` is none of these or a
     /// parameter can't be read.
     ///
-    /// Cost: a type lookup per parameter and variable, and a parse of the type of each record.
+    /// Cost: a type lookup per parameter and variable, a parse of the type of each record, and
+    /// a copy per `%TYPE` variable.
     ///
     /// [`build_datatype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L2068
+    /// [`plpgsql_parse_wordtype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1514
     pub fn plpgsql_datum_types(
         stmt: &NodeEnum,
         function: &PLpgSqlFunction,
         locations: &[VariableLocation<'_>],
+        names: Option<&PlpgsqlNames>,
         catalog: &Catalog,
         search_path: &[String],
     ) -> Vec<Option<Type>> {
         let Some((_, params, _)) = Self::plpgsql_signature(stmt) else {
             return Vec::new();
         };
-        function
+        let mut types: Vec<_> = function
             .datums
             .iter()
             .enumerate()
@@ -1100,7 +1152,27 @@ impl FunctionContext {
                 }
                 (None, _) => None,
             })
-            .collect()
+            .collect();
+        // libpg_query compiles a copy of a record as a record of unknown type. Copies come after
+        // what they copy, so a copy of a copy has its type already.
+        let Some(names) = names else {
+            return types;
+        };
+        for &(variable, copied) in &names.type_copies {
+            let Some(dno) = names.variables.get(variable).map(|variable| variable.dno) else {
+                continue;
+            };
+            let source = match copied {
+                PlpgsqlName::Variable(of) => names.variables.get(of).map(|of| of.dno),
+                PlpgsqlName::Param(of) => Some(of),
+                PlpgsqlName::Alias => None,
+            };
+            let ty = source.and_then(|source| types.get(source).cloned().flatten());
+            if let Some(slot) = types.get_mut(dno).filter(|slot| slot.is_none()) {
+                *slot = ty;
+            }
+        }
+        types
     }
 
     /// The type that `declared`, the type of a variable as written, names, like `users` or
@@ -1207,6 +1279,7 @@ impl FunctionContext {
             variables,
             blocks: scopes,
             aliases: Some(PlpgsqlNamesBuilder::aliases(body.split(), body.value())),
+            type_copies: Vec::new(),
             // Only completions read these names, and they don't depend on it.
             variable_conflict: None,
             dml_trigger: false,
@@ -1328,6 +1401,7 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
             variables: builder.variables,
             blocks: builder.blocks,
             aliases: Some(Self::aliases(split, body.value())),
+            type_copies: Vec::new(),
             dml_trigger: function.fn_is_trigger() == PLpgSqlTrigtype::PlpgsqlDmlTrigger,
             variable_conflict: match function.resolve_option() {
                 PLpgSqlResolveOption::PlpgsqlResolveVariable => Some(VariableConflict::UseVariable),

@@ -22,7 +22,7 @@ use super::{
     span::Tokens,
 };
 use pgls_catalog::TypeKind;
-use pgls_catalog::typing::{ResolvedFunction, Type, TypeId};
+use pgls_catalog::typing::{Decision, ResolvedFunction, Type, TypeId, type_is_rowtype};
 use pgls_catalog::{Lookup, OperatorInfo, TypeInfo};
 
 pub(super) struct Resolver<'a> {
@@ -436,6 +436,21 @@ impl<'a> Resolver<'a> {
                 .type_in(self.catalog, self.search_path),
             FunctionName::Alias => None,
         }
+    }
+
+    /// Whether `name` is a variable or parameter of a PL/pgSQL function of a type that is
+    /// certainly not a row, which PL/pgSQL skips as the first of several names: in
+    /// `n.x`, `n` names no variable then ([`plpgsql_ns_lookup`]). A variable of a type that
+    /// libpg_query doesn't know may be a record.
+    ///
+    /// Cost: a type lookup.
+    ///
+    /// [`plpgsql_ns_lookup`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_funcs.c#L130
+    pub(crate) fn is_scalar_plpgsql_name(&self, name: FunctionName) -> bool {
+        self.plpgsql().is_some()
+            && self
+                .function_name_type(name)
+                .is_some_and(|ty| type_is_rowtype(self.catalog, &ty) == Decision::Known(false))
     }
 
     /// Records the parameter or variable that the first `parts` names of the (possibly

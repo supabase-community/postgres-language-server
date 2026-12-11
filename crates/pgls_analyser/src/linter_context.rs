@@ -1262,8 +1262,8 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     /// [`FunctionContext::plpgsql_datum_types`]. `NEW` and `OLD` of a trigger function have the
     /// row type of the table of its triggers, see [`AnalysedFileContext::trigger_row`].
     ///
-    /// Cost: a type lookup per parameter and variable, and [`AnalysedFileContext::trigger_row`],
-    /// once.
+    /// Cost: a type lookup per parameter and variable, [`Self::names`] and
+    /// [`AnalysedFileContext::trigger_row`], once.
     pub fn datum_types(&self, file_context: &AnalysedFileContext) -> &[Option<Type>] {
         self.datum_types.get_or_init(|| {
             let catalog = file_context.catalog();
@@ -1273,6 +1273,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                 self.function,
                 self.locations()
                     .map_or(&[][..], |locations| locations.variables.as_slice()),
+                self.names(),
                 catalog,
                 search_path,
             );
