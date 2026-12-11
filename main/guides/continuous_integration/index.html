@@ -1447,10 +1447,13 @@
 <span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">uses</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">supabase-community/postgres-language-server-cli-action@main</span>
 <span class="w">        </span><span class="nt">with</span><span class="p">:</span>
 <span class="w">          </span><span class="nt">version</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">latest</span>
-<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">run</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">postgres-language-server check --disable-db sql/</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">run</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">postgres-language-server check --disable-db --schema-file schema.json sql/</span>
 </code></pre></div>
-<p><code>--disable-db</code> runs the checks that do not need a database. Without it, <code>check</code> fails when a database is configured but cannot be reached (see <a href=".././configure_database/#connection-failures">Connection failures</a>).</p>
-<p>You likely want to setup Postgres to enable more advanced checks:</p>
+<p><code>schema.json</code> is the schema of your database, which you export once and commit:</p>
+<div class="highlight"><pre><span></span><code>postgres-language-server<span class="w"> </span>schema-export<span class="w"> </span>--connection-string<span class="w"> </span>&lt;url&gt;<span class="w"> </span>--output<span class="w"> </span>schema.json
+</code></pre></div>
+<p>With it, <code>check</code> runs the <a href="../../features/type_checking/">type checks</a> and the other rules that need the schema without database credentials, and its results don't depend on a database. Export it again after a migration changes the schema. <code>--disable-db</code> keeps <code>check</code> from connecting to a database that is configured, for example through <code>DATABASE_URL</code>, which would take precedence over the schema file, and fail the job when it cannot be reached (see <a href=".././configure_database/#connection-failures">Connection failures</a>). Without <code>--schema-file</code>, <code>--disable-db</code> runs only the checks that do not need the schema.</p>
+<p>To check against a live database instead, set up Postgres in the job:</p>
 <div class="highlight"><pre><span></span><code><span class="nt">jobs</span><span class="p">:</span>
 <span class="w">  </span><span class="nt">lint</span><span class="p">:</span>
 <span class="w">    </span><span class="nt">runs-on</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ubuntu-latest</span>

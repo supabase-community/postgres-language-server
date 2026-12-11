@@ -804,10 +804,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#requirements" class="md-nav__link">
+  <a href="#without-a-database" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
-        Requirements
+        Without a database
       </span>
     </span>
   </a>
@@ -1428,10 +1428,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#requirements" class="md-nav__link">
+  <a href="#without-a-database" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
-        Requirements
+        Without a database
       </span>
     </span>
   </a>
@@ -1460,7 +1460,7 @@
 <h1 id="type-checking">Type Checking<a class="headerlink" href="#type-checking" title="Permanent link">&para;</a></h1>
 <p>The Postgres Language Server checks your SQL against your database schema without running it. As you type, it reports what Postgres would reject: tables and columns that don't exist, ambiguous column references, operators and functions that don't match their argument types, invalid casts, and values that can't be assigned to a column.</p>
 <h2 id="how-it-works">How it Works<a class="headerlink" href="#how-it-works" title="Permanent link">&para;</a></h2>
-<p>When the language server connects to your database, it loads a snapshot of its schema: tables, columns, types, functions, operators, and casts. It then applies the statements of the current file on top of that snapshot, so a table created earlier in a migration is known to the statements after it. Nothing is executed against the database.</p>
+<p>When the language server connects to your database, it loads a snapshot of its schema: tables, columns, types, functions, operators, and casts. Without a database, it reads the snapshot from a <a href="#without-a-database">schema file</a>. It then applies the statements of the current file on top of that snapshot, so a table created earlier in a migration is known to the statements after it. Nothing is executed against the database.</p>
 <p>Each statement is checked against this catalog by the rules of the <code>typecheck</code> group. The type checks follow Postgres' own algorithms for coercion, overload resolution, and common types, so they agree with what Postgres does at runtime.</p>
 <p>The rules only report what Postgres would certainly reject. Whenever the language server can't be sure, for example after a <code>DO</code> block or a <code>CREATE EXTENSION</code> whose effects it can't see, it stays silent. They are tested against Postgres' own regression suite for versions 15 to 18.</p>
 <h2 id="what-gets-checked">What Gets Checked<a class="headerlink" href="#what-gets-checked" title="Permanent link">&para;</a></h2>
@@ -1542,8 +1542,26 @@
 <li>The order matters - schemas are searched in the order specified</li>
 </ul>
 <p>Even if not specified, the LSP will always search <code>"public"</code> in last position. A <code>SET search_path</code> in the file takes effect for the statements after it.</p>
-<h2 id="requirements">Requirements<a class="headerlink" href="#requirements" title="Permanent link">&para;</a></h2>
-<p>Type checking needs a database connection to load the schema. Without one, the <code>typecheck</code> rules are skipped. The rules never send your statements to the database.</p>
+<h2 id="without-a-database">Without a database<a class="headerlink" href="#without-a-database" title="Permanent link">&para;</a></h2>
+<p>Type checking needs the schema of your database: from a connection, or from a schema file that <code>schema-export</code> wrote. Without either, the <code>typecheck</code> rules are skipped. The rules never send your statements to the database.</p>
+<p>To check without database credentials, for example in CI or in a coding agent's sandbox, export the schema once and commit the file:</p>
+<div class="highlight"><pre><span></span><code>postgres-language-server<span class="w"> </span>schema-export<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--connection-string<span class="w"> </span>postgres://postgres:postgres@localhost:5432/postgres<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--output<span class="w"> </span>schema.json
+</code></pre></div>
+<p>Then point <code>db.schemaFile</code> at it, relative to the configuration file:</p>
+<div class="highlight"><pre><span></span><code><span class="p">{</span>
+<span class="w">  </span><span class="nt">"db"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nt">"schemaFile"</span><span class="p">:</span><span class="w"> </span><span class="s2">"schema.json"</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre></div>
+<p>or pass it to <code>check</code>:</p>
+<div class="highlight"><pre><span></span><code>postgres-language-server<span class="w"> </span>check<span class="w"> </span>--disable-db<span class="w"> </span>--schema-file<span class="w"> </span>schema.json<span class="w"> </span>sql/
+</code></pre></div>
+<p><code>--schema-file</code> is relative to the working directory. The schema file serves everything that reads the schema: the <code>typecheck</code> rules, the other rules that look at the schema, completions, hover, and inlay hints, in the CLI and in the editor. The editor reloads it when it changes.</p>
+<p>A connected database takes precedence over the schema file: the file is used when no connection is configured, when it is disabled with <code>disableConnection</code> or <code>--disable-db</code>, and while the database can't be reached. For results that don't depend on a database, as in CI, pass <code>--disable-db</code>. <code>check</code> still reports a database that is configured but can't be reached as a <code>database/connection</code> error, and checks against the schema file meanwhile.</p>
+<p>Export the file again after a migration changes the schema. A schema file that can't be read, or that was exported before 0.27, is a configuration error: <code>check</code> fails, and the editor reports the configuration error. Database linting (<code>dblint</code>) and executing statements need a database connection; the schema file doesn't serve them.</p>
 
 
 

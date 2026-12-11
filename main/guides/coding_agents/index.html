@@ -1495,7 +1495,7 @@ a plan and wait for my OK.
 </tbody>
 </table>
 <p><code>--changed</code> compares the commits of the branch with the base branch, so it doesn't see changes that aren't committed yet. Set <code>vcs.defaultBranch</code> in <code>postgres-language-server.jsonc</code> to leave out <code>--since</code> (see <a href="../vcs_integration/#process-only-changed-files">Files and VCS</a>).</p>
-<p>Without a database, <code>check</code> fails with a <code>database/connection</code> error when a connection is configured. Add <code>--disable-db</code> to run only the checks that don't need one (see <a href="../configure_database/#connection-failures">Connection failures</a>).</p>
+<p>Without a database, <code>check</code> fails with a <code>database/connection</code> error when a connection is configured. Add <code>--disable-db</code> to run only the checks that don't need one (see <a href="../configure_database/#connection-failures">Connection failures</a>). For an agent without database credentials, commit a schema file that <code>schema-export</code> wrote and set <code>db.schemaFile</code>: the type checks then run against it, with the same results on every run (see <a href="../../features/type_checking/#without-a-database">Type checking without a database</a>).</p>
 <h2 id="reporters">Reporters<a class="headerlink" href="#reporters" title="Permanent link">&para;</a></h2>
 <p><code>--reporter</code> sets the format of the output:</p>
 <table>

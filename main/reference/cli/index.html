@@ -1713,7 +1713,7 @@
 <li><strong><code>parse</code></strong> &mdash; 
   Parses a SQL file (or standard input) and writes the parse tree as a protobuf <code>ParseResult</code> message.</li>
 <li><strong><code>schema-export</code></strong> &mdash; 
-  Exports the database schema to JSON for use with WASM bindings.</li>
+  Exports the database schema to JSON, for <code>db.schemaFile</code> and the WASM bindings.</li>
 </ul>
 <h2 id="postgres-language-server-version">postgres-language-server version<a class="headerlink" href="#postgres-language-server-version" title="Permanent link">&para;</a></h2>
 <p>Shows the version information and quit.</p>
@@ -1879,7 +1879,7 @@
   Prints help information</li>
 </ul>
 <h2 id="postgres-language-server-schema-export">postgres-language-server schema-export<a class="headerlink" href="#postgres-language-server-schema-export" title="Permanent link">&para;</a></h2>
-<p>Exports the database schema to JSON for use with WASM bindings. Writes to stdout by default, or to a file if --output is specified.</p>
+<p>Exports the database schema to JSON, for <code>db.schemaFile</code> and the WASM bindings. Writes to stdout by default, or to a file if --output is specified.</p>
 <p><strong>Usage</strong>: <strong><code>postgres-language-server</code></strong> <strong><code>schema-export</code></strong> [<strong><code>-c</code></strong>=<em><code>URL</code></em>] [<strong><code>-o</code></strong>=<em><code>PATH</code></em>]</p>
 <p><strong>Available options:</strong></p>
 <ul>
@@ -1996,6 +1996,8 @@
 - <strong><code>--conn-timeout-secs</code></strong>=<em><code>ARG</code></em> &mdash; 
   The connection timeout in seconds.
   Default: <code>10</code>.
+- <strong><code>--schema-file</code></strong>=<em><code>PATH</code></em> &mdash; 
+  A schema file that <code>postgres-language-server schema-export</code> wrote, relative to the configuration file, or to the working directory as an argument. Type checks, completions and hover use it when no database is connected, or when the connection fails. A connected database takes precedence.
 - <strong><code>--disable-db</code></strong> &mdash; 
   Actively disable all database-related features.</p>
 

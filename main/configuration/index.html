@@ -1745,7 +1745,7 @@
 <h3 id="presets">Presets<a class="headerlink" href="#presets" title="Permanent link">&para;</a></h3>
 <p><code>linter.rules.recommended</code> (default <code>true</code>) enables all rules marked as recommended. <code>linter.rules.all</code> enables every rule. Nursery rules are never enabled by presets.</p>
 <h3 id="typecheck-group">Typecheck group<a class="headerlink" href="#typecheck-group" title="Permanent link">&para;</a></h3>
-<p>The rules in the <code>typecheck</code> group need a database connection. Two settings affect them:</p>
+<p>The rules in the <code>typecheck</code> group need the schema of a database, from a connection or from a schema file in <code>db.schemaFile</code> (see <a href="../features/type_checking/#without-a-database">Type checking without a database</a>). Two settings affect them:</p>
 <ul>
 <li><code>typecheck.enabled: false</code> turns the <code>typecheck</code> rules off.</li>
 <li><code>linter.groups.typecheck</code> sets the level of the <code>typecheck</code> rules, like any other group.</li>
@@ -1825,7 +1825,7 @@
 <li>An extended file can itself use <code>extends</code>; its entries are resolved relative to that file, packages from its folder, and applied before it. Files that extend each other in a cycle, or more than 10 levels deep, are an error.</li>
 </ul>
 <h2 id="configuring-a-database-connection">Configuring a database connection<a class="headerlink" href="#configuring-a-database-connection" title="Permanent link">&para;</a></h2>
-<p>The <code>db</code> section sets the connection that type checking, completions, hover, PL/pgSQL checks and database linting use. See <a href="../guides/configure_database/">Configure database connection</a>.</p>
+<p>The <code>db</code> section sets the connection that type checking, completions, hover, PL/pgSQL checks and database linting use. See <a href="../guides/configure_database/">Configure database connection</a>. Instead of a connection, <code>db.schemaFile</code> can point at a schema file that <code>schema-export</code> wrote, for everything but database linting and executing statements (see <a href="../features/type_checking/#without-a-database">Type checking without a database</a>). A nested configuration file has its own <code>db.schemaFile</code>, relative to its folder.</p>
 <h2 id="nested-configurations-monorepos">Nested configurations / monorepos<a class="headerlink" href="#nested-configurations-monorepos" title="Permanent link">&para;</a></h2>
 <p>A repository can hold more than one configuration file. Each file uses the nearest <code>postgres-language-server.jsonc</code> in its own folder or above it, so different folders can point at different databases or use different linter and formatter settings:</p>
 <div class="highlight"><pre><span></span><code>my-repo/

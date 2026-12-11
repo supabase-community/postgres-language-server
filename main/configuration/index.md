@@ -76,7 +76,7 @@ Available groups: `correctness`, `safety`, `destructive`, `style`, `typecheck`, 
 
 ### Typecheck group
 
-The rules in the `typecheck` group need a database connection. Two settings affect them:
+The rules in the `typecheck` group need the schema of a database, from a connection or from a schema file in `db.schemaFile` (see [Type checking without a database](<https://pg-language-server.com/main/features/type_checking/#without-a-database>)). Two settings affect them:
 
 - `typecheck.enabled: false` turns the `typecheck` rules off.
 - `linter.groups.typecheck` sets the level of the `typecheck` rules, like any other group.
@@ -154,7 +154,7 @@ The entries can point at files in different places:
 
 ## Configuring a database connection
 
-The `db` section sets the connection that type checking, completions, hover, PL/pgSQL checks and database linting use. See [Configure database connection](<https://pg-language-server.com/main/guides/configure_database/index.md>).
+The `db` section sets the connection that type checking, completions, hover, PL/pgSQL checks and database linting use. See [Configure database connection](<https://pg-language-server.com/main/guides/configure_database/index.md>). Instead of a connection, `db.schemaFile` can point at a schema file that `schema-export` wrote, for everything but database linting and executing statements (see [Type checking without a database](<https://pg-language-server.com/main/features/type_checking/#without-a-database>)). A nested configuration file has its own `db.schemaFile`, relative to its folder.
 
 ## Nested configurations / monorepos
 

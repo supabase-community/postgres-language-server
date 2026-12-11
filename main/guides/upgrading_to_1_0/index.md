@@ -109,7 +109,7 @@ Every command, including `lsp-proxy`, stops at startup while a removed variable 
 
 ## The `EXPLAIN`-based type check
 
-Before the [`typecheck` rules](<https://pg-language-server.com/main/features/type_checking/index.md>), the language server checked statements by running `EXPLAIN` on them against the database. 1.0 removes this check. The `typecheck` rules, like `unknownColumn` and `invalidCast`, report what Postgres certainly rejects, from the database schema and the statements of the file.
+Before the [`typecheck` rules](<https://pg-language-server.com/main/features/type_checking/index.md>), the language server checked statements by running `EXPLAIN` on them against the database. 1.0 removes this check. The `typecheck` rules, like `unknownColumn` and `invalidCast`, report what Postgres certainly rejects, from the database schema and the statements of the file. Without a database, they check against a schema file that `schema-export` wrote, in `db.schemaFile` or `check --schema-file` (see [Type checking without a database](<https://pg-language-server.com/main/features/type_checking/#without-a-database>)).
 
 - There are no more diagnostics with the category `typecheck` from `EXPLAIN`.
 - The language server connects to the database only to load its schema, not to check a file. Saving a file no longer runs anything.

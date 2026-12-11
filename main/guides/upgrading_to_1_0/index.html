@@ -1927,7 +1927,7 @@ pnpm<span class="w"> </span>add<span class="w"> </span>-D<span class="w"> </span
 </tbody>
 </table>
 <h2 id="the-explain-based-type-check">The <code>EXPLAIN</code>-based type check<a class="headerlink" href="#the-explain-based-type-check" title="Permanent link">&para;</a></h2>
-<p>Before the <a href="../../features/type_checking/"><code>typecheck</code> rules</a>, the language server checked statements by running <code>EXPLAIN</code> on them against the database. 1.0 removes this check. The <code>typecheck</code> rules, like <code>unknownColumn</code> and <code>invalidCast</code>, report what Postgres certainly rejects, from the database schema and the statements of the file.</p>
+<p>Before the <a href="../../features/type_checking/"><code>typecheck</code> rules</a>, the language server checked statements by running <code>EXPLAIN</code> on them against the database. 1.0 removes this check. The <code>typecheck</code> rules, like <code>unknownColumn</code> and <code>invalidCast</code>, report what Postgres certainly rejects, from the database schema and the statements of the file. Without a database, they check against a schema file that <code>schema-export</code> wrote, in <code>db.schemaFile</code> or <code>check --schema-file</code> (see <a href="../../features/type_checking/#without-a-database">Type checking without a database</a>).</p>
 <ul>
 <li>There are no more diagnostics with the category <code>typecheck</code> from <code>EXPLAIN</code>.</li>
 <li>The language server connects to the database only to load its schema, not to check a file. Saving a file no longer runs anything.</li>
