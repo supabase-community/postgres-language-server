@@ -242,8 +242,7 @@ async function freshRead(inputs: Inputs, kind: Read, path: string, position: num
   const known = freshReads.get(key);
   if (known) return known;
   freshDaemon ??= (async () => {
-    // As `createSocket` does, but with an environment of its own. The daemon inherits the
-    // command's stdout, so its end is the command's exit, not the end of its output.
+    // As `createSocket` does, but with an environment of its own.
     const { dir, env } = daemonEnv();
     process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
     const command = spawn(binary, ["__print_socket"], { env });

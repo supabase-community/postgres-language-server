@@ -1,5 +1,5 @@
-//! The daemon that `__print_socket` starts, with a cache folder of the test, so that its socket
-//! is the test's own.
+//! The daemon that `__print_socket` and `start` start, with a cache folder of the test, so that
+//! its socket is the test's own.
 #![cfg(unix)]
 #![allow(
     clippy::unwrap_used,
@@ -9,23 +9,24 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-/// Starts `__print_socket` with `cache` as the cache folder (`XDG_CACHE_HOME` on Linux, `HOME`
-/// on macOS).
-fn print_socket(cache: &Path) -> Child {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_postgres-language-server"));
-    cmd.arg("__print_socket")
+/// Runs `command` with `cache` as the cache folder (`XDG_CACHE_HOME` on Linux, `HOME` on macOS),
+/// and `stdout` as its standard output.
+fn run(command: &str, cache: &Path, stdout: Stdio) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_postgres-language-server"))
+        .arg(command)
         .env("XDG_CACHE_HOME", cache)
         .env("HOME", cache)
-        // The daemon inherits the command's stdout and keeps it open, so only the command's exit
-        // says that it is done.
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd.spawn().unwrap()
+        .stdout(stdout)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
 }
 
 /// The pids of the daemons that started with `cache`, from their logs: each logs its pid when it
@@ -60,7 +61,10 @@ fn cache() -> tempfile::TempDir {
 fn concurrent_starts_start_one_daemon() {
     let cache = cache();
 
-    let mut starts = [print_socket(cache.path()), print_socket(cache.path())];
+    let mut starts = [
+        run("__print_socket", cache.path(), Stdio::null()),
+        run("__print_socket", cache.path(), Stdio::null()),
+    ];
     for start in &mut starts {
         assert!(start.wait().unwrap().success());
     }
@@ -68,11 +72,39 @@ fn concurrent_starts_start_one_daemon() {
     thread::sleep(Duration::from_millis(500));
     let pids = daemon_pids(cache.path());
 
-    // No client connected, so the daemons wouldn't stop.
-    for &pid in &pids {
+    stop(&pids);
+    // Two daemons on one socket: the one whose socket the other took ran forever.
+    assert_eq!(pids.len(), 1, "daemons {pids:?}");
+}
+
+/// Stops the daemons: no client connected, so they wouldn't stop.
+fn stop(pids: &BTreeSet<i32>) {
+    for &pid in pids {
         // SAFETY: `kill` takes no pointer; the pid is a daemon of this test.
         unsafe { libc::kill(pid, libc::SIGTERM) };
     }
-    // Two daemons on one socket: the one whose socket the other took ran forever.
-    assert_eq!(pids.len(), 1, "daemons {pids:?}");
+}
+
+#[test]
+fn start_ends_its_output() {
+    let cache = cache();
+
+    let mut start = run("start", cache.path(), Stdio::piped());
+    let mut stdout = start.stdout.take().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut output = String::new();
+        let _ = stdout.read_to_string(&mut output);
+        let _ = sender.send(output);
+    });
+    // Its output ends when every process that holds it does, the daemon too.
+    let output = receiver.recv_timeout(Duration::from_secs(10));
+    assert!(start.wait().unwrap().success());
+    stop(&daemon_pids(cache.path()));
+
+    let output = output.expect("the output of `start` didn't end: the daemon holds it");
+    assert!(
+        output.contains("The server was successfully started"),
+        "{output}"
+    );
 }
