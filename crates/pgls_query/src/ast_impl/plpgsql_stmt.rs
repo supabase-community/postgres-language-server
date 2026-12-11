@@ -1,6 +1,7 @@
+use crate::FoldedConstant;
 use crate::protobuf::{
-    Boolean, Integer, PLpgSqlExpr, PLpgSqlStmt, PLpgSqlStmtFori, PLpgSqlStmtRaise,
-    PLpgSqlStmtWhile, a_const, p_lpg_sql_stmt::Node,
+    PLpgSqlExpr, PLpgSqlStmt, PLpgSqlStmtFori, PLpgSqlStmtRaise, PLpgSqlStmtWhile,
+    p_lpg_sql_stmt::Node,
 };
 
 impl PLpgSqlStmt {
@@ -333,42 +334,63 @@ impl PLpgSqlStmtRaise {
 }
 
 impl PLpgSqlStmtWhile {
-    /// The value of the condition if it is a constant, see [`PLpgSqlExpr::constant`]: with
-    /// `true` the loop only ends by an `EXIT`, like a `LOOP`, and with `false` it never runs its
-    /// body ([`exec_stmt_while`]).
+    /// The value of the condition if it is a constant, see [`PLpgSqlExpr::constant_condition`]:
+    /// with `true` the loop only ends by an `EXIT`, like a `LOOP`, and with `false` or `NULL` it
+    /// never runs its body ([`exec_stmt_while`]).
     ///
     /// Cost: a parse of the condition.
     ///
     /// [`exec_stmt_while`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2665
     pub fn constant_condition(&self) -> Option<bool> {
-        match self.cond.as_ref()?.constant()? {
-            a_const::Val::Boolval(Boolean { boolval }) => Some(boolval),
-            _ => None,
-        }
+        self.cond.as_ref()?.constant_condition()
     }
 }
 
+/// Whether an integer `FOR` loop runs its body, see [`PLpgSqlStmtFori::runs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForiRuns {
+    /// At least once, unless its `BY` value raises an error.
+    Body,
+    /// Never: its bounds skip it.
+    Never,
+    /// Never: the loop raises an error.
+    Raises,
+}
+
 impl PLpgSqlStmtFori {
-    /// Whether the loop runs its body, if its bounds are integer constants, see
-    /// [`PLpgSqlExpr::constant`]: at least once, unless it raises an error, if the lower one is
-    /// at most the upper one, or with `REVERSE` at least, and never otherwise
-    /// ([`exec_stmt_fori`]). `None` for other bounds.
+    /// Whether the loop runs its body, if its bounds are constants, see
+    /// [`PLpgSqlExpr::constant`]. Postgres converts each bound to the loop's `integer`, so a
+    /// bound that is `NULL` or out of the range of `integer`, or a cast that raises an error,
+    /// raises an error, and otherwise the loop runs its body if the lower bound is at most the
+    /// upper one, or with `REVERSE` at least ([`exec_stmt_fori`]). `None` for other bounds.
     ///
     /// Cost: a parse of each bound.
     ///
-    /// [`exec_stmt_fori`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2776
-    pub fn runs_body(&self) -> Option<bool> {
+    /// [`exec_stmt_fori`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2696
+    pub fn runs(&self) -> Option<ForiRuns> {
+        // `Err` for a bound that raises an error.
         let bound = |bound: Option<&PLpgSqlExpr>| match bound?.constant()? {
-            a_const::Val::Ival(Integer { ival }) => Some(ival),
+            FoldedConstant::Integer(value) => Some(i32::try_from(value).map_err(|_| ())),
+            FoldedConstant::Null | FoldedConstant::OutOfRange => Some(Err(())),
             _ => None,
         };
-        let lower = bound(self.lower.as_ref())?;
-        let upper = bound(self.upper.as_ref())?;
-        Some(if self.reverse != 0 {
-            lower >= upper
-        } else {
-            lower <= upper
-        })
+        // Postgres converts the lower bound first, but an error of either is certain.
+        match (bound(self.lower.as_ref()), bound(self.upper.as_ref())) {
+            (Some(Err(())), _) | (_, Some(Err(()))) => Some(ForiRuns::Raises),
+            (Some(Ok(lower)), Some(Ok(upper))) => {
+                let runs = if self.reverse != 0 {
+                    lower >= upper
+                } else {
+                    lower <= upper
+                };
+                Some(if runs {
+                    ForiRuns::Body
+                } else {
+                    ForiRuns::Never
+                })
+            }
+            _ => None,
+        }
     }
 }
 

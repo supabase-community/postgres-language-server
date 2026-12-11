@@ -5,10 +5,13 @@
 //! The analysis only claims that control can't get somewhere when no path leads there, whatever
 //! the values of the conditions: an `IF` continues if any of its branches does, a `WHILE` or `FOR`
 //! loop always may (it may run zero times), and a `LOOP` only through an `EXIT` that targets it.
-//! Only conditions that are constants count ([`PLpgSqlExpr::constant`]): a `WHILE true` is a
-//! `LOOP`, an integer `FOR` with constant bounds that runs its body at least once continues only
-//! if its body does, or through an `EXIT` or a `CONTINUE` that targets it, and control never
-//! reaches the body of a `WHILE false` or of an integer `FOR` whose constant bounds skip it.
+//! Only conditions that are constants count ([`PLpgSqlExpr::constant`]), where `NULL` is no more
+//! true than `false`: a branch of an `IF` or `CASE` whose condition is `true` is always taken, so
+//! control never takes the branches after it, nor a branch whose condition is `false` or `NULL`.
+//! A `WHILE true` is a `LOOP`, an integer `FOR` with constant bounds that runs its body at least
+//! once continues only if its body does, or through an `EXIT` or a `CONTINUE` that targets it,
+//! and control never reaches the body of a `WHILE false` or of an integer `FOR` whose constant
+//! bounds skip it, or raise an error, as a `NULL` or a bound beyond the range of `integer` does.
 //! An exception handler may run after any statement of its block, since nearly every statement
 //! can raise, so a block continues if its body or any of its handlers does. Unlike plpgsql_check,
 //! it doesn't match the conditions of the handlers with the errors that the block raises: other
@@ -21,7 +24,10 @@
 //! [`exec_stmts`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L1996
 //! [`PLpgSqlExpr::constant`]: pgls_query::protobuf::PLpgSqlExpr::constant
 
-use pgls_query::protobuf::{PLpgSqlFunction, PLpgSqlStmt, PLpgSqlStmtBlock, p_lpg_sql_stmt::Node};
+use pgls_query::ForiRuns;
+use pgls_query::protobuf::{
+    PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, PLpgSqlStmtBlock, p_lpg_sql_stmt::Node,
+};
 
 /// How many steps [`PlpgsqlFlow::of`] takes at most: one per statement, branch and compound
 /// statement, plus the compound statements an `EXIT` leaves. A body with this many statements
@@ -53,9 +59,12 @@ pub struct StatementFlow {
     /// The statement before it in the same list of statements, like the body of a loop, as an
     /// index into [`PlpgsqlFlow::statements`]. `None` for the first statement of a list. Control
     /// reaches the first statement of a list whenever it reaches the statement that has the list,
-    /// unless that is a loop that never runs its body, the statement just before it in
-    /// [`PlpgsqlFlow::statements`].
+    /// its [`Self::parent`], unless that is a loop that never runs its body, or an `IF` or `CASE`
+    /// that never takes the branch.
     pub previous: Option<usize>,
+    /// The compound statement whose list of statements the statement is in, as an index into
+    /// [`PlpgsqlFlow::statements`]. `None` for the statements of the function's block.
+    pub parent: Option<usize>,
     /// Whether the statement is in the statements of an exception handler, at any depth: where
     /// the error being handled is known to `RAISE` without parameters and to
     /// `GET STACKED DIAGNOSTICS` ([`exec_stmt_block`] sets `cur_error` while a handler runs).
@@ -82,8 +91,10 @@ struct Frame<'f> {
     /// Whether control continues after it once it reached the end of one of its lists, `false`
     /// only for `LOOP` and `WHILE true`, whose body starts over.
     end_continues: bool,
-    /// Its lists of statements, in the order of [`PLpgSqlStmt::children`].
-    lists: Vec<&'f [PLpgSqlStmt]>,
+    /// Its lists of statements, in the order of [`PLpgSqlStmt::children`], and whether control
+    /// can enter each, once at the compound statement: not the body of a loop that never runs it,
+    /// nor a branch that is never taken.
+    lists: Vec<(&'f [PLpgSqlStmt], bool)>,
     list: usize,
     position: usize,
     /// The statement before `position` in the current list.
@@ -112,6 +123,7 @@ impl<'f> Frame<'f> {
             .flat_map(|exceptions| &exceptions.exc_list);
         let lists = std::iter::once(block.body.as_slice())
             .chain(handlers.map(|handler| handler.action.as_slice()))
+            .map(|list| (list, true))
             .collect();
         Self {
             has_handlers: true,
@@ -124,7 +136,7 @@ impl<'f> Frame<'f> {
         label: &'f str,
         is_loop: bool,
         end_continues: bool,
-        lists: Vec<&'f [PLpgSqlStmt]>,
+        lists: Vec<(&'f [PLpgSqlStmt], bool)>,
         reachable: bool,
     ) -> Self {
         Self {
@@ -132,11 +144,11 @@ impl<'f> Frame<'f> {
             label,
             is_loop,
             end_continues,
+            live: lists.first().is_none_or(|&(_, entered)| entered),
             lists,
             list: 0,
             position: 0,
             previous: None,
-            live: true,
             reachable,
             in_handler: false,
             in_subtransaction: false,
@@ -161,15 +173,10 @@ impl<'f> Frame<'f> {
         let frame = |label, is_loop, end_continues, lists| {
             Self::new(Some(index), label, is_loop, end_continues, lists, reachable)
         };
-        // These loops may run zero times.
-        let loop_frame = |label, body: &'f [PLpgSqlStmt]| Self {
+        // These loops may run zero times, or never run their body (not `entered`).
+        let loop_frame = |label, body: &'f [PLpgSqlStmt], entered| Self {
             continues: true,
-            ..frame(label, true, true, vec![body])
-        };
-        // These loops never run their body.
-        let skipping_frame = |label, body: &'f [PLpgSqlStmt]| Self {
-            live: false,
-            ..loop_frame(label, body)
+            ..frame(label, true, true, vec![(body, entered)])
         };
         Some(match stmt.node.as_ref()? {
             Node::StmtBlock(block) => Self::block(Some(index), block, reachable),
@@ -178,42 +185,79 @@ impl<'f> Frame<'f> {
                 "",
                 false,
                 true,
-                std::iter::once(stmt.then_body.as_slice())
-                    .chain(stmt.elsif_list.iter().map(|elsif| elsif.stmts.as_slice()))
-                    .chain([stmt.else_body.as_slice()])
-                    .collect(),
+                Self::branches(
+                    std::iter::once((stmt.cond.as_ref(), stmt.then_body.as_slice())).chain(
+                        stmt.elsif_list
+                            .iter()
+                            .map(|elsif| (elsif.cond.as_ref(), elsif.stmts.as_slice())),
+                    ),
+                    Some(&stmt.else_body),
+                ),
             ),
             // Without `ELSE`, a `CASE` that matches no `WHEN` raises `case_not_found`
-            // ([`exec_stmt_case`]).
+            // ([`exec_stmt_case`]). The `WHEN`s of a `CASE` with an expression compare it with
+            // theirs, and are no constants.
             //
             // [`exec_stmt_case`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2556
             Node::StmtCase(stmt) => frame(
                 "",
                 false,
                 true,
-                stmt.case_when_list
-                    .iter()
-                    .map(|when| when.stmts.as_slice())
-                    .chain(stmt.have_else.then_some(stmt.else_stmts.as_slice()))
-                    .collect(),
+                Self::branches(
+                    stmt.case_when_list
+                        .iter()
+                        .map(|when| (when.expr.as_ref(), when.stmts.as_slice())),
+                    stmt.have_else.then_some(stmt.else_stmts.as_slice()),
+                ),
             ),
-            Node::StmtLoop(stmt) => frame(&stmt.label, true, false, vec![stmt.body.as_slice()]),
+            Node::StmtLoop(stmt) => {
+                frame(&stmt.label, true, false, vec![(stmt.body.as_slice(), true)])
+            }
             Node::StmtWhile(stmt) => match stmt.constant_condition() {
-                Some(true) => frame(&stmt.label, true, false, vec![stmt.body.as_slice()]),
-                Some(false) => skipping_frame(&stmt.label, &stmt.body),
-                None => loop_frame(&stmt.label, &stmt.body),
+                Some(true) => frame(&stmt.label, true, false, vec![(stmt.body.as_slice(), true)]),
+                Some(false) => loop_frame(&stmt.label, &stmt.body, false),
+                None => loop_frame(&stmt.label, &stmt.body, true),
             },
-            Node::StmtFori(stmt) => match stmt.runs_body() {
-                Some(true) => frame(&stmt.label, true, true, vec![stmt.body.as_slice()]),
-                Some(false) => skipping_frame(&stmt.label, &stmt.body),
-                None => loop_frame(&stmt.label, &stmt.body),
+            Node::StmtFori(stmt) => match stmt.runs() {
+                Some(ForiRuns::Body) => {
+                    frame(&stmt.label, true, true, vec![(stmt.body.as_slice(), true)])
+                }
+                Some(ForiRuns::Never) => loop_frame(&stmt.label, &stmt.body, false),
+                // Control neither enters the body nor continues after the loop.
+                Some(ForiRuns::Raises) => {
+                    frame(&stmt.label, true, true, vec![(stmt.body.as_slice(), false)])
+                }
+                None => loop_frame(&stmt.label, &stmt.body, true),
             },
-            Node::StmtFors(stmt) => loop_frame(&stmt.label, &stmt.body),
-            Node::StmtForc(stmt) => loop_frame(&stmt.label, &stmt.body),
-            Node::StmtForeachA(stmt) => loop_frame(&stmt.label, &stmt.body),
-            Node::StmtDynfors(stmt) => loop_frame(&stmt.label, &stmt.body),
+            Node::StmtFors(stmt) => loop_frame(&stmt.label, &stmt.body, true),
+            Node::StmtForc(stmt) => loop_frame(&stmt.label, &stmt.body, true),
+            Node::StmtForeachA(stmt) => loop_frame(&stmt.label, &stmt.body, true),
+            Node::StmtDynfors(stmt) => loop_frame(&stmt.label, &stmt.body, true),
             _ => return None,
         })
+    }
+
+    /// The lists of the branches of an `IF` or a `CASE`, from their conditions and their
+    /// statements, and of its `ELSE`, and whether control can take each: unless the condition
+    /// of the branch is `false` or `NULL`, or that of a branch before it is `true`
+    /// ([`PLpgSqlExpr::constant_condition`]). Parses the conditions up to the first `true` one.
+    fn branches(
+        conditions: impl Iterator<Item = (Option<&'f PLpgSqlExpr>, &'f [PLpgSqlStmt])>,
+        otherwise: Option<&'f [PLpgSqlStmt]>,
+    ) -> Vec<(&'f [PLpgSqlStmt], bool)> {
+        let mut taken = false;
+        let mut lists: Vec<(&'f [PLpgSqlStmt], bool)> = conditions
+            .map(|(condition, body)| {
+                let holds = condition
+                    .filter(|_| !taken)
+                    .and_then(PLpgSqlExpr::constant_condition);
+                let entered = !taken && holds != Some(false);
+                taken |= holds == Some(true);
+                (body, entered)
+            })
+            .collect();
+        lists.extend(otherwise.map(|body| (body, !taken)));
+        lists
     }
 }
 
@@ -221,7 +265,8 @@ impl PlpgsqlFlow {
     /// Where control can go in `function`.
     ///
     /// Takes O(statements + depth of the statements each `EXIT` leaves), with an explicit stack,
-    /// and a parse of the condition of each `WHILE` and of the bounds of each integer `FOR`.
+    /// and a parse of the condition of each `WHILE`, `IF`, `ELSIF` and `WHEN` of a `CASE`
+    /// without an expression, and of the bounds of each integer `FOR`.
     pub fn of(function: &PLpgSqlFunction) -> Self {
         let Some(action) = &function.action else {
             return Self::default();
@@ -237,14 +282,21 @@ impl PlpgsqlFlow {
                 );
                 return Self::unknown(function);
             }
-            let list = frame.lists.get(frame.list).copied().unwrap_or_default();
+            let list = frame
+                .lists
+                .get(frame.list)
+                .map(|&(list, _)| list)
+                .unwrap_or_default();
             let Some(stmt) = list.get(frame.position) else {
                 frame.continues |= frame.live && frame.end_continues;
                 if frame.list + 1 < frame.lists.len() {
                     frame.list += 1;
                     frame.position = 0;
                     frame.previous = None;
-                    frame.live = true;
+                    frame.live = frame
+                        .lists
+                        .get(frame.list)
+                        .is_some_and(|&(_, entered)| entered);
                     continue;
                 }
                 let Some(done) = stack.pop() else { break };
@@ -271,6 +323,7 @@ impl PlpgsqlFlow {
                 reachable,
                 continues: true,
                 previous: frame.previous.replace(index),
+                parent: frame.index,
                 in_handler,
                 in_subtransaction,
             });
@@ -338,6 +391,7 @@ impl PlpgsqlFlow {
                 reachable: true,
                 continues: true,
                 previous: None,
+                parent: None,
                 in_handler: true,
                 in_subtransaction: false,
             })
@@ -355,18 +409,18 @@ mod tests {
 
     impl PlpgsqlFlow {
         /// The first statement of each piece of unreachable code: the statements that control
-        /// can't reach although it can reach the statement before them in their list, or the
-        /// loop of the first statement of a body that never runs, see
+        /// can't reach although it can reach the statement before them in their list, or, for the
+        /// first statement of a list, the statement that has the list, see
         /// [`StatementFlow::previous`](super::StatementFlow::previous).
         fn unreachable(&self) -> impl Iterator<Item = usize> + '_ {
             self.statements
                 .iter()
                 .enumerate()
-                .filter(|(index, flow)| {
+                .filter(|(_, flow)| {
                     !flow.reachable
                         && flow
                             .previous
-                            .or(index.checked_sub(1))
+                            .or(flow.parent)
                             .and_then(|previous| self.statements.get(previous))
                             .is_some_and(|previous| previous.reachable)
                 })
@@ -503,6 +557,17 @@ mod tests {
         assert_eq!(unreachable(body), (vec![3], true));
         let body = "begin\n while false loop\n  return 1;\n end loop;\n a := 1;\nend";
         assert_eq!(unreachable(body), (vec![3], true));
+        // A `NULL` condition isn't true either.
+        for condition in [
+            "null",
+            "not null",
+            "null::boolean",
+            "(not null)::pg_catalog.bool",
+        ] {
+            let body =
+                format!("begin\n while {condition} loop\n  return 1;\n end loop;\n a := 1;\nend");
+            assert_eq!(unreachable(&body), (vec![3], true), "{condition}");
+        }
         // Only the first statement of the body, and an `EXIT` in it leaves nothing.
         let body = "begin\n <<b>> begin\n  for i in 3..1 loop\n   a := i;\n   exit b;\n  end loop;\n  return 1;\n end;\n return 2;\nend";
         assert_eq!(unreachable(body), (vec![4, 9], false));
@@ -539,7 +604,7 @@ mod tests {
             "1::boolean",
             "'t'",
             "'t'::boolean",
-            "not null",
+            "null::bool",
             "true::boolean[]",
         ] {
             let body = runs.replace("{}", condition);
@@ -547,32 +612,85 @@ mod tests {
         }
         let runs = "begin\n for i in {} loop\n  return i;\n end loop;\n a := 1;\nend";
         // A minus before an integer literal is part of it, also with parentheses, and casts to
-        // `int` or `integer`.
+        // `int` or `integer`, and to `smallint` and `bigint`. Beyond the range of `integer`, the
+        // literal is a `bigint`, which fits the loop's `integer` here.
         for bounds in [
             "-3..-1",
             "- 3..(-(1))",
             "(1)..3",
             "1::int..3::integer",
             "cast(1 as int)..3",
+            "1::bigint..3::smallint",
+            "1::pg_catalog.int8..(3)::pg_catalog.int2",
+            "-2147483648..2147483647",
+            "(-2147483648)::bigint::int..-2147483647",
         ] {
             let body = runs.replace("{}", bounds);
             assert_eq!(unreachable(&body), (vec![5], false), "{bounds}");
         }
-        for bounds in ["-1..-3", "3::int..1"] {
+        for bounds in ["-1..-3", "3::int..1", "3::smallint..cast(1 as bigint)"] {
             let body = runs.replace("{}", bounds);
             assert_eq!(unreachable(&body), (vec![3], true), "{bounds}");
         }
-        // `-1::int` is the operator `-` on `1::int`.
+        // A bound beyond the range of `integer`, as a `bigint` or a `numeric`, a cast out of the
+        // range of its type, and `NULL` raise an error.
+        for bounds in [
+            "1..2147483648",
+            "-2147483649..1",
+            "1..99999999999999999999",
+            "1..40000::smallint",
+            "2147483648::int..3",
+            "9223372036854775808::bigint..3",
+            "null..3",
+            "1..null::int",
+            "a..null",
+        ] {
+            let body = runs.replace("{}", bounds);
+            assert_eq!(unreachable(&body), (vec![3, 5], false), "{bounds}");
+        }
+        // `-1::int` is the operator `-` on `1::int`, and a cast from `numeric` rounds.
         for bounds in [
             "1..1 + 1",
             "+1..3",
             "-1::int..3",
             "1::int4..3",
-            "1::bigint..3",
+            "1::int8..3",
+            "1.5::int..3",
+            "1::numeric..3",
         ] {
             let body = runs.replace("{}", bounds);
             assert_eq!(unreachable(&body), (vec![], true), "{bounds}");
         }
+    }
+
+    #[test]
+    fn branches_with_constant_conditions() {
+        // A branch whose condition is `true` is always taken, and the branches after it never.
+        let body = "begin\n if true then\n  return 1;\n else\n  a := 1;\n end if;\n a := 2;\nend";
+        assert_eq!(unreachable(body), (vec![5, 7], false));
+        let body = "begin\n if true then\n  return 1;\n end if;\n a := 2;\nend";
+        assert_eq!(unreachable(body), (vec![5], false));
+        let body = "begin\n if a > 0 then\n  return 1;\n elsif not false then\n  return 2;\n elsif a < 0 then\n  a := 1;\n else\n  a := 2;\n end if;\n a := 3;\nend";
+        assert_eq!(unreachable(body), (vec![7, 9, 11], false));
+        // A branch whose condition is `false` or `NULL` is never taken.
+        let body = "begin\n if false then\n  return 1;\n end if;\n return 2;\nend";
+        assert_eq!(unreachable(body), (vec![3], false));
+        let body = "begin\n if null then\n  return 1;\n elsif a > 0 then\n  return 2;\n else\n  return 3;\n end if;\n a := 1;\nend";
+        assert_eq!(unreachable(body), (vec![3, 9], false));
+        // The statements of a branch that isn't taken are one piece.
+        let body = "begin\n if false then\n  if a > 0 then\n   return 1;\n  end if;\n  a := 1;\n end if;\n return 2;\nend";
+        assert_eq!(unreachable(body), (vec![3], false));
+        // A `CASE` without a matching `WHEN` and without `ELSE` raises `case_not_found`.
+        let body = "begin\n case\n  when false then return 1;\n  when true then a := 1;\n  else return 2;\n end case;\n a := 2;\nend";
+        assert_eq!(unreachable(body), (vec![3, 5], true));
+        let body = "begin\n case\n  when null then return 1;\n end case;\n a := 2;\nend";
+        assert_eq!(unreachable(body), (vec![3, 5], false));
+        // The `WHEN`s of a `CASE` with an expression compare it, which is no constant.
+        let body = "begin\n case true\n  when false then return 1;\n  else a := 1;\n end case;\n a := 2;\nend";
+        assert_eq!(unreachable(body), (vec![], true));
+        // Anything else may be false or `NULL`.
+        let body = "begin\n if 1 = 1 then\n  return 1;\n end if;\n a := 2;\nend";
+        assert_eq!(unreachable(body), (vec![], true));
     }
 
     #[test]

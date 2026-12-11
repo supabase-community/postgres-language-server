@@ -49,6 +49,28 @@ begin
 end
 $$;
 
+-- Conditions that aren't constants may hold or not, and the WHENs of a CASE with an expression
+-- compare it.
+create function f(a int) returns int language plpgsql as $$
+begin
+  if 1 = 1 then
+    return 1;
+  elsif 't'::boolean then
+    return 2;
+  end if;
+  case true
+    when false then
+      return 3;
+    else
+      a := 1;
+  end case;
+  for i in 1::int8..3 loop
+    return i;
+  end loop;
+  return a;
+end
+$$;
+
 -- Other languages are not looked at.
 create function h() returns int language sql as $$ select 1 $$;
 
