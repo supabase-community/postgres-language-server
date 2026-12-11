@@ -28,7 +28,8 @@ declare_lint_rule! {
     /// by name and argument types, sets or resets its `search_path` too, also under the name that
     /// a later `RENAME TO` or `SET SCHEMA` gives it, and a `CREATE OR REPLACE` after it replaces
     /// its options, so only that statement is checked. Statements after a `DROP FUNCTION` of it
-    /// are of another function.
+    /// or a `DROP SCHEMA ... CASCADE` of its schema are of another function. A statement for a
+    /// procedure, like `ALTER PROCEDURE`, doesn't change a function, nor the reverse.
     ///
     /// A `search_path` set `FROM CURRENT` is the one of the session that creates the function,
     /// which the rule doesn't know, so only a missing one is reported there. A SQL function with a
@@ -249,6 +250,30 @@ mod tests {
                 alter function app.dropped() set search_path = pg_catalog, pg_temp;"
             ),
             ["app.dropped"]
+        );
+    }
+
+    /// A statement for the other kind of routine doesn't find it, and a `DROP SCHEMA ...
+    /// CASCADE` of its schema drops it.
+    #[test]
+    fn stops_at_other_kinds_and_schema_drops() {
+        assert_eq!(
+            spans(
+                "create procedure app.p() language sql as 'select 1';
+                alter function app.p() set search_path = pg_catalog, pg_temp;
+                create function app.renamed() returns int language sql as 'select 1';
+                alter procedure app.renamed() rename to other_name;
+                alter function app.renamed() set search_path = pg_catalog, pg_temp;
+                create function app.replaced() returns int language sql as 'select 1';
+                create or replace procedure app.replaced() language sql set search_path = pg_catalog, pg_temp as 'select 1';
+                create function app2.dropped() returns int language sql as 'select 1';
+                alter function app2.dropped() rename to still_dropped;
+                drop schema app2 cascade;
+                create schema app2;
+                create function app2.still_dropped() returns int language sql as 'select 1';
+                alter function app2.still_dropped() set search_path = pg_catalog, pg_temp;"
+            ),
+            ["app.p", "app.replaced", "app2.dropped"]
         );
     }
 }
