@@ -97,15 +97,20 @@ impl PLpgSqlExpr {
     }
 
     /// The value of an expression that is a single constant, like the `true` of `WHILE true`
-    /// or the `-1` of `FOR i IN -1..1`, `None` for `NULL` and any other expression.
+    /// or the `-1` of `FOR i IN -1..1`, also one that Postgres certainly folds to a constant
+    /// without a catalog, like `NOT false` and `1::int`, see [`NodeEnum::folded_constant`].
+    /// `None` for `NULL` and any other expression, like `1 + 1`, whose operator can be redefined.
     ///
     /// Cost: a parse of the expression.
     pub fn constant(&self) -> Option<a_const::Val> {
         let select = self.select()?;
-        match select.single_expression()?.val.as_deref()?.node.as_ref()? {
-            NodeEnum::AConst(constant) => constant.val.clone(),
-            _ => None,
-        }
+        select
+            .single_expression()?
+            .val
+            .as_deref()?
+            .node
+            .as_ref()?
+            .folded_constant()
     }
 
     /// The target and the value of an assignment `target := value`: the target as written,
