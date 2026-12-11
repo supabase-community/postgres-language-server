@@ -1393,7 +1393,7 @@
 <strong>Diagnostic</strong> <code>lint/noIntoWithoutReturning</code></p>
 <p><strong>Sources</strong>: inspired by <a href="https://github.com/okbob/plpgsql_check"><code>plpgsql_check/into-without-data</code></a></p>
 <h2 id="description">Description<a class="headerlink" href="#description" title="Permanent link">&para;</a></h2>
-<p><code>INTO</code> on an <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code> or <code>MERGE</code> without <code>RETURNING</code>, or <code>RETURN QUERY</code> or a cursor over a statement that returns no rows.</p>
+<p><code>INTO</code> on an <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code> or <code>MERGE</code> without <code>RETURNING</code>, <code>RETURN QUERY</code> or a cursor over a statement that returns no rows, or <code>EXECUTE</code> of a <code>SELECT INTO</code>.</p>
 <p>In PL/pgSQL, <code>INTO</code> stores the first row that a statement returns in variables. An
 <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code> or <code>MERGE</code> only returns rows with <code>RETURNING</code>, so with <code>INTO</code>
 and without <code>RETURNING</code> PL/pgSQL fails when it runs the statement
@@ -1410,6 +1410,15 @@ also for the constant string of <code>OPEN ... FOR EXECUTE</code> and <code>FOR 
 does <code>INTO</code> on the constant string of an <code>EXECUTE</code>
 (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4553"><code>exec_stmt_dynexecute</code></a>).
 The query of a bound cursor is checked where an <code>OPEN</code> or a <code>FOR</code> loop opens the cursor.</p>
+<p>Transaction commands and <code>COPY</code> return no rows either, so a cursor and <code>RETURN QUERY</code>
+can't run them, and a cursor can't be opened over a constant string with several
+statements ("cannot open multi-query plan as cursor"). <code>RETURN QUERY EXECUTE</code> runs each
+statement of the string, which must all return rows, and the <code>INTO</code> of an <code>EXECUTE</code> takes
+the rows of the last one.</p>
+<p><code>EXECUTE</code> fails on a <code>SELECT INTO</code> as the last statement of the string, which sets its
+result: "EXECUTE of SELECT ... INTO is not implemented"
+(<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4505"><code>exec_stmt_dynexecute</code></a>).
+Use <code>EXECUTE ... INTO</code> to store the row in variables, or <code>CREATE TABLE ... AS</code>.</p>
 <p>To count the rows that the statement changed, use <code>GET DIAGNOSTICS ... = ROW_COUNT</code>.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>

@@ -1617,7 +1617,7 @@
 </tr>
 <tr>
 <td><a href=".././rules/no-into-without-returning/">noIntoWithoutReturning</a> ✅</td>
-<td><code>INTO</code> on an <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code> or <code>MERGE</code> without <code>RETURNING</code>, or <code>RETURN QUERY</code> or a cursor over a statement that returns no rows.</td>
+<td><code>INTO</code> on an <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code> or <code>MERGE</code> without <code>RETURNING</code>, <code>RETURN QUERY</code> or a cursor over a statement that returns no rows, or <code>EXECUTE</code> of a <code>SELECT INTO</code>.</td>
 <td><a href="https://github.com/okbob/plpgsql_check">plpgsql_check/into-without-data</a></td>
 </tr>
 <tr>
