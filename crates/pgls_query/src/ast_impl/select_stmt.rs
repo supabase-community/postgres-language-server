@@ -7,6 +7,14 @@ use crate::protobuf::{IntoClause, Node, ResTarget, SelectStmt, SetOperation, a_c
 const SET_OPERATION_ARMS_MAX: usize = 100_000;
 
 impl SelectStmt {
+    /// `sql` parsed, if it is a single `SELECT`.
+    pub fn parse(sql: &str) -> Option<SelectStmt> {
+        match crate::parse(sql).ok()?.into_root()? {
+            NodeEnum::SelectStmt(select) => Some(*select),
+            _ => None,
+        }
+    }
+
     /// The left-most select of a chain of set operations, whose columns name those of the chain
     /// and which holds its `INTO`, or the select itself. `None` after [`SET_OPERATION_ARMS_MAX`]
     /// arms.

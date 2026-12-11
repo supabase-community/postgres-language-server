@@ -17,6 +17,7 @@ use pgls_query::protobuf::{
     PLpgSqlTrigtype, RangeVar, ScanToken, SelectStmt, Token, TypeName,
     p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
 };
+use pgls_query_ext::function_body::EmbeddedStatement;
 use pgls_query_ext::plpgsql_body::{PlpgsqlBody, PlpgsqlLocations};
 use pgls_query_ext::plpgsql_flow::PlpgsqlFlow;
 use pgls_text_size::TextRange;
@@ -332,6 +333,17 @@ impl<'a> StatementContext<'a> {
     }
 }
 
+/// An expression of a PL/pgSQL function, or an argument of a cursor, as the `SELECT` that Postgres
+/// parses it as, see [`PlpgsqlFunctionContext::selects`].
+#[derive(Debug)]
+pub struct PlpgsqlSelect<'a> {
+    pub expr: &'a PLpgSqlExpr,
+    /// For an argument of a cursor, its index in the arguments of `expr`, see
+    /// [`PlpgsqlLocations::arguments`].
+    argument: Option<usize>,
+    pub select: SelectStmt,
+}
+
 /// A PL/pgSQL function or `DO` block that the rules over whole functions run on, see
 /// [`RuleScope::PlpgsqlFunction`](crate::RuleScope::PlpgsqlFunction). The analyses are
 /// computed on the first call and shared by the rules.
@@ -347,7 +359,7 @@ pub struct PlpgsqlFunctionContext<'a> {
     queries: OnceCell<Vec<Option<pgls_query::NodeEnum>>>,
     dynamic_queries: OnceCell<Vec<Vec<PlpgsqlDynamicQuery>>>,
     scopes: OnceCell<Option<PlpgsqlScopes<'a>>>,
-    selects: OnceCell<Vec<Option<SelectStmt>>>,
+    selects: OnceCell<Vec<PlpgsqlSelect<'a>>>,
     usage: OnceCell<PlpgsqlUsage>,
     /// The index of each expression in [`Self::expressions`], by its address.
     expression_indices: OnceCell<FxHashMap<*const PLpgSqlExpr, usize>>,
@@ -668,36 +680,64 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     }
 
     /// The `SELECT` that Postgres parses each expression of the function as, see
-    /// [`PLpgSqlExpr::select`], in the order of [`PLpgSqlFunction::expressions`]. `None` for the
-    /// SQL statements, the arguments of cursors, which PL/pgSQL writes as a select list (see
-    /// [`PLpgSqlStmt::cursor_arguments`]), and what doesn't parse.
+    /// [`PLpgSqlExpr::select`], in the order of [`PLpgSqlFunction::expressions`]. The arguments of
+    /// a cursor, which PL/pgSQL writes as a select list with a label for each named argument (see
+    /// [`PLpgSqlStmt::cursor_arguments`]), are each a `SELECT` of their value in place of their
+    /// expression, like PL/pgSQL checks them, where they were found, see
+    /// [`PlpgsqlLocations::arguments`]. Not the SQL statements, and not what doesn't parse.
     ///
-    /// Cost: a parse of each expression, once.
-    pub fn selects(&self) -> &[Option<SelectStmt>] {
+    /// Cost: a parse of each expression and argument, once.
+    pub fn selects(&self) -> &[PlpgsqlSelect<'a>] {
         self.selects.get_or_init(|| {
             let arguments: Vec<&PLpgSqlExpr> = self
                 .function
                 .statements()
                 .filter_map(PLpgSqlStmt::cursor_arguments)
                 .collect();
-            self.function
-                .expressions()
-                .map(|expr| {
-                    let is_arguments = arguments.iter().any(|args| std::ptr::eq(*args, expr));
-                    if expr.is_statement() || is_arguments {
-                        return None;
-                    }
-                    expr.select()
-                })
-                .collect()
+            let mut selects = Vec::new();
+            for expr in self.function.expressions() {
+                if expr.is_statement() {
+                    continue;
+                }
+                if !arguments.iter().any(|args| std::ptr::eq(*args, expr)) {
+                    selects.extend(expr.select().map(|select| PlpgsqlSelect {
+                        expr,
+                        argument: None,
+                        select,
+                    }));
+                    continue;
+                }
+                let located = self
+                    .locations()
+                    .map_or(&[][..], |locations| locations.arguments(expr));
+                for (index, argument) in located.iter().enumerate() {
+                    selects.extend(
+                        SelectStmt::parse(&argument.sql).map(|select| PlpgsqlSelect {
+                            expr,
+                            argument: Some(index),
+                            select,
+                        }),
+                    );
+                }
+            }
+            selects
         })
     }
 
-    /// Where `expr`, an expression of the function, is in the statement, see
-    /// [`PlpgsqlLocations::expression`], or the body where it wasn't found.
-    pub fn expression_range(&self, expr: &PLpgSqlExpr) -> Option<TextRange> {
-        self.locations()
-            .and_then(|locations| locations.expression(expr))
+    /// Where `select`, one of [`Self::selects`], is in the statement. `None` where it wasn't
+    /// found.
+    pub fn select_statement(&self, select: &PlpgsqlSelect) -> Option<&EmbeddedStatement> {
+        let locations = self.locations()?;
+        match select.argument {
+            Some(index) => locations.arguments(select.expr).get(index),
+            None => locations.expression(select.expr),
+        }
+    }
+
+    /// Where `select`, one of [`Self::selects`], is, or else the body: where a rule reports a
+    /// finding on it.
+    pub fn select_range(&self, select: &PlpgsqlSelect) -> Option<TextRange> {
+        self.select_statement(select)
             .map(|statement| statement.range)
             .or_else(|| self.body_range())
     }

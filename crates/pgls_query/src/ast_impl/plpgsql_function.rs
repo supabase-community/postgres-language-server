@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 
 use crate::protobuf::{
-    PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, p_lpg_sql_datum, p_lpg_sql_stmt::Node,
+    PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlRowField, PLpgSqlStmt, p_lpg_sql_datum,
+    p_lpg_sql_stmt::Node,
 };
 
 /// The OID of the type `void` ([`pg_type.dat`]).
@@ -78,6 +79,26 @@ impl PLpgSqlFunction {
             })
             .flat_map(|row| row.fields.iter().map(|field| field.varno))
             .collect()
+    }
+
+    /// The parameters of the cursor that `stmt`, an `OPEN` or a `FOR` over a bound cursor, passes
+    /// arguments to, see [`PLpgSqlStmt::cursor_arguments`], in their order. `None` if `stmt`
+    /// passes none.
+    pub fn cursor_parameters(&self, stmt: &PLpgSqlStmt) -> Option<&[PLpgSqlRowField]> {
+        let curvar = match stmt.node.as_ref()? {
+            Node::StmtOpen(open) if open.argquery.is_some() => open.curvar,
+            Node::StmtForc(forc) if forc.argquery.is_some() => forc.curvar,
+            _ => return None,
+        };
+        let datum = |dno: i32| self.datums.get(usize::try_from(dno).ok()?)?.node.as_ref();
+        let Some(p_lpg_sql_datum::Node::Var(cursor)) = datum(curvar) else {
+            return None;
+        };
+        let Some(p_lpg_sql_datum::Node::Row(parameters)) = datum(cursor.cursor_explicit_argrow)
+        else {
+            return None;
+        };
+        Some(&parameters.fields)
     }
 
     /// The expressions of the function: the defaults and cursor queries of its variables, and
