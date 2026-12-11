@@ -5,7 +5,7 @@
  * Run it with `bun run test`, or `bunx tear test tests/transport.tear.ts --runs 200`.
  */
 
-import { choice, expect, host, knownBug, test, type Choice } from "@anomaly/tear/mbt";
+import { choice, expect, host, test, type Choice } from "@anomaly/tear/mbt";
 
 import { Transport } from "../src/transport";
 
@@ -213,7 +213,6 @@ export default test<Act, undefined, { transport: typeof transportHost }>({
     }
     if (closed) {
       const pending = calls.filter((c) => c.settled === 0).map((c) => c.id);
-      if (pending.length > 0) knownBug("pending-requests-hang-after-close", { issue: "#1724" });
       expect(pending, "settled-after-close").toEqual([]);
     }
   },
