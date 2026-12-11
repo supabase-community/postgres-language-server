@@ -1017,12 +1017,16 @@ impl FunctionContext {
 
     /// The context with `row` as the type of `NEW` and `OLD` of a trigger function: the row
     /// type of the table of the triggers that run it, which only the statements of the file and
-    /// the database's triggers tell.
+    /// the database's triggers tell. In the context of dynamic SQL, the values of `USING` read
+    /// them, see [`Self::dynamic_sql`].
     ///
-    /// Cost: a copy of the parameters.
+    /// Cost: a copy of the parameters, and of the context of each value of `USING`.
     pub fn with_trigger_row(&self, row: TypeId) -> Self {
         let mut context = self.clone();
         if let Some(scope) = &mut context.plpgsql {
+            for param in &mut scope.dynamic_params {
+                param.context = param.context.with_trigger_row(row.clone());
+            }
             scope.trigger_row = Some(row);
         }
         context

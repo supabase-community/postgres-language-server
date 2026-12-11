@@ -1,0 +1,23 @@
+---
+source: crates/pgls_hover/tests/plpgsql_hover_tests.rs
+expression: "FunctionHover ::\nnew(\"create function orders_added() returns trigger language plpgsql as $$\nbegin\n  perform tot{}al from (select * from orders) as o;\n  return null;\nend $$\").in_file(\"create table orders (id int, total numeric); create table invoices (id int, total int);\",\n\"create trigger orders_added after insert on orders\n  referencing new table as new_orders for each statement execute function orders_added();\").snapshot()"
+---
+# Input
+```sql
+create function orders_added() returns trigger language plpgsql as $$
+begin
+  perform tot↑al from (select * from orders) as o;
+  return null;
+end $$
+```
+
+# Hover Results
+**`o.total`**  
+```plain  
+unknown type - subquery column
+  
+```  
+---    
+```plain  
+  
+```

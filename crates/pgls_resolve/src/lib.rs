@@ -47,7 +47,7 @@ mod volatility;
 pub use volatility::contains_volatile_functions;
 
 use pgls_catalog::typing::{Type, TypedColumn, lookup_rowtype_domain, resolve_unknown_outputs};
-use pgls_catalog::{Catalog, Lookup, TypeInfo, TypeKind};
+use pgls_catalog::{Catalog, ColumnInfo, Lookup, TypeInfo, TypeKind};
 use pgls_query::{NodeEnum, protobuf};
 use pgls_text_size::TextRange;
 use resolver::Resolver;
@@ -135,9 +135,9 @@ pub struct FunctionContext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransitionTable {
     pub name: String,
-    /// The table of the triggers that name it, by schema and name, whose columns it has. `None`
-    /// if they are on different tables, or the table isn't certain.
-    pub table: Option<(String, String)>,
+    /// The columns of the table of the triggers that name it, as they see it. `None` if they
+    /// are on different tables, or the table or its columns aren't certain.
+    pub columns: Option<Vec<ColumnInfo>>,
 }
 
 pub struct ResolveParams<'a> {
