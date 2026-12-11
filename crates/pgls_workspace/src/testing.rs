@@ -97,7 +97,9 @@ impl TemplateFormat {
     /// `:name` of psql, the statements of the converted texts are compared, which checks that the
     /// formatter put the parameters back where they were, and so are the parameters that
     /// libpg_query reads as typed literals, like `at :x`. A text that renders to SQL that parses,
-    /// but isn't checked, returns why.
+    /// but isn't checked, returns why. A text that renders to SQL that doesn't parse is formatted
+    /// too, so that the formatter's panics on it count, e.g. on a function whose body an edit cut
+    /// with `$$` (#1735).
     pub fn changed_program(
         &self,
         sql: &str,
@@ -117,6 +119,9 @@ impl TemplateFormat {
             }
         };
         let Some(expected) = NormalizedStatements::of(&program(&rendered)) else {
+            // No program to keep, but the statements that parse are formatted, as in an editor
+            // while the user types.
+            self.format(sql, range);
             return Ok(None);
         };
         if converted {

@@ -311,7 +311,7 @@ impl Settings {
 
         // formatter part
         if let Some(format) = configuration.format {
-            self.formatter = to_formatter_settings(
+            self.formatter = FormatterSettings::new(
                 working_directory.clone(),
                 FormatConfiguration::from(format),
             )?;
@@ -426,31 +426,6 @@ impl TryFrom<SplinterConfiguration> for SplinterSettings {
             rules: Some(conf.rules),
         })
     }
-}
-
-fn to_formatter_settings(
-    working_directory: Option<PathBuf>,
-    conf: FormatConfiguration,
-) -> Result<FormatterSettings, WorkspaceError> {
-    Ok(FormatterSettings {
-        enabled: conf.enabled,
-        line_width: conf.line_width.get(),
-        indent_size: conf.indent_size.get(),
-        indent_style: conf.indent_style,
-        keyword_case: conf.keyword_case,
-        constant_case: conf.constant_case,
-        type_case: conf.type_case,
-        comma_style: conf.comma_style,
-        logical_operator_placement: conf.logical_operator_placement,
-        layout: conf.layout,
-        values_row_layout: conf.values_row_layout,
-        cast_style: conf.cast_style,
-        clause_body_style: conf.clause_body_style,
-        isolate_semicolon: conf.isolate_semicolon,
-        function_argument_groups: conf.function_argument_groups,
-        skip_fn_bodies: conf.skip_fn_bodies,
-        paths: PathFilter::new(working_directory, &conf.include, &conf.ignore)?,
-    })
 }
 
 fn to_pglinter_settings(conf: PglinterConfiguration) -> PglinterSettings {
@@ -616,7 +591,7 @@ impl SplinterSettings {
 /// Formatter settings for the entire workspace
 #[derive(Debug, Clone)]
 pub struct FormatterSettings {
-    /// Disabled by default
+    /// Enabled by default
     pub enabled: bool,
 
     /// Maximum line width before breaking. Default: 100.
@@ -703,6 +678,37 @@ impl TemplatingSettings {
 }
 
 impl FormatterSettings {
+    /// The settings of `format`, with globs relative to `working_directory`.
+    pub fn new(
+        working_directory: Option<PathBuf>,
+        conf: FormatConfiguration,
+    ) -> Result<Self, WorkspaceError> {
+        let paths = PathFilter::new(working_directory, &conf.include, &conf.ignore)?;
+        Ok(Self::with_paths(conf, paths))
+    }
+
+    fn with_paths(conf: FormatConfiguration, paths: PathFilter) -> Self {
+        Self {
+            enabled: conf.enabled,
+            line_width: conf.line_width.get(),
+            indent_size: conf.indent_size.get(),
+            indent_style: conf.indent_style,
+            keyword_case: conf.keyword_case,
+            constant_case: conf.constant_case,
+            type_case: conf.type_case,
+            comma_style: conf.comma_style,
+            logical_operator_placement: conf.logical_operator_placement,
+            layout: conf.layout,
+            values_row_layout: conf.values_row_layout,
+            cast_style: conf.cast_style,
+            clause_body_style: conf.clause_body_style,
+            isolate_semicolon: conf.isolate_semicolon,
+            function_argument_groups: conf.function_argument_groups,
+            skip_fn_bodies: conf.skip_fn_bodies,
+            paths,
+        }
+    }
+
     /// Whether the file at `path` is formatted.
     pub fn is_formatted(&self, path: &Path) -> bool {
         self.enabled && self.paths.contains(path)
@@ -710,26 +716,10 @@ impl FormatterSettings {
 }
 
 impl Default for FormatterSettings {
+    /// The settings of a configuration without a `format` section: those of
+    /// [`FormatConfiguration::default`], which formats every file.
     fn default() -> Self {
-        Self {
-            enabled: false,
-            line_width: 100,
-            indent_size: 2,
-            indent_style: IndentStyle::Spaces,
-            keyword_case: KeywordCase::default(),
-            constant_case: KeywordCase::default(),
-            type_case: KeywordCase::default(),
-            comma_style: CommaStyle::default(),
-            logical_operator_placement: LogicalOperatorPlacement::default(),
-            layout: Layout::default(),
-            values_row_layout: Layout::default(),
-            cast_style: CastStyle::default(),
-            clause_body_style: ClauseBodyStyle::default(),
-            isolate_semicolon: false,
-            function_argument_groups: Default::default(),
-            skip_fn_bodies: false,
-            paths: PathFilter::default(),
-        }
+        Self::with_paths(FormatConfiguration::default(), PathFilter::default())
     }
 }
 

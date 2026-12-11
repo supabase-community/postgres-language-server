@@ -157,31 +157,37 @@ impl LinterRule for PlpgsqlReturnTypeMismatch {
             let Some(Stmt::StmtReturnQuery(query)) = &stmt.node else {
                 continue;
             };
-            let (range, output) = match &query.query {
-                Some(query) => (
+            // `RETURN QUERY EXECUTE` returns the rows of each statement of the string.
+            let outputs: Vec<_> = match &query.query {
+                Some(query) => vec![(
                     plpgsql.statement_range(index),
                     plpgsql
                         .resolved(query, file_context)
                         .and_then(|query| query.output.as_ref()),
-                ),
-                None => match plpgsql.dynamic_query(index) {
-                    Some(query) => (
-                        Some(query.range),
-                        plpgsql.dynamic_output(query, file_context),
-                    ),
-                    None => continue,
-                },
+                )],
+                None => plpgsql
+                    .typed_dynamic_queries(index)
+                    .iter()
+                    .map(|query| {
+                        (
+                            Some(query.range),
+                            plpgsql.dynamic_output(query, file_context),
+                        )
+                    })
+                    .collect(),
             };
-            let Some(output) = output else {
-                continue;
-            };
-            // Postgres resolves literals of unknown type in the select list to `text`.
-            let Some(columns) = resolve_unknown_outputs(catalog, output.columns()) else {
-                continue;
-            };
-            let columns: Vec<_> = columns.into_iter().map(|column| column.ty).collect();
-            if let Some(mismatch) = shape.row_mismatch(&columns) {
-                diagnostics.extend(Self::mismatch(catalog, range, &mismatch, "query"));
+            for (range, output) in outputs {
+                let Some(output) = output else {
+                    continue;
+                };
+                // Postgres resolves literals of unknown type in the select list to `text`.
+                let Some(columns) = resolve_unknown_outputs(catalog, output.columns()) else {
+                    continue;
+                };
+                let columns: Vec<_> = columns.into_iter().map(|column| column.ty).collect();
+                if let Some(mismatch) = shape.row_mismatch(&columns) {
+                    diagnostics.extend(Self::mismatch(catalog, range, &mismatch, "query"));
+                }
             }
         }
         diagnostics

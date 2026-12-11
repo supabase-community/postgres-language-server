@@ -64,7 +64,12 @@ pub(crate) fn formatting(
     }
 
     let diff = PglsTextEdit::from_unicode_words(&result.original, &result.formatted);
-    let edits = to_lsp::text_edits(&diff, &doc.line_index, session.position_encoding())?;
+    let edits = to_lsp::text_edits(
+        &diff,
+        &result.original,
+        &doc.line_index,
+        session.position_encoding(),
+    )?;
 
     Ok(Some(edits))
 }

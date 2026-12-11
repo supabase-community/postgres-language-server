@@ -198,7 +198,7 @@ impl PartialConfiguration {
                 ..Default::default()
             }),
             format: Some(PartialFormatConfiguration {
-                enabled: Some(false), // Disabled by default
+                enabled: Some(true),
                 ..Default::default()
             }),
             pglinter: Some(PartialPglinterConfiguration {

@@ -162,6 +162,19 @@ impl<'a> Body<'a> {
         self
     }
 
+    /// The function in the test database whose types in `pg_catalog` have their kinds: `record`
+    /// a pseudo-type, the others base types.
+    fn with_type_kinds(mut self) -> Self {
+        let mut snapshot = database().snapshot().as_ref().clone();
+        for ty in &mut snapshot.types {
+            if ty.schema == "pg_catalog" {
+                ty.typtype = if ty.name == "record" { "p" } else { "b" }.into();
+            }
+        }
+        self.database = Some(Arc::new(CatalogBase::new(Arc::new(snapshot))));
+        self
+    }
+
     fn without_database(mut self) -> Self {
         self.database = None;
         self
@@ -741,7 +754,10 @@ end $$";
         .map(|(declared, shadowed)| {
             (
                 format!("{}@{}", declared.name, declared.lineno),
-                shadowed.map(|shadowed| shadowed.lineno),
+                shadowed.map(|shadowed| match shadowed {
+                    PlpgsqlShadowed::Variable(shadowed) => shadowed.lineno,
+                    PlpgsqlShadowed::Alias(_) => -1,
+                }),
             )
         })
         .collect();
@@ -1176,6 +1192,150 @@ fn fields_of_domain_parameters_are_checked() {
             relation: Some("p".to_owned()),
             column: "nope".to_owned(),
         }]
+    );
+}
+
+#[test]
+fn qualified_type_copies_name_variables_and_parameters() {
+    let body = Body::after(
+        "create table items (id int8, label text);",
+        "create function f(p items) returns void language plpgsql as $$
+        <<top>>
+        declare
+          it items;
+        begin
+          declare it int; c1 top.it%type; c2 f.p%type; c3 c1%type; begin
+            perform c1.id, c2.label, c3.id;
+            perform c1.nope, c2.nope, c3.nope;
+          end;
+        end $$",
+    );
+    let unknown = |relation: &str| FindingKind::UnknownColumn {
+        relation: Some(relation.to_owned()),
+        column: "nope".to_owned(),
+    };
+    assert_eq!(
+        body.findings(),
+        [unknown("c1"), unknown("c2"), unknown("c3")]
+    );
+    assert_eq!(body.output_types()[0], [int8(), text(), int8()]);
+}
+
+#[test]
+fn type_copies_of_rows_have_their_row_type() {
+    let setup = "create table items (id int8, label text);";
+    let sql = "create function f(p items) returns void language plpgsql as $$
+        <<top>>
+        declare
+          it items;
+          c1 it%type;
+          c2 top.it%type;
+          c3 p%type;
+          c4 c1%type;
+          r record;
+          c5 r%type;
+        begin
+        end $$";
+    let search_path = vec!["public".to_owned()];
+    let mut catalog = Catalog::from_base(database());
+    for stmt in pgls_query::parse(setup).expect("valid setup").stmts() {
+        crate::apply_resolved(&mut catalog, stmt, &search_path);
+    }
+    let items = catalog
+        .type_(Some("public"), "items", &search_path)
+        .found()
+        .and_then(|info| info.id)
+        .map(Type::Named);
+    let stmt = pgls_query::parse(sql)
+        .expect("valid sql")
+        .into_root()
+        .expect("one statement");
+    let body = PlpgsqlBody::of(&stmt, sql).expect("a PL/pgSQL body");
+    let function = body.function().expect("a valid PL/pgSQL function");
+    let locations = body.locate(function);
+    let scopes = PlpgsqlNames::of(&stmt, &body, &locations.variables).expect("the names");
+    let types = FunctionContext::plpgsql_datum_types(
+        &stmt,
+        function,
+        &locations.variables,
+        Some(&scopes.names),
+        &catalog,
+        &search_path,
+    );
+    let of = |name: &str| {
+        let variable = scopes
+            .names
+            .variables
+            .iter()
+            .find(|variable| variable.name == name)
+            .expect("the variable");
+        types.get(variable.dno).cloned().flatten()
+    };
+    assert!(items.is_some());
+    for name in ["it", "c1", "c2", "c3", "c4"] {
+        assert_eq!(of(name), items, "{name}");
+    }
+    assert_eq!(of("c5"), None);
+}
+
+#[test]
+fn scalar_qualifiers_are_missing_from_clause_entries() {
+    let body = Body::after(
+        "create table items (id int8, label text); create domain pos as int;",
+        "create function f(p int, q items) returns void language plpgsql as $$
+        <<top>>
+        declare
+          n int;
+          r record;
+          d pos;
+          a alias for n;
+        begin
+          perform n.x, p.x, a.x;
+          perform top.x, r.x, d.x, f.x;
+          perform n.id from items n;
+          perform n.x from (select 1 as n) s;
+          declare r int; q int; begin perform r.x, q.id; end;
+        end $$",
+    )
+    .with_type_kinds();
+    let missing = |name: &str| FindingKind::MissingFromClauseEntry {
+        name: name.to_owned(),
+    };
+    assert_eq!(body.findings(), [missing("n"), missing("p"), missing("a")]);
+}
+
+#[test]
+fn declarations_know_the_aliases_they_shadow() {
+    let sql = "create function f() returns void language plpgsql as $$
+declare x int; a alias for x;
+begin
+  declare a int; b int; begin null; end;
+end $$";
+    let stmt = pgls_query::parse(sql).unwrap().into_root().unwrap();
+    let body = PlpgsqlBody::of(&stmt, sql).unwrap();
+    let function = body.function().unwrap();
+    let locations = body.locate(function);
+    let scopes = PlpgsqlNames::of(&stmt, &body, &locations.variables).unwrap();
+    let declarations: Vec<_> = scopes
+        .names
+        .declared_variables()
+        .into_iter()
+        .filter(|(declared, _)| declared.lineno > 0)
+        .map(|(declared, shadowed)| {
+            let shadowed = shadowed.map(|shadowed| match shadowed {
+                PlpgsqlShadowed::Variable(variable) => format!("variable {}", variable.name),
+                PlpgsqlShadowed::Alias(alias) => format!("alias {}", alias.name),
+            });
+            (declared.name.clone(), shadowed)
+        })
+        .collect();
+    assert_eq!(
+        declarations,
+        [
+            ("x".to_owned(), None),
+            ("a".to_owned(), Some("alias a".to_owned())),
+            ("b".to_owned(), None),
+        ]
     );
 }
 

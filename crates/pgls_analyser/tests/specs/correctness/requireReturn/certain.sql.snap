@@ -4,6 +4,8 @@ expression: snapshot
 ---
 # Input
 ```
+-- expect_lint/requireReturn
+-- expect_lint/requireReturn
 -- options: {"report": "certain"}
 -- expect_lint/requireReturn
 -- expect_lint/requireReturn
@@ -104,9 +106,49 @@ begin
 end
 $$;
 
+-- A branch whose condition is false or NULL is never taken, and a WHILE whose condition is NULL
+-- never runs its body.
+create function f() returns int language plpgsql as $$
+begin
+  if false then
+    return 1;
+  elsif null then
+    return 2;
+  end if;
+end
+$$;
+
+create function f() returns int language plpgsql as $$
+begin
+  while null loop
+    return 1;
+  end loop;
+end
+$$;
+
 ```
 
 # Diagnostics
+lint/requireReturn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Control reaches the end of this function without a RETURN.
+  
+  i The end of the function's body.
+  
+  i Postgres raises an error when a function ends without a RETURN. Return a value, or raise an exception, on every path.
+  
+
+
+lint/requireReturn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Control reaches the end of this function without a RETURN.
+  
+  i The end of the function's body.
+  
+  i Postgres raises an error when a function ends without a RETURN. Return a value, or raise an exception, on every path.
+  
+
+
 lint/requireReturn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
   × Control reaches the end of this function without a RETURN.
