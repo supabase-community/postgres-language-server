@@ -2,7 +2,9 @@ use std::{
     convert::Infallible,
     env, fs,
     io::{self, ErrorKind},
+    os::fd::AsRawFd,
     path::PathBuf,
+    process::Stdio,
     time::Duration,
 };
 
@@ -17,7 +19,7 @@ use tokio::{
     process::{Child, Command},
     time,
 };
-use tracing::{Instrument, debug, info};
+use tracing::{Instrument, debug, info, warn};
 
 /// Returns the filesystem path of the global socket used to communicate with
 /// the server daemon
@@ -57,6 +59,11 @@ fn spawn_daemon(
     if let Some(log_options) = log_options {
         cmd.args(log_options.args());
     }
+    // The daemon outlives the command that starts it, so it doesn't hold the command's input and
+    // output: a reader of the output would wait for the daemon to stop. It logs to files.
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
 
     // Create a new session for the process and make it the leader, this will
     // ensures that the child process is fully detached from its parent and will
@@ -99,6 +106,44 @@ pub(crate) async fn open_socket() -> io::Result<Option<(OwnedReadHalf, OwnedWrit
     }
 }
 
+/// How many times [lock_daemon_start] tries to take the lock while another process holds it,
+/// 50 ms apart.
+const START_LOCK_ATTEMPTS_MAX: usize = 100;
+
+/// Takes the lock that lets one process at a time start the daemon. Two processes that both find
+/// no daemon would otherwise both start one, and the second would take the socket of the first,
+/// which then runs without clients forever.
+///
+/// The lock is held until the returned file is dropped, or the process ends.
+async fn lock_daemon_start() -> io::Result<fs::File> {
+    let mut path = get_socket_name().into_os_string();
+    path.push(".lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)?;
+    for _ in 0..START_LOCK_ATTEMPTS_MAX {
+        // SAFETY: `flock` only takes the descriptor of `file`, which stays open.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(file);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != ErrorKind::WouldBlock {
+            return Err(error);
+        }
+        time::sleep(Duration::from_millis(50)).await;
+    }
+    warn!(
+        "Another process held {} for {START_LOCK_ATTEMPTS_MAX} attempts",
+        PathBuf::from(&path).display()
+    );
+    Err(io::Error::new(
+        ErrorKind::TimedOut,
+        "another process is starting the daemon",
+    ))
+}
+
 /// Ensure the server daemon is running and ready to receive connections
 ///
 /// Returns false if the daemon process was already running or true if it had
@@ -108,6 +153,7 @@ pub(crate) async fn ensure_daemon(
     config_path: Option<PathBuf>,
     log_options: Option<&LogOptions>,
 ) -> io::Result<bool> {
+    let _lock = lock_daemon_start().await?;
     let mut current_child: Option<Child> = None;
     let mut last_error = None;
 
