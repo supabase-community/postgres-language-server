@@ -18,9 +18,10 @@ begin
 end
 $$;
 
--- The statements of DO blocks are not analysed as statements yet.
+-- The statements and expressions of DO blocks too.
 do $$
 begin
+  -- expect_lint/noUnusedFormatArguments
   perform format('%2$s', 'unused', 'used');
 end
 $$;
@@ -45,3 +46,13 @@ lint/noUnusedFormatArguments ━━━━━━━━━━━━━━━━━
   i Postgres ignores the argument.
   
   i Add a specifier for it, like %s or %2$s, or remove it.
+  
+
+
+lint/noUnusedFormatArguments ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The format string doesn't read argument 1 of format().
+  
+  i Postgres ignores the argument.
+  
+  i Add a specifier for it, like %s or %1$s, or remove it.

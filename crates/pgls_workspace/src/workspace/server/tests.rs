@@ -3070,6 +3070,86 @@ async fn completions_offer_the_variables_in_scope_in_a_plpgsql_body(test_db: PgP
     );
 }
 
+/// The statements of a `DO` block complete like those of a function: columns of the tables they
+/// read, and the block's variables.
+#[pgls_test_utils::db_test]
+async fn completions_in_a_do_block(test_db: PgPool) {
+    test_db
+        .execute("create table do_block_users (id int primary key, user_name text);")
+        .await
+        .expect("setup sql failed");
+
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("test.sql");
+
+    // The labels of the items of `kind` offered at the `|` in the body.
+    let labels = |body: &str, kind: pgls_completions::CompletionItemKind| {
+        let content =
+            format!("select 1;\ndo $$\ndeclare\n  user_total int := 0;\nbegin\n{body}\nend $$;");
+        let at = content.find('|').expect("a cursor");
+        let content = content.replace('|', "");
+        workspace
+            .open_file(OpenFileParams {
+                project_key,
+                path: path.clone(),
+                content,
+                version: 1,
+            })
+            .expect("Unable to open test file");
+        let completions = workspace
+            .get_completions(crate::features::completions::GetCompletionsParams {
+                project_key,
+                path: path.clone(),
+                position: TextSize::new(u32::try_from(at).unwrap()),
+                generation: None,
+            })
+            .expect("Unable to request completions");
+        workspace
+            .close_file(crate::workspace::CloseFileParams {
+                project_key,
+                path: path.clone(),
+            })
+            .expect("Unable to close test file");
+        completions
+            .items
+            .into_iter()
+            .filter(|item| item.kind == kind)
+            .map(|item| item.label)
+            .collect::<Vec<_>>()
+    };
+
+    let columns = labels(
+        "  perform user_n| from do_block_users;",
+        pgls_completions::CompletionItemKind::Column,
+    );
+    assert!(
+        columns.iter().any(|label| label == "user_name"),
+        "{columns:?}"
+    );
+    assert_eq!(
+        labels(
+            "  user_total := user_t|;",
+            pgls_completions::CompletionItemKind::Variable
+        ),
+        ["user_total"]
+    );
+}
+
 /// A completion in a PL/pgSQL body costs O(statement at the cursor + variables in scope) on top of
 /// a completion in any statement: the names in scope are kept with the embedded statement, and
 /// finding the body around the cursor scans its function. A file of 2,200 PL/pgSQL functions has
@@ -5364,6 +5444,61 @@ end $$;
             ("i", SemanticTokenKind::Variable),
         ]
     );
+}
+
+/// Hover knows the variables of a `DO` block, an anonymous function without parameters.
+#[pgls_test_utils::db_test]
+async fn hover_of_variables_in_a_do_block(test_db: PgPool) {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+
+    let path = PgLSPath::new("test.sql");
+    let content = "do $$
+declare
+  total int := 0;
+begin
+  total := total + 1;
+  raise notice '%', total;
+end $$;
+";
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    for needle in ["total + 1", "total;"] {
+        let offset = content.find(needle).expect("needle in content");
+        let blocks = workspace
+            .on_hover(OnHoverParams {
+                project_key,
+                path: path.clone(),
+                position: u32::try_from(offset).unwrap().into(),
+                generation: None,
+            })
+            .expect("Unable to hover")
+            .markdown_blocks;
+        assert_eq!(blocks.len(), 1, "{needle}: {blocks:?}");
+        let block = &blocks[0];
+        assert!(block.contains("`total`"), "{block}");
+        assert!(block.contains("int - variable"), "{block}");
+    }
 }
 
 /// Hover and code actions on a file with thousands of statements, on a thread with the 2 MiB
@@ -9085,6 +9220,30 @@ end $$;
     assert_eq!(
         file.references(file.at("i in", 0), true),
         [(4, "i"), (5, "i")]
+    );
+}
+
+/// The variables of a `DO` block, which has no parameters, like those of a function.
+#[pgls_test_utils::db_test]
+async fn definition_and_references_of_variables_in_a_do_block(test_db: PgPool) {
+    let file = NavigationFile::open(
+        &test_db,
+        "do $$
+declare
+  total int := 0;
+begin
+  for i in 1..3 loop
+    total := total + i;
+  end loop;
+  raise notice '%', total;
+end $$;
+",
+    );
+    assert_eq!(file.definition(file.at("total + i", 0)), [(2, "total")]);
+    assert_eq!(file.definition(file.at("i;", 0)), [(4, "i")]);
+    assert_eq!(
+        file.references(file.at("total", 0), true),
+        [(2, "total"), (5, "total"), (5, "total"), (7, "total")]
     );
 }
 

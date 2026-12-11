@@ -12,9 +12,10 @@ begin
 end
 $$;
 
--- The statements of DO blocks are not analysed as statements yet.
+-- The statements and expressions of DO blocks too.
 do $$
 begin
+  -- expect_lint/noUnusedFormatArguments
   perform format('%2$s', 'unused', 'used');
 end
 $$;

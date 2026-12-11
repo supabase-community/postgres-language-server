@@ -23,9 +23,10 @@ begin
 end
 $$;
 
--- The statements of DO blocks are not analysed as statements yet.
+-- The statements and expressions of DO blocks too.
 do $$
 begin
+  -- expect_lint/invalidFormatString
   perform format('%1$s %2$s', 'only one');
 end
 $$;
@@ -78,6 +79,16 @@ lint/invalidFormatString ━━━━━━━━━━━━━━━━━━�
   i Postgres raises an error when it runs the call.
   
   i The specifiers are %s, %I and %L. For a single %, write %%.
+  
+
+
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Too few arguments for format(): specifier %2$s reads argument 2, but the call passes 1.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i Pass an argument for each specifier.
   
 
 
