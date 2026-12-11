@@ -171,6 +171,7 @@ plpgsql.sql:2583 noShadowedParameters: in1
 plpgsql.sql:2586 noShadowedParameters: in1
 plpgsql.sql:2586 noShadowedVariables: in1
 plpgsql.sql:2596 noUnusedVariables: f1
+plpgsql.sql:2597 noUnusedVariables: f1
 plpgsql.sql:2597 noUnusedVariables: c1
 plpgsql.sql:2597 noShadowedVariables: f1
 plpgsql.sql:2615 noUnusedParameters: f1
