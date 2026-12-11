@@ -168,12 +168,15 @@ impl Workload {
 
     /// Asserts that `component` takes time linear in the repeats.
     fn assert_linear(&self, component: Component) {
-        LinearTime::new(format!("{component:?} on {}", self.name), |repeats| {
-            let sql = (self.input)(repeats);
-            let start = CpuTime::now();
-            component.run(&sql);
-            start.elapsed()
-        })
+        LinearTime::new(
+            format!("{component:?} on {}", self.name),
+            &self.input,
+            |sql| {
+                let start = CpuTime::now();
+                component.run(sql);
+                start.elapsed()
+            },
+        )
         .assert();
     }
 }

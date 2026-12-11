@@ -351,6 +351,8 @@ impl PlpgsqlFlow {
 
 #[cfg(test)]
 mod tests {
+    use pgls_test_utils::scaling::{CpuTime, LinearTime};
+
     use super::PlpgsqlFlow;
 
     impl PlpgsqlFlow {
@@ -706,26 +708,36 @@ $$",
         assert!(!falls_off_end);
     }
 
-    /// 20,000 statements, 5,000 of them `WHILE` loops whose condition takes a parse, take 210 ms
-    /// in a debug build and 25 ms in a release build.
+    /// Following the control flow takes O(statements): `IF`s with `WHILE` loops whose condition
+    /// takes a parse. 20,000 such statements take 210 ms in a debug build and 25 ms in a release
+    /// build.
     #[test]
     fn many_statements_are_followed_in_linear_time() {
-        let body = format!(
-            "begin\n{}return 1;\nend",
-            "if a > 0 then\n a := 1;\nelse\n while true loop\n  exit when a > 1;\n end loop;\nend if;\n"
-                .repeat(5_000)
-        );
-        let function = pgls_query::parse_plpgsql(&format!(
-            "create function f(a int) returns int language plpgsql as $${body}$$"
-        ))
-        .unwrap()
-        .into_functions()
-        .remove(0);
-        let start = std::time::Instant::now();
-        let flow = PlpgsqlFlow::of(&function);
-        let elapsed = start.elapsed();
-        assert_eq!(flow.statements.len(), 20_001);
-        assert_eq!(flow.unreachable().count(), 0);
-        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+        LinearTime::new(
+            "following the control flow",
+            |repeats| {
+                let body = format!(
+                    "begin\n{}return 1;\nend",
+                    "if a > 0 then\n a := 1;\nelse\n while true loop\n  exit when a > 1;\n end loop;\nend if;\n"
+                        .repeat(repeats)
+                );
+                let function = pgls_query::parse_plpgsql(&format!(
+                    "create function f(a int) returns int language plpgsql as $${body}$$"
+                ))
+                .unwrap()
+                .into_functions()
+                .remove(0);
+                (repeats, function)
+            },
+            |(repeats, function)| {
+                let start = CpuTime::now();
+                let flow = PlpgsqlFlow::of(function);
+                let elapsed = start.elapsed();
+                assert_eq!(flow.statements.len(), repeats * 4 + 1);
+                assert_eq!(flow.unreachable().count(), 0);
+                elapsed
+            },
+        )
+        .assert();
     }
 }

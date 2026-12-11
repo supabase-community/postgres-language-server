@@ -1076,6 +1076,7 @@ fn split_diagnostics(split: &SplitResult) -> Vec<SDiagnostic> {
 mod tests {
     use super::*;
     use pgls_line_index::{LineIndex, PositionEncoding, WideEncoding, WideLineCol};
+    use pgls_test_utils::scaling::{CpuTime, LinearTime};
     use proptest::prelude::*;
 
     impl Document {
@@ -1894,17 +1895,19 @@ end $$;";
         assert_eq!(actions.len(), 1, "only the function: {actions:?}");
     }
 
-    /// Locating the statements of PL/pgSQL bodies takes O(body), once per function: 2,000
-    /// functions with five statements and expressions each. In a release build, 20,000 such
-    /// functions take 1.3 s the first time, 0.5 s of it to locate their statements, and 11 ms
-    /// once they are cached.
+    /// Locating the statements of PL/pgSQL bodies takes O(body), once per function: functions
+    /// with five statements and expressions each. In a release build, 20,000 such functions take
+    /// 1.3 s the first time, 0.5 s of it to locate their statements, and 11 ms once they are
+    /// cached.
     #[test]
     fn plpgsql_bodies_are_located_in_linear_time() {
-        let functions = 2_000;
-        let input = (0..functions)
-            .map(|i| {
-                format!(
-                    "create function f{i}(a int) returns int language plpgsql as $$
+        LinearTime::new(
+            "locating PL/pgSQL statements",
+            |functions| {
+                let input = (0..functions)
+                    .map(|i| {
+                        format!(
+                            "create function f{i}(a int) returns int language plpgsql as $$
 declare
   b int := a + {i};
 begin
@@ -1914,19 +1917,27 @@ begin
   end if;
   return a * 2;
 end $$;\n"
-                )
-            })
-            .collect::<String>();
-        let start = std::time::Instant::now();
-        let d = Document::new(input, 1, &mut Generations::default());
-        let statements = d.statements().count();
-        let elapsed = start.elapsed();
-        assert_eq!(statements, functions * 6);
-        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
-        // The second time, the statements are cached.
-        let start = std::time::Instant::now();
-        assert_eq!(d.statements().count(), statements);
-        assert!(start.elapsed() < elapsed, "{:?}", start.elapsed());
+                        )
+                    })
+                    .collect::<String>();
+                (functions, input)
+            },
+            |(functions, input)| {
+                let input = input.clone();
+                let start = CpuTime::now();
+                let d = Document::new(input, 1, &mut Generations::default());
+                let statements = d.statements().count();
+                let elapsed = start.elapsed();
+                assert_eq!(statements, functions * 6);
+                // The second time, the statements are cached.
+                let start = CpuTime::now();
+                assert_eq!(d.statements().count(), statements);
+                assert!(start.elapsed() < elapsed, "{:?}", start.elapsed());
+                elapsed
+            },
+        )
+        .calibrated_to(std::time::Duration::from_millis(30))
+        .assert();
     }
 
     #[test]
