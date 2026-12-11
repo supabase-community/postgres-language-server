@@ -37,6 +37,20 @@ impl TypeName {
             })
     }
 
+    /// Whether this is the type `pg_catalog.{name}`, written with its schema or as a keyword
+    /// that names it there, like `boolean` and `integer` ([`SystemTypeName`]), not an array of
+    /// it and without a type modifier. Not a name like `bool` without its schema, which Postgres
+    /// looks up in the search path.
+    ///
+    /// [`SystemTypeName`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L19133
+    pub fn is_catalog_type(&self, name: &str) -> bool {
+        !self.pct_type
+            && self.array_bounds.is_empty()
+            && self.typmods.is_empty()
+            && NameParts::of(&self.names)
+                .is_some_and(|parts| parts.as_slice() == ["pg_catalog", name])
+    }
+
     /// The names of the types that libpg_query knows without a catalog, those of `pg_catalog`,
     /// sorted. `build.rs` reads them from [`pg_query_pg_type.c`].
     ///

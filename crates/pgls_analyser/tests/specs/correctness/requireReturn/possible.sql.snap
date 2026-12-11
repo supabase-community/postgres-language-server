@@ -40,18 +40,19 @@ begin
 end
 $$;
 
--- A FOR whose lower bound is above the upper one runs zero times, and with REVERSE one below.
+-- Conditions and bounds that aren't literals may have other values: operators can be
+-- redefined, and bool and int4 are looked up in the search path.
 create function f() returns int language plpgsql as $$
 begin
-  for i in 3..1 loop
-    return i;
+  while true::bool loop
+    return 1;
   end loop;
 end
 $$;
 
 create function f() returns int language plpgsql as $$
 begin
-  for i in reverse 1..3 loop
+  for i in 1..1 + 1 loop
     return i;
   end loop;
 end
