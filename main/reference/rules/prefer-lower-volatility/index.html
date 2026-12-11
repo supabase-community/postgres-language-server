@@ -1411,6 +1411,9 @@ a trigger. It reports a <code>VOLATILE</code> or <code>STABLE</code> function as
 only when its body reads no table, every function and operator it calls is certain and
 <code>IMMUTABLE</code>, it casts only literals, and no value of it has a type that Postgres may
 convert with a function that isn't <code>IMMUTABLE</code>, like <code>timestamptz</code>, <code>date</code> or <code>regclass</code>.</p>
+<p>The volatility is the one the file leaves the function with, like for
+<code>noWriteInStableFunction</code>: a later <code>ALTER FUNCTION</code> changes it, and a later
+<code>CREATE OR REPLACE</code> replaces the function, so only that statement is checked.</p>
 <p>A <code>STABLE</code> function sees the snapshot of the statement that calls it, not the changes
 that statement makes. Check that the callers don't rely on them before you change it.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>

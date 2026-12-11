@@ -13,6 +13,8 @@ Functions are `VOLATILE` unless they declare otherwise, and Postgres calls a `VO
 
 The rule reports a `VOLATILE` function when every query and expression of its body only calls functions and operators that aren't volatile, as the database has them, and only reads tables. It reports nothing when the function runs dynamic SQL, writes, raises a notice, reads `PG_CONTEXT`, calls a procedure, reads a view, or calls a function whose volatility isn't certain, and nothing for procedures and functions that return `void` or a trigger. It reports a `VOLATILE` or `STABLE` function as one that could be `IMMUTABLE` only when its body reads no table, every function and operator it calls is certain and `IMMUTABLE`, it casts only literals, and no value of it has a type that Postgres may convert with a function that isn't `IMMUTABLE`, like `timestamptz`, `date` or `regclass`.
 
+The volatility is the one the file leaves the function with, like for `noWriteInStableFunction`: a later `ALTER FUNCTION` changes it, and a later `CREATE OR REPLACE` replaces the function, so only that statement is checked.
+
 A `STABLE` function sees the snapshot of the statement that calls it, not the changes that statement makes. Check that the callers don't rely on them before you change it.
 
 ## Examples

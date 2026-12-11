@@ -1410,8 +1410,10 @@ before every other schema, for tables, views and types
 This includes <code>SET search_path = ''</code>.</li>
 </ul>
 <p>The rule reads the function as the file leaves it: an <code>ALTER FUNCTION</code> after it, matched
-by name and argument types, sets or resets its <code>search_path</code> too, and a <code>CREATE OR REPLACE</code>
-after it replaces its options, so only that statement is checked.</p>
+by name and argument types, sets or resets its <code>search_path</code> too, also under the name that
+a later <code>RENAME TO</code> or <code>SET SCHEMA</code> gives it, and a <code>CREATE OR REPLACE</code> after it replaces
+its options, so only that statement is checked. Statements after a <code>DROP FUNCTION</code> of it
+are of another function.</p>
 <p>A <code>search_path</code> set <code>FROM CURRENT</code> is the one of the session that creates the function,
 which the rule doesn't know, so only a missing one is reported there. A SQL function with a
 SQL-standard body (<code>BEGIN ATOMIC</code> or <code>RETURN</code>) is skipped: Postgres resolves its names when
