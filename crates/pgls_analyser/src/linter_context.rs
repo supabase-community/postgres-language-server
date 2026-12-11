@@ -7,6 +7,7 @@ use pgls_query::{NodeEnum, QualifiedName};
 use pgls_resolve::{
     DeclaredResult, Finding, FunctionContext, PlpgsqlNames, PlpgsqlScopes, PlpgsqlUsage,
     QueryOutput, Reference, Resolution, ResolveParams, ResultShape, SearchPathLookup,
+    TransitionTable,
 };
 use rustc_hash::FxHashMap;
 
@@ -354,6 +355,7 @@ pub struct PlpgsqlFunctionContext<'a> {
     resolved: OnceCell<Vec<OnceCell<Option<ResolvedExpression>>>>,
     datum_types: OnceCell<Vec<Option<Type>>>,
     result: OnceCell<Option<ResultShape>>,
+    transition_tables: OnceCell<Option<Vec<TransitionTable>>>,
 }
 
 /// A statement of the SQL that a statement of a PL/pgSQL function runs as dynamic SQL whose
@@ -506,6 +508,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             resolved: OnceCell::new(),
             datum_types: OnceCell::new(),
             result: OnceCell::new(),
+            transition_tables: OnceCell::new(),
         })
     }
 
@@ -803,7 +806,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                     catalog: file_context.catalog(),
                     search_path: file_context.session().search_path(),
                     function: Some(trigger_context.as_ref().unwrap_or(function)),
-                    transition_tables: None,
+                    transition_tables: self.transition_tables(file_context),
                     sql: None,
                     collect_references: false,
                     collect_lookups: false,
@@ -1203,6 +1206,29 @@ impl<'a> PlpgsqlFunctionContext<'a> {
         })
     }
 
+    /// The transition tables of the triggers that run this trigger function, to resolve the
+    /// statements of its body with, see [`AnalysedFileContext::transition_tables`]. `None` for a
+    /// function that isn't a trigger function for `INSERT`, `UPDATE` and `DELETE`, and if they
+    /// aren't known.
+    ///
+    /// Cost: [`AnalysedFileContext::transition_tables`], once.
+    pub fn transition_tables(
+        &self,
+        file_context: &AnalysedFileContext,
+    ) -> Option<&[TransitionTable]> {
+        self.transition_tables
+            .get_or_init(|| {
+                if self.function.fn_is_trigger() != PLpgSqlTrigtype::PlpgsqlDmlTrigger {
+                    return None;
+                }
+                let NodeEnum::CreateFunctionStmt(create) = &*self.stmt.root else {
+                    return None;
+                };
+                file_context.transition_tables(QualifiedName::of(&create.funcname)?.name)
+            })
+            .as_deref()
+    }
+
     /// The table that the triggers that run this trigger function are on, if it is one for all
     /// of them and each fires for each row, so that `NEW` and `OLD` are rows of the table, like
     /// plpgsql_check checks a trigger function with the table of its trigger. The triggers are
@@ -1254,20 +1280,6 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                 relation.schema == first.schema && relation.name == first.name
             })
         });
-        let changed_later = file_context.later_stmts().iter().any(|stmt| {
-            let named = |relation: Option<&RangeVar>| {
-                relation.is_some_and(|relation| relation.relname == first.name)
-            };
-            match stmt {
-                NodeEnum::CreateStmt(create) => named(create.relation.as_ref()),
-                NodeEnum::AlterTableStmt(alter) => named(alter.relation.as_ref()),
-                NodeEnum::RenameStmt(rename) => named(rename.relation.as_ref()),
-                NodeEnum::DropStmt(_) => stmt.iter().any(|node| {
-                    matches!(node, pgls_query::NodeRef::String(name) if name.sval == first.name)
-                }),
-                _ => false,
-            }
-        });
-        (one_table && !changed_later).then_some(first)
+        (one_table && !file_context.changes_relation_later(&first.name)).then_some(first)
     }
 }

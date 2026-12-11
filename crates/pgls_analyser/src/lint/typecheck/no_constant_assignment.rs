@@ -118,7 +118,7 @@ impl LinterRule for NoConstantAssignment {
                 catalog: ctx.catalog(),
                 search_path: ctx.session().search_path(),
                 function: Some(scope),
-                transition_tables: None,
+                transition_tables: plpgsql.transition_tables(ctx.file_context()),
                 sql: Some(&expr.query),
                 collect_references: true,
                 collect_lookups: false,
