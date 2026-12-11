@@ -219,6 +219,25 @@ begin
 end $$"
 );
 hover_test!(
+    plpgsql_labelled_record_of_a_field,
+    "create function f() returns void language plpgsql as $$
+<<top>>
+declare
+  r record;
+begin
+  for r in select 1 as id loop
+    perform top.r{}.id;
+  end loop;
+end $$"
+);
+hover_test!(
+    plpgsql_parameter_of_a_field,
+    "create function f(p pg_class) returns name language plpgsql as $$
+begin
+  return p{}.relname;
+end $$"
+);
+hover_test!(
     plpgsql_alias_of_a_variable,
     "create function f() returns int language plpgsql as $$
 declare

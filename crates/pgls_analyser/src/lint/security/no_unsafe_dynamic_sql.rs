@@ -160,7 +160,7 @@ impl LinterRule for NoUnsafeDynamicSql {
                 catalog: ctx.catalog(),
                 search_path: ctx.session().search_path(),
                 function: Some(context),
-                transition_tables: None,
+                transition_tables: plpgsql.transition_tables(ctx.file_context()),
                 sql: Some(&sql),
                 collect_references: true,
                 collect_lookups: false,

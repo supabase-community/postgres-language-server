@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use pgls_catalog::typing::{Type, TypeId, normalize_type_name};
+use pgls_catalog::typing::{Type, TypeId, lookup_rowtype_domain, normalize_type_name};
 use pgls_catalog::{Behavior, Catalog, TypeInfo, TypeKind};
 use pgls_query::protobuf::{
     CreateFunctionStmt, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlPromiseType, PLpgSqlResolveOption,
@@ -95,10 +95,11 @@ pub struct PlpgsqlVariable {
     /// body wasn't located.
     pub declaration: Option<TextRange>,
     /// The schema and name of the type that [`Self::declared_type`] names, which may be a
-    /// composite type: the type, like `users`, or the relation of `%ROWTYPE`, like `users` of
-    /// `users%rowtype`. Parsed once, where the variable is declared. `None` for the types
-    /// that are no composite type, like those of [`Self::type_name`] or `record`, and arrays
-    /// and `%TYPE`. See [`Self::row_type`].
+    /// composite type: the type, like `users`, the relation of `%ROWTYPE`, like `users` of
+    /// `users%rowtype`, or that of the variable or parameter `x` of `x%TYPE`, see
+    /// [`PlpgsqlNames::scope_type_copies`]. Parsed once, where the variable is declared. `None`
+    /// for the types that are no composite type, like those of [`Self::type_name`] or `record`,
+    /// and arrays. See [`Self::row_type`].
     row_type_name: Option<(Option<String>, String)>,
 }
 
@@ -168,19 +169,21 @@ impl PlpgsqlVariable {
     }
 
     /// The composite type of the variable, if the declaration names one that the catalog
-    /// knows: a composite type, like `v users`, or the row type of a relation, like
-    /// `v users%rowtype` ([`plpgsql_parse_wordrowtype`]). PL/pgSQL compiles both as a record of
-    /// that type. `None` for `record`, `NEW` and `OLD`, and any other type.
+    /// knows: a composite type, like `v users`, the row type of a relation, like
+    /// `v users%rowtype` ([`plpgsql_parse_wordrowtype`]), or a domain over a composite type,
+    /// whose fields are those of the composite type ([`build_datatype`]). PL/pgSQL compiles
+    /// these as a record of that type. `None` for `record`, `NEW` and `OLD`, and any other type.
     ///
-    /// Cost: a type lookup of [`Self::row_type_name`].
+    /// Cost: a type lookup of [`Self::row_type_name`], and one per domain.
     ///
     /// [`plpgsql_parse_wordrowtype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1667
+    /// [`build_datatype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1974
     pub(crate) fn row_type(&self, catalog: &Catalog, search_path: &[String]) -> Option<TypeInfo> {
         let (schema, name) = self.row_type_name.as_ref()?;
-        catalog
+        let info = catalog
             .type_(schema.as_deref(), name, search_path)
-            .found()
-            .filter(|info| info.kind == Some(TypeKind::Composite))
+            .found()?;
+        lookup_rowtype_domain(catalog, info).filter(|info| info.kind == Some(TypeKind::Composite))
     }
 
     /// The schema and name of the type that the declared type names, see
@@ -231,9 +234,9 @@ pub struct PlpgsqlNames {
 #[derive(Debug, PartialEq, Eq)]
 pub struct PlpgsqlAlias {
     pub name: String,
-    /// The target as written: its last name, like `x` of `outer.x`, or a parameter `$n`, with
-    /// the label before it. `None` if the declaration has no target.
-    target: Option<(Option<String>, String)>,
+    /// The names of the target as written, like `outer` and `x` of `outer.x`, up to three, or a
+    /// parameter `$n`. `None` if the declaration has no target, or more names.
+    target: Option<Vec<String>>,
     /// Where the name is declared in the statement that creates the function. `None` if the
     /// alias wasn't located.
     pub declaration: Option<TextRange>,
@@ -413,15 +416,97 @@ impl PlpgsqlNames {
             .then_some(PlpgsqlName::Alias)
     }
 
+    /// What the qualified name `names`, of two or three names, means in the block at `block`,
+    /// where the variables whose `dno` is below `declared_before` are declared, with how many of
+    /// the names it takes. Port of [`plpgsql_ns_lookup`]: in each block from the innermost out,
+    /// the first name as a variable, alias or, in the function's own block, parameter, unless it
+    /// is a scalar variable of a type that libpg_query knows, taking one name. Then, if the block's label is the first name, the
+    /// second name in the block, unless it is a scalar variable and there is a third name,
+    /// taking two. `params` are the function's parameters, whose types aren't known here, so a
+    /// parameter matches like a record. [`PlpgsqlName::Alias`] if an alias whose target or block
+    /// isn't known may be the name, like [`Self::lookup_at`].
+    ///
+    /// Cost: O(depth of the blocks × (variables of a block + aliases + parameters)).
+    ///
+    /// [`plpgsql_ns_lookup`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_funcs.c#L130
+    fn lookup_qualified_at(
+        &self,
+        block: usize,
+        declared_before: usize,
+        names: &[&str],
+        params: &[FunctionParam],
+    ) -> Option<(PlpgsqlName, usize)> {
+        let [first, second, ..] = names else {
+            return None;
+        };
+        let aliases = self.aliases.as_deref().unwrap_or_default();
+        // The item named `name` in the block at `index`, if it may be qualified with a name
+        // after it, when `qualified`.
+        let item = |index: usize, names: &Block, name: &str, qualified: bool| {
+            let is_row = |found: PlpgsqlName| match found {
+                // A variable whose type libpg_query doesn't know may be a record.
+                PlpgsqlName::Variable(variable) => {
+                    !qualified
+                        || self
+                            .variables
+                            .get(variable)
+                            .is_some_and(|variable| variable.record || variable.type_name.is_none())
+                }
+                PlpgsqlName::Param(_) | PlpgsqlName::Alias => true,
+            };
+            if let Some(variable) = self.variable_in(names, name, declared_before) {
+                return Some(PlpgsqlName::Variable(variable)).filter(|&found| is_row(found));
+            }
+            let alias = aliases.iter().find_map(|alias| {
+                let scope = alias.scope.as_ref()?;
+                (alias.name == name
+                    && scope.block == index
+                    && scope.declared_before(declared_before))
+                .then_some(scope.target.unwrap_or(PlpgsqlName::Alias))
+            });
+            if let Some(found) = alias {
+                return Some(found).filter(|&found| is_row(found));
+            }
+            // The function's own block, whose label is its name, has its parameters.
+            names
+                .parent
+                .is_none()
+                .then(|| {
+                    params
+                        .iter()
+                        .position(|param| param.name.as_deref() == Some(name))
+                })
+                .flatten()
+                .map(PlpgsqlName::Param)
+        };
+        for (index, names_of_block) in self.enclosing(block) {
+            if let Some(found) = item(index, names_of_block, first, true) {
+                return Some((found, 1));
+            }
+            if names_of_block.label.as_deref() == Some(*first)
+                && let Some(found) = item(index, names_of_block, second, names.len() > 2)
+            {
+                return Some((found, 2));
+            }
+        }
+        self.aliases
+            .as_ref()
+            .is_none_or(|aliases| {
+                aliases.iter().any(|alias| {
+                    alias.scope.is_none() && (alias.name == *first || alias.name == *second)
+                })
+            })
+            .then_some((PlpgsqlName::Alias, 1))
+    }
+
     /// Puts the alias at each index in its block, `declared` at the index (see
     /// [`PlpgsqlNamesBuilder::alias_scopes`]), with what it names, in source order, and where
-    /// `body` declares it. `params` are the function's parameters and `label` its name.
+    /// `body` declares it. `params` are the function's parameters.
     fn scope_aliases(
         &mut self,
         declared: Vec<Option<(usize, Option<usize>)>>,
         body: &PlpgsqlBody,
         params: &[FunctionParam],
-        label: &str,
     ) {
         let declarations = body
             .split()
@@ -433,7 +518,7 @@ impl PlpgsqlNames {
             let scope = declared.map(|(block, after)| AliasScope {
                 block,
                 after,
-                target: self.alias_target(index, block, after, params, label),
+                target: self.alias_target(index, block, after, params),
             });
             if let Some(alias) = self
                 .aliases
@@ -448,9 +533,10 @@ impl PlpgsqlNames {
 
     /// What the target of the alias at `index`, declared in the block `block` after the
     /// variable `after` of its section, names where it is declared ([`decl_aliasitem`]): a
-    /// variable or alias in scope there, a parameter by its name or as `$n`, or, qualified with
-    /// the label of a block around it, a variable of that block, or with the function's name
-    /// `label`, a parameter. `None` if it isn't certain.
+    /// variable or alias in scope there, a parameter by its name or as `$n`, or for a qualified
+    /// target what [`Self::lookup_qualified_at`] finds, like a variable of a block by its label,
+    /// a parameter by the function's name, or the record of `label.record.field`, whatever
+    /// names it takes. `None` if it isn't certain.
     ///
     /// [`decl_aliasitem`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L655
     fn alias_target(
@@ -459,13 +545,13 @@ impl PlpgsqlNames {
         block: usize,
         after: Option<usize>,
         params: &[FunctionParam],
-        label: &str,
     ) -> Option<PlpgsqlName> {
-        let (qualifier, name) = self.aliases.as_ref()?.get(index)?.target.as_ref()?;
-        if let Some(number) = name.strip_prefix('$') {
+        let target = self.aliases.as_ref()?.get(index)?.target.as_deref()?;
+        if let [name] = target
+            && let Some(number) = name.strip_prefix('$')
+        {
             let param = number.parse::<usize>().ok()?.checked_sub(1)?;
-            return (qualifier.is_none() && param < params.len())
-                .then_some(PlpgsqlName::Param(param));
+            return (param < params.len()).then_some(PlpgsqlName::Param(param));
         }
         // The variables of the blocks around come before those of the alias's section.
         let declared_before = match after {
@@ -479,41 +565,50 @@ impl PlpgsqlNames {
                 .min()
                 .unwrap_or(usize::MAX),
         };
-        let param = || {
-            params
-                .iter()
-                .position(|param| param.name.as_deref() == Some(name.as_str()))
-                .map(PlpgsqlName::Param)
+        let names: Vec<&str> = target.iter().map(String::as_str).collect();
+        let found = match names.as_slice() {
+            [name] => self.lookup_at(block, declared_before, name).or_else(|| {
+                params
+                    .iter()
+                    .position(|param| param.name.as_deref() == Some(*name))
+                    .map(PlpgsqlName::Param)
+            }),
+            names => self
+                .lookup_qualified_at(block, declared_before, names, params)
+                .map(|(found, _)| found),
         };
-        match qualifier {
-            None => self.lookup_at(block, declared_before, name).or_else(param),
-            Some(qualifier) => {
-                let (_, labelled) = self
-                    .enclosing(block)
-                    .find(|(_, block)| block.label.as_deref() == Some(qualifier.as_str()))?;
-                self.variable_in(labelled, name, declared_before)
-                    .map(PlpgsqlName::Variable)
-                    .or_else(|| (qualifier == label).then(param).flatten())
-            }
-        }
+        found.filter(|&found| found != PlpgsqlName::Alias)
     }
 
     /// The `ALIAS FOR` declarations of the body, in source order. Each comes with the variable
-    /// of the same name of an enclosing block that it shadows, the innermost one, if its block
-    /// is known and there is one, like [`Self::declared_variables`].
+    /// or alias of the same name of an enclosing block that it shadows, the innermost one, if its
+    /// block is known and there is one, like [`Self::declared_variables`].
     ///
-    /// Cost: O(aliases × variables of the blocks around them).
-    pub fn declared_aliases(&self) -> Vec<(&PlpgsqlAlias, Option<&PlpgsqlVariable>)> {
-        self.aliases
+    /// Cost: O(aliases × (variables of the blocks around them + aliases)).
+    pub fn declared_aliases(&self) -> Vec<(&PlpgsqlAlias, Option<PlpgsqlShadowed<'_>>)> {
+        let aliases = self.aliases.as_deref().unwrap_or_default();
+        aliases
             .iter()
-            .flatten()
             .map(|alias| {
                 let shadowed = alias.scope.as_ref().and_then(|scope| {
-                    let index = self
-                        .enclosing(scope.block)
+                    self.enclosing(scope.block)
                         .skip(1)
-                        .find_map(|(_, block)| self.variable_in(block, &alias.name, usize::MAX))?;
-                    self.variables.get(index)
+                        .find_map(|(index, block)| {
+                            if let Some(variable) = self.variable_in(block, &alias.name, usize::MAX)
+                            {
+                                return self.variables.get(variable).map(PlpgsqlShadowed::Variable);
+                            }
+                            aliases
+                                .iter()
+                                .find(|outer| {
+                                    outer.name == alias.name
+                                        && outer
+                                            .scope
+                                            .as_ref()
+                                            .is_some_and(|outer| outer.block == index)
+                                })
+                                .map(PlpgsqlShadowed::Alias)
+                        })
                 });
                 (alias, shadowed)
             })
@@ -521,7 +616,73 @@ impl PlpgsqlNames {
     }
 }
 
+/// What a declaration of a PL/pgSQL function shadows, see [`PlpgsqlNames::declared_aliases`].
+#[derive(Debug, Clone, Copy)]
+pub enum PlpgsqlShadowed<'a> {
+    Variable(&'a PlpgsqlVariable),
+    Alias(&'a PlpgsqlAlias),
+}
+
 impl PlpgsqlNames {
+    /// Gives each variable declared `x%TYPE` the row type of `x`, the variable or parameter that
+    /// the name means where it is declared ([`plpgsql_parse_wordtype`]), so that a copy of a row
+    /// variable has its fields. Runs after [`Self::scope_aliases`], since `x` may be an alias.
+    /// `params` are the function's parameters. Qualified names, like `label.x%TYPE`, may be a
+    /// column of a table and keep no row type.
+    ///
+    /// Cost: O(variables × variables of the blocks around them × aliases), once per function.
+    ///
+    /// [`plpgsql_parse_wordtype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1514
+    fn scope_type_copies(&mut self, params: &[FunctionParam]) {
+        let mut block_of = vec![None; self.variables.len()];
+        for (index, block) in self.blocks.iter().enumerate() {
+            for &variable in &block.variables {
+                if let Some(slot) = block_of.get_mut(variable) {
+                    *slot = Some(index);
+                }
+            }
+        }
+        // Variables are in the order of their declaration, so `x` has its row type already.
+        for (index, block) in block_of.into_iter().enumerate() {
+            let Some(variable) = self.variables.get(index) else {
+                continue;
+            };
+            let Some(word) = variable
+                .declared_type
+                .as_deref()
+                .and_then(|declared| declared.rsplit_once('%'))
+                .filter(|(_, suffix)| suffix.trim().eq_ignore_ascii_case("type"))
+                .map(|(word, _)| word.trim())
+                .filter(|word| !word.is_empty() && !word.contains('.'))
+            else {
+                continue;
+            };
+            let word = Identifier::new(word).name();
+            let looked_up = block.and_then(|block| self.lookup_at(block, variable.dno, &word));
+            let param = |index: usize| {
+                params
+                    .get(index)
+                    .filter(|param| !param.is_array)
+                    .map(|param| (param.type_schema.clone(), param.type_name.clone()))
+            };
+            let row_type_name = match looked_up {
+                Some(PlpgsqlName::Variable(of)) => self
+                    .variables
+                    .get(of)
+                    .and_then(|of| of.row_type_name.clone()),
+                Some(PlpgsqlName::Param(of)) => param(of),
+                Some(PlpgsqlName::Alias) => None,
+                None => params
+                    .iter()
+                    .position(|param| param.name.as_deref() == Some(word.as_str()))
+                    .and_then(param),
+            };
+            if let Some(variable) = self.variables.get_mut(index) {
+                variable.row_type_name = row_type_name;
+            }
+        }
+    }
+
     /// The names of the variables where they are declared, as references to the variables, in
     /// the statement that creates the function, see [`PlpgsqlVariable::declaration`].
     pub fn declarations(&self) -> impl Iterator<Item = Reference> + '_ {
@@ -659,11 +820,6 @@ impl PlpgsqlScope {
         self.names.enclosing(self.block).map(|(_, block)| block)
     }
 
-    /// The variable named `name` in `block`, if declared before the expression.
-    fn variable_in(&self, block: &Block, name: &str) -> Option<usize> {
-        self.names.variable_in(block, name, self.declared_before)
-    }
-
     /// What `name` means as an unqualified name, see [`PlpgsqlNames::lookup_at`]. Parameters
     /// are in the function's outermost block, so a variable shadows them; the caller looks them
     /// up when this returns `None`.
@@ -681,13 +837,16 @@ impl PlpgsqlScope {
         }
     }
 
-    /// The variable `name` of the block labelled `label`, as in `label.name`. `None` if no
-    /// enclosing block has the label, or it has no such variable.
-    pub(crate) fn labelled_variable(&self, label: &str, name: &str) -> Option<usize> {
-        let block = self
-            .blocks()
-            .find(|block| block.label.as_deref() == Some(label))?;
-        self.variable_in(block, name)
+    /// What the qualified name `names` means at the expression, with how many of the names it
+    /// takes, see [`PlpgsqlNames::lookup_qualified_at`]: one for a record, or a parameter, whose
+    /// field is the next name, two for `label.name`. `params` are the function's parameters.
+    pub(crate) fn lookup_qualified(
+        &self,
+        names: &[&str],
+        params: &[FunctionParam],
+    ) -> Option<(PlpgsqlName, usize)> {
+        self.names
+            .lookup_qualified_at(self.block, self.declared_before, names, params)
     }
 
     /// Whether an enclosing block or loop has the label `label`.
@@ -1174,7 +1333,8 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
                 }
             },
         };
-        names.scope_aliases(declared, body, params, label);
+        names.scope_aliases(declared, body, params);
+        names.scope_type_copies(params);
         (names, scopes)
     }
 
@@ -1549,11 +1709,7 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
                             }
                         })
                         .collect();
-                    match names.as_slice() {
-                        [name] => Some((None, name.clone())),
-                        [label, name] => Some((Some(label.clone()), name.clone())),
-                        _ => None,
-                    }
+                    (1..=3).contains(&names.len()).then_some(names)
                 });
                 PlpgsqlAlias {
                     name,

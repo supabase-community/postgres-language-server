@@ -7,6 +7,7 @@ use pgls_query::{NodeEnum, QualifiedName};
 use pgls_resolve::{
     DeclaredResult, Finding, FunctionContext, PlpgsqlNames, PlpgsqlScopes, PlpgsqlUsage,
     QueryOutput, Reference, Resolution, ResolveParams, ResultShape, SearchPathLookup,
+    TransitionTable,
 };
 use rustc_hash::FxHashMap;
 
@@ -354,6 +355,7 @@ pub struct PlpgsqlFunctionContext<'a> {
     resolved: OnceCell<Vec<OnceCell<Option<ResolvedExpression>>>>,
     datum_types: OnceCell<Vec<Option<Type>>>,
     result: OnceCell<Option<ResultShape>>,
+    transition_tables: OnceCell<Option<Vec<TransitionTable>>>,
 }
 
 /// A statement of the SQL that a statement of a PL/pgSQL function runs as dynamic SQL whose
@@ -509,6 +511,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             resolved: OnceCell::new(),
             datum_types: OnceCell::new(),
             result: OnceCell::new(),
+            transition_tables: OnceCell::new(),
         })
     }
 
@@ -816,7 +819,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                     catalog: file_context.catalog(),
                     search_path: file_context.session().search_path(),
                     function: Some(trigger_context.as_ref().unwrap_or(function)),
-                    transition_tables: None,
+                    transition_tables: self.transition_tables(file_context),
                     sql: None,
                     collect_references: false,
                     collect_lookups: false,
@@ -1184,9 +1187,10 @@ impl<'a> PlpgsqlFunctionContext<'a> {
 
     /// The type of each datum of the function by `dno`, where it is certain, see
     /// [`FunctionContext::plpgsql_datum_types`]. `NEW` and `OLD` of a trigger function have the
-    /// row type of the table of its triggers, see [`Self::trigger_relation`].
+    /// row type of the table of its triggers, see [`AnalysedFileContext::trigger_row`].
     ///
-    /// Cost: a type lookup per parameter and variable, and [`Self::trigger_relation`], once.
+    /// Cost: a type lookup per parameter and variable, and [`AnalysedFileContext::trigger_row`],
+    /// once.
     pub fn datum_types(&self, file_context: &AnalysedFileContext) -> &[Option<Type>] {
         self.datum_types.get_or_init(|| {
             let catalog = file_context.catalog();
@@ -1199,12 +1203,9 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                 catalog,
                 search_path,
             );
-            let row_type = self.trigger_relation(file_context).and_then(|relation| {
-                let info = catalog
-                    .type_(Some(&relation.schema), &relation.name, search_path)
-                    .found()?;
-                (info.kind == Some(pgls_catalog::TypeKind::Composite)).then_some(info.id?)
-            });
+            let row_type = self
+                .dml_trigger_name()
+                .and_then(|name| file_context.trigger_row(name));
             if let Some(row_type) = row_type {
                 for dno in [self.function.new_varno, self.function.old_varno] {
                     if let Some(ty) = usize::try_from(dno).ok().and_then(|dno| types.get_mut(dno)) {
@@ -1216,71 +1217,39 @@ impl<'a> PlpgsqlFunctionContext<'a> {
         })
     }
 
-    /// The table that the triggers that run this trigger function are on, if it is one for all
-    /// of them and each fires for each row, so that `NEW` and `OLD` are rows of the table, like
-    /// plpgsql_check checks a trigger function with the table of its trigger. The triggers are
-    /// the `CREATE TRIGGER` statements of the file that run a function of this name, before or
-    /// after the function, and those of the database. The table is as the function sees it when
-    /// it is created. `None` for a function that isn't a trigger function for `INSERT`, `UPDATE`
-    /// and `DELETE`, if no trigger runs it, if one fires for each statement or is on another
-    /// table, or if a later statement of the file creates, alters or drops a table of the name,
-    /// which may change the row the function gets when the trigger fires.
+    /// The transition tables of the triggers that run this trigger function, to resolve the
+    /// statements of its body with, see [`AnalysedFileContext::transition_tables`]. `None` for a
+    /// function that isn't a trigger function for `INSERT`, `UPDATE` and `DELETE`, and if they
+    /// aren't known.
     ///
-    /// Cost: [`AnalysedFileContext::triggers_of`] and a pass over the triggers of the database.
+    /// Cost: [`AnalysedFileContext::transition_tables`], once.
+    pub fn transition_tables(
+        &self,
+        file_context: &AnalysedFileContext,
+    ) -> Option<&[TransitionTable]> {
+        self.transition_tables
+            .get_or_init(|| file_context.transition_tables(self.dml_trigger_name()?))
+            .as_deref()
+    }
+
+    /// The table that the triggers that run this trigger function are on, if it is one for all
+    /// of them and each fires for each row, see [`AnalysedFileContext::trigger_relation`].
+    /// `None` for a function that isn't a trigger function for `INSERT`, `UPDATE` and `DELETE`.
+    ///
+    /// Cost: [`AnalysedFileContext::trigger_relation`].
     pub fn trigger_relation(&self, file_context: &AnalysedFileContext) -> Option<RelationInfo> {
+        file_context.trigger_relation(self.dml_trigger_name()?)
+    }
+
+    /// The name of this function if it is a trigger function for `INSERT`, `UPDATE` and
+    /// `DELETE`.
+    fn dml_trigger_name(&self) -> Option<&str> {
         if self.function.fn_is_trigger() != PLpgSqlTrigtype::PlpgsqlDmlTrigger {
             return None;
         }
         let NodeEnum::CreateFunctionStmt(create) = &*self.stmt.root else {
             return None;
         };
-        let function = QualifiedName::of(&create.funcname)?;
-        let search_path = file_context.session().search_path();
-        let catalog = file_context.catalog();
-        // The tables, by schema and name, and whether every trigger fires for each row.
-        let mut tables: Vec<(Option<String>, String)> = Vec::new();
-        let mut every_row = true;
-        for trigger in file_context.triggers_of(function.name) {
-            let relation = trigger.relation.as_ref()?;
-            let name = QualifiedName::of_range_var(relation);
-            every_row &= trigger.row;
-            tables.push((name.schema.map(str::to_owned), name.name.to_owned()));
-        }
-        for trigger in catalog.snapshot_triggers_of(function.name) {
-            every_row &= trigger.affected == pgls_catalog::TriggerAffected::Row;
-            tables.push((
-                Some(trigger.table_schema.clone()),
-                trigger.table_name.clone(),
-            ));
-        }
-        if !every_row {
-            return None;
-        }
-        let mut relations = tables.iter().map(|(schema, name)| {
-            catalog
-                .relation(schema.as_deref(), name, search_path)
-                .found()
-        });
-        let first = relations.next()??;
-        let one_table = relations.all(|relation| {
-            relation.is_some_and(|relation| {
-                relation.schema == first.schema && relation.name == first.name
-            })
-        });
-        let changed_later = file_context.later_stmts().iter().any(|stmt| {
-            let named = |relation: Option<&RangeVar>| {
-                relation.is_some_and(|relation| relation.relname == first.name)
-            };
-            match stmt {
-                NodeEnum::CreateStmt(create) => named(create.relation.as_ref()),
-                NodeEnum::AlterTableStmt(alter) => named(alter.relation.as_ref()),
-                NodeEnum::RenameStmt(rename) => named(rename.relation.as_ref()),
-                NodeEnum::DropStmt(_) => stmt.iter().any(|node| {
-                    matches!(node, pgls_query::NodeRef::String(name) if name.sval == first.name)
-                }),
-                _ => false,
-            }
-        });
-        (one_table && !changed_later).then_some(first)
+        Some(QualifiedName::of(&create.funcname)?.name)
     }
 }

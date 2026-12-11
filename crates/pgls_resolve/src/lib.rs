@@ -23,8 +23,8 @@ mod output;
 pub use output::{QueryOutput, Star, TargetOutput};
 mod plpgsql;
 pub use plpgsql::{
-    DynamicParam, PlpgsqlAlias, PlpgsqlNames, PlpgsqlScope, PlpgsqlScopes, PlpgsqlVariable,
-    PlpgsqlVariableKind, VariableConflict,
+    DynamicParam, PlpgsqlAlias, PlpgsqlNames, PlpgsqlScope, PlpgsqlScopes, PlpgsqlShadowed,
+    PlpgsqlVariable, PlpgsqlVariableKind, VariableConflict,
 };
 #[cfg(test)]
 mod plpgsql_tests;
@@ -46,7 +46,7 @@ mod utils;
 mod volatility;
 pub use volatility::contains_volatile_functions;
 
-use pgls_catalog::typing::{Type, TypedColumn, resolve_unknown_outputs};
+use pgls_catalog::typing::{Type, TypedColumn, lookup_rowtype_domain, resolve_unknown_outputs};
 use pgls_catalog::{Catalog, Lookup, TypeInfo, TypeKind};
 use pgls_query::{NodeEnum, protobuf};
 use pgls_text_size::TextRange;
@@ -102,17 +102,18 @@ impl FunctionParam {
         info.id.take().map(Type::Named)
     }
 
-    /// The parameter's type if it isn't an array, whose fields are its attributes if it is a
-    /// composite type.
+    /// The parameter's type if it isn't an array, or the base type of a domain, see
+    /// [`lookup_rowtype_domain`], whose fields are its attributes if it is a composite type.
     ///
-    /// Cost: a type lookup.
+    /// Cost: a type lookup, and one per domain.
     pub(crate) fn row_type(&self, catalog: &Catalog, search_path: &[String]) -> Option<TypeInfo> {
         if self.is_array {
             return None;
         }
-        catalog
+        let info = catalog
             .type_(self.type_schema.as_deref(), &self.type_name, search_path)
-            .found()
+            .found()?;
+        lookup_rowtype_domain(catalog, info)
     }
 }
 
@@ -129,6 +130,16 @@ pub struct FunctionContext {
     pub volatility: Option<pgls_catalog::Behavior>,
 }
 
+/// A transition table of the triggers that run a PL/pgSQL trigger function, like `new_table` in
+/// `REFERENCING NEW TABLE AS new_table`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransitionTable {
+    pub name: String,
+    /// The table of the triggers that name it, by schema and name, whose columns it has. `None`
+    /// if they are on different tables, or the table isn't certain.
+    pub table: Option<(String, String)>,
+}
+
 pub struct ResolveParams<'a> {
     pub stmt: &'a NodeEnum,
     pub catalog: &'a Catalog,
@@ -136,10 +147,9 @@ pub struct ResolveParams<'a> {
     pub search_path: &'a [String],
     /// Set when the statement is in the body of a SQL or PL/pgSQL function.
     pub function: Option<&'a FunctionContext>,
-    /// The names of the transition tables of the triggers that run the PL/pgSQL trigger function
-    /// of `function`, like `new_table` in `REFERENCING NEW TABLE AS new_table`. `None` if they
-    /// aren't known, so that any name may be one.
-    pub transition_tables: Option<&'a [String]>,
+    /// The transition tables of the triggers that run the PL/pgSQL trigger function of
+    /// `function`. `None` if they aren't known, so that any name may be one.
+    pub transition_tables: Option<&'a [TransitionTable]>,
     /// The statement text, used to compute the spans of findings and references.
     pub sql: Option<&'a str>,
     /// Whether to collect the [`Resolution::references`].
