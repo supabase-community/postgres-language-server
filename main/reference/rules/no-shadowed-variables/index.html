@@ -1400,7 +1400,8 @@ read qualified with the label of its block, like <code>outer.total</code>. Readi
 plain name there is easily meant for the outer one. The variables are those declared in a
 block, the variable of an integer or cursor <code>FOR</code> loop, the arguments of a cursor and the
 names that <code>ALIAS FOR</code> declares; the shadowed ones also include those PL/pgSQL declares
-itself, like <code>FOUND</code> and the <code>SQLERRM</code> of an exception handler. Postgres warns about the same declarations with
+itself, like <code>FOUND</code> and the <code>SQLERRM</code> of an exception handler, and for an alias, the
+aliases of enclosing blocks. Postgres warns about the same declarations with
 <code>plpgsql.extra_warnings = 'shadowed_variables'</code> (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L713"><code>decl_varname</code></a>). Parameters are
 reported by <code>noShadowedParameters</code>.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
