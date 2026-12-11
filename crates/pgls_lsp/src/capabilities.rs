@@ -5,10 +5,10 @@ use pgls_workspace::features::code_actions::CommandActionCategory;
 use strum::IntoEnumIterator;
 use tower_lsp_server::ls_types::{
     ClientCapabilities, CompletionOptions, ExecuteCommandOptions, HoverProviderCapability,
-    InlayHintServerCapabilities, OneOf, PositionEncodingKind, SemanticTokensFullOptions,
-    SemanticTokensOptions, SemanticTokensServerCapabilities, ServerCapabilities,
-    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
-    WorkDoneProgressOptions,
+    InlayHintServerCapabilities, OneOf, PositionEncodingKind, SaveOptions,
+    SemanticTokensFullOptions, SemanticTokensOptions, SemanticTokensServerCapabilities,
+    ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
+    TextDocumentSyncSaveOptions, WorkDoneProgressOptions,
 };
 
 /// The capabilities to send from server as part of [`InitializeResult`]
@@ -29,8 +29,11 @@ pub(crate) fn server_capabilities(capabilities: &ClientCapabilities) -> ServerCa
                 change: Some(TextDocumentSyncKind::INCREMENTAL),
                 will_save: None,
                 will_save_wait_until: None,
-                // The diagnostics are of the text that the changes send.
-                save: None,
+                // The diagnostics are of the text that the changes send. A save probes the
+                // database of a document checked without it, see `Event::DidSave`.
+                save: Some(TextDocumentSyncSaveOptions::SaveOptions(SaveOptions {
+                    include_text: Some(false),
+                })),
             },
         )),
         completion_provider: Some(CompletionOptions {

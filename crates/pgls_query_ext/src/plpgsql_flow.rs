@@ -5,9 +5,10 @@
 //! The analysis only claims that control can't get somewhere when no path leads there, whatever
 //! the values of the conditions: an `IF` continues if any of its branches does, a `WHILE` or `FOR`
 //! loop always may (it may run zero times), and a `LOOP` only through an `EXIT` that targets it.
-//! Only conditions that are constants count: a `WHILE true` is a `LOOP`, and an integer `FOR`
-//! with constant bounds that runs its body at least once continues only if its body does, or
-//! through an `EXIT` or a `CONTINUE` that targets it.
+//! Only conditions that are constants count ([`PLpgSqlExpr::constant`]): a `WHILE true` is a
+//! `LOOP`, an integer `FOR` with constant bounds that runs its body at least once continues only
+//! if its body does, or through an `EXIT` or a `CONTINUE` that targets it, and control never
+//! reaches the body of a `WHILE false` or of an integer `FOR` whose constant bounds skip it.
 //! An exception handler may run after any statement of its block, since nearly every statement
 //! can raise, so a block continues if its body or any of its handlers does. Unlike plpgsql_check,
 //! it doesn't match the conditions of the handlers with the errors that the block raises: other
@@ -18,6 +19,7 @@
 //! end in one of these.
 //!
 //! [`exec_stmts`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L1996
+//! [`PLpgSqlExpr::constant`]: pgls_query::protobuf::PLpgSqlExpr::constant
 
 use pgls_query::protobuf::{PLpgSqlFunction, PLpgSqlStmt, PLpgSqlStmtBlock, p_lpg_sql_stmt::Node};
 
@@ -49,7 +51,10 @@ pub struct StatementFlow {
     /// a `RETURN`, a `RAISE EXCEPTION`, or an `EXIT` or `CONTINUE` without `WHEN`.
     pub continues: bool,
     /// The statement before it in the same list of statements, like the body of a loop, as an
-    /// index into [`PlpgsqlFlow::statements`]. `None` for the first statement of a list.
+    /// index into [`PlpgsqlFlow::statements`]. `None` for the first statement of a list. Control
+    /// reaches the first statement of a list whenever it reaches the statement that has the list,
+    /// unless that is a loop that never runs its body, the statement just before it in
+    /// [`PlpgsqlFlow::statements`].
     pub previous: Option<usize>,
     /// Whether the statement is in the statements of an exception handler, at any depth: where
     /// the error being handled is known to `RAISE` without parameters and to
@@ -161,6 +166,11 @@ impl<'f> Frame<'f> {
             continues: true,
             ..frame(label, true, true, vec![body])
         };
+        // These loops never run their body.
+        let skipping_frame = |label, body: &'f [PLpgSqlStmt]| Self {
+            live: false,
+            ..loop_frame(label, body)
+        };
         Some(match stmt.node.as_ref()? {
             Node::StmtBlock(block) => Self::block(Some(index), block, reachable),
             // Without `ELSE`, control continues when no condition holds: an empty `ELSE`.
@@ -188,14 +198,16 @@ impl<'f> Frame<'f> {
                     .collect(),
             ),
             Node::StmtLoop(stmt) => frame(&stmt.label, true, false, vec![stmt.body.as_slice()]),
-            Node::StmtWhile(stmt) if stmt.is_endless() => {
-                frame(&stmt.label, true, false, vec![stmt.body.as_slice()])
-            }
-            Node::StmtWhile(stmt) => loop_frame(&stmt.label, &stmt.body),
-            Node::StmtFori(stmt) if stmt.runs_body() => {
-                frame(&stmt.label, true, true, vec![stmt.body.as_slice()])
-            }
-            Node::StmtFori(stmt) => loop_frame(&stmt.label, &stmt.body),
+            Node::StmtWhile(stmt) => match stmt.constant_condition() {
+                Some(true) => frame(&stmt.label, true, false, vec![stmt.body.as_slice()]),
+                Some(false) => skipping_frame(&stmt.label, &stmt.body),
+                None => loop_frame(&stmt.label, &stmt.body),
+            },
+            Node::StmtFori(stmt) => match stmt.runs_body() {
+                Some(true) => frame(&stmt.label, true, true, vec![stmt.body.as_slice()]),
+                Some(false) => skipping_frame(&stmt.label, &stmt.body),
+                None => loop_frame(&stmt.label, &stmt.body),
+            },
             Node::StmtFors(stmt) => loop_frame(&stmt.label, &stmt.body),
             Node::StmtForc(stmt) => loop_frame(&stmt.label, &stmt.body),
             Node::StmtForeachA(stmt) => loop_frame(&stmt.label, &stmt.body),
@@ -343,15 +355,18 @@ mod tests {
 
     impl PlpgsqlFlow {
         /// The first statement of each piece of unreachable code: the statements that control
-        /// can't reach although it can reach the statement before them in their list.
+        /// can't reach although it can reach the statement before them in their list, or the
+        /// loop of the first statement of a body that never runs, see
+        /// [`StatementFlow::previous`](super::StatementFlow::previous).
         fn unreachable(&self) -> impl Iterator<Item = usize> + '_ {
             self.statements
                 .iter()
                 .enumerate()
-                .filter(|(_, flow)| {
+                .filter(|(index, flow)| {
                     !flow.reachable
                         && flow
                             .previous
+                            .or(index.checked_sub(1))
                             .and_then(|previous| self.statements.get(previous))
                             .is_some_and(|previous| previous.reachable)
                 })
@@ -464,10 +479,6 @@ mod tests {
         assert_eq!(unreachable(body), (vec![5], false));
         let body = "begin\n for i in reverse 3..-1 loop\n  return i;\n end loop;\n a := 1;\nend";
         assert_eq!(unreachable(body), (vec![5], false));
-        let body = "begin\n for i in 3..1 loop\n  return i;\n end loop;\n a := 1;\nend";
-        assert_eq!(unreachable(body), (vec![], true));
-        let body = "begin\n for i in reverse 1..3 loop\n  return i;\n end loop;\n a := 1;\nend";
-        assert_eq!(unreachable(body), (vec![], true));
         // It ends after its last run, and a `CONTINUE` may start no further run.
         let body = "begin\n for i in 1..3 loop\n  a := i;\n end loop;\n a := 1;\nend";
         assert_eq!(unreachable(body), (vec![], true));
@@ -480,6 +491,88 @@ mod tests {
         assert_eq!(unreachable(body), (vec![], true));
         let body = "begin\n for i in 1..a loop\n  return i;\n end loop;\n a := 1;\nend";
         assert_eq!(unreachable(body), (vec![], true));
+    }
+
+    #[test]
+    fn loops_with_constant_conditions_skip_their_body() {
+        // An integer `FOR` whose lower bound is above the upper one, or below with `REVERSE`,
+        // and a `WHILE false` never run their body.
+        let body = "begin\n for i in 3..1 loop\n  return i;\n end loop;\n a := 1;\nend";
+        assert_eq!(unreachable(body), (vec![3], true));
+        let body = "begin\n for i in reverse 1..3 loop\n  return i;\n end loop;\n a := 1;\nend";
+        assert_eq!(unreachable(body), (vec![3], true));
+        let body = "begin\n while false loop\n  return 1;\n end loop;\n a := 1;\nend";
+        assert_eq!(unreachable(body), (vec![3], true));
+        // Only the first statement of the body, and an `EXIT` in it leaves nothing.
+        let body = "begin\n <<b>> begin\n  for i in 3..1 loop\n   a := i;\n   exit b;\n  end loop;\n  return 1;\n end;\n return 2;\nend";
+        assert_eq!(unreachable(body), (vec![4, 9], false));
+        // The body of a loop that control can't reach is part of that piece.
+        let body = "begin\n return 1;\n for i in 3..1 loop\n  a := i;\n end loop;\nend";
+        assert_eq!(unreachable(body), (vec![3], false));
+    }
+
+    #[test]
+    fn constants_are_folded_without_a_catalog() {
+        let runs = "begin\n while {} loop\n  return 1;\n end loop;\n a := 1;\nend";
+        // Parentheses, `NOT` on a boolean and casts to `boolean`, also `pg_catalog.bool`.
+        for condition in [
+            "(true)",
+            "not false",
+            "not (not true)",
+            "true::boolean",
+            "cast(true as boolean)",
+            "(not false)::pg_catalog.bool",
+        ] {
+            let body = runs.replace("{}", condition);
+            assert_eq!(unreachable(&body), (vec![5], false), "{condition}");
+        }
+        for condition in ["not true", "false::boolean"] {
+            let body = runs.replace("{}", condition);
+            assert_eq!(unreachable(&body), (vec![3], true), "{condition}");
+        }
+        // Operators can be redefined, and `bool` is looked up in the search path, which can
+        // put a schema before `pg_catalog`. A string or `NULL` isn't a boolean literal.
+        for condition in [
+            "true = true",
+            "true and true",
+            "true::bool",
+            "1::boolean",
+            "'t'",
+            "'t'::boolean",
+            "not null",
+            "true::boolean[]",
+        ] {
+            let body = runs.replace("{}", condition);
+            assert_eq!(unreachable(&body), (vec![], true), "{condition}");
+        }
+        let runs = "begin\n for i in {} loop\n  return i;\n end loop;\n a := 1;\nend";
+        // A minus before an integer literal is part of it, also with parentheses, and casts to
+        // `int` or `integer`.
+        for bounds in [
+            "-3..-1",
+            "- 3..(-(1))",
+            "(1)..3",
+            "1::int..3::integer",
+            "cast(1 as int)..3",
+        ] {
+            let body = runs.replace("{}", bounds);
+            assert_eq!(unreachable(&body), (vec![5], false), "{bounds}");
+        }
+        for bounds in ["-1..-3", "3::int..1"] {
+            let body = runs.replace("{}", bounds);
+            assert_eq!(unreachable(&body), (vec![3], true), "{bounds}");
+        }
+        // `-1::int` is the operator `-` on `1::int`.
+        for bounds in [
+            "1..1 + 1",
+            "+1..3",
+            "-1::int..3",
+            "1::int4..3",
+            "1::bigint..3",
+        ] {
+            let body = runs.replace("{}", bounds);
+            assert_eq!(unreachable(&body), (vec![], true), "{bounds}");
+        }
     }
 
     #[test]

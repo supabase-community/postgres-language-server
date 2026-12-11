@@ -13,9 +13,11 @@ declare_lint_rule! {
     /// may be the variable counts as a use, also where it is a column, a field or a function of
     /// the same name, and a name of an `ALIAS FOR` declaration uses the variables it may name.
     /// Variables that PL/pgSQL declares itself, like `FOUND`, the variable of an integer `FOR`
-    /// loop, the record of a `FOR` loop over a cursor and the arguments of a cursor aren't
-    /// reported. A variable that is assigned but never read is reported by `noUnreadVariables`,
-    /// unused parameters by `noUnusedParameters`.
+    /// loop and the record of a `FOR` loop over a cursor aren't reported. A parameter of a
+    /// cursor, like `k` of `c cursor (k int) for ...`, is reported when nothing reads it: only
+    /// the cursor's query can, and `OPEN` and a `FOR` loop over the cursor assign it, which
+    /// isn't a use. A variable that is assigned but never read is reported by
+    /// `noUnreadVariables`, unused parameters of the function by `noUnusedParameters`.
     ///
     /// ## Examples
     ///
@@ -64,11 +66,28 @@ impl LinterRule for NoUnusedVariables {
         };
         let function = plpgsql.function();
         let usage = plpgsql.usage();
-        function
+        let variables = function
             .declared_variables()
             .into_iter()
             .filter(|&dno| !usage.may_be_read(dno) && !usage.may_be_assigned(dno))
-            .filter_map(|dno| {
+            .map(|dno| (dno, "Remove its declaration."));
+        // The parameters of cursors, which `OPEN` and a `FOR` loop over the cursor assign.
+        let parameters = function
+            .cursor_arguments()
+            .into_iter()
+            .filter_map(|dno| usize::try_from(dno).ok())
+            .filter(|&dno| !usage.may_be_read(dno))
+            .map(|dno| {
+                (
+                    dno,
+                    "The cursor's query doesn't read this parameter. Remove it, and its argument from each OPEN and FOR loop over the cursor.",
+                )
+            });
+        let mut unused: Vec<_> = variables.chain(parameters).collect();
+        unused.sort_unstable_by_key(|&(dno, _)| dno);
+        unused
+            .into_iter()
+            .filter_map(|(dno, note)| {
                 let name = function.datums.get(dno)?.name()?;
                 Some(
                     LinterDiagnostic::new(
@@ -76,7 +95,7 @@ impl LinterRule for NoUnusedVariables {
                         plpgsql.variable_range(dno),
                         markup! { "The variable "<Emphasis>{name}</Emphasis>" is never used." },
                     )
-                    .note("Remove its declaration.")
+                    .note(note)
                     .unnecessary(),
                 )
             })
