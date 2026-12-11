@@ -63,6 +63,13 @@ pub struct DatabaseConfiguration {
     #[partial(bpaf(hide))]
     pub statement_timeout_secs: u16,
 
+    /// A schema file that `postgres-language-server schema-export` wrote, relative to the
+    /// configuration file, or to the working directory as an argument. Type checks, completions
+    /// and hover use it when no database is connected, or when the connection fails. A connected
+    /// database takes precedence.
+    #[partial(bpaf(long("schema-file"), argument("PATH")))]
+    pub schema_file: Option<String>,
+
     /// Actively disable all database-related features.
     #[partial(bpaf(long("disable-db"), req_flag(true)))]
     #[partial(cfg_attr(feature = "schema", schemars(skip)))]
@@ -88,6 +95,7 @@ impl std::fmt::Debug for DatabaseConfiguration {
             )
             .field("conn_timeout_secs", &self.conn_timeout_secs)
             .field("statement_timeout_secs", &self.statement_timeout_secs)
+            .field("schema_file", &self.schema_file)
             .field("disable_connection", &self.disable_connection)
             .finish()
     }
@@ -112,6 +120,7 @@ impl std::fmt::Debug for PartialDatabaseConfiguration {
             )
             .field("conn_timeout_secs", &self.conn_timeout_secs)
             .field("statement_timeout_secs", &self.statement_timeout_secs)
+            .field("schema_file", &self.schema_file)
             .field("disable_connection", &self.disable_connection)
             .finish()
     }
@@ -131,6 +140,7 @@ impl Default for DatabaseConfiguration {
             allow_statement_executions_against: Default::default(),
             conn_timeout_secs: 10,
             statement_timeout_secs: 60,
+            schema_file: None,
         }
     }
 }

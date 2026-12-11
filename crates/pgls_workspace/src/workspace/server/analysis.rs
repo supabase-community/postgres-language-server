@@ -34,8 +34,9 @@ pub(crate) struct DocumentAnalysis {
     disabled_rules: Vec<RuleFilter<'static>>,
     /// The migration sections that are not linted: the down sections without `lintDown`.
     skipped_sections: Vec<TextRange>,
-    /// Whether it had the catalog of the database, for the rules that need one.
-    with_catalog: bool,
+    /// Whether it had the catalog of the database of its settings, rather than none or the one of
+    /// `db.schemaFile`.
+    with_database: bool,
 }
 
 impl DocumentAnalysis {
@@ -44,9 +45,9 @@ impl DocumentAnalysis {
         &self.result.diagnostics
     }
 
-    /// Whether it had the catalog of the database.
-    pub(crate) fn with_catalog(&self) -> bool {
-        self.with_catalog
+    /// Whether it had the catalog of the database of its settings.
+    pub(crate) fn with_database(&self) -> bool {
+        self.with_database
     }
 
     /// The suppressions of `doc`, the analysed document, with the scopes where the pragmas and
@@ -174,8 +175,14 @@ impl WorkspaceServer {
          * available. The catalog starts from the database schema and follows the DDL of the
          * file.
          */
-        let with_catalog = snapshot.is_some();
-        let typecheck = settings.typecheck.enabled && with_catalog;
+        let with_database = snapshot.as_ref().is_some_and(|snapshot| {
+            settings
+                .db
+                .schema_file
+                .as_ref()
+                .is_none_or(|schema_file| !Arc::ptr_eq(&schema_file.catalog, snapshot))
+        });
+        let typecheck = settings.typecheck.enabled && snapshot.is_some();
         let search_path = match snapshot.as_deref() {
             Some(snapshot) => snapshot.expand_search_path(&settings.db.search_path),
             None => settings.db.search_path.clone(),
@@ -287,7 +294,7 @@ impl WorkspaceServer {
             syntax_diagnostics,
             disabled_rules,
             skipped_sections,
-            with_catalog,
+            with_database,
         })
     }
 

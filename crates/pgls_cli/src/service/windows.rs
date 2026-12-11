@@ -6,7 +6,7 @@ use std::{
     os::windows::process::CommandExt,
     path::PathBuf,
     pin::Pin,
-    process::Command,
+    process::{Command, Stdio},
     sync::Arc,
     task::{Context, Poll},
     time::Duration,
@@ -71,6 +71,11 @@ fn spawn_daemon(
     if let Some(log_options) = log_options {
         cmd.args(log_options.args());
     }
+    // The daemon outlives the command that starts it, so it doesn't hold the command's input and
+    // output: a reader of the output would wait for the daemon to stop. It logs to files.
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
 
     cmd.spawn()?;
