@@ -14,7 +14,7 @@ use tracing::debug;
 use crate::diagnostics::DatabaseConnectionError;
 use crate::{
     WorkspaceError,
-    settings::{PathSettings, Settings, WorkspaceSettings},
+    settings::{PathSettings, SchemaFiles, Settings, WorkspaceSettings},
     workspace::{
         NestedSettingsError, ProjectKey, SnapshotScope, UpdateNestedSettingsParams,
         UpdateNestedSettingsResult, UpdateSettingsParams,
@@ -360,11 +360,12 @@ impl WorkspaceState {
         self.drop_unused_connections(effects);
     }
 
-    /// Applies the configuration of `params` to the root settings of its project, and drops the
-    /// connections that no settings use any more.
+    /// Applies the configuration of `params` to the root settings of its project, with its schema
+    /// file from `schema_files`, and drops the connections that no settings use any more.
     pub(super) fn update_settings(
         &mut self,
         params: UpdateSettingsParams,
+        schema_files: &SchemaFiles,
         effects: &mut Vec<Effect>,
     ) -> Result<(), WorkspaceError> {
         let settings = self
@@ -372,6 +373,8 @@ impl WorkspaceState {
             .get_settings_mut(params.project_key)
             .ok_or_else(WorkspaceError::no_project)?;
 
+        let schema_file =
+            schema_files.get(&params.configuration, params.workspace_directory.as_deref())?;
         if params.replace {
             // A configuration that can't be applied leaves the settings as they were.
             let mut replacement = Settings::default();
@@ -390,15 +393,21 @@ impl WorkspaceState {
                 params.gitignore_matches.as_slice(),
             )?;
         }
+        // Merging the `db` section of the configuration replaced the schema file.
+        if schema_file.is_some() {
+            settings.db.schema_file = schema_file;
+        }
         self.drop_unused_connections(effects);
         Ok(())
     }
 
     /// Replaces the settings of the configuration files below the root of the project of
-    /// `params`, and drops the connections that no settings use any more.
+    /// `params`, with their schema files from `schema_files`, and drops the connections that no
+    /// settings use any more.
     pub(super) fn update_nested_settings(
         &mut self,
         params: UpdateNestedSettingsParams,
+        schema_files: &SchemaFiles,
         effects: &mut Vec<Effect>,
     ) -> Result<UpdateNestedSettingsResult, WorkspaceError> {
         let mut entries = params.nested;
@@ -438,12 +447,19 @@ impl WorkspaceState {
             // A configuration that cannot be applied falls back to the defaults rather than to
             // the settings above it, which could point at another database.
             let mut settings = Settings::default();
-            if let Err(error) = settings.merge_with_configuration(
-                entry.configuration,
-                Some(directory.clone()),
-                entry.vcs_base_path,
-                entry.gitignore_matches.as_slice(),
-            ) {
+            let applied = schema_files
+                .get(&entry.configuration, Some(&directory))
+                .and_then(|schema_file| {
+                    settings.merge_with_configuration(
+                        entry.configuration,
+                        Some(directory.clone()),
+                        entry.vcs_base_path,
+                        entry.gitignore_matches.as_slice(),
+                    )?;
+                    settings.db.schema_file = schema_file;
+                    Ok(())
+                });
+            if let Err(error) = applied {
                 result.errors.push(NestedSettingsError {
                     directory: directory.clone(),
                     message: error.to_string(),

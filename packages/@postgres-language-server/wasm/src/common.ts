@@ -4,8 +4,8 @@
 
 import type { PGLSModule } from "./types";
 
-// The WASM module will be loaded dynamically
-let wasmModule: PGLSModule | null = null;
+// The WASM module will be loaded dynamically, once for all callers
+let wasmModule: Promise<PGLSModule> | null = null;
 
 /**
  * Detect if we're running in Node.js/Bun (vs browser)
@@ -23,11 +23,18 @@ function isNode(): boolean {
  * This is called automatically by createWorkspace/createLanguageServer,
  * but can be called manually for preloading.
  */
-export async function loadWasm(): Promise<PGLSModule> {
-  if (wasmModule) {
-    return wasmModule;
+export function loadWasm(): Promise<PGLSModule> {
+  if (!wasmModule) {
+    wasmModule = instantiate().catch((error) => {
+      // Let the next call try again
+      wasmModule = null;
+      throw error;
+    });
   }
+  return wasmModule;
+}
 
+async function instantiate(): Promise<PGLSModule> {
   // Dynamic import of the Emscripten-generated module
   // @ts-expect-error - Generated JS file without type declarations
   const createPGLS = (await import("../wasm/pgls.js")).default as (
@@ -67,7 +74,6 @@ export async function loadWasm(): Promise<PGLSModule> {
     throw new Error(`Failed to initialize PGLS: error code ${result}`);
   }
 
-  wasmModule = module;
   return module;
 }
 
