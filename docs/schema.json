@@ -1844,7 +1844,7 @@
           ]
         },
         "noIntoWithoutReturning": {
-          "description": "INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING, or RETURN QUERY of a statement that returns no rows.",
+          "description": "INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING, RETURN QUERY or a cursor over a statement that returns no rows, or EXECUTE of a SELECT INTO.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
@@ -1910,7 +1910,7 @@
           ]
         },
         "noReservedKeywordNames": {
-          "description": "A parameter, variable or label of a PL/pgSQL function or DO block whose name is a reserved keyword of SQL.",
+          "description": "A parameter, variable, alias or label of a PL/pgSQL function or DO block whose name is a reserved keyword of SQL.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"

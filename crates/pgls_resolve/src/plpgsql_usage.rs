@@ -28,7 +28,7 @@ use pgls_query::protobuf::{
 };
 use rustc_hash::FxHashMap;
 
-use crate::FunctionContext;
+use crate::{FunctionContext, plpgsql::PlpgsqlName};
 
 /// How many statements and declarations [`PlpgsqlUsage::of`] looks at at most. A body with this
 /// many statements takes Postgres minutes to compile, so a walk that gets this far is broken.
@@ -230,36 +230,18 @@ impl PlpgsqlUsage {
                 let Some(scope) = &context.plpgsql else {
                     continue;
                 };
-                if scope.may_be_alias(&name) {
-                    // An alias reads its target, any variable of that name in scope.
-                    match scope.alias_target(&name) {
-                        Some(target) if target.starts_with('$') => {
-                            reads.extend(Self::parameter(target, context));
-                        }
-                        Some(target) => {
-                            reads.extend(
-                                context
-                                    .params
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, param)| param.name.as_deref() == Some(target))
-                                    .map(|(index, _)| index),
-                            );
-                            reads
-                                .extend(scope.variables_named(target).map(|variable| variable.dno));
-                        }
-                        None => self.reads_unknown = true,
-                    }
-                }
                 if after_dot {
                     reads.extend(scope.variables_named(&name).map(|variable| variable.dno));
-                } else {
-                    reads.extend(
-                        scope
-                            .variables_named(&name)
-                            .next()
-                            .map(|variable| variable.dno),
-                    );
+                    continue;
+                }
+                // The innermost variable of the name, or what an alias of the name names.
+                match scope.lookup(&name) {
+                    Some(PlpgsqlName::Variable(index)) => {
+                        reads.extend(scope.variable(index).map(|variable| variable.dno));
+                    }
+                    Some(PlpgsqlName::Param(index)) => reads.push(index),
+                    Some(PlpgsqlName::Alias) => self.reads_unknown = true,
+                    None => {}
                 }
             }
         }
@@ -413,6 +395,20 @@ mod tests {
             end $$",
         );
         assert_eq!(read, ["$1", "x"]);
+    }
+
+    #[test]
+    fn aliases_are_names_of_their_block() {
+        let (read, _) = usage(
+            "create function f() returns int language plpgsql as $$
+            declare
+              x int;
+              a int;
+            begin
+              declare a alias for x; begin return a; end;
+            end $$",
+        );
+        assert_eq!(read, ["x"]);
     }
 
     #[test]

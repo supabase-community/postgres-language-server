@@ -16,7 +16,8 @@ declare_lint_rule! {
     /// Where the variable is in scope, the name means the variable, and the parameter can only be
     /// read qualified with the function's name, like `add_tax.amount`. Reading or assigning the
     /// plain name there is easily meant for the parameter. The variables are those declared in a
-    /// block, the variable of an integer or cursor `FOR` loop and the arguments of a cursor.
+    /// block, the variable of an integer or cursor `FOR` loop, the arguments of a cursor and the
+    /// names that `ALIAS FOR` declares.
     /// A parameter named `found` is shadowed in the whole body by the variable `FOUND` that
     /// PL/pgSQL declares itself, and is reported at the parameter.
     ///
@@ -110,6 +111,25 @@ impl LinterRule for NoShadowedParameters {
                 )
                 .detail(parameter_range(name), "The parameter is declared here.")
                 .note("Where the variable is in scope, the parameter can only be read qualified with the function's name. Rename the variable."),
+            );
+        }
+        for (alias, _) in names.declared_aliases() {
+            let Some(span) = alias.declaration.filter(|_| {
+                parameters
+                    .iter()
+                    .any(|parameter| parameter.name == alias.name)
+            }) else {
+                continue;
+            };
+            let name = &alias.name;
+            diagnostics.push(
+                LinterDiagnostic::new(
+                    rule_category!(),
+                    Some(span),
+                    markup! { "The alias "<Emphasis>{name}</Emphasis>" shadows the parameter of the same name." },
+                )
+                .detail(parameter_range(name), "The parameter is declared here.")
+                .note("Where the alias is in scope, the parameter can only be read qualified with the function's name. Rename the alias."),
             );
         }
         if parameters.iter().any(|parameter| parameter.name == FOUND) {

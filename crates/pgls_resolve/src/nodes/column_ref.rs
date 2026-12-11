@@ -8,10 +8,11 @@ use crate::{
     resolver::FunctionName,
     scope::{
         ColumnLookup, Item, find_column, find_column_item, find_item, find_qualified_item,
-        has_opaque_items, may_be_output_name,
+        has_opaque_items, is_system_column, may_be_output_name,
     },
 };
-use pgls_catalog::Lookup;
+use pgls_catalog::TypeInfo;
+use pgls_catalog::typing::Type;
 
 /// Reports a column reference that matches no column, or columns of several FROM items, and a
 /// qualifier that matches no FROM item. Port of the lookups of [`transformColumnRef`]:
@@ -37,12 +38,20 @@ pub(super) fn resolve_column_ref(r: &mut Resolver, n: &ColumnRef) {
         [name] => resolve_unqualified_column(r, name, n.location),
         [qualifier, name] => resolve_qualified_column(r, qualifier, name, n.location),
         [schema, relation, name] => {
-            // `label.record.field` in PL/pgSQL.
+            // `schema.table.column`, if `schema.table` is an unaliased item.
+            let item = find_qualified_item(r.levels(), &[*schema, *relation]);
+            // `label.record.field` in PL/pgSQL, or `function.param.field`.
+            if item.is_none()
+                && let Some((declared, 2)) = r.function_qualified_name(&[schema, relation, name])
+            {
+                r.record_function_name(declared, n.location, 2);
+                let row = r.function_name_row_type(declared);
+                r.check_field(row, relation, name, n.location);
+                return;
+            }
             if r.is_plpgsql_qualifier(schema) {
                 return;
             }
-            // `schema.table.column`, if `schema.table` is an unaliased item.
-            let item = find_qualified_item(r.levels(), &[*schema, *relation]);
             let reference = column_reference(r, item, name, n.location);
             let missing = item.is_some_and(|item| item.has_column(name) == Some(false));
             record(r, reference);
@@ -71,7 +80,7 @@ fn resolve_unqualified_column(r: &mut Resolver, name: &str, location: i32) {
     if let Some(declared) = declared
         && r.variable_conflict() == VariableConflict::UseVariable
     {
-        r.record_function_name(declared, location);
+        r.record_function_name(declared, location, 1);
         return;
     }
     let lookup = find_column(r.levels(), name);
@@ -123,7 +132,7 @@ fn resolve_unqualified_column(r: &mut Resolver, name: &str, location: i32) {
             if let Some(declared) = declared {
                 // A column of an item with unknown columns would take precedence, or conflict.
                 if !is_item && !opaque {
-                    r.record_function_name(declared, location);
+                    r.record_function_name(declared, location, 1);
                 }
                 return;
             }
@@ -195,57 +204,28 @@ fn resolve_qualified_column(r: &mut Resolver, qualifier: &str, name: &str, locat
         return;
     }
 
-    if let Some(scope) = r.plpgsql() {
-        // `label.variable`, also with the function's name as label.
-        if let Some(index) = scope.labelled_variable(qualifier, name) {
-            r.record_variable(index, location);
+    // `label.variable` or `function.param`, or a field of a record or of a composite parameter.
+    match r.function_qualified_name(&[qualifier, name]) {
+        Some((FunctionName::Alias, _)) => return,
+        Some((declared, 2)) => {
+            r.record_function_name(declared, location, 2);
             return;
         }
-        // A field of a record variable, or a label other than the function's name, whose
-        // parameters are looked up below.
-        let function_name = r.function.map(|function| function.function_name.as_str());
-        if (scope.has_label(qualifier) && function_name != Some(qualifier))
-            || scope.lookup(qualifier).is_some()
-        {
+        Some((declared, _)) => {
+            r.record_function_name(declared, location, 1);
+            let row = r.function_name_row_type(declared);
+            r.check_field(row, qualifier, name, location);
             return;
         }
+        None => {}
     }
-
-    if let Some(function) = r.function {
-        // `function_name.parameter`
-        if function.function_name == qualifier {
-            if let Some(index) = r.function_param_index(name) {
-                r.record_parameter(index, location);
-            }
-            return;
-        }
-        // A field of a composite parameter.
-        if let Some(param) = r.function_param(qualifier) {
-            if param.is_array {
-                return;
-            }
-            let attributes = match r.catalog.type_(
-                param.type_schema.as_deref(),
-                &param.type_name,
-                r.search_path,
-            ) {
-                Lookup::Found(type_info) => type_info.attributes,
-                _ => None,
-            };
-            if let Some(attributes) = attributes
-                && !attributes.iter().any(|attribute| attribute.name == name)
-                && !r.may_be_function_call(name)
-            {
-                r.report(
-                    FindingKind::UnknownColumn {
-                        relation: Some(qualifier.to_owned()),
-                        column: name.to_owned(),
-                    },
-                    location,
-                );
-            }
-            return;
-        }
+    // A label or the function's name without the name, or a scalar variable or parameter.
+    if r.plpgsql().is_some_and(|scope| scope.has_label(qualifier))
+        || r.function
+            .is_some_and(|function| function.function_name == qualifier)
+        || r.function_name(qualifier).is_some()
+    {
+        return;
     }
 
     r.report(
@@ -321,6 +301,60 @@ fn column_reference(
         source,
         column,
     })
+}
+
+impl Resolver<'_> {
+    /// Reports `name` if it is no field of the record `qualifier`, a parameter or variable of
+    /// the function whose type is `row`, a composite type whose fields the catalog knows.
+    /// PL/pgSQL raises `record "r" has no field "x"` when it runs the statement
+    /// ([`exec_eval_datum`]), and a SQL function finds no such column ([`ParseComplexProjection`]).
+    /// System columns and names of functions are left out.
+    ///
+    /// [`exec_eval_datum`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L5288
+    /// [`ParseComplexProjection`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c#L1967
+    fn check_field(&mut self, row: Option<TypeInfo>, qualifier: &str, name: &str, location: i32) {
+        let Some(fields) = row.and_then(|row| row.attributes) else {
+            return;
+        };
+        if fields.iter().any(|field| field.name == name)
+            || is_system_column(name)
+            || self.may_be_function_call(name)
+        {
+            return;
+        }
+        self.report(
+            FindingKind::UnknownColumn {
+                relation: Some(qualifier.to_owned()),
+                column: name.to_owned(),
+            },
+            location,
+        );
+    }
+
+    /// The type of the qualified name `names` if the function certainly reads it as its own:
+    /// a variable or parameter qualified with the label of its block or the function's name, or
+    /// a field of a record or composite parameter whose type is certain, see
+    /// [`Self::function_qualified_name`]. No FROM item or column may take the first name.
+    pub(crate) fn function_field_type(&self, names: &[&str]) -> Option<Type> {
+        let levels = self.levels();
+        let [first, ..] = names else {
+            return None;
+        };
+        if find_item(levels, first).is_some()
+            || find_qualified_item(levels, names.get(..2)?).is_some()
+            || find_column(levels, first) != ColumnLookup::NotFound
+            || has_opaque_items(levels)
+        {
+            return None;
+        }
+        let (declared, used) = self.function_qualified_name(names)?;
+        if used == names.len() {
+            return self.function_name_type(declared);
+        }
+        let field = names.get(used).filter(|_| used + 1 == names.len())?;
+        let fields = self.function_name_row_type(declared)?.attributes?;
+        fields.into_iter().find(|column| column.name == *field)?.ty
+    }
 }
 
 fn record(r: &mut Resolver, reference: Option<Reference>) {

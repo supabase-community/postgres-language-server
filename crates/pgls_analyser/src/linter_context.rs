@@ -7,15 +7,17 @@ use pgls_query::{NodeEnum, QualifiedName};
 use pgls_resolve::{
     DeclaredResult, Finding, FunctionContext, PlpgsqlNames, PlpgsqlScopes, PlpgsqlUsage,
     QueryOutput, Reference, Resolution, ResolveParams, ResultShape, SearchPathLookup,
+    TransitionTable,
 };
 use rustc_hash::FxHashMap;
 
 use pgls_query::Identifier;
 use pgls_query::protobuf::{
-    AConst, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlRowField, PLpgSqlStmt, PLpgSqlTrigtype, RangeVar,
-    ScanToken, SelectStmt, Token, TypeName, p_lpg_sql_datum::Node as Datum,
-    p_lpg_sql_stmt::Node as Stmt,
+    AConst, CreateFunctionStmt, Node, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlRowField, PLpgSqlStmt,
+    PLpgSqlTrigtype, RangeVar, ScanToken, SelectStmt, Token, TypeName,
+    p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
 };
+use pgls_query_ext::function_body::EmbeddedStatement;
 use pgls_query_ext::plpgsql_body::{PlpgsqlBody, PlpgsqlLocations};
 use pgls_query_ext::plpgsql_flow::PlpgsqlFlow;
 use pgls_text_size::TextRange;
@@ -172,6 +174,84 @@ where
         self.statement.stmt.function.as_ref()
     }
 
+    /// The actions of the `ALTER FUNCTION` and `ALTER PROCEDURE` statements after the current
+    /// statement, `create`, that alter the function it creates, in order, see
+    /// [`Catalog::is_function_of`]. They follow the function when a `RENAME TO` or `SET SCHEMA`
+    /// gives it a new name, and stop at a `DROP FUNCTION` of it: the statements after it are of
+    /// another function. `None` if a later `CREATE OR REPLACE` replaces the function along with
+    /// its options ([`ProcedureCreate`]): the rules check that statement instead.
+    ///
+    /// Cost: a binary search for the later statements of functions with the name, see
+    /// [`AnalysedFileContext::later_function_stmts`], and one more for each rename, and a
+    /// comparison of their argument types. Each rename starts after the statement that renames,
+    /// so each statement is looked at once at most.
+    ///
+    /// [`ProcedureCreate`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_proc.c#L376
+    pub fn later_function_actions<'c>(
+        &self,
+        create: &'c CreateFunctionStmt,
+    ) -> Option<Vec<&'a [Node]>>
+    where
+        'a: 'c,
+    {
+        let catalog = self.catalog();
+        let search_path = self.session().search_path();
+        let mut actions = Vec::new();
+        // The name the function has after the statements so far.
+        let Some(mut function) = QualifiedName::of(&create.funcname) else {
+            return Some(actions);
+        };
+        let mut after = None;
+        'renamed: loop {
+            for (position, stmt) in self.file_context.later_function_stmts(function.name, after) {
+                if let NodeEnum::CreateFunctionStmt(replacing) = stmt {
+                    // Without `OR REPLACE`, Postgres rejects the statement and the function stays.
+                    let inputs = Some(replacing.input_types());
+                    if replacing.replace
+                        && catalog.is_function_of(
+                            create,
+                            function,
+                            &replacing.funcname,
+                            inputs,
+                            search_path,
+                        )
+                    {
+                        return None;
+                    }
+                    continue;
+                }
+                let is_function = stmt.function_objects().any(|object| {
+                    catalog.is_function_of(
+                        create,
+                        function,
+                        &object.objname,
+                        object.input_types(),
+                        search_path,
+                    )
+                });
+                if !is_function {
+                    continue;
+                }
+                match stmt {
+                    NodeEnum::AlterFunctionStmt(alter) => actions.push(alter.actions.as_slice()),
+                    NodeEnum::RenameStmt(rename) => {
+                        function.name = &rename.newname;
+                        after = Some(position);
+                        continue 'renamed;
+                    }
+                    NodeEnum::AlterObjectSchemaStmt(stmt) => {
+                        function.schema = Some(&stmt.newschema);
+                    }
+                    // The function had its options until here.
+                    NodeEnum::DropStmt(_) => break 'renamed,
+                    _ => {}
+                }
+            }
+            break;
+        }
+        Some(actions)
+    }
+
     /// Whether the current statement runs in a transaction block. A statement in a function body
     /// runs in the transaction of the statement that calls the function. Otherwise, see
     /// [`AnalysedFileContext::in_transaction`].
@@ -286,6 +366,17 @@ impl<'a> StatementContext<'a> {
     }
 }
 
+/// An expression of a PL/pgSQL function, or an argument of a cursor, as the `SELECT` that Postgres
+/// parses it as, see [`PlpgsqlFunctionContext::selects`].
+#[derive(Debug)]
+pub struct PlpgsqlSelect<'a> {
+    pub expr: &'a PLpgSqlExpr,
+    /// For an argument of a cursor, its index in the arguments of `expr`, see
+    /// [`PlpgsqlLocations::arguments`].
+    argument: Option<usize>,
+    pub select: SelectStmt,
+}
+
 /// A PL/pgSQL function or `DO` block that the rules over whole functions run on, see
 /// [`RuleScope::PlpgsqlFunction`](crate::RuleScope::PlpgsqlFunction). The analyses are
 /// computed on the first call and shared by the rules.
@@ -299,8 +390,9 @@ pub struct PlpgsqlFunctionContext<'a> {
     locations: OnceCell<Option<PlpgsqlLocations<'a>>>,
     flow: OnceCell<PlpgsqlFlow>,
     queries: OnceCell<Vec<Option<pgls_query::NodeEnum>>>,
+    dynamic_queries: OnceCell<Vec<Vec<PlpgsqlDynamicQuery>>>,
     scopes: OnceCell<Option<PlpgsqlScopes<'a>>>,
-    selects: OnceCell<Vec<Option<SelectStmt>>>,
+    selects: OnceCell<Vec<PlpgsqlSelect<'a>>>,
     usage: OnceCell<PlpgsqlUsage>,
     /// The index of each expression in [`Self::expressions`], by its address.
     expression_indices: OnceCell<FxHashMap<*const PLpgSqlExpr, usize>>,
@@ -308,6 +400,21 @@ pub struct PlpgsqlFunctionContext<'a> {
     resolved: OnceCell<Vec<OnceCell<Option<ResolvedExpression>>>>,
     datum_types: OnceCell<Vec<Option<Type>>>,
     result: OnceCell<Option<ResultShape>>,
+    transition_tables: OnceCell<Option<Vec<TransitionTable>>>,
+}
+
+/// A statement of the SQL that a statement of a PL/pgSQL function runs as dynamic SQL whose
+/// query is a string constant, like `insert into t values (1)` of
+/// `EXECUTE 'insert into t values (1)'`, see [`PlpgsqlFunctionContext::dynamic_queries`].
+pub struct PlpgsqlDynamicQuery {
+    /// Where the statement is in the string constant.
+    pub range: TextRange,
+    pub root: NodeEnum,
+    /// The index of the statement of the function that runs it in
+    /// [`PLpgSqlFunction::statements`].
+    statement: usize,
+    /// What it returns, resolved on first use, see [`PlpgsqlFunctionContext::dynamic_output`].
+    output: OnceCell<Option<QueryOutput>>,
 }
 
 /// A statement of a PL/pgSQL function that assigns the rows of a query to a list of variables,
@@ -315,6 +422,9 @@ pub struct PlpgsqlFunctionContext<'a> {
 pub struct PlpgsqlRowTarget<'a> {
     /// The index of the statement in [`PLpgSqlFunction::statements`].
     pub statement: usize,
+    /// Where a rule reports on it: the statement, or the query in the string constant of dynamic
+    /// SQL.
+    pub range: Option<TextRange>,
     /// The variables, in order.
     pub fields: &'a [PLpgSqlRowField],
     /// What the query returns.
@@ -438,6 +548,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             locations: OnceCell::new(),
             flow: OnceCell::new(),
             queries: OnceCell::new(),
+            dynamic_queries: OnceCell::new(),
             scopes: OnceCell::new(),
             selects: OnceCell::new(),
             usage: OnceCell::new(),
@@ -445,6 +556,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             resolved: OnceCell::new(),
             datum_types: OnceCell::new(),
             result: OnceCell::new(),
+            transition_tables: OnceCell::new(),
         })
     }
 
@@ -498,8 +610,9 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     }
 
     /// The SQL statement that each statement of the function runs, parsed: see
-    /// [`PLpgSqlStmt::query`](pgls_query::protobuf::PLpgSqlStmt::query). `None` for the statements that run none and where it doesn't
-    /// parse. In the order of [`PLpgSqlFunction::statements`].
+    /// [`PLpgSqlFunction::query_of`], with the queries of bound cursors. `None` for the
+    /// statements that run none and where it doesn't parse. Dynamic SQL is in
+    /// [`Self::dynamic_queries`]. In the order of [`PLpgSqlFunction::statements`].
     ///
     /// Cost: a parse of each such statement, once.
     pub fn queries(&self) -> &[Option<pgls_query::NodeEnum>] {
@@ -507,44 +620,157 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             self.function
                 .statements()
                 .map(|stmt| {
-                    let query = stmt.query()?;
+                    let query = self.function.query_of(stmt)?;
                     pgls_query::parse(&query.query).ok()?.into_root()
                 })
                 .collect()
         })
     }
 
-    /// The `SELECT` that Postgres parses each expression of the function as, see
-    /// [`PLpgSqlExpr::select`], in the order of [`PLpgSqlFunction::expressions`]. `None` for the
-    /// SQL statements, the arguments of cursors, which PL/pgSQL writes as a select list (see
-    /// [`PLpgSqlStmt::cursor_arguments`]), and what doesn't parse.
+    /// The statements of the dynamic SQL that each statement of the function runs, parsed, if
+    /// its query is a string constant: see [`StatementLocation::dynamic_sql`]. Empty for the
+    /// statements that run none, whose query isn't a constant, and where a statement of it doesn't
+    /// parse, as Postgres parses the whole string before it runs any. In the order of
+    /// [`PLpgSqlFunction::statements`].
     ///
-    /// Cost: a parse of each expression, once.
-    pub fn selects(&self) -> &[Option<SelectStmt>] {
+    /// Cost: a parse of each statement of constant dynamic SQL, once.
+    ///
+    /// [`StatementLocation::dynamic_sql`]: pgls_query_ext::plpgsql_body::StatementLocation::dynamic_sql
+    pub fn dynamic_queries(&self) -> &[Vec<PlpgsqlDynamicQuery>] {
+        self.dynamic_queries.get_or_init(|| {
+            let Some(locations) = self.locations() else {
+                return Vec::new();
+            };
+            locations
+                .statements
+                .iter()
+                .enumerate()
+                .map(|(statement, location)| {
+                    location
+                        .dynamic_sql
+                        .iter()
+                        .map(|embedded| {
+                            Some(PlpgsqlDynamicQuery {
+                                range: embedded.range,
+                                root: pgls_query::parse(&embedded.sql).ok()?.into_root()?,
+                                statement,
+                                output: OnceCell::new(),
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .unwrap_or_default()
+                })
+                .collect()
+        })
+    }
+
+    /// The statement of the constant dynamic SQL of the statement at `index` of
+    /// [`PLpgSqlFunction::statements`], if it is a single one, see [`Self::dynamic_queries`]:
+    /// the query of `EXECUTE ... INTO`, `RETURN QUERY EXECUTE`, `OPEN ... FOR EXECUTE` and
+    /// `FOR ... IN EXECUTE`.
+    pub fn dynamic_query(&self, index: usize) -> Option<&PlpgsqlDynamicQuery> {
+        match self.dynamic_queries().get(index)?.as_slice() {
+            [query] => Some(query),
+            _ => None,
+        }
+    }
+
+    /// What `query`, a statement of [`Self::dynamic_queries`], returns, resolved against the
+    /// catalog before the statement without the names of the function, like Postgres parses it
+    /// when it runs, and with the values of the `USING` clause of its statement as `$n`, see
+    /// [`FunctionContext::dynamic_sql`]. `None` if the function's parameters can't be read.
+    ///
+    /// Cost: a resolution of the statement, once, and one of the value of `USING` that each
+    /// `$n` reads.
+    pub fn dynamic_output<'q>(
+        &self,
+        query: &'q PlpgsqlDynamicQuery,
+        file_context: &AnalysedFileContext,
+    ) -> Option<&'q QueryOutput> {
+        query
+            .output
+            .get_or_init(|| {
+                let expressions = self.expressions();
+                let (_, scope) = expressions.first()?;
+                let stmt = self.locations()?.statements.get(query.statement)?.stmt;
+                let function = scope.dynamic_sql(stmt, |value| {
+                    let (_, context) = expressions.get(self.expression_index(value)?)?;
+                    Some(context.clone())
+                });
+                pgls_resolve::resolve(ResolveParams {
+                    stmt: &query.root,
+                    catalog: file_context.catalog(),
+                    search_path: file_context.session().search_path(),
+                    function: Some(&function),
+                    transition_tables: None,
+                    sql: None,
+                    collect_references: false,
+                    collect_lookups: false,
+                })
+                .output
+            })
+            .as_ref()
+    }
+
+    /// The `SELECT` that Postgres parses each expression of the function as, see
+    /// [`PLpgSqlExpr::select`], in the order of [`PLpgSqlFunction::expressions`]. The arguments of
+    /// a cursor, which PL/pgSQL writes as a select list with a label for each named argument (see
+    /// [`PLpgSqlStmt::cursor_arguments`]), are each a `SELECT` of their value in place of their
+    /// expression, like PL/pgSQL checks them, where they were found, see
+    /// [`PlpgsqlLocations::arguments`]. Not the SQL statements, and not what doesn't parse.
+    ///
+    /// Cost: a parse of each expression and argument, once.
+    pub fn selects(&self) -> &[PlpgsqlSelect<'a>] {
         self.selects.get_or_init(|| {
             let arguments: Vec<&PLpgSqlExpr> = self
                 .function
                 .statements()
                 .filter_map(PLpgSqlStmt::cursor_arguments)
                 .collect();
-            self.function
-                .expressions()
-                .map(|expr| {
-                    let is_arguments = arguments.iter().any(|args| std::ptr::eq(*args, expr));
-                    if expr.is_statement() || is_arguments {
-                        return None;
-                    }
-                    expr.select()
-                })
-                .collect()
+            let mut selects = Vec::new();
+            for expr in self.function.expressions() {
+                if expr.is_statement() {
+                    continue;
+                }
+                if !arguments.iter().any(|args| std::ptr::eq(*args, expr)) {
+                    selects.extend(expr.select().map(|select| PlpgsqlSelect {
+                        expr,
+                        argument: None,
+                        select,
+                    }));
+                    continue;
+                }
+                let located = self
+                    .locations()
+                    .map_or(&[][..], |locations| locations.arguments(expr));
+                for (index, argument) in located.iter().enumerate() {
+                    selects.extend(
+                        SelectStmt::parse(&argument.sql).map(|select| PlpgsqlSelect {
+                            expr,
+                            argument: Some(index),
+                            select,
+                        }),
+                    );
+                }
+            }
+            selects
         })
     }
 
-    /// Where `expr`, an expression of the function, is in the statement, see
-    /// [`PlpgsqlLocations::expression`], or the body where it wasn't found.
-    pub fn expression_range(&self, expr: &PLpgSqlExpr) -> Option<TextRange> {
-        self.locations()
-            .and_then(|locations| locations.expression(expr))
+    /// Where `select`, one of [`Self::selects`], is in the statement. `None` where it wasn't
+    /// found.
+    pub fn select_statement(&self, select: &PlpgsqlSelect) -> Option<&EmbeddedStatement> {
+        let locations = self.locations()?;
+        match select.argument {
+            Some(index) => locations.arguments(select.expr).get(index),
+            None => locations.expression(select.expr),
+        }
+    }
+
+    /// Where `select`, one of [`Self::selects`], is, or else the body: where a rule reports a
+    /// finding on it.
+    pub fn select_range(&self, select: &PlpgsqlSelect) -> Option<TextRange> {
+        self.select_statement(select)
             .map(|statement| statement.range)
             .or_else(|| self.body_range())
     }
@@ -570,7 +796,12 @@ impl<'a> PlpgsqlFunctionContext<'a> {
 
     fn scopes(&self) -> Option<&PlpgsqlScopes<'a>> {
         self.scopes
-            .get_or_init(|| PlpgsqlNames::of(&self.stmt.root, self.body, &[]))
+            .get_or_init(|| {
+                let locations = self
+                    .locations()
+                    .map_or(&[][..], |locations| locations.variables.as_slice());
+                PlpgsqlNames::of(&self.stmt.root, self.body, locations)
+            })
             .as_ref()
     }
 
@@ -627,10 +858,12 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     }
 
     /// `expr`, an expression of the function, parsed and resolved against the catalog before
-    /// the statement, with the names in scope at it. `None` where it doesn't parse, and if the
-    /// function's parameters can't be read.
+    /// the statement, with the names in scope at it. `NEW` and `OLD` have the type that
+    /// [`Self::datum_types`] gives them. `None` where it doesn't parse, and if the function's
+    /// parameters can't be read.
     ///
-    /// Cost: a parse and a resolution of the expression, once.
+    /// Cost: a parse and a resolution of the expression, once, and for a trigger function whose
+    /// table is known a copy of the names in scope.
     pub fn resolved(
         &self,
         expr: &PLpgSqlExpr,
@@ -644,12 +877,22 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             .get_or_init(|| {
                 let (expr, function) = expressions.get(index)?;
                 let statement = expr.statement()?;
+                let trigger_context = (self.function.fn_is_trigger()
+                    == PLpgSqlTrigtype::PlpgsqlDmlTrigger)
+                    .then(|| {
+                        let dno = usize::try_from(self.function.new_varno).ok()?;
+                        match self.datum_types(file_context).get(dno)? {
+                            Some(Type::Named(row)) => Some(function.with_trigger_row(row.clone())),
+                            _ => None,
+                        }
+                    })
+                    .flatten();
                 let output = pgls_resolve::resolve(ResolveParams {
                     stmt: &statement,
                     catalog: file_context.catalog(),
                     search_path: file_context.session().search_path(),
-                    function: Some(function),
-                    transition_tables: None,
+                    function: Some(trigger_context.as_ref().unwrap_or(function)),
+                    transition_tables: self.transition_tables(file_context),
                     sql: None,
                     collect_references: false,
                     collect_lookups: false,
@@ -681,10 +924,10 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     }
 
     /// The statements that assign the rows of a query to a list of variables: `INTO` of a SQL
-    /// statement and the targets of a `FOR` loop over a query. A single record target takes the
-    /// whole row, and isn't one.
+    /// statement and the targets of a `FOR` loop over a query, also of constant dynamic SQL, see
+    /// [`Self::dynamic_query`]. A single record target takes the whole row, and isn't one.
     ///
-    /// Cost: [`Self::resolved`] of the query of each such statement.
+    /// Cost: [`Self::resolved`] or [`Self::dynamic_output`] of the query of each such statement.
     pub fn row_targets(&self, file_context: &AnalysedFileContext) -> Vec<PlpgsqlRowTarget<'_>> {
         let function = self.function;
         function
@@ -693,9 +936,11 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             .filter_map(|(statement, stmt)| {
                 let (target, query) = match stmt.node.as_ref()? {
                     Stmt::StmtExecsql(execsql) if execsql.into => {
-                        (execsql.target_dno, execsql.sqlstmt.as_ref()?)
+                        (execsql.target_dno, execsql.sqlstmt.as_ref())
                     }
-                    Stmt::StmtFors(fors) => (fors.var_dno, fors.query.as_ref()?),
+                    Stmt::StmtFors(fors) => (fors.var_dno, fors.query.as_ref()),
+                    Stmt::StmtDynexecute(execute) if execute.into => (execute.target_dno, None),
+                    Stmt::StmtDynfors(fors) => (fors.var_dno, None),
                     _ => return None,
                 };
                 let datum = function.datums.get(usize::try_from(target).ok()?)?;
@@ -710,9 +955,19 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                 {
                     return None;
                 }
-                let output = self.resolved(query, file_context)?.output.as_ref()?;
+                let (range, output) = match query {
+                    Some(query) => (
+                        self.statement_range(statement),
+                        self.resolved(query, file_context)?.output.as_ref()?,
+                    ),
+                    None => {
+                        let query = self.dynamic_query(statement)?;
+                        (Some(query.range), self.dynamic_output(query, file_context)?)
+                    }
+                };
                 Some(PlpgsqlRowTarget {
                     statement,
+                    range,
                     fields: &row.fields,
                     output,
                 })
@@ -821,7 +1076,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                     continue;
                 };
                 assignments.push(PlpgsqlAssignment {
-                    range: self.statement_range(row.statement),
+                    range: row.range,
                     target: PlpgsqlTarget::Variable(dno),
                     target_type,
                     source,
@@ -1005,9 +1260,10 @@ impl<'a> PlpgsqlFunctionContext<'a> {
 
     /// The type of each datum of the function by `dno`, where it is certain, see
     /// [`FunctionContext::plpgsql_datum_types`]. `NEW` and `OLD` of a trigger function have the
-    /// row type of the table of its triggers, see [`Self::trigger_relation`].
+    /// row type of the table of its triggers, see [`AnalysedFileContext::trigger_row`].
     ///
-    /// Cost: a type lookup per parameter and variable, and [`Self::trigger_relation`], once.
+    /// Cost: a type lookup per parameter and variable, and [`AnalysedFileContext::trigger_row`],
+    /// once.
     pub fn datum_types(&self, file_context: &AnalysedFileContext) -> &[Option<Type>] {
         self.datum_types.get_or_init(|| {
             let catalog = file_context.catalog();
@@ -1020,12 +1276,9 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                 catalog,
                 search_path,
             );
-            let row_type = self.trigger_relation(file_context).and_then(|relation| {
-                let info = catalog
-                    .type_(Some(&relation.schema), &relation.name, search_path)
-                    .found()?;
-                (info.kind == Some(pgls_catalog::TypeKind::Composite)).then_some(info.id?)
-            });
+            let row_type = self
+                .dml_trigger_name()
+                .and_then(|name| file_context.trigger_row(name));
             if let Some(row_type) = row_type {
                 for dno in [self.function.new_varno, self.function.old_varno] {
                     if let Some(ty) = usize::try_from(dno).ok().and_then(|dno| types.get_mut(dno)) {
@@ -1037,71 +1290,39 @@ impl<'a> PlpgsqlFunctionContext<'a> {
         })
     }
 
-    /// The table that the triggers that run this trigger function are on, if it is one for all
-    /// of them and each fires for each row, so that `NEW` and `OLD` are rows of the table, like
-    /// plpgsql_check checks a trigger function with the table of its trigger. The triggers are
-    /// the `CREATE TRIGGER` statements of the file that run a function of this name, before or
-    /// after the function, and those of the database. The table is as the function sees it when
-    /// it is created. `None` for a function that isn't a trigger function for `INSERT`, `UPDATE`
-    /// and `DELETE`, if no trigger runs it, if one fires for each statement or is on another
-    /// table, or if a later statement of the file creates, alters or drops a table of the name,
-    /// which may change the row the function gets when the trigger fires.
+    /// The transition tables of the triggers that run this trigger function, to resolve the
+    /// statements of its body with, see [`AnalysedFileContext::transition_tables`]. `None` for a
+    /// function that isn't a trigger function for `INSERT`, `UPDATE` and `DELETE`, and if they
+    /// aren't known.
     ///
-    /// Cost: [`AnalysedFileContext::triggers_of`] and a pass over the triggers of the database.
+    /// Cost: [`AnalysedFileContext::transition_tables`], once.
+    pub fn transition_tables(
+        &self,
+        file_context: &AnalysedFileContext,
+    ) -> Option<&[TransitionTable]> {
+        self.transition_tables
+            .get_or_init(|| file_context.transition_tables(self.dml_trigger_name()?))
+            .as_deref()
+    }
+
+    /// The table that the triggers that run this trigger function are on, if it is one for all
+    /// of them and each fires for each row, see [`AnalysedFileContext::trigger_relation`].
+    /// `None` for a function that isn't a trigger function for `INSERT`, `UPDATE` and `DELETE`.
+    ///
+    /// Cost: [`AnalysedFileContext::trigger_relation`].
     pub fn trigger_relation(&self, file_context: &AnalysedFileContext) -> Option<RelationInfo> {
+        file_context.trigger_relation(self.dml_trigger_name()?)
+    }
+
+    /// The name of this function if it is a trigger function for `INSERT`, `UPDATE` and
+    /// `DELETE`.
+    fn dml_trigger_name(&self) -> Option<&str> {
         if self.function.fn_is_trigger() != PLpgSqlTrigtype::PlpgsqlDmlTrigger {
             return None;
         }
         let NodeEnum::CreateFunctionStmt(create) = &*self.stmt.root else {
             return None;
         };
-        let function = QualifiedName::of(&create.funcname)?;
-        let search_path = file_context.session().search_path();
-        let catalog = file_context.catalog();
-        // The tables, by schema and name, and whether every trigger fires for each row.
-        let mut tables: Vec<(Option<String>, String)> = Vec::new();
-        let mut every_row = true;
-        for trigger in file_context.triggers_of(function.name) {
-            let relation = trigger.relation.as_ref()?;
-            let name = QualifiedName::of_range_var(relation);
-            every_row &= trigger.row;
-            tables.push((name.schema.map(str::to_owned), name.name.to_owned()));
-        }
-        for trigger in catalog.snapshot_triggers_of(function.name) {
-            every_row &= trigger.affected == pgls_catalog::TriggerAffected::Row;
-            tables.push((
-                Some(trigger.table_schema.clone()),
-                trigger.table_name.clone(),
-            ));
-        }
-        if !every_row {
-            return None;
-        }
-        let mut relations = tables.iter().map(|(schema, name)| {
-            catalog
-                .relation(schema.as_deref(), name, search_path)
-                .found()
-        });
-        let first = relations.next()??;
-        let one_table = relations.all(|relation| {
-            relation.is_some_and(|relation| {
-                relation.schema == first.schema && relation.name == first.name
-            })
-        });
-        let changed_later = file_context.later_stmts().iter().any(|stmt| {
-            let named = |relation: Option<&RangeVar>| {
-                relation.is_some_and(|relation| relation.relname == first.name)
-            };
-            match stmt {
-                NodeEnum::CreateStmt(create) => named(create.relation.as_ref()),
-                NodeEnum::AlterTableStmt(alter) => named(alter.relation.as_ref()),
-                NodeEnum::RenameStmt(rename) => named(rename.relation.as_ref()),
-                NodeEnum::DropStmt(_) => stmt.iter().any(|node| {
-                    matches!(node, pgls_query::NodeRef::String(name) if name.sval == first.name)
-                }),
-                _ => false,
-            }
-        });
-        (one_table && !changed_later).then_some(first)
+        Some(QualifiedName::of(&create.funcname)?.name)
     }
 }

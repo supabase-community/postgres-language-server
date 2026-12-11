@@ -1,4 +1,4 @@
-use pgls_query::protobuf::{DefElem, Node};
+use pgls_query::protobuf::{CreateFunctionStmt, DefElem, Node};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 #[cfg(feature = "db")]
@@ -61,6 +61,18 @@ impl Behavior {
             "volatile" => Some(Self::Volatile),
             _ => None,
         }
+    }
+
+    /// The volatility of the function that `create` creates, after `later`, the actions of the
+    /// `ALTER FUNCTION` statements after it: that of the last one that sets it, or `VOLATILE`,
+    /// the default.
+    pub fn of_function(create: &CreateFunctionStmt, later: &[&[Node]]) -> Self {
+        later
+            .iter()
+            .rev()
+            .chain([&create.options.as_slice()])
+            .find_map(|options| Self::of_options(options))
+            .unwrap_or(Self::Volatile)
     }
 
     /// The keyword of the volatility, like `IMMUTABLE`.

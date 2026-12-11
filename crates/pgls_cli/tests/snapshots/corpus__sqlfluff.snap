@@ -73,7 +73,7 @@ check:
   lint/requireConcurrentReindex: 7
   lint/requireEnumValueOrdering: 1
   lint/requireFunctionSchema: 165
-  lint/requireFunctionSearchPath: 23
+  lint/requireFunctionSearchPath: 20
   lint/requireIdleInTransactionTimeout: 232
   lint/requireOperatorSchema: 497
   lint/requireRelationSchema: 617

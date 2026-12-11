@@ -237,6 +237,11 @@ pub fn walk_statements(
             unit_catalog,
             session,
         )
+        .without_body_stmts(|position| {
+            stmts
+                .get(position)
+                .is_some_and(|stmt| stmt.function.is_some())
+        })
         .with_resolve_options(params.resolve)
         .with_positions(
             stmts.iter().map(|stmt| stmt.range.start()).collect(),

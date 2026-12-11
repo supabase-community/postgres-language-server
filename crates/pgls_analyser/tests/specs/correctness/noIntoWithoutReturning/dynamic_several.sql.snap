@@ -1,0 +1,68 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- Constant dynamic SQL with several statements where Postgres needs one, or rows from each.
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+create table items (id int);
+create function f() returns setof int language plpgsql as $$
+declare
+  r record;
+  c refcursor;
+begin
+  open c for execute 'select 1; select 2';
+  for r in execute 'select 1; select 2' loop
+    null;
+  end loop;
+  -- INTO takes the rows of the last statement.
+  execute 'select 1; insert into items values (1)' into r;
+  -- Each statement must return rows.
+  return query execute 'select 1; insert into items values (1)';
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This OPEN opens a cursor over several statements.
+  
+  i Postgres fails with "cannot open multi-query plan as cursor" when it runs it.
+  
+  i Open the cursor over a single query, and run the other statements on their own.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This FOR loop opens a cursor over several statements.
+  
+  i Postgres fails with "cannot open multi-query plan as cursor" when it runs it.
+  
+  i Open the cursor over a single query, and run the other statements on their own.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This INSERT has INTO but no RETURNING.
+  
+  i Without RETURNING it returns no rows, so PL/pgSQL fails when it runs it.
+  
+  i Add RETURNING with the values to store, or use GET DIAGNOSTICS for the number of rows.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This RETURN QUERY runs a INSERT, which returns no rows.
+  
+  i Postgres fails with "INSERT query does not return tuples" when it runs it.
+  
+  i Return the rows of a query, and run the statement on its own.

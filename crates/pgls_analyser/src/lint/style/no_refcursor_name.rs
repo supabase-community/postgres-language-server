@@ -95,15 +95,14 @@ impl LinterRule for NoRefcursorName {
             });
         let names: Vec<&PLpgSqlExpr> = defaults.chain(statements).collect();
 
-        let expressions = function.expressions().zip(plpgsql.selects());
         let mut diagnostics = Vec::new();
-        for (expr, select) in expressions {
-            if !names.iter().any(|name| std::ptr::eq(*name, expr)) {
+        for select in plpgsql.selects() {
+            if !names.iter().any(|name| std::ptr::eq(*name, select.expr)) {
                 continue;
             }
             let constant = select
-                .as_ref()
-                .and_then(|select| select.single_expression())
+                .select
+                .single_expression()
                 .and_then(|target| target.val.as_deref()?.node.as_ref()?.constant());
             let Some(constant) = constant else {
                 continue;
@@ -114,7 +113,7 @@ impl LinterRule for NoRefcursorName {
             diagnostics.push(
                 LinterDiagnostic::new(
                     rule_category!(),
-                    plpgsql.expression_range(expr),
+                    plpgsql.select_range(select),
                     markup! { "This sets the name of a cursor to a constant." },
                 )
                 .note(

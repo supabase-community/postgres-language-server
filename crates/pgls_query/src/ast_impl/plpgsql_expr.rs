@@ -62,14 +62,10 @@ impl PLpgSqlExpr {
     ///
     /// [`PLpgSQL_Expr`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17560
     pub fn select(&self) -> Option<SelectStmt> {
-        let parsed = if self.is_statement() {
-            crate::parse(&self.query)
+        if self.is_statement() {
+            SelectStmt::parse(&self.query)
         } else {
-            crate::parse(&format!("SELECT {}", self.value()?))
-        };
-        match parsed.ok()?.into_root()? {
-            NodeEnum::SelectStmt(select) => Some(*select),
-            _ => None,
+            SelectStmt::parse(&format!("SELECT {}", self.value()?))
         }
     }
 

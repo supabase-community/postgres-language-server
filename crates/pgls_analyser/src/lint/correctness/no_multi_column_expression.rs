@@ -12,8 +12,8 @@ declare_lint_rule! {
     /// ([`transformPLAssignStmt`]), and any other expression, like a condition or a `RETURN`,
     /// with `query returned 2 columns` ([`exec_eval_expr`]).
     ///
-    /// The arguments of a cursor, like `OPEN c(1, 2)`, are a list and aren't reported. An
-    /// expression with a `*`, like `r.*`, isn't reported either: it can return a single column.
+    /// Each argument of a cursor, like `1` and `2` of `OPEN c(1, 2)`, is an expression of its own.
+    /// An expression with a `*`, like `r.*`, isn't reported: it can return a single column.
     ///
     /// [`transformPLAssignStmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L2853
     /// [`exec_eval_expr`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L5703
@@ -61,17 +61,16 @@ impl LinterRule for NoMultiColumnExpression {
         let Some(plpgsql) = ctx.plpgsql() else {
             return Vec::new();
         };
-        let expressions = plpgsql.function().expressions().zip(plpgsql.selects());
         let mut diagnostics = Vec::new();
-        for (expr, select) in expressions {
-            let columns = select.as_ref().map_or(0, |select| select.columns_min());
+        for select in plpgsql.selects() {
+            let columns = select.select.columns_min();
             if columns < 2 {
                 continue;
             }
             diagnostics.push(
                 LinterDiagnostic::new(
                     rule_category!(),
-                    plpgsql.expression_range(expr),
+                    plpgsql.select_range(select),
                     markup! {
                         "This expression returns "{columns}" columns, but PL/pgSQL takes one."
                     },

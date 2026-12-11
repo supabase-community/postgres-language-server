@@ -24,6 +24,12 @@ declare_lint_rule! {
     ///   ([`finalNamespacePath`](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/namespace.c#L4236-L4237)).
     ///   This includes `SET search_path = ''`.
     ///
+    /// The rule reads the function as the file leaves it: an `ALTER FUNCTION` after it, matched
+    /// by name and argument types, sets or resets its `search_path` too, also under the name that
+    /// a later `RENAME TO` or `SET SCHEMA` gives it, and a `CREATE OR REPLACE` after it replaces
+    /// its options, so only that statement is checked. Statements after a `DROP FUNCTION` of it
+    /// are of another function.
+    ///
     /// A `search_path` set `FROM CURRENT` is the one of the session that creates the function,
     /// which the rule doesn't know, so only a missing one is reported there. A SQL function with a
     /// SQL-standard body (`BEGIN ATOMIC` or `RETURN`) is skipped: Postgres resolves its names when
@@ -81,20 +87,29 @@ impl LinterRule for RequireFunctionSearchPath {
         {
             return Vec::new();
         }
+        // A later `ALTER FUNCTION` changes the options; a later `CREATE OR REPLACE` replaces them.
+        let Some(later) = ctx.later_function_actions(create_fn) else {
+            return Vec::new();
+        };
         let tokens = ctx.tokens();
+        let name = tokens.and_then(|tokens| tokens.function_name());
         let kind = if create_fn.is_procedure {
             "Procedure"
         } else {
             "Function"
         };
 
-        let Some((option, setting)) = create_fn.search_path_setting() else {
-            let security_definer = DefElem::find(&create_fn.options, "security")
+        let Some((option, setting)) = create_fn.search_path_setting(&later) else {
+            let security_definer = later
+                .iter()
+                .rev()
+                .chain([&create_fn.options.as_slice()])
+                .find_map(|options| DefElem::find(options, "security"))
                 .and_then(DefElem::bool_value)
                 .unwrap_or(false);
             let diagnostic = LinterDiagnostic::new(
                 rule_category!(),
-                tokens.and_then(|tokens| tokens.function_name()),
+                name,
                 markup! { {kind}" doesn't set the "<Emphasis>"search_path"</Emphasis>"." },
             )
             .detail(
@@ -117,6 +132,13 @@ impl LinterRule for RequireFunctionSearchPath {
         let Some(values) = setting.string_values() else {
             return Vec::new();
         };
+        // The locations of a setting of a later `ALTER FUNCTION` are in that statement, so its
+        // findings point at the name of the function.
+        let tokens = tokens.filter(|_| {
+            create_fn.options.iter().any(|own| {
+                matches!(&own.node, Some(NodeEnum::DefElem(own)) if std::ptr::eq(own.as_ref(), option))
+            })
+        });
 
         let mut diagnostics = Vec::new();
         // Like plpgsql_check, the first occurrence counts, and a name only matches as written.
@@ -129,7 +151,7 @@ impl LinterRule for RequireFunctionSearchPath {
             diagnostics.push(
                 LinterDiagnostic::new(
                     rule_category!(),
-                    tokens.and_then(|tokens| tokens.range_at(location)),
+                    tokens.and_then(|tokens| tokens.range_at(location)).or(name),
                     markup! { <Emphasis>"pg_catalog"</Emphasis>" isn't first on the "<Emphasis>"search_path"</Emphasis>" of the "{kind.to_lowercase()}"." },
                 )
                 .detail(
@@ -151,7 +173,7 @@ impl LinterRule for RequireFunctionSearchPath {
             diagnostics.push(
                 LinterDiagnostic::new(
                     rule_category!(),
-                    span,
+                    span.or(name),
                     markup! { <Emphasis>"pg_temp"</Emphasis>" isn't on the "<Emphasis>"search_path"</Emphasis>" of the "{kind.to_lowercase()}"." },
                 )
                 .detail(
@@ -198,6 +220,35 @@ mod tests {
                 "create function f() returns int language sql SET search_path TO '' as 'select 1'"
             ),
             ["SET search_path TO ''"]
+        );
+    }
+
+    #[test]
+    fn points_at_the_name_for_a_search_path_of_a_later_alter() {
+        assert_eq!(
+            spans(
+                "create function app.f() returns int language sql as 'select 1';
+                alter function app.f() set search_path = app, pg_catalog"
+            ),
+            ["app.f", "app.f"]
+        );
+    }
+
+    /// Later statements follow the function to its new name and schema, and stop at its drop.
+    #[test]
+    fn follows_renames_and_moves_until_a_drop() {
+        assert_eq!(
+            spans(
+                "create function app.renamed() returns int language sql as 'select 1';
+                alter function app.renamed() rename to other_name;
+                alter function app.other_name set schema other;
+                alter function other.other_name() set search_path = pg_catalog, pg_temp;
+                create function app.dropped() returns int language sql as 'select 1';
+                drop function app.dropped();
+                create or replace function app.dropped() returns int language sql as 'select 1';
+                alter function app.dropped() set search_path = pg_catalog, pg_temp;"
+            ),
+            ["app.dropped"]
         );
     }
 }

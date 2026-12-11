@@ -21,6 +21,9 @@ declare_lint_rule! {
     ///   `RELEASE SAVEPOINT` or `PREPARE TRANSACTION`, anywhere in PL/pgSQL
     ///   ([`_SPI_execute_plan`](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L2646)).
     ///   A block with an `EXCEPTION` clause does what a savepoint would.
+    /// - A transaction command, `COMMIT` and `ROLLBACK` too, in a constant string of `EXECUTE`,
+    ///   like `EXECUTE 'COMMIT'`, also in a procedure
+    ///   ([`exec_stmt_dynexecute`](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4530)).
     ///
     /// Postgres accepts the function, so the mistake only shows when the statement runs. A
     /// procedure or `DO` block that runs inside a transaction block, or is called by a function,
@@ -77,6 +80,7 @@ impl LinterRule for NoTransactionControlInFunction {
             matches!(ctx.stmt(), NodeEnum::CreateFunctionStmt(create) if !create.is_procedure);
         let flow = &plpgsql.flow().statements;
         let queries = plpgsql.queries();
+        let dynamic = plpgsql.dynamic_queries();
         let mut diagnostics = Vec::new();
         for (index, stmt) in plpgsql.function().statements().enumerate() {
             let command = match &stmt.node {
@@ -98,6 +102,26 @@ impl LinterRule for NoTransactionControlInFunction {
                             .note("Use a block with an EXCEPTION clause to roll back part of the work."),
                         );
                     }
+                    continue;
+                }
+                Some(Node::StmtDynexecute(_)) => {
+                    let commands = dynamic
+                        .get(index)
+                        .into_iter()
+                        .flatten()
+                        .filter(|query| matches!(query.root, NodeEnum::TransactionStmt(_)));
+                    diagnostics.extend(commands.map(|query| {
+                        LinterDiagnostic::new(
+                            rule_category!(),
+                            Some(query.range),
+                            markup! { "EXECUTE can't run a transaction command." },
+                        )
+                        .detail(
+                            None,
+                            "It fails when it runs, also in a procedure: PL/pgSQL doesn't run transaction commands as dynamic SQL.",
+                        )
+                        .note("Run COMMIT or ROLLBACK as statements of a procedure, or use a block with an EXCEPTION clause to roll back part of the work.")
+                    }));
                     continue;
                 }
                 _ => continue,

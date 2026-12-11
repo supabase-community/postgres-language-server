@@ -36,6 +36,10 @@ declare_lint_rule! {
     /// `IMMUTABLE`, it casts only literals, and no value of it has a type that Postgres may
     /// convert with a function that isn't `IMMUTABLE`, like `timestamptz`, `date` or `regclass`.
     ///
+    /// The volatility is the one the file leaves the function with, like for
+    /// `noWriteInStableFunction`: a later `ALTER FUNCTION` changes it, and a later
+    /// `CREATE OR REPLACE` replaces the function, so only that statement is checked.
+    ///
     /// A `STABLE` function sees the snapshot of the statement that calls it, not the changes
     /// that statement makes. Check that the callers don't rely on them before you change it.
     ///
@@ -82,8 +86,16 @@ impl LinterRule for PreferLowerVolatility {
         let NodeEnum::CreateFunctionStmt(create) = ctx.stmt() else {
             return Vec::new();
         };
-        let declared = Behavior::of_options(&create.options).unwrap_or(Behavior::Volatile);
-        if create.is_procedure || declared == Behavior::Immutable || Self::returns_nothing(create) {
+        if create.is_procedure || Self::returns_nothing(create) {
+            return Vec::new();
+        }
+        // A later `ALTER FUNCTION` changes the volatility; a later `CREATE OR REPLACE` replaces
+        // it.
+        let Some(later) = ctx.later_function_actions(create) else {
+            return Vec::new();
+        };
+        let declared = Behavior::of_function(create, &later);
+        if declared == Behavior::Immutable {
             return Vec::new();
         }
         let Some(plpgsql) = ctx.plpgsql() else {
@@ -94,13 +106,18 @@ impl LinterRule for PreferLowerVolatility {
             return Vec::new();
         }
         // The queries and expressions of the body, as the analyser parsed them for the rules
-        // that run on each. One of them that wasn't found or doesn't parse is unknown.
+        // that run on each. One of them that wasn't found or doesn't parse is unknown. The
+        // arguments of a cursor are one statement each.
         let body: Vec<_> = plpgsql
             .body_statements()
             .iter()
             .filter(|stmt| stmt.is_plpgsql())
             .collect();
-        if body.len() != function.expressions().count() {
+        let arguments: usize = function
+            .statements()
+            .filter_map(|stmt| Some(function.cursor_parameters(stmt)?.len().saturating_sub(1)))
+            .sum();
+        if body.len() != function.expressions().count() + arguments {
             return Vec::new();
         }
         let search_path = ctx.session().search_path();
@@ -210,6 +227,7 @@ impl PreferLowerVolatility {
                 catalog: ctx.catalog(),
                 search_path,
                 function: stmt.function.as_ref(),
+                // Trigger functions return nothing, so they aren't checked.
                 transition_tables: None,
                 sql: stmt.sql.as_deref(),
                 collect_references: true,

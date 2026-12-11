@@ -2,7 +2,7 @@ use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, RuleScope};
 use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
-use pgls_query::protobuf::{SelectStmt, Token};
+use pgls_query::protobuf::Token;
 use pgls_text_size::TextRange;
 
 declare_lint_rule! {
@@ -63,32 +63,29 @@ impl LinterRule for NoLabeledExpression {
         let Some(plpgsql) = ctx.plpgsql() else {
             return Vec::new();
         };
-        let expressions = plpgsql.function().expressions().zip(plpgsql.selects());
         let mut diagnostics = Vec::new();
-        for (expr, select) in expressions {
-            let Some(target) = select.as_ref().and_then(SelectStmt::single_expression) else {
+        for select in plpgsql.selects() {
+            let Some(target) = select.select.single_expression() else {
                 continue;
             };
             if target.name.is_empty() {
                 continue;
             }
             // The label is the last token of a single expression, like `and` of `v = 10 and`.
-            let label = plpgsql
-                .locations()
-                .and_then(|locations| locations.expression(expr))
-                .and_then(|statement| {
-                    let scanned = pgls_query::scan(&statement.sql).ok()?;
-                    let last = scanned.tokens.iter().rev().find(|token| {
+            let label = plpgsql.select_statement(select).and_then(|statement| {
+                let scanned = pgls_query::scan(&statement.sql).ok()?;
+                let last =
+                    scanned.tokens.iter().rev().find(|token| {
                         !matches!(token.token(), Token::SqlComment | Token::CComment)
                     })?;
-                    let range: TextRange = last.range()?;
-                    Some(statement.source_range(range))
-                });
+                let range: TextRange = last.range()?;
+                Some(statement.source_range(range))
+            });
             // The whole expression, where plpgsql_check reports the label too: at its start.
             diagnostics.push(
                 LinterDiagnostic::new(
                     rule_category!(),
-                    plpgsql.expression_range(expr),
+                    plpgsql.select_range(select),
                     markup! {
                         "The word "<Emphasis>{target.name}</Emphasis>" after this expression is a label."
                     },
@@ -123,6 +120,26 @@ mod tests {
                 end $$"
             ),
             ["10 y", "v := 10 x", "v = 10 and", "v as \"Label\""]
+        );
+    }
+
+    /// An argument of a cursor is an expression of its own, also where it names its parameter out
+    /// of their order. The names of named arguments aren't labels.
+    #[test]
+    fn points_at_an_argument_of_a_cursor() {
+        assert_eq!(
+            spans(
+                "create function f(x int) returns void language plpgsql as $$
+                declare c cursor (k int, m int) for select k + m;
+                begin
+                  open c(x y, 2);
+                  close c;
+                  open c(m := 1, k := x z);
+                  close c;
+                  open c(m := 1, k := x);
+                end $$"
+            ),
+            ["x y", "x z"]
         );
     }
 

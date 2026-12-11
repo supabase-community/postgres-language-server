@@ -71,15 +71,19 @@ impl Report {
             .variables
             .iter()
             .flat_map(|variable| &variable.expressions)
-            .chain(
-                locations
-                    .statements
-                    .iter()
-                    .flat_map(|stmt| &stmt.expressions),
-            );
-        for expression in expressions {
+            .map(|expression| (expression, false))
+            .chain(locations.statements.iter().flat_map(|stmt| {
+                // The arguments of a cursor are found one by one.
+                let arguments = stmt.stmt.cursor_arguments();
+                stmt.expressions.iter().map(move |expression| {
+                    let is_arguments =
+                        arguments.is_some_and(|arguments| std::ptr::eq(expression.expr, arguments));
+                    (expression, is_arguments && !stmt.arguments.is_empty())
+                })
+            }));
+        for (expression, found) in expressions {
             self.expressions += 1;
-            if expression.statement.is_none() {
+            if expression.statement.is_none() && !found {
                 let query: String = expression
                     .expr
                     .query

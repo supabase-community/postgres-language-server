@@ -2,6 +2,4 @@
 source: crates/pgls_query_ext/tests/plpgsql_regress.rs
 expression: snapshot
 ---
-479 bodies, 1762 statements, 1692 expressions, 2 not located, 0 not parsed without a catalog
-plpgsql:1963: expression "$1 AS param1, $2 AS param12"
-plpgsql:2041: expression "42/0 AS p1, 77 AS p2"
+479 bodies, 1762 statements, 1692 expressions, 0 not located, 0 not parsed without a catalog
