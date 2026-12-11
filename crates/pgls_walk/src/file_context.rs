@@ -3,10 +3,10 @@
 use std::cell::OnceCell;
 
 use pgls_catalog::typing::TypeId;
-use pgls_catalog::{Catalog, RelationInfo, Session, TriggerAffected, TypeKind};
+use pgls_catalog::{Catalog, RelationInfo, Session, Trigger, TriggerAffected, TypeKind};
 use pgls_query::{
     NodeEnum, QualifiedName,
-    protobuf::{AlterTableType, CreateTrigStmt, RangeVar},
+    protobuf::{AlterTableType, CreateTrigStmt, ObjectType, RangeVar},
 };
 use pgls_resolve::{FunctionContext, Resolution, ResolveParams, TransitionTable, resolve};
 use pgls_text_size::TextSize;
@@ -55,6 +55,9 @@ pub struct AnalysedFileContext<'a> {
     /// drop a function ([`NodeEnum::function_objects`]), as the name of the function without its
     /// schema and the position of the statement, sorted, see [`Self::later_function_stmts`].
     function_stmts: Vec<(&'a str, usize)>,
+    /// Whether each statement, by position, is one of a function body, which runs when the
+    /// function is called, see [`Self::without_body_stmts`]. Empty if none is.
+    in_body: Vec<bool>,
     stmt_count: usize,
     catalog: Catalog,
     /// The catalog that the statements of a PL/pgSQL body see, once one of them changed it: the
@@ -76,11 +79,11 @@ pub struct AnalysedFileContext<'a> {
     resolve_options: ResolveOptions,
     /// The resolution of the current statement, once something asked for it.
     resolution: OnceCell<Resolution>,
-    /// The indices in `stmts` of the `CREATE TRIGGER` statements, sorted by the name of the
-    /// function they execute, once needed, see [`Self::triggers_of`].
-    triggers: OnceCell<Vec<usize>>,
+    /// The statements that create, drop or rename a trigger, once needed, see
+    /// [`Self::triggers_of`].
+    triggers: OnceCell<TriggerIndex>,
     /// The indices in `stmts` of the statements that may change a relation, once needed, see
-    /// [`Self::changes_relation_later`].
+    /// [`Self::later_relation_changes`].
     relation_changes: OnceCell<Vec<usize>>,
 }
 
@@ -111,6 +114,7 @@ impl<'a> AnalysedFileContext<'a> {
             stmts,
             pos: 0,
             function_stmts,
+            in_body: Vec::new(),
             stmt_count: stmts.len(),
             catalog,
             body_catalog: None,
@@ -128,11 +132,22 @@ impl<'a> AnalysedFileContext<'a> {
     }
 
     /// Leaves the statements of function bodies, by position, out of
-    /// [`Self::later_function_stmts`]: they run when the function is called, not with the file.
+    /// [`Self::later_function_stmts`] and of the statements that drop triggers, see
+    /// [`Self::triggers_of`]: they run when the function is called, not with the file.
+    ///
+    /// Cost: a pass over the statements.
     pub fn without_body_stmts(mut self, in_body: impl Fn(usize) -> bool) -> Self {
+        self.in_body = (0..self.stmts.len()).map(in_body).collect();
+        let in_body = &self.in_body;
         self.function_stmts
-            .retain(|&(_, position)| !in_body(position));
+            .retain(|&(_, position)| !in_body.get(position).is_some_and(|&in_body| in_body));
         self
+    }
+
+    /// Whether the statement at `position` is one of a function body, see
+    /// [`Self::without_body_stmts`].
+    fn in_body(&self, position: usize) -> bool {
+        self.in_body.get(position).is_some_and(|&in_body| in_body)
     }
 
     /// Sets what the resolution of each statement collects.
@@ -332,53 +347,45 @@ impl<'a> AnalysedFileContext<'a> {
 
     /// The transition tables of the triggers that run `function`, a PL/pgSQL trigger function for
     /// `INSERT`, `UPDATE` and `DELETE`, of its name: those of the `CREATE TRIGGER` statements of
-    /// the file, before or after it, and of the triggers of the database ([`CreateTrigger`]).
-    /// `None` if no trigger that runs it is known, like when a later migration creates it, or
-    /// after a statement the catalog can't model: a trigger may give any name to its transition
-    /// tables.
+    /// the file, before or after it, and of the triggers of the database ([`CreateTrigger`]),
+    /// but not those that the file drops before it, see [`Self::triggers_of`]. `None` if no
+    /// trigger that runs it is known, like when a later migration creates it, or after a
+    /// statement the catalog can't model: a trigger may give any name to its transition tables.
     ///
-    /// A transition table has the columns of the table of its trigger. Its
-    /// [`TransitionTable::table`] is only set if every trigger that names it is on that table, as
-    /// the function sees it, and no later statement of the file changes a table of its name, like
-    /// [`Self::changes_relation_later`].
+    /// A transition table has the columns of the table of its triggers, as they see it, see
+    /// [`Self::trigger_table`]. Its [`TransitionTable::columns`] are only set if every trigger
+    /// that names it is on that table.
     ///
-    /// Cost: [`Self::triggers_of`], a pass over the triggers of the database, a lookup of the
-    /// table of each trigger with transition tables, and [`Self::changes_relation_later`] once
-    /// per table.
+    /// Cost: [`Self::triggers_of`], a pass over the triggers of the database, and
+    /// [`Self::trigger_table`] for each trigger with transition tables.
     ///
     /// [`CreateTrigger`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/trigger.c#L161
     pub fn transition_tables(&self, function: &str) -> Option<Vec<TransitionTable>> {
-        let catalog = self.catalog();
-        if catalog.is_tainted() {
+        if self.catalog().is_tainted() {
             return None;
         }
-        let search_path = self.session.search_path();
         let mut triggers = 0usize;
-        let mut tables: Vec<TransitionTable> = Vec::new();
-        let mut add = |name: &str, table: &Option<(String, String)>| match tables
-            .iter_mut()
-            .find(|known| known.name == name)
-        {
-            Some(known) if known.table != *table => known.table = None,
-            Some(_) => {}
-            None => tables.push(TransitionTable {
-                name: name.to_owned(),
-                table: table.clone(),
-            }),
+        // Each transition table with the table of its triggers.
+        let mut tables: Vec<(String, Option<RelationInfo>)> = Vec::new();
+        let mut add = |name: &str, table: &Option<RelationInfo>| {
+            let key = |table: &Option<RelationInfo>| {
+                table
+                    .as_ref()
+                    .map(|table| (table.schema.clone(), table.name.clone()))
+            };
+            match tables.iter_mut().find(|(known, _)| known == name) {
+                Some((_, known)) if key(known) != key(table) => *known = None,
+                Some(_) => {}
+                None => tables.push((name.to_owned(), table.clone())),
+            }
         };
-        // The table of a trigger, by schema and name, as the function sees it.
-        let table_of = |schema: Option<&str>, name: &str| {
-            let relation = catalog.relation(schema, name, search_path).found()?;
-            Some((relation.schema, relation.name))
-        };
-        for trigger in self.triggers_of(function) {
+        for (index, trigger) in self.triggers_of(function) {
             triggers += 1;
             if trigger.transition_rels.is_empty() {
                 continue;
             }
             let table = trigger.relation.as_ref().and_then(|relation| {
-                let name = QualifiedName::of_range_var(relation);
-                table_of(name.schema, name.name)
+                self.trigger_table(QualifiedName::of_range_var(relation), Some(index))
             });
             for relation in &trigger.transition_rels {
                 if let Some(NodeEnum::TriggerTransition(transition)) = &relation.node {
@@ -386,12 +393,12 @@ impl<'a> AnalysedFileContext<'a> {
                 }
             }
         }
-        for trigger in catalog.snapshot_triggers_of(function) {
+        for trigger in self.snapshot_triggers_of(function) {
             triggers += 1;
             if trigger.old_table.is_none() && trigger.new_table.is_none() {
                 continue;
             }
-            let table = table_of(Some(&trigger.table_schema), &trigger.table_name);
+            let table = self.trigger_table(Self::snapshot_trigger_table(trigger), None);
             for name in trigger.old_table.iter().chain(&trigger.new_table) {
                 add(name, &table);
             }
@@ -399,25 +406,27 @@ impl<'a> AnalysedFileContext<'a> {
         if triggers == 0 {
             return None;
         }
-        for transition in &mut tables {
-            if transition
-                .table
-                .as_ref()
-                .is_some_and(|(_, name)| self.changes_relation_later(name))
-            {
-                transition.table = None;
-            }
-        }
-        Some(tables)
+        Some(
+            tables
+                .into_iter()
+                .map(|(name, table)| TransitionTable {
+                    name,
+                    columns: table.and_then(|table| table.columns),
+                })
+                .collect(),
+        )
     }
 
-    /// Whether a statement after the current one creates, alters, renames or drops a relation
-    /// named `name`, in any schema, which may change the rows of the table that a trigger
-    /// function gets when its trigger fires.
+    /// The statements after the current one that create, alter, rename or drop a relation named
+    /// `name`, in any schema, which may change the rows of the table that a trigger function
+    /// gets when its trigger fires, in order, with their index in `stmts`.
     ///
     /// Cost: a pass over the statements once, to find those that may change a relation, then a
     /// pass over the later ones.
-    pub fn changes_relation_later(&self, name: &str) -> bool {
+    fn later_relation_changes<'s>(
+        &'s self,
+        name: &'s str,
+    ) -> impl Iterator<Item = (usize, &'a NodeEnum)> + 's {
         let stmts = self.stmts;
         let changes = self.relation_changes.get_or_init(|| {
             stmts
@@ -436,14 +445,15 @@ impl<'a> AnalysedFileContext<'a> {
                 .collect()
         });
         let later = changes.partition_point(|&index| index <= self.pos);
-        let named =
-            |relation: Option<&RangeVar>| relation.is_some_and(|relation| relation.relname == name);
+        let named = move |relation: Option<&RangeVar>| {
+            relation.is_some_and(|relation| relation.relname == name)
+        };
         changes
             .get(later..)
             .unwrap_or_default()
             .iter()
-            .filter_map(|&index| stmts.get(index))
-            .any(|stmt| match stmt {
+            .filter_map(|&index| Some((index, *stmts.get(index)?)))
+            .filter(move |(_, stmt)| match stmt {
                 NodeEnum::CreateStmt(create) => named(create.relation.as_ref()),
                 NodeEnum::AlterTableStmt(alter) => named(alter.relation.as_ref()),
                 NodeEnum::RenameStmt(rename) => named(rename.relation.as_ref()),
@@ -454,56 +464,90 @@ impl<'a> AnalysedFileContext<'a> {
             })
     }
 
+    /// The table `table` of a trigger, as the `CREATE TRIGGER` at the index `trigger` in `stmts`
+    /// sees it, or a trigger of the database if `None`: as the current statement sees it if no
+    /// later statement changes a table of its name, see [`Self::later_relation_changes`]. If it
+    /// doesn't exist yet, and the only later change is the `CREATE TABLE` that creates it,
+    /// before the trigger, it is the table this statement creates: a trigger runs on its table
+    /// as it is when the trigger is created. `None` if a later statement changes it otherwise,
+    /// or it isn't certain.
+    ///
+    /// Cost: a relation lookup and [`Self::later_relation_changes`], and for a table that the
+    /// file creates later, [`Catalog::created_table`].
+    fn trigger_table(
+        &self,
+        table: QualifiedName<'_>,
+        trigger: Option<usize>,
+    ) -> Option<RelationInfo> {
+        let catalog = self.catalog();
+        let search_path = self.session.search_path();
+        let found = catalog.relation(table.schema, table.name, search_path);
+        let mut changes = self.later_relation_changes(table.name);
+        match (changes.next(), changes.next()) {
+            (None, _) => found.found(),
+            (Some((created, NodeEnum::CreateStmt(create))), None)
+                if found.is_missing()
+                    && !create.if_not_exists
+                    && !self.in_body(created)
+                    && trigger.is_some_and(|trigger| created < trigger) =>
+            {
+                // Where the trigger finds it: in its schema, or in one of the search path, where
+                // no table of its name was.
+                catalog
+                    .created_table(create, search_path)
+                    .filter(|created| match table.schema {
+                        Some(schema) => schema == created.schema,
+                        None => search_path.contains(&created.schema),
+                    })
+            }
+            _ => None,
+        }
+    }
+
     /// The table that the triggers that run the trigger function `function` are on, if it is one
     /// for all of them and each fires for each row, so that `NEW` and `OLD` are rows of the
     /// table, like plpgsql_check checks a trigger function with the table of its trigger. The
     /// triggers are the `CREATE TRIGGER` statements of the file that run a function of this
-    /// name, before or after the function, see [`Self::triggers_of`], and those of the database.
-    /// The table is as the current statement sees it. `None` if no trigger runs the function, if
-    /// one fires for each statement or is on another table, or if a later statement of the file
-    /// creates, alters or drops a table of the name, which may change the row the function gets
-    /// when the trigger fires.
+    /// name, before or after the function, and those of the database, but not those that the
+    /// file drops before it, see [`Self::triggers_of`]. The table is as the triggers see it, see
+    /// [`Self::trigger_table`]. `None` if no trigger runs the function, if one fires for each
+    /// statement or is on another table, or if a later statement of the file changes the table,
+    /// which may change the row the function gets when the trigger fires.
     ///
-    /// Cost: [`Self::triggers_of`], a pass over the triggers of the database, a relation lookup
-    /// per trigger, and [`Self::changes_relation_later`].
+    /// Cost: [`Self::triggers_of`], a pass over the triggers of the database, and
+    /// [`Self::trigger_table`] per trigger.
     pub fn trigger_relation(&self, function: &str) -> Option<RelationInfo> {
-        let search_path = self.session.search_path();
-        let catalog = self.catalog();
-        // The tables, by schema and name, and whether every trigger fires for each row.
-        let mut tables: Vec<(Option<String>, String)> = Vec::new();
+        // The tables, by name and the index of their trigger in `stmts`, and whether every
+        // trigger fires for each row.
+        let mut tables: Vec<(QualifiedName<'_>, Option<usize>)> = Vec::new();
         let mut every_row = true;
-        for trigger in self.triggers_of(function) {
+        for (index, trigger) in self.triggers_of(function) {
             let relation = trigger.relation.as_ref()?;
-            let name = QualifiedName::of_range_var(relation);
             every_row &= trigger.row;
-            tables.push((name.schema.map(str::to_owned), name.name.to_owned()));
+            tables.push((QualifiedName::of_range_var(relation), Some(index)));
         }
-        for trigger in catalog.snapshot_triggers_of(function) {
+        for trigger in self.snapshot_triggers_of(function) {
             every_row &= trigger.affected == TriggerAffected::Row;
-            tables.push((
-                Some(trigger.table_schema.clone()),
-                trigger.table_name.clone(),
-            ));
+            tables.push((Self::snapshot_trigger_table(trigger), None));
         }
         if !every_row {
             return None;
         }
-        let mut relations = tables.iter().map(|(schema, name)| {
-            catalog
-                .relation(schema.as_deref(), name, search_path)
-                .found()
-        });
+        let mut relations = tables
+            .into_iter()
+            .map(|(table, trigger)| self.trigger_table(table, trigger));
         let first = relations.next()??;
         let one_table = relations.all(|relation| {
             relation.is_some_and(|relation| {
                 relation.schema == first.schema && relation.name == first.name
             })
         });
-        (one_table && !self.changes_relation_later(&first.name)).then_some(first)
+        one_table.then_some(first)
     }
 
     /// The row type of [`Self::trigger_relation`]: the type of `NEW` and `OLD` of the trigger
-    /// function `function`.
+    /// function `function`. `None` for a table that the catalog of the current statement doesn't
+    /// have yet, see [`Self::trigger_table`].
     ///
     /// Cost: [`Self::trigger_relation`] and a type lookup.
     pub fn trigger_row(&self, function: &str) -> Option<TypeId> {
@@ -523,13 +567,16 @@ impl<'a> AnalysedFileContext<'a> {
 
     /// The `CREATE TRIGGER` statements of the file, or of its section, that execute a function
     /// named `function`, in any schema, before and after the current statement: a trigger
-    /// function runs from the triggers created after it too.
+    /// function runs from the triggers created after it too. In order, with their index in
+    /// `stmts`. Leaves out those that a statement before the current one drops, which don't run
+    /// a function created by the current statement, see [`Self::drops_trigger`].
     ///
-    /// Cost: a pass over the statements and a sort of the triggers once, then a binary search.
+    /// Cost: a pass over the statements and sorts once, then a binary search, and
+    /// [`Self::drops_trigger`] for each trigger.
     pub fn triggers_of<'s>(
         &'s self,
         function: &'s str,
-    ) -> impl Iterator<Item = &'a CreateTrigStmt> + 's {
+    ) -> impl Iterator<Item = (usize, &'a CreateTrigStmt)> + 's {
         let stmts = self.stmts;
         // The trigger at an index of `stmts`, with the name of the function it executes.
         let trigger = move |index: usize| match stmts.get(index) {
@@ -538,21 +585,149 @@ impl<'a> AnalysedFileContext<'a> {
             }
             _ => None,
         };
-        let triggers = self.triggers.get_or_init(|| {
-            let mut triggers: Vec<_> = (0..stmts.len())
-                .filter_map(|index| Some((trigger(index)?.1, index)))
-                .collect();
-            triggers.sort_unstable();
-            triggers.into_iter().map(|(_, index)| index).collect()
-        });
-        let first = triggers
+        let created = &self.trigger_index().created;
+        let first = created
             .partition_point(|&index| trigger(index).is_some_and(|(_, name)| name < function));
-        triggers
+        created
             .get(first..)
             .unwrap_or_default()
             .iter()
-            .map_while(move |&index| trigger(index).filter(|(_, name)| *name == function))
-            .map(|(trigger, _)| trigger)
+            .map_while(move |&index| {
+                let (trigger, _) = trigger(index).filter(|(_, name)| *name == function)?;
+                Some((index, trigger))
+            })
+            .filter(move |&(index, trigger)| {
+                !trigger.relation.as_ref().is_some_and(|relation| {
+                    self.drops_trigger(
+                        &trigger.trigname,
+                        QualifiedName::of_range_var(relation),
+                        Some(index),
+                    )
+                })
+            })
+    }
+
+    /// The triggers of the database that execute a function named `function`, in any schema,
+    /// see [`Catalog::snapshot_triggers_of`], but not those that a statement before the current
+    /// one drops, see [`Self::drops_trigger`].
+    ///
+    /// Cost: a pass over the triggers of the database, and [`Self::drops_trigger`] for each
+    /// trigger of the function.
+    fn snapshot_triggers_of<'s>(
+        &'s self,
+        function: &'s str,
+    ) -> impl Iterator<Item = &'s Trigger> + 's {
+        self.catalog()
+            .snapshot_triggers_of(function)
+            .filter(|trigger| {
+                !self.drops_trigger(&trigger.name, Self::snapshot_trigger_table(trigger), None)
+            })
+    }
+
+    /// The name of the table of `trigger`, a trigger of the database.
+    fn snapshot_trigger_table(trigger: &Trigger) -> QualifiedName<'_> {
+        QualifiedName {
+            catalog: None,
+            schema: Some(&trigger.table_schema),
+            name: &trigger.table_name,
+        }
+    }
+
+    /// Whether a `DROP TRIGGER` of the file before the current statement, and after the trigger
+    /// `name` on `table` was created by the statement at the index `created` in `stmts`, or in
+    /// the database if `None`, drops it ([`RemoveTriggerById`]). Then the trigger doesn't run a
+    /// function that the current statement creates. Not if the file renames a trigger of the
+    /// name: a later drop of the name may then drop nothing. The tables are the same if they
+    /// have the same schema and name, or are the same relation as the current statement sees
+    /// them.
+    ///
+    /// Cost: a binary search over the drops and renames of triggers, and a relation lookup for
+    /// each drop of the name whose table has another schema.
+    ///
+    /// [`RemoveTriggerById`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/trigger.c#L1285
+    fn drops_trigger(&self, name: &str, table: QualifiedName<'_>, created: Option<usize>) -> bool {
+        let changed = &self.trigger_index().changed;
+        let first = changed.partition_point(|&index| {
+            self.changed_trigger(index)
+                .is_some_and(|(other, _)| other < name)
+        });
+        let schema = |name: QualifiedName<'_>| {
+            let relation = self
+                .catalog()
+                .relation(name.schema, name.name, self.session.search_path())
+                .found()?;
+            Some(relation.schema)
+        };
+        let same_table = |other: QualifiedName<'_>| {
+            other.name == table.name
+                && (other.schema == table.schema
+                    || schema(other).is_some_and(|other| schema(table) == Some(other)))
+        };
+        let mut dropped = false;
+        for (index, on) in changed
+            .get(first..)
+            .unwrap_or_default()
+            .iter()
+            .map_while(|&index| {
+                let (other, on) = self.changed_trigger(index)?;
+                (other == name).then_some((index, on))
+            })
+        {
+            // A rename.
+            let Some(on) = on else {
+                return false;
+            };
+            dropped |=
+                index < self.pos && created.is_none_or(|created| created < index) && same_table(on);
+        }
+        dropped
+    }
+
+    /// The trigger that the statement at `index` in `stmts` drops, by name and with the name of
+    /// its table, or renames, by its old name and without a table. `None` if it does neither.
+    fn changed_trigger(&self, index: usize) -> Option<(&'a str, Option<QualifiedName<'a>>)> {
+        match *self.stmts.get(index)? {
+            NodeEnum::DropStmt(drop) => {
+                let (trigger, table) = drop.triggers().next()?;
+                Some((trigger, Some(table)))
+            }
+            NodeEnum::RenameStmt(rename) if rename.rename_type() == ObjectType::ObjectTrigger => {
+                Some((&rename.subname, None))
+            }
+            _ => None,
+        }
+    }
+
+    /// The statements of the file that create, drop or rename a trigger, see
+    /// [`TriggerIndex`].
+    ///
+    /// Cost: a pass over the statements and sorts, once.
+    fn trigger_index(&self) -> &TriggerIndex {
+        self.triggers.get_or_init(|| {
+            let mut created = Vec::new();
+            let mut changed = Vec::new();
+            for (index, &stmt) in self.stmts.iter().enumerate() {
+                if let NodeEnum::CreateTrigStmt(trigger) = stmt
+                    && let Some(function) = QualifiedName::of(&trigger.funcname)
+                {
+                    created.push((function.name, index));
+                }
+                // A drop in a function body runs when the function is called.
+                if let Some((trigger, table)) = self.changed_trigger(index)
+                    && !(table.is_some() && self.in_body(index))
+                {
+                    changed.push((trigger, index));
+                }
+            }
+            created.sort_unstable();
+            changed.sort_unstable();
+            let indices =
+                |names: Vec<(&str, usize)>| names.into_iter().map(|(_, index)| index).collect();
+            TriggerIndex {
+                created: indices(created),
+                changed: indices(changed),
+            }
+        })
     }
 
     /// The catalog of the file with the objects that the statements after the current one
@@ -662,6 +837,18 @@ impl<'a> AnalysedFileContext<'a> {
     }
 }
 
+/// The statements of a file that create, drop or rename a trigger, see
+/// [`AnalysedFileContext::triggers_of`].
+struct TriggerIndex {
+    /// The indices in `stmts` of the `CREATE TRIGGER` statements, sorted by the name of the
+    /// function they execute.
+    created: Vec<usize>,
+    /// The indices in `stmts` of the `DROP TRIGGER` statements outside of function bodies, and
+    /// of the `ALTER TRIGGER ... RENAME` statements, sorted by the name of the trigger, see
+    /// [`AnalysedFileContext::changed_trigger`].
+    changed: Vec<usize>,
+}
+
 /// What the statements of a PL/pgSQL body share of their function, see
 /// [`AnalysedFileContext::begin_body`].
 struct BodyFunction {
@@ -679,5 +866,121 @@ fn creates_relation_from_query(stmt: &NodeEnum) -> bool {
         NodeEnum::ViewStmt(_) | NodeEnum::CreateTableAsStmt(_) => true,
         NodeEnum::SelectStmt(select) => select.into_clause_of_query().is_some(),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pgls_catalog::{
+        Catalog, Schema, Session, Snapshot, Table, Trigger, TriggerAffected, TriggerEvent,
+        TriggerTiming,
+    };
+
+    use super::AnalysedFileContext;
+
+    /// The names of the transition tables of the trigger function `f`, created by the statement
+    /// of `stmts` at `function`, in a database with the table `public.t` and `triggers` on it,
+    /// which execute `f`.
+    fn transition_table_names(
+        triggers: &[(&str, Option<&str>)],
+        stmts: &[&str],
+        function: usize,
+    ) -> Option<Vec<String>> {
+        let snapshot = Snapshot {
+            schemas: vec![Schema {
+                name: "public".to_owned(),
+                ..Default::default()
+            }],
+            tables: vec![Table {
+                id: 1,
+                schema: "public".to_owned(),
+                name: "t".to_owned(),
+                ..Default::default()
+            }],
+            triggers: triggers
+                .iter()
+                .map(|&(name, new_table)| Trigger {
+                    name: name.to_owned(),
+                    table_name: "t".to_owned(),
+                    table_schema: "public".to_owned(),
+                    proc_name: "f".to_owned(),
+                    proc_schema: "public".to_owned(),
+                    affected: TriggerAffected::Statement,
+                    timing: TriggerTiming::After,
+                    events: vec![TriggerEvent::Insert],
+                    old_table: None,
+                    new_table: new_table.map(str::to_owned),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let roots: Vec<_> = stmts
+            .iter()
+            .map(|sql| pgls_query::parse(sql).unwrap().into_root().unwrap())
+            .collect();
+        let stmts: Vec<_> = roots.iter().collect();
+        let mut file_context = AnalysedFileContext::new(
+            &stmts,
+            Catalog::from_snapshot(Arc::new(snapshot)),
+            Session::new(vec!["public".to_owned()]),
+        );
+        for _ in 0..function {
+            file_context.next(true, true);
+        }
+        let tables = file_context.transition_tables("f")?;
+        Some(tables.into_iter().map(|table| table.name).collect())
+    }
+
+    #[test]
+    fn database_triggers_that_the_file_drops_before_the_function_dont_run_it() {
+        let triggers = [("with_rows", Some("new_rows")), ("without_rows", None)];
+        let function =
+            "create function f() returns trigger language plpgsql as $$ begin return null; end $$";
+        assert_eq!(
+            transition_table_names(&triggers, &[function], 0),
+            Some(vec!["new_rows".to_owned()])
+        );
+        assert_eq!(
+            transition_table_names(&triggers, &["drop trigger with_rows on t", function], 1),
+            Some(vec![])
+        );
+        // Dropped after the function: the trigger may run it before.
+        assert_eq!(
+            transition_table_names(&triggers, &[function, "drop trigger with_rows on t"], 0),
+            Some(vec!["new_rows".to_owned()])
+        );
+        // A drop of a trigger on another table.
+        assert_eq!(
+            transition_table_names(&triggers, &["drop trigger with_rows on u", function], 1),
+            Some(vec!["new_rows".to_owned()])
+        );
+        // Renamed: the drop may drop nothing.
+        assert_eq!(
+            transition_table_names(
+                &triggers,
+                &[
+                    "alter trigger with_rows on t rename to renamed",
+                    "drop trigger if exists with_rows on t",
+                    function
+                ],
+                2
+            ),
+            Some(vec!["new_rows".to_owned()])
+        );
+        // Without triggers, any name may be a transition table.
+        assert_eq!(
+            transition_table_names(
+                &triggers,
+                &[
+                    "drop trigger with_rows on public.t",
+                    "drop trigger without_rows on t",
+                    function
+                ],
+                2
+            ),
+            None
+        );
     }
 }

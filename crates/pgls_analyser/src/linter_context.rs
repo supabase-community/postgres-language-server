@@ -678,10 +678,11 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     /// What `query`, a statement of [`Self::dynamic_queries`], returns, resolved against the
     /// catalog before the statement without the names of the function, like Postgres parses it
     /// when it runs, and with the values of the `USING` clause of its statement as `$n`, see
-    /// [`FunctionContext::dynamic_sql`]. `None` if the function's parameters can't be read.
+    /// [`FunctionContext::dynamic_sql`]. The values see `NEW` and `OLD` like
+    /// [`Self::resolved`]. `None` if the function's parameters can't be read.
     ///
     /// Cost: a resolution of the statement, once, and one of the value of `USING` that each
-    /// `$n` reads.
+    /// `$n` reads, and [`Self::with_trigger_row`].
     pub fn dynamic_output<'q>(
         &self,
         query: &'q PlpgsqlDynamicQuery,
@@ -697,11 +698,12 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                     let (_, context) = expressions.get(self.expression_index(value)?)?;
                     Some(context.clone())
                 });
+                let trigger_context = self.with_trigger_row(&function, file_context);
                 pgls_resolve::resolve(ResolveParams {
                     stmt: &query.root,
                     catalog: file_context.catalog(),
                     search_path: file_context.session().search_path(),
-                    function: Some(&function),
+                    function: Some(trigger_context.as_ref().unwrap_or(&function)),
                     transition_tables: None,
                     sql: None,
                     collect_references: false,
@@ -862,8 +864,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     /// [`Self::datum_types`] gives them. `None` where it doesn't parse, and if the function's
     /// parameters can't be read.
     ///
-    /// Cost: a parse and a resolution of the expression, once, and for a trigger function whose
-    /// table is known a copy of the names in scope.
+    /// Cost: a parse and a resolution of the expression, once, and [`Self::with_trigger_row`].
     pub fn resolved(
         &self,
         expr: &PLpgSqlExpr,
@@ -877,16 +878,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             .get_or_init(|| {
                 let (expr, function) = expressions.get(index)?;
                 let statement = expr.statement()?;
-                let trigger_context = (self.function.fn_is_trigger()
-                    == PLpgSqlTrigtype::PlpgsqlDmlTrigger)
-                    .then(|| {
-                        let dno = usize::try_from(self.function.new_varno).ok()?;
-                        match self.datum_types(file_context).get(dno)? {
-                            Some(Type::Named(row)) => Some(function.with_trigger_row(row.clone())),
-                            _ => None,
-                        }
-                    })
-                    .flatten();
+                let trigger_context = self.with_trigger_row(function, file_context);
                 let output = pgls_resolve::resolve(ResolveParams {
                     stmt: &statement,
                     catalog: file_context.catalog(),
@@ -901,6 +893,27 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                 Some(ResolvedExpression { statement, output })
             })
             .as_ref()
+    }
+
+    /// `function`, the context of an expression of this function or of its dynamic SQL, with the
+    /// type that [`Self::datum_types`] gives `NEW` and `OLD`. `None` if this isn't a trigger
+    /// function for `INSERT`, `UPDATE` and `DELETE`, or the type isn't known.
+    ///
+    /// Cost: [`Self::datum_types`], once, and for a trigger function whose table is known a copy
+    /// of the names in scope, see [`FunctionContext::with_trigger_row`].
+    fn with_trigger_row(
+        &self,
+        function: &FunctionContext,
+        file_context: &AnalysedFileContext,
+    ) -> Option<FunctionContext> {
+        if self.function.fn_is_trigger() != PLpgSqlTrigtype::PlpgsqlDmlTrigger {
+            return None;
+        }
+        let dno = usize::try_from(self.function.new_varno).ok()?;
+        match self.datum_types(file_context).get(dno)? {
+            Some(Type::Named(row)) => Some(function.with_trigger_row(row.clone())),
+            _ => None,
+        }
     }
 
     /// The names in scope at `expr`, an expression of the function, see [`Self::expressions`].

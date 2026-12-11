@@ -2218,6 +2218,7 @@ dependencies = [
  "pgls_text_size",
  "pgls_treesitter",
  "pgls_treesitter_grammar",
+ "pgls_walk",
  "sqlx",
  "tracing",
  "tree-sitter",

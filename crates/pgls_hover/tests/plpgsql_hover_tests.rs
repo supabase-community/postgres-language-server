@@ -9,16 +9,21 @@
 
 use std::sync::Arc;
 
-use pgls_catalog::{Catalog, Snapshot};
+use pgls_catalog::{Catalog, Schema, Session, Snapshot};
 use pgls_hover::{OnHoverParams, on_hover};
 use pgls_resolve::{FunctionContext, Reference, ResolveParams, resolve};
 use pgls_text_size::TextSize;
+use pgls_walk::AnalysedFileContext;
 
 /// A `CREATE FUNCTION` with the cursor in it, hovered like the workspace does: in the innermost
 /// statement of its body at the cursor, or on the statement itself.
 struct FunctionHover {
     sql: String,
     position: TextSize,
+    /// The statements of the file before the function.
+    before: &'static str,
+    /// The statements of the file after the function, like its `CREATE TRIGGER`.
+    after: &'static str,
 }
 
 impl FunctionHover {
@@ -28,13 +33,45 @@ impl FunctionHover {
         Self {
             sql: query.replacen("{}", "", 1),
             position: TextSize::new(cursor as u32),
+            before: "",
+            after: "",
         }
+    }
+
+    /// The search path of the file.
+    fn search_path() -> Vec<String> {
+        vec!["public".to_owned()]
+    }
+
+    /// The function in a file, after the statements `before` and before `after`.
+    fn in_file(mut self, before: &'static str, after: &'static str) -> Self {
+        self.before = before;
+        self.after = after;
+        self
+    }
+
+    /// The catalog that the function sees: a database with only the schema `public`, and the
+    /// statements before the function.
+    fn catalog(&self) -> Catalog {
+        let snapshot = Snapshot {
+            schemas: vec![Schema {
+                name: "public".to_owned(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut catalog = Catalog::from_snapshot(Arc::new(snapshot));
+        for stmt in pgls_query::parse(self.before).unwrap().stmts() {
+            catalog.apply(stmt, &Self::search_path(), None);
+        }
+        catalog
     }
 
     /// The statement at the cursor, the cursor in it, its references at the cursor and its
     /// function.
     fn statement(&self) -> (String, TextSize, Vec<Reference>, Option<FunctionContext>) {
         let root = pgls_query::parse(&self.sql).unwrap().into_root().unwrap();
+        let after = pgls_query::parse(self.after).unwrap();
         let pgls_query::NodeEnum::CreateFunctionStmt(create_fn) = &root else {
             panic!("a CREATE FUNCTION");
         };
@@ -52,8 +89,22 @@ impl FunctionHover {
                     .collect()
             }
         };
-        let snapshot = Arc::new(Snapshot::default());
-        let catalog = Catalog::from_snapshot(snapshot);
+        let catalog = self.catalog();
+        // The transition tables of the triggers of a trigger function, like the walk gives the
+        // statements of its body.
+        let stmts: Vec<_> = std::iter::once(&root).chain(after.stmts()).collect();
+        let file_context =
+            AnalysedFileContext::new(&stmts, catalog.clone(), Session::new(Self::search_path()));
+        let transition_tables = embedded
+            .iter()
+            .find_map(|(_, function)| function.as_ref())
+            .filter(|function| {
+                function
+                    .plpgsql
+                    .as_ref()
+                    .is_some_and(|scope| scope.names.dml_trigger)
+            })
+            .and_then(|function| file_context.transition_tables(&function.function_name));
         let at_cursor = |span: Option<pgls_text_size::TextRange>, position| {
             span.is_some_and(|span| span.contains_inclusive(position))
         };
@@ -68,9 +119,9 @@ impl FunctionHover {
             let references = resolve(ResolveParams {
                 stmt: &root,
                 catalog: &catalog,
-                search_path: &[],
+                search_path: &Self::search_path(),
                 function: function.as_ref(),
-                transition_tables: None,
+                transition_tables: transition_tables.as_deref(),
                 sql: Some(&stmt.sql),
                 collect_references: true,
                 collect_lookups: false,
@@ -100,9 +151,10 @@ impl FunctionHover {
             .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
             .unwrap();
         let tree = parser.parse(&sql, None).unwrap();
+        let snapshot = self.catalog().snapshot().unwrap();
         let hover = on_hover(OnHoverParams {
             position,
-            snapshot: &Snapshot::default(),
+            snapshot: &snapshot,
             stmt_sql: &sql,
             ts_tree: &tree,
             references: &references,
@@ -129,12 +181,17 @@ impl FunctionHover {
 
 macro_rules! hover_test {
     ($name:ident, $query:expr) => {
+        hover_test!($name, $query, "", "");
+    };
+    ($name:ident, $query:expr, $before:expr, $after:expr) => {
         #[test]
         fn $name() {
             insta::with_settings!({ prepend_module_to_snapshot => false }, {
                 insta::assert_snapshot!(
                     stringify!($name),
-                    FunctionHover::new($query).snapshot()
+                    FunctionHover::new($query)
+                        .in_file($before, $after)
+                        .snapshot()
                 );
             });
         }
@@ -249,6 +306,20 @@ begin
     return t{} + 1;
   end;
 end $$"
+);
+hover_test!(
+    plpgsql_column_of_a_table_in_a_trigger_function,
+    "create function orders_added() returns trigger language plpgsql as $$
+begin
+  perform tot{}al from (select * from orders) as o;
+  return null;
+end $$",
+    // With the transition tables of its trigger, `orders` is the table, so `total` is a column of
+    // the subquery. Without them, `orders` may be a transition table, and the hover would guess
+    // from the grammar. The database has no types, so the column's type is unknown.
+    "create table orders (id int, total numeric); create table invoices (id int, total int);",
+    "create trigger orders_added after insert on orders
+  referencing new table as new_orders for each statement execute function orders_added();"
 );
 hover_test!(
     sql_function_parameter,
