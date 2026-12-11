@@ -61,10 +61,11 @@ begin
 end
 $$;
 
--- The variable of an integer FOR loop, the arguments of a cursor, SQLSTATE and SQLERRM.
+-- The variable of an integer FOR loop, the parameters of a cursor that its query reads, SQLSTATE
+-- and SQLERRM.
 create function implicit() returns void language plpgsql as $$
 declare
-  c cursor (k int) for select 1;
+  c cursor (k int) for select k;
 begin
   for i in 1..3 loop
     null;

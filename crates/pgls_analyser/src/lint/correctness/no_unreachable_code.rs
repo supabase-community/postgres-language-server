@@ -10,12 +10,15 @@ declare_lint_rule! {
     /// Control leaves a list of statements at a `RETURN`, a `RAISE` of level `EXCEPTION`, an
     /// `EXIT` or `CONTINUE` without `WHEN`, an `IF` or `CASE` all of whose branches leave, and a
     /// `LOOP` or `WHILE true` that no `EXIT` ends. The statements after it never run, which is
-    /// often a misplaced `RETURN` or a forgotten condition.
+    /// often a misplaced `RETURN` or a forgotten condition. Nor does the body of a `WHILE false`,
+    /// or of an integer `FOR` whose constant bounds skip it, like `FOR i IN 3..1`.
     ///
     /// The rule reports the first statement of each piece of unreachable code, and only code that
     /// no path reaches, whatever the values of the conditions: a `WHILE` or `FOR` loop may run
     /// zero times unless its condition is `true` or its bounds are constants that make it run,
-    /// and an exception handler may run after any statement of its block.
+    /// and an exception handler may run after any statement of its block. Constants are literals
+    /// and what Postgres certainly folds to one without a catalog, like `NOT false` and `1::int`,
+    /// but not an operator like `1 + 1`, which can be redefined.
     /// The pragmas of plpgsql_check, like `PERFORM plpgsql_check_pragma('disable:check')`, are
     /// not reported.
     ///
@@ -89,15 +92,23 @@ impl LinterRule for NoUnreachableCode {
             }
             // The first statement of the piece: the statement before it in its list, skipping
             // pragmas, is reachable. Each pragma is skipped by the first statement after it only.
+            let mut first = index;
             let mut previous = statement.previous;
             while let Some(before) = previous.filter(|&before| !is_code(before)) {
+                first = before;
                 previous = flow.get(before).and_then(|before| before.previous);
             }
-            let Some(previous) =
-                previous.filter(|&before| flow.get(before).is_some_and(|flow| flow.reachable))
-            else {
-                continue;
+            // Or the first statement of a body, whose loop, just before it, never runs it.
+            let (previous, detail) = match previous {
+                Some(before) => (before, "Control doesn't continue after this statement."),
+                None => match first.checked_sub(1) {
+                    Some(before) => (before, "This loop never runs its body."),
+                    None => continue,
+                },
             };
+            if !flow.get(previous).is_some_and(|flow| flow.reachable) {
+                continue;
+            }
             let span = range(Some(index)).or_else(|| plpgsql.body_range());
             diagnostics.push(
                 LinterDiagnostic::new(
@@ -105,10 +116,7 @@ impl LinterRule for NoUnreachableCode {
                     span,
                     markup! { "This code is unreachable." },
                 )
-                .detail(
-                    range(Some(previous)),
-                    "Control doesn't continue after this statement.",
-                )
+                .detail(range(Some(previous)), detail)
                 .note("Remove the code, or fix the statement before it.")
                 .unnecessary(),
             );
@@ -135,6 +143,20 @@ mod tests {
                 end $$"
             ),
             ["a := a + 1;"]
+        );
+        // The first statement of a body that never runs.
+        assert_eq!(
+            spans(
+                "create function f(a int) returns int language plpgsql as $$
+                begin
+                  for i in 3..1 loop
+                    a := a + i;
+                    return a;
+                  end loop;
+                  return 0;
+                end $$"
+            ),
+            ["a := a + i;"]
         );
         // A statement with a body, up to its head.
         assert_eq!(

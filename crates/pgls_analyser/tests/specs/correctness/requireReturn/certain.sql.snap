@@ -10,6 +10,9 @@ expression: snapshot
 -- expect_lint/requireReturn
 -- expect_lint/requireReturn
 -- expect_lint/requireReturn
+-- expect_lint/requireReturn
+-- expect_lint/requireReturn
+-- expect_lint/requireReturn
 -- No path returns.
 create function f() returns int language plpgsql as $$
 begin
@@ -75,9 +78,65 @@ exception when undefined_function then
 end
 $$;
 
+-- A FOR whose lower bound is above the upper one, and with REVERSE below, never runs its body,
+-- nor does a WHILE whose condition is false.
+create function f() returns int language plpgsql as $$
+begin
+  for i in 3..1 loop
+    return i;
+  end loop;
+end
+$$;
+
+create function f() returns int language plpgsql as $$
+begin
+  for i in reverse -1..(1) loop
+    return i;
+  end loop;
+end
+$$;
+
+create function f() returns int language plpgsql as $$
+begin
+  while not true loop
+    return 1;
+  end loop;
+end
+$$;
+
 ```
 
 # Diagnostics
+lint/requireReturn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Control reaches the end of this function without a RETURN.
+  
+  i The end of the function's body.
+  
+  i Postgres raises an error when a function ends without a RETURN. Return a value, or raise an exception, on every path.
+  
+
+
+lint/requireReturn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Control reaches the end of this function without a RETURN.
+  
+  i The end of the function's body.
+  
+  i Postgres raises an error when a function ends without a RETURN. Return a value, or raise an exception, on every path.
+  
+
+
+lint/requireReturn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Control reaches the end of this function without a RETURN.
+  
+  i The end of the function's body.
+  
+  i Postgres raises an error when a function ends without a RETURN. Return a value, or raise an exception, on every path.
+  
+
+
 lint/requireReturn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
   × Control reaches the end of this function without a RETURN.
