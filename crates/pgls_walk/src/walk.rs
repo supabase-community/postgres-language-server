@@ -117,8 +117,8 @@ pub struct Walk {
 /// - The statements and expressions of PL/pgSQL bodies are visited with the function's variables
 ///   in scope. They don't run either, but each sees the changes of the statements of its body
 ///   before it, see [`AnalysedFileContext::apply_body_statement`]. Those of a `DO` block see the
-///   catalog from before it, which it taints after them, see
-///   [`AnalysedFileContext::in_do_block`].
+///   catalog from before it, which it taints after them, and change the session, since they run
+///   with the `DO`, see [`AnalysedFileContext::in_do_block`].
 /// - The names of a statement with identifier parameters, like psql's `:name`, are placeholders.
 ///   Such a statement is visited and applied to the session (its locks and its effect on the
 ///   transaction), but if it may change the catalog, it taints it instead of being applied to it.

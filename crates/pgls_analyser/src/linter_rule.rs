@@ -33,7 +33,9 @@ pub trait LinterRule: RuleMeta + Sized {
     /// Whether the rule runs on the statements and expressions of PL/pgSQL function bodies, see
     /// [`AnalysableStatement::is_plpgsql`]. Rules that report an error of the statement itself,
     /// like the typecheck rules, do. Rules about running a migration, like those about locks or
-    /// the transaction of the file, don't: a body runs when the function is called.
+    /// the transaction of the file, don't: a body runs when the function is called. The
+    /// migration rules ([`pgls_analyse::AppliesTo::Migration`]) see the statements of `DO`
+    /// blocks, which run with the migration, see [`LinterRuleContext::in_do_block`].
     const IN_PLPGSQL_BODIES: bool = false;
 
     /// Execute the rule on the given AST context

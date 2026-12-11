@@ -12,7 +12,7 @@ check:
   lint/banDropColumn: 4
   lint/banDropFunction: 7
   lint/banDropTable: 7
-  lint/banReplaceViewFunction: 23
+  lint/banReplaceViewFunction: 24
   lint/banTruncate: 22
   lint/banUncommittedTransaction: 20
   lint/banUpdateWithoutWhere: 4
@@ -35,7 +35,7 @@ check:
   lint/preferBigInt: 25
   lint/preferIdentity: 1
   lint/preferLowerVolatility: 29
-  lint/preferRobustStmts: 30
+  lint/preferRobustStmts: 31
   lint/preferTimestamptz: 1
   lint/requireColumnQualifier: 91
   lint/requireConcurrentIndexCreation: 1

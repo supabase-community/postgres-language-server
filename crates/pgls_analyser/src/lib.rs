@@ -5,8 +5,9 @@ use std::{
 };
 
 use pgls_analyse::{AnalysisFilter, AppliesTo, MetadataRegistry};
-use pgls_catalog::CatalogBase;
+use pgls_catalog::{CatalogBase, prevents_transaction_block};
 use pgls_diagnostics::DiagnosticTags;
+use pgls_query_ext::function_body::EmbeddedKind;
 use pgls_text_size::{TextRange, TextSize};
 pub use registry::visit_registry;
 
@@ -311,6 +312,20 @@ impl<'a> Analyser<'a> {
                 }
             }
             let plpgsql = stmt.is_plpgsql();
+            // A `DO` block runs with the migration, so the migration rules see the statements of
+            // its body. Not its expressions, and not the statements that Postgres can't run in a
+            // function, like `CREATE INDEX CONCURRENTLY` ([`PreventInTransactionBlock`]).
+            //
+            // [`PreventInTransactionBlock`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/xact.c#L3648
+            let runs_with_migration = plpgsql
+                && file_context.in_do_block()
+                && stmt.kind != Some(EmbeddedKind::PlpgsqlExpression)
+                && prevents_transaction_block(
+                    root,
+                    file_context.catalog(),
+                    file_context.session().search_path(),
+                )
+                .is_none();
             // The pragmas of plpgsql_check in a PL/pgSQL body are calls of its function, like
             // `PERFORM plpgsql_check_pragma('disable:check')`, which no rule reports.
             let is_pragma = plpgsql
@@ -324,7 +339,9 @@ impl<'a> Analyser<'a> {
             };
             for (index, rule) in rules.iter().enumerate() {
                 if (rule.group == TYPECHECK_GROUP && !typecheck_statement)
-                    || (plpgsql && !rule.in_plpgsql_bodies)
+                    || (plpgsql
+                        && !rule.in_plpgsql_bodies
+                        && !(runs_with_migration && rule.applies_to == AppliesTo::Migration))
                     || is_pragma
                     || (rule.scope == RuleScope::PlpgsqlFunction && statement.plpgsql().is_none())
                 {
