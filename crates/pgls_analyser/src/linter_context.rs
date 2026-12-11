@@ -13,8 +13,8 @@ use rustc_hash::FxHashMap;
 
 use pgls_query::Identifier;
 use pgls_query::protobuf::{
-    AConst, CreateFunctionStmt, Node, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlRowField, PLpgSqlStmt,
-    PLpgSqlTrigtype, RangeVar, ScanToken, SelectStmt, Token, TypeName,
+    AConst, CreateFunctionStmt, Node, ObjectType, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlRowField,
+    PLpgSqlStmt, PLpgSqlTrigtype, RangeVar, ScanToken, SelectStmt, Token, TypeName,
     p_lpg_sql_datum::Node as Datum, p_lpg_sql_stmt::Node as Stmt,
 };
 use pgls_query_ext::function_body::EmbeddedStatement;
@@ -177,14 +177,17 @@ where
     /// The actions of the `ALTER FUNCTION` and `ALTER PROCEDURE` statements after the current
     /// statement, `create`, that alter the function it creates, in order, see
     /// [`Catalog::is_function_of`]. They follow the function when a `RENAME TO` or `SET SCHEMA`
-    /// gives it a new name, and stop at a `DROP FUNCTION` of it: the statements after it are of
-    /// another function. `None` if a later `CREATE OR REPLACE` replaces the function along with
+    /// gives it a new name, and stop at a `DROP FUNCTION` of it or a `DROP SCHEMA ... CASCADE` of
+    /// its schema ([`Catalog::drops_schema_of`]): the statements after it are of another
+    /// function. A statement that names a procedure as a `FUNCTION`, or the reverse, doesn't
+    /// find it. `None` if a later `CREATE OR REPLACE` replaces the function along with
     /// its options ([`ProcedureCreate`]): the rules check that statement instead.
     ///
     /// Cost: a binary search for the later statements of functions with the name, see
     /// [`AnalysedFileContext::later_function_stmts`], and one more for each rename, and a
     /// comparison of their argument types. Each rename starts after the statement that renames,
-    /// so each statement is looked at once at most.
+    /// so each statement is looked at once at most. Before each of them, a binary search for the
+    /// schema drops since the one before, see [`AnalysedFileContext::schema_drops_between`].
     ///
     /// [`ProcedureCreate`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_proc.c#L376
     pub fn later_function_actions<'c>(
@@ -204,13 +207,28 @@ where
         let mut after = None;
         'renamed: loop {
             for (position, stmt) in self.file_context.later_function_stmts(function.name, after) {
+                // The function had its options until its schema was dropped.
+                if self
+                    .file_context
+                    .schema_drops_between(after, position)
+                    .any(|drop| catalog.drops_schema_of(function, drop, search_path))
+                {
+                    break 'renamed;
+                }
+                after = Some(position);
                 if let NodeEnum::CreateFunctionStmt(replacing) = stmt {
                     // Without `OR REPLACE`, Postgres rejects the statement and the function stays.
                     let inputs = Some(replacing.input_types());
+                    let kind = if replacing.is_procedure {
+                        ObjectType::ObjectProcedure
+                    } else {
+                        ObjectType::ObjectFunction
+                    };
                     if replacing.replace
                         && catalog.is_function_of(
                             create,
                             function,
+                            kind,
                             &replacing.funcname,
                             inputs,
                             search_path,
@@ -220,10 +238,14 @@ where
                     }
                     continue;
                 }
+                let Some(kind) = stmt.function_object_type() else {
+                    continue;
+                };
                 let is_function = stmt.function_objects().any(|object| {
                     catalog.is_function_of(
                         create,
                         function,
+                        kind,
                         &object.objname,
                         object.input_types(),
                         search_path,
@@ -236,7 +258,6 @@ where
                     NodeEnum::AlterFunctionStmt(alter) => actions.push(alter.actions.as_slice()),
                     NodeEnum::RenameStmt(rename) => {
                         function.name = &rename.newname;
-                        after = Some(position);
                         continue 'renamed;
                     }
                     NodeEnum::AlterObjectSchemaStmt(stmt) => {
