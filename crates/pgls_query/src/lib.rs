@@ -20,7 +20,7 @@ mod scan;
 mod split;
 mod unknown_types;
 
-pub use ast_impl::{AlterDomainKind, ConstraintSite, PLpgSqlExprSql};
+pub use ast_impl::{AlterDomainKind, ConstraintSite, FoldedConstant, ForiRuns, PLpgSqlExprSql};
 pub use deparse::*;
 pub use error::*;
 pub use fingerprint::*;

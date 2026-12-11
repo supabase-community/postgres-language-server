@@ -2,7 +2,7 @@ use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, RuleScope};
 use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
-use pgls_query::protobuf::PLpgSqlStmt;
+use pgls_query::protobuf::{PLpgSqlStmt, p_lpg_sql_stmt::Node};
 
 declare_lint_rule! {
     /// Statements that control can never reach in a PL/pgSQL function or `DO` block.
@@ -11,14 +11,18 @@ declare_lint_rule! {
     /// `EXIT` or `CONTINUE` without `WHEN`, an `IF` or `CASE` all of whose branches leave, and a
     /// `LOOP` or `WHILE true` that no `EXIT` ends. The statements after it never run, which is
     /// often a misplaced `RETURN` or a forgotten condition. Nor does the body of a `WHILE false`,
-    /// or of an integer `FOR` whose constant bounds skip it, like `FOR i IN 3..1`.
+    /// or of an integer `FOR` whose constant bounds skip it, like `FOR i IN 3..1`, or raise an
+    /// error, like `FOR i IN 1..NULL`, nor a branch of an `IF` or `CASE` whose condition is
+    /// `false` or `NULL`, or after one whose condition is `true`.
     ///
     /// The rule reports the first statement of each piece of unreachable code, and only code that
     /// no path reaches, whatever the values of the conditions: a `WHILE` or `FOR` loop may run
     /// zero times unless its condition is `true` or its bounds are constants that make it run,
-    /// and an exception handler may run after any statement of its block. Constants are literals
-    /// and what Postgres certainly folds to one without a catalog, like `NOT false` and `1::int`,
-    /// but not an operator like `1 + 1`, which can be redefined.
+    /// any branch may be taken unless the conditions are constants, and an exception handler may
+    /// run after any statement of its block. Constants are literals and what Postgres certainly
+    /// folds to one without a catalog, like `NOT false` and `1::int`, but not an operator like
+    /// `1 + 1`, which can be redefined. So code disabled with `IF false THEN` is reported too:
+    /// remove it, or suppress the rule there.
     /// The pragmas of plpgsql_check, like `PERFORM plpgsql_check_pragma('disable:check')`, are
     /// not reported.
     ///
@@ -92,19 +96,22 @@ impl LinterRule for NoUnreachableCode {
             }
             // The first statement of the piece: the statement before it in its list, skipping
             // pragmas, is reachable. Each pragma is skipped by the first statement after it only.
-            let mut first = index;
             let mut previous = statement.previous;
             while let Some(before) = previous.filter(|&before| !is_code(before)) {
-                first = before;
                 previous = flow.get(before).and_then(|before| before.previous);
             }
-            // Or the first statement of a body, whose loop, just before it, never runs it.
-            let (previous, detail) = match previous {
-                Some(before) => (before, "Control doesn't continue after this statement."),
-                None => match first.checked_sub(1) {
-                    Some(before) => (before, "This loop never runs its body."),
-                    None => continue,
-                },
+            // Or the first statement of a list, which the statement that has it never runs.
+            let (previous, detail) = match (previous, statement.parent) {
+                (Some(before), _) => (before, "Control doesn't continue after this statement."),
+                (None, Some(parent)) => {
+                    match statements.get(parent).and_then(|stmt| stmt.node.as_ref()) {
+                        Some(Node::StmtIf(_) | Node::StmtCase(_)) => {
+                            (parent, "This statement never takes this branch.")
+                        }
+                        _ => (parent, "This loop never runs its body."),
+                    }
+                }
+                (None, None) => continue,
             };
             if !flow.get(previous).is_some_and(|flow| flow.reachable) {
                 continue;
@@ -157,6 +164,19 @@ mod tests {
                 end $$"
             ),
             ["a := a + i;"]
+        );
+        // The first statement of a branch that is never taken.
+        assert_eq!(
+            spans(
+                "create function f(a int) returns int language plpgsql as $$
+                begin
+                  if false then
+                    a := a + 1;
+                  end if;
+                  return a;
+                end $$"
+            ),
+            ["a := a + 1;"]
         );
         // A statement with a body, up to its head.
         assert_eq!(

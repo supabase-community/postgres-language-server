@@ -1,3 +1,5 @@
+-- expect_lint/requireReturn
+-- expect_lint/requireReturn
 -- options: {"report": "certain"}
 -- expect_lint/requireReturn
 -- expect_lint/requireReturn
@@ -93,6 +95,26 @@ $$;
 create function f() returns int language plpgsql as $$
 begin
   while not true loop
+    return 1;
+  end loop;
+end
+$$;
+
+-- A branch whose condition is false or NULL is never taken, and a WHILE whose condition is NULL
+-- never runs its body.
+create function f() returns int language plpgsql as $$
+begin
+  if false then
+    return 1;
+  elsif null then
+    return 2;
+  end if;
+end
+$$;
+
+create function f() returns int language plpgsql as $$
+begin
+  while null loop
     return 1;
   end loop;
 end

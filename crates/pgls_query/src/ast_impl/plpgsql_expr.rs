@@ -1,5 +1,5 @@
 use crate::protobuf::{PLpgSqlExpr, ScanToken, SelectStmt, Token, a_const};
-use crate::{NodeEnum, Whitespace};
+use crate::{FoldedConstant, NodeEnum, Whitespace};
 
 /// The `parse_mode` of an expression that is a whole SQL statement, [`RAW_PARSE_DEFAULT`]. The
 /// others are expressions and assignments, like `x > 0` and `x := f(y)`.
@@ -91,7 +91,7 @@ impl PLpgSqlExpr {
             return None;
         }
         match self.constant()? {
-            a_const::Val::Sval(string) => Some(string.sval),
+            FoldedConstant::Other(a_const::Val::Sval(string)) => Some(string.sval),
             _ => None,
         }
     }
@@ -99,10 +99,10 @@ impl PLpgSqlExpr {
     /// The value of an expression that is a single constant, like the `true` of `WHILE true`
     /// or the `-1` of `FOR i IN -1..1`, also one that Postgres certainly folds to a constant
     /// without a catalog, like `NOT false` and `1::int`, see [`NodeEnum::folded_constant`].
-    /// `None` for `NULL` and any other expression, like `1 + 1`, whose operator can be redefined.
+    /// `None` for any other expression, like `1 + 1`, whose operator can be redefined.
     ///
     /// Cost: a parse of the expression.
-    pub fn constant(&self) -> Option<a_const::Val> {
+    pub fn constant(&self) -> Option<FoldedConstant> {
         let select = self.select()?;
         select
             .single_expression()?
@@ -111,6 +111,31 @@ impl PLpgSqlExpr {
             .node
             .as_ref()?
             .folded_constant()
+    }
+
+    /// Whether a condition, like that of an `IF` or `WHILE`, holds, if it is a constant, see
+    /// [`Self::constant`]: `true` only if it is `true`, and `false` if it is `false` or `NULL`
+    /// ([`exec_stmt_if`]). `None` for any other expression.
+    ///
+    /// Cost: a parse of the expression, unless it has a character of an operator other than
+    /// `-` ([`scan.l`]), a string or a parameter, like most conditions do: a boolean or `NULL`
+    /// constant has none of them.
+    ///
+    /// [`exec_stmt_if`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2534
+    /// [`scan.l`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L367
+    pub fn constant_condition(&self) -> Option<bool> {
+        const SKIPPED: [char; 18] = [
+            '~', '!', '@', '#', '^', '&', '|', '`', '?', '+', '*', '/', '%', '<', '>', '=', '\'',
+            '$',
+        ];
+        if self.query.contains(SKIPPED) {
+            return None;
+        }
+        match self.constant()? {
+            FoldedConstant::Bool(value) => Some(value),
+            FoldedConstant::Null => Some(false),
+            _ => None,
+        }
     }
 
     /// The target and the value of an assignment `target := value`: the target as written,

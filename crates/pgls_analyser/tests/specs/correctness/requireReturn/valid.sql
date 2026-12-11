@@ -101,3 +101,42 @@ begin
   end loop;
 end
 $$;
+
+-- A branch whose condition is true is always taken.
+create function f() returns int language plpgsql as $$
+begin
+  if true then
+    return 1;
+  end if;
+end
+$$;
+
+create function f(a int) returns int language plpgsql as $$
+begin
+  case
+    when a > 0 then
+      return a;
+    when true then
+      return 0;
+  end case;
+end
+$$;
+
+-- Casts to smallint and bigint.
+create function f() returns int language plpgsql as $$
+begin
+  for i in 1::bigint..3::smallint loop
+    return i;
+  end loop;
+end
+$$;
+
+-- A FOR whose bound is beyond the range of integer raises an error: control doesn't reach the
+-- end.
+create function f() returns int language plpgsql as $$
+begin
+  for i in 1..99999999999999999999 loop
+    return i;
+  end loop;
+end
+$$;
