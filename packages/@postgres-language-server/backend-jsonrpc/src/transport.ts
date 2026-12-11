@@ -1,5 +1,7 @@
 interface Socket {
   on(event: "data", fn: (data: Buffer) => void): void;
+  on(event: "error", fn: (error: Error) => void): void;
+  on(event: "close", fn: () => void): void;
   write(data: Buffer): void;
   destroy(): void;
 }
@@ -109,9 +111,21 @@ export class Transport {
    */
   private pendingRequests: Map<number, PendingRequest> = new Map();
 
+  /**
+   * Why the socket closed, once it has: pending and later requests reject with it
+   */
+  private closedWith: Error | null = null;
+
   constructor(private socket: Socket) {
     socket.on("data", (data) => {
       this.processIncoming(data);
+    });
+    // A socket emits `close` after `error`, so the first one gives the reason
+    socket.on("error", (error) => {
+      this.rejectPending(error);
+    });
+    socket.on("close", () => {
+      this.rejectPending(new Error("the connection to the remote workspace closed"));
     });
   }
 
@@ -125,6 +139,11 @@ export class Transport {
   // oxlint-disable-next-line typescript/no-explicit-any -- if i change it to Promise<unknown> typescript breaks
   request(method: string, params: unknown): Promise<any> {
     return new Promise((resolve, reject) => {
+      if (this.closedWith) {
+        reject(this.closedWith);
+        return;
+      }
+
       const id = this.nextRequestId++;
       this.pendingRequests.set(id, { resolve, reject });
       this.sendMessage({
@@ -155,6 +174,14 @@ export class Transport {
    */
   destroy() {
     this.socket.destroy();
+  }
+
+  private rejectPending(error: Error) {
+    this.closedWith ??= error;
+    for (const { reject } of this.pendingRequests.values()) {
+      reject(this.closedWith);
+    }
+    this.pendingRequests.clear();
   }
 
   private sendMessage(message: JsonRpcMessage) {
