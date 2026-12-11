@@ -563,6 +563,7 @@ impl World {
         match event {
             Event::DidOpen { uri, version, .. } => format!("open {} at {version}", doc(uri)),
             Event::DidChange { uri, version, .. } => format!("change {} to {version}", doc(uri)),
+            Event::DidSave { uri } => format!("save {}", doc(uri)),
             Event::DidClose { uri } => format!("close {}", doc(uri)),
             Event::Timer => "timer".to_string(),
             Event::Refresh => "refresh".to_string(),
@@ -874,8 +875,7 @@ impl World {
                 version,
                 text: text.to_string(),
             },
-            // The session ignores saves: the edits sent the text.
-            Message::Save { .. } => return,
+            Message::Save { doc } => Event::DidSave { uri: uri(doc) },
             Message::Close { doc } => {
                 self.answered_without[doc] = false;
                 Event::DidClose { uri: uri(doc) }
