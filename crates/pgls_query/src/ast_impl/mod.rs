@@ -3,6 +3,7 @@
 mod a_expr;
 mod alter_domain_stmt;
 mod alter_table_stmt;
+mod command_tag;
 mod constraint;
 mod create_function_stmt;
 mod def_elem;

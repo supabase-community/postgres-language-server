@@ -22,7 +22,7 @@ $$;
 # Diagnostics
 lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-  × This RETURN QUERY runs a SELECT INTO, which returns no rows.
+  × This RETURN QUERY runs a statement that returns no rows.
   
   i Postgres fails with "SELECT INTO query does not return tuples" when it runs it.
   
@@ -32,7 +32,7 @@ lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━�
 
 lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-  × This RETURN QUERY runs a SELECT INTO, which returns no rows.
+  × This RETURN QUERY runs a statement that returns no rows.
   
   i Postgres fails with "SELECT INTO query does not return tuples" when it runs it.
   
@@ -42,7 +42,7 @@ lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━�
 
 lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-  × This RETURN QUERY runs a INSERT, which returns no rows.
+  × This RETURN QUERY runs a statement that returns no rows.
   
   i Postgres fails with "INSERT query does not return tuples" when it runs it.
   

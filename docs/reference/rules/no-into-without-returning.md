@@ -27,11 +27,13 @@ does `INTO` on the constant string of an `EXECUTE`
 ([`exec_stmt_dynexecute`](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4553)).
 The query of a bound cursor is checked where an `OPEN` or a `FOR` loop opens the cursor.
 
-Transaction commands and `COPY` return no rows either, so a cursor and `RETURN QUERY`
-can't run them, and a cursor can't be opened over a constant string with several
-statements ("cannot open multi-query plan as cursor"). `RETURN QUERY EXECUTE` runs each
-statement of the string, which must all return rows, and the `INTO` of an `EXECUTE` takes
-the rows of the last one.
+Utility statements return no rows either, except `EXPLAIN`, `SHOW`, and `CALL`, `FETCH`
+and `EXECUTE` depending on what they run
+([`UtilityReturnsTuples`](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/tcop/utility.c#L2044)).
+So a cursor and `RETURN QUERY` can't run a transaction command, `COPY` or DDL, and a
+cursor can't be opened over a constant string with several statements ("cannot open
+multi-query plan as cursor"). `RETURN QUERY EXECUTE` runs each statement of the string,
+which must all return rows, and the `INTO` of an `EXECUTE` takes the rows of the last one.
 
 `EXECUTE` fails on a `SELECT INTO` as the last statement of the string, which sets its
 result: "EXECUTE of SELECT ... INTO is not implemented"
