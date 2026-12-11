@@ -83,3 +83,21 @@ begin
   end loop;
 end
 $$;
+
+-- Constants without operators: parentheses, NOT on a boolean, a minus before an integer, and
+-- casts to boolean and integer.
+create function f() returns int language plpgsql as $$
+begin
+  while (not false)::boolean loop
+    return 1;
+  end loop;
+end
+$$;
+
+create function f() returns int language plpgsql as $$
+begin
+  for i in -(3)..cast(-1 as integer) loop
+    return i;
+  end loop;
+end
+$$;

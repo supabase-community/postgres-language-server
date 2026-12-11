@@ -11,12 +11,15 @@ Statements that control can never reach in a PL/pgSQL function or `DO` block.
 Control leaves a list of statements at a `RETURN`, a `RAISE` of level `EXCEPTION`, an
 `EXIT` or `CONTINUE` without `WHEN`, an `IF` or `CASE` all of whose branches leave, and a
 `LOOP` or `WHILE true` that no `EXIT` ends. The statements after it never run, which is
-often a misplaced `RETURN` or a forgotten condition.
+often a misplaced `RETURN` or a forgotten condition. Nor does the body of a `WHILE false`,
+or of an integer `FOR` whose constant bounds skip it, like `FOR i IN 3..1`.
 
 The rule reports the first statement of each piece of unreachable code, and only code that
 no path reaches, whatever the values of the conditions: a `WHILE` or `FOR` loop may run
 zero times unless its condition is `true` or its bounds are constants that make it run,
-and an exception handler may run after any statement of its block.
+and an exception handler may run after any statement of its block. Constants are literals
+and what Postgres certainly folds to one without a catalog, like `NOT false` and `1::int`,
+but not an operator like `1 + 1`, which can be redefined.
 The pragmas of plpgsql_check, like `PERFORM plpgsql_check_pragma('disable:check')`, are
 not reported.
 
