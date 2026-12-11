@@ -8739,6 +8739,41 @@ fn linter_ignore_and_include_select_the_linted_files() {
     );
 }
 
+/// The formatter is on by default: a configuration without a `format` section formats, and
+/// `"enabled": false` turns it off.
+#[test]
+fn a_configuration_without_a_format_section_formats() {
+    let format = |configuration: &str| {
+        let configuration = serde_json::from_str::<PartialConfiguration>(configuration).unwrap();
+        let (workspace, project_key) =
+            get_test_workspace(Some(configuration)).expect("Unable to create test workspace");
+        let path = PgLSPath::new("test.sql");
+        workspace
+            .open_file(OpenFileParams {
+                project_key,
+                path: path.clone(),
+                content: "SELECT   1;".into(),
+                version: 1,
+            })
+            .unwrap();
+        workspace
+            .pull_file_formatting(PullFileFormattingParams {
+                generation: None,
+                project_key,
+                path,
+                range: None,
+            })
+            .unwrap()
+            .statements
+            .len()
+    };
+    assert_eq!(format(r#"{ "db": { "disableConnection": true } }"#), 1);
+    assert_eq!(
+        format(r#"{ "db": { "disableConnection": true }, "format": { "enabled": false } }"#),
+        0
+    );
+}
+
 #[test]
 fn format_ignore_and_include_select_the_formatted_files() {
     let format = |configuration: &str, path: &str| {

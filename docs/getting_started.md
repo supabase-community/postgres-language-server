@@ -36,7 +36,7 @@ You’ll now have a `postgres-language-server.jsonc` file in your directory:
     "enabled": true
   },
   "format": {
-    "enabled": false
+    "enabled": true
   },
   "pglinter": {
     "enabled": false
