@@ -211,21 +211,44 @@ jobs:
         uses: tree-sitter/setup-action/cli@v2
         with:
           tree-sitter-ref: v0.25.9
+      # One package at a time, as the steps below test them: built together, they unify the
+      # features of pgls_workspace's dev-dependencies into a build that no step runs, and the walks
+      # then built their own.
       - name: Build
-        run: cargo test --release -p pgls_lsp -p pgls_workspace --lib --no-run
-      # 2,000 seeds a core, about 0.3 s each.
+        run: |
+          cargo test --release -p pgls_lsp --lib --no-run
+          cargo test --release -p pgls_workspace --lib --no-run
+      # 2,000 seeds a core, about 0.3 s each. A walk that fails prints its exit status and the end
+      # of its log, which shows a failure that panics neither (a signal, an abort, a kill), and the
+      # logs are uploaded.
       - name: Walk
         run: |
           seeds=2000
           start=$(( GITHUB_RUN_NUMBER * 100000 ))
+          pids=()
           for i in $(seq 0 $(( $(nproc) - 1 ))); do
             from=$(( start + i * seeds ))
             PGLS_FAULT_SEEDS="$from..$(( from + seeds ))" cargo test --release -p pgls_lsp --lib -- --exact testing::scheduler::faults::tests::seeded_walks_with_faults > "walk-$i.log" 2>&1 &
+            pids[i]=$!
           done
           status=0
-          for job in $(jobs -p); do wait "$job" || status=1; done
+          for i in "${!pids[@]}"; do
+            wait "${pids[i]}" || {
+              code=$?
+              status=1
+              echo "walk-$i exited with status $code, the end of its log:"
+              tail -n 60 "walk-$i.log"
+            }
+          done
           grep -h -E "seed [0-9]+ failed|panicked" walk-*.log || true
           exit $status
+      - name: Upload the walk logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: seeded-simulation-walks
+          path: walk-*.log
+          retention-days: 7
       - name: Explore
         run: |
           cargo test --release -p pgls_lsp --lib -- --ignored --exact testing::scheduler::tests::every_order_of_a_session_with_a_request_and_a_configuration_change --nocapture
