@@ -777,6 +777,7 @@ impl Document {
             range,
             offsets,
             function,
+            kind,
             ..
         } = stmt;
         if plpgsql && function.is_none() {
@@ -833,6 +834,7 @@ impl Document {
                         .any(|param| conversion.replaces_value(param.number));
                 AnalysableStatement {
                     offsets,
+                    kind,
                     ..AnalysableStatement::new(root, range).with_sql(id.content())
                 }
                 .with_function(function.as_deref().cloned())

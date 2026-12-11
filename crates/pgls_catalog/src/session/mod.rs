@@ -204,6 +204,18 @@ impl Session {
     /// Update session state based on a statement. `catalog` is the catalog after the statement,
     /// see [`Catalog::apply`].
     pub fn apply(&mut self, stmt: &NodeEnum, catalog: &Catalog) {
+        self.apply_in_do_block(stmt, catalog);
+        // Outside a transaction block, the statement commits on its own.
+        if self.in_transaction() == Some(false) && !matches!(stmt, NodeEnum::TransactionStmt(_)) {
+            self.settings.commit();
+            self.locks.release();
+        }
+    }
+
+    /// Updates the session with `stmt`, a statement of the body of a `DO` block, like
+    /// [`Self::apply`]. It runs in the transaction of the `DO`, which commits after the body
+    /// outside a transaction block.
+    pub fn apply_in_do_block(&mut self, stmt: &NodeEnum, catalog: &Catalog) {
         match stmt {
             NodeEnum::TransactionStmt(stmt) => self.apply_transaction(stmt),
             NodeEnum::VariableSetStmt(stmt) => {
@@ -218,11 +230,6 @@ impl Session {
                 self.locks.apply(stmt, catalog, self.settings.search_path());
             }
             _ => self.locks.apply(stmt, catalog, self.settings.search_path()),
-        }
-        // Outside a transaction block, the statement commits on its own.
-        if self.in_transaction() == Some(false) && !matches!(stmt, NodeEnum::TransactionStmt(_)) {
-            self.settings.commit();
-            self.locks.release();
         }
     }
 

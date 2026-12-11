@@ -8,6 +8,7 @@ use pgls_query::{
     NodeEnum, QualifiedName,
     protobuf::{AlterTableType, CreateTrigStmt, DropStmt, ObjectType, RangeVar},
 };
+use pgls_query_ext::function_body::EmbeddedKind;
 use pgls_resolve::{FunctionContext, Resolution, ResolveParams, TransitionTable, resolve};
 use pgls_text_size::TextSize;
 
@@ -804,19 +805,26 @@ impl<'a> AnalysedFileContext<'a> {
     /// that the later statements of the body see, but not to that of the file: the body runs
     /// when the function is called. Plain queries, like PL/pgSQL's expressions, change nothing.
     ///
+    /// The statements of a `DO` block run in its transaction, so they also change the session,
+    /// like the locks that the statements after them hold, see [`Self::in_do_block`]. Its
+    /// expressions don't.
+    ///
     /// Cost: a copy of the catalog's maps for the first statement of a body that changes it.
     pub fn apply_body_statement(&mut self, stmt: &AnalysableStatement) {
         debug_assert!(stmt.is_plpgsql(), "only the statements of PL/pgSQL bodies");
-        if is_plain_query(&stmt.root) {
-            return;
+        if !is_plain_query(&stmt.root) {
+            let output = creates_relation_from_query(&stmt.root)
+                .then(|| self.resolution(stmt).output.as_ref()?.columns())
+                .flatten();
+            let catalog = self
+                .body_catalog
+                .get_or_insert_with(|| self.catalog.clone());
+            catalog.apply(&stmt.root, self.session.search_path(), output.as_deref());
         }
-        let output = creates_relation_from_query(&stmt.root)
-            .then(|| self.resolution(stmt).output.as_ref()?.columns())
-            .flatten();
-        let catalog = self
-            .body_catalog
-            .get_or_insert_with(|| self.catalog.clone());
-        catalog.apply(&stmt.root, self.session.search_path(), output.as_deref());
+        if self.in_do_block() && stmt.kind != Some(EmbeddedKind::PlpgsqlExpression) {
+            let catalog = self.body_catalog.as_ref().unwrap_or(&self.catalog);
+            self.session.apply_in_do_block(&stmt.root, catalog);
+        }
     }
 
     /// `stmt`, the current statement, is one of the PL/pgSQL body of `function`: the first one
@@ -850,8 +858,9 @@ impl<'a> AnalysedFileContext<'a> {
 
     /// Whether the current statement is one of the body of a `DO` block. Postgres compiles and
     /// runs the body when the `DO` runs ([`plpgsql_inline_handler`]), so its statements see the
-    /// catalog from before the `DO`, and the `DO` changes the catalog of the file after them, see
-    /// [`Self::end_body`].
+    /// catalog from before the `DO`, and change the session in its transaction, see
+    /// [`Self::apply_body_statement`]. The `DO` changes the catalog of the file and ends its
+    /// transaction after them, see [`Self::end_body`].
     ///
     /// [`plpgsql_inline_handler`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_handler.c#L316
     pub fn in_do_block(&self) -> bool {
@@ -865,6 +874,7 @@ impl<'a> AnalysedFileContext<'a> {
         self.body = None;
         if let Some(stmt) = self.do_block.take() {
             self.catalog.apply(stmt, self.session.search_path(), None);
+            self.session.apply(stmt, &self.catalog);
         }
     }
 
@@ -873,8 +883,8 @@ impl<'a> AnalysedFileContext<'a> {
     /// A statement that `runs` updates the session, and the catalog too if `updates_catalog`.
     /// Statements in the bodies of SQL functions are only analysed, not executed. A statement on
     /// placeholder names, like psql's `:name`, still takes its locks and changes the transaction,
-    /// but the catalog can't follow it. A `DO` block changes the catalog after the statements of
-    /// its body, see [`Self::in_do_block`].
+    /// but the catalog can't follow it. A `DO` block changes the catalog and the session after
+    /// the statements of its body, see [`Self::in_do_block`].
     ///
     /// A view, `CREATE TABLE AS` or `SELECT INTO` creates a relation with the output columns of
     /// its query, from the statement's [`Self::resolution`]. If nothing resolved the statement,
@@ -882,16 +892,18 @@ impl<'a> AnalysedFileContext<'a> {
     /// function context.
     pub fn next(&mut self, runs: bool, updates_catalog: bool) {
         if runs && let Some(stmt) = self.stmts.get(self.pos) {
-            if updates_catalog && matches!(stmt, NodeEnum::DoStmt(_)) {
+            if matches!(stmt, NodeEnum::DoStmt(_)) {
                 self.do_block = Some(stmt);
-            } else if updates_catalog {
-                let output = creates_relation_from_query(stmt)
-                    .then(|| self.resolve(stmt).output.as_ref()?.columns())
-                    .flatten();
-                self.catalog
-                    .apply(stmt, self.session.search_path(), output.as_deref());
+            } else {
+                if updates_catalog {
+                    let output = creates_relation_from_query(stmt)
+                        .then(|| self.resolve(stmt).output.as_ref()?.columns())
+                        .flatten();
+                    self.catalog
+                        .apply(stmt, self.session.search_path(), output.as_deref());
+                }
+                self.session.apply(stmt, &self.catalog);
             }
-            self.session.apply(stmt, &self.catalog);
         }
         self.resolution = OnceCell::new();
         self.pos += 1;

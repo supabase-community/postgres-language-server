@@ -280,6 +280,12 @@ where
         self.statement.stmt.function.is_some() || self.file_context.in_transaction()
     }
 
+    /// Whether the current statement is one of the body of a `DO` block, which runs with the
+    /// migration, see [`AnalysedFileContext::in_do_block`].
+    pub fn in_do_block(&self) -> bool {
+        self.file_context.in_do_block()
+    }
+
     /// Whether [`Self::in_transaction`] is known, rather than assumed because we don't know how
     /// the migration tool runs the file.
     pub fn knows_transaction(&self) -> bool {
