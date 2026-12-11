@@ -9,9 +9,7 @@ impl NodeEnum {
     /// function.
     pub fn string_body(&self) -> Option<&str> {
         match self {
-            NodeEnum::CreateFunctionStmt(create_fn) if create_fn.sql_body.is_none() => {
-                create_fn.option_value("as")
-            }
+            NodeEnum::CreateFunctionStmt(create_fn) => create_fn.string_body(),
             NodeEnum::DoStmt(stmt) => stmt.option_value("as"),
             _ => None,
         }

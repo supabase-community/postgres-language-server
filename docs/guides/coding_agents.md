@@ -17,7 +17,7 @@ Read https://pg-language-server.com/latest/setup.txt and set up the Postgres Lan
 3. Installs the CLI, as a development dependency in a JavaScript project, and runs `postgres-language-server init`.
 4. Keeps credentials out of committed files: they go into `DATABASE_URL` or the `PG*` environment variables, or into `~/.pgpass`.
 5. Runs `postgres-language-server check` on your SQL and summarizes the findings, without fixing them.
-6. If you agree, adds a CI job and the lines below to `AGENTS.md`, applies fixes, or enables the formatter.
+6. If you agree, adds a CI job and the lines below to `AGENTS.md`, applies fixes, or formats the SQL files.
 
 To set it up yourself, follow [Installation](../installation.md) and the [Quick Start](../getting_started.md).
 

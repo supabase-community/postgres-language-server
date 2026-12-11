@@ -26,6 +26,18 @@ impl CreateFunctionStmt {
         }
     }
 
+    /// The string body, the value of the `as` option. `None` for a function with a `BEGIN ATOMIC`
+    /// or `RETURN` body, also if it has an `AS` string too, which Postgres rejects
+    /// ([`interpret_AS_clause`]).
+    ///
+    /// [`interpret_AS_clause`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/functioncmds.c#L881
+    pub fn string_body(&self) -> Option<&str> {
+        if self.sql_body.is_some() {
+            return None;
+        }
+        self.option_value("as")
+    }
+
     /// [`Self::option_value`], to change the value. Like [`DefElem::find`], it reads the last
     /// option with the name; Postgres rejects a repeated option of `CREATE FUNCTION`.
     pub fn option_value_mut(&mut self, name: &str) -> Option<&mut String> {
