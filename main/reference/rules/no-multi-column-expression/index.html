@@ -1399,8 +1399,8 @@ several expressions when the function is created. When the expression runs, PL/p
 fails: an assignment with <code>assignment source returned 2 columns</code>
 (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L2853"><code>transformPLAssignStmt</code></a>), and any other expression, like a condition or a <code>RETURN</code>,
 with <code>query returned 2 columns</code> (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L5703"><code>exec_eval_expr</code></a>).</p>
-<p>The arguments of a cursor, like <code>OPEN c(1, 2)</code>, are a list and aren't reported. An
-expression with a <code>*</code>, like <code>r.*</code>, isn't reported either: it can return a single column.</p>
+<p>Each argument of a cursor, like <code>1</code> and <code>2</code> of <code>OPEN c(1, 2)</code>, is an expression of its own.
+An expression with a <code>*</code>, like <code>r.*</code>, isn't reported: it can return a single column.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">create</span><span class="w"> </span><span class="k">function</span><span class="w"> </span><span class="n">f</span><span class="p">()</span><span class="w"> </span><span class="k">returns</span><span class="w"> </span><span class="n">void</span><span class="w"> </span><span class="k">language</span><span class="w"> </span><span class="n">plpgsql</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="err">$$</span>

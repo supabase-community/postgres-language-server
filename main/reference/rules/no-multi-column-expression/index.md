@@ -11,7 +11,7 @@ An expression of a PL/pgSQL function or `DO` block that returns several columns,
 
 Postgres parses an expression like the select list of a `SELECT`, so it accepts a list of several expressions when the function is created. When the expression runs, PL/pgSQL fails: an assignment with `assignment source returned 2 columns` ([`transformPLAssignStmt`](<https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L2853>)), and any other expression, like a condition or a `RETURN`, with `query returned 2 columns` ([`exec_eval_expr`](<https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L5703>)).
 
-The arguments of a cursor, like `OPEN c(1, 2)`, are a list and aren't reported. An expression with a `*`, like `r.*`, isn't reported either: it can return a single column.
+Each argument of a cursor, like `1` and `2` of `OPEN c(1, 2)`, is an expression of its own. An expression with a `*`, like `r.*`, isn't reported: it can return a single column.
 
 ## Examples
 
