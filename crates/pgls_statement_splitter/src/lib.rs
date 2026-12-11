@@ -37,7 +37,10 @@ pub struct SplitResult {
 /// as a whole, or it does but splitting it yields several statements that are
 /// each valid on their own — which is what a missing `;` looks like. The
 /// elements of a `CREATE SCHEMA` are such statements too, so a schema that has
-/// elements before the blank line is kept whole.
+/// elements before the blank line is kept whole. Nor is it one where the fragment
+/// is statements that each parse once it's cut at the statement keywords it holds
+/// back, e.g. `SELECT` and `DELETE FROM t RETURNING x` with a blank line before
+/// `RETURNING`.
 ///
 /// That keeps error recovery working while typing, without cutting valid SQL in
 /// two just because it is formatted across a blank line.
@@ -109,7 +112,8 @@ pub fn split(sql: &str) -> SplitResult {
         let fragment = Lexer::new(&sql[range]).lex();
         let recovered = split_pass(&fragment, true, HoldBack::All);
 
-        if parses(&sql[range])
+        let whole_parses = parses(&sql[range]);
+        if whole_parses
             && (continues_schema_elements(&fragment, &recovered.ranges)
                 || !splits_into_valid_statements(&sql[range], &recovered.ranges))
         {
@@ -117,6 +121,25 @@ pub fn split(sql: &str) -> SplitResult {
             // complaint about it was a false positive. Drop it with the blank line.
             result.ranges.push(range);
             continue;
+        }
+
+        // Cut at the statement keywords it holds back, the fragment may be statements that each
+        // parse, with the blank line in one of them, e.g. `SELECT` and `DELETE FROM t`, a blank
+        // line and `RETURNING x`. Then Postgres reads it so, whatever the pieces between the
+        // blank lines are. Cost: a split at the keywords as below, and a parse of each statement.
+        let (ranges_len, errors_len) = (result.ranges.len(), result.errors.len());
+        if !whole_parses && holds_back && result.push_split_at_operand_keywords(sql, range, false) {
+            if result
+                .ranges
+                .get(ranges_len..)
+                .unwrap_or_default()
+                .iter()
+                .all(|statement| parses(&sql[*statement]))
+            {
+                continue;
+            }
+            result.ranges.truncate(ranges_len);
+            result.errors.truncate(errors_len);
         }
 
         // A piece that holds back a statement start may be split again at it,
@@ -2053,6 +2076,17 @@ VALUES
             .expect_statements(vec!["SELECT a FROM t", "BEGIN;"]);
     }
 
+    /// `SELECT delete FROM t` parses, but `RETURNING x` after the blank line doesn't start a
+    /// statement: the only reading of the text is `SELECT` and a `DELETE` across the blank line.
+    #[test]
+    fn blank_line_in_a_statement_at_a_held_keyword() {
+        Tester::from("SELECT DELETE FROM t\n\nRETURNING x")
+            .expect_statements(vec!["SELECT", "DELETE FROM t\n\nRETURNING x"]);
+        Tester::from("SELECT INSERT INTO t VALUES (1)\n\n-- c\nRETURNING x;").expect_statements(
+            vec!["SELECT", "INSERT INTO t VALUES (1)\n\n-- c\nRETURNING x;"],
+        );
+    }
+
     /// `where exists` and `where f` parse, the name being a column, and so does `(select 1);`,
     /// but Postgres reads a `(` after a blank line as the subquery of `EXISTS` or the arguments
     /// of a call. A line comment before the blank line changes nothing.
@@ -2341,9 +2375,10 @@ VALUES
 
     /// A keyword that needs an operand elsewhere can be a column label that ends a finished
     /// statement, like `when` in `select d when`, so a statement keyword after it starts a
-    /// statement, also where a blank line cuts the statement from its query. Where the keyword is
-    /// an operand, like the column `insert` of the `SELECT INTO` after `and`, it stays one.
-    /// Found by the fuzz target `splitter_vs_parser`.
+    /// statement, also before a blank line. The `SELECT` after it is the query of the `INSERT`, as
+    /// in `insert into e`, a blank line and `SELECT` on their own. Where the keyword is an
+    /// operand, like the column `insert` of the `SELECT INTO` after `and`, it stays one. Found by
+    /// the fuzz target `splitter_vs_parser`.
     #[test]
     fn statement_keyword_after_a_label_that_ends_a_statement() {
         for label in [
@@ -2353,10 +2388,10 @@ VALUES
             Tester::from(format!("SELECT D {label} insert into e\n\nSELECT").as_str())
                 .expect_statements(vec![
                     &format!("SELECT D {label}"),
-                    "insert into e",
-                    "SELECT",
+                    "insert into e\n\nSELECT",
                 ]);
         }
+        Tester::from("insert into e\n\nSELECT").assert_single_statement();
         Tester::from("select d and insert into e;")
             .expect_statements(vec!["select d and insert into e;"])
             .assert_no_errors();
