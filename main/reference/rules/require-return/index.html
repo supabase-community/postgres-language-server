@@ -1404,7 +1404,9 @@ call that doesn't raise an error fails, and when some path reaches the end of th
 whatever the values of the conditions: an <code>IF</code> without <code>ELSE</code>, a <code>WHILE</code> or <code>FOR</code> loop,
 which may run zero times unless its condition is <code>true</code> or its bounds are constants that
 make it run, an <code>EXIT</code> from a labelled block, or an exception handler that
-doesn't return. Such a function only fails for the values that take that path, like a
+doesn't return. Constants are literals and what Postgres certainly folds to one without a
+catalog, like <code>NOT false</code> and <code>1::int</code>, but not an operator like <code>1 + 1</code>, which can be
+redefined. Such a function only fails for the values that take that path, like a
 trigger function that handles <code>INSERT</code> and <code>UPDATE</code> but is also fired on <code>DELETE</code>. With
 the option <code>report</code> set to <code>"certain"</code>, it only reports the functions that always fail.</p>
 <div class="highlight"><pre><span></span><code><span class="p">{</span>
