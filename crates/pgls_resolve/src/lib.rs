@@ -46,7 +46,7 @@ mod utils;
 mod volatility;
 pub use volatility::contains_volatile_functions;
 
-use pgls_catalog::typing::{Type, TypedColumn, resolve_unknown_outputs};
+use pgls_catalog::typing::{Type, TypedColumn, lookup_rowtype_domain, resolve_unknown_outputs};
 use pgls_catalog::{Catalog, Lookup, TypeInfo, TypeKind};
 use pgls_query::{NodeEnum, protobuf};
 use pgls_text_size::TextRange;
@@ -102,17 +102,18 @@ impl FunctionParam {
         info.id.take().map(Type::Named)
     }
 
-    /// The parameter's type if it isn't an array, whose fields are its attributes if it is a
-    /// composite type.
+    /// The parameter's type if it isn't an array, or the base type of a domain, see
+    /// [`lookup_rowtype_domain`], whose fields are its attributes if it is a composite type.
     ///
-    /// Cost: a type lookup.
+    /// Cost: a type lookup, and one per domain.
     pub(crate) fn row_type(&self, catalog: &Catalog, search_path: &[String]) -> Option<TypeInfo> {
         if self.is_array {
             return None;
         }
-        catalog
+        let info = catalog
             .type_(self.type_schema.as_deref(), &self.type_name, search_path)
-            .found()
+            .found()?;
+        lookup_rowtype_domain(catalog, info)
     }
 }
 

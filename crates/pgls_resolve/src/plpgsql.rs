@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use pgls_catalog::typing::{Type, TypeId, normalize_type_name};
+use pgls_catalog::typing::{Type, TypeId, lookup_rowtype_domain, normalize_type_name};
 use pgls_catalog::{Behavior, Catalog, TypeInfo, TypeKind};
 use pgls_query::protobuf::{
     CreateFunctionStmt, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlPromiseType, PLpgSqlResolveOption,
@@ -95,10 +95,11 @@ pub struct PlpgsqlVariable {
     /// body wasn't located.
     pub declaration: Option<TextRange>,
     /// The schema and name of the type that [`Self::declared_type`] names, which may be a
-    /// composite type: the type, like `users`, or the relation of `%ROWTYPE`, like `users` of
-    /// `users%rowtype`. Parsed once, where the variable is declared. `None` for the types
-    /// that are no composite type, like those of [`Self::type_name`] or `record`, and arrays
-    /// and `%TYPE`. See [`Self::row_type`].
+    /// composite type: the type, like `users`, the relation of `%ROWTYPE`, like `users` of
+    /// `users%rowtype`, or that of the variable or parameter `x` of `x%TYPE`, see
+    /// [`PlpgsqlNames::scope_type_copies`]. Parsed once, where the variable is declared. `None`
+    /// for the types that are no composite type, like those of [`Self::type_name`] or `record`,
+    /// and arrays. See [`Self::row_type`].
     row_type_name: Option<(Option<String>, String)>,
 }
 
@@ -168,19 +169,21 @@ impl PlpgsqlVariable {
     }
 
     /// The composite type of the variable, if the declaration names one that the catalog
-    /// knows: a composite type, like `v users`, or the row type of a relation, like
-    /// `v users%rowtype` ([`plpgsql_parse_wordrowtype`]). PL/pgSQL compiles both as a record of
-    /// that type. `None` for `record`, `NEW` and `OLD`, and any other type.
+    /// knows: a composite type, like `v users`, the row type of a relation, like
+    /// `v users%rowtype` ([`plpgsql_parse_wordrowtype`]), or a domain over a composite type,
+    /// whose fields are those of the composite type ([`build_datatype`]). PL/pgSQL compiles
+    /// these as a record of that type. `None` for `record`, `NEW` and `OLD`, and any other type.
     ///
-    /// Cost: a type lookup of [`Self::row_type_name`].
+    /// Cost: a type lookup of [`Self::row_type_name`], and one per domain.
     ///
     /// [`plpgsql_parse_wordrowtype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1667
+    /// [`build_datatype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1974
     pub(crate) fn row_type(&self, catalog: &Catalog, search_path: &[String]) -> Option<TypeInfo> {
         let (schema, name) = self.row_type_name.as_ref()?;
-        catalog
+        let info = catalog
             .type_(schema.as_deref(), name, search_path)
-            .found()
-            .filter(|info| info.kind == Some(TypeKind::Composite))
+            .found()?;
+        lookup_rowtype_domain(catalog, info).filter(|info| info.kind == Some(TypeKind::Composite))
     }
 
     /// The schema and name of the type that the declared type names, see
@@ -521,6 +524,65 @@ impl PlpgsqlNames {
 }
 
 impl PlpgsqlNames {
+    /// Gives each variable declared `x%TYPE` the row type of `x`, the variable or parameter that
+    /// the name means where it is declared ([`plpgsql_parse_wordtype`]), so that a copy of a row
+    /// variable has its fields. Runs after [`Self::scope_aliases`], since `x` may be an alias.
+    /// `params` are the function's parameters. Qualified names, like `label.x%TYPE`, may be a
+    /// column of a table and keep no row type.
+    ///
+    /// Cost: O(variables × variables of the blocks around them × aliases), once per function.
+    ///
+    /// [`plpgsql_parse_wordtype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1514
+    fn scope_type_copies(&mut self, params: &[FunctionParam]) {
+        let mut block_of = vec![None; self.variables.len()];
+        for (index, block) in self.blocks.iter().enumerate() {
+            for &variable in &block.variables {
+                if let Some(slot) = block_of.get_mut(variable) {
+                    *slot = Some(index);
+                }
+            }
+        }
+        // Variables are in the order of their declaration, so `x` has its row type already.
+        for (index, block) in block_of.into_iter().enumerate() {
+            let Some(variable) = self.variables.get(index) else {
+                continue;
+            };
+            let Some(word) = variable
+                .declared_type
+                .as_deref()
+                .and_then(|declared| declared.rsplit_once('%'))
+                .filter(|(_, suffix)| suffix.trim().eq_ignore_ascii_case("type"))
+                .map(|(word, _)| word.trim())
+                .filter(|word| !word.is_empty() && !word.contains('.'))
+            else {
+                continue;
+            };
+            let word = Identifier::new(word).name();
+            let looked_up = block.and_then(|block| self.lookup_at(block, variable.dno, &word));
+            let param = |index: usize| {
+                params
+                    .get(index)
+                    .filter(|param| !param.is_array)
+                    .map(|param| (param.type_schema.clone(), param.type_name.clone()))
+            };
+            let row_type_name = match looked_up {
+                Some(PlpgsqlName::Variable(of)) => self
+                    .variables
+                    .get(of)
+                    .and_then(|of| of.row_type_name.clone()),
+                Some(PlpgsqlName::Param(of)) => param(of),
+                Some(PlpgsqlName::Alias) => None,
+                None => params
+                    .iter()
+                    .position(|param| param.name.as_deref() == Some(word.as_str()))
+                    .and_then(param),
+            };
+            if let Some(variable) = self.variables.get_mut(index) {
+                variable.row_type_name = row_type_name;
+            }
+        }
+    }
+
     /// The names of the variables where they are declared, as references to the variables, in
     /// the statement that creates the function, see [`PlpgsqlVariable::declaration`].
     pub fn declarations(&self) -> impl Iterator<Item = Reference> + '_ {
@@ -1080,6 +1142,7 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
             },
         };
         names.scope_aliases(declared, body, params, label);
+        names.scope_type_copies(params);
         (names, scopes)
     }
 

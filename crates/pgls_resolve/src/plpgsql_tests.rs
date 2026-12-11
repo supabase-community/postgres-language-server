@@ -267,6 +267,10 @@ fn int8() -> Option<Type> {
     Some(Type::Named(pgls_catalog::typing::TypeId::Snapshot(20)))
 }
 
+fn text() -> Option<Type> {
+    Some(Type::Named(pgls_catalog::typing::TypeId::Snapshot(25)))
+}
+
 fn conflict(name: &str, relation: &str) -> FindingKind {
     FindingKind::VariableConflict {
         name: name.to_owned(),
@@ -1049,6 +1053,72 @@ fn fields_of_row_variables_have_their_types() {
     assert_eq!(
         body.output_types(),
         [vec![int8(), int8(), int4(), None, None]]
+    );
+}
+
+#[test]
+fn fields_of_type_copies_and_domains_are_those_of_the_composite() {
+    let body = Body::after(
+        "create table items (id int8, label text); create domain item_row as items;",
+        "create function f(p items, n int) returns void language plpgsql as $$
+        declare
+          it items;
+          a alias for it;
+          c1 it%type;
+          c2 c1%type;
+          c3 a%type;
+          c4 p%type;
+          c5 n%type;
+          d item_row;
+        begin
+          declare it record; c6 it%type; begin perform c6.nope; end;
+          perform c1.id, c2.id, c3.label, c4.id, d.id, d.ctid;
+          perform c1.nope, c2.nope, c3.nope, c4.nope, d.nope;
+        end $$",
+    );
+    let unknown = |relation: &str| FindingKind::UnknownColumn {
+        relation: Some(relation.to_owned()),
+        column: "nope".to_owned(),
+    };
+    assert_eq!(
+        body.findings(),
+        [
+            unknown("c1"),
+            unknown("c2"),
+            unknown("c3"),
+            unknown("c4"),
+            unknown("d")
+        ]
+    );
+    assert_eq!(
+        body.output_types()[1],
+        [int8(), int8(), text(), int8(), int8(), None]
+    );
+}
+
+#[test]
+fn fields_of_domain_parameters_are_checked() {
+    Body::after(
+        "create table items (id int8, label text); create domain item_row as items;",
+        "create function f(p item_row) returns int8 language plpgsql as $$
+        begin
+          return p.id;
+        end $$",
+    )
+    .assert_valid();
+    let body = Body::after(
+        "create table items (id int8, label text); create domain item_row as items;",
+        "create function f(p item_row) returns int8 language plpgsql as $$
+        begin
+          return p.nope;
+        end $$",
+    );
+    assert_eq!(
+        body.findings(),
+        [FindingKind::UnknownColumn {
+            relation: Some("p".to_owned()),
+            column: "nope".to_owned(),
+        }]
     );
 }
 

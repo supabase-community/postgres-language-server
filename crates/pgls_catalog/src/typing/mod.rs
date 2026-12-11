@@ -26,7 +26,8 @@ mod unify;
 pub use coerce::is_binary_coercible;
 pub use model::{CoercionContext, Decision, Type, TypeId, TypedColumn};
 pub use types::{
-    SerialType, base_type, format_type, normalize_type_name, resolve_unknown_outputs, serial_type,
+    SerialType, base_type, format_type, lookup_rowtype_domain, normalize_type_name,
+    resolve_unknown_outputs, serial_type,
 };
 
 pub use coerce::*;
