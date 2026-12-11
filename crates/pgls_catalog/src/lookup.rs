@@ -3,7 +3,8 @@
 use std::borrow::Cow;
 
 use crate::Behavior;
-use crate::typing::{CoercionContext, Decision, Type, TypeId, TypedColumn};
+use crate::Catalog;
+use crate::typing::{CoercionContext, Decision, Type, TypeId, TypedColumn, format_type};
 use crate::{Generated, Identity};
 
 /// The result of a catalog lookup.
@@ -346,6 +347,62 @@ impl FunctionSignature {
             all.insert((*position).min(all.len()), argument.clone());
         }
         Cow::Owned(all)
+    }
+
+    /// The arguments as `pg_get_function_arguments` writes them, like `IN msg text, INOUT n
+    /// integer` for a procedure, without their defaults, which the catalog doesn't keep. Port of
+    /// [`print_function_arguments`]. The columns of `RETURNS TABLE` are written as output
+    /// arguments: the signature doesn't tell them apart. `None` without arguments, or if the
+    /// type of one is unknown.
+    ///
+    /// [`print_function_arguments`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ruleutils.c#L3300
+    pub(crate) fn arguments_text(&self, c: &Catalog, procedure: bool) -> Option<String> {
+        let mut text = String::new();
+        for argument in self.call_arguments(true).iter() {
+            if !text.is_empty() {
+                text.push_str(", ");
+            }
+            text.push_str(match argument.mode {
+                FunctionArgumentMode::In if procedure => "IN ",
+                FunctionArgumentMode::In => "",
+                FunctionArgumentMode::InOut => "INOUT ",
+                FunctionArgumentMode::Out => "OUT ",
+                FunctionArgumentMode::Variadic => "VARIADIC ",
+            });
+            if let Some(name) = &argument.name {
+                text.push_str(name);
+                text.push(' ');
+            }
+            text.push_str(&format_type(c, &Type::Named(argument.ty.clone()?))?);
+        }
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// The result of a function as `pg_get_function_result` writes it, like `SETOF text`. Port
+    /// of [`print_function_rettype`], with the result type that output arguments give a function
+    /// ([`interpret_function_parameter_list`]): the type of the only one, or else `record`.
+    /// `None` for a procedure, which has none, or if the type is unknown.
+    ///
+    /// [`print_function_rettype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ruleutils.c#L3262
+    /// [`interpret_function_parameter_list`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/functioncmds.c#L475
+    pub(crate) fn result_text(&self, c: &Catalog, procedure: bool) -> Option<String> {
+        if procedure {
+            return None;
+        }
+        let arguments = self.call_arguments(true);
+        let mut outputs = arguments
+            .iter()
+            .filter(|argument| argument.mode.is_output());
+        let result = match (outputs.next(), outputs.next()) {
+            (None, _) => format_type(c, &Type::Named(self.return_type.clone()?))?,
+            (Some(output), None) => format_type(c, &Type::Named(output.ty.clone()?))?,
+            (Some(_), Some(_)) => "record".to_owned(),
+        };
+        Some(if self.returns_set {
+            format!("SETOF {result}")
+        } else {
+            result
+        })
     }
 
     /// The types of the input arguments, or `None` if any of them is unknown.

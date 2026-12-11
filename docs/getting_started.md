@@ -58,7 +58,7 @@ You’ll now have a `postgres-language-server.jsonc` file in your directory:
 
 [//]: # "END DEFAULT_CONFIGURATION"
 
-Make sure to edit the database connection settings to connect to your local development database. In a Supabase project, `init` detects `supabase/config.toml` and sets the connection to the local Supabase database (see [Supabase projects](guides/configure_database.md#supabase-projects)). To see all options, run `postgres-language-server --help`.
+Make sure to edit the database connection settings to connect to your local development database. Without a database, `db.schemaFile` can point at a schema file that `postgres-language-server schema-export` wrote, for the type checks, completions and hover (see [Type checking without a database](features/type_checking.md#without-a-database)). In a Supabase project, `init` detects `supabase/config.toml` and sets the connection to the local Supabase database (see [Supabase projects](guides/configure_database.md#supabase-projects)). To see all options, run `postgres-language-server --help`.
 
 You can use your current `postgres-language-server` version instead of "latest" in the `$schema` URL, e.g. `https://pg-language-server.com/0.28.2/schema.json`. The versions are listed in the version selector of this site.
 
@@ -92,6 +92,6 @@ A coding agent can set the Postgres Language Server up for you and check the SQL
 
 Run `postgres-language-server check` in your CI pipeline to lint your schema changes and enforce code quality across your team. We provide a [GitHub Action](https://github.com/supabase-community/postgres-language-server-cli-action) to setup the Postgres Language Server in your runner.
 
-See the [Continuous Integration](guides/continuous_integration.md) guide for an example.
+To check without database credentials, commit the schema file of `schema-export` and run `postgres-language-server check --disable-db --schema-file schema.json`. See the [Continuous Integration](guides/continuous_integration.md) guide for an example.
 
 
