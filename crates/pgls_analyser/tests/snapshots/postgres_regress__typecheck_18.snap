@@ -2,7 +2,7 @@
 source: crates/pgls_analyser/tests/postgres_regress.rs
 expression: "report(&version, &analysed, &rejected, &artefacts, &known_false_positives)"
 ---
-REL_18_6: 49882 statements and 2319 in function bodies, 1916 findings on statements Postgres rejected
+REL_18_6: 49882 statements and 2319 in function bodies, 1918 findings on statements Postgres rejected
 
 ambiguousColumn 42702: 6
 ambiguousColumn 42712: 2
@@ -31,7 +31,7 @@ unknownRelation 0A000: 2
 unknownRelation 25006: 1
 unknownRelation 25P01: 3
 unknownRelation 42501: 1
-unknownRelation 42P01: 1562
+unknownRelation 42P01: 1564
 unknownType 42704: 88
 unknownType 42P01: 2
 
@@ -1457,6 +1457,8 @@ select_into.sql:5:1 42P01 unknownRelation
 select_into.sql:12:1 42P01 unknownRelation
 select_into.sql:90:1 (body) 42P01 unknownRelation
 select_into.sql:97:1 42P01 unknownRelation
+select_into.sql:101:1 (body) 42P01 unknownRelation
+select_into.sql:101:1 (body) 42P01 unknownRelation
 select_parallel.sql:24:1 42P01 unknownRelation
 select_parallel.sql:26:1 42P01 unknownRelation
 select_parallel.sql:31:1 42P01 unknownRelation

@@ -256,11 +256,14 @@ impl<'a> Analyser<'a> {
             // `check_function_bodies` is off, e.g. one whose statements use a table that an
             // earlier statement of the body creates ([`fmgr_sql_validator`]). PL/pgSQL bodies are
             // typechecked when it is on, too: their statements see the changes of those before
-            // them, see [`AnalysedFileContext::apply_body_statement`].
+            // them, see [`AnalysedFileContext::apply_body_statement`]. The body of a `DO` block
+            // is compiled and run whatever the setting ([`plpgsql_inline_handler`]).
             //
             // [`fmgr_sql_validator`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_proc.c#L890
-            let validated =
-                stmt.function.is_none() || file_context.session().check_function_bodies();
+            // [`plpgsql_inline_handler`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_handler.c#L316
+            let validated = stmt.function.is_none()
+                || file_context.in_do_block()
+                || file_context.session().check_function_bodies();
             let typecheck_statement = typecheck
                 && !stmt.has_identifier_parameters
                 && !stmt.has_unknown_values
