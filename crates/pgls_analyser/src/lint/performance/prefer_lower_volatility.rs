@@ -215,6 +215,7 @@ impl PreferLowerVolatility {
                 catalog: ctx.catalog(),
                 search_path,
                 function: stmt.function.as_ref(),
+                // Trigger functions return nothing, so they aren't checked.
                 transition_tables: None,
                 sql: stmt.sql.as_deref(),
                 collect_references: true,

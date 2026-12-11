@@ -7,8 +7,9 @@ use crate::{
 };
 use pgls_catalog::typing::Type;
 
-/// The type of a column, a whole-row reference, or a parameter or variable of the function. Port of the
-/// lookups in [`transformColumnRef`] (through [`colNameToVar`] and [`scanNSItemForColumn`]).
+/// The type of a column, a whole-row reference, or a parameter or variable of the function or a
+/// field of one. Port of the lookups in [`transformColumnRef`] (through [`colNameToVar`] and
+/// [`scanNSItemForColumn`]).
 ///
 /// [`transformColumnRef`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_expr.c#L509
 /// [`colNameToVar`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_relation.c#L930
@@ -53,11 +54,14 @@ pub(super) fn infer_column_ref(
                 if r.is_plpgsql_qualifier(table)
                     && r.variable_conflict() != VariableConflict::UseColumn =>
             {
-                r.plpgsql_field_type(table, column)
+                r.function_field_type(&[table, column])
             }
-            [table, column] => {
-                find_item(r.levels(), table).and_then(|item| item.type_of(column).flatten())
-            }
+            // A column, or else a name of the function, like a field of a composite parameter.
+            [table, column] => find_item(r.levels(), table)
+                .and_then(|item| item.type_of(column).flatten())
+                .or_else(|| r.function_field_type(&[table, column])),
+            // `label.record.field` or `function.param.field`.
+            [_, _, _] => r.function_field_type(names.as_slice()),
             _ => None,
         }
     }
