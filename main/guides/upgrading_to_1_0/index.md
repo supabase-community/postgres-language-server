@@ -119,9 +119,9 @@ Before the [`typecheck` rules](<https://pg-language-server.com/main/features/typ
 
 [`requireConcurrentIndexCreation`](<https://pg-language-server.com/main/reference/rules/require-concurrent-index-creation/index.md>) is in the recommended preset in 1.0: it flags `CREATE INDEX` without `CONCURRENTLY`, unless the table was created earlier in the same transaction. `--fix` only adds `CONCURRENTLY` where the statement surely runs outside a transaction block, see the rule's page. Turn it off with `"requireConcurrentIndexCreation": "off"` in `linter.rules`.
 
-## The formatter is no longer a preview
+## The formatter is on by default
 
-The [formatter](<https://pg-language-server.com/main/features/formatting/index.md>) is no longer a preview in 1.0. It is still off by default: turn it on with `format.enabled`.
+The [formatter](<https://pg-language-server.com/main/features/formatting/index.md>) is no longer a preview in 1.0, and it is on by default: the editor formats SQL files even if the configuration has no `format` section. `check` doesn't format. To turn the formatter off, set `"format": { "enabled": false }`. `init` wrote that into the configuration files it created before 1.0, so remove it to turn the formatter on there.
 
 ## CI and editors
 

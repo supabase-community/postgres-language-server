@@ -1383,10 +1383,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#the-formatter-is-no-longer-a-preview" class="md-nav__link">
+  <a href="#the-formatter-is-on-by-default" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
-        The formatter is no longer a preview
+        The formatter is on by default
       </span>
     </span>
   </a>
@@ -1605,10 +1605,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#the-formatter-is-no-longer-a-preview" class="md-nav__link">
+  <a href="#the-formatter-is-on-by-default" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
-        The formatter is no longer a preview
+        The formatter is on by default
       </span>
     </span>
   </a>
@@ -1935,8 +1935,8 @@ pnpm<span class="w"> </span>add<span class="w"> </span>-D<span class="w"> </span
 </ul>
 <h2 id="requireconcurrentindexcreation-is-recommended"><code>requireConcurrentIndexCreation</code> is recommended<a class="headerlink" href="#requireconcurrentindexcreation-is-recommended" title="Permanent link">&para;</a></h2>
 <p><a href="../../reference/rules/require-concurrent-index-creation/"><code>requireConcurrentIndexCreation</code></a> is in the recommended preset in 1.0: it flags <code>CREATE INDEX</code> without <code>CONCURRENTLY</code>, unless the table was created earlier in the same transaction. <code>--fix</code> only adds <code>CONCURRENTLY</code> where the statement surely runs outside a transaction block, see the rule's page. Turn it off with <code>"requireConcurrentIndexCreation": "off"</code> in <code>linter.rules</code>.</p>
-<h2 id="the-formatter-is-no-longer-a-preview">The formatter is no longer a preview<a class="headerlink" href="#the-formatter-is-no-longer-a-preview" title="Permanent link">&para;</a></h2>
-<p>The <a href="../../features/formatting/">formatter</a> is no longer a preview in 1.0. It is still off by default: turn it on with <code>format.enabled</code>.</p>
+<h2 id="the-formatter-is-on-by-default">The formatter is on by default<a class="headerlink" href="#the-formatter-is-on-by-default" title="Permanent link">&para;</a></h2>
+<p>The <a href="../../features/formatting/">formatter</a> is no longer a preview in 1.0, and it is on by default: the editor formats SQL files even if the configuration has no <code>format</code> section. <code>check</code> doesn't format. To turn the formatter off, set <code>"format": { "enabled": false }</code>. <code>init</code> wrote that into the configuration files it created before 1.0, so remove it to turn the formatter on there.</p>
 <h2 id="ci-and-editors">CI and editors<a class="headerlink" href="#ci-and-editors" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>GitHub Actions</strong>: <a href="https://github.com/supabase-community/postgres-language-server-cli-action"><code>supabase-community/postgres-language-server-cli-action</code></a> installs 1.0 with <code>version: latest</code>. A pinned <code>version</code> needs <code>1.0.0</code> or later, and a workflow that runs <code>postgrestools</code> has to run <code>postgres-language-server</code>. See <a href="../continuous_integration/">Continuous Integration</a>.</li>
