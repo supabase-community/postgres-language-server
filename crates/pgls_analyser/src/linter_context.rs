@@ -675,6 +675,29 @@ impl<'a> PlpgsqlFunctionContext<'a> {
         }
     }
 
+    /// The statements of the constant dynamic SQL of the statement at `index`, see
+    /// [`Self::dynamic_queries`], up to the first that may change the catalog: a utility
+    /// statement or a `SELECT INTO`. Postgres parses each statement of the string of `EXECUTE`
+    /// and `RETURN QUERY EXECUTE` only when it runs it, after the ones before it ran
+    /// ([`_SPI_execute_plan`]), and [`Self::dynamic_output`] resolves them against the catalog
+    /// before the function.
+    ///
+    /// [`_SPI_execute_plan`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L2509
+    pub fn typed_dynamic_queries(&self, index: usize) -> &[PlpgsqlDynamicQuery] {
+        let queries = self
+            .dynamic_queries()
+            .get(index)
+            .map_or(&[][..], Vec::as_slice);
+        let end = queries
+            .iter()
+            .position(|query| match &query.root {
+                NodeEnum::SelectStmt(select) => select.into_clause_of_query().is_some(),
+                root => root.utility_returns_tuples().is_some(),
+            })
+            .map_or(queries.len(), |last| last + 1);
+        &queries[..end]
+    }
+
     /// What `query`, a statement of [`Self::dynamic_queries`], returns, resolved against the
     /// catalog before the statement without the names of the function, like Postgres parses it
     /// when it runs, and with the values of the `USING` clause of its statement as `$n`, see
@@ -925,7 +948,9 @@ impl<'a> PlpgsqlFunctionContext<'a> {
 
     /// The statements that assign the rows of a query to a list of variables: `INTO` of a SQL
     /// statement and the targets of a `FOR` loop over a query, also of constant dynamic SQL, see
-    /// [`Self::dynamic_query`]. A single record target takes the whole row, and isn't one.
+    /// [`Self::dynamic_query`]; for `EXECUTE ... INTO`, of its last statement, whose rows `INTO`
+    /// takes, see [`Self::typed_dynamic_queries`]. A single record target takes the whole row,
+    /// and isn't one.
     ///
     /// Cost: [`Self::resolved`] or [`Self::dynamic_output`] of the query of each such statement.
     pub fn row_targets(&self, file_context: &AnalysedFileContext) -> Vec<PlpgsqlRowTarget<'_>> {
@@ -961,7 +986,14 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                         self.resolved(query, file_context)?.output.as_ref()?,
                     ),
                     None => {
-                        let query = self.dynamic_query(statement)?;
+                        let query = match stmt.node.as_ref()? {
+                            Stmt::StmtDynexecute(_) => {
+                                let typed = self.typed_dynamic_queries(statement);
+                                let all = self.dynamic_queries().get(statement)?;
+                                typed.last().filter(|_| typed.len() == all.len())?
+                            }
+                            _ => self.dynamic_query(statement)?,
+                        };
                         (Some(query.range), self.dynamic_output(query, file_context)?)
                     }
                 };
