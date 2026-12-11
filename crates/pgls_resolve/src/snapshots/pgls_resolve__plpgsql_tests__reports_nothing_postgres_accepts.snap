@@ -2,7 +2,7 @@
 source: crates/pgls_resolve/src/plpgsql_tests.rs
 expression: snapshot
 ---
-REL_15_19: 466 functions, 1662 expressions (0 unparsable), references to 333 parameters, 475 typed and 580 opaque variables
-REL_16_15: 479 functions, 1692 expressions (0 unparsable), references to 336 parameters, 489 typed and 580 opaque variables
-REL_17_11: 492 functions, 1718 expressions (0 unparsable), references to 337 parameters, 501 typed and 587 opaque variables
-REL_18_6: 505 functions, 1766 expressions (0 unparsable), references to 345 parameters, 514 typed and 600 opaque variables
+REL_15_19: 466 functions, 1662 expressions (0 unparsable), references to 338 parameters, 475 typed and 581 opaque variables
+REL_16_15: 479 functions, 1692 expressions (0 unparsable), references to 341 parameters, 489 typed and 581 opaque variables
+REL_17_11: 492 functions, 1718 expressions (0 unparsable), references to 342 parameters, 501 typed and 588 opaque variables
+REL_18_6: 505 functions, 1766 expressions (0 unparsable), references to 350 parameters, 514 typed and 601 opaque variables

@@ -615,6 +615,51 @@ fn aliases_name_their_target() {
 }
 
 #[test]
+fn label_paths_name_variables_and_fields() {
+    let body = Body::after(
+        "create table items (id int8, label text);",
+        "create function f(p items) returns void language plpgsql as $$
+        <<top>>
+        declare
+          it items;
+          n int;
+          a alias for it;
+          pa alias for p;
+          b alias for top.it.label;
+        begin
+          declare it int; begin
+            perform top.n, top.it.id, top.a.label, f.p.id, pa.id, p.id, b.id;
+            perform top.it.nope, top.a.nope, f.p.nope, pa.nope, p.nope;
+          end;
+        end $$",
+    );
+    let unknown = |relation: &str| FindingKind::UnknownColumn {
+        relation: Some(relation.to_owned()),
+        column: "nope".to_owned(),
+    };
+    assert_eq!(
+        body.findings(),
+        [
+            unknown("it"),
+            unknown("a"),
+            unknown("p"),
+            unknown("pa"),
+            unknown("p")
+        ]
+    );
+    assert_eq!(
+        body.output_types()[0],
+        [int4(), int8(), text(), int8(), int8(), int8(), int8()]
+    );
+    let names =
+        |names: &[&str]| -> Vec<String> { names.iter().map(|name| (*name).to_owned()).collect() };
+    assert_eq!(
+        body.references()[0].1,
+        names(&["n", "it", "it", "$p", "$p", "$p", "it"])
+    );
+}
+
+#[test]
 fn aliases_are_names_of_their_block() {
     let body = Body::new(
         "create function f() returns void language plpgsql as $$
