@@ -389,9 +389,11 @@ impl CompletionFilter<'_> {
                                 .as_ref()
                                 .is_some_and(|n| n == &WrappingNode::List),
 
-                            // only autocomplete left side of binary expression
+                            // only autocomplete left side of binary expression, and the
+                            // arguments of a call
                             WrappingClause::Where => {
                                 ctx.before_cursor_matches_kind(&["keyword_and", "keyword_where"])
+                                    || ctx.node_under_cursor_is_within_field(&["parameter"])
                             }
 
                             WrappingClause::CheckOrUsingClause => {
@@ -600,7 +602,17 @@ impl CompletionFilter<'_> {
         (is_target == matches!(f.kind, ProcKind::Procedure)).then_some(())
     }
 
+    /// The name of a call, as in `upp|er(name)`, is a function and not a value. The name of a
+    /// named argument, as in `greet(wh| => name)`, is a parameter of the function and neither.
+    /// The grammar has no named arguments, so the `=>` or `:=` after the word tells them apart.
     fn check_invocation(&self, ctx: &TreesitterContext) -> Option<()> {
+        if ctx.node_under_cursor_is_within_field(&["parameter"]) {
+            let after_word = ctx.text[word_at_cursor(ctx).end..].trim_start();
+            if after_word.starts_with("=>") || after_word.starts_with(":=") {
+                return None;
+            }
+        }
+
         if !ctx.is_invocation {
             return Some(());
         }
@@ -917,6 +929,90 @@ mod tests {
             QueryWithCursorPosition::cursor_marker()
         );
         assert_no_complete_results(query.as_str(), None, &pool).await;
+    }
+
+    /// A call's arguments are values: the columns of the statement's relations and functions, in
+    /// calls nested in calls and after the `=>` of a named argument. The name of the function
+    /// and of a named argument aren't values.
+    #[pgls_test_utils::db_test]
+    async fn completes_values_in_call_arguments(pool: PgPool) {
+        let setup = r#"
+            create table users (id int, name text);
+            create function greet(who text, loud bool default false) returns text
+              language sql as 'select who';
+        "#;
+        pool.execute(setup).await.unwrap();
+        let cursor = QueryWithCursorPosition::cursor_marker();
+
+        for query in [
+            format!("select length(n{cursor}) from users"),
+            format!("select upper(lower(n{cursor})) from users"),
+            format!("select greet(id::text, n{cursor}) from users"),
+            format!("select greet(who => n{cursor}) from users"),
+            format!("select * from users where length(n{cursor}) > 1"),
+        ] {
+            assert_complete_results(
+                &query,
+                vec![CompletionAssertion::LabelAndKind(
+                    "name".into(),
+                    crate::CompletionItemKind::Column,
+                )],
+                None,
+                &pool,
+            )
+            .await;
+        }
+
+        // A function in an argument is a call of its own.
+        assert_complete_results(
+            &format!("select length(gree{cursor}) from users"),
+            vec![CompletionAssertion::CompletionTextAndRange(
+                "greet(${1:who}, ${2:loud})".into(),
+                pgls_text_size::TextRange::new(14.into(), 18.into()),
+            )],
+            None,
+            &pool,
+        )
+        .await;
+        for query in [
+            format!("select * from users where length(gree{cursor}) > 1"),
+            format!("call greet(gree{cursor})"),
+        ] {
+            assert_complete_results(
+                &query,
+                vec![CompletionAssertion::LabelAndKind(
+                    "greet".into(),
+                    crate::CompletionItemKind::Function,
+                )],
+                None,
+                &pool,
+            )
+            .await;
+        }
+
+        for query in [
+            format!("select gree{cursor}(name) from users"),
+            format!("select greet(wh{cursor} => name) from users"),
+        ] {
+            assert_complete_results(
+                &query,
+                vec![CompletionAssertion::KindNotExists(
+                    crate::CompletionItemKind::Column,
+                )],
+                None,
+                &pool,
+            )
+            .await;
+        }
+        assert_complete_results(
+            &format!("select greet(wh{cursor} => name) from users"),
+            vec![CompletionAssertion::KindNotExists(
+                crate::CompletionItemKind::Function,
+            )],
+            None,
+            &pool,
+        )
+        .await;
     }
 
     /// Spots where Postgres rejects what was offered there, from the completion harness.
