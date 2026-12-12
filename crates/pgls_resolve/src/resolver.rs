@@ -357,7 +357,8 @@ impl<'a> Resolver<'a> {
     pub(crate) fn function_qualified_name(&self, names: &[&str]) -> Option<(FunctionName, usize)> {
         let function = self.function?;
         if let Some(scope) = self.plpgsql() {
-            let (found, used) = scope.lookup_qualified(names, &function.params)?;
+            let (found, used) =
+                scope.lookup_qualified(names, &function.params, self.catalog, self.search_path)?;
             let found = match found {
                 PlpgsqlName::Variable(index) => FunctionName::Variable(index),
                 PlpgsqlName::Param(index) => FunctionName::Param(index),
@@ -441,16 +442,24 @@ impl<'a> Resolver<'a> {
     /// Whether `name` is a variable or parameter of a PL/pgSQL function of a type that is
     /// certainly not a row, which PL/pgSQL skips as the first of several names: in
     /// `n.x`, `n` names no variable then ([`plpgsql_ns_lookup`]). A variable of a type that
-    /// libpg_query doesn't know may be a record.
+    /// the catalog doesn't know may be a record, see [`crate::PlpgsqlVariable::is_scalar_in`].
     ///
-    /// Cost: a type lookup.
+    /// Cost: a type lookup, and one per domain.
     ///
     /// [`plpgsql_ns_lookup`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_funcs.c#L130
     pub(crate) fn is_scalar_plpgsql_name(&self, name: FunctionName) -> bool {
-        self.plpgsql().is_some()
-            && self
+        let Some(scope) = self.plpgsql() else {
+            return false;
+        };
+        match name {
+            FunctionName::Variable(index) => scope
+                .variable(index)
+                .is_some_and(|variable| variable.is_scalar_in(self.catalog, self.search_path)),
+            FunctionName::Param(_) => self
                 .function_name_type(name)
-                .is_some_and(|ty| type_is_rowtype(self.catalog, &ty) == Decision::Known(false))
+                .is_some_and(|ty| type_is_rowtype(self.catalog, &ty) == Decision::Known(false)),
+            FunctionName::Alias => false,
+        }
     }
 
     /// Records the parameter or variable that the first `parts` names of the (possibly

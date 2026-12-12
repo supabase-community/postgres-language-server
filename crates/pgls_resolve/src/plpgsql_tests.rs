@@ -3,7 +3,7 @@
 use std::{fmt::Write, sync::Arc, time::Instant};
 
 use pgls_catalog::typing::Type;
-use pgls_catalog::{Catalog, CatalogBase, Snapshot};
+use pgls_catalog::{Catalog, CatalogBase, PostgresType, Snapshot};
 use pgls_postgres_regress::Verdict;
 use pgls_query::{NodeEnum, protobuf::PLpgSqlExpr};
 use pgls_query_ext::{function_body::EmbeddedKind, plpgsql_body::PlpgsqlBody};
@@ -163,7 +163,8 @@ impl<'a> Body<'a> {
     }
 
     /// The function in the test database whose types in `pg_catalog` have their kinds: `record`
-    /// a pseudo-type, the others base types.
+    /// a pseudo-type, the others base types. It also has the base type `public.citext`, like one
+    /// of an extension.
     fn with_type_kinds(mut self) -> Self {
         let mut snapshot = database().snapshot().as_ref().clone();
         for ty in &mut snapshot.types {
@@ -171,6 +172,13 @@ impl<'a> Body<'a> {
                 ty.typtype = if ty.name == "record" { "p" } else { "b" }.into();
             }
         }
+        snapshot.types.push(PostgresType {
+            id: 9100,
+            schema: "public".into(),
+            name: "citext".into(),
+            typtype: "b".into(),
+            ..Default::default()
+        });
         self.database = Some(Arc::new(CatalogBase::new(Arc::new(snapshot))));
         self
     }
@@ -889,6 +897,8 @@ fn unknown_columns_are_reported() {
                 relation: None,
                 column: "nope".into()
             },
+            // The function's label has its parameters, and none is named `nope`.
+            FindingKind::MissingFromClauseEntry { name: "f".into() },
             FindingKind::MissingFromClauseEntry {
                 name: "missing".into()
             },
@@ -1011,10 +1021,24 @@ fn do_blocks() {
         declare n int8;
         begin
           select count(*) into n from users;
-          raise notice '%', inline_code_block.n;
+          raise notice '% %', n, inline_code_block.found;
         end $$",
     )
     .assert_valid();
+    // The label of the block around the body has `FOUND`, not the variables of the body.
+    assert_eq!(
+        Body::new(
+            "do $$
+            declare n int8;
+            begin
+              raise notice '%', inline_code_block.n;
+            end $$",
+        )
+        .findings(),
+        [FindingKind::MissingFromClauseEntry {
+            name: "inline_code_block".into()
+        }]
+    );
 }
 
 #[test]
@@ -1288,20 +1312,35 @@ fn scalar_qualifiers_are_missing_from_clause_entries() {
           n int;
           r record;
           d pos;
+          e citext;
+          u not_a_type;
           a alias for n;
         begin
-          perform n.x, p.x, a.x;
-          perform top.x, r.x, d.x, f.x;
+          perform n.x, p.x, a.x, d.x, e.x;
+          perform top.x, f.x;
+          perform top.n, f.p, r.x, u.x;
           perform n.id from items n;
           perform n.x from (select 1 as n) s;
           declare r int; q int; begin perform r.x, q.id; end;
+          declare r pos; q citext; begin perform r.x, q.id; end;
         end $$",
     )
     .with_type_kinds();
     let missing = |name: &str| FindingKind::MissingFromClauseEntry {
         name: name.to_owned(),
     };
-    assert_eq!(body.findings(), [missing("n"), missing("p"), missing("a")]);
+    assert_eq!(
+        body.findings(),
+        [
+            missing("n"),
+            missing("p"),
+            missing("a"),
+            missing("d"),
+            missing("e"),
+            missing("top"),
+            missing("f"),
+        ]
+    );
 }
 
 #[test]
