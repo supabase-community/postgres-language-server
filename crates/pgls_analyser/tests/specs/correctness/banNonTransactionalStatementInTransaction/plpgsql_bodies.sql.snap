@@ -1,0 +1,78 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+assertion_line: 154
+expression: snapshot
+---
+# Input
+```
+-- PL/pgSQL runs the statements of a body from a function, never at the top level.
+do $$
+begin
+  -- expect_lint/banNonTransactionalStatementInTransaction
+  vacuum users;
+  -- expect_lint/banNonTransactionalStatementInTransaction
+  execute 'create database app';
+  analyze users;
+end $$;
+
+create function maintain() returns void language plpgsql as $$
+begin
+  -- expect_lint/banNonTransactionalStatementInTransaction
+  alter system set work_mem = '4MB';
+  -- expect_lint/banNonTransactionalStatementInTransaction
+  execute 'vacuum users';
+  -- Not a constant string.
+  execute 'vacuum ' || 'users';
+  -- Transaction commands are left to noTransactionControlInFunction.
+  execute 'commit prepared ''tx''';
+end $$;
+
+-- Also when the procedure is called outside of a transaction block.
+create procedure maintain_all() language plpgsql as $$
+begin
+  -- expect_lint/banNonTransactionalStatementInTransaction
+  vacuum;
+end $$;
+
+call maintain_all();
+
+```
+
+# Diagnostics
+lint/banNonTransactionalStatementInTransaction ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × VACUUM cannot be executed from a DO block.
+  
+  i Postgres runs the statements of a DO block like those of a function, as part of the DO, even outside of a transaction block. Run the statement outside of the DO block.
+  
+
+
+lint/banNonTransactionalStatementInTransaction ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × CREATE DATABASE cannot be executed from a DO block.
+  
+  i Postgres runs the statements of a DO block like those of a function, as part of the DO, even outside of a transaction block. Run the statement outside of the DO block.
+  
+
+
+lint/banNonTransactionalStatementInTransaction ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × ALTER SYSTEM cannot be executed from a function.
+  
+  i Postgres runs the statements of a function or procedure as part of the statement that calls it, even when a procedure is called outside of a transaction block. Run the statement outside of the function.
+  
+
+
+lint/banNonTransactionalStatementInTransaction ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × VACUUM cannot be executed from a function.
+  
+  i Postgres runs the statements of a function or procedure as part of the statement that calls it, even when a procedure is called outside of a transaction block. Run the statement outside of the function.
+  
+
+
+lint/banNonTransactionalStatementInTransaction ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × VACUUM cannot be executed from a function.
+  
+  i Postgres runs the statements of a function or procedure as part of the statement that calls it, even when a procedure is called outside of a transaction block. Run the statement outside of the function.
