@@ -29,8 +29,8 @@
 use pgls_lexer::SyntaxKind;
 use pgls_query::NodeEnum;
 use pgls_query::protobuf::{
-    CreateFunctionStmt, PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, Token,
-    p_lpg_sql_datum, p_lpg_sql_stmt::Node,
+    CreateFunctionStmt, PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt,
+    PLpgSqlStmtBlock, PLpgSqlType, Token, p_lpg_sql_datum, p_lpg_sql_stmt::Node,
 };
 use pgls_query::{CASE_VARIABLE_PREFIX, Identifier, Whitespace};
 use pgls_statement_splitter::plpgsql::{
@@ -45,6 +45,7 @@ use crate::function_body::{
     string_constant, tokens,
 };
 use crate::plpgsql_compile::PlpgsqlCompiled;
+use crate::plpgsql_flow::PlpgsqlFlow;
 
 /// The most statements of a tree that [`PlpgsqlBody::locate`] pairs with the body. Postgres
 /// stores the number of a statement in 32 bits, and a body of millions of statements takes it
@@ -215,9 +216,14 @@ pub struct StatementLocation<'f> {
     pub range: Option<TextRange>,
     /// The expressions of [`PLpgSqlStmt::expressions`], in source order.
     pub expressions: Vec<ExpressionLocation<'f>>,
-    /// The statements of the SQL that the statement runs, if it runs dynamic SQL whose query is
-    /// a single string constant, see [`PLpgSqlStmt::dynamic_query`]: inside the constant, split
-    /// like Postgres splits it, see [`EmbeddedKind::PlpgsqlDynamicStatement`].
+    /// The string constant whose value is the SQL that the statement runs, if it runs dynamic
+    /// SQL, see [`PLpgSqlStmt::dynamic_query`]: its query, if that is a single string constant,
+    /// or the value of the variable that its query names, if that is certainly one when the
+    /// statement runs, like `'select 1'` of `sql := 'select 1'; EXECUTE sql`, see
+    /// [`PlpgsqlBody::locate`].
+    pub dynamic_value: Option<&'f PLpgSqlExpr>,
+    /// The statements of the SQL of [`Self::dynamic_value`]: inside the constant, wherever it is
+    /// written, split like Postgres splits it, see [`EmbeddedKind::PlpgsqlDynamicStatement`].
     pub dynamic_sql: Vec<EmbeddedStatement>,
     /// The arguments of the cursor that an `OPEN` or a `FOR` loop over a cursor passes, like
     /// `1` and `x := 2` of `OPEN c(1, x := 2)`, each a `SELECT` of its value, in source order:
@@ -958,10 +964,22 @@ impl PlpgsqlBody {
                         statement: None,
                     })
                     .collect(),
+                dynamic_value: None,
                 dynamic_sql: Vec::new(),
                 arguments: Vec::new(),
             });
         }
+        self.trace_dynamic_values(function, &mut statements);
+        // The statements of dynamic SQL by the address of their value.
+        let mut by_value: Vec<(usize, usize)> = statements
+            .iter()
+            .enumerate()
+            .filter_map(|(index, location)| {
+                Some((std::ptr::from_ref(location.dynamic_value?) as usize, index))
+            })
+            .collect();
+        by_value.sort_unstable();
+        let mut dynamic_sql = Vec::new();
 
         let mut variables: Vec<VariableLocation<'f>> = function
             .datums
@@ -1032,17 +1050,17 @@ impl PlpgsqlBody {
                         _ => continue,
                     };
                     let found = self.locate_expression(&mut location.expressions, next, start);
-                    // The SQL of a constant query of dynamic SQL, found again where its
-                    // expression is.
                     if found.is_some()
-                        && let Some(query) = location.stmt.dynamic_query()
-                        && next
+                        && let Some(expression) = next
                             .checked_sub(1)
                             .and_then(|found| location.expressions.get(found))
-                            .is_some_and(|expression| std::ptr::eq(expression.expr, query))
-                        && let Some(found) = self.found_at(&query.query, start)
                     {
-                        location.dynamic_sql = self.dynamic_sql(query, &found);
+                        self.locate_dynamic_sql(
+                            expression.expr,
+                            start,
+                            &by_value,
+                            &mut dynamic_sql,
+                        );
                     }
                     // The head of a `CASE` ends at its test expression.
                     if let Some(found) = found
@@ -1059,17 +1077,33 @@ impl PlpgsqlBody {
                             piece.kind,
                             PlpgsqlPieceKind::Expression | PlpgsqlPieceKind::Query
                         )
+                        && self
+                            .locate_expression(
+                                &mut location.expressions,
+                                next,
+                                piece.range.start(),
+                            )
+                            .is_some()
+                        && let Some(expression) = next
+                            .checked_sub(1)
+                            .and_then(|found| location.expressions.get(found))
                     {
-                        self.locate_expression(
-                            &mut location.expressions,
-                            next,
+                        self.locate_dynamic_sql(
+                            expression.expr,
                             piece.range.start(),
+                            &by_value,
+                            &mut dynamic_sql,
                         );
                     }
                 }
                 None => {}
             }
             debug_assert!(index > parent, "a parent comes before its pieces");
+        }
+        for (at, sql) in dynamic_sql {
+            if let Some(location) = statements.get_mut(at) {
+                location.dynamic_sql = sql;
+            }
         }
 
         // The arguments of cursors, which aren't pieces: PL/pgSQL builds their query.
@@ -1603,17 +1637,239 @@ impl PlpgsqlBody {
         }
     }
 
-    /// The statements of the SQL that `query`, the query of a statement that runs dynamic SQL,
+    /// Sets [`StatementLocation::dynamic_value`] of each of `statements`, the statements of
+    /// `function`: the query of its dynamic SQL if that is a single string constant, see
+    /// [`PLpgSqlExpr::string_constant`], or else the value of the variable that the query names,
+    /// see [`PLpgSqlExpr::variable_name`], if that is certainly a string constant when the
+    /// statement runs:
+    ///
+    /// - The name is that of one variable of the function, a `text`, which keeps the value as it
+    ///   is, see [`PLpgSqlType::is_text`]: no other variable, no parameter and no
+    ///   `ALIAS FOR` has it, so PL/pgSQL resolves it to that one ([`resolve_column_ref`]).
+    /// - It has one value: its default, which PL/pgSQL assigns at the start of its block
+    ///   ([`exec_stmt_block`]), and the statement is in that block, or else the value of one
+    ///   assignment `name := value`, which control passes on every path to the statement, see
+    ///   [`PlpgsqlFlow::passes`]. No other statement assigns it, as a target of `INTO`, `FETCH`
+    ///   or `GET DIAGNOSTICS` or as the variable of a loop (see [`PLpgSqlStmt::targets`]), and no
+    ///   `CALL` names it, which may pass it to an `OUT` parameter.
+    ///
+    /// Anything else, like a parameter, whose value the caller passes, isn't traced.
+    ///
+    /// Cost: a scan and a parse of each query of dynamic SQL. If one names a variable,
+    /// [`PlpgsqlFlow::of`], one pass over the datums, declarations and statements, a scan of the
+    /// query of each `CALL`, and O(depth) for each statement that names one.
+    ///
+    /// [`resolve_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1083
+    /// [`exec_stmt_block`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L1663
+    fn trace_dynamic_values<'f>(
+        &self,
+        function: &'f PLpgSqlFunction,
+        statements: &mut [StatementLocation<'f>],
+    ) {
+        let mut named: Vec<(usize, String)> = Vec::new();
+        for (index, location) in statements.iter_mut().enumerate() {
+            let Some(query) = location.stmt.dynamic_query() else {
+                continue;
+            };
+            if query.string_constant().is_some() {
+                location.dynamic_value = Some(query);
+            } else if let Some(name) = query.variable_name() {
+                named.push((index, name));
+            }
+        }
+        if named.is_empty() {
+            return;
+        }
+        let mut names: Vec<&str> = named.iter().map(|(_, name)| name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        let wanted = |name: &str| names.binary_search(&name).is_ok();
+
+        // The one datum of each name, `None` if several have it or an alias does.
+        let mut datums: Vec<(&str, Option<usize>)> = Vec::new();
+        for (dno, datum) in function.datums.iter().enumerate() {
+            if let Some(name) = datum.name().filter(|name| wanted(name)) {
+                datums.push((name, Some(dno)));
+            }
+        }
+        for declaration in &self.split.declarations {
+            if declaration.kind != PlpgsqlDeclarationKind::Alias {
+                continue;
+            }
+            let alias = Identifier::new(self.text(declaration.name)).name();
+            if let Some(name) = names.iter().find(|name| **name == alias) {
+                datums.push((name, None));
+            }
+        }
+        datums.sort_unstable_by_key(|(name, _)| *name);
+        let dno_named = |name: &str| {
+            let start = datums.partition_point(|(datum, _)| *datum < name);
+            let end = datums.partition_point(|(datum, _)| *datum <= name);
+            match datums.get(start..end)? {
+                [(_, dno)] => *dno,
+                _ => None,
+            }
+        };
+        let parameters: Vec<usize> = function
+            .input_parameters()
+            .into_iter()
+            .chain(function.output_parameters())
+            .collect();
+
+        // The statements that assign each datum, and the names that a `CALL` passes.
+        let all: Vec<&PLpgSqlStmt> = statements.iter().map(|location| location.stmt).collect();
+        let mut writes: Vec<(usize, Option<usize>)> = vec![(0, None); function.datums.len()];
+        let mut called: Vec<String> = Vec::new();
+        for (index, stmt) in all.iter().enumerate() {
+            for target in stmt.targets() {
+                let members = function
+                    .datums
+                    .get(target)
+                    .map(PLpgSqlDatum::members)
+                    .unwrap_or_default();
+                for dno in std::iter::once(target).chain(members) {
+                    if let Some((count, last)) = writes.get_mut(dno) {
+                        *count += 1;
+                        *last = Some(index);
+                    }
+                }
+            }
+            if matches!(stmt.node, Some(Node::StmtCall(_))) {
+                for expr in stmt.expressions() {
+                    let Ok(scanned) = pgls_query::scan(&expr.query) else {
+                        // Unknown names: none is traced.
+                        called.extend(names.iter().map(|name| (*name).to_owned()));
+                        continue;
+                    };
+                    called.extend(
+                        scanned
+                            .tokens
+                            .iter()
+                            .filter_map(|token| token.text(&expr.query))
+                            .map(|text| Identifier::new(text).name())
+                            .filter(|name| wanted(name)),
+                    );
+                }
+            }
+        }
+
+        called.sort_unstable();
+        called.dedup();
+
+        let flow = PlpgsqlFlow::of(function);
+        // Whether a block around the statement at `index`, or the function's block, declares the
+        // datum `dno`.
+        let declares = |dno: usize, index: usize| {
+            let declared = |block: &PLpgSqlStmtBlock| {
+                block
+                    .initvarnos
+                    .iter()
+                    .any(|&declared| usize::try_from(declared).ok() == Some(dno))
+            };
+            let mut current = Some(index);
+            while let Some(at) = current {
+                if let Some(Node::StmtBlock(block)) = all.get(at).and_then(|stmt| stmt.node.as_ref())
+                    && declared(block)
+                {
+                    return true;
+                }
+                current = flow.statements.get(at).and_then(|flow| flow.parent);
+            }
+            function.action.as_ref().is_some_and(declared)
+        };
+        for (index, name) in &named {
+            let index = *index;
+            let Some(dno) = dno_named(name) else {
+                continue;
+            };
+            if parameters.contains(&dno) || called.binary_search(name).is_ok() {
+                continue;
+            }
+            let Some(p_lpg_sql_datum::Node::Var(var)) =
+                function.datums.get(dno).and_then(|datum| datum.node.as_ref())
+            else {
+                continue;
+            };
+            if !var.datatype.as_ref().is_some_and(PLpgSqlType::is_text) {
+                continue;
+            }
+            let value = match (var.default_val.as_ref(), writes.get(dno)) {
+                (Some(default), Some((0, _))) if declares(dno, index) => default,
+                (None, Some((1, Some(assignment)))) if flow.passes(*assignment, index) => {
+                    let Some(Node::StmtAssign(assign)) =
+                        all.get(*assignment).and_then(|stmt| stmt.node.as_ref())
+                    else {
+                        continue;
+                    };
+                    let Some(expr) = assign.expr.as_ref() else {
+                        continue;
+                    };
+                    // Not an element or a field of the variable, like `sql[1] := ...`.
+                    if !expr
+                        .assignment()
+                        .is_some_and(|(target, _)| Identifier::new(target).name() == *name)
+                    {
+                        continue;
+                    }
+                    expr
+                }
+                _ => continue,
+            };
+            if value.string_constant().is_some()
+                && let Some(location) = statements.get_mut(index)
+            {
+                location.dynamic_value = Some(value);
+            }
+        }
+    }
+
+    /// Adds the statements of dynamic SQL of the statements whose
+    /// [`StatementLocation::dynamic_value`] is `expr`, an expression found at `start` of the
+    /// body's value, to `located`, by the statement's index, see [`Self::dynamic_sql`].
+    /// `by_value` are the statements by the address of their value, sorted.
+    ///
+    /// Takes O(log statements), and the cost of [`Self::dynamic_sql`] for a value.
+    fn locate_dynamic_sql(
+        &self,
+        expr: &PLpgSqlExpr,
+        start: TextSize,
+        by_value: &[(usize, usize)],
+        located: &mut Vec<(usize, Vec<EmbeddedStatement>)>,
+    ) {
+        let address = std::ptr::from_ref(expr) as usize;
+        let first = by_value.partition_point(|(value, _)| *value < address);
+        let statements = by_value
+            .get(first..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|(value, _)| *value == address);
+        let mut sql = None;
+        for &(_, index) in statements {
+            let sql = sql.get_or_insert_with(|| {
+                self.found_at(&expr.query, start)
+                    .map(|found| self.dynamic_sql(expr, &found))
+                    .unwrap_or_default()
+            });
+            located.push((index, sql.clone()));
+        }
+    }
+
+    /// The statements of the SQL that `query`, the value of the dynamic SQL of a statement,
     /// `found` in the body, stands for, if it is a single string constant, see
-    /// [`EmbeddedKind::PlpgsqlDynamicStatement`]. The offsets map through the escapes of the
-    /// constant and those of the body.
+    /// [`EmbeddedKind::PlpgsqlDynamicStatement`]: the query of the statement, or the value of
+    /// an assignment or the default of a variable, see [`StatementLocation::dynamic_value`]. The
+    /// offsets map through the escapes of the constant and those of the body.
     ///
     /// Cost: a scan and a parse of the query, and a parse of its SQL.
     fn dynamic_sql(&self, query: &PLpgSqlExpr, found: &Found) -> Vec<EmbeddedStatement> {
-        let Some(value) = query.string_constant() else {
+        let (Some(value), Some(text)) = (query.string_constant(), query.value()) else {
             return Vec::new();
         };
-        let first = self.split.token_index(found.range.start());
+        // The value of an assignment, the end of its query.
+        let Some(start) = found.range.end().checked_sub(TextSize::of(text)) else {
+            return Vec::new();
+        };
+        let first = self.split.token_index(start.max(found.range.start()));
         let last = self.split.token_index(found.range.end());
         let tokens: Vec<usize> = (first..last).filter(|&i| !self.is_comment(i)).collect();
         let (string, unicode_escape) = match tokens.as_slice() {
@@ -2373,6 +2629,110 @@ end $f$";
         assert_eq!(
             &sql[stmt.range][usize::from(stmt.offsets.to_source(b))..],
             "b"
+        );
+    }
+
+    /// The SQL of the dynamic SQL of each statement that runs some, if it is certainly a string
+    /// constant, see [`StatementLocation::dynamic_value`](super::StatementLocation::dynamic_value).
+    fn dynamic_values(sql: &str) -> Vec<Option<String>> {
+        let (body, function) = parse(sql);
+        body.locate(&function)
+            .statements
+            .into_iter()
+            .filter(|stmt| stmt.stmt.dynamic_query().is_some() && stmt.stmt.lineno() > 0)
+            .map(|stmt| stmt.dynamic_value.and_then(|value| value.string_constant()))
+            .collect()
+    }
+
+    #[test]
+    fn locates_the_constant_value_of_a_variable() {
+        let sql = r"create function f(p text) returns setof int language plpgsql as $f$
+declare
+  r record;
+  d text := 'select 1';
+  k constant text := 'select 2';
+  a text;
+begin
+  a := 'select ''a''';
+  execute d;
+  return query execute k;
+  for r in execute a loop end loop;
+end $f$";
+        assert_eq!(
+            dynamic_values(sql),
+            [
+                Some("select 1".into()),
+                Some("select 2".into()),
+                Some("select 'a'".into())
+            ]
+        );
+        // Each statement is in the constant, where it is written.
+        assert_eq!(
+            dynamic_sql(sql),
+            [
+                ("select 1".into(), "select 1".into()),
+                ("select 2".into(), "select 2".into()),
+                ("select 'a'".into(), "select ''a''".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn traces_only_certain_values() {
+        let values = |declare: &str, body: &str| {
+            dynamic_values(&format!(
+                "create function f(p text, n int) returns void language plpgsql as $f$
+declare {declare}
+begin
+{body}
+end $f$"
+            ))
+        };
+        // The one assignment, before the statement in its list or around it.
+        assert_eq!(
+            values("s text;", "s := 'select 1';\nif n > 0 then\n execute s;\nend if;"),
+            [Some("select 1".into())]
+        );
+        // Two values, or a value on some paths only.
+        for (declare, body) in [
+            ("s text := 'select 1';", "s := 'select 2';\nexecute s;"),
+            ("s text;", "s := 'select 1';\ns := 'select 2';\nexecute s;"),
+            ("s text;", "if n > 0 then\n s := 'select 1';\nend if;\nexecute s;"),
+            ("s text;", "execute s;\ns := 'select 1';"),
+            ("s text;", "loop\n execute s;\n s := 'select 1';\nend loop;"),
+            (
+                "s text;",
+                "begin\n s := 'select 1';\nexception when others then\n execute s;\nend;",
+            ),
+            // A target of `INTO`, a loop variable, a `CALL` that may assign it.
+            ("s text := 'select 1';", "select 'x' into s;\nexecute s;"),
+            ("s text := 'select 1';", "call p(s);\nexecute s;"),
+            ("s text;", "s := 'select 1';\nget diagnostics s = row_count;\nexecute s;"),
+            // Not a constant.
+            ("s text;", "s := 'select ' || n;\nexecute s;"),
+            ("s text := p;", "execute s;"),
+            // A parameter, or a name of several variables.
+            ("", "execute p;"),
+            ("s text := 'select 1';", "declare s text; begin execute s; end;"),
+            ("s text := 'select 1';", "declare t alias for s; s alias for p; begin execute s; end;"),
+            // A type that changes the string, or may reject it.
+            ("s varchar(4) := 'select 1';", "execute s;"),
+            ("s varchar := 'select 1';", "execute s;"),
+            ("s char(10) := 'select 1';", "execute s;"),
+            ("s name := 'select 1';", "execute s;"),
+            // Not only the variable, or out of the block that declares it.
+            ("s text := 'select 1';", "execute s || '';"),
+            ("", "declare s text := 'select 1'; begin null; end;\nexecute s;"),
+        ] {
+            assert_eq!(values(declare, body), [None], "{declare} {body}");
+        }
+        // A default that the block assigns each time control enters it.
+        assert_eq!(
+            values(
+                "",
+                "loop\n declare s text := 'select 1';\n begin\n  execute s;\n end;\nend loop;"
+            ),
+            [Some("select 1".into())]
         );
     }
 

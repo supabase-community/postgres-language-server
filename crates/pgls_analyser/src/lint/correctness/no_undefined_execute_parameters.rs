@@ -2,6 +2,7 @@ use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, RuleScope};
 use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
+use pgls_query::protobuf::PLpgSqlExpr;
 
 declare_lint_rule! {
     /// A `$n` in the SQL of a PL/pgSQL `EXECUTE` that its `USING` clause passes no value for.
@@ -71,7 +72,10 @@ impl LinterRule for NoUndefinedExecuteParameters {
             if stmt.lineno() <= 0 {
                 continue;
             }
-            let Some(numbers) = stmt.dynamic_sql_parameters() else {
+            let Some(numbers) = plpgsql
+                .dynamic_value(index)
+                .and_then(PLpgSqlExpr::dynamic_sql_parameters)
+            else {
                 continue;
             };
             let passed = stmt.dynamic_parameters().len();

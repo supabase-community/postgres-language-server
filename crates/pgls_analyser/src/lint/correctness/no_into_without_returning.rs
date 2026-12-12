@@ -221,23 +221,20 @@ impl NoIntoWithoutReturning {
         }
     }
 
-    /// Whether `stmt`, the statement at `index`, runs dynamic SQL whose query is a string
-    /// constant without a statement, see [`PLpgSqlExpr::is_empty_query`]. Only parsed when the
-    /// string has no statement in [`PlpgsqlFunctionContext::dynamic_queries`].
+    /// Whether the statement at `index` runs dynamic SQL that is a string constant without a
+    /// statement, see [`PlpgsqlFunctionContext::dynamic_value`] and
+    /// [`PLpgSqlExpr::is_empty_query`]. Only parsed when the string has no statement in
+    /// [`PlpgsqlFunctionContext::dynamic_queries`].
     ///
     /// [`PLpgSqlExpr::is_empty_query`]: pgls_query::protobuf::PLpgSqlExpr::is_empty_query
-    fn runs_empty_query(
-        plpgsql: &PlpgsqlFunctionContext<'_>,
-        index: usize,
-        stmt: &PLpgSqlStmt,
-    ) -> bool {
+    fn runs_empty_query(plpgsql: &PlpgsqlFunctionContext<'_>, index: usize) -> bool {
         plpgsql
             .dynamic_queries()
             .get(index)
             .is_some_and(Vec::is_empty)
-            && stmt
-                .dynamic_query()
-                .is_some_and(|query| query.is_empty_query())
+            && plpgsql
+                .dynamic_value(index)
+                .is_some_and(|value| value.is_empty_query())
     }
 
     fn into_diagnostic(command: &str, range: Option<TextRange>) -> LinterDiagnostic {
@@ -265,7 +262,7 @@ impl NoIntoWithoutReturning {
         stmt: &PLpgSqlStmt,
         cursor: &str,
     ) -> Option<LinterDiagnostic> {
-        if Self::runs_empty_query(plpgsql, index, stmt) {
+        if Self::runs_empty_query(plpgsql, index) {
             return Some(
                 LinterDiagnostic::new(
                     rule_category!(),
@@ -329,7 +326,7 @@ impl NoIntoWithoutReturning {
         index: usize,
         stmt: &PLpgSqlStmt,
     ) -> Option<LinterDiagnostic> {
-        if Self::runs_empty_query(plpgsql, index, stmt) {
+        if Self::runs_empty_query(plpgsql, index) {
             return Some(
                 LinterDiagnostic::new(
                     rule_category!(),
