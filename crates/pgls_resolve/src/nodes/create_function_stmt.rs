@@ -12,12 +12,11 @@ use pgls_query_ext::function_body::Language;
 
 use super::{Resolver, resolve_node_enum};
 use crate::{FindingKind, FunctionContext, FunctionParam, ReturnMismatch};
-use pgls_catalog::TypeKind;
 use pgls_catalog::typing::{
     CoercionContext, Decision, Polymorphic, Type, TypeId, can_coerce, format_type_with_search_path,
-    normalize_type_name, resolve_unknown_outputs,
+    lookup_rowtype_domain, normalize_type_name, resolve_unknown_outputs,
 };
-use pgls_catalog::{Behavior, Catalog, Lookup};
+use pgls_catalog::{Behavior, Catalog, ColumnInfo, Lookup, TypeKind};
 
 /// The pseudo-types besides [`Polymorphic`] ones. Functions returning a pseudo-type have no
 /// fixed shape, and polymorphic arguments make Postgres skip the check of the body.
@@ -81,6 +80,46 @@ impl DeclaredResult {
 }
 
 impl ResultShape {
+    /// One column per attribute of `row`, a composite type.
+    fn row(row: Option<TypeId>, attributes: &[ColumnInfo]) -> Self {
+        ResultShape::Row {
+            row,
+            attributes: attributes
+                .iter()
+                .map(|attribute| match &attribute.ty {
+                    Some(Type::Named(ty)) => Some(ty.clone()),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+
+    /// The shape of the result of a PL/pgSQL function declared to return this one. PL/pgSQL
+    /// returns a domain over a composite type as a row of the type's columns, like the type
+    /// itself ([`plpgsql_exec_function`] through [`lookup_rowtype_domain`]), where a SQL function
+    /// returns it as a single column.
+    ///
+    /// Cost: a type lookup for a scalar result, and one per domain.
+    ///
+    /// [`plpgsql_exec_function`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L644
+    pub fn in_plpgsql(self, catalog: &Catalog) -> Self {
+        let ResultShape::Scalar(Some(id)) = &self else {
+            return self;
+        };
+        let base = catalog
+            .type_by_id(id)
+            .found()
+            .filter(|info| info.kind == Some(TypeKind::Domain))
+            .and_then(|info| lookup_rowtype_domain(catalog, info));
+        match base {
+            Some(base) if base.kind == Some(TypeKind::Composite) => match &base.attributes {
+                Some(attributes) => ResultShape::row(Some(id.clone()), attributes),
+                None => self,
+            },
+            _ => self,
+        }
+    }
+
     /// How the columns of a row that a PL/pgSQL function returns differ from the declared ones,
     /// if they certainly do. PL/pgSQL matches them by position, and each type must be the
     /// declared one, not one that converts to it ([`build_attrmap_by_position`]). A scalar
@@ -410,21 +449,10 @@ fn declared_type(r: &Resolver, type_name: &TypeName) -> Option<DeclaredResult> {
     } else {
         match type_info.kind {
             // Postgres treats domains as scalars, even over composite types.
-            Some(TypeKind::Composite) => {
-                type_info
-                    .attributes
-                    .as_ref()
-                    .map(|attributes| ResultShape::Row {
-                        row: id,
-                        attributes: attributes
-                            .iter()
-                            .map(|attribute| match &attribute.ty {
-                                Some(Type::Named(ty)) => Some(ty.clone()),
-                                _ => None,
-                            })
-                            .collect(),
-                    })
-            }
+            Some(TypeKind::Composite) => type_info
+                .attributes
+                .as_ref()
+                .map(|attributes| ResultShape::row(id, attributes)),
             Some(
                 TypeKind::Base
                 | TypeKind::Domain

@@ -217,12 +217,6 @@ impl PlpgsqlVariable {
         if self.type_name.is_some() || declared.eq_ignore_ascii_case("record") {
             return None;
         }
-        let declared = match declared.rsplit_once('%') {
-            Some((relation, suffix)) if suffix.trim().eq_ignore_ascii_case("rowtype") => {
-                relation.trim()
-            }
-            _ => declared,
-        };
         let type_name = FunctionContext::parse_declared_type(declared)?;
         let name = QualifiedName::of(&type_name.names)?;
         Some((name.schema.map(str::to_owned), name.name.to_owned()))
@@ -1227,9 +1221,9 @@ impl FunctionContext {
         types
     }
 
-    /// The type that `declared`, the type of a variable as written, names, like `users` or
-    /// `public.pos_int`, with its kind. `None` for `%TYPE` and `%ROWTYPE`, arrays, and names that
-    /// aren't certain.
+    /// The type that `declared`, the type of a variable as written, names, like `users`,
+    /// `public.pos_int` or the row type of `users%rowtype`, with its kind. `None` for `%TYPE`,
+    /// arrays, and names that aren't certain.
     fn declared_type(
         declared: &str,
         catalog: &Catalog,
@@ -1241,9 +1235,18 @@ impl FunctionContext {
         Some((id, kind))
     }
 
-    /// `declared`, the type of a variable as written, parsed. `None` for `%TYPE` and
-    /// `%ROWTYPE`, arrays, and text that isn't a type.
+    /// `declared`, the type of a variable as written, parsed. A relation shares its name with its
+    /// row type, so `users%rowtype` names `users` ([`plpgsql_parse_wordrowtype`]). `None` for
+    /// `%TYPE`, arrays, and text that isn't a type.
+    ///
+    /// [`plpgsql_parse_wordrowtype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1667
     fn parse_declared_type(declared: &str) -> Option<TypeName> {
+        let declared = match declared.rsplit_once('%') {
+            Some((relation, suffix)) if suffix.trim().eq_ignore_ascii_case("rowtype") => {
+                relation.trim()
+            }
+            _ => declared,
+        };
         if declared.contains(['%', '[']) {
             return None;
         }
