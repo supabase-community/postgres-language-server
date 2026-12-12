@@ -1,7 +1,9 @@
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, PlpgsqlReturnValue, RuleScope};
 use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_catalog::Catalog;
-use pgls_catalog::typing::{Decision, Type, format_type, resolve_unknown_outputs, type_is_rowtype};
+use pgls_catalog::typing::{
+    Decision, Type, format_type, lookup_rowtype_domain, resolve_unknown_outputs, type_is_rowtype,
+};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
 use pgls_query::protobuf::p_lpg_sql_stmt::Node as Stmt;
@@ -11,8 +13,8 @@ use pgls_text_size::TextRange;
 declare_lint_rule! {
     /// A PL/pgSQL function returns a row that doesn't match its declared result.
     ///
-    /// A function that returns a composite type, like a table's row type or several `OUT`
-    /// parameters, fails when it returns a value that isn't a row ([`exec_stmt_return`]), unless
+    /// A function that returns a composite type, like a table's row type, a domain over a
+    /// composite type or several `OUT` parameters, fails when it returns a value that isn't a row ([`exec_stmt_return`]), unless
     /// the value is `NULL`. A row it returns with `RETURN` or `RETURN NEXT`, and the rows of
     /// `RETURN QUERY`, also of `RETURN QUERY EXECUTE` of a constant string, must have the declared
     /// columns: as many, and each of exactly the declared
@@ -195,9 +197,10 @@ impl LinterRule for PlpgsqlReturnTypeMismatch {
 }
 
 impl PlpgsqlReturnTypeMismatch {
-    /// The types of the columns of a row of type `ty`, if they are known.
-    /// The types of the columns of a row of type `ty`. A literal of unknown type in a `ROW`
-    /// stays `unknown` ([`transformRowExpr`]), which matches no declared column type.
+    /// The types of the columns of a row of type `ty`, if they are known: those of a composite
+    /// type, also through a domain over it, see [`lookup_rowtype_domain`]. A literal of unknown
+    /// type in a `ROW` stays `unknown` ([`transformRowExpr`]), which matches no declared column
+    /// type.
     ///
     /// [`transformRowExpr`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_expr.c#L2188
     fn columns(catalog: &Catalog, ty: &Type) -> Option<Vec<Option<Type>>> {
@@ -214,9 +217,7 @@ impl PlpgsqlReturnTypeMismatch {
                     .collect(),
             ),
             Type::Named(id) => Some(
-                catalog
-                    .type_by_id(id)
-                    .found()?
+                lookup_rowtype_domain(catalog, catalog.type_by_id(id).found()?)?
                     .attributes?
                     .into_iter()
                     .map(|attribute| attribute.ty)
