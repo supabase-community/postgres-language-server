@@ -297,7 +297,7 @@ pub fn semantic_tokens_of_targets(names: &PlpgsqlNames, sql: &str) -> Vec<Semant
             _ => (SemanticTokenKind::Namespace, SemanticTokenKind::Variable),
         };
         let mut push = |part: Option<&std::ops::Range<usize>>, kind| {
-            if let Some(range) = part.and_then(&range) {
+            if let Some(range) = part.and_then(range) {
                 tokens.push(SemanticToken {
                     range,
                     kind,
