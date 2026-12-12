@@ -11,8 +11,8 @@
 //! output formats to itself (`FormatConfig::round_trip_failure`), and formatting a variant with a
 //! template directive or a parameter as a file of its template keeps its program
 //! (`TemplateFormat::changed_program`). The lexer cuts every variant into the tokens of Postgres'
-//! scanner (`Lexed::scanner_difference`); the variants it doesn't compare, like those with a psql
-//! variable, are counted. An oracle that panics fails too.
+//! scanner (`Lexed::scanner_difference`). The variants the lexer or the splitter doesn't compare,
+//! like those with a psql variable, are counted by reason. An oracle that panics fails too.
 //!
 //! The regular run checks a fixed sample of the statements and takes seconds. The whole sweep is
 //! ignored; the nightly workflow runs it in release with
@@ -31,7 +31,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
 
-use pgls_lexer::Uncompared;
 use pgls_postgres_regress::Variant;
 use pgls_pretty_print::FormatConfig;
 use pgls_templating::Template;
@@ -65,7 +64,9 @@ struct Sweep {
     parameters: TemplateFormat,
     variants: usize,
     /// The variants the lexer isn't compared on, by reason.
-    uncompared: BTreeMap<Uncompared, usize>,
+    lexer_uncompared: BTreeMap<pgls_lexer::Uncompared, usize>,
+    /// The variants the splitter isn't compared on, by reason.
+    splitter_uncompared: BTreeMap<pgls_statement_splitter::Uncompared, usize>,
     /// The variants that failed, by oracle.
     finds: BTreeMap<&'static str, BTreeSet<String>>,
 }
@@ -81,7 +82,8 @@ impl Sweep {
             rust_fmt: TemplateFormat::new(Template::RustFmt),
             parameters: TemplateFormat::new(Template::None),
             variants: 0,
-            uncompared: BTreeMap::new(),
+            lexer_uncompared: BTreeMap::new(),
+            splitter_uncompared: BTreeMap::new(),
             finds: BTreeMap::new(),
         }
     }
@@ -132,8 +134,11 @@ impl Sweep {
             let mut sweep = workers.next().expect("a thread");
             for other in workers {
                 sweep.variants += other.variants;
-                for (uncompared, count) in other.uncompared {
-                    *sweep.uncompared.entry(uncompared).or_default() += count;
+                for (uncompared, count) in other.lexer_uncompared {
+                    *sweep.lexer_uncompared.entry(uncompared).or_default() += count;
+                }
+                for (uncompared, count) in other.splitter_uncompared {
+                    *sweep.splitter_uncompared.entry(uncompared).or_default() += count;
                 }
                 for (oracle, finds) in other.finds {
                     sweep.finds.entry(oracle).or_default().extend(finds);
@@ -143,12 +148,13 @@ impl Sweep {
         });
         eprintln!(
             "grammar positions: {} variants of {} of {} statements on {threads} threads in \
-             {:.1?}; the lexer not compared on {:?}",
+             {:.1?}; the lexer not compared on {:?}, the splitter on {:?}",
             sweep.variants,
             checked.len(),
             statements.len(),
             started.elapsed(),
-            sweep.uncompared,
+            sweep.lexer_uncompared,
+            sweep.splitter_uncompared,
         );
         sweep.finds.retain(|_, finds| !finds.is_empty());
         assert!(sweep.finds.is_empty(), "{}", sweep.report());
@@ -160,19 +166,26 @@ impl Sweep {
         let sql = variant.sql.as_str();
         match catch_unwind(|| pgls_lexer::lex(sql).scanner_difference()) {
             Ok(Ok(None)) => {}
-            Ok(Err(uncompared)) => *self.uncompared.entry(uncompared).or_default() += 1,
+            Ok(Err(uncompared)) => *self.lexer_uncompared.entry(uncompared).or_default() += 1,
             Ok(Ok(Some(_))) | Err(_) => self.find("lexer", sql),
         }
         if pgls_query::parse(sql).is_ok() {
             let split = catch_unwind(|| {
                 let split = pgls_statement_splitter::split(sql);
-                split
-                    .parser_difference(sql, pgls_pretty_print::normalize_ast)
-                    .is_some()
-                    && !split.has_bare_label_cut(sql)
+                match split.parser_difference(sql, pgls_pretty_print::normalize_ast) {
+                    Ok(Some(_)) if split.has_bare_label_cut(sql) => Ok(None),
+                    difference => difference,
+                }
             });
-            if split.unwrap_or(true) {
-                self.find("splitter", sql);
+            match split {
+                Ok(Ok(None)) => {}
+                // Only a text other than the one split has COPY data off it.
+                Ok(Err(uncompared))
+                    if uncompared != pgls_statement_splitter::Uncompared::CopyDataOffText =>
+                {
+                    *self.splitter_uncompared.entry(uncompared).or_default() += 1;
+                }
+                Ok(_) | Err(_) => self.find("splitter", sql),
             }
             let config = &self.config;
             if catch_unwind(|| matches!(config.round_trip_failure(sql), Ok(Some(_))))
@@ -180,14 +193,14 @@ impl Sweep {
             {
                 self.find("format", sql);
             }
-        } else if catch_unwind(|| {
-            pgls_statement_splitter::split(sql)
-                .missed_cut(sql)
-                .is_some()
-        })
-        .unwrap_or(true)
-        {
-            self.find("splitter cut", sql);
+        } else {
+            match catch_unwind(|| pgls_statement_splitter::split(sql).missed_cut(sql)) {
+                Ok(Ok(None)) => {}
+                Ok(Err(uncompared)) => {
+                    *self.splitter_uncompared.entry(uncompared).or_default() += 1;
+                }
+                Ok(Ok(Some(_))) | Err(_) => self.find("splitter cut", sql),
+            }
         }
         let (oracle, format) = match variant.placeholder {
             None => return,
