@@ -26,9 +26,19 @@ const INPUT_LEN_MAX: usize = 3000;
 static BARE_LABEL_CUT: Skip = Skip::new("a cut without `;` before a keyword (by design)");
 static REJECTED: Skip = Skip::new("the parser rejects the text (only the grammar's cuts checked)");
 static COPY_DATA: Skip = Skip::new("COPY data in a text the parser rejects");
+static NO_COMPLETE_READING: Skip =
+    Skip::new("the grammar reads no complete statements in a text the parser rejects");
+static TOO_MANY_READINGS: Skip =
+    Skip::new("too many readings at once of a text the parser rejects");
 static SKIPS: Skips = Skips::new(
     "splitter_vs_parser",
-    &[&BARE_LABEL_CUT, &REJECTED, &COPY_DATA],
+    &[
+        &BARE_LABEL_CUT,
+        &REJECTED,
+        &COPY_DATA,
+        &NO_COMPLETE_READING,
+        &TOO_MANY_READINGS,
+    ],
 );
 
 fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
@@ -73,6 +83,8 @@ fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
                 split.texts()
             ),
             Err(Uncompared::CopyData) => COPY_DATA.count(),
+            Err(Uncompared::NoCompleteReading) => NO_COMPLETE_READING.count(),
+            Err(Uncompared::TooManyReadings) => TOO_MANY_READINGS.count(),
             Err(uncompared @ (Uncompared::Rejected | Uncompared::CopyDataOffText)) => {
                 unreachable!("missed_cut doesn't compare for {uncompared:?}")
             }
@@ -82,6 +94,9 @@ fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
              statements: {:?}\ninput: {sql:?}",
             split.texts()
         ),
+        Err(uncompared @ (Uncompared::NoCompleteReading | Uncompared::TooManyReadings)) => {
+            unreachable!("parser_difference doesn't compare for {uncompared:?}")
+        }
     }
 });
 
