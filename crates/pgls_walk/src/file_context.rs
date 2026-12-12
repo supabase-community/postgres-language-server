@@ -1,6 +1,6 @@
 //! What a statement sees of the file: the catalog and the session after the statements before it.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::sync::Arc;
 
 use pgls_catalog::{
@@ -14,7 +14,7 @@ use pgls_query_ext::function_body::EmbeddedKind;
 use pgls_resolve::{FunctionContext, Resolution, ResolveParams, TransitionTable, resolve};
 use pgls_text_size::TextSize;
 
-use crate::{AnalysableStatement, is_plain_query};
+use crate::{AnalysableStatement, is_plain_query, walk::DatabaseFunctionBody};
 
 /// What the resolution of each statement collects, besides its findings and output.
 #[derive(Debug, Clone, Copy, Default)]
@@ -96,6 +96,9 @@ pub struct AnalysedFileContext<'a> {
     /// The indices in `stmts` of the statements that may change a relation, once needed, see
     /// [`Self::later_relation_changes`].
     relation_changes: OnceCell<Vec<usize>>,
+    /// What the body of each database function that a statement called says, by
+    /// `pg_proc.oid`, sorted, see [`Self::database_function_body`].
+    database_function_bodies: RefCell<Vec<(i64, Arc<DatabaseFunctionBody>)>>,
 }
 
 impl<'a> AnalysedFileContext<'a> {
@@ -149,7 +152,32 @@ impl<'a> AnalysedFileContext<'a> {
             resolution: OnceCell::new(),
             triggers: OnceCell::new(),
             relation_changes: OnceCell::new(),
+            database_function_bodies: RefCell::new(Vec::new()),
         }
+    }
+
+    /// What the body of the database function `function` says, read when a statement first
+    /// calls the function, see [`DatabaseFunctionBody::of`]. It only depends on the function's
+    /// definition in the snapshot, so it holds for the whole file.
+    ///
+    /// Cost: a binary search, and [`DatabaseFunctionBody::of`] on the first call.
+    pub(crate) fn database_function_body(
+        &self,
+        function: &pgls_catalog::Function,
+    ) -> Arc<DatabaseFunctionBody> {
+        let position = {
+            let bodies = self.database_function_bodies.borrow();
+            let position = bodies.partition_point(|(id, _)| *id < function.id);
+            if let Some((_, body)) = bodies.get(position).filter(|(id, _)| *id == function.id) {
+                return Arc::clone(body);
+            }
+            position
+        };
+        let body = Arc::new(DatabaseFunctionBody::of(function));
+        self.database_function_bodies
+            .borrow_mut()
+            .insert(position, (function.id, Arc::clone(&body)));
+        body
     }
 
     /// Leaves the statements of function bodies, by position, out of

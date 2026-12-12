@@ -602,18 +602,12 @@ impl CatalogFunctions {
     /// catalog, when it runs, see [`pgls_query::NodeEnum::evaluated_nodes`]: creating a table
     /// doesn't call the functions of its defaults, nor creating a function those of its body.
     fn called_by(&self, stmt: &pgls_query::NodeEnum, database: &DatabaseCalls) -> bool {
-        use pgls_query::{NodeRef, QualifiedName};
         if self.names.is_empty() && !database.catalog.has_base() {
             return false;
         }
-        stmt.evaluated_nodes().any(|node| {
-            let NodeRef::FuncCall(call) = node else {
-                return false;
-            };
-            QualifiedName::of(&call.funcname).is_some_and(|name| {
-                self.names.contains(name.name)
-                    || self.call_may_change_catalog(name.schema, name.name, database)
-            })
+        stmt.evaluated_calls().any(|name| {
+            self.names.contains(name.name)
+                || self.call_may_change_catalog(name.schema, name.name, database)
         })
     }
 
@@ -662,14 +656,14 @@ impl CatalogFunctions {
     /// function in any other language may, except `internal` functions and the C functions of
     /// `pg_catalog`, which are built-in. So may a body that doesn't parse or compile.
     ///
-    /// The calls of the body are looked at too, but each function only once per decision, see
-    /// [`DatabaseCalls::read`]: a function that the decision is already reading is decided by
-    /// the rest of that body.
+    /// The functions that the body calls are looked up as the statement sees them, and decided
+    /// the same way, but each function only once per decision, see [`DatabaseCalls::read`]: a
+    /// function that the decision is already reading is decided by the rest of that body.
     ///
-    /// Cost: a parse of the definition of the function, and of each function it calls, up to
-    /// [`DATABASE_FUNCTION_BODIES_MAX`] functions.
+    /// Cost: a lookup of each function that the body calls, and of each function they call, up
+    /// to [`DATABASE_FUNCTION_BODIES_MAX`] functions. Each body is parsed once per file, see
+    /// [`AnalysedFileContext::database_function_body`].
     fn database_function_may_change_catalog(&self, id: i64, database: &DatabaseCalls) -> bool {
-        use pgls_query_ext::{function_body::sql_function_body, plpgsql_body::PlpgsqlBody};
         let Some(function) = database.catalog.database_function(id) else {
             return false;
         };
@@ -684,23 +678,84 @@ impl CatalogFunctions {
             Read::Again => return false,
             Read::TooMany => return true,
         }
-        let Some((definition, root)) = function.definition.as_deref().and_then(|definition| {
-            let root = pgls_query::parse(definition).ok()?.into_root()?;
-            Some((definition, root))
-        }) else {
-            return true;
+        let body = database.file_context.database_function_body(function);
+        body.changes_catalog
+            || body.calls.iter().any(|(schema, name)| {
+                self.names.contains(name)
+                    || self.call_may_change_catalog(schema.as_deref(), name, database)
+            })
+    }
+}
+
+/// What the body of a database function in SQL or PL/pgSQL says about whether running it may
+/// change the catalog, apart from what the functions it calls do, see
+/// [`CatalogFunctions::database_function_may_change_catalog`].
+pub(crate) struct DatabaseFunctionBody {
+    /// Whether the body itself may change the catalog: a PL/pgSQL body like
+    /// [`CatalogFunctions::body_may_change_catalog`] without its calls, or a SQL body with a
+    /// statement that isn't a plain query. So may a body that doesn't parse or compile.
+    changes_catalog: bool,
+    /// The functions that the body calls, by schema and name, sorted and without duplicates.
+    /// The calls of PL/pgSQL expressions have no schema.
+    calls: Vec<(Option<String>, String)>,
+}
+
+impl DatabaseFunctionBody {
+    /// What the definition of `function`, a function in SQL or PL/pgSQL, says.
+    ///
+    /// Cost: a parse of the definition, see [`crate::plpgsql::may_change_catalog`] for a
+    /// PL/pgSQL body, and a parse of each statement of a SQL body.
+    pub(crate) fn of(function: &pgls_catalog::Function) -> Self {
+        use pgls_query_ext::{function_body::sql_function_body, plpgsql_body::PlpgsqlBody};
+        let calls = std::cell::RefCell::new(Vec::new());
+        let record = |stmt: &pgls_query::NodeEnum| {
+            calls.borrow_mut().extend(
+                stmt.evaluated_calls()
+                    .map(|name| (name.schema.map(str::to_owned), name.name.to_owned())),
+            );
+            false
         };
-        if function.language == "plpgsql" {
-            return PlpgsqlBody::of(&root, definition).is_none_or(|body| {
-                self.compiled_may_change_catalog(body.compiled(), true, database)
+        let changes_catalog = function
+            .definition
+            .as_deref()
+            .and_then(|definition| {
+                let root = pgls_query::parse(definition).ok()?.into_root()?;
+                Some((definition, root))
+            })
+            .is_none_or(|(definition, root)| {
+                if function.language == "plpgsql" {
+                    return PlpgsqlBody::of(&root, definition).is_none_or(|body| {
+                        match body.compiled() {
+                            PlpgsqlCompiled::Function(compiled) => {
+                                crate::plpgsql::may_change_catalog(
+                                    compiled,
+                                    record,
+                                    |name| {
+                                        calls.borrow_mut().push((None, name.to_owned()));
+                                        false
+                                    },
+                                    true,
+                                )
+                            }
+                            PlpgsqlCompiled::RejectedWithoutCatalog(_)
+                            | PlpgsqlCompiled::Rejected(_) => true,
+                        }
+                    });
+                }
+                sql_function_body(&root, definition).iter().any(|stmt| {
+                    pgls_query::parse(&stmt.sql)
+                        .ok()
+                        .and_then(|parsed| parsed.into_root())
+                        .is_none_or(|root| !is_plain_query(&root) || record(&root))
+                })
             });
+        let mut calls = calls.into_inner();
+        calls.sort_unstable();
+        calls.dedup();
+        Self {
+            changes_catalog,
+            calls,
         }
-        sql_function_body(&root, definition).iter().any(|stmt| {
-            pgls_query::parse(&stmt.sql)
-                .ok()
-                .and_then(|parsed| parsed.into_root())
-                .is_none_or(|root| !is_plain_query(&root) || self.called_by(&root, database))
-        })
     }
 }
 
@@ -711,8 +766,10 @@ impl CatalogFunctions {
 const DATABASE_FUNCTION_BODIES_MAX: usize = 64;
 
 /// Where [`CatalogFunctions`] looks up the database functions that a statement calls: the
-/// catalog and the search path before it, and the functions whose bodies the decision read.
-struct DatabaseCalls<'c> {
+/// catalog and the search path before it, the bodies that the file context read, and the
+/// functions whose bodies the decision read.
+struct DatabaseCalls<'c, 'a> {
+    file_context: &'c AnalysedFileContext<'a>,
     catalog: &'c Catalog,
     search_path: &'c [String],
     /// The `pg_proc.oid` of each database function whose body the decision read, see
@@ -729,10 +786,11 @@ enum Read {
     TooMany,
 }
 
-impl<'c> DatabaseCalls<'c> {
+impl<'c, 'a> DatabaseCalls<'c, 'a> {
     /// The database functions as the current statement of `file_context` sees them.
-    fn of(file_context: &'c AnalysedFileContext) -> Self {
+    fn of(file_context: &'c AnalysedFileContext<'a>) -> Self {
         Self {
+            file_context,
             catalog: file_context.catalog(),
             search_path: file_context.session().search_path(),
             read: Default::default(),
@@ -1704,6 +1762,27 @@ select * from missing_c;";
                 "{call}"
             );
         }
+    }
+
+    #[test]
+    fn calls_of_database_functions_see_the_functions_of_the_file() {
+        // `wrapper` calls `helper`, which the file replaces with a function that creates a
+        // table: the second call of `wrapper` may change the catalog, though the first didn't.
+        let wrapper = plpgsql_function("wrapper", "perform helper();");
+        let helper = plpgsql_function("helper", "insert into t values (1);");
+        let database = database_with(&[
+            ("public", "wrapper", "plpgsql", Some(&wrapper)),
+            ("public", "helper", "plpgsql", Some(&helper)),
+        ]);
+        assert_eq!(
+            tainted_on(
+                &database,
+                "select wrapper();
+                create or replace function helper() returns void language plpgsql as $$begin create table t2 (a int); end$$;
+                select wrapper(); select 1;"
+            ),
+            [false, false, false, true]
+        );
     }
 
     #[test]

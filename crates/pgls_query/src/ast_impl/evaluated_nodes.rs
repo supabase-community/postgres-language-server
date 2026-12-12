@@ -1,4 +1,4 @@
-use crate::{NodeEnum, NodeRef};
+use crate::{NodeEnum, NodeRef, QualifiedName};
 
 impl NodeEnum {
     /// The nodes of the statement that Postgres evaluates when it runs the statement, like the
@@ -35,20 +35,24 @@ impl NodeEnum {
             .chain(commands)
             .flat_map(|part| part.iter())
     }
+
+    /// The names of the functions that the statement calls when it runs, see
+    /// [`Self::evaluated_nodes`].
+    pub fn evaluated_calls(&self) -> impl Iterator<Item = QualifiedName<'_>> {
+        self.evaluated_nodes().filter_map(|node| match node {
+            NodeRef::FuncCall(call) => QualifiedName::of(&call.funcname),
+            _ => None,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::NodeRef;
-
     /// The names of the functions that `sql` calls when it runs.
     fn evaluated_calls(sql: &str) -> Vec<String> {
         let root = crate::parse(sql).unwrap().into_root().unwrap();
-        root.evaluated_nodes()
-            .filter_map(|node| match node {
-                NodeRef::FuncCall(call) => call.funcname.last()?.string_value().map(str::to_owned),
-                _ => None,
-            })
+        root.evaluated_calls()
+            .map(|name| name.name.to_owned())
             .collect()
     }
 
