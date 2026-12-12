@@ -1715,7 +1715,12 @@ impl Workspace for WorkspaceServer {
         let request =
             self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
         match self.hover_references(&request, doc, params.position) {
-            Some((stmt, references, snapshot, function)) => {
+            Some(walk::HoverReferences {
+                stmt,
+                references,
+                snapshot,
+                function,
+            }) => {
                 let ts_tree = doc.tree(&stmt);
                 let position_in_stmt = stmt.statement_offset(params.position);
 

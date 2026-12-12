@@ -47,6 +47,18 @@ pub(super) struct PlpgsqlVariableUses {
     pub(super) references: Vec<TextRange>,
 }
 
+/// What hover at a position looks at, see [`WorkspaceServer::hover_references`].
+pub(super) struct HoverReferences {
+    /// The statement to hover in.
+    pub(super) stmt: DocumentStatement,
+    /// The references of the statement whose span contains the position.
+    pub(super) references: Vec<Reference>,
+    /// The database snapshot as the statement sees it.
+    pub(super) snapshot: Arc<Snapshot>,
+    /// The function whose parameters and variables the references can be.
+    pub(super) function: Option<FunctionContext>,
+}
+
 impl EditorRequest<'_> {
     /// Runs `f` on what the walks over `doc` left for this request, see
     /// [`super::document_cache::DocumentCache::with_walk`].
@@ -356,12 +368,7 @@ impl WorkspaceServer {
         request: &EditorRequest,
         doc: &Document,
         position: TextSize,
-    ) -> Option<(
-        DocumentStatement,
-        Vec<Reference>,
-        Arc<Snapshot>,
-        Option<FunctionContext>,
-    )> {
+    ) -> Option<HoverReferences> {
         let mut at = doc.statements_at(position);
         let top = at.next()?;
         let stmt = at.last().unwrap_or_else(|| top.clone());
@@ -374,7 +381,12 @@ impl WorkspaceServer {
         }) else {
             // A statement that doesn't parse, or that has identifier parameters.
             let snapshot = self.snapshot_before(request, doc, &stmt);
-            return Some((stmt, Vec::new(), snapshot, None));
+            return Some(HoverReferences {
+                stmt,
+                references: Vec::new(),
+                snapshot,
+                function: None,
+            });
         };
         let plpgsql = ResolvedStatement::plpgsql_function(statements);
         let in_top = top.statement_offset(position);
@@ -419,7 +431,12 @@ impl WorkspaceServer {
         } else {
             self.snapshot_before(request, doc, &stmt)
         };
-        Some((stmt, references, snapshot, function.cloned()))
+        Some(HoverReferences {
+            stmt,
+            references,
+            snapshot,
+            function: function.cloned(),
+        })
     }
 
     /// The references whose span contains `position`, in the innermost statement at `position`
