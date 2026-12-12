@@ -5,7 +5,10 @@ use std::collections::{HashMap, HashSet};
 
 use pgls_query::protobuf::{PLpgSqlFunction, TypeName};
 use pgls_query::{Error, Identifier, NodeEnum, RecordVariableError, UnknownTypes};
-use pgls_statement_splitter::plpgsql::{PlpgsqlDeclaration, PlpgsqlDeclarationKind, PlpgsqlSplit};
+use pgls_statement_splitter::plpgsql::{
+    PlpgsqlDeclaration, PlpgsqlDeclarationKind, PlpgsqlPieceKind, PlpgsqlSplit,
+    PlpgsqlStatementKind,
+};
 use pgls_text_size::TextRange;
 
 /// What libpg_query's PL/pgSQL compiler ([`pgls_query::parse_plpgsql`]) makes of the statement
@@ -41,12 +44,14 @@ impl PlpgsqlCompiled {
     /// parameter, result or variable of a type that libpg_query can't compile without a catalog
     /// ([`Error::needs_catalog`]), like `auth.users` or an array of an enum, is compiled again
     /// with variables of unknown type instead, which have the type as written and no OID, like
-    /// those of `%TYPE`. If that fails too, the error of the statement as written stands, and
+    /// those of `%TYPE`, or are records of unknown type where the body assigns their fields,
+    /// like `u.id := 1`. If that fails too, the error of the statement as written stands, and
     /// [`Self::is_false_positive_without_catalog`] tells whether Postgres may not raise it.
     ///
     /// Cost: one compilation for a statement that compiles. Else, for an error that
     /// [`Error::needs_catalog`], a copy of `stmt`, a parse of each type the body declares that
-    /// may need a catalog ([`TypeName::needs_catalog_as_written`]), a deparse and a second
+    /// may need a catalog ([`TypeName::needs_catalog_as_written`]), a pass over the targets of
+    /// the body ([`FunctionVariables::with_assigned_fields`]), a deparse and a second
     /// compilation; for an error about a record variable, a parse of each declared type with
     /// `record` in it. The body is split once, by the caller.
     pub(crate) fn of(stmt: &NodeEnum, sql: &str, body: &str, split: &PlpgsqlSplit) -> Self {
@@ -84,8 +89,10 @@ impl PlpgsqlCompiled {
         body: &str,
         split: &PlpgsqlSplit,
     ) -> Option<PLpgSqlFunction> {
+        let rows = FunctionVariables::of(stmt, body, split)?.with_assigned_fields();
+        let declared_types = Self::unknown_declared_types(body, split, &rows);
         let mut stmt = stmt.clone();
-        let replaced = UnknownTypes::replace(&mut stmt, Self::unknown_declared_types(body, split));
+        let replaced = UnknownTypes::replace(&mut stmt, declared_types, &rows);
         if replaced.is_empty() {
             return None;
         }
@@ -96,12 +103,19 @@ impl PlpgsqlCompiled {
 
     /// The types of the variables and cursor arguments that `body`, split into `split`,
     /// declares and libpg_query can't compile without a catalog, in order, each by its range in
-    /// `body` and as written: an array of `%TYPE` or `%ROWTYPE`, which has no OID to find an
-    /// array type of ([`plpgsql_build_datatype_arrayof`]), or another type, see
+    /// `body`, as written and whether the variable is one of `rows`, whose fields the body
+    /// assigns, and not an array: an array of `%TYPE` or `%ROWTYPE`, which has no OID to find an
+    /// array type of ([`plpgsql_build_datatype_arrayof`]), a `%ROWTYPE` of `rows`, which
+    /// libpg_query compiles as a scalar, or another type, see
     /// [`TypeName::needs_catalog_as_written`].
     ///
     /// [`plpgsql_build_datatype_arrayof`]: https://github.com/pganalyze/libpg_query/blob/18.1.0/src/postgres/src_pl_plpgsql_src_pl_comp.c#L1689
-    fn unknown_declared_types(body: &str, split: &PlpgsqlSplit) -> Vec<(TextRange, String)> {
+    fn unknown_declared_types(
+        body: &str,
+        split: &PlpgsqlSplit,
+        rows: &HashSet<String>,
+    ) -> Vec<(TextRange, String, bool)> {
+        let text = |range: TextRange| body.get(std::ops::Range::<usize>::from(range));
         split
             .declarations
             .iter()
@@ -113,14 +127,22 @@ impl PlpgsqlCompiled {
             })
             .filter_map(|declaration| {
                 let range = declaration.data_type?;
-                let text = body.get(std::ops::Range::<usize>::from(range))?;
-                let written = match declaration.percent_type {
-                    Some(percent_type) => {
-                        (percent_type.end() < range.end()).then(|| text.to_owned())?
+                let written = text(range)?;
+                let row = declaration.kind == PlpgsqlDeclarationKind::Variable
+                    && rows.contains(&Identifier::new(text(declaration.name)?).name());
+                match declaration.percent_type {
+                    Some(percent_type) if percent_type.end() < range.end() => {
+                        Some((range, written.to_owned(), false))
                     }
-                    None => TypeName::needs_catalog_as_written(text)?,
-                };
-                Some((range, written))
+                    Some(percent_type) => (row
+                        && text(percent_type)?.eq_ignore_ascii_case("rowtype"))
+                    .then(|| (range, written.to_owned(), true)),
+                    None => {
+                        let written = TypeName::needs_catalog_as_written(written)?;
+                        let row = row && !written.ends_with(']');
+                        Some((range, written, row))
+                    }
+                }
             })
             .collect()
     }
@@ -182,6 +204,40 @@ impl<'b> FunctionVariables<'b> {
         self.body
             .get(std::ops::Range::<usize>::from(range))
             .unwrap_or_default()
+    }
+
+    /// The names before the field in the targets that assign a field, like `u` of
+    /// `u.id := 1` and `b` and `u` of `SELECT 1 INTO b.u.id`: a variable or parameter whose
+    /// fields the body assigns, or the label of its block. Postgres accepts such an assignment
+    /// only to a record ([`plpgsql_parse_dblword`]).
+    ///
+    /// Cost: O(pieces + targets of the body).
+    ///
+    /// [`plpgsql_parse_dblword`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1385-L1407
+    fn with_assigned_fields(&self) -> HashSet<String> {
+        let pieces = &self.split.pieces;
+        let assignments = pieces
+            .iter()
+            .filter(|piece| {
+                piece.kind == PlpgsqlPieceKind::Target
+                    && piece
+                        .parent
+                        .and_then(|parent| pieces.get(parent))
+                        .is_some_and(|parent| {
+                            parent.kind == PlpgsqlPieceKind::Statement(PlpgsqlStatementKind::Assign)
+                        })
+            })
+            .map(|piece| piece.range);
+        let targets = self.split.targets.iter().map(|target| target.name);
+        assignments
+            .chain(targets)
+            .filter_map(|target| {
+                let mut names = Identifier::split_names(self.text(target))?;
+                names.pop();
+                Some(names)
+            })
+            .flatten()
+            .collect()
     }
     /// The variables that start an `INTO` list of more than one variable, like `r` in
     /// `SELECT 1, 2 INTO STRICT r, x`, with their fields, like `block.r`: those whose target
@@ -430,6 +486,100 @@ mod tests {
     }
 
     #[test]
+    fn rows_of_unknown_types_whose_fields_are_assigned() {
+        let records = |function: &PLpgSqlFunction| -> Vec<(String, Vec<String>)> {
+            let datums = &function.datums;
+            datums
+                .iter()
+                .enumerate()
+                .filter_map(|(dno, datum)| match &datum.node {
+                    Some(Datum::Rec(rec)) => Some((
+                        rec.refname.clone(),
+                        datums
+                            .iter()
+                            .filter_map(|datum| match &datum.node {
+                                Some(Datum::Recfield(field))
+                                    if usize::try_from(field.recparentno) == Ok(dno) =>
+                                {
+                                    Some(field.fieldname.clone())
+                                }
+                                _ => None,
+                            })
+                            .collect(),
+                    )),
+                    _ => None,
+                })
+                .collect()
+        };
+        let record = |name: &str, fields: &[&str]| {
+            (
+                name.to_owned(),
+                fields.iter().map(|&field| field.to_owned()).collect(),
+            )
+        };
+        for (sql, expected) in [
+            (
+                "create function f() returns void language plpgsql as $$ declare u auth.users; begin u.id := 1; end $$",
+                vec![record("u", &["id"])],
+            ),
+            (
+                "create function f(u auth.users) returns void language plpgsql as $$ begin u.id := 1; end $$",
+                vec![record("u", &["id"])],
+            ),
+            (
+                "create function f() returns void language plpgsql as $$ declare u users%rowtype; begin u.id := 1; end $$",
+                vec![record("u", &["id"])],
+            ),
+            (
+                "do $$ <<b>> declare u auth.users; begin select 1, 'a' into b.u.id, u.email; end $$",
+                vec![record("u", &["id", "email"])],
+            ),
+        ] {
+            assert_eq!(records(&function(sql)), expected, "{sql}");
+        }
+        // Only those whose fields are assigned.
+        let function = function(
+            "create function f(a auth.users, b auth.users) returns void language plpgsql as $$
+            declare
+              c auth.users;
+              d auth.users;
+              e users%rowtype;
+            begin
+              b.id := 1;
+              d.id := 1;
+            end $$",
+        );
+        assert_eq!(
+            records(&function),
+            [record("b", &["id"]), record("d", &["id"])]
+        );
+        assert_eq!(
+            types(&function),
+            [
+                ("a", "auth.users", 0),
+                ("found", "bool", 16),
+                ("c", "auth.users", 0),
+                ("e", "users%rowtype", 0),
+            ]
+        );
+        // The lines don't move. Fields have none.
+        let lines: Vec<_> = function.datums.iter().map(|datum| datum.lineno()).collect();
+        assert_eq!(
+            lines,
+            [
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(3),
+                Some(4),
+                Some(5),
+                None,
+                None
+            ]
+        );
+    }
+
+    #[test]
     fn do_blocks_and_escaped_bodies() {
         let function = function(
             "do 'declare u auth.users; n text := ''it''''s''; begin raise notice ''%'', n; end'",
@@ -470,9 +620,9 @@ mod tests {
     #[test]
     fn recognises_errors_on_functions_valid_without_a_catalog() {
         for input in [
-            // A field of a variable of unknown type.
-            "create function f() returns void language plpgsql as $$ declare u auth.users; begin u.id := 1; end $$",
-            "create function f(u auth.users) returns void language plpgsql as $$ begin u.id := 1; end $$",
+            // A field of an array of unknown type, which Postgres rejects too, unless the label
+            // `u` is meant.
+            "create function f() returns void language plpgsql as $$ declare u auth.users[]; begin u.id := 1; end $$",
             // libpg_query reads `mood` as `record`.
             "create function f() returns void language plpgsql as $$ declare m mood; x int; begin select 'sad', 1 into m, x; end $$",
             "create function f() returns void language plpgsql as $$ declare m mood; x int; begin select 1, 'sad' into x, m; end $$",
