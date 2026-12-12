@@ -337,18 +337,35 @@ impl WorkspaceServer {
         (snapshot, Some(catalog))
     }
 
-    /// For hover on `stmt`: the references whose span contains `position`, the database
-    /// snapshot as the statement sees it, and the function whose parameters and variables the
-    /// references can be. That is the function whose body `stmt` is in, or the PL/pgSQL function
-    /// that `stmt` creates, whose declarations of variables are references too, see
-    /// [`PlpgsqlNames::declarations`](pgls_resolve::PlpgsqlNames::declarations).
+    /// For hover at `position`: the statement to hover in, the references whose span contains
+    /// `position`, the database snapshot as the statement sees it, and the function whose
+    /// parameters and variables the references can be. The statement is the innermost one at
+    /// `position` (the body of a SQL function rather than its `CREATE FUNCTION`), and the function
+    /// the one whose body it is in, or the PL/pgSQL function that it creates, whose declarations
+    /// of variables are references too, see
+    /// [`PlpgsqlNames::declarations`](pgls_resolve::PlpgsqlNames::declarations). So are the names
+    /// that its statements name without an expression for them, like `x := ...` and `INTO x`, see
+    /// [`Document::plpgsql_variables`]: hover on one is in the statement that creates the
+    /// function, also where the query of a statement blanks it, like an `INTO` in its middle.
+    /// `None` if no statement is at `position`.
+    ///
+    /// Cost: the resolved statements of the statement at `position`, see
+    /// [`Self::resolved_statements`], and in a PL/pgSQL function, O(function) to locate the names
+    /// of its statements.
     pub(super) fn hover_references(
         &self,
         request: &EditorRequest,
         doc: &Document,
-        stmt: &DocumentStatement,
         position: TextSize,
-    ) -> (Vec<Reference>, Arc<Snapshot>, Option<FunctionContext>) {
+    ) -> Option<(
+        DocumentStatement,
+        Vec<Reference>,
+        Arc<Snapshot>,
+        Option<FunctionContext>,
+    )> {
+        let mut at = doc.statements_at(position);
+        let top = at.next()?;
+        let stmt = at.last().unwrap_or_else(|| top.clone());
         let resolved = self.resolved_statements(request, doc, stmt.range());
         let Some((statements, resolved)) = resolved.iter().find_map(|statements| {
             let resolved = statements
@@ -357,14 +374,26 @@ impl WorkspaceServer {
             Some((statements, resolved))
         }) else {
             // A statement that doesn't parse, or that has identifier parameters.
-            return (Vec::new(), self.snapshot_before(request, doc, stmt), None);
+            let snapshot = self.snapshot_before(request, doc, &stmt);
+            return Some((stmt, Vec::new(), snapshot, None));
+        };
+        let plpgsql = ResolvedStatement::plpgsql_function(statements);
+        let named = plpgsql.and_then(|function| {
+            let PlpgsqlVariables { named, .. } = doc.plpgsql_variables(&top)?;
+            let (range, dno) = named
+                .into_iter()
+                .find(|(range, _)| range.contains_inclusive(position))?;
+            let range = TextRange::new(
+                top.statement_offset(range.start()),
+                top.statement_offset(range.end()),
+            );
+            function.plpgsql_datum_reference(dno, range)
+        });
+        let (stmt, resolved, function) = match named {
+            Some(_) => (top, statements.first()?, plpgsql),
+            None => (stmt, resolved, resolved.stmt.function.as_ref().or(plpgsql)),
         };
         let position = resolved.stmt.statement_offset(position);
-        let function = resolved
-            .stmt
-            .function
-            .as_ref()
-            .or_else(|| ResolvedStatement::plpgsql_function(statements));
         // Only the statement that creates the function has its declarations.
         let declarations = function
             .filter(|_| resolved.stmt.function.is_none())
@@ -376,6 +405,7 @@ impl WorkspaceServer {
             .iter()
             .cloned()
             .chain(declarations)
+            .chain(named)
             .partition(|reference| {
                 reference
                     .span()
@@ -385,9 +415,9 @@ impl WorkspaceServer {
         let snapshot = if in_database(&references, &others) {
             Arc::clone(&request.snapshot)
         } else {
-            self.snapshot_before(request, doc, stmt)
+            self.snapshot_before(request, doc, &stmt)
         };
-        (references, snapshot, function.cloned())
+        Some((stmt, references, snapshot, function.cloned()))
     }
 
     /// The references whose span contains `position`, in the innermost statement at `position`
@@ -449,26 +479,16 @@ impl WorkspaceServer {
         for statements in self.resolved_statements(request, doc, function.range()) {
             for resolved in statements.iter() {
                 let stmt = &resolved.stmt;
-                let scope = stmt
-                    .function
-                    .as_ref()
-                    .and_then(|function| function.plpgsql.as_ref());
-                let Some(scope) = scope.filter(|_| function.range().contains_range(stmt.range))
-                else {
+                let context = stmt.function.as_ref().filter(|context| {
+                    context.plpgsql.is_some() && function.range().contains_range(stmt.range)
+                });
+                let Some(context) = context else {
                     continue;
                 };
                 for reference in &resolved.references {
-                    // The parameters are the first datums of the function.
-                    let dno = match reference {
-                        Reference::Variable { index, .. } => scope
-                            .names
-                            .variables
-                            .get(*index)
-                            .map(|variable| variable.dno),
-                        Reference::Parameter { index, .. } => Some(*index),
-                        _ => None,
-                    };
-                    if let Some((dno, span)) = dno.zip(reference.span()) {
+                    if let Some((dno, span)) =
+                        context.plpgsql_datum(reference).zip(reference.span())
+                    {
                         uses.push((stmt.document_range(span), dno));
                     }
                 }

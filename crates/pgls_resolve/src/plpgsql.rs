@@ -1068,6 +1068,44 @@ impl FunctionContext {
         context
     }
 
+    /// The reference by the name at `span` to the datum `dno` of the PL/pgSQL function of
+    /// `self`: one of its parameters, which are its first datums, or one of its variables.
+    /// `None` for other datums, like the row of an `INTO` list.
+    ///
+    /// Cost: a binary search of the variables, which are in the order of their datums.
+    pub fn plpgsql_datum_reference(&self, dno: usize, span: TextRange) -> Option<Reference> {
+        let location = i32::try_from(u32::from(span.start())).ok()?;
+        if dno < self.params.len() {
+            return Some(Reference::Parameter {
+                location,
+                span: Some(span),
+                index: dno,
+            });
+        }
+        let variables = &self.plpgsql.as_ref()?.names.variables;
+        let index = variables
+            .binary_search_by_key(&dno, |variable| variable.dno)
+            .ok()?;
+        Some(Reference::Variable {
+            location,
+            span: Some(span),
+            index,
+        })
+    }
+
+    /// The datum of the PL/pgSQL function of `self` that `reference` references, by its `dno`,
+    /// see [`Self::plpgsql_datum_reference`]. `None` for other references.
+    pub fn plpgsql_datum(&self, reference: &Reference) -> Option<usize> {
+        match reference {
+            Reference::Variable { index, .. } => {
+                let names = &self.plpgsql.as_ref()?.names;
+                names.variables.get(*index).map(|variable| variable.dno)
+            }
+            Reference::Parameter { index, .. } => Some(*index),
+            _ => None,
+        }
+    }
+
     /// The statements and expressions of `body`, the PL/pgSQL body of `stmt`, where
     /// [`PlpgsqlBody::locate`] found them, in source order, each with the names in scope at it,
     /// see [`Self::plpgsql`]. Expressions that aren't statements are `SELECT`s of their value, see
