@@ -35,11 +35,24 @@ impl SplitResult {
     /// that doesn't parse on its own differs at its start, and statements of `sql` left over after
     /// the last one at the end of `sql`. The statements are compared after `normalize`, which
     /// clears their locations, like `pgls_pretty_print::normalize_ast`.
+    ///
+    /// The parser reads the text psql sends: without the COPY data, which psql sends as rows.
     pub fn parser_difference(
         &self,
         sql: &str,
         normalize: impl Fn(&mut NodeEnum),
     ) -> Option<TextSize> {
+        let mut sent = sql.as_bytes().to_vec();
+        for &range in &self.copy_data {
+            for byte in sent.get_mut(std::ops::Range::<usize>::from(range))? {
+                if *byte != b'\n' {
+                    *byte = b' ';
+                }
+            }
+        }
+        // Only whole chars became spaces.
+        let sent = String::from_utf8(sent).ok()?;
+        let sql = sent.as_str();
         // The statements of a text that parses, normalized.
         let statements = |sql: &str| -> Option<Vec<NodeEnum>> {
             let parsed = pgls_query::parse(sql).ok()?;
@@ -388,5 +401,25 @@ mod tests {
             TextRange::new(9.into(), TextSize::of(sql)),
         ];
         assert_eq!(result.missed_cut(sql), Some(TextSize::from(25)));
+    }
+
+    /// psql sends the rows after `COPY … FROM STDIN` as data, so Postgres never reads them as
+    /// SQL. A quote opened in a row and closed after the `\.` makes the whole text parse, with
+    /// the rows and the `\.` in a string, but not the text psql sends. Found by the
+    /// `splitter_vs_parser` fuzz target.
+    #[test]
+    fn parser_difference_without_copy_data() {
+        let sql = "copy t from stdin;\nselect 'a\n\\.\n';\n";
+        assert_eq!(split(sql).parser_difference(sql, |_| {}), None);
+        // The statements around COPY data are still compared. Neither has a location that
+        // differs between the statement and the whole text.
+        let sql = "copy t from stdin;\n1\n\\.\ndiscard all;\n";
+        assert_eq!(split(sql).parser_difference(sql, |_| {}), None);
+        let mut result = split(sql);
+        result.ranges.truncate(1);
+        assert_eq!(
+            result.parser_difference(sql, |_| {}),
+            Some(TextSize::of(sql))
+        );
     }
 }
