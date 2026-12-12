@@ -106,6 +106,10 @@ mod tests {
             ),
             (
                 "create function f(u auth.users) returns void language plpgsql as $$ begin u.id := 1; end $$",
+                "parsed",
+            ),
+            (
+                "create function f(u auth.users[]) returns void language plpgsql as $$ begin u.id := 1; end $$",
                 "failed without a catalog: Invalid statement: Not implemented (LookupExplicitNamespace only supports pg_catalog and public)",
             ),
         ] {

@@ -43,3 +43,15 @@ begin
   t := now();
 end
 $$;
+
+create function performance_row_count() returns int language plpgsql as $$
+declare
+  n int;
+begin
+  perform 1;
+  -- ROW_COUNT is a bigint.
+  -- expect_lint/noImplicitAssignmentCast
+  get diagnostics n = row_count;
+  return n;
+end
+$$;

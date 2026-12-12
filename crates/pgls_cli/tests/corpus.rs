@@ -33,6 +33,7 @@
 use pgls_line_index::LineIndex;
 use pgls_pretty_print::FormatConfig;
 use pgls_query_ext::plpgsql_oracle::PlpgsqlOutcome;
+use pgls_statement_splitter::Uncompared;
 use pgls_text_size::TextSize;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -639,8 +640,17 @@ impl Summary {
             let split = catch_unwind(AssertUnwindSafe(|| {
                 split.parser_difference(&sql, pgls_pretty_print::normalize_ast)
             }));
-            if let Some(offset) = split.unwrap_or(Some(TextSize::from(0))) {
-                self.oracles.split.push(at(offset));
+            match split.unwrap_or(Ok(Some(TextSize::from(0)))) {
+                Ok(Some(offset)) => self.oracles.split.push(at(offset)),
+                // Only a text other than the one split has COPY data off it.
+                Err(Uncompared::CopyDataOffText) => self.oracles.split.push(at(0.into())),
+                Ok(None)
+                | Err(
+                    Uncompared::Rejected
+                    | Uncompared::CopyData
+                    | Uncompared::NoCompleteReading
+                    | Uncompared::TooManyReadings,
+                ) => {}
             }
             let lex = catch_unwind(|| pgls_lexer::lex(&sql).scanner_difference());
             if let Ok(Some(offset)) = lex.unwrap_or(Ok(Some(TextSize::from(0)))) {

@@ -10,9 +10,10 @@ declare_lint_rule! {
     /// Postgres ignores arguments that no specifier reads, so a missing `%s` or a wrong position
     /// like `%1$s` instead of `%2$s` silently drops a value from the result.
     ///
-    /// The rule checks calls whose format string is a string literal and which pass their
-    /// arguments one by one, not as a `VARIADIC` array, in every statement and in PL/pgSQL
-    /// bodies. Format strings that Postgres rejects are reported by `invalidFormatString`.
+    /// The rule checks calls whose format string is a string literal, also with a `COLLATE` or
+    /// concatenated from literals with `||`, in every statement and in PL/pgSQL bodies. With
+    /// `VARIADIC`, the arguments are the elements of an `ARRAY[...]` of constants; other arrays
+    /// are skipped. Format strings that Postgres rejects are reported by `invalidFormatString`.
     ///
     /// ## Examples
     ///
@@ -86,5 +87,10 @@ mod tests {
             ["b + 1", "coalesce(c, d)"]
         );
         assert_eq!(spans("select format('%2$s %2$I', a, b)"), ["a"]);
+        assert_eq!(
+            spans("select format('%2$s', variadic array['a', 'b', -1])"),
+            ["'a'", "-1"]
+        );
+        assert_eq!(spans("select format('%s' || '', a, b)"), ["b"]);
     }
 }

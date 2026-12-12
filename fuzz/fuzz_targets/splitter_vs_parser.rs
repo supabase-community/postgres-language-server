@@ -10,20 +10,36 @@
 //!
 //! When the input doesn't parse, the splitter cuts it where Postgres' grammar forces a cut: at a
 //! statement keyword where every reading of the input as complete statements cuts
-//! (`SplitResult::missed_cut`).
+//! (`SplitResult::missed_cut`). The inputs either oracle doesn't compare are counted by reason
+//! (`Uncompared`).
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use pgls_fuzz::{Skip, Skips};
-use pgls_statement_splitter::SplitResult;
+use pgls_statement_splitter::{SplitResult, Uncompared};
 use pgls_text_size::TextSize;
 
 /// Longer inputs mostly cost time; the splitter's decisions are local.
 const INPUT_LEN_MAX: usize = 3000;
 
 static BARE_LABEL_CUT: Skip = Skip::new("a cut without `;` before a keyword (by design)");
-static SKIPS: Skips = Skips::new("splitter_vs_parser", &[&BARE_LABEL_CUT]);
+static REJECTED: Skip = Skip::new("the parser rejects the text (only the grammar's cuts checked)");
+static COPY_DATA: Skip = Skip::new("COPY data in a text the parser rejects");
+static NO_COMPLETE_READING: Skip =
+    Skip::new("the grammar reads no complete statements in a text the parser rejects");
+static TOO_MANY_READINGS: Skip =
+    Skip::new("too many readings at once of a text the parser rejects");
+static SKIPS: Skips = Skips::new(
+    "splitter_vs_parser",
+    &[
+        &BARE_LABEL_CUT,
+        &REJECTED,
+        &COPY_DATA,
+        &NO_COMPLETE_READING,
+        &TOO_MANY_READINGS,
+    ],
+);
 
 fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
     let Ok(sql) = std::str::from_utf8(data) else {
@@ -51,22 +67,36 @@ fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
         );
         end = range.end();
     }
-    if let Some(offset) = split.result.parser_difference(sql, pgls_pretty_print::normalize_ast) {
-        if split.result.has_bare_label_cut(sql) {
-            BARE_LABEL_CUT.count();
-            return;
-        }
-        panic!(
+    match split.result.parser_difference(sql, pgls_pretty_print::normalize_ast) {
+        Ok(None) => {}
+        Ok(Some(_)) if split.result.has_bare_label_cut(sql) => BARE_LABEL_CUT.count(),
+        Ok(Some(offset)) => panic!(
             "splitter_vs_parser: the statements differ from the input's at {offset:?}\n\
              statements: {:?}\ninput: {sql:?}",
             split.texts()
-        );
-    } else if let Some(offset) = split.result.missed_cut(sql) {
-        panic!(
-            "splitter_vs_parser: the grammar forces a cut at {offset:?} that the splitter \
-             misses\nstatements: {:?}\ninput: {sql:?}",
+        ),
+        Err(Uncompared::Rejected) => match split.result.missed_cut(sql) {
+            Ok(None) => REJECTED.count(),
+            Ok(Some(offset)) => panic!(
+                "splitter_vs_parser: the grammar forces a cut at {offset:?} that the splitter \
+                 misses\nstatements: {:?}\ninput: {sql:?}",
+                split.texts()
+            ),
+            Err(Uncompared::CopyData) => COPY_DATA.count(),
+            Err(Uncompared::NoCompleteReading) => NO_COMPLETE_READING.count(),
+            Err(Uncompared::TooManyReadings) => TOO_MANY_READINGS.count(),
+            Err(uncompared @ (Uncompared::Rejected | Uncompared::CopyDataOffText)) => {
+                unreachable!("missed_cut doesn't compare for {uncompared:?}")
+            }
+        },
+        Err(uncompared @ (Uncompared::CopyData | Uncompared::CopyDataOffText)) => panic!(
+            "splitter_vs_parser: the splitter's COPY data is off the input ({uncompared:?})\n\
+             statements: {:?}\ninput: {sql:?}",
             split.texts()
-        );
+        ),
+        Err(uncompared @ (Uncompared::NoCompleteReading | Uncompared::TooManyReadings)) => {
+            unreachable!("parser_difference doesn't compare for {uncompared:?}")
+        }
     }
 });
 

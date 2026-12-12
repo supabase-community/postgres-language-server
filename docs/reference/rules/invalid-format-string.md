@@ -13,10 +13,13 @@ that starts no valid specifier, like `%d` or a `%` at the end, for argument posi
 for numbers that don't fit an integer, and for a specifier that reads an argument the
 call doesn't pass. Only `%s`, `%I` and `%L` are specifiers; `%%` is a single `%`.
 
-The rule checks calls whose format string is a string literal, in every statement and in
-PL/pgSQL bodies. With `VARIADIC`, the number of arguments is unknown, so only the string
-itself is checked. A function named `format` in another schema of the search path may be
-called instead of Postgres' one, so the rule skips unqualified calls if the catalog has one.
+The rule checks calls whose format string is a string literal, also with a `COLLATE` or
+concatenated from literals with `||`, in every statement and in PL/pgSQL bodies. With
+`VARIADIC`, the arguments are the elements of an `ARRAY[...]` of constants; for any other
+array, the number of arguments is unknown, so only the string itself is checked. A
+function named `format` in another schema of the search path may be called instead of
+Postgres' one, so the rule skips unqualified calls if the catalog has one, and the same
+holds for format strings concatenated with an `||` operator.
 
 Port of the parser of Postgres' [`text_format`](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/varlena.c#L5899), as plpgsql_check checks it.
 

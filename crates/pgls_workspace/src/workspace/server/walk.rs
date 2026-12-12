@@ -18,7 +18,7 @@ use pgls_walk::{
 
 use super::{
     WorkspaceServer,
-    document::{Document, DocumentStatement, PlpgsqlVariables, StatementWalkInput},
+    document::{Document, DocumentStatement, StatementWalkInput},
     document_cache::{CacheKey, MigrationContext, ResolvedStatement, WalkCache},
 };
 use crate::settings::Settings;
@@ -45,6 +45,18 @@ pub(super) struct PlpgsqlVariableUses {
     /// Where the statements and expressions of the function reference it in the document, in
     /// order.
     pub(super) references: Vec<TextRange>,
+}
+
+/// What hover at a position looks at, see [`WorkspaceServer::hover_references`].
+pub(super) struct HoverReferences {
+    /// The statement to hover in.
+    pub(super) stmt: DocumentStatement,
+    /// The references of the statement whose span contains the position.
+    pub(super) references: Vec<Reference>,
+    /// The database snapshot as the statement sees it.
+    pub(super) snapshot: Arc<Snapshot>,
+    /// The function whose parameters and variables the references can be.
+    pub(super) function: Option<FunctionContext>,
 }
 
 impl EditorRequest<'_> {
@@ -337,18 +349,29 @@ impl WorkspaceServer {
         (snapshot, Some(catalog))
     }
 
-    /// For hover on `stmt`: the references whose span contains `position`, the database
-    /// snapshot as the statement sees it, and the function whose parameters and variables the
-    /// references can be. That is the function whose body `stmt` is in, or the PL/pgSQL function
-    /// that `stmt` creates, whose declarations of variables are references too, see
-    /// [`PlpgsqlNames::declarations`](pgls_resolve::PlpgsqlNames::declarations).
+    /// For hover at `position`: the statement to hover in, the references whose span contains
+    /// `position`, the database snapshot as the statement sees it, and the function whose
+    /// parameters and variables the references can be. The statement is the innermost one at
+    /// `position` (the body of a SQL function rather than its `CREATE FUNCTION`), and the function
+    /// the one whose body it is in, or the PL/pgSQL function that it creates, whose declarations
+    /// of variables are references too, see
+    /// [`PlpgsqlNames::declarations`](pgls_resolve::PlpgsqlNames::declarations). So are the names
+    /// that its statements name without an expression for them, like `x := ...` and `INTO x`, see
+    /// [`PlpgsqlNames::targets`](pgls_resolve::PlpgsqlNames::targets): hover on one is in the
+    /// statement that creates the function, also where the query of a statement blanks it, like
+    /// an `INTO` in its middle. `None` if no statement is at `position`.
+    ///
+    /// Cost: the resolved statements of the statement at `position`, see
+    /// [`Self::resolved_statements`], and in a PL/pgSQL function, O(targets).
     pub(super) fn hover_references(
         &self,
         request: &EditorRequest,
         doc: &Document,
-        stmt: &DocumentStatement,
         position: TextSize,
-    ) -> (Vec<Reference>, Arc<Snapshot>, Option<FunctionContext>) {
+    ) -> Option<HoverReferences> {
+        let mut at = doc.statements_at(position);
+        let top = at.next()?;
+        let stmt = at.last().unwrap_or_else(|| top.clone());
         let resolved = self.resolved_statements(request, doc, stmt.range());
         let Some((statements, resolved)) = resolved.iter().find_map(|statements| {
             let resolved = statements
@@ -357,20 +380,41 @@ impl WorkspaceServer {
             Some((statements, resolved))
         }) else {
             // A statement that doesn't parse, or that has identifier parameters.
-            return (Vec::new(), self.snapshot_before(request, doc, stmt), None);
+            let snapshot = self.snapshot_before(request, doc, &stmt);
+            return Some(HoverReferences {
+                stmt,
+                references: Vec::new(),
+                snapshot,
+                function: None,
+            });
+        };
+        let plpgsql = ResolvedStatement::plpgsql_function(statements);
+        let in_top = top.statement_offset(position);
+        let on_target = plpgsql
+            .and_then(|function| function.plpgsql.as_ref())
+            .is_some_and(|scope| {
+                scope.names.targets().iter().any(|target| {
+                    target
+                        .span()
+                        .is_some_and(|span| span.contains_inclusive(in_top))
+                })
+            });
+        let (stmt, resolved, function) = if on_target {
+            (top, statements.first()?, plpgsql)
+        } else {
+            (stmt, resolved, resolved.stmt.function.as_ref().or(plpgsql))
         };
         let position = resolved.stmt.statement_offset(position);
-        let function = resolved
-            .stmt
-            .function
-            .as_ref()
-            .or_else(|| ResolvedStatement::plpgsql_function(statements));
-        // Only the statement that creates the function has its declarations.
+        // Only the statement that creates the function has its declarations and the targets of
+        // its statements.
         let declarations = function
             .filter(|_| resolved.stmt.function.is_none())
             .and_then(|function| function.plpgsql.as_ref())
             .into_iter()
-            .flat_map(|scope| scope.names.declarations());
+            .flat_map(|scope| {
+                let targets = scope.names.targets().iter().cloned();
+                scope.names.declarations().chain(targets)
+            });
         let (references, others): (Vec<_>, Vec<_>) = resolved
             .references
             .iter()
@@ -385,9 +429,14 @@ impl WorkspaceServer {
         let snapshot = if in_database(&references, &others) {
             Arc::clone(&request.snapshot)
         } else {
-            self.snapshot_before(request, doc, stmt)
+            self.snapshot_before(request, doc, &stmt)
         };
-        (references, snapshot, function.cloned())
+        Some(HoverReferences {
+            stmt,
+            references,
+            snapshot,
+            function: function.cloned(),
+        })
     }
 
     /// The references whose span contains `position`, in the innermost statement at `position`
@@ -431,7 +480,7 @@ impl WorkspaceServer {
     /// has no reference to a variable.
     ///
     /// Cost: O(function at `position`) to locate its declarations, see
-    /// [`Document::plpgsql_variables`], and the resolved statements of the function, see
+    /// [`Document::plpgsql_declarations`], and the resolved statements of the function, see
     /// [`Self::resolved_statements`].
     pub(super) fn plpgsql_variable_at(
         &self,
@@ -440,35 +489,35 @@ impl WorkspaceServer {
         position: TextSize,
     ) -> Option<PlpgsqlVariableUses> {
         let function = doc.statements_at(position).next()?;
-        let PlpgsqlVariables {
-            declarations,
-            named,
-        } = doc.plpgsql_variables(&function)?;
+        let declarations = doc.plpgsql_declarations(&function)?;
         // The uses of every variable of the function, by the index of its datum.
-        let mut uses = named;
+        let mut uses = Vec::new();
         for statements in self.resolved_statements(request, doc, function.range()) {
             for resolved in statements.iter() {
                 let stmt = &resolved.stmt;
-                let scope = stmt
-                    .function
-                    .as_ref()
-                    .and_then(|function| function.plpgsql.as_ref());
-                let Some(scope) = scope.filter(|_| function.range().contains_range(stmt.range))
-                else {
+                if !function.range().contains_range(stmt.range) {
                     continue;
+                }
+                // The statement that creates the function has the targets of its statements.
+                let (context, references) = match &stmt.function {
+                    Some(context) if context.plpgsql.is_some() => {
+                        (context, resolved.references.as_slice())
+                    }
+                    Some(_) => continue,
+                    None => {
+                        let Some(context) = ResolvedStatement::plpgsql_function(&statements) else {
+                            continue;
+                        };
+                        let Some(scope) = &context.plpgsql else {
+                            continue;
+                        };
+                        (context, scope.names.targets())
+                    }
                 };
-                for reference in &resolved.references {
-                    // The parameters are the first datums of the function.
-                    let dno = match reference {
-                        Reference::Variable { index, .. } => scope
-                            .names
-                            .variables
-                            .get(*index)
-                            .map(|variable| variable.dno),
-                        Reference::Parameter { index, .. } => Some(*index),
-                        _ => None,
-                    };
-                    if let Some((dno, span)) = dno.zip(reference.span()) {
+                for reference in references {
+                    if let Some((dno, span)) =
+                        context.plpgsql_datum(reference).zip(reference.span())
+                    {
                         uses.push((stmt.document_range(span), dno));
                     }
                 }

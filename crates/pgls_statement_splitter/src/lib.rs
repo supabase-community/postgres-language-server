@@ -13,6 +13,8 @@ use diagnostics::SplitDiagnostic;
 use pgls_lexer::{Lexed, Lexer, SyntaxKind, convert_to_positional_params};
 use pgls_text_size::{TextRange, TextSize};
 use splitter::{HoldBack, SplitResult as PassResult, Splitter, TRIVIA_TOKENS, source};
+#[cfg(feature = "testing")]
+pub use testing::Uncompared;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SplitResult {

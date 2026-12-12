@@ -1,5 +1,10 @@
 //! The format strings of Postgres' `format()` function.
 
+use crate::{
+    NodeEnum, QualifiedName,
+    protobuf::{Node, a_const},
+};
+use std::borrow::Cow;
 use std::ops::Range;
 
 /// The format string of a call of `format()`, like `'%s = %L'` in `format('%s = %L', k, v)`.
@@ -8,9 +13,10 @@ use std::ops::Range;
 /// and raises the first error it meets.
 ///
 /// [`text_format`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/varlena.c#L5899
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormatString<'a> {
-    text: &'a str,
+    /// Borrowed if a single string literal spells the string.
+    text: Cow<'a, str>,
 }
 
 /// What [`FormatString::check`] finds.
@@ -79,11 +85,56 @@ struct Scanner<'a> {
 
 impl<'a> FormatString<'a> {
     pub fn new(text: &'a str) -> Self {
-        Self { text }
+        Self {
+            text: Cow::Borrowed(text),
+        }
     }
 
-    pub fn text(&self) -> &'a str {
-        self.text
+    /// The value of a string literal expression: a literal, also cast to `text` or with a
+    /// `COLLATE`, or a concatenation of them with `||`, which [`text_format`] gets as `text`.
+    ///
+    /// Cost: a walk over the expression, and a copy of the string so far for each `||`.
+    ///
+    /// [`text_format`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/varlena.c#L5899
+    pub(crate) fn of(expr: &'a Node) -> Option<Self> {
+        match expr.node.as_ref()? {
+            NodeEnum::AConst(constant) => match constant.val.as_ref()? {
+                a_const::Val::Sval(text) => Some(Self::new(&text.sval)),
+                _ => None,
+            },
+            NodeEnum::TypeCast(cast) => {
+                let type_name = cast.type_name.as_ref()?;
+                if QualifiedName::of_type_name(type_name)?.builtin()? != "text"
+                    || !type_name.array_bounds.is_empty()
+                {
+                    return None;
+                }
+                Self::of(cast.arg.as_deref()?)
+            }
+            NodeEnum::CollateClause(collate) => Self::of(collate.arg.as_deref()?),
+            NodeEnum::AExpr(expr) if expr.is_concatenation() => {
+                let left = Self::of(expr.lexpr.as_deref()?)?;
+                let right = Self::of(expr.rexpr.as_deref()?)?;
+                let mut text = left.text.into_owned();
+                text.push_str(&right.text);
+                Some(Self {
+                    text: Cow::Owned(text),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The string, if a single string literal spells it, unlike `'%s' || ' %s'`.
+    pub fn literal(&self) -> Option<&'a str> {
+        match self.text {
+            Cow::Borrowed(text) => Some(text),
+            Cow::Owned(_) => None,
+        }
     }
 
     /// Scans the format string like `format()` does when it is called with `arguments` arguments
@@ -113,7 +164,7 @@ impl<'a> FormatString<'a> {
         unquoted: &mut [bool],
     ) -> Result<(), FormatError> {
         let mut scanner = Scanner {
-            text: self.text,
+            text: &self.text,
             bytes: self.text.as_bytes(),
             at: 0,
             start: 0,

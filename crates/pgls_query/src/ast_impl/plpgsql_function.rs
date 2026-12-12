@@ -56,6 +56,31 @@ impl PLpgSqlFunction {
             Node::StmtForc(forc) => forc.curvar,
             _ => return stmt.query(),
         };
+        self.cursor_query(curvar)
+    }
+
+    /// The query whose rows `stmt`, a `FETCH ... INTO`, fetches: that of the declaration of its
+    /// bound cursor, which every `OPEN` of the cursor runs. `None` for an unbound cursor and for
+    /// a bound one that a statement other than `OPEN` assigns, which may then name a portal that
+    /// runs another query ([`exec_stmt_fetch`]).
+    ///
+    /// Cost: O(statements of the function).
+    ///
+    /// [`exec_stmt_fetch`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4822
+    pub fn fetch_query(&self, stmt: &PLpgSqlStmt) -> Option<&PLpgSqlExpr> {
+        let Some(Node::StmtFetch(fetch)) = &stmt.node else {
+            return None;
+        };
+        let query = self.cursor_query(fetch.curvar).filter(|_| !fetch.is_move)?;
+        let curvar = usize::try_from(fetch.curvar).ok()?;
+        let assigned = self.statements().any(|stmt| {
+            !matches!(stmt.node, Some(Node::StmtOpen(_))) && stmt.targets().contains(&curvar)
+        });
+        (!assigned).then_some(query)
+    }
+
+    /// The query that the declaration of the bound cursor `curvar` gives.
+    fn cursor_query(&self, curvar: i32) -> Option<&PLpgSqlExpr> {
         match &self.datums.get(usize::try_from(curvar).ok()?)?.node {
             Some(p_lpg_sql_datum::Node::Var(var)) => var.cursor_explicit_expr.as_ref(),
             _ => None,
@@ -440,6 +465,36 @@ mod tests {
                 None,
                 None
             ]
+        );
+    }
+
+    /// A `FETCH ... INTO` of a bound cursor fetches the rows of its query, unless a statement
+    /// other than `OPEN` assigns the cursor.
+    #[test]
+    fn fetch_query_of_bound_cursors() {
+        let result = parse_plpgsql(
+            "create function f(o refcursor) returns void language plpgsql as $$
+            declare a int; b cursor for select 1; c cursor for select 2; u refcursor;
+            begin
+              open b;
+              fetch b into a;
+              move b;
+              c := o;
+              fetch c into a;
+              open u for select 3;
+              fetch u into a;
+            end $$",
+        )
+        .unwrap();
+        let function = result.function().unwrap();
+        let queries: Vec<_> = function
+            .statements()
+            .map(|stmt| function.fetch_query(stmt).map(|query| query.query.as_str()))
+            .collect();
+        assert_eq!(
+            queries,
+            // The last is the `RETURN` that PL/pgSQL adds.
+            [None, Some("select 1"), None, None, None, None, None, None]
         );
     }
 
