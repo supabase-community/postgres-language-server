@@ -230,6 +230,8 @@ impl CompletionScore<'_> {
                 _ => -50,
             },
             CompletionRelevanceData::Function(_) => match clause_type {
+                // A call in the arguments of a call, in any clause.
+                _ if ctx.node_under_cursor_is_within_field(&["parameter"]) => 0,
                 WrappingClause::Select if !has_mentioned_tables => 15,
                 WrappingClause::Select if has_mentioned_tables => 0,
                 WrappingClause::From => 0,
