@@ -1146,7 +1146,11 @@ mod tests {
             "create function f() returns trigger language plpgsql as $$ begin return null; end $$";
         // Dropping the table drops its triggers.
         assert_eq!(
-            transition_table_names(&triggers, &["drop table if exists u, public.t", function], 1),
+            transition_table_names(
+                &triggers,
+                &["drop table if exists u, public.t", function],
+                1
+            ),
             None
         );
         assert_eq!(

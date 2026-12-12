@@ -111,7 +111,10 @@ mod tests {
     fn dropped_relations() {
         assert_eq!(
             relations("drop table if exists t, s.u cascade"),
-            [(None, "t".to_owned()), (Some("s".to_owned()), "u".to_owned())]
+            [
+                (None, "t".to_owned()),
+                (Some("s".to_owned()), "u".to_owned())
+            ]
         );
         assert_eq!(relations("drop view v"), [(None, "v".to_owned())]);
         assert_eq!(relations("drop trigger trg on t"), []);
