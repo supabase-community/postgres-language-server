@@ -20,6 +20,26 @@ impl AlterTableCmd {
         self.def.as_ref()?.node.as_ref()
     }
 
+    /// Whether Postgres evaluates the expressions of the subcommand on the rows of the table
+    /// when it runs the statement: the default and the checks of `ADD COLUMN`
+    /// ([`ATExecAddColumn`] rewrites the table with a volatile default), the `USING` of
+    /// `ALTER COLUMN ... TYPE` ([`ATPrepAlterColumnType`]), and a constraint that `ADD CONSTRAINT`
+    /// validates ([`ATRewriteTable`]). It stores those of the other subcommands, like
+    /// `SET DEFAULT`, for later.
+    ///
+    /// [`ATExecAddColumn`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L7546
+    /// [`ATPrepAlterColumnType`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L14561
+    /// [`ATRewriteTable`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L6501
+    pub fn evaluates_on_rows(&self) -> bool {
+        match (self.subtype(), self.definition()) {
+            (AlterTableType::AtAddColumn | AlterTableType::AtAlterColumnType, _) => true,
+            (AlterTableType::AtAddConstraint, Some(NodeEnum::Constraint(constraint))) => {
+                !constraint.skip_validation
+            }
+            _ => false,
+        }
+    }
+
     /// Whether the subcommand is `DETACH PARTITION ... CONCURRENTLY`, the only subcommand that
     /// Postgres can run concurrently.
     pub fn detaches_concurrently(&self) -> bool {

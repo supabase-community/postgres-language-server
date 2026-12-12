@@ -1896,6 +1896,102 @@ fn typecheck_diagnostics(
         .collect()
 }
 
+/// A call to a database function whose body may change the catalog, like one that creates a
+/// table, taints the catalog: the statements after it may use what the function created. Calls
+/// to built-in functions and to functions that only change rows don't.
+#[pgls_test_utils::db_test]
+async fn calls_to_database_functions_that_change_the_catalog_taint_it(test_db: PgPool) {
+    test_db
+        .execute(
+            "create function create_tables() returns void language plpgsql as $$
+            begin
+              create table made_by_function (id int);
+            end $$;
+            create function create_tables_sql() returns void language sql as $$
+              create table made_by_sql_function (id int);
+            $$;
+            create function calls_create_tables() returns void language sql as $$
+              select create_tables();
+            $$;
+            create table logged (id int);
+            create function log_row() returns void language plpgsql as $$
+            begin
+              insert into logged values (1);
+            end $$;
+            create function stable_ddl() returns void language plpgsql stable as $$
+            begin
+              create table made_by_stable (id int);
+            end $$;
+            create function next_id() returns int language plpgsql as $$
+            begin
+              create table made_by_next_id (id int);
+              return 1;
+            end $$;",
+        )
+        .await
+        .expect("test function setup must succeed");
+
+    let unknown_relations = |content: &str| {
+        typecheck_diagnostics(&test_db, content)
+            .into_iter()
+            .filter_map(|diagnostic| diagnostic.category().map(|category| category.name()))
+            .filter(|name| *name == "lint/unknownRelation")
+            .count()
+    };
+    assert_eq!(
+        unknown_relations("select create_tables();\nselect * from made_by_function;"),
+        0
+    );
+    assert_eq!(
+        unknown_relations(
+            "do $$ begin perform create_tables(); end $$;\nselect * from made_by_function;"
+        ),
+        0
+    );
+    assert_eq!(
+        unknown_relations("select create_tables_sql();\nselect * from made_by_sql_function;"),
+        0
+    );
+    assert_eq!(
+        unknown_relations("select calls_create_tables();\nselect * from made_by_function;"),
+        0
+    );
+    assert_eq!(
+        unknown_relations("select log_row();\nselect * from made_by_function;"),
+        1
+    );
+    assert_eq!(
+        unknown_relations("select now();\nselect * from made_by_function;"),
+        1
+    );
+
+    // Postgres runs a stable function read-only, so it rejects its DDL.
+    let error = test_db
+        .execute("select stable_ddl()")
+        .await
+        .expect_err("Postgres rejects DDL in a stable function")
+        .to_string();
+    assert!(
+        error.contains("is not allowed in a non-volatile function"),
+        "{error}"
+    );
+    assert_eq!(
+        unknown_relations("select stable_ddl();\nselect * from made_by_stable;"),
+        1
+    );
+    // Creating a table doesn't call the function of its default.
+    assert_eq!(
+        unknown_relations(
+            "create table ids (id int default next_id());\nselect * from made_by_next_id;"
+        ),
+        1
+    );
+    assert_eq!(
+        unknown_relations("select next_id();\nselect * from made_by_next_id;"),
+        0
+    );
+}
+
 /// Postgres treats non-ASCII characters as letters in identifiers, so diagnostics and hover
 /// cover the whole name.
 #[pgls_test_utils::db_test]

@@ -28,7 +28,8 @@ const PLPGSQL_NODES_MAX: usize = 100_000;
 /// It may also when the body has more than [`PLPGSQL_NODES_MAX`] statements and expressions.
 ///
 /// Cost: parsing each SQL statement of the body with the SQL parser. Expressions are only
-/// scanned when the file created a function that may change the catalog.
+/// scanned when `any_catalog_function`: the file created a function that may change the catalog,
+/// or the walk has a database.
 pub(crate) fn may_change_catalog(
     function: &PLpgSqlFunction,
     calls_catalog_function: impl Fn(&NodeEnum) -> bool,

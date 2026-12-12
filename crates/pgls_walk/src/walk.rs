@@ -112,8 +112,8 @@ pub struct Walk {
 ///   after the up sections before it, and its changes don't carry into the next section.
 /// - A top-level statement that doesn't parse taints the catalog if it may have changed it.
 /// - The statements of SQL function bodies are visited, but they don't run. A statement that
-///   calls a function of the file whose body may change the catalog taints it, see
-///   [`CatalogFunctions`].
+///   calls a function of the file or of the database whose body may change the catalog taints
+///   it, see [`CatalogFunctions`].
 /// - The statements and expressions of PL/pgSQL bodies are visited with the function's variables
 ///   in scope. They don't run either, but each sees the changes of the statements of its body
 ///   before it, see [`AnalysedFileContext::apply_body_statement`]. Those of a `DO` block see the
@@ -341,15 +341,26 @@ pub fn walk_statements(
             let updates_catalog = !placeholders
                 && !(runs
                     && matches!(*stmt.root, pgls_query::NodeEnum::DoStmt(_))
-                    && !catalog_functions.body_may_change_catalog(stmt, false));
+                    && !catalog_functions.body_may_change_catalog(
+                        stmt,
+                        false,
+                        &DatabaseCalls::of(&file_context),
+                    ));
             file_context.next(runs, updates_catalog);
 
             if runs {
-                if catalog_functions.called_by(&stmt.root) {
+                // Reading the bodies of the functions it calls can't taint it any more.
+                let database = DatabaseCalls::of(&file_context);
+                if !file_context.catalog().is_tainted()
+                    && catalog_functions.called_by(&stmt.root, &database)
+                {
                     file_context.taint_catalog();
                 } else {
-                    catalog_functions
-                        .record_function(stmt, file_context.session().check_function_bodies());
+                    catalog_functions.record_function(
+                        stmt,
+                        file_context.session().check_function_bodies(),
+                        &database,
+                    );
                 }
             }
         }
@@ -409,16 +420,19 @@ fn skip_unparsable<'a>(
 ///   [`Self::body_may_change_catalog`], unless Postgres rejects their body, see
 ///   [`Self::record_function`]. So may a `DO` block, which runs its body in place.
 /// - Functions in other languages, like PL/Python or C, always may, except `internal` ones: they
-///   are built-in functions under another name, and calls to database functions don't taint the
-///   catalog.
+///   are built-in functions under another name.
 ///
-/// Functions are known by their name only, without schema or arguments: a call to any function
-/// of that name taints the catalog. Database functions aren't looked at.
+/// Functions of the file are known by their name only, without schema or arguments: a call to
+/// any function of that name taints the catalog. A call to a function of the database taints it
+/// if a function of the database snapshot that the call may run may change the catalog, see
+/// [`Self::database_function_may_change_catalog`].
 ///
 /// Cost: one pass over the nodes of each statement that runs, once the file created such a
-/// function, and of each statement of a function body. A PL/pgSQL body is parsed once, when the
-/// statement that creates the function or the `DO` block runs. The statements of a SQL body from the first one
-/// that may change the catalog on are resolved, which lint does anyway.
+/// function or with a database, and of each statement of a function body. A PL/pgSQL body is
+/// parsed once, when the statement that creates the function or the `DO` block runs. The
+/// statements of a SQL body from the first one that may change the catalog on are resolved,
+/// which lint does anyway. With a database, a lookup of each function a statement calls, and a
+/// parse of the bodies of the database functions in SQL and PL/pgSQL that it calls.
 #[derive(Clone, Default)]
 struct CatalogFunctions {
     names: Arc<HashSet<String>>,
@@ -479,7 +493,8 @@ impl CatalogFunctions {
                 rejected: false,
             });
         }
-        let changes_catalog = !is_plain_query(&stmt.root) || self.called_by(&stmt.root);
+        let changes_catalog = !is_plain_query(&stmt.root)
+            || self.called_by(&stmt.root, &DatabaseCalls::of(file_context));
         let Some(body) = self.body.as_mut() else {
             return;
         };
@@ -509,7 +524,12 @@ impl CatalogFunctions {
     /// parser while `check_function_bodies` is on ([`plpgsql_validator`]).
     ///
     /// [`plpgsql_validator`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_handler.c#L442
-    fn record_function(&mut self, stmt: &AnalysableStatement, check_function_bodies: bool) {
+    fn record_function(
+        &mut self,
+        stmt: &AnalysableStatement,
+        check_function_bodies: bool,
+        database: &DatabaseCalls,
+    ) {
         use pgls_query::Node;
         use pgls_query_ext::function_body::Language;
         let pgls_query::NodeEnum::CreateFunctionStmt(create_fn) = &*stmt.root else {
@@ -528,7 +548,7 @@ impl CatalogFunctions {
             return;
         }
         let may_change_catalog = language != Language::PlPgSql
-            || self.body_may_change_catalog(stmt, !check_function_bodies);
+            || self.body_may_change_catalog(stmt, !check_function_bodies, database);
         if may_change_catalog {
             Arc::make_mut(&mut self.names).insert(name.to_owned());
         }
@@ -546,36 +566,193 @@ impl CatalogFunctions {
     /// unless the caller passed the body.
     ///
     /// [`plpgsql_inline_handler`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_handler.c#L316
-    fn body_may_change_catalog(&self, stmt: &AnalysableStatement, runs_if_rejected: bool) -> bool {
-        stmt.plpgsql_body()
-            .is_none_or(|body| match body.compiled() {
-                PlpgsqlCompiled::Function(function) => crate::plpgsql::may_change_catalog(
-                    function,
-                    |stmt| self.called_by(stmt),
-                    |name| self.names.contains(name),
-                    !self.names.is_empty(),
-                ),
-                PlpgsqlCompiled::RejectedWithoutCatalog(_) => true,
-                PlpgsqlCompiled::Rejected(_) => runs_if_rejected,
-            })
+    fn body_may_change_catalog(
+        &self,
+        stmt: &AnalysableStatement,
+        runs_if_rejected: bool,
+        database: &DatabaseCalls,
+    ) -> bool {
+        stmt.plpgsql_body().is_none_or(|body| {
+            self.compiled_may_change_catalog(body.compiled(), runs_if_rejected, database)
+        })
     }
 
-    /// Whether `stmt` calls one of the functions. Creating a function doesn't call the
-    /// functions its `BEGIN ATOMIC` body calls.
-    fn called_by(&self, stmt: &pgls_query::NodeEnum) -> bool {
-        use pgls_query::{NodeEnum, NodeRef};
-        if self.names.is_empty() || matches!(stmt, NodeEnum::CreateFunctionStmt(_)) {
+    /// [`Self::body_may_change_catalog`] of the compiled body `compiled`.
+    fn compiled_may_change_catalog(
+        &self,
+        compiled: &PlpgsqlCompiled,
+        runs_if_rejected: bool,
+        database: &DatabaseCalls,
+    ) -> bool {
+        match compiled {
+            PlpgsqlCompiled::Function(function) => crate::plpgsql::may_change_catalog(
+                function,
+                |stmt| self.called_by(stmt, database),
+                |name| {
+                    self.names.contains(name) || self.call_may_change_catalog(None, name, database)
+                },
+                !self.names.is_empty() || database.catalog.has_base(),
+            ),
+            PlpgsqlCompiled::RejectedWithoutCatalog(_) => true,
+            PlpgsqlCompiled::Rejected(_) => runs_if_rejected,
+        }
+    }
+
+    /// Whether `stmt` calls one of the functions, or a database function that may change the
+    /// catalog, when it runs, see [`pgls_query::NodeEnum::evaluated_nodes`]: creating a table
+    /// doesn't call the functions of its defaults, nor creating a function those of its body.
+    fn called_by(&self, stmt: &pgls_query::NodeEnum, database: &DatabaseCalls) -> bool {
+        use pgls_query::{NodeRef, QualifiedName};
+        if self.names.is_empty() && !database.catalog.has_base() {
             return false;
         }
-        stmt.iter().any(|node| {
+        stmt.evaluated_nodes().any(|node| {
             let NodeRef::FuncCall(call) = node else {
                 return false;
             };
-            call.funcname
-                .last()
-                .and_then(pgls_query::Node::string_value)
-                .is_some_and(|name| self.names.contains(name))
+            QualifiedName::of(&call.funcname).is_some_and(|name| {
+                self.names.contains(name.name)
+                    || self.call_may_change_catalog(name.schema, name.name, database)
+            })
         })
+    }
+
+    /// Whether a call to the function `name`, in `schema` or on the search path, may run a
+    /// database function that may change the catalog, whatever its arguments, see
+    /// [`Self::database_function_may_change_catalog`]. Functions that the file created or
+    /// replaced are [`Self::names`]' concern.
+    ///
+    /// Only volatile functions may: Postgres runs the statements of a `STABLE` or `IMMUTABLE`
+    /// SQL or PL/pgSQL function read-only, and rejects those that aren't, like DDL
+    /// ([`init_execution_state`], [`_SPI_execute_plan`] with the function's [`fn_readonly`]).
+    /// A volatile function that one calls isn't read-only, but such a call is rare, and
+    /// functions in other languages that aren't volatile are taken to keep the catalog as it
+    /// is too.
+    ///
+    /// [`init_execution_state`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/functions.c#L747
+    /// [`_SPI_execute_plan`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L2653
+    /// [`fn_readonly`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L662
+    fn call_may_change_catalog(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+        database: &DatabaseCalls,
+    ) -> bool {
+        database
+            .catalog
+            .functions(schema, name, database.search_path)
+            .found()
+            .is_some_and(|overloads| {
+                overloads
+                    .iter()
+                    .filter(|overload| {
+                        overload
+                            .volatility
+                            .is_none_or(|volatility| volatility == pgls_catalog::Behavior::Volatile)
+                    })
+                    .filter_map(|overload| overload.id)
+                    .any(|id| self.database_function_may_change_catalog(id, database))
+            })
+    }
+
+    /// Whether running the database function whose `pg_proc.oid` is `id` may change the
+    /// catalog, from its definition in the snapshot, like a function of the file: a PL/pgSQL
+    /// body like [`Self::body_may_change_catalog`], a SQL body if one of its statements isn't a
+    /// plain query or calls a function that may, like [`Self::record_body_statement`]. A
+    /// function in any other language may, except `internal` functions and the C functions of
+    /// `pg_catalog`, which are built-in. So may a body that doesn't parse or compile.
+    ///
+    /// The calls of the body are looked at too, but each function only once per decision, see
+    /// [`DatabaseCalls::read`]: a function that the decision is already reading is decided by
+    /// the rest of that body.
+    ///
+    /// Cost: a parse of the definition of the function, and of each function it calls, up to
+    /// [`DATABASE_FUNCTION_BODIES_MAX`] functions.
+    fn database_function_may_change_catalog(&self, id: i64, database: &DatabaseCalls) -> bool {
+        use pgls_query_ext::{function_body::sql_function_body, plpgsql_body::PlpgsqlBody};
+        let Some(function) = database.catalog.database_function(id) else {
+            return false;
+        };
+        match function.language.as_str() {
+            "internal" => return false,
+            "c" if function.schema == "pg_catalog" => return false,
+            "sql" | "plpgsql" => {}
+            _ => return true,
+        }
+        match database.read(id) {
+            Read::First => {}
+            Read::Again => return false,
+            Read::TooMany => return true,
+        }
+        let Some((definition, root)) = function.definition.as_deref().and_then(|definition| {
+            let root = pgls_query::parse(definition).ok()?.into_root()?;
+            Some((definition, root))
+        }) else {
+            return true;
+        };
+        if function.language == "plpgsql" {
+            return PlpgsqlBody::of(&root, definition).is_none_or(|body| {
+                self.compiled_may_change_catalog(body.compiled(), true, database)
+            });
+        }
+        sql_function_body(&root, definition).iter().any(|stmt| {
+            pgls_query::parse(&stmt.sql)
+                .ok()
+                .and_then(|parsed| parsed.into_root())
+                .is_none_or(|root| !is_plain_query(&root) || self.called_by(&root, database))
+        })
+    }
+}
+
+/// How many bodies of database functions [`CatalogFunctions::database_function_may_change_catalog`]
+/// reads to decide whether a statement may change the catalog, through the functions it calls and
+/// those they call. A function that calls more is taken to change it. Calls rarely go more than
+/// a few functions deep.
+const DATABASE_FUNCTION_BODIES_MAX: usize = 64;
+
+/// Where [`CatalogFunctions`] looks up the database functions that a statement calls: the
+/// catalog and the search path before it, and the functions whose bodies the decision read.
+struct DatabaseCalls<'c> {
+    catalog: &'c Catalog,
+    search_path: &'c [String],
+    /// The `pg_proc.oid` of each database function whose body the decision read, see
+    /// [`Self::read`].
+    read: std::cell::RefCell<Vec<i64>>,
+}
+
+/// Whether [`DatabaseCalls::read`] reads a body.
+enum Read {
+    First,
+    /// The decision read the body already, or is reading it.
+    Again,
+    /// The decision read [`DATABASE_FUNCTION_BODIES_MAX`] bodies.
+    TooMany,
+}
+
+impl<'c> DatabaseCalls<'c> {
+    /// The database functions as the current statement of `file_context` sees them.
+    fn of(file_context: &'c AnalysedFileContext) -> Self {
+        Self {
+            catalog: file_context.catalog(),
+            search_path: file_context.session().search_path(),
+            read: Default::default(),
+        }
+    }
+
+    /// Records that the decision reads the body of the function `id`.
+    fn read(&self, id: i64) -> Read {
+        let mut read = self.read.borrow_mut();
+        if read.contains(&id) {
+            return Read::Again;
+        }
+        if read.len() >= DATABASE_FUNCTION_BODIES_MAX {
+            tracing::warn!(
+                "stopped reading the bodies of database functions after {DATABASE_FUNCTION_BODIES_MAX} functions"
+            );
+            return Read::TooMany;
+        }
+        read.push(id);
+        Read::First
     }
 }
 
@@ -730,6 +907,8 @@ mod tests {
         statement_ranges: Vec<TextRange>,
         sections: Vec<Unit>,
         end: TextSize,
+        /// The database the walk starts from, none by default.
+        catalog_base: Option<Arc<pgls_catalog::CatalogBase>>,
     }
 
     impl WalkedFile {
@@ -760,6 +939,7 @@ mod tests {
                     queries,
                 }],
                 end: TextSize::of(sql),
+                catalog_base: None,
             }
         }
 
@@ -799,6 +979,7 @@ mod tests {
                 statement_ranges,
                 sections: Vec::new(),
                 end: TextSize::of(sql),
+                catalog_base: None,
             }
         }
 
@@ -845,8 +1026,15 @@ mod tests {
             (tainted, elapsed)
         }
 
-        /// Walks the file without a database, and returns how long the walk took by
-        /// [`CpuTime`].
+        /// The file on the database `catalog_base`.
+        fn on(self, catalog_base: Arc<pgls_catalog::CatalogBase>) -> Self {
+            Self {
+                catalog_base: Some(catalog_base),
+                ..self
+            }
+        }
+
+        /// Walks the file, and returns how long the walk took by [`CpuTime`].
         fn walk(&self, visit: impl FnMut(&AnalysableStatement, &AnalysedFileContext)) -> Duration {
             let start = CpuTime::now();
             walk_statements(
@@ -854,7 +1042,7 @@ mod tests {
                     stmts: &self.stmts,
                     unparsable: &self.unparsable,
                     statement_ranges: &self.statement_ranges,
-                    catalog_base: None,
+                    catalog_base: self.catalog_base.clone(),
                     search_path: &[],
                     sections: &self.sections,
                     end: self.end,
@@ -1299,6 +1487,280 @@ select * from missing_c;";
                     "select other_function(1, 2) from t where a = b;\n".repeat(statements)
                 );
                 WalkedFile::with_function_body(&sql, "create table ddl_test (f1 int);")
+            },
+            |file| {
+                let (tainted, elapsed) = file.tainted();
+                assert!(tainted.iter().all(|tainted| !tainted));
+                elapsed
+            },
+        )
+        .calibrated_to(CALIBRATED_TIME_MIN)
+        .assert();
+    }
+
+    /// A database with a function for each of `functions`: its schema, name, language and
+    /// definition.
+    fn database_with(
+        functions: &[(&str, &str, &str, Option<&str>)],
+    ) -> Arc<pgls_catalog::CatalogBase> {
+        database_of(
+            functions
+                .iter()
+                .map(
+                    |&(schema, name, language, definition)| pgls_catalog::Function {
+                        schema: schema.into(),
+                        name: name.into(),
+                        language: language.into(),
+                        definition: definition.map(Into::into),
+                        ..Default::default()
+                    },
+                )
+                .collect(),
+        )
+    }
+
+    /// A database with `functions`, numbered from 1. They are volatile unless they say
+    /// otherwise.
+    fn database_of(mut functions: Vec<pgls_catalog::Function>) -> Arc<pgls_catalog::CatalogBase> {
+        for (function, id) in functions.iter_mut().zip(1..) {
+            function.id = id;
+        }
+        Arc::new(pgls_catalog::CatalogBase::new(Arc::new(
+            pgls_catalog::Snapshot {
+                functions,
+                ..Default::default()
+            },
+        )))
+    }
+
+    /// Whether the catalog is tainted before each statement of `sql` that runs, on `database`.
+    fn tainted_on(database: &Arc<pgls_catalog::CatalogBase>, sql: &str) -> Vec<bool> {
+        let mut tainted = Vec::new();
+        walk_file_on(Some(Arc::clone(database)), sql, |stmt, file_context| {
+            if stmt.function.is_none() {
+                tainted.push(file_context.catalog().is_tainted());
+            }
+        });
+        tainted
+    }
+
+    fn plpgsql_function(name: &str, body: &str) -> String {
+        format!(
+            "create function public.{name}() returns void language plpgsql as $$begin {body} end$$"
+        )
+    }
+
+    fn sql_function(name: &str, body: &str) -> String {
+        format!("create function public.{name}() returns void language sql as $$ {body} $$")
+    }
+
+    #[test]
+    fn calls_to_database_functions_that_change_the_catalog_taint_it() {
+        let create_tables = plpgsql_function("create_tables", "create table t (a int);");
+        let create_tables_sql = sql_function("create_tables_sql", "create table t (a int);");
+        let calls_create_tables = sql_function("calls_create_tables", "select create_tables();");
+        let dynamic = plpgsql_function("dynamic", "execute 'drop table t';");
+        let log_row = plpgsql_function("log_row", "insert into t values (1);");
+        let log_row_sql = sql_function("log_row_sql", "insert into t values (1);");
+        let database = database_with(&[
+            ("public", "create_tables", "plpgsql", Some(&create_tables)),
+            (
+                "public",
+                "create_tables_sql",
+                "sql",
+                Some(&create_tables_sql),
+            ),
+            (
+                "public",
+                "calls_create_tables",
+                "sql",
+                Some(&calls_create_tables),
+            ),
+            ("public", "dynamic", "plpgsql", Some(&dynamic)),
+            ("public", "log_row", "plpgsql", Some(&log_row)),
+            ("public", "log_row_sql", "sql", Some(&log_row_sql)),
+            (
+                "public",
+                "py",
+                "plpython3u",
+                Some("create function public.py() returns void language plpython3u as 'pass'"),
+            ),
+            (
+                "extensions",
+                "uuid_generate_v4",
+                "c",
+                Some(
+                    "create function extensions.uuid_generate_v4() returns uuid language c as '$libdir/uuid-ossp', 'uuid_generate_v4'",
+                ),
+            ),
+            ("pg_catalog", "now", "internal", None),
+            (
+                "pg_catalog",
+                "pg_sleep",
+                "c",
+                Some(
+                    "create function pg_catalog.pg_sleep(float8) returns void language c as 'pg_sleep'",
+                ),
+            ),
+        ]);
+        let tainted = |call: &str| tainted_on(&database, &format!("select 1; {call}; select 2;"));
+        for call in [
+            "select create_tables()",
+            "select public.create_tables()",
+            "select create_tables_sql()",
+            "select calls_create_tables()",
+            "select dynamic()",
+            "select py()",
+            "select extensions.uuid_generate_v4()",
+            "do $$ begin perform create_tables(); end $$",
+            "do $$ declare x int; begin x := create_tables(); end $$",
+        ] {
+            assert_eq!(tainted(call), [false, false, true], "{call}");
+        }
+        for call in [
+            "select log_row()",
+            "select log_row_sql()",
+            "select now()",
+            "select pg_sleep(1)",
+            // Not on the search path, and not a function of the database.
+            "select uuid_generate_v4()",
+            "select missing()",
+            "select other.create_tables()",
+            "do $$ begin perform log_row(); end $$",
+        ] {
+            assert_eq!(tainted(call), [false, false, false], "{call}");
+        }
+
+        // A function of the file that calls a database function that changes the catalog.
+        assert_eq!(
+            tainted_on(
+                &database,
+                "create function f() returns void language plpgsql as $$begin perform create_tables(); end$$;
+                select f(); select 1;"
+            ),
+            [false, false, true]
+        );
+    }
+
+    #[test]
+    fn only_calls_that_run_taint_the_catalog() {
+        let database = database_with(&[(
+            "extensions",
+            "uuid_generate_v4",
+            "c",
+            Some(
+                "create function extensions.uuid_generate_v4() returns uuid language c as '$libdir/uuid-ossp', 'uuid_generate_v4'",
+            ),
+        )]);
+        let tainted = |sql: &str| tainted_on(&database, &format!("select 1; {sql}; select 2;"));
+        for stored in [
+            "create table t (id uuid default extensions.uuid_generate_v4())",
+            "create table t (id uuid, check (id <> extensions.uuid_generate_v4()))",
+            "create view v as select extensions.uuid_generate_v4()",
+            "create function f() returns uuid language sql return extensions.uuid_generate_v4()",
+            "alter table t alter column id set default extensions.uuid_generate_v4()",
+            "create policy p on t using (id = extensions.uuid_generate_v4())",
+        ] {
+            assert_eq!(tainted(stored), [false, false, false], "{stored}");
+        }
+        // Postgres rewrites the table with the volatile default, so it may run.
+        for runs in [
+            "select extensions.uuid_generate_v4()",
+            "insert into t values (extensions.uuid_generate_v4())",
+            "alter table t add column id2 uuid default extensions.uuid_generate_v4()",
+        ] {
+            assert_eq!(tainted(runs), [false, false, true], "{runs}");
+        }
+    }
+
+    #[test]
+    fn calls_to_non_volatile_database_functions_dont_taint_the_catalog() {
+        // Postgres rejects the `CREATE TABLE` of a stable function when the function runs.
+        let stable_ddl = plpgsql_function("stable_ddl", "create table t (a int);");
+        let database = database_of(vec![
+            pgls_catalog::Function {
+                schema: "public".into(),
+                name: "stable_ddl".into(),
+                language: "plpgsql".into(),
+                definition: Some(stable_ddl),
+                behavior: pgls_catalog::Behavior::Stable,
+                ..Default::default()
+            },
+            pgls_catalog::Function {
+                schema: "extensions".into(),
+                name: "digest".into(),
+                language: "c".into(),
+                behavior: pgls_catalog::Behavior::Immutable,
+                ..Default::default()
+            },
+        ]);
+        for call in [
+            "select stable_ddl()",
+            "select extensions.digest('a', 'sha256')",
+        ] {
+            assert_eq!(
+                tainted_on(&database, &format!("select 1; {call}; select 2;")),
+                [false, false, false],
+                "{call}"
+            );
+        }
+    }
+
+    #[test]
+    fn calls_between_database_functions_are_read_once() {
+        // `a` and `b` call each other, and each calls `log_row`, which only changes rows.
+        let a = plpgsql_function("a", "perform b(); perform log_row();");
+        let b = plpgsql_function("b", "perform a(); perform log_row();");
+        let log_row = plpgsql_function("log_row", "insert into t values (1);");
+        let database = database_with(&[
+            ("public", "a", "plpgsql", Some(&a)),
+            ("public", "b", "plpgsql", Some(&b)),
+            ("public", "log_row", "plpgsql", Some(&log_row)),
+        ]);
+        assert_eq!(
+            tainted_on(&database, "select a(); select 1;"),
+            [false, false]
+        );
+
+        // A chain of calls longer than the bodies the walk reads may change the catalog.
+        let chain: Vec<String> = (0..super::DATABASE_FUNCTION_BODIES_MAX + 1)
+            .map(|i| plpgsql_function(&format!("f{i}"), &format!("perform f{}();", i + 1)))
+            .collect();
+        let names: Vec<String> = (0..chain.len()).map(|i| format!("f{i}")).collect();
+        let functions: Vec<_> = names
+            .iter()
+            .zip(&chain)
+            .map(|(name, definition)| {
+                (
+                    "public",
+                    name.as_str(),
+                    "plpgsql",
+                    Some(definition.as_str()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            tainted_on(&database_with(&functions), "select f0(); select 1;"),
+            [false, true]
+        );
+    }
+
+    #[test]
+    fn calls_to_database_functions_are_decided_in_linear_time() {
+        let log_row = plpgsql_function(
+            "log_row",
+            "insert into t values (1); update t set a = a + 1 where a > 0;",
+        );
+        let database = database_with(&[
+            ("public", "log_row", "plpgsql", Some(&log_row)),
+            ("pg_catalog", "now", "internal", None),
+        ]);
+        // Each call reads the body of `log_row` again.
+        LinearTime::new(
+            "walking calls to database functions",
+            |statements| {
+                let sql = "select public.log_row(), now() from t where a = b;\n".repeat(statements);
+                WalkedFile::with_queries(&sql, Vec::new()).on(Arc::clone(&database))
             },
             |file| {
                 let (tainted, elapsed) = file.tainted();
