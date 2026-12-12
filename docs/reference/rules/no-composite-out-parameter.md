@@ -14,8 +14,9 @@ expression: PL/pgSQL evaluates the call as a query, which is many times slower i
 Return the composite value as the only `OUT` parameter, or its fields as parameters of
 their own.
 
-The rule needs the catalog to tell a composite type: a table's row type or a type created
-with `CREATE TYPE ... AS (...)`. Domains over composite types aren't reported.
+The rule needs the catalog to tell a composite type: a table's row type, a type created
+with `CREATE TYPE ... AS (...)`, or a domain over one, which PL/pgSQL compiles as a record
+too ([`build_datatype`](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1974)).
 
 ## Examples
 
