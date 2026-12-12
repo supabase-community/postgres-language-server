@@ -1653,7 +1653,8 @@ impl PlpgsqlBody {
     ///   or `GET DIAGNOSTICS` or as the variable of a loop (see [`PLpgSqlStmt::targets`]), and no
     ///   `CALL` names it, which may pass it to an `OUT` parameter.
     ///
-    /// Anything else, like a parameter, whose value the caller passes, isn't traced.
+    /// Anything else, like a parameter, whose value the caller passes, isn't traced, nor a value
+    /// that several statements run: each finding in it would repeat where it is written.
     ///
     /// Cost: a scan and a parse of each query of dynamic SQL. If one names a variable,
     /// [`PlpgsqlFlow::of`], one pass over the datums, declarations and statements, a scan of the
@@ -1757,6 +1758,7 @@ impl PlpgsqlBody {
         called.dedup();
 
         let flow = PlpgsqlFlow::of(function);
+        let mut traced: Vec<(usize, usize, &PLpgSqlExpr)> = Vec::new();
         // Whether a block around the statement at `index`, or the function's block, declares the
         // datum `dno`.
         let declares = |dno: usize, index: usize| {
@@ -1815,8 +1817,16 @@ impl PlpgsqlBody {
                 }
                 _ => continue,
             };
-            if value.string_constant().is_some()
-                && let Some(location) = statements.get_mut(index)
+            if value.string_constant().is_some() {
+                traced.push((std::ptr::from_ref(value) as usize, index, value));
+            }
+        }
+        // A value that several statements run would repeat each finding in it where it is
+        // written, so none of them is traced.
+        traced.sort_unstable_by_key(|(address, index, _)| (*address, *index));
+        for group in traced.chunk_by(|(a, _, _), (b, _, _)| a == b) {
+            if let [(_, index, value)] = group
+                && let Some(location) = statements.get_mut(*index)
             {
                 location.dynamic_value = Some(value);
             }
@@ -2720,11 +2730,17 @@ end $f$"
             ("s varchar := 'select 1';", "execute s;"),
             ("s char(10) := 'select 1';", "execute s;"),
             ("s name := 'select 1';", "execute s;"),
+            // A value that two statements run.
+            ("s text := 'select 1';", "execute s;\nexecute s;"),
             // Not only the variable, or out of the block that declares it.
             ("s text := 'select 1';", "execute s || '';"),
             ("", "declare s text := 'select 1'; begin null; end;\nexecute s;"),
         ] {
-            assert_eq!(values(declare, body), [None], "{declare} {body}");
+            let values = values(declare, body);
+            assert!(
+                !values.is_empty() && values.iter().all(Option::is_none),
+                "{declare} {body}: {values:?}"
+            );
         }
         // A default that the block assigns each time control enters it.
         assert_eq!(
