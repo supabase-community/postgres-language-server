@@ -1925,12 +1925,18 @@ impl Workspace for WorkspaceServer {
             ) && top.stmt.function.is_none()
                 && top.stmt.range.intersect(range).is_some()
             {
+                let sql = top.stmt.sql.as_deref().unwrap_or_default();
                 tokens.extend(
                     function
                         .plpgsql
                         .iter()
                         .flat_map(|scope| {
                             pgls_semantic_tokens::semantic_tokens_of_declarations(&scope.names)
+                                .into_iter()
+                                .chain(pgls_semantic_tokens::semantic_tokens_of_targets(
+                                    &scope.names,
+                                    sql,
+                                ))
                         })
                         .map(|token| SemanticToken {
                             range: top.stmt.document_range(token.range),
@@ -1938,35 +1944,6 @@ impl Workspace for WorkspaceServer {
                             default_library: token.default_library,
                         }),
                 );
-                let named = doc
-                    .statements_at(top.stmt.range.start())
-                    .next()
-                    .and_then(|stmt| doc.plpgsql_variables(&stmt))
-                    .map(|variables| variables.named)
-                    .unwrap_or_default();
-                let text = doc.text();
-                for (name, dno) in named {
-                    // The scan of the statement sees the body as one string constant, so each
-                    // name is scanned on its own.
-                    let reference =
-                        function.plpgsql_datum_reference(dno, TextRange::up_to(name.len()));
-                    let name_text = text.get(std::ops::Range::<usize>::from(name));
-                    let Some((reference, name_text)) = reference.zip(name_text) else {
-                        continue;
-                    };
-                    tokens.extend(
-                        pgls_semantic_tokens::semantic_tokens_of_references(
-                            &[reference],
-                            name_text,
-                        )
-                        .into_iter()
-                        .map(|token| SemanticToken {
-                            range: token.range + name.start(),
-                            kind: token.kind.into(),
-                            default_library: token.default_library,
-                        }),
-                    );
-                }
             }
             for resolved in statements.iter() {
                 let stmt = &resolved.stmt;
