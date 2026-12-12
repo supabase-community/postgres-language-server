@@ -54,6 +54,7 @@ join_hash.sql:50 noImplicitAssignmentCast: final := hash_node->>'Hash Batches';
 join_hash.sql:46 noUnsafeDynamicSql: query
 matview.sql:240 noConstantExecute: 'DROP INDEX IF EXISTS mvtest_mvschema.mvtest_drop_idx'
 memoize.sql:15 noUnsafeDynamicSql: query
+merge.sql:711 noImplicitAssignmentCast: GET DIAGNOSTICS result := ROW_COUNT;
 misc_functions.sql:28 noUnsafeDynamicSql: query
 numerology.sql:83 noUnusedVariables: i
 numerology.sql:85 noShadowedVariables: i
@@ -127,6 +128,8 @@ plpgsql.sql:1977 preferLowerVolatility: language
 plpgsql.sql:1986 noUnreadVariables: nonsense
 plpgsql.sql:1997 preferLowerVolatility: language
 plpgsql.sql:2043 noUnreadVariables: c1
+plpgsql.sql:2061 noImplicitAssignmentCast: fetch c1 into n;
+plpgsql.sql:2077 noImplicitAssignmentCast: fetch c1 into n;
 plpgsql.sql:2069 noShadowedParameters: p1
 plpgsql.sql:2177 requireReturn: begin
   tests the error `control reached end of function without RETURN`
