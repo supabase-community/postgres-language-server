@@ -272,10 +272,7 @@ impl<'a> Resolver<'a> {
 
     /// The index of the parameter of the SQL function with this name.
     pub(crate) fn function_param_index(&self, name: &str) -> Option<usize> {
-        self.function?
-            .params
-            .iter()
-            .position(|param| param.name.as_deref() == Some(name))
+        self.function?.param_index(name)
     }
 
     /// The names in scope in the expression of a PL/pgSQL function being resolved.

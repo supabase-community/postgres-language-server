@@ -175,6 +175,8 @@ pub struct TreesitterContext<'a> {
 
     pub wrapping_node_kind: Option<WrappingNode>,
 
+    /// Whether the cursor is on the name of a call, as in `upp|er(name)`. In its arguments, as
+    /// in `upper(na|me)`, it isn't.
     pub is_invocation: bool,
     pub wrapping_statement_range: Option<tree_sitter::Range>,
 
@@ -487,7 +489,14 @@ impl<'a> TreesitterContext<'a> {
                     self.wrapping_node_kind = Some(WrappingNode::List);
                 }
 
-                "invocation" => self.is_invocation = true,
+                // Only the name: the arguments are values, unless they are a call of their own.
+                "invocation" => {
+                    let mut children = current_node.walk();
+                    self.is_invocation = current_node
+                        .children(&mut children)
+                        .find(|child| child.kind() == "(")
+                        .is_none_or(|paren| self.position <= paren.start_byte());
+                }
 
                 _ => {
                     if let Some(clause_type) =
@@ -1039,6 +1048,21 @@ mod tests {
             (
                 format!(
                     "Select upp{}ercase(name) as title from users;",
+                    QueryWithCursorPosition::cursor_marker()
+                ),
+                true,
+            ),
+            // The arguments are values, unless they are a call of their own.
+            (
+                format!(
+                    "Select uppercase(na{}me) as title from users;",
+                    QueryWithCursorPosition::cursor_marker()
+                ),
+                false,
+            ),
+            (
+                format!(
+                    "Select uppercase(low{}er(name)) as title from users;",
                     QueryWithCursorPosition::cursor_marker()
                 ),
                 true,

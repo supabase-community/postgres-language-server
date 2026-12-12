@@ -855,7 +855,8 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                 let locations = self
                     .locations()
                     .map_or(&[][..], |locations| locations.variables.as_slice());
-                PlpgsqlNames::of(&self.stmt.root, self.body, locations)
+                // The rules don't read the targets of statements.
+                PlpgsqlNames::of(&self.stmt.root, self.body, locations, &[])
             })
             .as_ref()
     }
@@ -1001,8 +1002,9 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     /// The statements that assign the rows of a query to a list of variables: `INTO` of a SQL
     /// statement and the targets of a `FOR` loop over a query, also of constant dynamic SQL, see
     /// [`Self::dynamic_query`]; for `EXECUTE ... INTO`, of its last statement, whose rows `INTO`
-    /// takes, see [`Self::typed_dynamic_queries`]. A single record target takes the whole row,
-    /// and isn't one.
+    /// takes, see [`Self::typed_dynamic_queries`]; and `FETCH ... INTO` of a bound cursor, see
+    /// [`PLpgSqlFunction::fetch_query`]. A single record target takes the whole row, and isn't
+    /// one.
     ///
     /// Cost: [`Self::resolved`] or [`Self::dynamic_output`] of the query of each such statement.
     pub fn row_targets(&self, file_context: &AnalysedFileContext) -> Vec<PlpgsqlRowTarget<'_>> {
@@ -1016,6 +1018,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                         (execsql.target_dno, execsql.sqlstmt.as_ref())
                     }
                     Stmt::StmtFors(fors) => (fors.var_dno, fors.query.as_ref()),
+                    Stmt::StmtFetch(fetch) => (fetch.target_dno, Some(function.fetch_query(stmt)?)),
                     Stmt::StmtDynexecute(execute) if execute.into => (execute.target_dno, None),
                     Stmt::StmtDynfors(fors) => (fors.var_dno, None),
                     _ => return None,
@@ -1061,8 +1064,8 @@ impl<'a> PlpgsqlFunctionContext<'a> {
 
     /// The values that the function assigns to variables whose type is certain, and returns as
     /// a result of a certain scalar type, where the value's type is certain too: assignments
-    /// `x := value`, the defaults of variables, the columns of [`Self::row_targets`], and
-    /// [`Self::returns`]. Not those to an element of an array or a field of a record, nor `NULL`,
+    /// `x := value`, the defaults of variables, the columns of [`Self::row_targets`], the items
+    /// of `GET DIAGNOSTICS`, and [`Self::returns`]. Not those to an element of an array or a field of a record, nor `NULL`,
     /// which PL/pgSQL doesn't convert.
     ///
     /// Cost: [`Self::resolved`] of each such value.
@@ -1149,6 +1152,29 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                 source,
                 constant,
             });
+        }
+        // `GET DIAGNOSTICS` assigns the value of each item like `INTO` ([`exec_stmt_getdiag`]).
+        //
+        // [`exec_stmt_getdiag`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2410
+        for (index, stmt) in function.statements().enumerate() {
+            let Some(Stmt::StmtGetdiag(getdiag)) = &stmt.node else {
+                continue;
+            };
+            for item in &getdiag.diag_items {
+                let source = item
+                    .value_type_name()
+                    .and_then(|name| catalog.builtin_type(name));
+                let (Some((dno, target_type)), Some(source)) = (typed(item.target), source) else {
+                    continue;
+                };
+                assignments.push(PlpgsqlAssignment {
+                    range: self.statement_range(index),
+                    target: PlpgsqlTarget::Variable(dno),
+                    target_type,
+                    source: Type::Named(source),
+                    constant: false,
+                });
+            }
         }
         for row in self.row_targets(file_context) {
             let Some(columns) = row.output.columns() else {

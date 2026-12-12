@@ -45,9 +45,9 @@ impl Node {
                     stack.extend(expr.rexpr.as_deref());
                     stack.extend(expr.lexpr.as_deref());
                 }
-                Some(NodeEnum::FuncCall(call)) if !call.func_variadic => {
+                Some(NodeEnum::FuncCall(call)) => {
                     let (Some(format), Some(arguments)) =
-                        (call.format_string(), call.args.get(1..))
+                        (call.format_string(), call.format_arguments())
                     else {
                         operands.push(node);
                         continue;
@@ -111,6 +111,10 @@ mod tests {
         assert_eq!(
             operands("'x' || format('%s %I %s', b, c, d || $1) || format(e, f)"),
             ["'x'", "b,", "d", "$1)", "format(e,"]
+        );
+        assert_eq!(
+            operands("format('%s', variadic array['a']) || format('%s', variadic array[b])"),
+            ["'a'])", "format('%s',"]
         );
         assert_eq!(operands("a + b"), ["+"]);
         assert_eq!(operands("a operator(app.||) b"), ["operator(app.||)"]);

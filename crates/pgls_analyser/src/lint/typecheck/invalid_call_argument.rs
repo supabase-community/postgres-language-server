@@ -14,9 +14,9 @@ declare_lint_rule! {
     /// PL/pgSQL stores the values of the `OUT` and `INOUT` parameters of a procedure in the
     /// variables passed for them. An argument that isn't a variable, like a constant or an
     /// expression, fails with `42601 syntax_error` when the `CALL` runs
-    /// ([`make_callstmt_target`]). So does a variable of another type than the parameter, which
-    /// Postgres converts to the parameter's type, so that it is an expression too
-    /// ([`transformCallStmt`]).
+    /// ([`make_callstmt_target`]). So does a variable or a parameter of the function of another
+    /// type than the parameter, which Postgres converts to the parameter's type, so that it is an
+    /// expression too ([`transformCallStmt`]).
     ///
     /// [`make_callstmt_target`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2289
     /// [`transformCallStmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L3253
@@ -148,51 +148,32 @@ impl LinterRule for InvalidCallArgument {
                     }
                     node => node.as_ref(),
                 };
-                match value {
-                    // A variable, or a parameter of the function, which PL/pgSQL passes as the
-                    // variable it is.
+                // A variable, or a parameter of the function by name or as `$n`, which PL/pgSQL
+                // passes as the variable it is.
+                let (dno, written) = match value {
                     Some(NodeEnum::ColumnRef(column)) => {
                         let [field] = column.fields.as_slice() else {
                             continue;
                         };
-                        let Some(variable) = field
-                            .string_value()
-                            .and_then(|name| scope.plpgsql.as_ref()?.variable_named(name))
-                        else {
+                        let Some(name) = field.string_value() else {
                             continue;
                         };
-                        let (Some(Some(Type::Named(found))), Some(expected)) =
-                            (types.get(variable.dno), &parameter.ty)
-                        else {
+                        let Some(dno) = scope.plpgsql_datum_named(name) else {
                             continue;
                         };
-                        // A polymorphic parameter takes the type of its argument.
-                        let pseudo = catalog.type_by_id(expected).found().is_none_or(|info| {
-                            info.kind.is_none_or(|kind| kind == TypeKind::Pseudo)
-                        });
-                        if found == expected || pseudo {
-                            continue;
-                        }
-                        let (Some(found), Some(expected)) = (
-                            format_type(catalog, &Type::Named(found.clone())),
-                            format_type(catalog, &Type::Named(expected.clone())),
-                        ) else {
-                            continue;
-                        };
-                        let variable = &variable.name;
-                        diagnostics.push(
-                            LinterDiagnostic::new(
-                                rule_category!(),
-                                plpgsql.statement_range(index),
-                                markup! {
-                                    "The variable "<Emphasis>{variable}</Emphasis>" of type "{found}" is passed to the output parameter "<Emphasis>{name}</Emphasis>" of type "{expected}"."
-                                },
-                            )
-                            .detail(None, "Postgres converts the argument to the parameter's type, and PL/pgSQL can't store the parameter's value in a converted argument. It fails when the CALL runs.")
-                            .note("Pass a variable of the parameter's type."),
-                        );
+                        (dno, name.to_owned())
                     }
-                    Some(NodeEnum::ParamRef(_)) | None => {}
+                    // The parameters are the first datums.
+                    Some(NodeEnum::ParamRef(param)) => {
+                        let Some(dno) = usize::try_from(param.number - 1)
+                            .ok()
+                            .filter(|&dno| dno < scope.params.len())
+                        else {
+                            continue;
+                        };
+                        (dno, format!("${}", param.number))
+                    }
+                    None => continue,
                     Some(_) => {
                         let position = position + 1;
                         diagnostics.push(
@@ -206,8 +187,44 @@ impl LinterRule for InvalidCallArgument {
                             .detail(None, "PL/pgSQL stores the values of output parameters in the variables passed for them. It fails when the CALL runs.")
                             .note("Pass a variable."),
                         );
+                        continue;
                     }
+                };
+                let (Some(Some(Type::Named(found))), Some(expected)) =
+                    (types.get(dno), &parameter.ty)
+                else {
+                    continue;
+                };
+                // A polymorphic parameter takes the type of its argument.
+                let pseudo = catalog
+                    .type_by_id(expected)
+                    .found()
+                    .is_none_or(|info| info.kind.is_none_or(|kind| kind == TypeKind::Pseudo));
+                if found == expected || pseudo {
+                    continue;
                 }
+                let (Some(found), Some(expected)) = (
+                    format_type(catalog, &Type::Named(found.clone())),
+                    format_type(catalog, &Type::Named(expected.clone())),
+                ) else {
+                    continue;
+                };
+                let kind = if dno < scope.params.len() {
+                    "parameter"
+                } else {
+                    "variable"
+                };
+                diagnostics.push(
+                    LinterDiagnostic::new(
+                        rule_category!(),
+                        plpgsql.statement_range(index),
+                        markup! {
+                            "The "{kind}" "<Emphasis>{written}</Emphasis>" of type "{found}" is passed to the output parameter "<Emphasis>{name}</Emphasis>" of type "{expected}"."
+                        },
+                    )
+                    .detail(None, "Postgres converts the argument to the parameter's type, and PL/pgSQL can't store the parameter's value in a converted argument. It fails when the CALL runs.")
+                    .note("Pass a variable of the parameter's type."),
+                );
             }
         }
         diagnostics

@@ -1,17 +1,19 @@
 use crate::{
     FormatString, NodeEnum, QualifiedName,
-    protobuf::{CoercionForm, FuncCall, a_const},
+    protobuf::{CoercionForm, FuncCall, Node},
 };
 
 impl FuncCall {
     /// The format string of a call of Postgres' `format()`, like `'%s = %L'` in
-    /// `format('%s = %L', k, v)`, if it is a string literal, also one cast to `text`. Calls with
-    /// named arguments or aggregate clauses have none: Postgres rejects them before it runs
+    /// `format('%s = %L', k, v)`, if it is a string literal, also one cast to `text`, with a
+    /// `COLLATE`, or a concatenation of such literals with `||`, like `'%s ' || '%L'`. Calls
+    /// with named arguments or aggregate clauses have none: Postgres rejects them before it runs
     /// `format()`.
     ///
     /// An unqualified `format` is the built-in function, since `pg_catalog` comes first on the
     /// search path, unless the catalog has a `format` function in another schema that the
-    /// arguments match better. Callers check that.
+    /// arguments match better. The same holds for an unqualified `||`, which concatenates the
+    /// two strings as `text`. Callers check that.
     pub fn format_string(&self) -> Option<FormatString<'_>> {
         if QualifiedName::of(&self.funcname)?.builtin()? != "format"
             || self.funcformat() != CoercionForm::CoerceExplicitCall
@@ -28,24 +30,28 @@ impl FuncCall {
         {
             return None;
         }
+        FormatString::of(self.args.first()?)
+    }
 
-        let mut format = self.args.first()?.node.as_ref()?;
-        if let NodeEnum::TypeCast(cast) = format {
-            let type_name = cast.type_name.as_ref()?;
-            if QualifiedName::of_type_name(type_name)?.builtin()? != "text"
-                || !type_name.array_bounds.is_empty()
-            {
-                return None;
-            }
-            format = cast.arg.as_deref()?.node.as_ref()?;
+    /// The arguments after the format string of a call of `format()`, see
+    /// [`Self::format_string`]. With `VARIADIC`, the elements of an `ARRAY[...]` of constants,
+    /// which `format()` reads one by one; `None` for any other array, whose elements aren't
+    /// known, or which may be one of several dimensions, like `ARRAY[tags]`.
+    pub fn format_arguments(&self) -> Option<&[Node]> {
+        if !self.func_variadic {
+            return self.args.get(1..);
         }
-        match format {
-            NodeEnum::AConst(constant) => match constant.val.as_ref()? {
-                a_const::Val::Sval(text) => Some(FormatString::new(&text.sval)),
-                _ => None,
-            },
-            _ => None,
-        }
+        let [_, array] = self.args.as_slice() else {
+            return None;
+        };
+        let NodeEnum::AArrayExpr(array) = array.node.as_ref()? else {
+            return None;
+        };
+        array
+            .elements
+            .iter()
+            .all(|element| matches!(element.node, Some(NodeEnum::AConst(_))))
+            .then_some(array.elements.as_slice())
     }
 }
 
@@ -72,6 +78,48 @@ mod tests {
                  format('%s', variadic array[1])"
             ),
             ["%s", "%s\n", "%I", "%s"]
+        );
+    }
+
+    #[test]
+    fn concatenated_and_collated_format_strings() {
+        assert_eq!(
+            format_strings(
+                "select format('%s' || ' %I', 1, 2), format(('a' || 'b'::text) || 'c' collate \"C\"), \
+                 format('%s ' operator(pg_catalog.||) '%L', 1, 2), format('%s' collate \"C\", 1)"
+            ),
+            ["%s %I", "abc", "%s %L", "%s"]
+        );
+        assert!(
+            format_strings(
+                "select format('%s' || x, 1), format('%s' || 1, 1), format('%s' operator(app.||) 'a'), \
+                 format('%s' || 'a'::varchar), format(|| '%s')"
+            )
+            .is_empty()
+        );
+    }
+
+    fn argument_counts(sql: &str) -> Vec<Option<usize>> {
+        let root = crate::parse(sql).unwrap().into_root().unwrap();
+        root.iter()
+            .filter_map(|node| match node {
+                NodeRef::FuncCall(call) if call.format_string().is_some() => {
+                    Some(call.format_arguments().map(<[_]>::len))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn format_arguments() {
+        assert_eq!(
+            argument_counts(
+                "select format('%s', 1, 2), format('%s'), format('%s', variadic array['a', null, 1]), \
+                 format('%s', variadic array[x]), format('%s', variadic array[['a']]), \
+                 format('%s', variadic '{a}'::text[]), format('%s', variadic x)"
+            ),
+            [Some(2), Some(0), Some(3), None, None, None, None]
         );
     }
 

@@ -9,7 +9,7 @@ declare
   [c1:variable] cursor ([p:variable] int) for select [p:variable];
 begin
   for [i:variable] in 1..[customer:parameter] loop
-    total := [total:variable] + [i:variable];
+    [total:variable] := [total:variable] + [i:variable];
   end loop;
   <<totals_block>>
   declare
@@ -21,6 +21,6 @@ begin
     perform [item:variable];
   end loop;
   if [found:variable] then
-    return total;
+    return [total:variable];
   end if;
 end $$

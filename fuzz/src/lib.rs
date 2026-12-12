@@ -123,9 +123,40 @@ impl TokenMutator {
     /// Statement keywords and the tokens around statements, inserted as often as all the other
     /// keywords together.
     const FAVOURED: &[&str] = &[
-        "select", "insert", "update", "delete", "create", "alter", "with", "begin", "end", "case",
-        "atomic", ";", "(", ")", ",", ".", "into", "as", "from", "table", "values", "set",
-        "union", "all", "returning", "over", "when", "then", "copy", "do", "$$", "'x'", "x", "1",
+        "select",
+        "insert",
+        "update",
+        "delete",
+        "create",
+        "alter",
+        "with",
+        "begin",
+        "end",
+        "case",
+        "atomic",
+        ";",
+        "(",
+        ")",
+        ",",
+        ".",
+        "into",
+        "as",
+        "from",
+        "table",
+        "values",
+        "set",
+        "union",
+        "all",
+        "returning",
+        "over",
+        "when",
+        "then",
+        "copy",
+        "do",
+        "$$",
+        "'x'",
+        "x",
+        "1",
     ];
 
     pub fn new(seed: u32) -> Self {
@@ -356,9 +387,8 @@ mod tests {
                 let mutate = || {
                     let mut data = input.as_bytes().to_vec();
                     data.resize(4096, 0);
-                    let len = TokenMutator::new(seed).mutate(&mut data, input.len(), 4096, |sql| {
-                        sql.len() % 2 == 0
-                    });
+                    let len = TokenMutator::new(seed)
+                        .mutate(&mut data, input.len(), 4096, |sql| sql.len() % 2 == 0);
                     len.map(|len| data[..len].to_vec())
                 };
                 assert_eq!(mutate(), mutate(), "seed {seed}, {input:?}");

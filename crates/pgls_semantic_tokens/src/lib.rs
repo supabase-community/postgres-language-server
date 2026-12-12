@@ -249,6 +249,70 @@ pub fn semantic_tokens_of_declarations(names: &PlpgsqlNames) -> Vec<SemanticToke
     tokens
 }
 
+/// The semantic tokens of the names that the statements of the PL/pgSQL function `names` name
+/// without an expression for them, in the statement `sql` that creates it, see
+/// [`PlpgsqlNames::targets`]: `x` of `x := ...`, and `blk` and `x` of `INTO blk.x`. The scan of
+/// the statement sees the body as one string constant, so the parts of a name are read from its
+/// text. Ordered by their start.
+///
+/// Cost: O(length of the names).
+pub fn semantic_tokens_of_targets(names: &PlpgsqlNames, sql: &str) -> Vec<SemanticToken> {
+    let mut tokens = Vec::new();
+    for reference in names.targets() {
+        let Some(span) = reference.span() else {
+            continue;
+        };
+        let Some(text) = sql.get(std::ops::Range::<usize>::from(span)) else {
+            continue;
+        };
+        // The parts of the name, split at the dots outside of quoted identifiers.
+        let mut parts = Vec::new();
+        let (mut start, mut quoted) = (0, false);
+        for (offset, byte) in text.bytes().enumerate() {
+            match byte {
+                b'"' => quoted = !quoted,
+                b'.' if !quoted => {
+                    parts.push(start..offset);
+                    start = offset + 1;
+                }
+                _ => {}
+            }
+        }
+        parts.push(start..text.len());
+        // Without the whitespace around a part.
+        let range = |part: &std::ops::Range<usize>| {
+            let part_text = text.get(part.clone())?;
+            let trimmed = part_text.trim_start();
+            let start = part.start + part_text.len() - trimmed.len();
+            Some(TextRange::at(
+                span.start() + TextSize::try_from(start).ok()?,
+                TextSize::of(trimmed.trim_end()),
+            ))
+        };
+        // `label.variable` and `function_name.parameter`, as in an expression.
+        let (qualifier, kind) = match reference {
+            Reference::Parameter { .. } => {
+                (SemanticTokenKind::Function, SemanticTokenKind::Parameter)
+            }
+            _ => (SemanticTokenKind::Namespace, SemanticTokenKind::Variable),
+        };
+        let mut push = |part: Option<&std::ops::Range<usize>>, kind| {
+            if let Some(range) = part.and_then(range) {
+                tokens.push(SemanticToken {
+                    range,
+                    kind,
+                    default_library: false,
+                });
+            }
+        };
+        if parts.len() == 2 {
+            push(parts.first(), qualifier);
+        }
+        push(parts.last(), kind);
+    }
+    tokens
+}
+
 /// Splits a token that spans several lines, like a string constant continued on the next line
 /// (`'a'` newline `'b'`), into one token per line, since clients only support tokens on a single
 /// line by default. A lone `\r` ends a line too, as in the LSP. Each part leaves out the

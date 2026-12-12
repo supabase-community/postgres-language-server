@@ -644,7 +644,13 @@ impl Summary {
                 Ok(Some(offset)) => self.oracles.split.push(at(offset)),
                 // Only a text other than the one split has COPY data off it.
                 Err(Uncompared::CopyDataOffText) => self.oracles.split.push(at(0.into())),
-                Ok(None) | Err(Uncompared::Rejected | Uncompared::CopyData) => {}
+                Ok(None)
+                | Err(
+                    Uncompared::Rejected
+                    | Uncompared::CopyData
+                    | Uncompared::NoCompleteReading
+                    | Uncompared::TooManyReadings,
+                ) => {}
             }
             let lex = catch_unwind(|| pgls_lexer::lex(&sql).scanner_difference());
             if let Ok(Some(offset)) = lex.unwrap_or(Ok(Some(TextSize::from(0)))) {

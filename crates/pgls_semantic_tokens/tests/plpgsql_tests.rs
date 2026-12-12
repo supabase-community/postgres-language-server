@@ -6,7 +6,8 @@
 )]
 
 //! The semantic tokens of PL/pgSQL functions, without a database: those of the statements and
-//! expressions of the body, and of the names it declares, like the workspace puts them together.
+//! expressions of the body, of the names it declares, and of the names its statements name without
+//! an expression for them, like the workspace puts them together.
 
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ use pgls_catalog::{Catalog, Snapshot};
 use pgls_resolve::FunctionContext;
 use pgls_semantic_tokens::{
     SemanticToken, SemanticTokenKind, SemanticTokensParams, semantic_tokens,
-    semantic_tokens_of_declarations,
+    semantic_tokens_of_declarations, semantic_tokens_of_targets,
 };
 
 /// A `CREATE FUNCTION` of a PL/pgSQL function.
@@ -32,7 +33,11 @@ impl Function<'_> {
         let mut tokens: Vec<SemanticToken> = embedded
             .iter()
             .find_map(|(_, function)| function.as_ref()?.plpgsql.as_ref())
-            .map(|scope| semantic_tokens_of_declarations(&scope.names))
+            .map(|scope| {
+                let mut tokens = semantic_tokens_of_declarations(&scope.names);
+                tokens.extend(semantic_tokens_of_targets(&scope.names, self.sql));
+                tokens
+            })
             .unwrap_or_default();
         for (stmt, function) in &embedded {
             let Some(root) = pgls_query::parse(&stmt.sql)
@@ -106,6 +111,36 @@ begin
     return total;
   end if;
 end $$",
+    };
+    insta::assert_snapshot!(function.highlighted());
+}
+
+#[test]
+fn targets_of_statements() {
+    let function = Function {
+        sql: r#"create function targets(n int) returns int language plpgsql as $$
+<<"Blk">>
+declare
+  total int := 0;
+  r record;
+  t alias for total;
+  c cursor for select 1;
+  counted int;
+begin
+  total := n;
+  "Blk".total = total + 1;
+  t := 2;
+  targets.n := n + 1;
+  select 1 into total;
+  execute 'select 1' into strict total;
+  for r in select 1 as f loop
+    r.f := 1;
+  end loop;
+  open c;
+  fetch c into total;
+  get diagnostics counted = row_count;
+  return total;
+end $$"#,
     };
     insta::assert_snapshot!(function.highlighted());
 }

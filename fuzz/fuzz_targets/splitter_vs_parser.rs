@@ -14,9 +14,9 @@
 //! (`Uncompared`), as are the inputs that aren't SQL and those that parse.
 //!
 //! Half of the mutations edit the input at token boundaries (`TokenMutator`), keeping an edit
-//! whose text has a reading as complete statements (`SplitResult::has_reading`), which arms one
-//! of the oracles; the crossover joins statements of two inputs. libFuzzer's byte edits mostly
-//! make text the parser rejects that neither oracle checks.
+//! whose text Postgres accepts under some reading as complete statements
+//! (`SplitResult::has_complete_reading`), which one of the oracles checks; the crossover joins
+//! statements of two inputs. libFuzzer's byte edits mostly make text that neither checks.
 
 #![no_main]
 
@@ -33,9 +33,21 @@ static PARSES: Skip = Skip::new("not skipped: the text parses, compared by parse
 static BARE_LABEL_CUT: Skip = Skip::new("a cut without `;` before a keyword (by design)");
 static REJECTED: Skip = Skip::new("the parser rejects the text (only the grammar's cuts checked)");
 static COPY_DATA: Skip = Skip::new("COPY data in a text the parser rejects");
+static NO_COMPLETE_READING: Skip =
+    Skip::new("the grammar reads no complete statements in a text the parser rejects");
+static TOO_MANY_READINGS: Skip =
+    Skip::new("too many readings at once of a text the parser rejects");
 static SKIPS: Skips = Skips::new(
     "splitter_vs_parser",
-    &[&INVALID, &PARSES, &BARE_LABEL_CUT, &REJECTED, &COPY_DATA],
+    &[
+        &INVALID,
+        &PARSES,
+        &BARE_LABEL_CUT,
+        &REJECTED,
+        &COPY_DATA,
+        &NO_COMPLETE_READING,
+        &TOO_MANY_READINGS,
+    ],
 );
 
 fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
@@ -82,6 +94,8 @@ fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
                 split.texts()
             ),
             Err(Uncompared::CopyData) => COPY_DATA.count(),
+            Err(Uncompared::NoCompleteReading) => NO_COMPLETE_READING.count(),
+            Err(Uncompared::TooManyReadings) => TOO_MANY_READINGS.count(),
             Err(uncompared @ (Uncompared::Rejected | Uncompared::CopyDataOffText)) => {
                 unreachable!("missed_cut doesn't compare for {uncompared:?}")
             }
@@ -91,12 +105,15 @@ fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
              statements: {:?}\ninput: {sql:?}",
             split.texts()
         ),
+        Err(uncompared @ (Uncompared::NoCompleteReading | Uncompared::TooManyReadings)) => {
+            unreachable!("parser_difference doesn't compare for {uncompared:?}")
+        }
     }
 });
 
 fuzz_mutator!(|data: &mut [u8], size: usize, max_size: usize, seed: u32| {
     TokenMutator::new(seed)
-        .mutate(data, size, max_size, SplitResult::has_reading)
+        .mutate(data, size, max_size, SplitResult::has_complete_reading)
         .unwrap_or_else(|| fuzzer_mutate(data, size, max_size))
 });
 

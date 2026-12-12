@@ -197,6 +197,46 @@ mod tests {
         );
     }
 
+    /// A call's arguments are values, in calls nested in calls and after the `=>` of a named
+    /// argument.
+    #[pgls_test_utils::db_test]
+    async fn completes_parameters_in_call_arguments(pool: PgPool) {
+        let body = Body::new(&pool).await;
+        let cursor = QueryWithCursorPosition::cursor_marker();
+
+        for sql in [
+            format!("select length(u{cursor}) from users"),
+            format!("select upper(lower(u{cursor})) from users"),
+            format!("select * from users where id = abs(u{cursor})"),
+            format!("select make_interval(days => u{cursor})"),
+        ] {
+            assert_eq!(
+                body.parameters_at(&sql).await,
+                ["user_id: int4 => user_id"],
+                "{sql}"
+            );
+        }
+
+        assert_eq!(
+            body.plpgsql(1)
+                .parameters_at(&format!("select length(user_n{cursor})"))
+                .await,
+            ["user_name: text => user_name"]
+        );
+
+        // The name of the function and of a named argument aren't values.
+        for sql in [
+            format!("select u{cursor}(name) from users"),
+            format!("select make_interval(u{cursor} => 1)"),
+        ] {
+            assert_eq!(
+                body.parameters_at(&sql).await,
+                Vec::<String>::new(),
+                "{sql}"
+            );
+        }
+    }
+
     #[pgls_test_utils::db_test]
     async fn no_parameters_where_a_name_is_expected(pool: PgPool) {
         let body = Body::new(&pool).await;
