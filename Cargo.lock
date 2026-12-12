@@ -2435,6 +2435,7 @@ dependencies = [
  "pgls_query",
  "pgls_query_ext",
  "pgls_statement_splitter",
+ "pgls_test_utils",
  "pgls_text_size",
  "tracing",
 ]
@@ -2627,6 +2628,7 @@ dependencies = [
  "pgls_query_ext",
  "pgls_resolve",
  "pgls_statement_splitter",
+ "pgls_test_utils",
  "pgls_text_size",
  "tracing",
 ]
