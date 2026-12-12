@@ -131,8 +131,9 @@ impl<'a> StatementTokens<'a> {
     }
 
     /// The ranges of the comma-separated elements of the tokens from `start` up to `end`,
-    /// exclusive, e.g. the names of a column list. Commas inside parentheses don't separate
-    /// elements. `None` if an element is empty, which the parser rejects.
+    /// exclusive, e.g. the names of a column list. Commas inside parentheses or brackets, like
+    /// those of `ARRAY[1, 2]`, don't separate elements. `None` if an element is empty, which the
+    /// parser rejects.
     pub fn list_elements(&self, start: usize, end: usize) -> Option<Vec<TextRange>> {
         let mut elements = Vec::new();
         let mut element: Option<TextRange> = None;
@@ -142,8 +143,8 @@ impl<'a> StatementTokens<'a> {
                 Token::Ascii44 if depth == 0 => elements.push(element.take()?),
                 kind => {
                     match kind {
-                        Token::Ascii40 => depth += 1,
-                        Token::Ascii41 => depth = depth.saturating_sub(1),
+                        Token::Ascii40 | Token::Ascii91 => depth += 1,
+                        Token::Ascii41 | Token::Ascii93 => depth = depth.saturating_sub(1),
                         _ => {}
                     }
                     let range = self.range(index);

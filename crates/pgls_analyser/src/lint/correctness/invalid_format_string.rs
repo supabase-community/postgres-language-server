@@ -1,8 +1,9 @@
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext};
 use pgls_analyse::{RuleSource, declare_lint_rule};
-use pgls_catalog::Lookup;
+use pgls_catalog::{Lookup, OperatorKind};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
+use pgls_query::NodeEnum;
 use pgls_query::protobuf::{FuncCall, Token};
 use pgls_query::{FormatErrorKind, FormatString, NodeRef, QualifiedName};
 use pgls_text_size::{TextRange, TextSize};
@@ -15,10 +16,13 @@ declare_lint_rule! {
     /// for numbers that don't fit an integer, and for a specifier that reads an argument the
     /// call doesn't pass. Only `%s`, `%I` and `%L` are specifiers; `%%` is a single `%`.
     ///
-    /// The rule checks calls whose format string is a string literal, in every statement and in
-    /// PL/pgSQL bodies. With `VARIADIC`, the number of arguments is unknown, so only the string
-    /// itself is checked. A function named `format` in another schema of the search path may be
-    /// called instead of Postgres' one, so the rule skips unqualified calls if the catalog has one.
+    /// The rule checks calls whose format string is a string literal, also with a `COLLATE` or
+    /// concatenated from literals with `||`, in every statement and in PL/pgSQL bodies. With
+    /// `VARIADIC`, the arguments are the elements of an `ARRAY[...]` of constants; for any other
+    /// array, the number of arguments is unknown, so only the string itself is checked. A
+    /// function named `format` in another schema of the search path may be called instead of
+    /// Postgres' one, so the rule skips unqualified calls if the catalog has one, and the same
+    /// holds for format strings concatenated with an `||` operator.
     ///
     /// Port of the parser of Postgres' [`text_format`], as plpgsql_check checks it.
     ///
@@ -129,10 +133,11 @@ impl LinterRule for InvalidFormatString {
 /// [`FuncCall::format_string`].
 pub(crate) struct FormatCall<'a> {
     pub(crate) format: FormatString<'a>,
-    /// The number of arguments after the format string, `None` for a `VARIADIC` array.
+    /// The number of arguments after the format string, see [`FuncCall::format_arguments`];
+    /// `None` for a `VARIADIC` array whose elements aren't known.
     pub(crate) arguments: Option<usize>,
-    /// The ranges of the format string and the arguments after it, if the statement text is
-    /// known.
+    /// The ranges of the format string and the arguments after it, the elements of a `VARIADIC`
+    /// array, if the statement text is known.
     ranges: Option<Vec<TextRange>>,
     /// The range of the function name, if the statement text is known.
     name: Option<TextRange>,
@@ -144,7 +149,8 @@ impl<'a> FormatCall<'a> {
     /// The calls in the statement.
     ///
     /// Cost: one walk over the statement, a catalog lookup of `format` and a token scan of
-    /// the statement if it has such a call.
+    /// the statement if it has such a call, and a lookup of `||` if a format string is a
+    /// concatenation.
     pub(crate) fn all<R: LinterRule + 'static>(ctx: &'a LinterRuleContext<'_, R>) -> Vec<Self> {
         let calls: Vec<(&FuncCall, FormatString)> = ctx
             .stmt()
@@ -172,33 +178,73 @@ impl<'a> FormatCall<'a> {
                     Lookup::Found(_)
                 )
             });
+        // The same for an `||` of another schema, which may also take the place of Postgres' one
+        // for text. An operator that the file creates isn't in the snapshot, but makes the
+        // candidates incomplete.
+        let concatenation_shadowed = calls.iter().any(|(_, format)| format.literal().is_none())
+            && {
+                let candidates = ctx.catalog().operator_candidates(
+                    None,
+                    "||",
+                    OperatorKind::Infix,
+                    ctx.session().search_path(),
+                );
+                candidates
+                    .items
+                    .iter()
+                    .any(|operator| operator.schema != "pg_catalog")
+                    || (!candidates.items.is_empty() && !candidates.complete)
+            };
         let tokens = ctx.tokens();
 
         calls
             .into_iter()
-            .filter(|(call, _)| {
-                !shadowed
-                    || QualifiedName::of(&call.funcname).is_some_and(|name| name.schema.is_some())
+            .filter(|(call, format)| {
+                let qualified =
+                    QualifiedName::of(&call.funcname).is_some_and(|name| name.schema.is_some());
+                (!shadowed || qualified) && !(concatenation_shadowed && format.literal().is_none())
             })
             .map(|(call, format)| {
+                let arguments = call.format_arguments();
                 let name = tokens.and_then(|tokens| tokens.at(call.location));
                 let ranges = tokens.zip(name).and_then(|(tokens, name)| {
                     let open = (name..)
                         .map_while(|index| Some((index, tokens.kind(index)?)))
                         .find(|(_, kind)| *kind == Token::Ascii40)?
                         .0;
-                    tokens
+                    let mut ranges = tokens
                         .list_elements(open + 1, tokens.closing_paren(open)?)
-                        .filter(|ranges| ranges.len() == call.args.len())
+                        .filter(|ranges| ranges.len() == call.args.len())?;
+                    if let (true, Some(elements)) = (call.func_variadic, arguments) {
+                        // The elements between the brackets after `ARRAY`, which are constants.
+                        let element_ranges = match call.args.last()?.node.as_ref()? {
+                            NodeEnum::AArrayExpr(array) => tokens.at(array.location),
+                            _ => None,
+                        }
+                        .and_then(|array| {
+                            let open = array + 1;
+                            let close = (open..)
+                                .map_while(|index| Some((index, tokens.kind(index)?)))
+                                .find(|(_, kind)| *kind == Token::Ascii93)?
+                                .0;
+                            tokens.list_elements(open + 1, close)
+                        })
+                        .filter(|element_ranges| element_ranges.len() == elements.len());
+                        ranges.truncate(1);
+                        ranges.extend(element_ranges.into_iter().flatten());
+                    }
+                    Some(ranges)
                 });
-                let literal = tokens.zip(ranges.as_ref()).and_then(|(tokens, ranges)| {
-                    let start =
-                        tokens.at(i32::try_from(u32::from(ranges.first()?.start())).ok()?)?;
-                    (tokens.kind(start)? == Token::Sconst).then(|| tokens.text(start))
-                });
+                let literal = format.literal().and(tokens.zip(ranges.as_ref())).and_then(
+                    |(tokens, ranges)| {
+                        let start =
+                            tokens.at(i32::try_from(u32::from(ranges.first()?.start())).ok()?)?;
+                        (tokens.kind(start)? == Token::Sconst).then(|| tokens.text(start))
+                    },
+                );
                 FormatCall {
                     format,
-                    arguments: (!call.func_variadic).then(|| call.args.len().saturating_sub(1)),
+                    arguments: arguments.map(<[_]>::len),
                     ranges,
                     name: tokens.zip(name).map(|(tokens, name)| tokens.range(name)),
                     literal,
@@ -260,6 +306,14 @@ mod tests {
         );
         assert_eq!(spans("select format('100%')"), ["%"]);
         assert_eq!(spans("select format('%d'::text, 1)"), ["%d"]);
+        assert_eq!(spans("select format('%d' collate \"C\", 1)"), ["%d"]);
+        assert_eq!(spans("select format('%s %s', variadic array['a'])"), ["%s"]);
+    }
+
+    #[test]
+    fn points_at_the_format_string_if_it_is_a_concatenation() {
+        assert_eq!(spans("select format('%s' || ' %d', 1)"), ["'%s' || ' %d'"]);
+        assert_eq!(spans("select format('%d' || '', 1)"), ["'%d' || ''"]);
     }
 
     #[test]
