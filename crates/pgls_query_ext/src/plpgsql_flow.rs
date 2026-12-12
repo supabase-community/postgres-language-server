@@ -834,18 +834,30 @@ $$",
     fn many_statements_are_followed_in_linear_time() {
         LinearTime::new(
             "following the control flow",
+            // libpg_query takes time quadratic in the length of a body: 11 s for 65,536
+            // statements and 43 s for 131,072 in a release build. The body repeats the
+            // statements of one parsed `IF` instead.
             |repeats| {
-                let body = format!(
-                    "begin\n{}return 1;\nend",
-                    "if a > 0 then\n a := 1;\nelse\n while true loop\n  exit when a > 1;\n end loop;\nend if;\n"
-                        .repeat(repeats)
-                );
-                let function = pgls_query::parse_plpgsql(&format!(
-                    "create function f(a int) returns int language plpgsql as $${body}$$"
-                ))
+                let mut function = pgls_query::parse_plpgsql(
+                    "create function f(a int) returns int language plpgsql as $$
+begin
+if a > 0 then
+ a := 1;
+else
+ while true loop
+  exit when a > 1;
+ end loop;
+end if;
+return 1;
+end$$",
+                )
                 .unwrap()
                 .into_functions()
                 .remove(0);
+                let body = &mut function.action.as_mut().unwrap().body;
+                assert_eq!(body.len(), 2, "the `IF` and the `RETURN`: {body:?}");
+                let unit = body.remove(0);
+                body.splice(0..0, std::iter::repeat_n(unit, repeats));
                 (repeats, function)
             },
             |(repeats, function)| {
