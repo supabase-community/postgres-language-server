@@ -2,7 +2,7 @@
 source: crates/pgls_analyser/tests/postgres_regress.rs
 expression: "report(&version, &analysed, &rejected, &artefacts, &known_false_positives)"
 ---
-REL_15_19: 42185 statements and 2189 in function bodies, 1638 findings on statements Postgres rejected
+REL_15_19: 42185 statements and 2189 in function bodies, 1651 findings on statements Postgres rejected
 
 ambiguousColumn 42702: 6
 ambiguousColumn 42712: 2
@@ -30,9 +30,9 @@ unknownRelation 0A000: 2
 unknownRelation 25006: 1
 unknownRelation 25P01: 3
 unknownRelation 42501: 1
-unknownRelation 42P01: 1304
+unknownRelation 42P01: 1314
 unknownType 42704: 88
-unknownType 42P01: 2
+unknownType 42P01: 5
 
 Known artefacts
 copy2.sql:362:1 (body)
@@ -279,6 +279,19 @@ create_table.sql:530:1 42701 banDuplicateColumnAssignments
 create_view.sql:29:1 42P01 unknownRelation
 create_view.sql:34:1 42P01 unknownRelation
 create_view.sql:39:1 42P01 unknownRelation
+create_view.sql:45:1 42P01 unknownRelation
+create_view.sql:650:1 42P01 unknownRelation
+create_view.sql:653:1 42P01 unknownRelation
+create_view.sql:653:1 42P01 unknownType
+create_view.sql:655:1 42P01 unknownRelation
+create_view.sql:658:1 42P01 unknownRelation
+create_view.sql:658:1 42P01 unknownType
+create_view.sql:660:1 42P01 unknownRelation
+create_view.sql:663:1 42P01 unknownRelation
+create_view.sql:663:1 42P01 unknownType
+create_view.sql:672:1 42P01 unknownRelation
+create_view.sql:672:1 42P01 unknownRelation
+create_view.sql:740:1 42P01 unknownRelation
 delete.sql:16:1 42P01 missingFromClauseEntry
 encoding.sql:257:1 42703 unknownColumn
 equivclass.sql:259:1 42P01 unknownRelation

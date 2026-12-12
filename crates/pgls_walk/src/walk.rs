@@ -599,15 +599,14 @@ impl CatalogFunctions {
     }
 
     /// Whether `stmt` calls one of the functions, or a database function that may change the
-    /// catalog. Creating a function doesn't call the functions its `BEGIN ATOMIC` body calls.
+    /// catalog, when it runs, see [`pgls_query::NodeEnum::evaluated_nodes`]: creating a table
+    /// doesn't call the functions of its defaults, nor creating a function those of its body.
     fn called_by(&self, stmt: &pgls_query::NodeEnum, database: &DatabaseCalls) -> bool {
-        use pgls_query::{NodeEnum, NodeRef, QualifiedName};
-        if (self.names.is_empty() && !database.catalog.has_base())
-            || matches!(stmt, NodeEnum::CreateFunctionStmt(_))
-        {
+        use pgls_query::{NodeRef, QualifiedName};
+        if self.names.is_empty() && !database.catalog.has_base() {
             return false;
         }
-        stmt.iter().any(|node| {
+        stmt.evaluated_nodes().any(|node| {
             let NodeRef::FuncCall(call) = node else {
                 return false;
             };
@@ -622,6 +621,17 @@ impl CatalogFunctions {
     /// database function that may change the catalog, whatever its arguments, see
     /// [`Self::database_function_may_change_catalog`]. Functions that the file created or
     /// replaced are [`Self::names`]' concern.
+    ///
+    /// Only volatile functions may: Postgres runs the statements of a `STABLE` or `IMMUTABLE`
+    /// SQL or PL/pgSQL function read-only, and rejects those that aren't, like DDL
+    /// ([`init_execution_state`], [`_SPI_execute_plan`] with the function's [`fn_readonly`]).
+    /// A volatile function that one calls isn't read-only, but such a call is rare, and
+    /// functions in other languages that aren't volatile are taken to keep the catalog as it
+    /// is too.
+    ///
+    /// [`init_execution_state`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/functions.c#L747
+    /// [`_SPI_execute_plan`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L2653
+    /// [`fn_readonly`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L662
     fn call_may_change_catalog(
         &self,
         schema: Option<&str>,
@@ -635,6 +645,11 @@ impl CatalogFunctions {
             .is_some_and(|overloads| {
                 overloads
                     .iter()
+                    .filter(|overload| {
+                        overload
+                            .volatility
+                            .is_none_or(|volatility| volatility == pgls_catalog::Behavior::Volatile)
+                    })
                     .filter_map(|overload| overload.id)
                     .any(|id| self.database_function_may_change_catalog(id, database))
             })
@@ -1488,20 +1503,28 @@ select * from missing_c;";
     fn database_with(
         functions: &[(&str, &str, &str, Option<&str>)],
     ) -> Arc<pgls_catalog::CatalogBase> {
-        let functions = functions
-            .iter()
-            .zip(1..)
-            .map(
-                |(&(schema, name, language, definition), id)| pgls_catalog::Function {
-                    id,
-                    schema: schema.into(),
-                    name: name.into(),
-                    language: language.into(),
-                    definition: definition.map(Into::into),
-                    ..Default::default()
-                },
-            )
-            .collect();
+        database_of(
+            functions
+                .iter()
+                .map(
+                    |&(schema, name, language, definition)| pgls_catalog::Function {
+                        schema: schema.into(),
+                        name: name.into(),
+                        language: language.into(),
+                        definition: definition.map(Into::into),
+                        ..Default::default()
+                    },
+                )
+                .collect(),
+        )
+    }
+
+    /// A database with `functions`, numbered from 1. They are volatile unless they say
+    /// otherwise.
+    fn database_of(mut functions: Vec<pgls_catalog::Function>) -> Arc<pgls_catalog::CatalogBase> {
+        for (function, id) in functions.iter_mut().zip(1..) {
+            function.id = id;
+        }
         Arc::new(pgls_catalog::CatalogBase::new(Arc::new(
             pgls_catalog::Snapshot {
                 functions,
@@ -1617,6 +1640,70 @@ select * from missing_c;";
             ),
             [false, false, true]
         );
+    }
+
+    #[test]
+    fn only_calls_that_run_taint_the_catalog() {
+        let database = database_with(&[(
+            "extensions",
+            "uuid_generate_v4",
+            "c",
+            Some(
+                "create function extensions.uuid_generate_v4() returns uuid language c as '$libdir/uuid-ossp', 'uuid_generate_v4'",
+            ),
+        )]);
+        let tainted = |sql: &str| tainted_on(&database, &format!("select 1; {sql}; select 2;"));
+        for stored in [
+            "create table t (id uuid default extensions.uuid_generate_v4())",
+            "create table t (id uuid, check (id <> extensions.uuid_generate_v4()))",
+            "create view v as select extensions.uuid_generate_v4()",
+            "create function f() returns uuid language sql return extensions.uuid_generate_v4()",
+            "alter table t alter column id set default extensions.uuid_generate_v4()",
+            "create policy p on t using (id = extensions.uuid_generate_v4())",
+        ] {
+            assert_eq!(tainted(stored), [false, false, false], "{stored}");
+        }
+        // Postgres rewrites the table with the volatile default, so it may run.
+        for runs in [
+            "select extensions.uuid_generate_v4()",
+            "insert into t values (extensions.uuid_generate_v4())",
+            "alter table t add column id2 uuid default extensions.uuid_generate_v4()",
+        ] {
+            assert_eq!(tainted(runs), [false, false, true], "{runs}");
+        }
+    }
+
+    #[test]
+    fn calls_to_non_volatile_database_functions_dont_taint_the_catalog() {
+        // Postgres rejects the `CREATE TABLE` of a stable function when the function runs.
+        let stable_ddl = plpgsql_function("stable_ddl", "create table t (a int);");
+        let database = database_of(vec![
+            pgls_catalog::Function {
+                schema: "public".into(),
+                name: "stable_ddl".into(),
+                language: "plpgsql".into(),
+                definition: Some(stable_ddl),
+                behavior: pgls_catalog::Behavior::Stable,
+                ..Default::default()
+            },
+            pgls_catalog::Function {
+                schema: "extensions".into(),
+                name: "digest".into(),
+                language: "c".into(),
+                behavior: pgls_catalog::Behavior::Immutable,
+                ..Default::default()
+            },
+        ]);
+        for call in [
+            "select stable_ddl()",
+            "select extensions.digest('a', 'sha256')",
+        ] {
+            assert_eq!(
+                tainted_on(&database, &format!("select 1; {call}; select 2;")),
+                [false, false, false],
+                "{call}"
+            );
+        }
     }
 
     #[test]

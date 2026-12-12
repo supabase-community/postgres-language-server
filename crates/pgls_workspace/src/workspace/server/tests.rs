@@ -1917,6 +1917,15 @@ async fn calls_to_database_functions_that_change_the_catalog_taint_it(test_db: P
             create function log_row() returns void language plpgsql as $$
             begin
               insert into logged values (1);
+            end $$;
+            create function stable_ddl() returns void language plpgsql stable as $$
+            begin
+              create table made_by_stable (id int);
+            end $$;
+            create function next_id() returns int language plpgsql as $$
+            begin
+              create table made_by_next_id (id int);
+              return 1;
             end $$;",
         )
         .await
@@ -1954,6 +1963,32 @@ async fn calls_to_database_functions_that_change_the_catalog_taint_it(test_db: P
     assert_eq!(
         unknown_relations("select now();\nselect * from made_by_function;"),
         1
+    );
+
+    // Postgres runs a stable function read-only, so it rejects its DDL.
+    let error = test_db
+        .execute("select stable_ddl()")
+        .await
+        .expect_err("Postgres rejects DDL in a stable function")
+        .to_string();
+    assert!(
+        error.contains("is not allowed in a non-volatile function"),
+        "{error}"
+    );
+    assert_eq!(
+        unknown_relations("select stable_ddl();\nselect * from made_by_stable;"),
+        1
+    );
+    // Creating a table doesn't call the function of its default.
+    assert_eq!(
+        unknown_relations(
+            "create table ids (id int default next_id());\nselect * from made_by_next_id;"
+        ),
+        1
+    );
+    assert_eq!(
+        unknown_relations("select next_id();\nselect * from made_by_next_id;"),
+        0
     );
 }
 

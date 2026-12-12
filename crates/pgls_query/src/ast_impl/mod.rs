@@ -9,6 +9,7 @@ mod create_function_stmt;
 mod def_elem;
 mod do_stmt;
 mod drop_stmt;
+mod evaluated_nodes;
 mod fetch_stmt;
 mod func_call;
 mod node;
