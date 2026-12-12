@@ -1480,7 +1480,7 @@ fn test_do_blocks_without_syntax_errors() {
     for content in [
         "do $$\ndeclare\n  n int := 1;\nbegin\n  raise notice '%', n;\nend $$;\n",
         "do $$ declare m mood; x int; begin select 'sad', 1 into m, x; end $$;\n",
-        "do $$ declare u auth.users; begin u.id := 1; end $$;\n",
+        "do $$ declare u auth.users; begin u.id := 1; raise notice '%', u.id; end $$;\n",
     ] {
         let (workspace, project_key) = get_offline_test_workspace("{}");
         let diagnostics = pull_diagnostics_of(&workspace, project_key, content);

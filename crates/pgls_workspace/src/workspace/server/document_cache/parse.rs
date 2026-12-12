@@ -503,8 +503,8 @@ $$;
 
     #[test]
     fn ignores_plpgsql_errors_libpg_query_makes_up_without_a_catalog() {
-        // libpg_query doesn't know the fields of `auth.users`.
-        let input = "create function f() returns void language plpgsql as $$ declare u auth.users; begin u.id := 1; end $$";
+        // libpg_query doesn't know the fields of an element of an array of `auth.users`.
+        let input = "create function f() returns void language plpgsql as $$ declare u auth.users[]; begin u.id := 1; end $$";
         let store = PgQueryStore::new();
         let res = store.get_or_cache_plpgsql(&StatementId::new(input), || true);
         assert!(
@@ -512,6 +512,14 @@ $$;
                 body.compiled(),
                 PlpgsqlCompiled::RejectedWithoutCatalog(_)
             ) && body.syntax_error().is_none()),
+            "{res:?}"
+        );
+        // A variable of `auth.users` whose fields the body assigns is compiled as a record.
+        let input = "create function f() returns void language plpgsql as $$ declare u auth.users; begin u.id := 1; end $$";
+        let res = store.get_or_cache_plpgsql(&StatementId::new(input), || true);
+        assert!(
+            res.as_deref()
+                .is_some_and(|body| body.function().is_some() && body.syntax_error().is_none()),
             "{res:?}"
         );
     }
