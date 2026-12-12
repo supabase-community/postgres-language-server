@@ -16,6 +16,19 @@ impl ObjectType {
         }
     }
 
+    /// Whether objects of the type are relations: tables, views, materialized views, foreign
+    /// tables and sequences.
+    pub fn is_relation(self) -> bool {
+        matches!(
+            self,
+            ObjectType::ObjectTable
+                | ObjectType::ObjectView
+                | ObjectType::ObjectMatview
+                | ObjectType::ObjectForeignTable
+                | ObjectType::ObjectSequence
+        )
+    }
+
     /// The object type as a noun with its article, e.g. "a view", for diagnostic messages.
     pub fn noun(self) -> &'static str {
         match self {

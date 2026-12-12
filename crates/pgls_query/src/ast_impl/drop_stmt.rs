@@ -25,6 +25,25 @@ impl DropStmt {
             })
     }
 
+    /// The relations that `DROP TABLE`, `DROP VIEW`, `DROP MATERIALIZED VIEW`,
+    /// `DROP FOREIGN TABLE` or `DROP SEQUENCE` drops, by name ([`RemoveRelations`]), with their
+    /// triggers. None for a statement that drops something else.
+    ///
+    /// [`RemoveRelations`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L1547
+    pub fn relations(&self) -> impl Iterator<Item = QualifiedName<'_>> {
+        let objects = if self.remove_type().is_relation() {
+            self.objects.as_slice()
+        } else {
+            &[]
+        };
+        objects
+            .iter()
+            .filter_map(|object| match object.node.as_ref()? {
+                NodeEnum::List(names) => QualifiedName::of(&names.items),
+                _ => None,
+            })
+    }
+
     /// The schemas that a `DROP SCHEMA ... CASCADE` drops along with the objects in them
     /// ([`RemoveObjects`]). None for other statements: without `CASCADE`, Postgres rejects the
     /// drop of a schema that has objects ([`reportDependentObjects`]).
@@ -76,6 +95,30 @@ mod tests {
         );
         assert_eq!(triggers("drop policy p on t"), []);
         assert_eq!(triggers("drop table t"), []);
+    }
+
+    fn relations(sql: &str) -> Vec<(Option<String>, String)> {
+        match crate::parse(sql).unwrap().into_root().unwrap() {
+            NodeEnum::DropStmt(drop) => drop
+                .relations()
+                .map(|name| (name.schema.map(str::to_owned), name.name.to_owned()))
+                .collect(),
+            _ => panic!("Expected DropStmt"),
+        }
+    }
+
+    #[test]
+    fn dropped_relations() {
+        assert_eq!(
+            relations("drop table if exists t, s.u cascade"),
+            [
+                (None, "t".to_owned()),
+                (Some("s".to_owned()), "u".to_owned())
+            ]
+        );
+        assert_eq!(relations("drop view v"), [(None, "v".to_owned())]);
+        assert_eq!(relations("drop trigger trg on t"), []);
+        assert_eq!(relations("drop type t"), []);
     }
 
     fn cascaded(sql: &str) -> Vec<String> {

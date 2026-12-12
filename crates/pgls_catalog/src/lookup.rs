@@ -131,6 +131,25 @@ pub struct RelationInfo {
 }
 
 impl RelationInfo {
+    /// The row type of the relation, whose attributes are its columns, without a type identity:
+    /// the catalog gives it one when it defines the relation.
+    pub fn row_type(&self) -> TypeInfo {
+        TypeInfo {
+            schema: self.schema.clone(),
+            name: self.name.clone(),
+            attributes: self.columns.clone(),
+            origin: self.origin,
+            id: None,
+            kind: Some(crate::TypeKind::Composite),
+            category: Some('C'),
+            preferred: Some(false),
+            element: None,
+            array: None,
+            base: None,
+            relation: None,
+        }
+    }
+
     /// The column with the name. [`Lookup::Unknown`] if the columns of the relation aren't known.
     pub fn column(&self, name: &str) -> Lookup<&ColumnInfo> {
         let Some(columns) = &self.columns else {

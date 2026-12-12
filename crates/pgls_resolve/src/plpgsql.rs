@@ -790,9 +790,9 @@ pub struct PlpgsqlScope {
     /// Only variables with a lower `dno` are declared before the expression: the default value
     /// of a variable only sees the variables declared before it in its block.
     declared_before: usize,
-    /// The row type of `NEW` and `OLD`, if the caller knows the table of the triggers that run
-    /// the function, see [`FunctionContext::with_trigger_row`].
-    trigger_row: Option<TypeId>,
+    /// The row of `NEW` and `OLD`, if the caller knows the table of the triggers that run the
+    /// function, see [`FunctionContext::with_trigger_row`].
+    trigger_row: Option<Arc<TypeInfo>>,
     /// The values that dynamic SQL reads as `$1`, `$2` and so on, see
     /// [`FunctionContext::dynamic_sql`]. Empty elsewhere.
     dynamic_params: Vec<DynamicParam>,
@@ -981,7 +981,7 @@ impl PlpgsqlScope {
         let variable = self.variable(index)?;
         // The only records that PL/pgSQL declares itself.
         if variable.kind == PlpgsqlVariableKind::Special && variable.record {
-            return catalog.type_by_id(self.trigger_row.as_ref()?).found();
+            return self.trigger_row.as_deref().cloned();
         }
         variable.row_type(catalog, search_path)
     }
@@ -1049,13 +1049,15 @@ impl FunctionContext {
         }
     }
 
-    /// The context with `row` as the type of `NEW` and `OLD` of a trigger function: the row
-    /// type of the table of the triggers that run it, which only the statements of the file and
-    /// the database's triggers tell. In the context of dynamic SQL, the values of `USING` read
-    /// them, see [`Self::dynamic_sql`].
+    /// The context with `row` as `NEW` and `OLD` of a trigger function: the row type of the
+    /// table of the triggers that run it, which only the statements of the file and the
+    /// database's triggers tell. Its attributes are the fields of `NEW` and `OLD`, so a table
+    /// that the catalog doesn't have yet, like one the file creates after the function, gives
+    /// them too, see [`pgls_catalog::RelationInfo::row_type`]. In the context of dynamic SQL,
+    /// the values of `USING` read them, see [`Self::dynamic_sql`].
     ///
     /// Cost: a copy of the parameters, and of the context of each value of `USING`.
-    pub fn with_trigger_row(&self, row: TypeId) -> Self {
+    pub fn with_trigger_row(&self, row: Arc<TypeInfo>) -> Self {
         let mut context = self.clone();
         if let Some(scope) = &mut context.plpgsql {
             for param in &mut scope.dynamic_params {
