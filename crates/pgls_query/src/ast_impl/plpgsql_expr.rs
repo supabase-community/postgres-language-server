@@ -96,6 +96,19 @@ impl PLpgSqlExpr {
         }
     }
 
+    /// Whether the expression is a string constant without a statement, like `''`, `';'` or a
+    /// comment, see [`Self::string_constant`]: dynamic SQL that runs nothing, which Postgres
+    /// parses into no statement ([`stmtmulti`] drops empty ones).
+    ///
+    /// Cost: [`Self::string_constant`], and a parse of its value.
+    ///
+    /// [`stmtmulti`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L961
+    pub fn is_empty_query(&self) -> bool {
+        self.string_constant().is_some_and(|sql| {
+            crate::parse(&sql).is_ok_and(|parsed| parsed.protobuf.stmts.is_empty())
+        })
+    }
+
     /// The value of an expression that is a single constant, like the `true` of `WHILE true`
     /// or the `-1` of `FOR i IN -1..1`, also one that Postgres certainly folds to a constant
     /// without a catalog, like `NOT false` and `1::int`, see [`NodeEnum::folded_constant`].
@@ -370,6 +383,30 @@ mod tests {
                 None,
             ]
         );
+    }
+
+    #[test]
+    fn empty_queries_are_constants_without_a_statement() {
+        let result = parse_plpgsql(
+            "create function f(t text) returns void language plpgsql as $f$
+            begin
+              execute '';
+              execute ' -- only a comment
+              ';
+              execute '/* only a comment */ ;';
+              execute 'select 1';
+              execute '' || t;
+              execute 'not sql';
+            end $f$",
+        )
+        .unwrap();
+        let function = result.function().unwrap();
+        let empty: Vec<_> = function
+            .statements()
+            .filter_map(|stmt| stmt.dynamic_query())
+            .map(|query| query.is_empty_query())
+            .collect();
+        assert_eq!(empty, [true, true, true, false, false, false]);
     }
 
     #[test]
