@@ -104,11 +104,12 @@ impl TypeName {
             .to_name_string()
     }
 
-    /// Replaces the type with `text` if libpg_query can't compile it ([`Self::needs_catalog`])
-    /// and returns it as written, like [`TypeNameToString`]. `SETOF` stays.
+    /// Replaces the type with the type `name` of `pg_catalog`, like `text`, if libpg_query can't
+    /// compile it ([`Self::needs_catalog`]) and returns it as written, like
+    /// [`TypeNameToString`]. `SETOF` stays.
     ///
     /// [`TypeNameToString`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_type.c#L439
-    pub(crate) fn replace_with_text(&mut self) -> Option<String> {
+    pub(crate) fn replace_with(&mut self, name: &str) -> Option<String> {
         if !self.needs_catalog() {
             return None;
         }
@@ -116,7 +117,7 @@ impl TypeName {
         *self = TypeName {
             names: vec![Node {
                 node: Some(NodeEnum::String(crate::protobuf::String {
-                    sval: "text".to_owned(),
+                    sval: name.to_owned(),
                 })),
             }],
             setof: self.setof,
