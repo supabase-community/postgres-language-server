@@ -988,6 +988,23 @@ impl PlpgsqlScope {
 }
 
 impl FunctionContext {
+    /// The datum that the unqualified `name` certainly means in the PL/pgSQL expression of this
+    /// context, by `dno`: the innermost variable of the name, which shadows parameters, or else
+    /// the parameter, also through an `ALIAS FOR` it. `None` for a name that may be an alias of
+    /// another variable, and for one that names neither.
+    pub fn plpgsql_datum_named(&self, name: &str) -> Option<usize> {
+        let scope = self.plpgsql.as_ref()?;
+        match scope.lookup(name) {
+            Some(PlpgsqlName::Variable(index)) => {
+                scope.variable(index).map(|variable| variable.dno)
+            }
+            // The parameters are the first datums.
+            Some(PlpgsqlName::Param(index)) => Some(index),
+            Some(PlpgsqlName::Alias) => None,
+            None => self.param_index(name),
+        }
+    }
+
     /// The PL/pgSQL function of `body`, the body of `stmt` (its `CREATE FUNCTION`,
     /// `CREATE PROCEDURE` or `DO`), with the names in scope at each of its expressions: one
     /// context per expression of [`PLpgSqlFunction::expressions`], in that order. `None` if `stmt`
