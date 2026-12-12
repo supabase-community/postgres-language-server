@@ -1712,15 +1712,17 @@ impl Workspace for WorkspaceServer {
             return Ok(OnHoverResult::default());
         };
 
-        // The innermost statement: the body of a SQL function rather than its `CREATE FUNCTION`.
-        match doc.statements_at(params.position).last() {
-            Some(stmt) => {
+        let request =
+            self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
+        match self.hover_references(&request, doc, params.position) {
+            Some(walk::HoverReferences {
+                stmt,
+                references,
+                snapshot,
+                function,
+            }) => {
                 let ts_tree = doc.tree(&stmt);
                 let position_in_stmt = stmt.statement_offset(params.position);
-                let request =
-                    self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
-                let (references, snapshot, function) =
-                    self.hover_references(&request, doc, &stmt, params.position);
 
                 let markdown_blocks = pgls_hover::on_hover(pgls_hover::OnHoverParams {
                     ts_tree: &ts_tree,
@@ -1919,19 +1921,27 @@ impl Workspace for WorkspaceServer {
             self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
         let mut tokens = Vec::new();
         for statements in self.resolved_statements(&request, doc, range) {
-            // The variables that a PL/pgSQL function declares, in the statement that creates it.
+            // The variables that a PL/pgSQL function declares, in the statement that creates it,
+            // and the names that its statements name without an expression for them, like
+            // `x := ...` and `INTO x`, also where the query of a statement blanks them.
             if let (Some(top), Some(function)) = (
                 statements.first(),
                 ResolvedStatement::plpgsql_function(&statements),
             ) && top.stmt.function.is_none()
                 && top.stmt.range.intersect(range).is_some()
             {
+                let sql = top.stmt.sql.as_deref().unwrap_or_default();
                 tokens.extend(
                     function
                         .plpgsql
                         .iter()
                         .flat_map(|scope| {
                             pgls_semantic_tokens::semantic_tokens_of_declarations(&scope.names)
+                                .into_iter()
+                                .chain(pgls_semantic_tokens::semantic_tokens_of_targets(
+                                    &scope.names,
+                                    sql,
+                                ))
                         })
                         .map(|token| SemanticToken {
                             range: top.stmt.document_range(token.range),

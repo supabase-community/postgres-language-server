@@ -5546,7 +5546,7 @@ end $$;
         .filter(|token| usize::from(token.range.start()) > content.find("$$").unwrap())
         .map(|token| (&content[token.range], token.kind))
         .collect::<Vec<_>>();
-    // Not the target of the assignment, nor the variable of `RETURN total`, which PL/pgSQL
+    // Also the target of the assignment and the variable of `RETURN total`, which PL/pgSQL
     // doesn't keep as an expression.
     assert_eq!(
         tokens,
@@ -5555,8 +5555,144 @@ end $$;
             ("i", SemanticTokenKind::Variable),
             ("customer", SemanticTokenKind::Parameter),
             ("total", SemanticTokenKind::Variable),
+            ("total", SemanticTokenKind::Variable),
             ("i", SemanticTokenKind::Variable),
+            ("total", SemanticTokenKind::Variable),
         ]
+    );
+}
+
+/// Hover and semantic tokens know the names that PL/pgSQL statements name without an expression
+/// for them: the targets of assignments, `INTO`, `FETCH` and `GET DIAGNOSTICS`, and the variable of
+/// `RETURN x`, also as a label-qualified name, an alias, or the record of a field.
+#[pgls_test_utils::db_test]
+async fn hover_and_semantic_tokens_of_plpgsql_statement_targets(test_db: PgPool) {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+
+    let path = PgLSPath::new("test.sql");
+    let content = "create table target_items (id int, price int);
+create function targets(n int) returns int language plpgsql as $$
+<<blk>>
+declare
+  total int := 0;
+  r record;
+  t alias for total;
+  c cursor for select id from target_items;
+  counted int;
+begin
+  total := n;
+  blk.total = total + 1;
+  t := 2;
+  n := n + 1;
+  select sum(price) into total from target_items;
+  insert into target_items values (1) returning id into total;
+  execute 'select 1' into strict total;
+  for r in select * from target_items loop
+    r.price := 1;
+  end loop;
+  open c;
+  fetch c into total;
+  close c;
+  get diagnostics counted = row_count;
+  return total;
+end $$;
+";
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    let hover = |needle: &str| {
+        let offset = content.find(needle).expect("needle in content");
+        workspace
+            .on_hover(OnHoverParams {
+                project_key,
+                path: path.clone(),
+                position: u32::try_from(offset).unwrap().into(),
+                generation: None,
+            })
+            .expect("Unable to hover")
+            .markdown_blocks
+    };
+
+    let hovers = [
+        // Assignments, also to a label-qualified name, an alias and a parameter.
+        ("total := n", "**`total`**"),
+        ("total = total", "**`total`**"),
+        ("t := 2", "**`total`**"),
+        ("n := n", "int4 - parameter"),
+        // `INTO` in the middle of a query, which blanks it, and at its end.
+        ("total from target_items", "**`total`**"),
+        ("total;\n  execute", "**`total`**"),
+        ("total;\n  for", "**`total`**"),
+        // The record of a field.
+        ("r.price", "record - variable"),
+        ("total;\n  close", "**`total`**"),
+        ("counted =", "**`counted`**"),
+        ("total;\nend", "**`total`**"),
+    ];
+    let missing_hovers: Vec<_> = hovers
+        .into_iter()
+        .filter_map(|(needle, expected)| {
+            let blocks = hover(needle);
+            (blocks.len() != 1 || !blocks[0].contains(expected)).then_some((needle, blocks))
+        })
+        .collect();
+
+    let tokens = workspace
+        .pull_semantic_tokens(PullSemanticTokensParams {
+            project_key,
+            path: path.clone(),
+            range: None,
+            generation: None,
+        })
+        .expect("Unable to pull semantic tokens")
+        .tokens
+        .into_iter()
+        .map(|token| (usize::from(token.range.start()), token.kind))
+        .collect::<Vec<_>>();
+    let expected = [
+        ("total := n", SemanticTokenKind::Variable),
+        ("blk.total", SemanticTokenKind::Namespace),
+        ("total = total", SemanticTokenKind::Variable),
+        ("t := 2", SemanticTokenKind::Variable),
+        ("n := n", SemanticTokenKind::Parameter),
+        ("total from target_items", SemanticTokenKind::Variable),
+        ("total;\n  execute", SemanticTokenKind::Variable),
+        ("total;\n  for", SemanticTokenKind::Variable),
+        ("r.price", SemanticTokenKind::Variable),
+        ("total;\n  close", SemanticTokenKind::Variable),
+        ("counted =", SemanticTokenKind::Variable),
+        ("total;\nend", SemanticTokenKind::Variable),
+    ];
+    let missing: Vec<_> = expected
+        .into_iter()
+        .filter(|(needle, kind)| {
+            let offset = content.find(needle).expect("needle in content");
+            !tokens.contains(&(offset, *kind))
+        })
+        .collect();
+    assert!(
+        missing_hovers.is_empty() && missing.is_empty(),
+        "hovers: {missing_hovers:#?}\ntokens: {missing:?} not in {tokens:?}"
     );
 }
 
