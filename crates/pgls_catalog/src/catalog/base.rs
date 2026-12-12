@@ -28,6 +28,8 @@ pub struct CatalogBase {
     table_indexes: FxHashMap<Key, Vec<Key>>,
     types: FxHashMap<Key, TypeInfo>,
     functions: FxHashMap<Key, Vec<FunctionInfo>>,
+    /// The position in the snapshot's functions of each function, by its `pg_proc.oid`.
+    function_positions: FxHashMap<i64, usize>,
     types_by_id: FxHashMap<i64, TypeInfo>,
     /// `None` for a cast whose context or method we don't know.
     casts: FxHashMap<(i64, i64), Option<CastInfo>>,
@@ -329,6 +331,13 @@ impl CatalogBase {
                 });
         }
 
+        let function_positions = snapshot
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(position, function)| (function.id, position))
+            .collect();
+
         let types_by_id = types
             .values()
             .filter_map(|info| match info.id.as_ref() {
@@ -385,6 +394,7 @@ impl CatalogBase {
             table_indexes,
             types,
             functions,
+            function_positions,
             types_by_id,
             casts,
             operators,
@@ -475,6 +485,12 @@ impl CatalogBase {
 
     pub(super) fn functions(&self, schema: &str, name: &str) -> Option<&[FunctionInfo]> {
         self.functions.get(&key(schema, name)).map(Vec::as_slice)
+    }
+
+    /// The function of the snapshot whose `pg_proc.oid` is `id`.
+    pub(super) fn function_by_id(&self, id: i64) -> Option<&crate::Function> {
+        let position = *self.function_positions.get(&id)?;
+        self.snapshot.functions.get(position)
     }
 
     pub(super) fn type_by_id(&self, id: &TypeId) -> Option<&TypeInfo> {
