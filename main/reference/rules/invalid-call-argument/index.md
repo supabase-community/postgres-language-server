@@ -9,7 +9,7 @@
 
 A `CALL` in a PL/pgSQL function or `DO` block passes something other than a variable to an output parameter of the procedure.
 
-PL/pgSQL stores the values of the `OUT` and `INOUT` parameters of a procedure in the variables passed for them. An argument that isn't a variable, like a constant or an expression, fails with `42601 syntax_error` when the `CALL` runs ([`make_callstmt_target`](<https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2289>)). So does a variable of another type than the parameter, which Postgres converts to the parameter's type, so that it is an expression too ([`transformCallStmt`](<https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L3253>)).
+PL/pgSQL stores the values of the `OUT` and `INOUT` parameters of a procedure in the variables passed for them. An argument that isn't a variable, like a constant or an expression, fails with `42601 syntax_error` when the `CALL` runs ([`make_callstmt_target`](<https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2289>)). So does a variable or a parameter of the function of another type than the parameter, which Postgres converts to the parameter's type, so that it is an expression too ([`transformCallStmt`](<https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L3253>)).
 
 ## Examples
 

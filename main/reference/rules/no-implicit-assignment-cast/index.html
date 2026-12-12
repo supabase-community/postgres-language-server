@@ -1400,7 +1400,9 @@ or through text when there is no assignment cast (<a href="https://github.com/po
 iteration, where a variable of the value's type, or a value of the variable's type, needs
 none. The rule checks assignments (<code>x := value</code>), the defaults of variables, the
 variables of <code>INTO</code> and of a <code>FOR</code> loop over a query, also of a constant <code>EXECUTE</code> string,
-and the values that <code>RETURN</code> and <code>RETURN NEXT</code> return as a scalar result.</p>
+of <code>FETCH</code> from a cursor bound to a query, the items of <code>GET DIAGNOSTICS</code>, like
+<code>ROW_COUNT</code>, a <code>bigint</code>, and the values that <code>RETURN</code> and <code>RETURN NEXT</code> return as a scalar
+result.</p>
 <p>Values whose type is binary coercible to the variable's, like <code>varchar</code> to <code>text</code>, need
 no conversion, and the cast of a constant assigned to a variable, like <code>x numeric := 1</code>,
 is computed once. Neither is reported. The value of a <code>RETURN</code> or <code>RETURN NEXT</code> is cast to

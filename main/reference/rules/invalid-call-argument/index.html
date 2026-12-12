@@ -1397,9 +1397,9 @@
 <p>PL/pgSQL stores the values of the <code>OUT</code> and <code>INOUT</code> parameters of a procedure in the
 variables passed for them. An argument that isn't a variable, like a constant or an
 expression, fails with <code>42601 syntax_error</code> when the <code>CALL</code> runs
-(<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2289"><code>make_callstmt_target</code></a>). So does a variable of another type than the parameter, which
-Postgres converts to the parameter's type, so that it is an expression too
-(<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L3253"><code>transformCallStmt</code></a>).</p>
+(<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2289"><code>make_callstmt_target</code></a>). So does a variable or a parameter of the function of another
+type than the parameter, which Postgres converts to the parameter's type, so that it is an
+expression too (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L3253"><code>transformCallStmt</code></a>).</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">create</span><span class="w"> </span><span class="k">procedure</span><span class="w"> </span><span class="n">typecheck_next_id</span><span class="p">(</span><span class="k">inout</span><span class="w"> </span><span class="n">id</span><span class="w"> </span><span class="nb">int</span><span class="p">)</span><span class="w"> </span><span class="k">language</span><span class="w"> </span><span class="n">plpgsql</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="err">$$</span>
