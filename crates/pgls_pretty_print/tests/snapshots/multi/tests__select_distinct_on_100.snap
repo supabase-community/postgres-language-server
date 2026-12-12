@@ -50,7 +50,7 @@ create table distinct_on_tbl (
 
 insert into distinct_on_tbl select i % 10, i % 10, i % 10 from generate_series(1, 1000) as i;
 
-create index distinct_on_tbl_x_y_idx on distinct_on_tbl using btree (x, y);
+create index distinct_on_tbl_x_y_idx on distinct_on_tbl (x, y);
 
 analyze distinct_on_tbl;
 

@@ -1,7 +1,6 @@
 ---
 source: crates/pgls_pretty_print/tests/tests.rs
 input_file: crates/pgls_pretty_print/tests/data/multi/xid.sql
-snapshot_kind: text
 ---
 select
   cast('010' as xid),
@@ -81,7 +80,7 @@ insert into xid8_t1 values ('0'), ('010'), ('42'), ('0xffffffffffffffff'), ('-1'
 
 select min(x), max(x) from xid8_t1;
 
-create index on xid8_t1 using btree (x);
+create index on xid8_t1 (x);
 
 create index on xid8_t1 using hash (x);
 

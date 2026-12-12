@@ -3463,7 +3463,7 @@ delete from child3;
 
 copy parent (a, b) from stdout;
 
-create index on parent using btree (b);
+create index on parent (b);
 
 copy parent (a, b) from stdout;
 

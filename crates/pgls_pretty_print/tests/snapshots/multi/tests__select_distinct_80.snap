@@ -198,7 +198,7 @@ create table distinct_tbl (
 insert into distinct_tbl
 select i % 10, i % 10 from generate_series(1, 1000) as i;
 
-create index distinct_tbl_x_y_idx on distinct_tbl using btree (x, y);
+create index distinct_tbl_x_y_idx on distinct_tbl (x, y);
 
 analyze distinct_tbl;
 

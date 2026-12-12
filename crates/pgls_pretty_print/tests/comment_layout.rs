@@ -500,8 +500,8 @@ fn a_comment_before_a_dml_keyword_stays_before_the_keyword() {
 fn a_comment_before_a_ddl_keyword_stays_before_the_keyword() {
     for (sql, expected) in [
         (
-            "create index i on t /* c */ using btree (a) /* d */ where a > 0",
-            "create index i on t /* c */ using btree (a) /* d */ where a > 0;",
+            "create index i on t /* c */ using gin (a) /* d */ where a > 0",
+            "create index i on t /* c */ using gin (a) /* d */ where a > 0;",
         ),
         (
             "create view v /* c */ as select 1",

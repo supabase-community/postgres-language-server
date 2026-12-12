@@ -188,7 +188,7 @@ inherits (some_tab);
 insert into some_tab_child
 select i, i + 1, 0 from generate_series(1, 1000) as i;
 
-create index on some_tab_child using btree (f1, f2);
+create index on some_tab_child (f1, f2);
 
 create function some_tab_stmt_trig_func()
 returns trigger
@@ -1132,11 +1132,11 @@ inherits (patest0);
 
 insert into patest2 select x, x from generate_series(0, 1000) as x;
 
-create index patest0i on patest0 using btree (id);
+create index patest0i on patest0 (id);
 
-create index patest1i on patest1 using btree (id);
+create index patest1i on patest1 (id);
 
-create index patest2i on patest2 using btree (id);
+create index patest2i on patest2 (id);
 
 analyze patest0;
 
@@ -1182,11 +1182,11 @@ inherits (matest0);
 create table matest3 (id int primary key)
 inherits (matest0);
 
-create index matest0i on matest0 using btree ((1 - id));
+create index matest0i on matest0 ((1 - id));
 
-create index matest1i on matest1 using btree ((1 - id));
+create index matest1i on matest1 ((1 - id));
 
-create index matest3i on matest3 using btree ((1 - id));
+create index matest3i on matest3 ((1 - id));
 
 insert into matest1 (name) values ('Test 1');
 
@@ -1258,9 +1258,9 @@ create table matest0 (
 create table matest1 ()
 inherits (matest0);
 
-create index matest0i on matest0 using btree (b, c);
+create index matest0i on matest0 (b, c);
 
-create index matest1i on matest1 using btree (b, c);
+create index matest1i on matest1 (b, c);
 
 set enable_nestloop = off;
 
@@ -1780,7 +1780,7 @@ create table inh_child (a int primary key)
 inherits (inh_parent);
 
 alter table inh_parent
-  add constraint inh_parent_excl exclude using btree ((1) with =);
+  add constraint inh_parent_excl exclude ((1) with =);
 
 alter table inh_parent
   add constraint inh_parent_uq unique (a);
@@ -2321,7 +2321,7 @@ create table parted_minmax1
 partition of parted_minmax
 for values from (1) to (10);
 
-create index parted_minmax1i on parted_minmax1 using btree (a, b);
+create index parted_minmax1i on parted_minmax1 (a, b);
 
 insert into parted_minmax values (1, '12345');
 
@@ -2331,7 +2331,7 @@ select min(a), max(a) from parted_minmax where b = '12345';
 
 drop table parted_minmax;
 
-create index mcrparted_a_abs_c_idx on mcrparted using btree (a, (abs(b)), c);
+create index mcrparted_a_abs_c_idx on mcrparted (a, (abs(b)), c);
 
 select * from mcrparted order by a, abs(b), c;
 
@@ -2371,7 +2371,7 @@ create table mclparted1 partition of mclparted for values in (1);
 
 create table mclparted2 partition of mclparted for values in (2);
 
-create index on mclparted using btree (a);
+create index on mclparted (a);
 
 select * from mclparted order by a;
 
@@ -2411,13 +2411,13 @@ reset enable_bitmapscan;
 
 drop index mcrparted_a_abs_c_idx;
 
-create index on mcrparted1 using btree (a, (abs(b)), c);
+create index on mcrparted1 (a, (abs(b)), c);
 
-create index on mcrparted2 using btree (a, (abs(b)), c);
+create index on mcrparted2 (a, (abs(b)), c);
 
-create index on mcrparted3 using btree (a, (abs(b)), c);
+create index on mcrparted3 (a, (abs(b)), c);
 
-create index on mcrparted4 using btree (a, (abs(b)), c);
+create index on mcrparted4 (a, (abs(b)), c);
 
 select * from mcrparted where a < 20 order by a, abs(b), c limit 1;
 
@@ -2436,7 +2436,7 @@ create table bool_lp_true partition of bool_lp for values in (true);
 
 create table bool_lp_false partition of bool_lp for values in (false);
 
-create index on bool_lp using btree (b);
+create index on bool_lp (b);
 
 select * from bool_lp order by b;
 
@@ -2464,7 +2464,7 @@ create table bool_rp_true_2k
 partition of bool_rp
 for values from (true, 1000) to (true, 2000);
 
-create index on bool_rp using btree (b, a);
+create index on bool_rp (b, a);
 
 select * from bool_rp where b = true order by b, a;
 
@@ -2491,7 +2491,7 @@ create table range_parted2
 partition of range_parted
 for values from (10, 10) to (20, 20);
 
-create index on range_parted using btree (a, b, c);
+create index on range_parted (a, b, c);
 
 select * from range_parted order by a, b, c;
 
@@ -2527,7 +2527,7 @@ alter table permtest_parent
   attach partition
   permtest_child for values in (1);
 
-create index on permtest_parent using btree ((left(c, 3)));
+create index on permtest_parent ((left(c, 3)));
 
 insert into permtest_parent
 select
