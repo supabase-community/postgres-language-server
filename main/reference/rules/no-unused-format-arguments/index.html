@@ -1396,9 +1396,10 @@
 <p>A <code>format()</code> call passes an argument that its format string never reads.</p>
 <p>Postgres ignores arguments that no specifier reads, so a missing <code>%s</code> or a wrong position
 like <code>%1$s</code> instead of <code>%2$s</code> silently drops a value from the result.</p>
-<p>The rule checks calls whose format string is a string literal and which pass their
-arguments one by one, not as a <code>VARIADIC</code> array, in every statement and in PL/pgSQL
-bodies. Format strings that Postgres rejects are reported by <code>invalidFormatString</code>.</p>
+<p>The rule checks calls whose format string is a string literal, also with a <code>COLLATE</code> or
+concatenated from literals with <code>||</code>, in every statement and in PL/pgSQL bodies. With
+<code>VARIADIC</code>, the arguments are the elements of an <code>ARRAY[...]</code> of constants; other arrays
+are skipped. Format strings that Postgres rejects are reported by <code>invalidFormatString</code>.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">select</span><span class="w"> </span><span class="n">format</span><span class="p">(</span><span class="s1">'update %I set name = %L'</span><span class="p">,</span><span class="w"> </span><span class="s1">'users'</span><span class="p">,</span><span class="w"> </span><span class="s1">'alice'</span><span class="p">,</span><span class="w"> </span><span class="mi">42</span><span class="p">);</span>

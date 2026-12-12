@@ -1398,10 +1398,13 @@
 that starts no valid specifier, like <code>%d</code> or a <code>%</code> at the end, for argument position <code>0</code>,
 for numbers that don't fit an integer, and for a specifier that reads an argument the
 call doesn't pass. Only <code>%s</code>, <code>%I</code> and <code>%L</code> are specifiers; <code>%%</code> is a single <code>%</code>.</p>
-<p>The rule checks calls whose format string is a string literal, in every statement and in
-PL/pgSQL bodies. With <code>VARIADIC</code>, the number of arguments is unknown, so only the string
-itself is checked. A function named <code>format</code> in another schema of the search path may be
-called instead of Postgres' one, so the rule skips unqualified calls if the catalog has one.</p>
+<p>The rule checks calls whose format string is a string literal, also with a <code>COLLATE</code> or
+concatenated from literals with <code>||</code>, in every statement and in PL/pgSQL bodies. With
+<code>VARIADIC</code>, the arguments are the elements of an <code>ARRAY[...]</code> of constants; for any other
+array, the number of arguments is unknown, so only the string itself is checked. A
+function named <code>format</code> in another schema of the search path may be called instead of
+Postgres' one, so the rule skips unqualified calls if the catalog has one, and the same
+holds for format strings concatenated with an <code>||</code> operator.</p>
 <p>Port of the parser of Postgres' <a href="https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/varlena.c#L5899"><code>text_format</code></a>, as plpgsql_check checks it.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
