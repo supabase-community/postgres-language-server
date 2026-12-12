@@ -1741,7 +1741,8 @@ impl Workspace for WorkspaceServer {
         }
     }
 
-    /// Only variables and parameters of PL/pgSQL functions, which are declared in the same file.
+    /// Only variables, parameters and labels of PL/pgSQL functions, which are declared in the same
+    /// file.
     #[ignored_path(project=params.project_key, path=&params.path)]
     #[tracing::instrument(level = "debug", skip_all, fields(
         path = params.path.as_os_str().to_str(),
@@ -1768,16 +1769,17 @@ impl Workspace for WorkspaceServer {
 
         let request =
             self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
-        let Some(variable) = self.plpgsql_variable_at(&request, doc, params.position) else {
+        let Some(symbol) = self.plpgsql_symbol_at(&request, doc, params.position) else {
             return Ok(GoToDefinitionResult::default());
         };
-        let ranges = variable.declaration.into_iter().collect();
+        let ranges = symbol.declaration.into_iter().collect();
 
         self.charge_document_caches(&params.path, doc);
         Ok(GoToDefinitionResult { ranges })
     }
 
-    /// Only variables and parameters of PL/pgSQL functions, which are used in their function.
+    /// Only variables, parameters and labels of PL/pgSQL functions, which are used in their
+    /// function.
     #[ignored_path(project=params.project_key, path=&params.path)]
     #[tracing::instrument(level = "debug", skip_all, fields(
         path = params.path.as_os_str().to_str(),
@@ -1804,11 +1806,11 @@ impl Workspace for WorkspaceServer {
 
         let request =
             self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
-        let Some(variable) = self.plpgsql_variable_at(&request, doc, params.position) else {
+        let Some(symbol) = self.plpgsql_symbol_at(&request, doc, params.position) else {
             return Ok(FindReferencesResult::default());
         };
-        let declaration = variable.declaration.filter(|_| params.include_declaration);
-        let ranges = declaration.into_iter().chain(variable.references).collect();
+        let declaration = symbol.declaration.filter(|_| params.include_declaration);
+        let ranges = declaration.into_iter().chain(symbol.references).collect();
 
         self.charge_document_caches(&params.path, doc);
         Ok(FindReferencesResult { ranges })

@@ -1,4 +1,4 @@
-use pgls_resolve::{FunctionContext, PlpgsqlScope};
+use pgls_resolve::FunctionContext;
 use pgls_tokenizer::NamePosition;
 use pgls_treesitter::TreesitterContext;
 
@@ -12,11 +12,13 @@ use crate::{
 use super::helper::with_schema_or_alias;
 
 /// The names of the function whose body is completed: the named parameters, and in a PL/pgSQL
-/// function the variables in scope at the cursor, see [`PlpgsqlScope::visible_variables`]. A
-/// variable hides a parameter of the same name. Positional references like `$1` have no name to
-/// complete.
+/// function the variables in scope at the cursor, see [`PlpgsqlScope::visible_variables`], or
+/// after `label.` those of the blocks with the label, see [`PlpgsqlScope::labelled_variables`].
+/// A variable hides a parameter of the same name. Positional references like `$1` have no name
+/// to complete.
 ///
 /// [`PlpgsqlScope::visible_variables`]: pgls_resolve::PlpgsqlScope::visible_variables
+/// [`PlpgsqlScope::labelled_variables`]: pgls_resolve::PlpgsqlScope::labelled_variables
 pub(crate) fn complete_parameters<'a>(
     ctx: &TreesitterContext<'a>,
     function: Option<&'a FunctionContext>,
@@ -26,10 +28,14 @@ pub(crate) fn complete_parameters<'a>(
         return;
     };
 
+    let label = ctx.tail_qualifier_sanitized();
     let variables = function
         .plpgsql
         .as_ref()
-        .map(PlpgsqlScope::visible_variables)
+        .map(|scope| match &label {
+            Some(label) => scope.labelled_variables(label),
+            None => scope.visible_variables(),
+        })
         .unwrap_or_default();
 
     for &variable in &variables {
@@ -119,13 +125,21 @@ mod tests {
         /// The body of a PL/pgSQL function `fn(user_id int4)` with the names in scope at its
         /// `expression`th expression.
         fn plpgsql(&self, expression: usize) -> Self {
-            let sql = "create function fn(user_id int4) returns void language plpgsql as $$
+            self.plpgsql_of(
+                "create function fn(user_id int4) returns void language plpgsql as $$
                 declare
                   user_name text;
                 begin
                   declare user_id int8; begin perform 1; end;
                   perform 2;
-                end $$";
+                end $$",
+                expression,
+            )
+        }
+
+        /// The PL/pgSQL function that `sql` creates, with the names in scope at its
+        /// `expression`th expression.
+        fn plpgsql_of(&self, sql: &str, expression: usize) -> Self {
             let stmt = pgls_query::parse(sql)
                 .expect("valid sql")
                 .into_root()
@@ -248,6 +262,54 @@ mod tests {
             format!("update users set {cursor}"),
             format!("insert into users ({cursor}"),
             format!("select 1::u{cursor}"),
+        ] {
+            assert_eq!(
+                body.parameters_at(&sql).await,
+                Vec::<String>::new(),
+                "{sql}"
+            );
+        }
+    }
+
+    /// After the label of a block, its variables, also one that an inner block shadows, and
+    /// after the name of the function, its parameters and the variables PL/pgSQL declares.
+    #[pgls_test_utils::db_test]
+    async fn completes_the_variables_of_a_label(pool: PgPool) {
+        let cursor = QueryWithCursorPosition::cursor_marker();
+        let body = Body::new(&pool).await.plpgsql_of(
+            "create function fn(user_id int4) returns void language plpgsql as $$
+            <<top>>
+            declare
+              total int8;
+              user_name text;
+            begin
+              <<inner>>
+              declare
+                total text;
+                later int4 := 1;
+              begin
+                perform 1;
+              end;
+            end $$",
+            1,
+        );
+
+        assert_eq!(
+            body.parameters_at(&format!("select top.{cursor}")).await,
+            ["total: int8 => total", "user_name: text => user_name"]
+        );
+        assert_eq!(
+            body.parameters_at(&format!("select inner.{cursor}")).await,
+            ["later: int4 => later", "total: text => total"]
+        );
+        assert_eq!(
+            body.parameters_at(&format!("select fn.{cursor}")).await,
+            ["found: bool => found", "user_id: int4 => user_id"]
+        );
+        // Not after a name that is no label, nor after two names.
+        for sql in [
+            format!("select other.{cursor}"),
+            format!("select top.total.{cursor}"),
         ] {
             assert_eq!(
                 body.parameters_at(&sql).await,

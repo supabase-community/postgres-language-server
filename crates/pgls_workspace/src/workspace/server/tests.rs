@@ -5696,6 +5696,103 @@ end $$;
     );
 }
 
+/// Labels have hover and a token where they are declared and wherever they are referenced. The
+/// function returns `void`, so PL/pgSQL wraps its labelled block in one of its own.
+#[pgls_test_utils::db_test]
+async fn hover_and_semantic_tokens_of_plpgsql_labels(test_db: PgPool) {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+
+    let path = PgLSPath::new("test.sql");
+    let content = "create function labels(n int) returns void language plpgsql as $$
+<<top>>
+declare
+  total int := 0;
+begin
+  <<scan>>
+  for i in 1..n loop
+    exit scan when top.total > 10;
+    top.total := i;
+  end loop scan;
+end top $$;
+";
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    let hover = |needle: &str| {
+        let offset = content.find(needle).expect("needle in content");
+        workspace
+            .on_hover(OnHoverParams {
+                project_key,
+                path: path.clone(),
+                position: u32::try_from(offset).unwrap().into(),
+                generation: None,
+            })
+            .expect("Unable to hover")
+            .markdown_blocks
+    };
+    let labels = [
+        ("top>>", "**`top`**", "label of a block"),
+        ("scan>>", "**`scan`**", "label of a loop"),
+        ("scan when", "**`scan`**", "label of a loop"),
+        ("top.total >", "**`top`**", "label of a block"),
+        ("top.total :=", "**`top`**", "label of a block"),
+        ("scan;", "**`scan`**", "label of a loop"),
+        ("top $$", "**`top`**", "label of a block"),
+    ];
+    let missing_hovers: Vec<_> = labels
+        .iter()
+        .filter_map(|(needle, name, kind)| {
+            let blocks = hover(needle);
+            (blocks.len() != 1 || !blocks[0].contains(name) || !blocks[0].contains(kind))
+                .then_some((needle, blocks))
+        })
+        .collect();
+
+    let tokens = workspace
+        .pull_semantic_tokens(PullSemanticTokensParams {
+            project_key,
+            path: path.clone(),
+            range: None,
+            generation: None,
+        })
+        .expect("Unable to pull semantic tokens")
+        .tokens
+        .into_iter()
+        .map(|token| (usize::from(token.range.start()), token.kind))
+        .collect::<Vec<_>>();
+    let missing: Vec<_> = labels
+        .iter()
+        .filter(|(needle, ..)| {
+            let offset = content.find(needle).expect("needle in content");
+            !tokens.contains(&(offset, SemanticTokenKind::Namespace))
+        })
+        .collect();
+    assert!(
+        missing_hovers.is_empty() && missing.is_empty(),
+        "hovers: {missing_hovers:#?}\ntokens: {missing:?} not in {tokens:?}"
+    );
+}
+
 /// Hover knows the variables of a `DO` block, an anonymous function without parameters.
 #[pgls_test_utils::db_test]
 async fn hover_of_variables_in_a_do_block(test_db: PgPool) {
@@ -9445,7 +9542,10 @@ end $$;
     );
     assert_eq!(file.definition(file.at("total >", 0)), [(3, "total")]);
     assert_eq!(file.definition(file.at("step;", 0)), [(4, "step")]);
-    assert_eq!(file.definition(file.at("outer.total", 0)), [(3, "total")]);
+    assert_eq!(
+        file.definition(file.at("outer.total", 0) + TextSize::from(6)),
+        [(3, "total")]
+    );
     assert_eq!(
         file.references(file.at("total", 0), true),
         [(3, "total"), (6, "total"), (7, "total"), (9, "outer.total")]
@@ -9571,7 +9671,10 @@ end $$;
     );
     // From a write.
     assert_eq!(file.definition(file.at("total :=", 0)), [(4, "total")]);
-    assert_eq!(file.definition(file.at("blk.total", 0)), [(4, "total")]);
+    assert_eq!(
+        file.definition(file.at("blk.total", 0) + TextSize::from(4)),
+        [(4, "total")]
+    );
     assert_eq!(file.definition(file.at("total from", 0)), [(4, "total")]);
     // A record as a loop variable, and its field as a target.
     assert_eq!(
@@ -9579,6 +9682,58 @@ end $$;
         [(5, "r"), (12, "r"), (13, "r")]
     );
     assert_eq!(file.definition(file.at("c =", 0)), [(6, "c")]);
+}
+
+/// A `<<label>>` declares the label of its block or loop, and `EXIT`, `CONTINUE`, `END` and the
+/// qualifier of a name reference it: in an expression, `outer.total`, and as a target,
+/// `outer.total :=`. Two labels of the same name are two labels.
+#[pgls_test_utils::db_test]
+async fn definition_and_references_of_plpgsql_labels(test_db: PgPool) {
+    let file = NavigationFile::open(
+        &test_db,
+        "create function f(n int) returns int language plpgsql as $$
+<<top>>
+declare
+  total int := 0;
+begin
+  <<scan>>
+  for i in 1..n loop
+    continue scan when i = 2;
+    top.total := top.total + i;
+    declare
+      total int := 1;
+    begin
+      exit scan when top.total > total;
+    end;
+  end loop scan;
+  <<scan>>
+  loop
+    exit scan;
+  end loop;
+  return total;
+end top $$;
+",
+    );
+    assert_eq!(file.definition(file.at("scan when", 0)), [(5, "scan")]);
+    assert_eq!(file.definition(file.at("scan;", 0)), [(5, "scan")]);
+    assert_eq!(file.definition(file.at("scan;", 1)), [(15, "scan")]);
+    assert_eq!(file.definition(file.at("top.total :=", 0)), [(1, "top")]);
+    assert_eq!(file.definition(file.at("top.total +", 0)), [(1, "top")]);
+    assert_eq!(file.definition(file.at("top $$", 0)), [(1, "top")]);
+    // The variable that the label qualifies, past the shadowing one of the inner block.
+    assert_eq!(
+        file.definition(file.at("top.total >", 0) + TextSize::from(4)),
+        [(3, "total")]
+    );
+    assert_eq!(
+        file.references(file.at("scan", 0), true),
+        [(5, "scan"), (7, "scan"), (12, "scan"), (14, "scan")]
+    );
+    assert_eq!(file.references(file.at("scan", 4), false), [(17, "scan")]);
+    assert_eq!(
+        file.references(file.at("top", 0), true),
+        [(1, "top"), (8, "top"), (8, "top"), (12, "top"), (20, "top")]
+    );
 }
 
 /// A name that is a column, not a variable, has no definition or references.

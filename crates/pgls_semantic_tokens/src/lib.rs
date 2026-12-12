@@ -200,6 +200,8 @@ pub fn semantic_tokens_of_references(references: &[Reference], sql: &str) -> Vec
                 }
                 push(parts.last(), SemanticTokenKind::Variable, None);
             }
+            // Like the label of `label.variable`.
+            Reference::Label { .. } => push(parts.last(), SemanticTokenKind::Namespace, None),
             Reference::Cte { .. } => push(parts.last(), SemanticTokenKind::Class, None),
             Reference::Alias { .. } => push(parts.last(), SemanticTokenKind::Variable, None),
             Reference::Schema { name, .. } => {
@@ -231,16 +233,21 @@ pub fn semantic_tokens_of_references(references: &[Reference], sql: &str) -> Vec
 
 /// The semantic tokens of the names that the PL/pgSQL function `names` declares, in the
 /// statement that creates it, see [`PlpgsqlNames::declarations`]: the variables of its blocks
-/// and of its `FOR` loops. Ordered by their start.
+/// and of its `FOR` loops, and the labels of its blocks and loops, like the label of
+/// `label.variable`. Ordered by their start.
 ///
-/// Cost: O(variables).
+/// Cost: O(variables + labels).
 pub fn semantic_tokens_of_declarations(names: &PlpgsqlNames) -> Vec<SemanticToken> {
     let mut tokens: Vec<SemanticToken> = names
         .declarations()
         .filter_map(|reference| {
+            let kind = match reference {
+                Reference::Label { .. } => SemanticTokenKind::Namespace,
+                _ => SemanticTokenKind::Variable,
+            };
             Some(SemanticToken {
                 range: reference.span()?,
-                kind: SemanticTokenKind::Variable,
+                kind,
                 default_library: false,
             })
         })
@@ -251,7 +258,8 @@ pub fn semantic_tokens_of_declarations(names: &PlpgsqlNames) -> Vec<SemanticToke
 
 /// The semantic tokens of the names that the statements of the PL/pgSQL function `names` name
 /// without an expression for them, in the statement `sql` that creates it, see
-/// [`PlpgsqlNames::targets`]: `x` of `x := ...`, and `blk` and `x` of `INTO blk.x`. The scan of
+/// [`PlpgsqlNames::targets`]: `x` of `x := ...`, `blk` and `x` of `INTO blk.x`, and `blk` of
+/// `EXIT blk`. The scan of
 /// the statement sees the body as one string constant, so the parts of a name are read from its
 /// text. Ordered by their start.
 ///
@@ -294,6 +302,7 @@ pub fn semantic_tokens_of_targets(names: &PlpgsqlNames, sql: &str) -> Vec<Semant
             Reference::Parameter { .. } => {
                 (SemanticTokenKind::Function, SemanticTokenKind::Parameter)
             }
+            Reference::Label { .. } => (SemanticTokenKind::Namespace, SemanticTokenKind::Namespace),
             _ => (SemanticTokenKind::Namespace, SemanticTokenKind::Variable),
         };
         let mut push = |part: Option<&std::ops::Range<usize>>, kind| {
