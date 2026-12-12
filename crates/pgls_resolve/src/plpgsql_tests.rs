@@ -3,7 +3,7 @@
 use std::{fmt::Write, sync::Arc, time::Instant};
 
 use pgls_catalog::typing::Type;
-use pgls_catalog::{Catalog, CatalogBase, Snapshot};
+use pgls_catalog::{Catalog, CatalogBase, PostgresType, Snapshot};
 use pgls_postgres_regress::Verdict;
 use pgls_query::{NodeEnum, protobuf::PLpgSqlExpr};
 use pgls_query_ext::{function_body::EmbeddedKind, plpgsql_body::PlpgsqlBody};
@@ -163,7 +163,8 @@ impl<'a> Body<'a> {
     }
 
     /// The function in the test database whose types in `pg_catalog` have their kinds: `record`
-    /// a pseudo-type, the others base types.
+    /// a pseudo-type, the others base types. It also has the base type `public.citext`, like one
+    /// of an extension.
     fn with_type_kinds(mut self) -> Self {
         let mut snapshot = database().snapshot().as_ref().clone();
         for ty in &mut snapshot.types {
@@ -171,6 +172,13 @@ impl<'a> Body<'a> {
                 ty.typtype = if ty.name == "record" { "p" } else { "b" }.into();
             }
         }
+        snapshot.types.push(PostgresType {
+            id: 9100,
+            schema: "public".into(),
+            name: "citext".into(),
+            typtype: "b".into(),
+            ..Default::default()
+        });
         self.database = Some(Arc::new(CatalogBase::new(Arc::new(snapshot))));
         self
     }
@@ -889,6 +897,8 @@ fn unknown_columns_are_reported() {
                 relation: None,
                 column: "nope".into()
             },
+            // The function's label has its parameters, and none is named `nope`.
+            FindingKind::MissingFromClauseEntry { name: "f".into() },
             FindingKind::MissingFromClauseEntry {
                 name: "missing".into()
             },
@@ -1011,10 +1021,24 @@ fn do_blocks() {
         declare n int8;
         begin
           select count(*) into n from users;
-          raise notice '%', inline_code_block.n;
+          raise notice '% %', n, inline_code_block.found;
         end $$",
     )
     .assert_valid();
+    // The label of the block around the body has `FOUND`, not the variables of the body.
+    assert_eq!(
+        Body::new(
+            "do $$
+            declare n int8;
+            begin
+              raise notice '%', inline_code_block.n;
+            end $$",
+        )
+        .findings(),
+        [FindingKind::MissingFromClauseEntry {
+            name: "inline_code_block".into()
+        }]
+    );
 }
 
 #[test]
@@ -1288,20 +1312,35 @@ fn scalar_qualifiers_are_missing_from_clause_entries() {
           n int;
           r record;
           d pos;
+          e citext;
+          u not_a_type;
           a alias for n;
         begin
-          perform n.x, p.x, a.x;
-          perform top.x, r.x, d.x, f.x;
+          perform n.x, p.x, a.x, d.x, e.x;
+          perform top.x, f.x;
+          perform top.n, f.p, r.x, u.x;
           perform n.id from items n;
           perform n.x from (select 1 as n) s;
           declare r int; q int; begin perform r.x, q.id; end;
+          declare r pos; q citext; begin perform r.x, q.id; end;
         end $$",
     )
     .with_type_kinds();
     let missing = |name: &str| FindingKind::MissingFromClauseEntry {
         name: name.to_owned(),
     };
-    assert_eq!(body.findings(), [missing("n"), missing("p"), missing("a")]);
+    assert_eq!(
+        body.findings(),
+        [
+            missing("n"),
+            missing("p"),
+            missing("a"),
+            missing("d"),
+            missing("e"),
+            missing("top"),
+            missing("f"),
+        ]
+    );
 }
 
 #[test]
@@ -1339,21 +1378,14 @@ end $$";
     );
 }
 
-#[test]
-fn fields_of_trigger_rows_have_the_types_of_the_table() {
-    let search_path = vec!["public".to_owned()];
-    let mut catalog = Catalog::from_base(database());
-    for stmt in pgls_query::parse("create table orders (id int8, total numeric);")
-        .expect("valid setup")
-        .stmts()
-    {
-        crate::apply_resolved(&mut catalog, stmt, &search_path);
-    }
-    let row = catalog
-        .type_(Some("public"), "orders", &search_path)
-        .found()
-        .and_then(|info| info.id)
-        .expect("the row type of orders");
+/// The types of `new.id, old.id, new.nope` in a trigger function whose `NEW` and `OLD` are
+/// `row`, resolved against `catalog`, with the findings.
+fn trigger_row_fields(
+    row: TypeInfo,
+    catalog: &Catalog,
+    search_path: &[String],
+) -> Vec<(Vec<Option<Type>>, Vec<FindingKind>)> {
+    let row = Arc::new(row);
     let sql = "create function tg() returns trigger language plpgsql as $$
         begin
           perform new.id, old.id, new.nope;
@@ -1363,12 +1395,12 @@ fn fields_of_trigger_rows_have_the_types_of_the_table() {
         .expect("valid sql")
         .into_root()
         .expect("one statement");
-    let types: Vec<_> = Expression::all(&stmt, sql)
+    Expression::all(&stmt, sql)
         .into_iter()
         .map(|mut expr| {
             expr.function = expr.function.with_trigger_row(row.clone());
             let resolution = expr
-                .resolve(&catalog, &search_path, None)
+                .resolve(catalog, search_path, None)
                 .expect("a resolution");
             let columns = resolution
                 .output
@@ -1382,9 +1414,53 @@ fn fields_of_trigger_rows_have_the_types_of_the_table() {
                 .collect();
             (types, findings)
         })
-        .collect();
+        .collect()
+}
+
+#[test]
+fn fields_of_trigger_rows_have_the_types_of_the_table() {
+    let search_path = vec!["public".to_owned()];
+    let mut catalog = Catalog::from_base(database());
+    for stmt in pgls_query::parse("create table orders (id int8, total numeric);")
+        .expect("valid setup")
+        .stmts()
+    {
+        crate::apply_resolved(&mut catalog, stmt, &search_path);
+    }
+    let row = catalog
+        .type_(Some("public"), "orders", &search_path)
+        .found()
+        .expect("the row type of orders");
     assert_eq!(
-        types,
+        trigger_row_fields(row, &catalog, &search_path),
+        [(
+            vec![int8(), int8(), None],
+            vec![FindingKind::UnknownColumn {
+                relation: Some("new".to_owned()),
+                column: "nope".to_owned(),
+            }]
+        )]
+    );
+}
+
+#[test]
+fn fields_of_trigger_rows_of_tables_the_catalog_doesnt_have_have_their_columns() {
+    let search_path = vec!["public".to_owned()];
+    let catalog = Catalog::from_base(database());
+    let Some(NodeEnum::CreateStmt(create)) =
+        pgls_query::parse("create table orders (id int8, total numeric);")
+            .expect("valid sql")
+            .into_root()
+    else {
+        panic!("a CREATE TABLE");
+    };
+    let row = catalog
+        .created_table(&create, &search_path)
+        .expect("the table it creates")
+        .row_type();
+    assert_eq!(row.id, None);
+    assert_eq!(
+        trigger_row_fields(row, &catalog, &search_path),
         [(
             vec![int8(), int8(), None],
             vec![FindingKind::UnknownColumn {
@@ -1408,7 +1484,7 @@ fn dynamic_parameters_of_trigger_rows_have_the_types_of_the_table() {
     let row = catalog
         .type_(Some("public"), "orders", &search_path)
         .found()
-        .and_then(|info| info.id)
+        .map(Arc::new)
         .expect("the row type of orders");
     let sql = "create function tg() returns trigger language plpgsql as $$
         begin

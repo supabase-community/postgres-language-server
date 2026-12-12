@@ -108,13 +108,9 @@ from
 order by noabort_increasing nulls first
 limit 5;
 
-create index abbrev_abort_uuids__noabort_increasing_idx on abbrev_abort_uuids using btree (
-  noabort_increasing
-);
+create index abbrev_abort_uuids__noabort_increasing_idx on abbrev_abort_uuids (noabort_increasing);
 
-create index abbrev_abort_uuids__noabort_decreasing_idx on abbrev_abort_uuids using btree (
-  noabort_decreasing
-);
+create index abbrev_abort_uuids__noabort_decreasing_idx on abbrev_abort_uuids (noabort_decreasing);
 
 select
   id,
@@ -152,13 +148,9 @@ from
 order by noabort_decreasing
 limit 5;
 
-create index abbrev_abort_uuids__abort_increasing_idx on abbrev_abort_uuids using btree (
-  abort_increasing
-);
+create index abbrev_abort_uuids__abort_increasing_idx on abbrev_abort_uuids (abort_increasing);
 
-create index abbrev_abort_uuids__abort_decreasing_idx on abbrev_abort_uuids using btree (
-  abort_decreasing
-);
+create index abbrev_abort_uuids__abort_decreasing_idx on abbrev_abort_uuids (abort_decreasing);
 
 select
   id,

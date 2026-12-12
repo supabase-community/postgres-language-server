@@ -1000,122 +1000,110 @@ create table test_jsonb_mutability (
   b int
 );
 
-create index on test_jsonb_mutability using btree ((json_query(js, '$')));
+create index on test_jsonb_mutability ((json_query(js, '$')));
 
-create index on test_jsonb_mutability using btree ((json_query(js, '$.a[0]')));
+create index on test_jsonb_mutability ((json_query(js, '$.a[0]')));
 
-create index on test_jsonb_mutability using btree (
-  (json_query(js, '$.time()'))
-);
+create index on test_jsonb_mutability ((json_query(js, '$.time()')));
 
-create index on test_jsonb_mutability using btree (
-  (json_query(js, '$.date()'))
-);
+create index on test_jsonb_mutability ((json_query(js, '$.date()')));
 
-create index on test_jsonb_mutability using btree (
-  (json_query(js, '$.time_tz()'))
-);
+create index on test_jsonb_mutability ((json_query(js, '$.time_tz()')));
 
-create index on test_jsonb_mutability using btree (
-  (json_query(js, '$.timestamp()'))
-);
+create index on test_jsonb_mutability ((json_query(js, '$.timestamp()')));
 
-create index on test_jsonb_mutability using btree (
-  (json_query(js, '$.timestamp_tz()'))
-);
+create index on test_jsonb_mutability ((json_query(js, '$.timestamp_tz()')));
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.a ? (@.date() < $.time_tz())'))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.a ? (@.date() < $.time())'))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.a ? (@.time() < $.time())'))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.a ? (@.time() < $.time_tz())'))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.a ? (@.timestamp() < $.timestamp_tz())'))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.a ? (@.timestamp_tz() < $.timestamp_tz())'))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.a ? (@.time() < $.datetime("HH:MI TZH"))'))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.a ? (@.date() < $.datetime("HH:MI TZH"))'))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.a ? (@.timestamp() < $.datetime("HH:MI TZH"))'))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.a ? (@.timestamp() < $.datetime("HH:MI"))'))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.a ? (@.timestamp_tz() < $.datetime("HH:MI TZH"))'))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.a ? (@.timestamp_tz() < $.datetime("HH:MI"))'))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.date() < $x' passing cast('12:34' as timetz) as x))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.date() < $x' passing cast('1234' as int) as x))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.a ? (@.timestamp(2) < $.timestamp(3))'))
 );
 
-create index on test_jsonb_mutability using btree (
-  (json_query(js, '$.datetime()'))
-);
+create index on test_jsonb_mutability ((json_query(js, '$.datetime()')));
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.a ? (@ < $.datetime())'))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.a ? (@.datetime() < $.datetime())'))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.a ? (@.datetime() < $.datetime("HH:MI TZH"))'))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.a ? (@.datetime("HH:MI TZH") < $.datetime("HH:MI TZH"))'))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.a ? (@.datetime("HH:MI") < $.datetime("YY-MM-DD HH:MI"))'))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(
     js,
     '$.a ? (@.datetime("HH:MI TZH") < $.datetime("YY-MM-DD HH:MI"))'
   ))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(
     js,
     '$.datetime("HH:MI TZH") < $x'
@@ -1123,7 +1111,7 @@ create index on test_jsonb_mutability using btree (
   ))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(
     js,
     '$.datetime("HH:MI TZH") < $y'
@@ -1131,15 +1119,15 @@ create index on test_jsonb_mutability using btree (
   ))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.datetime() < $x' passing cast('12:34' as timetz) as x))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(js, '$.datetime() < $x' passing cast('1234' as int) as x))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(
     js,
     '$.datetime() ? (@ == $x)'
@@ -1147,7 +1135,7 @@ create index on test_jsonb_mutability using btree (
   ))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(
     js,
     '$.datetime("YY-MM-DD") ? (@ == $x)'
@@ -1155,7 +1143,7 @@ create index on test_jsonb_mutability using btree (
   ))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(
     js,
     '$[1, $.a ? (@.datetime() == $x)]'
@@ -1163,7 +1151,7 @@ create index on test_jsonb_mutability using btree (
   ))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(
     js,
     '$[1, 0 to $.a ? (@.datetime() == $x)]'
@@ -1171,7 +1159,7 @@ create index on test_jsonb_mutability using btree (
   ))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_query(
     js,
     '$[1, $.a ? (@.datetime("HH:MI") == $x)]'
@@ -1179,7 +1167,7 @@ create index on test_jsonb_mutability using btree (
   ))
 );
 
-create index on test_jsonb_mutability using btree (
+create index on test_jsonb_mutability (
   (json_value(js, '$' default cast(random() as int) on error))
 );
 

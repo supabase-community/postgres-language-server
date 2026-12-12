@@ -176,7 +176,7 @@ fn constraint_and_index_names_lose_redundant_quotes_only() {
     );
     assert_eq!(
         format(r#"CREATE INDEX "Idx_Mixed" ON "user" ("select", "Name")"#),
-        r#"create index "Idx_Mixed" on "user" using btree ("select", "Name");"#
+        r#"create index "Idx_Mixed" on "user" ("select", "Name");"#
     );
 }
 
@@ -278,7 +278,7 @@ where deleted_at is null;"
     );
     assert_eq!(
         format(r#"CREATE INDEX "idx_t_a" ON "public"."t" USING btree ("a") WHERE "b" IS NULL;"#),
-        "create index idx_t_a on public.t using btree (a) where b is null;"
+        "create index idx_t_a on public.t (a) where b is null;"
     );
 }
 
@@ -394,7 +394,7 @@ fn identifiers_longer_than_postgres_keeps_are_written_in_full() {
 fn a_unique_index_includes_before_nulls_not_distinct() {
     assert_eq!(
         format("CREATE UNIQUE INDEX i ON ONLY t USING btree (a) INCLUDE (b) NULLS NOT DISTINCT"),
-        "create unique index i on only t using btree (a) include (b) nulls not distinct;"
+        "create unique index i on only t (a) include (b) nulls not distinct;"
     );
 }
 

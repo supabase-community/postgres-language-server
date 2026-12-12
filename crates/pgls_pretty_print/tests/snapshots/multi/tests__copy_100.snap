@@ -168,7 +168,7 @@ order by cast(cast(tableoid as regclass) as name);
 
 truncate parted_copytest;
 
-create index on parted_copytest using btree (b);
+create index on parted_copytest (b);
 
 drop trigger part_ins_trig on parted_copytest_a2;
 

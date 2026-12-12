@@ -2,7 +2,10 @@ use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, PlpgsqlFunctionCont
 use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
-use pgls_query::{NodeEnum, protobuf::p_lpg_sql_stmt::Node};
+use pgls_query::{
+    NodeEnum,
+    protobuf::{PLpgSqlStmt, p_lpg_sql_stmt::Node},
+};
 use pgls_text_size::TextRange;
 use std::borrow::Cow;
 
@@ -31,10 +34,13 @@ declare_lint_rule! {
     /// Utility statements return no rows either, except `EXPLAIN`, `SHOW`, and `CALL`, `FETCH`
     /// and `EXECUTE` depending on what they run
     /// ([`UtilityReturnsTuples`](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/tcop/utility.c#L2044)).
-    /// So a cursor and `RETURN QUERY` can't run a transaction command, `COPY` or DDL, and a
-    /// cursor can't be opened over a constant string with several statements ("cannot open
-    /// multi-query plan as cursor"). `RETURN QUERY EXECUTE` runs each statement of the string,
-    /// which must all return rows, and the `INTO` of an `EXECUTE` takes the rows of the last one.
+    /// So a cursor and `RETURN QUERY` can't run a transaction command, `COPY` or DDL, or a
+    /// `CALL` of a procedure without output parameters, whose result type isn't `record` (with
+    /// the catalog, when every procedure of its name has none). A cursor can't be opened over a
+    /// constant string with several statements or none ("cannot open multi-query plan as
+    /// cursor"). `RETURN QUERY EXECUTE` runs each statement of the string, which must all return
+    /// rows, and fails on one without a statement, like `''` ("empty query does not return
+    /// tuples"). The `INTO` of an `EXECUTE` takes the rows of the last one.
     ///
     /// `EXECUTE` fails on a `SELECT INTO` as the last statement of the string, which sets its
     /// result: "EXECUTE of SELECT ... INTO is not implemented"
@@ -100,10 +106,14 @@ impl LinterRule for NoIntoWithoutReturning {
                 Some(Node::StmtDynexecute(execute)) => {
                     Self::execute_without_rows(plpgsql, index, execute.into)
                 }
-                Some(Node::StmtReturnQuery(_)) => Self::return_query_without_rows(plpgsql, index),
-                Some(Node::StmtOpen(_)) => Self::cursor_without_rows(plpgsql, index, "OPEN"),
+                Some(Node::StmtReturnQuery(_)) => {
+                    Self::return_query_without_rows(ctx, plpgsql, index, stmt)
+                }
+                Some(Node::StmtOpen(_)) => {
+                    Self::cursor_without_rows(ctx, plpgsql, index, stmt, "OPEN")
+                }
                 Some(Node::StmtFors(_) | Node::StmtForc(_) | Node::StmtDynfors(_)) => {
-                    Self::cursor_without_rows(plpgsql, index, "FOR loop")
+                    Self::cursor_without_rows(ctx, plpgsql, index, stmt, "FOR loop")
                 }
                 _ => None,
             })
@@ -130,12 +140,24 @@ impl NoIntoWithoutReturning {
 
     /// The command of a statement that a cursor or `RETURN QUERY` can't run: one of
     /// [`Self::command_without_rows`], or the command tag of a utility statement without a
-    /// result, see [`NodeEnum::utility_returns_tuples`].
-    fn command_without_tuples(root: &NodeEnum) -> Option<Cow<'static, str>> {
-        match root.utility_returns_tuples() {
-            None => Self::command_without_rows(root).map(Cow::Borrowed),
-            Some(true) => None,
-            Some(false) => root.command_tag(),
+    /// result, see [`NodeEnum::utility_returns_tuples`], also of a `CALL` of a procedure without
+    /// output arguments, see [`Catalog::call_returns_tuples`](pgls_catalog::Catalog::call_returns_tuples).
+    fn command_without_tuples(
+        ctx: &LinterRuleContext<Self>,
+        root: &NodeEnum,
+    ) -> Option<Cow<'static, str>> {
+        match (root.utility_returns_tuples(), root) {
+            (None, _) => Self::command_without_rows(root).map(Cow::Borrowed),
+            (Some(true), NodeEnum::CallStmt(call))
+                if ctx
+                    .catalog()
+                    .call_returns_tuples(call, ctx.session().search_path())
+                    == Some(false) =>
+            {
+                root.command_tag()
+            }
+            (Some(true), _) => None,
+            (Some(false), _) => root.command_tag(),
         }
     }
 
@@ -199,6 +221,25 @@ impl NoIntoWithoutReturning {
         }
     }
 
+    /// Whether `stmt`, the statement at `index`, runs dynamic SQL whose query is a string
+    /// constant without a statement, see [`PLpgSqlExpr::is_empty_query`]. Only parsed when the
+    /// string has no statement in [`PlpgsqlFunctionContext::dynamic_queries`].
+    ///
+    /// [`PLpgSqlExpr::is_empty_query`]: pgls_query::protobuf::PLpgSqlExpr::is_empty_query
+    fn runs_empty_query(
+        plpgsql: &PlpgsqlFunctionContext<'_>,
+        index: usize,
+        stmt: &PLpgSqlStmt,
+    ) -> bool {
+        plpgsql
+            .dynamic_queries()
+            .get(index)
+            .is_some_and(Vec::is_empty)
+            && stmt
+                .dynamic_query()
+                .is_some_and(|query| query.is_empty_query())
+    }
+
     fn into_diagnostic(command: &str, range: Option<TextRange>) -> LinterDiagnostic {
         LinterDiagnostic::new(
             rule_category!(),
@@ -212,16 +253,32 @@ impl NoIntoWithoutReturning {
         .note("Add RETURNING with the values to store, or use GET DIAGNOSTICS for the number of rows.")
     }
 
-    /// The finding of an `OPEN` or a `FOR` loop, `cursor`, over a statement that a cursor can't
-    /// run, see [`Self::command_without_tuples`], or over constant dynamic SQL with several
-    /// statements ([`SPI_cursor_open_internal`]).
+    /// The finding of an `OPEN` or a `FOR` loop, `cursor`, the statement `stmt` at `index`, over
+    /// a statement that a cursor can't run, see [`Self::command_without_tuples`], or over
+    /// constant dynamic SQL with several statements or none ([`SPI_cursor_open_internal`]).
     ///
     /// [`SPI_cursor_open_internal`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L1594
     fn cursor_without_rows(
+        ctx: &LinterRuleContext<Self>,
         plpgsql: &PlpgsqlFunctionContext<'_>,
         index: usize,
+        stmt: &PLpgSqlStmt,
         cursor: &str,
     ) -> Option<LinterDiagnostic> {
+        if Self::runs_empty_query(plpgsql, index, stmt) {
+            return Some(
+                LinterDiagnostic::new(
+                    rule_category!(),
+                    plpgsql.statement_range(index),
+                    markup! { "This "{cursor}" opens a cursor over a string without a statement." },
+                )
+                .detail(
+                    None,
+                    "Postgres fails with \"cannot open multi-query plan as cursor\" when it runs it.",
+                )
+                .note("Open the cursor over a query."),
+            );
+        }
         if let Some([first, .., last]) = plpgsql.dynamic_queries().get(index).map(Vec::as_slice) {
             return Some(
                 LinterDiagnostic::new(
@@ -237,7 +294,7 @@ impl NoIntoWithoutReturning {
             );
         }
         let (root, range) = Self::query(plpgsql, index)?;
-        let command = Self::command_without_tuples(root)?;
+        let command = Self::command_without_tuples(ctx, root)?;
         let note = match command.as_ref() {
             "INSERT" | "UPDATE" | "DELETE" | "MERGE" => {
                 "Add RETURNING with the values to loop over, or run the statement on its own."
@@ -260,18 +317,35 @@ impl NoIntoWithoutReturning {
         )
     }
 
-    /// The finding of a `RETURN QUERY` of a statement that returns no rows, see
-    /// [`Self::command_without_tuples`], or of a `RETURN QUERY EXECUTE` of a string constant with
-    /// one: Postgres needs rows from each of its statements ([`_SPI_execute_plan`]).
+    /// The finding of a `RETURN QUERY`, the statement `stmt` at `index`, of a statement that
+    /// returns no rows, see [`Self::command_without_tuples`], or of a `RETURN QUERY EXECUTE` of
+    /// a string constant with one or without a statement: Postgres needs rows from each of its
+    /// statements, and at least one ([`_SPI_execute_plan`]).
     ///
-    /// [`_SPI_execute_plan`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L2552
+    /// [`_SPI_execute_plan`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/spi.c#L2487
     fn return_query_without_rows(
+        ctx: &LinterRuleContext<Self>,
         plpgsql: &PlpgsqlFunctionContext<'_>,
         index: usize,
+        stmt: &PLpgSqlStmt,
     ) -> Option<LinterDiagnostic> {
+        if Self::runs_empty_query(plpgsql, index, stmt) {
+            return Some(
+                LinterDiagnostic::new(
+                    rule_category!(),
+                    plpgsql.statement_range(index),
+                    markup! { "This RETURN QUERY EXECUTE runs a string without a statement." },
+                )
+                .detail(
+                    None,
+                    "Postgres fails with \"empty query does not return tuples\" when it runs it.",
+                )
+                .note("Return the rows of a query."),
+            );
+        }
         let (command, range) = match plpgsql.queries().get(index).and_then(Option::as_ref) {
             Some(root) => (
-                Self::command_without_tuples(root)?,
+                Self::command_without_tuples(ctx, root)?,
                 plpgsql.statement_range(index),
             ),
             None => plpgsql
@@ -280,7 +354,7 @@ impl NoIntoWithoutReturning {
                 .iter()
                 .find_map(|query| {
                     Some((
-                        Self::command_without_tuples(&query.root)?,
+                        Self::command_without_tuples(ctx, &query.root)?,
                         Some(query.range),
                     ))
                 })?,

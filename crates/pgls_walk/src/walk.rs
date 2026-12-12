@@ -117,8 +117,9 @@ pub struct Walk {
 /// - The statements and expressions of PL/pgSQL bodies are visited with the function's variables
 ///   in scope. They don't run either, but each sees the changes of the statements of its body
 ///   before it, see [`AnalysedFileContext::apply_body_statement`]. Those of a `DO` block see the
-///   catalog from before it, which it taints after them, and change the session, since they run
-///   with the `DO`, see [`AnalysedFileContext::in_do_block`].
+///   catalog from before it and change the session, since they run with the `DO`, see
+///   [`AnalysedFileContext::in_do_block`]. After them, the `DO` taints the catalog if its body
+///   may change it, like the body of a PL/pgSQL function, see [`CatalogFunctions`].
 /// - The names of a statement with identifier parameters, like psql's `:name`, are placeholders.
 ///   Such a statement is visited and applied to the session (its locks and its effect on the
 ///   transaction), but if it may change the catalog, it taints it instead of being applied to it.
@@ -333,10 +334,17 @@ pub fn walk_statements(
             } else if stmt.function.is_some() {
                 catalog_functions.record_body_statement(stmt, &file_context);
             }
-            file_context.next(runs, !placeholders);
-
-            if stmt.function.is_none() {
+            if runs {
                 catalog_functions.end_body();
+            }
+            // A `DO` block that only reads or writes rows leaves the catalog as it is.
+            let updates_catalog = !placeholders
+                && !(runs
+                    && matches!(*stmt.root, pgls_query::NodeEnum::DoStmt(_))
+                    && !catalog_functions.body_may_change_catalog(stmt, false));
+            file_context.next(runs, updates_catalog);
+
+            if runs {
                 if catalog_functions.called_by(&stmt.root) {
                     file_context.taint_catalog();
                 } else {
@@ -398,8 +406,8 @@ fn skip_unparsable<'a>(
 /// - SQL functions may if a statement of their body may, unless Postgres rejects their body, see
 ///   [`Self::record_body_statement`].
 /// - PL/pgSQL functions may if their body has a statement that may, or dynamic SQL, see
-///   [`crate::plpgsql::may_change_catalog`], unless Postgres rejects their body, see
-///   [`Self::record_function`].
+///   [`Self::body_may_change_catalog`], unless Postgres rejects their body, see
+///   [`Self::record_function`]. So may a `DO` block, which runs its body in place.
 /// - Functions in other languages, like PL/Python or C, always may, except `internal` ones: they
 ///   are built-in functions under another name, and calls to database functions don't taint the
 ///   catalog.
@@ -409,7 +417,7 @@ fn skip_unparsable<'a>(
 ///
 /// Cost: one pass over the nodes of each statement that runs, once the file created such a
 /// function, and of each statement of a function body. A PL/pgSQL body is parsed once, when the
-/// statement that creates the function runs. The statements of a SQL body from the first one
+/// statement that creates the function or the `DO` block runs. The statements of a SQL body from the first one
 /// that may change the catalog on are resolved, which lint does anyway.
 #[derive(Clone, Default)]
 struct CatalogFunctions {
@@ -520,21 +528,36 @@ impl CatalogFunctions {
             return;
         }
         let may_change_catalog = language != Language::PlPgSql
-            || stmt
-                .plpgsql_body()
-                .is_none_or(|body| match body.compiled() {
-                    PlpgsqlCompiled::Function(function) => crate::plpgsql::may_change_catalog(
-                        function,
-                        |stmt| self.called_by(stmt),
-                        |name| self.names.contains(name),
-                        !self.names.is_empty(),
-                    ),
-                    PlpgsqlCompiled::RejectedWithoutCatalog(_) => true,
-                    PlpgsqlCompiled::Rejected(_) => !check_function_bodies,
-                });
+            || self.body_may_change_catalog(stmt, !check_function_bodies);
         if may_change_catalog {
             Arc::make_mut(&mut self.names).insert(name.to_owned());
         }
+    }
+
+    /// Whether running the PL/pgSQL body of `stmt`, a `CREATE FUNCTION` or a `DO` block, may
+    /// change the catalog, see [`crate::plpgsql::may_change_catalog`]. It may if the body isn't
+    /// one that the walk can read, like a `DO` block in another language, or if libpg_query can't
+    /// compile it without a catalog. A body that Postgres rejects only runs if
+    /// `runs_if_rejected`: Postgres creates a function without compiling its body while
+    /// `check_function_bodies` is off, but it always compiles the body of a `DO` block before it
+    /// runs it ([`plpgsql_inline_handler`]).
+    ///
+    /// Cost: see [`crate::plpgsql::may_change_catalog`], and [`AnalysableStatement::plpgsql_body`]
+    /// unless the caller passed the body.
+    ///
+    /// [`plpgsql_inline_handler`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_handler.c#L316
+    fn body_may_change_catalog(&self, stmt: &AnalysableStatement, runs_if_rejected: bool) -> bool {
+        stmt.plpgsql_body()
+            .is_none_or(|body| match body.compiled() {
+                PlpgsqlCompiled::Function(function) => crate::plpgsql::may_change_catalog(
+                    function,
+                    |stmt| self.called_by(stmt),
+                    |name| self.names.contains(name),
+                    !self.names.is_empty(),
+                ),
+                PlpgsqlCompiled::RejectedWithoutCatalog(_) => true,
+                PlpgsqlCompiled::Rejected(_) => runs_if_rejected,
+            })
     }
 
     /// Whether `stmt` calls one of the functions. Creating a function doesn't call the
@@ -882,6 +905,15 @@ mod tests {
     /// file context before it. Returns the catalog after the statements.
     fn walk_file(
         sql: &str,
+        visit: impl FnMut(&AnalysableStatement, &crate::AnalysedFileContext),
+    ) -> pgls_catalog::Catalog {
+        walk_file_on(None, sql, visit)
+    }
+
+    /// [`walk_file`] on the database `catalog_base`.
+    fn walk_file_on(
+        catalog_base: Option<std::sync::Arc<pgls_catalog::CatalogBase>>,
+        sql: &str,
         mut visit: impl FnMut(&AnalysableStatement, &crate::AnalysedFileContext),
     ) -> pgls_catalog::Catalog {
         let statement_ranges = pgls_statement_splitter::split(sql).ranges;
@@ -899,7 +931,7 @@ mod tests {
                 stmts: &stmts,
                 unparsable: &[],
                 statement_ranges: &statement_ranges,
-                catalog_base: None,
+                catalog_base,
                 search_path: &["public".into()],
                 sections: &[],
                 end: TextSize::of(sql),
@@ -1038,6 +1070,106 @@ select 1;";
                 ("select 1;", false, true, false),
             ]
         );
+    }
+
+    #[test]
+    fn do_blocks_that_only_change_rows_dont_taint_the_catalog() {
+        let sql = "do $$ begin insert into missing_a values (1); end $$;
+do $$ begin insert into missing_b values (1); end $$;
+select * from missing_c;";
+        let mut seen = Vec::new();
+        walk_file_on(
+            Some(std::sync::Arc::new(pgls_catalog::CatalogBase::empty())),
+            sql,
+            |stmt, file_context| {
+                seen.push((
+                    stmt.sql.clone().unwrap(),
+                    file_context.catalog().is_tainted(),
+                    !file_context.resolution(stmt).findings.is_empty(),
+                ));
+            },
+        );
+        let seen: Vec<_> = seen
+            .iter()
+            .map(|(sql, tainted, findings)| (sql.as_str(), *tainted, *findings))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (
+                    "do $$ begin insert into missing_a values (1); end $$;",
+                    false,
+                    false
+                ),
+                ("insert into missing_a values (1)", false, true),
+                (
+                    "do $$ begin insert into missing_b values (1); end $$;",
+                    false,
+                    false
+                ),
+                ("insert into missing_b values (1)", false, true),
+                ("select * from missing_c;", false, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn do_blocks_that_may_change_the_catalog_taint_it() {
+        let tainted = |do_block: &str| {
+            let sql = format!(
+                "create function create_and_insert() returns void language sql as 'body';
+                {do_block}; select 1;"
+            );
+            WalkedFile::with_function_body(&sql, "create table ddl_test (f1 int);")
+                .tainted()
+                .0
+        };
+        let plpgsql = |body: &str| tainted(&format!("do $$ declare t text; begin {body} end $$"));
+        assert_eq!(plpgsql("create table t (a int);"), [false, false, true]);
+        assert_eq!(
+            plpgsql("execute 'create table t (a int)';"),
+            [false, false, true]
+        );
+        assert_eq!(plpgsql("execute 'drop table ' || t;"), [false, false, true]);
+        assert_eq!(
+            plpgsql("perform create_and_insert();"),
+            [false, false, true]
+        );
+        assert_eq!(
+            plpgsql("insert into t values (1); execute 'select 1'; perform 1;"),
+            [false, false, false]
+        );
+        // Postgres rejects the body before it runs any of it.
+        assert_eq!(
+            plpgsql("create table t (a int); return 1;"),
+            [false, false, false]
+        );
+        assert_eq!(
+            tainted("do language plpython3u $$pass$$"),
+            [false, false, true]
+        );
+    }
+
+    #[test]
+    fn do_blocks_are_looked_at_in_linear_time() {
+        LinearTime::new(
+            "walking DO blocks",
+            |statements| {
+                let sql = format!(
+                    "create function create_and_insert() returns void language sql as 'body';\n{}",
+                    "do $$ declare x int; begin insert into t values (1); x := x + 1; end $$;\n"
+                        .repeat(statements)
+                );
+                WalkedFile::with_function_body(&sql, "create table ddl_test (f1 int);")
+            },
+            |file| {
+                let (tainted, elapsed) = file.tainted();
+                assert!(tainted.iter().all(|tainted| !tainted));
+                elapsed
+            },
+        )
+        .calibrated_to(CALIBRATED_TIME_MIN)
+        .assert();
     }
 
     #[test]

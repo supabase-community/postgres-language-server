@@ -7,7 +7,7 @@ create table room (
   comment text
 );
 
-create unique index room_rno on room using btree (roomno bpchar_ops);
+create unique index room_rno on room (roomno bpchar_ops);
 
 create table wslot (
   slotname char(20),
@@ -16,14 +16,14 @@ create table wslot (
   backlink char(20)
 );
 
-create unique index wslot_name on wslot using btree (slotname bpchar_ops);
+create unique index wslot_name on wslot (slotname bpchar_ops);
 
 create table pfield (
   name text,
   comment text
 );
 
-create unique index pfield_name on pfield using btree (name text_ops);
+create unique index pfield_name on pfield (name text_ops);
 
 create table pslot (
   slotname char(20),
@@ -32,7 +32,7 @@ create table pslot (
   backlink char(20)
 );
 
-create unique index pslot_name on pslot using btree (slotname bpchar_ops);
+create unique index pslot_name on pslot (slotname bpchar_ops);
 
 create table pline (
   slotname char(20),
@@ -41,7 +41,7 @@ create table pline (
   backlink char(20)
 );
 
-create unique index pline_name on pline using btree (slotname bpchar_ops);
+create unique index pline_name on pline (slotname bpchar_ops);
 
 create table hub (
   name char(14),
@@ -49,7 +49,7 @@ create table hub (
   nslots int
 );
 
-create unique index hub_name on hub using btree (name bpchar_ops);
+create unique index hub_name on hub (name bpchar_ops);
 
 create table hslot (
   slotname char(20),
@@ -58,16 +58,16 @@ create table hslot (
   slotlink char(20)
 );
 
-create unique index hslot_name on hslot using btree (slotname bpchar_ops);
+create unique index hslot_name on hslot (slotname bpchar_ops);
 
-create index hslot_hubname on hslot using btree (hubname bpchar_ops);
+create index hslot_hubname on hslot (hubname bpchar_ops);
 
 create table system (
   name text,
   comment text
 );
 
-create unique index system_name on system using btree (name text_ops);
+create unique index system_name on system (name text_ops);
 
 create table iface (
   slotname char(20),
@@ -76,7 +76,7 @@ create table iface (
   slotlink char(20)
 );
 
-create unique index iface_name on iface using btree (slotname bpchar_ops);
+create unique index iface_name on iface (slotname bpchar_ops);
 
 create table phone (
   slotname char(20),
@@ -84,7 +84,7 @@ create table phone (
   slotlink char(20)
 );
 
-create unique index phone_name on phone using btree (slotname bpchar_ops);
+create unique index phone_name on phone (slotname bpchar_ops);
 
 create function tg_room_au()
 returns trigger

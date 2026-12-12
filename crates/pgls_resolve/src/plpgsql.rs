@@ -12,7 +12,9 @@
 
 use std::sync::Arc;
 
-use pgls_catalog::typing::{Type, TypeId, lookup_rowtype_domain, normalize_type_name};
+use pgls_catalog::typing::{
+    Decision, Type, TypeId, lookup_rowtype_domain, normalize_type_name, type_is_rowtype,
+};
 use pgls_catalog::{Behavior, Catalog, TypeInfo, TypeKind};
 use pgls_query::protobuf::{
     CreateFunctionStmt, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlPromiseType, PLpgSqlResolveOption,
@@ -179,11 +181,31 @@ impl PlpgsqlVariable {
     /// [`plpgsql_parse_wordrowtype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1667
     /// [`build_datatype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1974
     pub(crate) fn row_type(&self, catalog: &Catalog, search_path: &[String]) -> Option<TypeInfo> {
-        let (schema, name) = self.row_type_name.as_ref()?;
-        let info = catalog
-            .type_(schema.as_deref(), name, search_path)
-            .found()?;
+        let info = self.named_type(catalog, search_path)?;
         lookup_rowtype_domain(catalog, info).filter(|info| info.kind == Some(TypeKind::Composite))
+    }
+
+    /// The type that [`Self::row_type_name`] names, if the catalog knows it.
+    ///
+    /// Cost: a type lookup.
+    fn named_type(&self, catalog: &Catalog, search_path: &[String]) -> Option<TypeInfo> {
+        let (schema, name) = self.row_type_name.as_ref()?;
+        catalog.type_(schema.as_deref(), name, search_path).found()
+    }
+
+    /// Whether the variable's type is certainly not a row, so that PL/pgSQL compiles it as a
+    /// scalar ([`build_datatype`]): a type of [`Self::type_name`], or one outside `pg_catalog`
+    /// whose kind the catalog knows, like a domain over a scalar, an enum or a range, which
+    /// libpg_query compiles as a record. Not a type the catalog doesn't know.
+    ///
+    /// Cost: a type lookup, and one per domain.
+    ///
+    /// [`build_datatype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1974
+    pub(crate) fn is_scalar_in(&self, catalog: &Catalog, search_path: &[String]) -> bool {
+        let ty = self
+            .type_in(catalog, search_path)
+            .or_else(|| self.named_type(catalog, search_path)?.id.map(Type::Named));
+        ty.is_some_and(|ty| type_is_rowtype(catalog, &ty) == Decision::Known(false))
     }
 
     /// The schema and name of the type that the declared type names, see
@@ -444,13 +466,15 @@ impl PlpgsqlNames {
     /// where the variables whose `dno` is below `declared_before` are declared, with how many of
     /// the names it takes. Port of [`plpgsql_ns_lookup`]: in each block from the innermost out,
     /// the first name as a variable, alias or, in the function's own block, parameter, unless it
-    /// is a scalar variable of a type that libpg_query knows, taking one name. Then, if the block's label is the first name, the
-    /// second name in the block, unless it is a scalar variable and there is a third name,
-    /// taking two. `params` are the function's parameters, whose types aren't known here, so a
-    /// parameter matches like a record. [`PlpgsqlName::Alias`] if an alias whose target or block
-    /// isn't known may be the name, like [`Self::lookup_at`].
+    /// is a scalar variable of a type that libpg_query knows, or with `catalog`, that the catalog
+    /// knows, see [`PlpgsqlVariable::is_scalar_in`], taking one name. Then, if the block's label
+    /// is the first name, the second name in the block, unless it is a scalar variable and there
+    /// is a third name, taking two. `params` are the function's parameters, whose types aren't
+    /// known here, so a parameter matches like a record. [`PlpgsqlName::Alias`] if an alias whose
+    /// target or block isn't known may be the name, like [`Self::lookup_at`].
     ///
-    /// Cost: O(depth of the blocks × (variables of a block + aliases + parameters)).
+    /// Cost: O(depth of the blocks × (variables of a block + aliases + parameters)), and with
+    /// `catalog` a type lookup per variable of the name whose type libpg_query doesn't know.
     ///
     /// [`plpgsql_ns_lookup`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_funcs.c#L130
     fn lookup_qualified_at(
@@ -459,6 +483,7 @@ impl PlpgsqlNames {
         declared_before: usize,
         names: &[&str],
         params: &[FunctionParam],
+        catalog: Option<(&Catalog, &[String])>,
     ) -> Option<(PlpgsqlName, usize)> {
         let [first, second, ..] = names else {
             return None;
@@ -471,10 +496,12 @@ impl PlpgsqlNames {
                 // A variable whose type libpg_query doesn't know may be a record.
                 PlpgsqlName::Variable(variable) => {
                     !qualified
-                        || self
-                            .variables
-                            .get(variable)
-                            .is_some_and(|variable| variable.record || variable.type_name.is_none())
+                        || self.variables.get(variable).is_some_and(|variable| {
+                            (variable.record || variable.type_name.is_none())
+                                && !catalog.is_some_and(|(catalog, search_path)| {
+                                    variable.is_scalar_in(catalog, search_path)
+                                })
+                        })
                 }
                 PlpgsqlName::Param(_) | PlpgsqlName::Alias => true,
             };
@@ -598,7 +625,7 @@ impl PlpgsqlNames {
                     .map(PlpgsqlName::Param)
             }),
             names => self
-                .lookup_qualified_at(block, declared_before, names, params)
+                .lookup_qualified_at(block, declared_before, names, params, None)
                 .map(|(found, _)| found),
         };
         found.filter(|&found| found != PlpgsqlName::Alias)
@@ -698,7 +725,7 @@ impl PlpgsqlNames {
                 [first, second] => block
                     .and_then(|block| {
                         let names = [first.as_str(), second.as_str()];
-                        self.lookup_qualified_at(block, variable.dno, &names, params)
+                        self.lookup_qualified_at(block, variable.dno, &names, params, None)
                     })
                     .and_then(|(found, used)| (used == 2).then_some(found)),
                 _ => None,
@@ -763,9 +790,9 @@ pub struct PlpgsqlScope {
     /// Only variables with a lower `dno` are declared before the expression: the default value
     /// of a variable only sees the variables declared before it in its block.
     declared_before: usize,
-    /// The row type of `NEW` and `OLD`, if the caller knows the table of the triggers that run
-    /// the function, see [`FunctionContext::with_trigger_row`].
-    trigger_row: Option<TypeId>,
+    /// The row of `NEW` and `OLD`, if the caller knows the table of the triggers that run the
+    /// function, see [`FunctionContext::with_trigger_row`].
+    trigger_row: Option<Arc<TypeInfo>>,
     /// The values that dynamic SQL reads as `$1`, `$2` and so on, see
     /// [`FunctionContext::dynamic_sql`]. Empty elsewhere.
     dynamic_params: Vec<DynamicParam>,
@@ -886,9 +913,16 @@ impl PlpgsqlScope {
         &self,
         names: &[&str],
         params: &[FunctionParam],
+        catalog: &Catalog,
+        search_path: &[String],
     ) -> Option<(PlpgsqlName, usize)> {
-        self.names
-            .lookup_qualified_at(self.block, self.declared_before, names, params)
+        self.names.lookup_qualified_at(
+            self.block,
+            self.declared_before,
+            names,
+            params,
+            Some((catalog, search_path)),
+        )
     }
 
     /// Whether an enclosing block or loop has the label `label`.
@@ -947,7 +981,7 @@ impl PlpgsqlScope {
         let variable = self.variable(index)?;
         // The only records that PL/pgSQL declares itself.
         if variable.kind == PlpgsqlVariableKind::Special && variable.record {
-            return catalog.type_by_id(self.trigger_row.as_ref()?).found();
+            return self.trigger_row.as_deref().cloned();
         }
         variable.row_type(catalog, search_path)
     }
@@ -1015,13 +1049,15 @@ impl FunctionContext {
         }
     }
 
-    /// The context with `row` as the type of `NEW` and `OLD` of a trigger function: the row
-    /// type of the table of the triggers that run it, which only the statements of the file and
-    /// the database's triggers tell. In the context of dynamic SQL, the values of `USING` read
-    /// them, see [`Self::dynamic_sql`].
+    /// The context with `row` as `NEW` and `OLD` of a trigger function: the row type of the
+    /// table of the triggers that run it, which only the statements of the file and the
+    /// database's triggers tell. Its attributes are the fields of `NEW` and `OLD`, so a table
+    /// that the catalog doesn't have yet, like one the file creates after the function, gives
+    /// them too, see [`pgls_catalog::RelationInfo::row_type`]. In the context of dynamic SQL,
+    /// the values of `USING` read them, see [`Self::dynamic_sql`].
     ///
     /// Cost: a copy of the parameters, and of the context of each value of `USING`.
-    pub fn with_trigger_row(&self, row: TypeId) -> Self {
+    pub fn with_trigger_row(&self, row: Arc<TypeInfo>) -> Self {
         let mut context = self.clone();
         if let Some(scope) = &mut context.plpgsql {
             for param in &mut scope.dynamic_params {
@@ -1711,7 +1747,10 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
     }
 
     /// Adds the block of names of `n` under `parent`, and that of its exception section, which
-    /// also has `SQLSTATE` and `SQLERRM`. Returns both.
+    /// also has `SQLSTATE` and `SQLERRM`. Returns both. PL/pgSQL adds these to the names of the
+    /// block ([`exception_sect`]), so the section has the block's label too.
+    ///
+    /// [`exception_sect`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2316
     fn push_block_of(
         &mut self,
         parent: usize,
@@ -1731,7 +1770,7 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
                 self.set_kind(&special, PlpgsqlVariableKind::Special);
                 self.push_block(
                     Some(body),
-                    "",
+                    &n.label,
                     special.into_iter().filter_map(Self::dno),
                     true,
                 )

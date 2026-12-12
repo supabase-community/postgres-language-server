@@ -154,13 +154,15 @@ fn resolve_unqualified_column(r: &mut Resolver, name: &str, location: i32) {
 /// the field ([`resolve_column_ref`]), so a column of the same qualified name is ambiguous as
 /// `#variable_conflict` says, like an unqualified one, see [`resolve_unqualified_column`].
 ///
-/// A qualifier that names no FROM item, label, record or composite parameter is a missing FROM
-/// item ([`transformColumnRef`], [`errorMissingRTE`]), also if it names a scalar variable or
-/// parameter, which PL/pgSQL skips when more names follow.
+/// A qualifier that names no FROM item, record or composite parameter is a missing FROM item
+/// ([`transformColumnRef`], [`errorMissingRTE`]), also if it names a scalar variable or
+/// parameter, which PL/pgSQL skips when more names follow, or a label whose block has no
+/// variable of the name, which PL/pgSQL doesn't find either ([`plpgsql_ns_lookup`]).
 ///
 /// [`resolve_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1083
 /// [`transformColumnRef`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_expr.c#L509
 /// [`errorMissingRTE`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_relation.c#L3732
+/// [`plpgsql_ns_lookup`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_funcs.c#L130
 fn resolve_qualified_column(r: &mut Resolver, qualifier: &str, name: &str, location: i32) {
     // PL/pgSQL reads `label.variable` and `record.field` too, before or after columns.
     let plpgsql_qualifier = r.is_plpgsql_qualifier(qualifier);
@@ -232,11 +234,10 @@ fn resolve_qualified_column(r: &mut Resolver, qualifier: &str, name: &str, locat
         }
         None => {}
     }
-    // A label or the function's name without the name, a variable or parameter that may be a
-    // record, or a common table expression that isn't in FROM.
-    if r.plpgsql().is_some_and(|scope| scope.has_label(qualifier))
-        || r.function
-            .is_some_and(|function| function.function_name == qualifier)
+    // The name of a SQL function, a variable or parameter that may be a record, or a common
+    // table expression that isn't in FROM.
+    if r.function
+        .is_some_and(|function| function.plpgsql.is_none() && function.function_name == qualifier)
         || r.function_name(qualifier)
             .is_some_and(|declared| !r.is_scalar_plpgsql_name(declared))
         || r.ctes().iter().any(|cte| cte.name == qualifier)

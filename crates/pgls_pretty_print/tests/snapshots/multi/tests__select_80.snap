@@ -165,7 +165,7 @@ select * from foo order by f1 desc;
 
 select * from foo order by f1 desc nulls last;
 
-create index fooi on foo using btree (f1);
+create index fooi on foo (f1);
 
 set enable_sort = 'false';
 
@@ -179,7 +179,7 @@ select * from foo order by f1 desc nulls last;
 
 drop index fooi;
 
-create index fooi on foo using btree (f1 desc);
+create index fooi on foo (f1 desc);
 
 select * from foo order by f1;
 
@@ -191,7 +191,7 @@ select * from foo order by f1 desc nulls last;
 
 drop index fooi;
 
-create index fooi on foo using btree (f1 desc nulls last);
+create index fooi on foo (f1 desc nulls last);
 
 select * from foo order by f1;
 

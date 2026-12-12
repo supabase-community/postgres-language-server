@@ -195,7 +195,7 @@ create table inhz (
   yy int unique
 );
 
-create unique index inhz_xx_idx on inhz using btree (xx) where xx <> 'test';
+create unique index inhz_xx_idx on inhz (xx) where xx <> 'test';
 
 create table inhg (
   x text unique,
@@ -222,9 +222,9 @@ drop table inhz;
 alter table ctlt1
   add constraint cc check (length(b) > 100) not valid;
 
-create index ctlt1_b_key on ctlt1 using btree (b);
+create index ctlt1_b_key on ctlt1 (b);
 
-create index ctlt1_fnidx on ctlt1 using btree ((a || b));
+create index ctlt1_fnidx on ctlt1 ((a || b));
 
 create statistics ctlt1_a_b_stat on a, b from ctlt1;
 
@@ -267,7 +267,7 @@ alter table ctlt3
 alter table ctlt3
   alter column a set storage main;
 
-create index ctlt3_fnidx on ctlt3 using btree ((a || c));
+create index ctlt3_fnidx on ctlt3 ((a || c));
 
 comment on column ctlt3.a is 'A3';
 
@@ -474,7 +474,7 @@ create table ctl_table (
   e int default 1
 );
 
-create index ctl_table_a_key on ctl_table using btree (a);
+create index ctl_table_a_key on ctl_table (a);
 
 comment on column ctl_table.b is 'Column b';
 

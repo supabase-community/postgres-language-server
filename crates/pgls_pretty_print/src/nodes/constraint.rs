@@ -279,7 +279,9 @@ fn emit_constraint_of(e: &mut EventEmitter, n: &Constraint, owner: Owner) {
             // CONSTRAINT name EXCLUDE [USING method] (exclusion_list) [WHERE (predicate)]
             e.token(TokenKind::EXCLUDE_KW);
 
-            if !n.access_method.is_empty() {
+            // Without the clause the parser fills in `btree`, so that one is left out:
+            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8266
+            if !n.access_method.is_empty() && n.access_method != "btree" {
                 e.space();
                 e.token(TokenKind::USING_KW);
                 e.space();

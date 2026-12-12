@@ -1,7 +1,6 @@
 ---
 source: crates/pgls_pretty_print/tests/tests.rs
 input_file: crates/pgls_pretty_print/tests/data/multi/index_including.sql
-snapshot_kind: text
 ---
 create table tbl_include_reg (
   c1 int,
@@ -12,9 +11,9 @@ create table tbl_include_reg (
 
 insert into tbl_include_reg select x, 2 * x, 3 * x, box('4,4,4,4') from generate_series(1, 10) as x;
 
-create index tbl_include_reg_idx on tbl_include_reg using btree (c1, c2) include (c3, c4);
+create index tbl_include_reg_idx on tbl_include_reg (c1, c2) include (c3, c4);
 
-create index on tbl_include_reg using btree (c1, c2) include (c1, c3);
+create index on tbl_include_reg (c1, c2) include (c1, c3);
 
 select
   pg_get_indexdef(i.indexrelid)
@@ -34,8 +33,7 @@ create table tbl_include_unique1 (
 insert into tbl_include_unique1
 select x, 2 * x, 3 * x, box('4,4,4,4') from generate_series(1, 10) as x;
 
-create unique index tbl_include_unique1_idx_unique on tbl_include_unique1 using btree (c1, c2)
-include (c3, c4);
+create unique index tbl_include_unique1_idx_unique on tbl_include_unique1 (c1, c2) include (c3, c4);
 
 alter table tbl_include_unique1
   add unique using index tbl_include_unique1_idx_unique;
@@ -60,8 +58,7 @@ create table tbl_include_unique2 (
 
 insert into tbl_include_unique2 select 1, 2, 3 * x, box('4,4,4,4') from generate_series(1, 10) as x;
 
-create unique index tbl_include_unique2_idx_unique on tbl_include_unique2 using btree (c1, c2)
-include (c3, c4);
+create unique index tbl_include_unique2_idx_unique on tbl_include_unique2 (c1, c2) include (c3, c4);
 
 alter table tbl_include_unique2
   add unique (c1, c2) include (c3, c4);
@@ -95,8 +92,7 @@ create table tbl_include_box (
 
 insert into tbl_include_box select 1, 2 * x, 3 * x, box('4,4,4,4') from generate_series(1, 10) as x;
 
-create unique index tbl_include_box_idx_unique on tbl_include_box using btree (c1, c2)
-include (c3, c4);
+create unique index tbl_include_box_idx_unique on tbl_include_box (c1, c2) include (c3, c4);
 
 alter table tbl_include_box
   add primary key using index tbl_include_box_idx_unique;
@@ -282,7 +278,7 @@ create table tbl (
   c2 int,
   c3 int,
   c4 box,
-  exclude using btree (c1 with =) include (c3, c4)
+  exclude (c1 with =) include (c3, c4)
 );
 
 select
@@ -320,7 +316,7 @@ create table tbl (
   c4 int
 );
 
-create unique index tbl_idx on tbl using btree (c1, c2, c3, c4);
+create unique index tbl_idx on tbl (c1, c2, c3, c4);
 
 select indexdef from pg_indexes where tablename = 'tbl' order by indexname;
 
@@ -338,7 +334,7 @@ create table tbl (
   c4 box
 );
 
-create unique index tbl_idx on tbl using btree (c1, c2) include (c3, c4);
+create unique index tbl_idx on tbl (c1, c2) include (c3, c4);
 
 select indexdef from pg_indexes where tablename = 'tbl' order by indexname;
 
@@ -376,7 +372,7 @@ create table tbl (
   c2 int
 );
 
-create index tbl_idx on tbl using btree (c1, (c1 + 0)) include (c2);
+create index tbl_idx on tbl (c1, (c1 + 0)) include (c2);
 
 alter index tbl_idx
   alter column 1 set statistics 1000;
@@ -402,7 +398,7 @@ create table tbl (
 
 insert into tbl select x, 2 * x, 3 * x, box('4,4,4,4') from generate_series(1, 1000) as x;
 
-create unique index concurrently on tbl using btree (c1, c2) include (c3, c4);
+create unique index concurrently on tbl (c1, c2) include (c3, c4);
 
 select indexdef from pg_indexes where tablename = 'tbl' order by indexname;
 
@@ -453,7 +449,7 @@ create index on tbl using hash (c1, c2) include (c3, c4);
 
 create index on tbl using rtree (c3) include (c1, c4);
 
-create index on tbl using btree (c1, c2) include (c3, c4);
+create index on tbl (c1, c2) include (c3, c4);
 
 drop table tbl;
 
@@ -466,7 +462,7 @@ create table tbl (
 
 insert into tbl select x, 2 * x, 3 * x, box('4,4,4,4') from generate_series(1, 10) as x;
 
-create unique index tbl_idx_unique on tbl using btree (c1, c2) include (c3, c4);
+create unique index tbl_idx_unique on tbl (c1, c2) include (c3, c4);
 
 update tbl set c1 = 100 where c1 = 2;
 
@@ -504,7 +500,7 @@ create table nametbl (
   c3 double precision
 );
 
-create index nametbl_c1_c2_idx on nametbl using btree (c2, c1) include (c3);
+create index nametbl_c1_c2_idx on nametbl (c2, c1) include (c3);
 
 insert into nametbl values (1, 'two', 3.0);
 

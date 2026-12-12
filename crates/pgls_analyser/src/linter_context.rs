@@ -1,8 +1,9 @@
 use std::cell::OnceCell;
+use std::sync::Arc;
 
 use pgls_analyse::{GroupCategory, RuleCategory, RuleGroup, RuleMetadata};
 use pgls_catalog::typing::{Decision, Type, TypeId, type_is_rowtype};
-use pgls_catalog::{Catalog, RelationInfo, Session};
+use pgls_catalog::{Catalog, RelationInfo, Session, TypeInfo};
 use pgls_query::{NodeEnum, QualifiedName};
 use pgls_resolve::{
     DeclaredResult, Finding, FunctionContext, PlpgsqlNames, PlpgsqlScopes, PlpgsqlUsage,
@@ -428,6 +429,7 @@ pub struct PlpgsqlFunctionContext<'a> {
     datum_types: OnceCell<Vec<Option<Type>>>,
     result: OnceCell<Option<ResultShape>>,
     transition_tables: OnceCell<Option<Vec<TransitionTable>>>,
+    trigger_row: OnceCell<Option<Arc<TypeInfo>>>,
 }
 
 /// A statement of the SQL that a statement of a PL/pgSQL function runs as dynamic SQL whose
@@ -584,6 +586,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             datum_types: OnceCell::new(),
             result: OnceCell::new(),
             transition_tables: OnceCell::new(),
+            trigger_row: OnceCell::new(),
         })
     }
 
@@ -945,25 +948,34 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             .as_ref()
     }
 
-    /// `function`, the context of an expression of this function or of its dynamic SQL, with the
-    /// type that [`Self::datum_types`] gives `NEW` and `OLD`. `None` if this isn't a trigger
-    /// function for `INSERT`, `UPDATE` and `DELETE`, or the type isn't known.
+    /// `function`, the context of an expression of this function or of its dynamic SQL, with
+    /// [`Self::trigger_row`] as `NEW` and `OLD`. `None` if this isn't a trigger function for
+    /// `INSERT`, `UPDATE` and `DELETE`, or the row isn't known.
     ///
-    /// Cost: [`Self::datum_types`], once, and for a trigger function whose table is known a copy
+    /// Cost: [`Self::trigger_row`], once, and for a trigger function whose table is known a copy
     /// of the names in scope, see [`FunctionContext::with_trigger_row`].
     fn with_trigger_row(
         &self,
         function: &FunctionContext,
         file_context: &AnalysedFileContext,
     ) -> Option<FunctionContext> {
-        if self.function.fn_is_trigger() != PLpgSqlTrigtype::PlpgsqlDmlTrigger {
-            return None;
-        }
-        let dno = usize::try_from(self.function.new_varno).ok()?;
-        match self.datum_types(file_context).get(dno)? {
-            Some(Type::Named(row)) => Some(function.with_trigger_row(row.clone())),
-            _ => None,
-        }
+        let row = self.trigger_row(file_context)?;
+        Some(function.with_trigger_row(row.clone()))
+    }
+
+    /// The row type of the table of the triggers that run this trigger function, `NEW` and
+    /// `OLD`, see [`AnalysedFileContext::trigger_row`]. `None` for a function that isn't a
+    /// trigger function for `INSERT`, `UPDATE` and `DELETE`, and if it isn't known.
+    ///
+    /// Cost: [`AnalysedFileContext::trigger_row`], once.
+    fn trigger_row(&self, file_context: &AnalysedFileContext) -> Option<&Arc<TypeInfo>> {
+        self.trigger_row
+            .get_or_init(|| {
+                file_context
+                    .trigger_row(self.dml_trigger_name()?)
+                    .map(Arc::new)
+            })
+            .as_ref()
     }
 
     /// The names in scope at `expr`, an expression of the function, see [`Self::expressions`].
@@ -1332,10 +1344,10 @@ impl<'a> PlpgsqlFunctionContext<'a> {
 
     /// The type of each datum of the function by `dno`, where it is certain, see
     /// [`FunctionContext::plpgsql_datum_types`]. `NEW` and `OLD` of a trigger function have the
-    /// row type of the table of its triggers, see [`AnalysedFileContext::trigger_row`].
+    /// row type of the table of its triggers if the catalog has it, see [`Self::trigger_row`].
     ///
     /// Cost: a type lookup per parameter and variable, [`Self::names`] and
-    /// [`AnalysedFileContext::trigger_row`], once.
+    /// [`Self::trigger_row`], once.
     pub fn datum_types(&self, file_context: &AnalysedFileContext) -> &[Option<Type>] {
         self.datum_types.get_or_init(|| {
             let catalog = file_context.catalog();
@@ -1350,8 +1362,8 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                 search_path,
             );
             let row_type = self
-                .dml_trigger_name()
-                .and_then(|name| file_context.trigger_row(name));
+                .trigger_row(file_context)
+                .and_then(|row| row.id.clone());
             if let Some(row_type) = row_type {
                 for dno in [self.function.new_varno, self.function.old_varno] {
                     if let Some(ty) = usize::try_from(dno).ok().and_then(|dno| types.get_mut(dno)) {

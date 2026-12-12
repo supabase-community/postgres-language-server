@@ -804,7 +804,7 @@ select pg_stat_have_stats('database', 'dboid', 0);
 
 create table stats_test_tab1 as select generate_series(1, 10) as a;
 
-create index stats_test_idx1 on stats_test_tab1 using btree (a);
+create index stats_test_idx1 on stats_test_tab1 (a);
 
 select cast(cast('stats_test_idx1' as regclass) as oid) as stats_test_idx1_oid;
 
@@ -822,7 +822,7 @@ select pg_stat_have_stats('relation', 'dboid', 'stats_test_idx1_oid');
 
 begin;
 
-create index stats_test_idx1 on stats_test_tab1 using btree (a);
+create index stats_test_idx1 on stats_test_tab1 (a);
 
 select cast(cast('stats_test_idx1' as regclass) as oid) as stats_test_idx1_oid;
 
@@ -834,7 +834,7 @@ rollback;
 
 select pg_stat_have_stats('relation', 'dboid', 'stats_test_idx1_oid');
 
-create index stats_test_idx1 on stats_test_tab1 using btree (a);
+create index stats_test_idx1 on stats_test_tab1 (a);
 
 select cast(cast('stats_test_idx1' as regclass) as oid) as stats_test_idx1_oid;
 

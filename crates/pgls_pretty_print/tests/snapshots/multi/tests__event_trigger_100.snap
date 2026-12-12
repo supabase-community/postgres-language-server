@@ -370,7 +370,7 @@ create table one (
   col_c serial
 );
 
-create index one_idx on one using btree (col_b);
+create index one_idx on one (col_b);
 
 create table two (col_c int check (col_c > 0) references one default 42);
 
@@ -631,7 +631,7 @@ execute function reindex_end_command_snap();
 
 create table concur_reindex_tab (c1 int);
 
-create index concur_reindex_ind on concur_reindex_tab using btree (c1);
+create index concur_reindex_ind on concur_reindex_tab (c1);
 
 reindex index concur_reindex_ind;
 
@@ -661,7 +661,7 @@ reindex (concurrently) schema concur_reindex_schema;
 
 create table concur_reindex_schema.tab (a int);
 
-create index ind on concur_reindex_schema.tab using btree (a);
+create index ind on concur_reindex_schema.tab (a);
 
 reindex schema concur_reindex_schema;
 
@@ -688,7 +688,7 @@ reindex table concur_reindex_part;
 
 reindex (concurrently) table concur_reindex_part;
 
-create index concur_reindex_partidx on concur_reindex_part using btree (id);
+create index concur_reindex_partidx on concur_reindex_part (id);
 
 reindex index concur_reindex_partidx;
 

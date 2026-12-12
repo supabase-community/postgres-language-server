@@ -21,10 +21,11 @@ use std::sync::{
 };
 
 use pgls_query::QualifiedName;
+use pgls_query::protobuf::CallStmt;
 
 use crate::Candidates;
 use crate::lookup::{
-    ColumnInfo, FunctionInfo, IndexInfo, Lookup, RelationInfo, RelationKind, TypeInfo,
+    ColumnInfo, FunctionInfo, FunctionKind, IndexInfo, Lookup, RelationInfo, RelationKind, TypeInfo,
 };
 use crate::typing::TypeId;
 use crate::{CastInfo, OperatorInfo, OperatorKind};
@@ -669,6 +670,34 @@ impl Catalog {
         } else {
             Lookup::Found(overloads)
         }
+    }
+
+    /// Whether `call` returns a row: whether the procedure it calls has output arguments, which
+    /// make its result type `record` ([`UtilityReturnsTuples`]). Known when every function of its
+    /// name is a procedure with a known signature and they agree, whichever the call selects.
+    /// `None` otherwise, like when one of them is a function, which `CALL` rejects.
+    ///
+    /// [`UtilityReturnsTuples`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/tcop/utility.c#L2048
+    pub fn call_returns_tuples(&self, call: &CallStmt, search_path: &[String]) -> Option<bool> {
+        let QualifiedName { schema, name, .. } =
+            QualifiedName::of(&call.funccall.as_ref()?.funcname)?;
+        let overloads = self.functions(schema, name, search_path).found()?;
+        let mut returns = overloads.iter().map(|overload| {
+            let signature = overload
+                .signature
+                .as_ref()
+                .filter(|_| overload.kind == FunctionKind::Procedure)?;
+            Some(
+                signature
+                    .arguments
+                    .iter()
+                    .any(|argument| argument.mode.is_output()),
+            )
+        });
+        let first = returns.next()??;
+        returns
+            .all(|returns| returns == Some(first))
+            .then_some(first)
     }
 
     /// Looks up a type by its internal name (e.g. `int4`, not `integer`). With `schema: None`,
