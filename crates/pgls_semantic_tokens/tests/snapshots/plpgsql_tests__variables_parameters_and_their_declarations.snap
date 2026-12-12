@@ -17,7 +17,7 @@ begin
   begin
     perform [total:variable], [totals_block:namespace].[total:variable];
   end;
-  for [item:variable] in c1(1) loop
+  for [item:variable] in [c1:variable](1) loop
     perform [item:variable];
   end loop;
   if [found:variable] then

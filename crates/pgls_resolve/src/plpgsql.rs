@@ -241,8 +241,10 @@ pub struct PlpgsqlNames {
     /// doesn't keep. `None` without the body's text, so that any name may be one.
     aliases: Option<Vec<PlpgsqlAlias>>,
     /// The names that the statements of the body name without an expression for them, like
-    /// `x := ...`, `INTO x` and `RETURN x`, as references in the statement that creates the
-    /// function, see [`PlpgsqlBody::named_variables`]. Empty without the statements' locations.
+    /// `x := ...`, `INTO x` and `RETURN x`, see [`PlpgsqlBody::named_variables`], and the name
+    /// and target of each `ALIAS FOR` declaration whose target is certain, as references in the
+    /// statement that creates the function, in source order. Without the statements' locations,
+    /// only those of the aliases.
     targets: Vec<Reference>,
     /// The variables declared `x%TYPE`, by their index in [`Self::variables`], in that order,
     /// with the variable or parameter that `x` names, see [`Self::scope_type_copies`].
@@ -578,20 +580,39 @@ impl PlpgsqlNames {
             .filter(|declaration| declaration.kind == PlpgsqlDeclarationKind::Alias);
         for (index, (declaration, declared)) in declarations.zip(declared).enumerate() {
             // Each alias sees the ones before it, which already have their scope.
+            let target =
+                declared.and_then(|(block, after)| self.alias_target(index, block, after, params));
             let scope = declared.map(|(block, after)| AliasScope {
                 block,
                 after,
-                target: self.alias_target(index, block, after, params),
+                target: target.map(|(found, _)| found),
             });
-            if let Some(alias) = self
+            let name = body.to_statement(declaration.name);
+            let Some(alias) = self
                 .aliases
                 .as_mut()
                 .and_then(|aliases| aliases.get_mut(index))
-            {
-                alias.declaration = Some(body.to_statement(declaration.name));
-                alias.scope = scope;
+            else {
+                continue;
+            };
+            // The name of the alias and its target, if the target names a variable or parameter
+            // with all of its names, not the record of a field.
+            let written = alias.target.as_ref().map_or(0, Vec::len);
+            if let Some((found, _)) = target.filter(|&(_, used)| used == written) {
+                let target = declaration
+                    .alias_for
+                    .map(|target| body.to_statement(target));
+                self.targets.extend(
+                    [Some(name), target]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|span| found.reference(span)),
+                );
             }
+            alias.declaration = Some(name);
+            alias.scope = scope;
         }
+        self.targets.sort_by_key(Reference::location);
     }
 
     /// What the target of the alias at `index`, declared in the block `block` after the
@@ -599,7 +620,8 @@ impl PlpgsqlNames {
     /// variable or alias in scope there, a parameter by its name or as `$n`, or for a qualified
     /// target what [`Self::lookup_qualified_at`] finds, like a variable of a block by its label,
     /// a parameter by the function's name, or the record of `label.record.field`, whatever
-    /// names it takes. `None` if it isn't certain.
+    /// names it takes, with how many of the target's names it takes. `None` if it isn't
+    /// certain.
     ///
     /// [`decl_aliasitem`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L655
     fn alias_target(
@@ -608,13 +630,13 @@ impl PlpgsqlNames {
         block: usize,
         after: Option<usize>,
         params: &[FunctionParam],
-    ) -> Option<PlpgsqlName> {
+    ) -> Option<(PlpgsqlName, usize)> {
         let target = self.aliases.as_ref()?.get(index)?.target.as_deref()?;
         if let [name] = target
             && let Some(number) = name.strip_prefix('$')
         {
             let param = number.parse::<usize>().ok()?.checked_sub(1)?;
-            return (param < params.len()).then_some(PlpgsqlName::Param(param));
+            return (param < params.len()).then_some((PlpgsqlName::Param(param), 1));
         }
         // The variables of the blocks around come before those of the alias's section.
         let declared_before = match after {
@@ -630,17 +652,18 @@ impl PlpgsqlNames {
         };
         let names: Vec<&str> = target.iter().map(String::as_str).collect();
         let found = match names.as_slice() {
-            [name] => self.lookup_at(block, declared_before, name).or_else(|| {
-                params
-                    .iter()
-                    .position(|param| param.name.as_deref() == Some(*name))
-                    .map(PlpgsqlName::Param)
-            }),
-            names => self
-                .lookup_qualified_at(block, declared_before, names, params, None)
-                .map(|(found, _)| found),
+            [name] => self
+                .lookup_at(block, declared_before, name)
+                .or_else(|| {
+                    params
+                        .iter()
+                        .position(|param| param.name.as_deref() == Some(*name))
+                        .map(PlpgsqlName::Param)
+                })
+                .map(|found| (found, 1)),
+            names => self.lookup_qualified_at(block, declared_before, names, params, None),
         };
-        found.filter(|&found| found != PlpgsqlName::Alias)
+        found.filter(|&(found, _)| found != PlpgsqlName::Alias)
     }
 
     /// The `ALIAS FOR` declarations of the body, in source order. Each comes with the variable
@@ -781,9 +804,12 @@ impl PlpgsqlNames {
 
     /// The names that the statements of the body name without an expression for them, as
     /// references to the parameters and variables in the statement that creates the function,
-    /// like the targets of `x := ...` and `INTO x`, and `x` of `RETURN x`, see
-    /// [`PlpgsqlBody::named_variables`]. The record of a field, like `r` of `r.f := ...`, and the
-    /// variable that an alias names are the datums that PL/pgSQL keeps. In source order.
+    /// like the targets of `x := ...` and `INTO x`, `x` of `RETURN x` and the cursor `c` of
+    /// `FETCH c`, see [`PlpgsqlBody::named_variables`]. The record of a field, like `r` of
+    /// `r.f := ...`, and the variable that an alias names are the datums that PL/pgSQL keeps. The
+    /// name and target of an `ALIAS FOR` declaration, like `a` and `$1` of `a alias for $1`,
+    /// reference the variable or parameter that the target names, if it is certain and not a
+    /// field. In source order.
     pub fn targets(&self) -> &[Reference] {
         &self.targets
     }
@@ -874,6 +900,28 @@ pub(crate) enum PlpgsqlName {
     Param(usize),
     /// A name that an `ALIAS FOR` declaration may give to any variable.
     Alias,
+}
+
+impl PlpgsqlName {
+    /// The reference to the variable or parameter of this name by the name at `span` in the
+    /// statement that creates the function. `None` for an alias, whose target isn't known.
+    fn reference(self, span: TextRange) -> Option<Reference> {
+        let location = i32::try_from(u32::from(span.start())).ok()?;
+        let span = Some(span);
+        match self {
+            Self::Variable(index) => Some(Reference::Variable {
+                location,
+                span,
+                index,
+            }),
+            Self::Param(index) => Some(Reference::Parameter {
+                location,
+                span,
+                index,
+            }),
+            Self::Alias => None,
+        }
+    }
 }
 
 impl PlpgsqlScope {
@@ -1518,21 +1566,12 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
     /// The reference by the name at `span` to the datum `dno`: a parameter, which are the first
     /// `params` datums, or a variable. `None` for other datums, like the row of an `INTO` list.
     fn reference(&self, dno: usize, span: TextRange, params: usize) -> Option<Reference> {
-        let location = i32::try_from(u32::from(span.start())).ok()?;
-        let span = Some(span);
-        if dno < params {
-            return Some(Reference::Parameter {
-                location,
-                span,
-                index: dno,
-            });
-        }
-        let index = self.variable_of_dno.get(dno).copied().flatten()?;
-        Some(Reference::Variable {
-            location,
-            span,
-            index,
-        })
+        let name = if dno < params {
+            PlpgsqlName::Param(dno)
+        } else {
+            PlpgsqlName::Variable(self.variable_of_dno.get(dno).copied().flatten()?)
+        };
+        name.reference(span)
     }
 
     /// Where each `ALIAS FOR` declaration of `split`, the split of the body, is among the
