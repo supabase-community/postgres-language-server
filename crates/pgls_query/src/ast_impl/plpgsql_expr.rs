@@ -106,7 +106,9 @@ impl PLpgSqlExpr {
     /// [`resolve_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1083
     pub fn variable_name(&self) -> Option<String> {
         let select = self.select()?;
-        let Some(NodeEnum::ColumnRef(column)) = select.single_expression()?.val.as_deref()?.node.as_ref() else {
+        let Some(NodeEnum::ColumnRef(column)) =
+            select.single_expression()?.val.as_deref()?.node.as_ref()
+        else {
             return None;
         };
         match column.fields.as_slice() {

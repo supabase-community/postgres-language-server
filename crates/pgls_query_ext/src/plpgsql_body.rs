@@ -29,8 +29,8 @@
 use pgls_lexer::SyntaxKind;
 use pgls_query::NodeEnum;
 use pgls_query::protobuf::{
-    CreateFunctionStmt, PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt,
-    PLpgSqlStmtBlock, PLpgSqlType, Token, p_lpg_sql_datum, p_lpg_sql_stmt::Node,
+    CreateFunctionStmt, PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, PLpgSqlStmtBlock,
+    PLpgSqlType, Token, p_lpg_sql_datum, p_lpg_sql_stmt::Node,
 };
 use pgls_query::{CASE_VARIABLE_PREFIX, Identifier, Whitespace};
 use pgls_statement_splitter::plpgsql::{
@@ -1078,11 +1078,7 @@ impl PlpgsqlBody {
                             PlpgsqlPieceKind::Expression | PlpgsqlPieceKind::Query
                         )
                         && self
-                            .locate_expression(
-                                &mut location.expressions,
-                                next,
-                                piece.range.start(),
-                            )
+                            .locate_expression(&mut location.expressions, next, piece.range.start())
                             .is_some()
                         && let Some(expression) = next
                             .checked_sub(1)
@@ -1770,7 +1766,8 @@ impl PlpgsqlBody {
             };
             let mut current = Some(index);
             while let Some(at) = current {
-                if let Some(Node::StmtBlock(block)) = all.get(at).and_then(|stmt| stmt.node.as_ref())
+                if let Some(Node::StmtBlock(block)) =
+                    all.get(at).and_then(|stmt| stmt.node.as_ref())
                     && declared(block)
                 {
                     return true;
@@ -1787,8 +1784,10 @@ impl PlpgsqlBody {
             if parameters.contains(&dno) || called.binary_search(name).is_ok() {
                 continue;
             }
-            let Some(p_lpg_sql_datum::Node::Var(var)) =
-                function.datums.get(dno).and_then(|datum| datum.node.as_ref())
+            let Some(p_lpg_sql_datum::Node::Var(var)) = function
+                .datums
+                .get(dno)
+                .and_then(|datum| datum.node.as_ref())
             else {
                 continue;
             };
@@ -2700,14 +2699,20 @@ end $f$"
         };
         // The one assignment, before the statement in its list or around it.
         assert_eq!(
-            values("s text;", "s := 'select 1';\nif n > 0 then\n execute s;\nend if;"),
+            values(
+                "s text;",
+                "s := 'select 1';\nif n > 0 then\n execute s;\nend if;"
+            ),
             [Some("select 1".into())]
         );
         // Two values, or a value on some paths only.
         for (declare, body) in [
             ("s text := 'select 1';", "s := 'select 2';\nexecute s;"),
             ("s text;", "s := 'select 1';\ns := 'select 2';\nexecute s;"),
-            ("s text;", "if n > 0 then\n s := 'select 1';\nend if;\nexecute s;"),
+            (
+                "s text;",
+                "if n > 0 then\n s := 'select 1';\nend if;\nexecute s;",
+            ),
             ("s text;", "execute s;\ns := 'select 1';"),
             ("s text;", "loop\n execute s;\n s := 'select 1';\nend loop;"),
             (
@@ -2717,14 +2722,23 @@ end $f$"
             // A target of `INTO`, a loop variable, a `CALL` that may assign it.
             ("s text := 'select 1';", "select 'x' into s;\nexecute s;"),
             ("s text := 'select 1';", "call p(s);\nexecute s;"),
-            ("s text;", "s := 'select 1';\nget diagnostics s = row_count;\nexecute s;"),
+            (
+                "s text;",
+                "s := 'select 1';\nget diagnostics s = row_count;\nexecute s;",
+            ),
             // Not a constant.
             ("s text;", "s := 'select ' || n;\nexecute s;"),
             ("s text := p;", "execute s;"),
             // A parameter, or a name of several variables.
             ("", "execute p;"),
-            ("s text := 'select 1';", "declare s text; begin execute s; end;"),
-            ("s text := 'select 1';", "declare t alias for s; s alias for p; begin execute s; end;"),
+            (
+                "s text := 'select 1';",
+                "declare s text; begin execute s; end;",
+            ),
+            (
+                "s text := 'select 1';",
+                "declare t alias for s; s alias for p; begin execute s; end;",
+            ),
             // A type that changes the string, or may reject it.
             ("s varchar(4) := 'select 1';", "execute s;"),
             ("s varchar := 'select 1';", "execute s;"),
@@ -2734,7 +2748,10 @@ end $f$"
             ("s text := 'select 1';", "execute s;\nexecute s;"),
             // Not only the variable, or out of the block that declares it.
             ("s text := 'select 1';", "execute s || '';"),
-            ("", "declare s text := 'select 1'; begin null; end;\nexecute s;"),
+            (
+                "",
+                "declare s text := 'select 1'; begin null; end;\nexecute s;",
+            ),
         ] {
             let values = values(declare, body);
             assert!(
