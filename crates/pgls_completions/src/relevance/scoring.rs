@@ -292,7 +292,7 @@ impl CompletionScore<'_> {
                 _ => -50,
             },
 
-            CompletionRelevanceData::Keyword(_) => 0,
+            CompletionRelevanceData::NamedArgument(_) | CompletionRelevanceData::Keyword(_) => 0,
         }
     }
 
@@ -362,6 +362,7 @@ impl CompletionScore<'_> {
             | CompletionRelevanceData::Parameter { .. }
             | CompletionRelevanceData::Variable(_)
             | CompletionRelevanceData::Role(_)
+            | CompletionRelevanceData::NamedArgument(_)
             | CompletionRelevanceData::Keyword(_) => None,
         };
 
@@ -393,6 +394,7 @@ impl CompletionScore<'_> {
             CompletionRelevanceData::Schema(s) => s.name.as_str(),
             CompletionRelevanceData::Policy(p) => p.name.as_str(),
             CompletionRelevanceData::Role(r) => r.name.as_str(),
+            CompletionRelevanceData::NamedArgument(arg) => arg.name.as_str(),
             CompletionRelevanceData::Keyword(k) => k.name,
         }
     }
@@ -407,6 +409,7 @@ impl CompletionScore<'_> {
             CompletionRelevanceData::Parameter { .. } => None,
             CompletionRelevanceData::Variable(_) => None,
             CompletionRelevanceData::Role(_) => None,
+            CompletionRelevanceData::NamedArgument(_) => None,
             CompletionRelevanceData::Keyword(_) => None,
         }
     }

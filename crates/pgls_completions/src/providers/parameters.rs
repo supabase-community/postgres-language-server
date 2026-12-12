@@ -224,14 +224,52 @@ mod tests {
             ["user_name: text => user_name"]
         );
 
-        // The name of the function and of a named argument aren't values.
+        // The name of the function isn't a value.
+        assert_eq!(
+            body.parameters_at(&format!("select u{cursor}(name) from users"))
+                .await,
+            Vec::<String>::new(),
+        );
+    }
+
+    /// Right before a cast, in a call or not.
+    #[pgls_test_utils::db_test]
+    async fn completes_parameters_before_a_cast(pool: PgPool) {
+        let body = Body::new(&pool).await;
+        let cursor = QueryWithCursorPosition::cursor_marker();
+
         for sql in [
-            format!("select u{cursor}(name) from users"),
-            format!("select make_interval(u{cursor} => 1)"),
+            format!("select u{cursor}::text from users"),
+            format!("select lower(u{cursor}::text) from users"),
         ] {
             assert_eq!(
                 body.parameters_at(&sql).await,
-                Vec::<String>::new(),
+                ["user_id: int4 => user_id"],
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            body.plpgsql(1)
+                .parameters_at(&format!("select lower(user_n{cursor}::text)"))
+                .await,
+            ["user_name: text => user_name"]
+        );
+    }
+
+    /// The name of a named argument is a parameter of the called function, not of the one whose
+    /// body is completed.
+    #[pgls_test_utils::db_test]
+    async fn completes_named_arguments_in_a_body(pool: PgPool) {
+        let body = Body::new(&pool).await;
+        let cursor = QueryWithCursorPosition::cursor_marker();
+
+        for sql in [
+            format!("select make_interval(da{cursor} => 1)"),
+            format!("select make_interval(da{cursor} := user_id)"),
+        ] {
+            assert_eq!(
+                body.plpgsql(1).parameters_at(&sql).await,
+                ["days: integer => days"],
                 "{sql}"
             );
         }

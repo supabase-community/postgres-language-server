@@ -7,7 +7,8 @@ use crate::{
     item::CompletionItem,
     providers::{
         DerivedColumns, complete_columns, complete_functions, complete_keywords,
-        complete_parameters, complete_policies, complete_roles, complete_schemas, complete_tables,
+        complete_named_arguments, complete_parameters, complete_policies, complete_roles,
+        complete_schemas, complete_tables,
     },
     sanitization::SanitizedCompletionParams,
 };
@@ -62,6 +63,7 @@ pub fn complete(params: CompletionParams) -> Vec<CompletionItem> {
         &mut builder,
     );
     complete_parameters(&ctx, function, &mut builder);
+    complete_named_arguments(&ctx, sanitized_params.schema, &mut builder);
     complete_schemas(&ctx, sanitized_params.schema, &mut builder);
     complete_policies(&ctx, sanitized_params.schema, &mut builder);
     complete_roles(&ctx, sanitized_params.schema, &mut builder);

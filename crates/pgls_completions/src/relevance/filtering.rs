@@ -103,6 +103,9 @@ impl CompletionFilter<'_> {
             self.check_keyword_requires_prefix(ctx, kw)?;
             self.valid_keyword(ctx, shared_tree)?;
             Some(())
+        } else if let CompletionRelevanceData::NamedArgument(_) = self.data {
+            // Only offered on the name of a named argument.
+            Some(())
         } else {
             self.completable_context(ctx)?;
 
@@ -531,7 +534,8 @@ impl CompletionFilter<'_> {
                         _ => false,
                     },
 
-                    CompletionRelevanceData::Keyword(_) => true,
+                    CompletionRelevanceData::NamedArgument(_)
+                    | CompletionRelevanceData::Keyword(_) => true,
                 }
             })
             .and_then(|is_ok| if is_ok { Some(()) } else { None })
@@ -606,6 +610,10 @@ impl CompletionFilter<'_> {
     /// named argument, as in `greet(wh| => name)`, is a parameter of the function and neither.
     /// The grammar has no named arguments, so the `=>` or `:=` after the word tells them apart.
     fn check_invocation(&self, ctx: &TreesitterContext) -> Option<()> {
+        if ctx.named_argument_function().is_some() {
+            return None;
+        }
+        // Not a named argument, as in `greet((wh| => name))`, but no value either.
         if ctx.node_under_cursor_is_within_field(&["parameter"]) {
             let after_word = ctx.text[word_at_cursor(ctx).end..].trim_start();
             if after_word.starts_with("=>") || after_word.starts_with(":=") {
@@ -660,7 +668,9 @@ impl CompletionFilter<'_> {
             CompletionRelevanceData::Schema(_) => false,
             // no policy or row completion if user typed a schema node first.
             CompletionRelevanceData::Policy(_) | CompletionRelevanceData::Role(_) => false,
-            CompletionRelevanceData::Keyword(_) => false,
+            CompletionRelevanceData::NamedArgument(_) | CompletionRelevanceData::Keyword(_) => {
+                false
+            }
         };
 
         if !matches {
@@ -1013,6 +1023,33 @@ mod tests {
             &pool,
         )
         .await;
+    }
+
+    /// A value right before a cast or an operator, in a call or not.
+    #[pgls_test_utils::db_test]
+    async fn completes_values_before_a_cast(pool: PgPool) {
+        pool.execute("create table users (id int, name text);")
+            .await
+            .unwrap();
+        let cursor = QueryWithCursorPosition::cursor_marker();
+
+        for query in [
+            format!("select n{cursor}::text from users"),
+            format!("select lower(n{cursor}::text) from users"),
+            format!("select * from users where n{cursor}::text = 'x'"),
+            format!("select * from users where n{cursor}= 'x'"),
+        ] {
+            assert_complete_results(
+                &query,
+                vec![CompletionAssertion::LabelAndKind(
+                    "name".into(),
+                    crate::CompletionItemKind::Column,
+                )],
+                None,
+                &pool,
+            )
+            .await;
+        }
     }
 
     /// Spots where Postgres rejects what was offered there, from the completion harness.
