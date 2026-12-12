@@ -6,7 +6,7 @@ use pgls_lexer::KeywordCategory;
 use pgls_query::Identifier;
 use pgls_query::protobuf::{PLpgSqlFunction, Token, p_lpg_sql_datum, p_lpg_sql_stmt::Node};
 use pgls_query::{LrParser, NodeEnum};
-use pgls_text_size::TextSize;
+use pgls_text_size::{TextRange, TextSize};
 
 use crate::SplitResult;
 use crate::plpgsql::{
@@ -28,6 +28,10 @@ const STATEMENT_START_TOKENS: [Token; 7] = [
 /// readings that reach the same parser state merge, so there are about as many as statement
 /// keywords in a row that could each start a statement; a text has a handful.
 const READINGS_MAX: usize = 64;
+
+/// A reading of [`SplitResult::readings`]: its parser, the cuts that all of its ways to the
+/// parser's state share, and the cuts of one of these ways, by token.
+type Reading = (LrParser, Vec<usize>, Vec<usize>);
 
 /// Why [`SplitResult::parser_difference`] or [`SplitResult::missed_cut`] doesn't compare the
 /// splitter's statements of a text.
@@ -189,49 +193,9 @@ impl SplitResult {
         let Some(tokens) = LrParser::tokens(sql) else {
             return Vec::new();
         };
-        // The readings, each with the cuts that all of its ways to its state share, and the cuts
-        // of one of these ways, by token.
-        let mut readings: Vec<(LrParser, Vec<usize>, Vec<usize>)> =
-            vec![(LrParser::new(), Vec::new(), Vec::new())];
-        let mut previous = None;
-        for (index, &(token, _)) in tokens.iter().enumerate() {
-            let mut cut: Option<(Vec<usize>, Vec<usize>)> = None;
-            if previous.is_some_and(|previous| previous != Token::Ascii59)
-                && STATEMENT_START_TOKENS.contains(&token)
-            {
-                for (parser, cuts, way) in &readings {
-                    if parser.can_end() {
-                        let (shared, _) = cut.get_or_insert_with(|| (cuts.clone(), way.clone()));
-                        shared.retain(|cut| cuts.binary_search(cut).is_ok());
-                    }
-                }
-            }
-            previous = Some(token);
-            readings.retain_mut(|(parser, _, _)| parser.push(token));
-            if let Some((mut cuts, mut way)) = cut {
-                let mut parser = LrParser::new();
-                if parser.push(token) {
-                    cuts.push(index);
-                    way.push(index);
-                    readings.push((parser, cuts, way));
-                }
-            }
-            let mut merged: Vec<(LrParser, Vec<usize>, Vec<usize>)> =
-                Vec::with_capacity(readings.len());
-            for (parser, cuts, way) in readings {
-                match merged.iter_mut().find(|(other, _, _)| *other == parser) {
-                    Some((_, shared, _)) => shared.retain(|cut| cuts.binary_search(cut).is_ok()),
-                    None => merged.push((parser, cuts, way)),
-                }
-            }
-            readings = merged;
-            if readings.len() > READINGS_MAX {
-                tracing::warn!(
-                    "certain_cuts: more than {READINGS_MAX} readings at once, no cut is certain"
-                );
-                return Vec::new();
-            }
-        }
+        let Some(readings) = Self::readings(&tokens) else {
+            return Vec::new();
+        };
         let start = |index: usize| Some(tokens.get(index)?.1.start());
         // Whether Postgres' parser accepts the statements of a way that cuts before the tokens
         // `way`.
@@ -263,6 +227,65 @@ impl SplitResult {
             .into_iter()
             .filter_map(start)
             .collect()
+    }
+
+    /// Whether `sql` has a reading as complete statements, cut at a `;` or before one of
+    /// [`STATEMENT_START_TOKENS`]: the readings of [`SplitResult::certain_cuts`], without its
+    /// check that Postgres' parser, actions included, accepts one of them. Text that parses has
+    /// one, and [`SplitResult::missed_cut`] can only report a cut in text with one, so the fuzz
+    /// target `splitter_vs_parser` keeps the mutations that have one. Cost: O(tokens ×
+    /// readings), at most [`READINGS_MAX`] readings.
+    pub fn has_reading(sql: &str) -> bool {
+        LrParser::tokens(sql)
+            .and_then(|tokens| Self::readings(&tokens))
+            .is_some_and(|readings| readings.iter().any(|(parser, _, _)| parser.can_end()))
+    }
+
+    /// The readings of `tokens` after the last one, each with the cuts that all of its ways to
+    /// its state share and the cuts of one of these ways, by token, or `None` if more than
+    /// [`READINGS_MAX`] are followed at once. See [`SplitResult::certain_cuts`].
+    fn readings(tokens: &[(Token, TextRange)]) -> Option<Vec<Reading>> {
+        let mut readings: Vec<Reading> = vec![(LrParser::new(), Vec::new(), Vec::new())];
+        let mut previous = None;
+        for (index, &(token, _)) in tokens.iter().enumerate() {
+            let mut cut: Option<(Vec<usize>, Vec<usize>)> = None;
+            if previous.is_some_and(|previous| previous != Token::Ascii59)
+                && STATEMENT_START_TOKENS.contains(&token)
+            {
+                for (parser, cuts, way) in &readings {
+                    if parser.can_end() {
+                        let (shared, _) = cut.get_or_insert_with(|| (cuts.clone(), way.clone()));
+                        shared.retain(|cut| cuts.binary_search(cut).is_ok());
+                    }
+                }
+            }
+            previous = Some(token);
+            readings.retain_mut(|(parser, _, _)| parser.push(token));
+            if let Some((mut cuts, mut way)) = cut {
+                let mut parser = LrParser::new();
+                if parser.push(token) {
+                    cuts.push(index);
+                    way.push(index);
+                    readings.push((parser, cuts, way));
+                }
+            }
+            let mut merged: Vec<Reading> = Vec::with_capacity(readings.len());
+            for (parser, cuts, way) in readings {
+                match merged.iter_mut().find(|(other, _, _)| *other == parser) {
+                    Some((_, shared, _)) => shared.retain(|cut| cuts.binary_search(cut).is_ok()),
+                    None => merged.push((parser, cuts, way)),
+                }
+            }
+            readings = merged;
+            if readings.is_empty() {
+                break;
+            }
+            if readings.len() > READINGS_MAX {
+                tracing::warn!("readings: more than {READINGS_MAX} at once, no cut is certain");
+                return None;
+            }
+        }
+        Some(readings)
     }
 }
 
@@ -398,6 +421,21 @@ mod tests {
         assert_eq!(SplitResult::certain_cuts("SELECT ALTER USER u _"), []);
         let sql = "SELECT ALTER USER E _";
         assert_eq!(split(sql).missed_cut(sql), Ok(None));
+    }
+
+    /// A reading may cut before a statement keyword and needn't pass `gram.y`'s actions.
+    #[test]
+    fn readings_as_complete_statements() {
+        for (sql, reading) in [
+            ("select 1; select 2", true),
+            ("select 1 select 2", true),
+            ("SELECT ALTER USER u _", true),
+            ("select 1;\nselect from where", false),
+            ("selecj 1", false),
+            ("select 'a", false),
+        ] {
+            assert_eq!(SplitResult::has_reading(sql), reading, "{sql:?}");
+        }
     }
 
     /// The splitter cuts before the second `SELECT` by design, though Postgres reads it as a bare
