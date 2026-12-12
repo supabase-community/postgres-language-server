@@ -30,10 +30,13 @@ The query of a bound cursor is checked where an `OPEN` or a `FOR` loop opens the
 Utility statements return no rows either, except `EXPLAIN`, `SHOW`, and `CALL`, `FETCH`
 and `EXECUTE` depending on what they run
 ([`UtilityReturnsTuples`](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/tcop/utility.c#L2044)).
-So a cursor and `RETURN QUERY` can't run a transaction command, `COPY` or DDL, and a
-cursor can't be opened over a constant string with several statements ("cannot open
-multi-query plan as cursor"). `RETURN QUERY EXECUTE` runs each statement of the string,
-which must all return rows, and the `INTO` of an `EXECUTE` takes the rows of the last one.
+So a cursor and `RETURN QUERY` can't run a transaction command, `COPY` or DDL, or a
+`CALL` of a procedure without output parameters, whose result type isn't `record` (with
+the catalog, when every procedure of its name has none). A cursor can't be opened over a
+constant string with several statements or none ("cannot open multi-query plan as
+cursor"). `RETURN QUERY EXECUTE` runs each statement of the string, which must all return
+rows, and fails on one without a statement, like `''` ("empty query does not return
+tuples"). The `INTO` of an `EXECUTE` takes the rows of the last one.
 
 `EXECUTE` fails on a `SELECT INTO` as the last statement of the string, which sets its
 result: "EXECUTE of SELECT ... INTO is not implemented"
