@@ -684,6 +684,8 @@ pub fn is_plain_query(root: &pgls_query::NodeEnum) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use pgls_test_utils::scaling::{CpuTime, LinearTime};
@@ -692,10 +694,11 @@ mod tests {
     use super::{WalkParams, walk_statements};
     use crate::{AnalysableStatement, AnalysedFileContext, Direction, Unit, UnparsableStatement};
 
-    /// How long a walk of the smaller file of PL/pgSQL functions takes at least: each function
-    /// costs about 100 µs in a debug build, which hides a part that grows with their square at
-    /// the default minimum.
-    const CALIBRATED_TIME_MIN: Duration = Duration::from_millis(30);
+    /// How long a walk of the smaller file takes at least: with the default 3 ms, a file of
+    /// statements that cost a few µs each has so few of them that their cost hides a scan of
+    /// all statements per statement. A file of PL/pgSQL functions, which cost about 100 µs each
+    /// in a debug build, only shows one at the nightly run's larger inputs.
+    const CALIBRATED_TIME_MIN: Duration = Duration::from_millis(10);
 
     /// A file parsed for [`walk_statements`], once for all walks of it.
     struct WalkedFile {
@@ -711,14 +714,13 @@ mod tests {
         fn with_queries(sql: &str, queries: Vec<TextRange>) -> Self {
             let mut stmts = Vec::new();
             let mut unparsable = Vec::new();
+            let mut roots = HashMap::new();
             let statement_ranges = pgls_statement_splitter::split(sql).ranges;
             for &range in &statement_ranges {
                 let text = &sql[range];
-                match pgls_query::parse(text) {
-                    Ok(parsed) => stmts.push(
-                        AnalysableStatement::new(parsed.into_root().unwrap(), range).with_sql(text),
-                    ),
-                    Err(_) => unparsable.push(UnparsableStatement {
+                match Self::parse(&mut roots, text) {
+                    Some(root) => stmts.push(AnalysableStatement::new(root, range).with_sql(text)),
+                    None => unparsable.push(UnparsableStatement {
                         range,
                         sql: text.to_string(),
                     }),
@@ -748,10 +750,11 @@ mod tests {
                 volatility: None,
             };
             let mut stmts = Vec::new();
+            let mut roots = HashMap::new();
             let statement_ranges = pgls_statement_splitter::split(sql).ranges;
             for (i, &range) in statement_ranges.iter().enumerate() {
                 let text = &sql[range];
-                let root = pgls_query::parse(text).unwrap().into_root().unwrap();
+                let root = Self::parse(&mut roots, text).unwrap();
                 let stmt = AnalysableStatement::new(root, range).with_sql(text);
                 // Compiled once, like the workspace's cache passes them.
                 let plpgsql = stmt.plpgsql_body();
@@ -774,6 +777,24 @@ mod tests {
                 sections: Vec::new(),
                 end: TextSize::of(sql),
             }
+        }
+
+        /// The tree of `text`, or `None` if it doesn't parse, parsed once per text and shared
+        /// like the workspace's cache shares them: the files of the linear time checks repeat
+        /// their statements, and parsing takes far longer than walking them.
+        fn parse<'s>(
+            roots: &mut HashMap<&'s str, Option<Arc<pgls_query::NodeEnum>>>,
+            text: &'s str,
+        ) -> Option<Arc<pgls_query::NodeEnum>> {
+            roots
+                .entry(text)
+                .or_insert_with(|| {
+                    pgls_query::parse(text)
+                        .ok()
+                        .and_then(|parsed| parsed.into_root())
+                        .map(Arc::new)
+                })
+                .clone()
         }
 
         /// Each statement that parses with whether it runs in an implicit transaction block,
@@ -1153,6 +1174,7 @@ select 1;";
                 elapsed
             },
         )
+        .calibrated_to(CALIBRATED_TIME_MIN)
         .assert();
     }
 
@@ -1175,6 +1197,7 @@ select 1;";
                 elapsed
             },
         )
+        .calibrated_to(CALIBRATED_TIME_MIN)
         .assert();
     }
 }
