@@ -405,6 +405,8 @@ impl PlpgsqlFlow {
 
 #[cfg(test)]
 mod tests {
+    use pgls_test_utils::scaling::{CpuTime, LinearTime};
+
     use super::PlpgsqlFlow;
 
     impl PlpgsqlFlow {
@@ -824,28 +826,49 @@ $$",
         assert!(!falls_off_end);
     }
 
-    /// 20,000 statements, 5,000 of them `WHILE` loops whose condition takes a parse and 5,000
-    /// `IF`s whose condition has an operator, which takes none, take about 140 ms in a debug build
-    /// and 25 ms in a release build. With conditions without an operator, like `IF found`, that
-    /// take a parse, about 300 ms and 60 ms.
+    /// Following the control flow takes O(statements). 20,000 statements, 5,000 of them `WHILE`
+    /// loops whose condition takes a parse and 5,000 `IF`s whose condition has an operator, which
+    /// takes none, take about 140 ms in a debug build and 25 ms in a release build. With
+    /// conditions without an operator, like `IF found`, that take a parse, about 300 ms and 60 ms.
     #[test]
     fn many_statements_are_followed_in_linear_time() {
-        let body = format!(
-            "begin\n{}return 1;\nend",
-            "if a > 0 then\n a := 1;\nelse\n while true loop\n  exit when a > 1;\n end loop;\nend if;\n"
-                .repeat(5_000)
-        );
-        let function = pgls_query::parse_plpgsql(&format!(
-            "create function f(a int) returns int language plpgsql as $${body}$$"
-        ))
-        .unwrap()
-        .into_functions()
-        .remove(0);
-        let start = std::time::Instant::now();
-        let flow = PlpgsqlFlow::of(&function);
-        let elapsed = start.elapsed();
-        assert_eq!(flow.statements.len(), 20_001);
-        assert_eq!(flow.unreachable().count(), 0);
-        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+        LinearTime::new(
+            "following the control flow",
+            // libpg_query takes time quadratic in the length of a body: 11 s for 65,536
+            // statements and 43 s for 131,072 in a release build. The body repeats the
+            // statements of one parsed `IF` instead.
+            |repeats| {
+                let mut function = pgls_query::parse_plpgsql(
+                    "create function f(a int) returns int language plpgsql as $$
+begin
+if a > 0 then
+ a := 1;
+else
+ while true loop
+  exit when a > 1;
+ end loop;
+end if;
+return 1;
+end$$",
+                )
+                .unwrap()
+                .into_functions()
+                .remove(0);
+                let body = &mut function.action.as_mut().unwrap().body;
+                assert_eq!(body.len(), 2, "the `IF` and the `RETURN`: {body:?}");
+                let unit = body.remove(0);
+                body.splice(0..0, std::iter::repeat_n(unit, repeats));
+                (repeats, function)
+            },
+            |(repeats, function)| {
+                let start = CpuTime::now();
+                let flow = PlpgsqlFlow::of(function);
+                let elapsed = start.elapsed();
+                assert_eq!(flow.statements.len(), repeats * 4 + 1);
+                assert_eq!(flow.unreachable().count(), 0);
+                elapsed
+            },
+        )
+        .assert();
     }
 }

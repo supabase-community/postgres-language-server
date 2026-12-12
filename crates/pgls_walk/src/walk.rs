@@ -869,64 +869,178 @@ pub fn is_plain_query(root: &pgls_query::NodeEnum) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
+    use pgls_test_utils::scaling::{CpuTime, LinearTime};
     use pgls_text_size::{TextRange, TextSize};
 
     use super::{WalkParams, walk_statements};
-    use crate::{AnalysableStatement, Direction, Unit, UnparsableStatement};
+    use crate::{AnalysableStatement, AnalysedFileContext, Direction, Unit, UnparsableStatement};
 
-    /// Walks the statements of `sql` in a section without a transaction, with the given queries.
-    /// Returns each statement that parses with whether it runs in an implicit transaction block,
-    /// and how long the walk took.
-    fn walk_queries(sql: &str, queries: Vec<TextRange>) -> (Vec<(String, bool)>, Duration) {
-        let mut stmts = Vec::new();
-        let mut unparsable = Vec::new();
-        let statement_ranges = pgls_statement_splitter::split(sql).ranges;
-        for &range in &statement_ranges {
-            let text = &sql[range];
-            match pgls_query::parse(text) {
-                Ok(parsed) => stmts.push(
-                    AnalysableStatement::new(parsed.into_root().unwrap(), range).with_sql(text),
-                ),
-                Err(_) => unparsable.push(UnparsableStatement {
-                    range,
-                    sql: text.to_string(),
-                }),
+    /// How long a walk of the smaller file takes at least: with the default 3 ms, a file of
+    /// statements that cost a few µs each has so few of them that their cost hides a scan of
+    /// all statements per statement. A file of PL/pgSQL functions, which cost about 100 µs each
+    /// in a debug build, only shows one at the nightly run's larger inputs.
+    const CALIBRATED_TIME_MIN: Duration = Duration::from_millis(10);
+
+    /// A file parsed for [`walk_statements`], once for all walks of it.
+    struct WalkedFile {
+        stmts: Vec<AnalysableStatement>,
+        unparsable: Vec<UnparsableStatement>,
+        statement_ranges: Vec<TextRange>,
+        sections: Vec<Unit>,
+        end: TextSize,
+        /// The database the walk starts from, none by default.
+        catalog_base: Option<Arc<pgls_catalog::CatalogBase>>,
+    }
+
+    impl WalkedFile {
+        /// The statements of `sql` in a section without a transaction, with the given queries.
+        fn with_queries(sql: &str, queries: Vec<TextRange>) -> Self {
+            let mut stmts = Vec::new();
+            let mut unparsable = Vec::new();
+            let mut roots = HashMap::new();
+            let statement_ranges = pgls_statement_splitter::split(sql).ranges;
+            for &range in &statement_ranges {
+                let text = &sql[range];
+                match Self::parse(&mut roots, text) {
+                    Some(root) => stmts.push(AnalysableStatement::new(root, range).with_sql(text)),
+                    None => unparsable.push(UnparsableStatement {
+                        range,
+                        sql: text.to_string(),
+                    }),
+                }
+            }
+            Self {
+                stmts,
+                unparsable,
+                statement_ranges,
+                sections: vec![Unit {
+                    range: TextRange::up_to(TextSize::of(sql)),
+                    direction: Direction::Up,
+                    transaction: false,
+                    queries,
+                }],
+                end: TextSize::of(sql),
+                catalog_base: None,
             }
         }
-        let sections = [Unit {
-            range: TextRange::up_to(TextSize::of(sql)),
-            direction: Direction::Up,
-            transaction: false,
-            queries,
-        }];
-        let mut visited = Vec::new();
-        let start = Instant::now();
-        walk_statements(
-            WalkParams {
-                stmts: &stmts,
-                unparsable: &unparsable,
-                statement_ranges: &statement_ranges,
-                catalog_base: None,
-                search_path: &[],
-                sections: &sections,
+
+        /// `sql`, with `body` as the body of the SQL function `create_and_insert`, which the
+        /// first statement creates.
+        fn with_function_body(sql: &str, body: &str) -> Self {
+            let function = pgls_resolve::FunctionContext {
+                function_name: "create_and_insert".to_string(),
+                params: Vec::new(),
+                plpgsql: None,
+                volatility: None,
+            };
+            let mut stmts = Vec::new();
+            let mut roots = HashMap::new();
+            let statement_ranges = pgls_statement_splitter::split(sql).ranges;
+            for (i, &range) in statement_ranges.iter().enumerate() {
+                let text = &sql[range];
+                let root = Self::parse(&mut roots, text).unwrap();
+                let stmt = AnalysableStatement::new(root, range).with_sql(text);
+                // Compiled once, like the workspace's cache passes them.
+                let plpgsql = stmt.plpgsql_body();
+                stmts.push(stmt.with_plpgsql(plpgsql));
+                if i == 0 {
+                    for stmt in pgls_statement_splitter::split(body).ranges {
+                        let root = pgls_query::parse(&body[stmt]).unwrap().into_root().unwrap();
+                        stmts.push(
+                            AnalysableStatement::new(root, range)
+                                .with_sql(&body[stmt])
+                                .with_function(Some(function.clone())),
+                        );
+                    }
+                }
+            }
+            Self {
+                stmts,
+                unparsable: Vec::new(),
+                statement_ranges,
+                sections: Vec::new(),
                 end: TextSize::of(sql),
-                best_effort: false,
-                from: None,
-                checkpoints: &[],
-                resolve: Default::default(),
-                should_stop: &|| false,
-            },
-            |stmt, file_context| {
+                catalog_base: None,
+            }
+        }
+
+        /// The tree of `text`, or `None` if it doesn't parse, parsed once per text and shared
+        /// like the workspace's cache shares them: the files of the linear time checks repeat
+        /// their statements, and parsing takes far longer than walking them.
+        fn parse<'s>(
+            roots: &mut HashMap<&'s str, Option<Arc<pgls_query::NodeEnum>>>,
+            text: &'s str,
+        ) -> Option<Arc<pgls_query::NodeEnum>> {
+            roots
+                .entry(text)
+                .or_insert_with(|| {
+                    pgls_query::parse(text)
+                        .ok()
+                        .and_then(|parsed| parsed.into_root())
+                        .map(Arc::new)
+                })
+                .clone()
+        }
+
+        /// Each statement that parses with whether it runs in an implicit transaction block,
+        /// and how long the walk took by [`CpuTime`].
+        fn implicit_blocks(&self) -> (Vec<(String, bool)>, Duration) {
+            let mut visited = Vec::new();
+            let elapsed = self.walk(|stmt, file_context| {
                 visited.push((
                     stmt.sql.clone().unwrap_or_default(),
                     file_context.session().in_implicit_block(),
                 ))
-            },
-        );
-        (visited, start.elapsed())
+            });
+            (visited, elapsed)
+        }
+
+        /// Whether the catalog is tainted before each statement that runs, and how long the walk
+        /// took by [`CpuTime`].
+        fn tainted(&self) -> (Vec<bool>, Duration) {
+            let mut tainted = Vec::new();
+            let elapsed = self.walk(|stmt, file_context| {
+                if stmt.function.is_none() {
+                    tainted.push(file_context.catalog().is_tainted());
+                }
+            });
+            (tainted, elapsed)
+        }
+
+        /// The file on the database `catalog_base`.
+        fn on(self, catalog_base: Arc<pgls_catalog::CatalogBase>) -> Self {
+            Self {
+                catalog_base: Some(catalog_base),
+                ..self
+            }
+        }
+
+        /// Walks the file, and returns how long the walk took by [`CpuTime`].
+        fn walk(&self, visit: impl FnMut(&AnalysableStatement, &AnalysedFileContext)) -> Duration {
+            let start = CpuTime::now();
+            walk_statements(
+                WalkParams {
+                    stmts: &self.stmts,
+                    unparsable: &self.unparsable,
+                    statement_ranges: &self.statement_ranges,
+                    catalog_base: self.catalog_base.clone(),
+                    search_path: &[],
+                    sections: &self.sections,
+                    end: self.end,
+                    best_effort: false,
+                    from: None,
+                    checkpoints: &[],
+                    resolve: Default::default(),
+                    should_stop: &|| false,
+                },
+                visit,
+            );
+            start.elapsed()
+        }
     }
 
     #[test]
@@ -938,7 +1052,7 @@ mod tests {
                 TextSize::try_from(sql.find(to).unwrap() + to.len()).unwrap(),
             )
         };
-        let (visited, _) = walk_queries(
+        let (visited, _) = WalkedFile::with_queries(
             sql,
             vec![
                 query("select 1", "select 2;"),
@@ -946,7 +1060,8 @@ mod tests {
                 query("select 3", "select 3;"),
                 query("selec 4", "select 5;"),
             ],
-        );
+        )
+        .implicit_blocks();
         assert_eq!(
             visited,
             [
@@ -1178,7 +1293,9 @@ select * from missing_c;";
                 "create function create_and_insert() returns void language sql as 'body';
                 {do_block}; select 1;"
             );
-            walk_with_function_body(&sql, "create table ddl_test (f1 int);").0
+            WalkedFile::with_function_body(&sql, "create table ddl_test (f1 int);")
+                .tainted()
+                .0
         };
         let plpgsql = |body: &str| tainted(&format!("do $$ declare t text; begin {body} end $$"));
         assert_eq!(plpgsql("create table t (a int);"), [false, false, true]);
@@ -1208,81 +1325,39 @@ select * from missing_c;";
 
     #[test]
     fn do_blocks_are_looked_at_in_linear_time() {
-        let statements = 20_000;
-        let sql = format!(
-            "create function create_and_insert() returns void language sql as 'body';\n{}",
-            "do $$ declare x int; begin insert into t values (1); x := x + 1; end $$;\n"
-                .repeat(statements)
-        );
-        let (tainted, elapsed) = walk_with_function_body(&sql, "create table ddl_test (f1 int);");
-        assert!(tainted.iter().all(|tainted| !tainted));
-        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
-    }
-
-    /// Walks `sql`, with `body` as the body of the SQL function `create_and_insert`, which the
-    /// first statement creates. Returns whether the catalog is tainted before each statement
-    /// that runs, and how long the walk took.
-    fn walk_with_function_body(sql: &str, body: &str) -> (Vec<bool>, Duration) {
-        let function = pgls_resolve::FunctionContext {
-            function_name: "create_and_insert".to_string(),
-            params: Vec::new(),
-            plpgsql: None,
-            volatility: None,
-        };
-        let mut stmts = Vec::new();
-        let statement_ranges = pgls_statement_splitter::split(sql).ranges;
-        for (i, &range) in statement_ranges.iter().enumerate() {
-            let text = &sql[range];
-            let root = pgls_query::parse(text).unwrap().into_root().unwrap();
-            stmts.push(AnalysableStatement::new(root, range).with_sql(text));
-            if i == 0 {
-                for stmt in pgls_statement_splitter::split(body).ranges {
-                    let root = pgls_query::parse(&body[stmt]).unwrap().into_root().unwrap();
-                    stmts.push(
-                        AnalysableStatement::new(root, range)
-                            .with_sql(&body[stmt])
-                            .with_function(Some(function.clone())),
-                    );
-                }
-            }
-        }
-        let mut tainted = Vec::new();
-        let start = Instant::now();
-        walk_statements(
-            WalkParams {
-                stmts: &stmts,
-                unparsable: &[],
-                statement_ranges: &statement_ranges,
-                catalog_base: None,
-                search_path: &[],
-                sections: &[],
-                end: TextSize::of(sql),
-                best_effort: false,
-                from: None,
-                checkpoints: &[],
-                resolve: Default::default(),
-                should_stop: &|| false,
+        LinearTime::new(
+            "walking DO blocks",
+            |statements| {
+                let sql = format!(
+                    "create function create_and_insert() returns void language sql as 'body';\n{}",
+                    "do $$ declare x int; begin insert into t values (1); x := x + 1; end $$;\n"
+                        .repeat(statements)
+                );
+                WalkedFile::with_function_body(&sql, "create table ddl_test (f1 int);")
             },
-            |stmt, file_context| {
-                if stmt.function.is_none() {
-                    tainted.push(file_context.catalog().is_tainted());
-                }
+            |file| {
+                let (tainted, elapsed) = file.tainted();
+                assert!(tainted.iter().all(|tainted| !tainted));
+                elapsed
             },
-        );
-        (tainted, start.elapsed())
+        )
+        .calibrated_to(CALIBRATED_TIME_MIN)
+        .assert();
     }
 
     #[test]
     fn calls_to_functions_whose_body_changes_the_catalog_taint_it() {
         let sql = "create function create_and_insert() returns void language sql as 'body';
             select 1; select create_and_insert(); select 2;";
-        let (tainted, _) = walk_with_function_body(
+        let (tainted, _) = WalkedFile::with_function_body(
             sql,
             "create table ddl_test (f1 int); insert into ddl_test values (1);",
-        );
+        )
+        .tainted();
         assert_eq!(tainted, [false, false, false, true]);
 
-        let (tainted, _) = walk_with_function_body(sql, "insert into ddl_test values (1);");
+        let (tainted, _) =
+            WalkedFile::with_function_body(sql, "insert into ddl_test values (1);").tainted();
         assert_eq!(tainted, [false, false, false, false]);
     }
 
@@ -1290,7 +1365,7 @@ select * from missing_c;";
     fn calls_to_functions_in_other_languages_taint_the_catalog() {
         let tainted = |function: &str| {
             let sql = format!("{function};\nselect 1; select f(); select 2;");
-            walk_with_function_body(&sql, "").0
+            WalkedFile::with_function_body(&sql, "").tainted().0
         };
         let plpgsql = |body: &str| {
             tainted(&format!(
@@ -1353,40 +1428,59 @@ select * from missing_c;";
               perform create_and_insert();
             end$$;
             select f(); select 2;";
-        let (tainted, _) = walk_with_function_body(sql, "create table ddl_test (f1 int);");
+        let (tainted, _) =
+            WalkedFile::with_function_body(sql, "create table ddl_test (f1 int);").tainted();
         assert_eq!(tainted, [false, false, false, true]);
     }
 
     #[test]
     fn plpgsql_functions_are_looked_at_in_linear_time() {
-        let statements = 20_000;
-        let sql = format!(
-            "create function create_and_insert() returns void language sql as 'body';\n{}",
-            (0..statements)
-                .map(|i| format!(
-                    "create function f{i}(a int) returns int language plpgsql as $$
+        LinearTime::new(
+            "walking PL/pgSQL functions",
+            |functions| {
+                let sql = format!(
+                    "create function create_and_insert() returns void language sql as 'body';\n{}",
+                    (0..functions)
+                        .map(|i| format!(
+                            "create function f{i}(a int) returns int language plpgsql as $$
                     begin
                       insert into t values (a);
                       return a + 1;
                     end $$;\n"
-                ))
-                .collect::<String>()
-        );
-        let (tainted, elapsed) = walk_with_function_body(&sql, "create table ddl_test (f1 int);");
-        assert!(tainted.iter().all(|tainted| !tainted));
-        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+                        ))
+                        .collect::<String>()
+                );
+                WalkedFile::with_function_body(&sql, "create table ddl_test (f1 int);")
+            },
+            |file| {
+                let (tainted, elapsed) = file.tainted();
+                assert!(tainted.iter().all(|tainted| !tainted));
+                elapsed
+            },
+        )
+        .calibrated_to(CALIBRATED_TIME_MIN)
+        .assert();
     }
 
     #[test]
     fn calls_to_functions_are_looked_up_in_linear_time() {
-        let statements = 20_000;
-        let sql = format!(
-            "create function create_and_insert() returns void language sql as 'body';\n{}",
-            "select other_function(1, 2) from t where a = b;\n".repeat(statements)
-        );
-        let (tainted, elapsed) = walk_with_function_body(&sql, "create table ddl_test (f1 int);");
-        assert!(tainted.iter().all(|tainted| !tainted));
-        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+        LinearTime::new(
+            "walking calls to functions",
+            |statements| {
+                let sql = format!(
+                    "create function create_and_insert() returns void language sql as 'body';\n{}",
+                    "select other_function(1, 2) from t where a = b;\n".repeat(statements)
+                );
+                WalkedFile::with_function_body(&sql, "create table ddl_test (f1 int);")
+            },
+            |file| {
+                let (tainted, elapsed) = file.tainted();
+                assert!(tainted.iter().all(|tainted| !tainted));
+                elapsed
+            },
+        )
+        .calibrated_to(CALIBRATED_TIME_MIN)
+        .assert();
     }
 
     /// A database with a function for each of `functions`: its schema, name, language and
@@ -1566,7 +1660,6 @@ select * from missing_c;";
 
     #[test]
     fn calls_to_database_functions_are_decided_in_linear_time() {
-        let statements = 20_000;
         let log_row = plpgsql_function(
             "log_row",
             "insert into t values (1); update t set a = a + 1 where a > 0;",
@@ -1575,26 +1668,43 @@ select * from missing_c;";
             ("public", "log_row", "plpgsql", Some(&log_row)),
             ("pg_catalog", "now", "internal", None),
         ]);
-        let sql = "select log_row(), now() from t where a = b;\n".repeat(statements);
-        let start = Instant::now();
-        let tainted = tainted_on(&database, &sql);
-        let elapsed = start.elapsed();
-        assert!(tainted.iter().all(|tainted| !tainted));
-        // Each call reads the body of `log_row` again: about 13 s in debug, 2 s in release.
-        assert!(elapsed < Duration::from_secs(30), "{elapsed:?}");
+        // Each call reads the body of `log_row` again.
+        LinearTime::new(
+            "walking calls to database functions",
+            |statements| {
+                let sql = "select public.log_row(), now() from t where a = b;\n".repeat(statements);
+                WalkedFile::with_queries(&sql, Vec::new()).on(Arc::clone(&database))
+            },
+            |file| {
+                let (tainted, elapsed) = file.tainted();
+                assert!(tainted.iter().all(|tainted| !tainted));
+                elapsed
+            },
+        )
+        .calibrated_to(CALIBRATED_TIME_MIN)
+        .assert();
     }
 
     #[test]
     fn many_queries_are_walked_in_linear_time() {
         // Two statements per query, like goose `StatementBegin` blocks. Looking up the
         // statements of each query among all statements took seconds.
-        let queries = 8_000;
-        let sql = "select 1; select 2;\n".repeat(queries);
-        let blocks = (0..queries)
-            .map(|i| TextRange::at(TextSize::try_from(i * 20).unwrap(), 19.into()))
-            .collect();
-        let (visited, elapsed) = walk_queries(&sql, blocks);
-        assert!(visited.iter().all(|(_, in_block)| *in_block));
-        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+        LinearTime::new(
+            "walking queries",
+            |queries| {
+                let sql = "select 1; select 2;\n".repeat(queries);
+                let blocks = (0..queries)
+                    .map(|i| TextRange::at(TextSize::try_from(i * 20).unwrap(), 19.into()))
+                    .collect();
+                WalkedFile::with_queries(&sql, blocks)
+            },
+            |file| {
+                let (visited, elapsed) = file.implicit_blocks();
+                assert!(visited.iter().all(|(_, in_block)| *in_block));
+                elapsed
+            },
+        )
+        .calibrated_to(CALIBRATED_TIME_MIN)
+        .assert();
     }
 }

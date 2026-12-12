@@ -498,6 +498,7 @@ mod tests {
         markup,
     };
     use pgls_diagnostics::PrintDiagnostic;
+    use pgls_test_utils::scaling::{CpuTime, LinearTime};
     use pgls_text_size::TextRange;
     use termcolor::NoColor;
 
@@ -883,19 +884,27 @@ create function g() returns void language plpgsql as 'begin perform ''x'' || mis
     /// resolved once with the names in scope at it, and its scope costs a copy of the function's
     /// parameters. The rules over whole functions read the statements that the walk parsed, and
     /// don't parse them again. Functions with four statements and expressions each, with every
-    /// rule and typechecking on: 4,000 of them take less than 8 times as long as 1,000, which
-    /// holds on any machine, where a quadratic cost would take 16 times as long. In a release
-    /// build, 20,000 such functions (100,000 statements) take 5.3 s.
+    /// rule and typechecking on. In a release build, 20,000 such functions (100,000 statements)
+    /// take 5.3 s.
     #[test]
     fn plpgsql_bodies_are_linted_in_linear_time() {
-        let few = lint_plpgsql_functions(1_000);
-        let many = lint_plpgsql_functions(4_000);
-        assert!(many < few * 8, "1,000 functions: {few:?}, 4,000: {many:?}");
+        let catalog_base = regress_catalog();
+        // The analyser takes the statements, so each run parses them again.
+        LinearTime::new(
+            "linting PL/pgSQL functions",
+            |functions| functions,
+            |&functions| lint_plpgsql_functions(functions, &catalog_base),
+        )
+        .calibrated_to(std::time::Duration::from_millis(30))
+        .assert();
     }
 
     /// Lints `functions` PL/pgSQL functions, checks what is reported and returns how long the
-    /// analyser took, without parsing them and loading the catalog.
-    fn lint_plpgsql_functions(functions: usize) -> std::time::Duration {
+    /// analyser took by [`CpuTime`], without parsing them.
+    fn lint_plpgsql_functions(
+        functions: usize,
+        catalog_base: &std::sync::Arc<pgls_catalog::CatalogBase>,
+    ) -> std::time::Duration {
         use pgls_text_size::TextSize;
 
         let function = |i: usize| {
@@ -931,11 +940,10 @@ end $$;\n"
             options: &options,
             filter: AnalysisFilter::default(),
         });
-        let catalog_base = Some(regress_catalog());
-        let started = std::time::Instant::now();
+        let started = CpuTime::now();
         let result = analyser.analyse(crate::AnalyserParams {
             stmts,
-            catalog_base,
+            catalog_base: Some(catalog_base.clone()),
             search_path: vec!["public".into()],
             typecheck: true,
             ..Default::default()
