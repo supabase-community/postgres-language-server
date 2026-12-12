@@ -71,9 +71,10 @@ pub struct AnalysedFileContext<'a> {
     body_catalog: Option<Catalog>,
     /// The function whose PL/pgSQL body the current statement is in, see [`Self::begin_body`].
     body: Option<BodyFunction>,
-    /// The `DO` block that ran last, until the next statement that runs: the statements of its
-    /// body come after it, and see the catalog from before it, see [`Self::in_do_block`].
-    do_block: Option<&'a NodeEnum>,
+    /// The `DO` block that ran last, until the next statement that runs, and whether it changes
+    /// the catalog: the statements of its body come after it, and see the catalog from before
+    /// it, see [`Self::in_do_block`].
+    do_block: Option<(&'a NodeEnum, bool)>,
     /// The catalog with the statements after the current one applied, once a statement of a
     /// PL/pgSQL body had a finding, see [`Self::resolution`].
     later_catalog: OnceCell<Catalog>,
@@ -859,8 +860,8 @@ impl<'a> AnalysedFileContext<'a> {
     /// Whether the current statement is one of the body of a `DO` block. Postgres compiles and
     /// runs the body when the `DO` runs ([`plpgsql_inline_handler`]), so its statements see the
     /// catalog from before the `DO`, and change the session in its transaction, see
-    /// [`Self::apply_body_statement`]. The `DO` changes the catalog of the file and ends its
-    /// transaction after them, see [`Self::end_body`].
+    /// [`Self::apply_body_statement`]. The `DO` changes the catalog of the file, if it may
+    /// change it, and ends its transaction after them, see [`Self::end_body`].
     ///
     /// [`plpgsql_inline_handler`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_handler.c#L316
     pub fn in_do_block(&self) -> bool {
@@ -872,8 +873,10 @@ impl<'a> AnalysedFileContext<'a> {
     pub fn end_body(&mut self) {
         self.body_catalog = None;
         self.body = None;
-        if let Some(stmt) = self.do_block.take() {
-            self.catalog.apply(stmt, self.session.search_path(), None);
+        if let Some((stmt, updates_catalog)) = self.do_block.take() {
+            if updates_catalog {
+                self.catalog.apply(stmt, self.session.search_path(), None);
+            }
             self.session.apply(stmt, &self.catalog);
         }
     }
@@ -883,8 +886,8 @@ impl<'a> AnalysedFileContext<'a> {
     /// A statement that `runs` updates the session, and the catalog too if `updates_catalog`.
     /// Statements in the bodies of SQL functions are only analysed, not executed. A statement on
     /// placeholder names, like psql's `:name`, still takes its locks and changes the transaction,
-    /// but the catalog can't follow it. A `DO` block changes the catalog and the session after
-    /// the statements of its body, see [`Self::in_do_block`].
+    /// but the catalog can't follow it. A `DO` block changes the session, and the catalog if
+    /// `updates_catalog`, after the statements of its body, see [`Self::in_do_block`].
     ///
     /// A view, `CREATE TABLE AS` or `SELECT INTO` creates a relation with the output columns of
     /// its query, from the statement's [`Self::resolution`]. If nothing resolved the statement,
@@ -893,7 +896,7 @@ impl<'a> AnalysedFileContext<'a> {
     pub fn next(&mut self, runs: bool, updates_catalog: bool) {
         if runs && let Some(stmt) = self.stmts.get(self.pos) {
             if matches!(stmt, NodeEnum::DoStmt(_)) {
-                self.do_block = Some(stmt);
+                self.do_block = Some((stmt, updates_catalog));
             } else {
                 if updates_catalog {
                     let output = creates_relation_from_query(stmt)
