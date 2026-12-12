@@ -127,7 +127,9 @@ fn costs(statements: usize) -> [(usize, usize); 4] {
                 range: None,
             })
             .unwrap();
-        assert_eq!(result.statements.len(), statements);
+        // Only the statements the formatter changes come back: the index of each group is
+        // already formatted.
+        assert_eq!(result.statements.len(), statements / 4 * 3);
     });
     [open, cold_pull, keystroke, format]
 }
