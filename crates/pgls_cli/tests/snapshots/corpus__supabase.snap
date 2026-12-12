@@ -50,7 +50,7 @@ check:
   lint/runningStatementWhileHoldingAccessExclusive: 56
   lint/transactionNesting: 12
 format:
-  would reformat: 621
+  would reformat: 618
 format errors: 0
 reformatted files: 89
   docker/volumes/db/_supabase.sql
