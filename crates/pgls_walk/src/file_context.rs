@@ -737,7 +737,7 @@ impl<'a> AnalysedFileContext<'a> {
         };
         let mut dropped = false;
         for (index, on) in triggers.chain(tables) {
-            // A rename.
+            // A rename of a trigger of the name, or of a relation of the table's name.
             let Some(on) = on else {
                 return false;
             };
