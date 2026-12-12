@@ -24,7 +24,7 @@ use pgls_query::protobuf::{
 use pgls_query::{CASE_VARIABLE_PREFIX, Identifier, NodeEnum, QualifiedName};
 use pgls_query_ext::{
     function_body::{EmbeddedKind, EmbeddedStatement},
-    plpgsql_body::{DeclaredVariable, PlpgsqlBody, VariableLocation},
+    plpgsql_body::{DeclaredVariable, PlpgsqlBody, StatementLocation, VariableLocation},
 };
 use pgls_statement_splitter::plpgsql::{
     PlpgsqlDeclaration, PlpgsqlDeclarationKind, PlpgsqlPieceKind, PlpgsqlSplit,
@@ -234,6 +234,10 @@ pub struct PlpgsqlNames {
     /// The names that `ALIAS FOR` declarations give to variables, which libpg_query's tree
     /// doesn't keep. `None` without the body's text, so that any name may be one.
     aliases: Option<Vec<PlpgsqlAlias>>,
+    /// The names that the statements of the body name without an expression for them, like
+    /// `x := ...`, `INTO x` and `RETURN x`, as references in the statement that creates the
+    /// function, see [`PlpgsqlBody::named_variables`]. Empty without the statements' locations.
+    targets: Vec<Reference>,
     /// The variables declared `x%TYPE`, by their index in [`Self::variables`], in that order,
     /// with the variable or parameter that `x` names, see [`Self::scope_type_copies`].
     type_copies: Vec<(usize, PlpgsqlName)>,
@@ -295,18 +299,26 @@ pub struct PlpgsqlScopes<'f> {
 
 impl PlpgsqlNames {
     /// The names of the PL/pgSQL function of `body`, the body of `stmt`, with the scope of each
-    /// of its expressions, see [`FunctionContext::plpgsql`], whose `locations` it takes. `None` if
-    /// `stmt` is no `CREATE FUNCTION`, `CREATE PROCEDURE` or `DO`, the body doesn't compile, or a
-    /// parameter can't be read.
+    /// of its expressions, see [`FunctionContext::plpgsql`], whose `locations` it takes.
+    /// `statements` are where [`PlpgsqlBody::locate`] found the statements of the body, for
+    /// [`Self::targets`]; empty if they aren't needed. `None` if `stmt` is no `CREATE FUNCTION`,
+    /// `CREATE PROCEDURE` or `DO`, the body doesn't compile, or a parameter can't be read.
     pub fn of<'f>(
         stmt: &NodeEnum,
         body: &'f PlpgsqlBody,
         locations: &[VariableLocation<'_>],
+        statements: &[StatementLocation<'_>],
     ) -> Option<PlpgsqlScopes<'f>> {
         let function = body.function()?;
         let (function_name, params, volatility) = FunctionContext::plpgsql_signature(stmt)?;
-        let (names, scopes) =
-            PlpgsqlNamesBuilder::build(function, &function_name, &params, body, locations);
+        let (names, scopes) = PlpgsqlNamesBuilder::build(
+            function,
+            &function_name,
+            &params,
+            body,
+            locations,
+            statements,
+        );
         let names = Arc::new(names);
         let expressions = scopes
             .into_iter()
@@ -760,6 +772,15 @@ impl PlpgsqlNames {
                 })
             })
     }
+
+    /// The names that the statements of the body name without an expression for them, as
+    /// references to the parameters and variables in the statement that creates the function,
+    /// like the targets of `x := ...` and `INTO x`, and `x` of `RETURN x`, see
+    /// [`PlpgsqlBody::named_variables`]. The record of a field, like `r` of `r.f := ...`, and the
+    /// variable that an alias names are the datums that PL/pgSQL keeps. In source order.
+    pub fn targets(&self) -> &[Reference] {
+        &self.targets
+    }
 }
 
 /// The names of a block, loop or exception section.
@@ -861,6 +882,7 @@ impl PlpgsqlScope {
                 variables: Vec::new(),
                 blocks: Vec::new(),
                 aliases: Some(Vec::new()),
+                targets: Vec::new(),
                 type_copies: Vec::new(),
                 variable_conflict: None,
                 dml_trigger: false,
@@ -1024,7 +1046,7 @@ impl FunctionContext {
         body: &'f PlpgsqlBody,
         locations: &[VariableLocation<'_>],
     ) -> Option<Vec<(&'f PLpgSqlExpr, FunctionContext)>> {
-        PlpgsqlNames::of(stmt, body, locations).map(|scopes| scopes.expressions)
+        PlpgsqlNames::of(stmt, body, locations, &[]).map(|scopes| scopes.expressions)
     }
 
     /// The context of the dynamic SQL that `stmt`, a statement of the PL/pgSQL function of
@@ -1079,18 +1101,29 @@ impl FunctionContext {
         context
     }
 
+    /// The datum of the PL/pgSQL function of `self` that `reference` references, by its `dno`:
+    /// a parameter, which are its first datums, or a variable. `None` for other references.
+    pub fn plpgsql_datum(&self, reference: &Reference) -> Option<usize> {
+        match reference {
+            Reference::Variable { index, .. } => {
+                let names = &self.plpgsql.as_ref()?.names;
+                names.variables.get(*index).map(|variable| variable.dno)
+            }
+            Reference::Parameter { index, .. } => Some(*index),
+            _ => None,
+        }
+    }
+
     /// The statements and expressions of `body`, the PL/pgSQL body of `stmt`, where
     /// [`PlpgsqlBody::locate`] found them, in source order, each with the names in scope at it,
     /// see [`Self::plpgsql`]. Expressions that aren't statements are `SELECT`s of their value, see
     /// [`EmbeddedStatement::into_select`], and so is each argument of a cursor, see
     /// [`StatementLocation::arguments`]. The statements of constant dynamic SQL see none of the
     /// function's names or parameters, see [`EmbeddedKind::PlpgsqlDynamicStatement`]. The context
-    /// is `None` where [`Self::plpgsql`] can't read the function. Empty if the body doesn't
-    /// compile.
+    /// is `None` where [`Self::plpgsql`] can't read the function. Their names have the targets
+    /// of the statements, see [`PlpgsqlNames::targets`]. Empty if the body doesn't compile.
     ///
-    /// [`StatementLocation::arguments`]: pgls_query_ext::plpgsql_body::StatementLocation::arguments
-    ///
-    /// Cost: O(body) to locate the expressions, and [`Self::plpgsql`].
+    /// Cost: O(body) to locate the expressions and the targets, and [`Self::plpgsql`].
     pub fn plpgsql_statements(
         stmt: &NodeEnum,
         body: &PlpgsqlBody,
@@ -1100,7 +1133,8 @@ impl FunctionContext {
         };
         let locations = body.locate(function);
         let mut contexts: FxHashMap<*const PLpgSqlExpr, FunctionContext> =
-            Self::plpgsql(stmt, body, &locations.variables)
+            PlpgsqlNames::of(stmt, body, &locations.variables, &locations.statements)
+                .map(|scopes| scopes.expressions)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|(expr, context)| (std::ptr::from_ref(expr), context))
@@ -1334,6 +1368,7 @@ impl FunctionContext {
             variables,
             blocks: scopes,
             aliases: Some(PlpgsqlNamesBuilder::aliases(body.split(), body.value())),
+            targets: Vec::new(),
             type_copies: Vec::new(),
             // Only completions read these names, and they don't depend on it.
             variable_conflict: None,
@@ -1401,13 +1436,15 @@ type ExprScope<'f> = (&'f PLpgSqlExpr, usize, usize);
 impl<'f> PlpgsqlNamesBuilder<'f> {
     /// `label` is the label of the function's own names, its name. `params` are the
     /// parameters, which are the first datums. `body` is the body that compiles to `function`.
-    /// `locations` are where the datums are declared, by `dno`.
+    /// `locations` are where the datums are declared, by `dno`, and `statements` where the
+    /// statements are, for [`PlpgsqlNames::targets`].
     fn build(
         function: &'f PLpgSqlFunction,
         label: &str,
         params: &[FunctionParam],
         body: &PlpgsqlBody,
         locations: &[VariableLocation<'_>],
+        statements: &[StatementLocation<'_>],
     ) -> (PlpgsqlNames, Vec<ExprScope<'f>>) {
         let split = body.split();
         let mut variables = Vec::new();
@@ -1452,10 +1489,16 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
         };
         let scopes = builder.walk(label);
         let declared = builder.alias_scopes(split);
+        let targets = statements
+            .iter()
+            .flat_map(|location| body.named_variables(location, function))
+            .filter_map(|(dno, span)| builder.reference(dno, span, params.len()))
+            .collect();
         let mut names = PlpgsqlNames {
             variables: builder.variables,
             blocks: builder.blocks,
             aliases: Some(Self::aliases(split, body.value())),
+            targets,
             type_copies: Vec::new(),
             dml_trigger: function.fn_is_trigger() == PLpgSqlTrigtype::PlpgsqlDmlTrigger,
             variable_conflict: match function.resolve_option() {
@@ -1473,6 +1516,26 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
         names.scope_aliases(declared, body, params);
         names.scope_type_copies(params);
         (names, scopes)
+    }
+
+    /// The reference by the name at `span` to the datum `dno`: a parameter, which are the first
+    /// `params` datums, or a variable. `None` for other datums, like the row of an `INTO` list.
+    fn reference(&self, dno: usize, span: TextRange, params: usize) -> Option<Reference> {
+        let location = i32::try_from(u32::from(span.start())).ok()?;
+        let span = Some(span);
+        if dno < params {
+            return Some(Reference::Parameter {
+                location,
+                span,
+                index: dno,
+            });
+        }
+        let index = self.variable_of_dno.get(dno).copied().flatten()?;
+        Some(Reference::Variable {
+            location,
+            span,
+            index,
+        })
     }
 
     /// Where each `ALIAS FOR` declaration of `split`, the split of the body, is among the

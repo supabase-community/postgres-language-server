@@ -855,7 +855,8 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                 let locations = self
                     .locations()
                     .map_or(&[][..], |locations| locations.variables.as_slice());
-                PlpgsqlNames::of(&self.stmt.root, self.body, locations)
+                // The rules don't read the targets of statements.
+                PlpgsqlNames::of(&self.stmt.root, self.body, locations, &[])
             })
             .as_ref()
     }

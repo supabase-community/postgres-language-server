@@ -2,7 +2,7 @@
 
 When connected to a database, the language server helps you write SQL with autocompletion, hover information, inlay hints, and semantic highlighting.
 
-Hover, inlay hints, and semantic highlighting follow Postgres' name resolution. They see the database schema with the DDL of the current file applied on top of it, so a table created or altered earlier in the file is known, and the search path follows `set search_path` in the file. They also work in the bodies of `LANGUAGE sql` functions, where the function's parameters are in scope.
+Hover, inlay hints, and semantic highlighting follow Postgres' name resolution. They see the database schema with the DDL of the current file applied on top of it, so a table created or altered earlier in the file is known, and the search path follows `set search_path` in the file. They also work in the bodies of `LANGUAGE sql` functions, where the function's parameters are in scope, and of PL/pgSQL functions and `DO` blocks, where its parameters and variables are.
 
 ## Requirements
 
@@ -19,7 +19,7 @@ As you type SQL, the language server suggests relevant database objects based on
 
 - **Tables**: Available tables from your database schema
 - **Columns**: Columns from tables referenced in your query, and the columns of CTEs and of subqueries in `FROM` with their inferred types (`with c as (select id from users) select c.|`)
-- **Parameters**: In the body of a `LANGUAGE sql` function, its named parameters, as `user_id` or `fn.user_id`, where a value goes
+- **Parameters**: In the body of a `LANGUAGE sql` function, its named parameters, as `user_id` or `fn.user_id`, where a value goes, and in a PL/pgSQL body or `DO` block also the variables in scope
 - **Functions**: Database functions and procedures
 - **Schemas**: Available schemas in your database
 - **Keywords**: SQL keywords and syntax
@@ -112,6 +112,6 @@ The language server asks the editor to request inlay hints and semantic tokens a
 
 - Only names that resolve to exactly one object get a hover from the resolver, an inlay hint, or a token. Ambiguous calls, unknown objects, and constructs the resolver doesn't model are skipped.
 - The effects of `DO` blocks, `CALL`, `EXECUTE`, and statements that don't parse on the schema are unknown. The statements after them are resolved as if they changed nothing, so an object a `DO` block creates is not known, and one it drops still is.
-- Statements of SQL function bodies are resolved in `$$`, `'...'`, `E'...'` and `U&'...'` bodies, `BEGIN ATOMIC ... END` and `RETURN` bodies. PL/pgSQL bodies are not covered.
+- Statements of SQL function bodies are resolved in `$$`, `'...'`, `E'...'` and `U&'...'` bodies, `BEGIN ATOMIC ... END` and `RETURN` bodies. In PL/pgSQL functions and `DO` blocks, hover, semantic tokens, and go to definition and references know the parameters and variables, where the statements use them and where they are declared, also as the targets of assignments, `INTO`, `FETCH` and `GET DIAGNOSTICS` and in `RETURN x`. Cursor names, labels, `ALIAS FOR` declarations and the field `f` of `r.f := ...` get none of these. A body that doesn't compile only gets completions.
 - No tokens for roles, for schemas outside qualified names, for DDL (column types in `create table`, function signatures), for CTE names, or for table aliases. Tokens that span several lines are skipped.
 - The first request on a file resolves it up to the visible range, and the next requests reuse what it resolved. An edit only invalidates what comes after it, so on very long files, like schema dumps with thousands of statements, hints and tokens take longer to appear after an edit near the start of the file.

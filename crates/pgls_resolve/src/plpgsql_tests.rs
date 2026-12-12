@@ -754,7 +754,7 @@ exception when others then
 end $$";
     let stmt = pgls_query::parse(sql).unwrap().into_root().unwrap();
     let body = PlpgsqlBody::of(&stmt, sql).unwrap();
-    let scopes = PlpgsqlNames::of(&stmt, &body, &[]).unwrap();
+    let scopes = PlpgsqlNames::of(&stmt, &body, &[], &[]).unwrap();
     let declarations: Vec<_> = scopes
         .names
         .declared_variables()
@@ -1277,7 +1277,7 @@ fn type_copies_of_rows_have_their_row_type() {
     let body = PlpgsqlBody::of(&stmt, sql).expect("a PL/pgSQL body");
     let function = body.function().expect("a valid PL/pgSQL function");
     let locations = body.locate(function);
-    let scopes = PlpgsqlNames::of(&stmt, &body, &locations.variables).expect("the names");
+    let scopes = PlpgsqlNames::of(&stmt, &body, &locations.variables, &[]).expect("the names");
     let types = FunctionContext::plpgsql_datum_types(
         &stmt,
         function,
@@ -1354,7 +1354,7 @@ end $$";
     let body = PlpgsqlBody::of(&stmt, sql).unwrap();
     let function = body.function().unwrap();
     let locations = body.locate(function);
-    let scopes = PlpgsqlNames::of(&stmt, &body, &locations.variables).unwrap();
+    let scopes = PlpgsqlNames::of(&stmt, &body, &locations.variables, &[]).unwrap();
     let declarations: Vec<_> = scopes
         .names
         .declared_variables()
@@ -1747,4 +1747,63 @@ impl Counts {
             self.opaque_variables
         )
     }
+}
+
+/// The names that statements name without an expression for them reference the parameter or
+/// variable that PL/pgSQL keeps: the variable that an alias names, and the record of a field.
+#[test]
+fn targets_of_statements_reference_their_datums() {
+    let sql = "create function f(n int) returns int language plpgsql as $$
+<<blk>>
+declare
+  total int := 0;
+  r record;
+  t alias for total;
+begin
+  n := 1;
+  blk.total := n;
+  t := 2;
+  for r in select 1 as f loop
+    r.f := 1;
+  end loop;
+  get diagnostics total = row_count;
+  return total;
+end $$";
+    let stmt = pgls_query::parse(sql)
+        .expect("valid sql")
+        .into_root()
+        .expect("one statement");
+    let body = PlpgsqlBody::of(&stmt, sql).expect("a PL/pgSQL body");
+    let function = FunctionContext::plpgsql_statements(&stmt, &body)
+        .into_iter()
+        .find_map(|(_, function)| function)
+        .expect("a context");
+    let names = &function.plpgsql.as_ref().expect("PL/pgSQL names").names;
+    let targets: Vec<(&str, String)> = names
+        .targets()
+        .iter()
+        .map(|target| {
+            let name = match target {
+                Reference::Parameter { index, .. } => {
+                    format!("${}", function.params[*index].name.as_deref().unwrap())
+                }
+                Reference::Variable { index, .. } => names.variables[*index].name.clone(),
+                other => format!("{other:?}"),
+            };
+            let span = target.span().expect("a span");
+            (&sql[std::ops::Range::<usize>::from(span)], name)
+        })
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            ("n", "$n".to_owned()),
+            ("blk.total", "total".to_owned()),
+            ("t", "total".to_owned()),
+            ("r", "r".to_owned()),
+            ("r", "r".to_owned()),
+            ("total", "total".to_owned()),
+            ("total", "total".to_owned()),
+        ]
+    );
 }
