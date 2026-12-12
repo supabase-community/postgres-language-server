@@ -41,6 +41,12 @@ pub enum Uncompared {
     /// COPY data out of the text or off its char boundaries, which only a text other than the one
     /// that was split has.
     CopyDataOffText,
+    /// Text that [`SplitResult::missed_cut`] can't read as complete statements, e.g. a
+    /// half-written statement, so no cut is forced.
+    NoCompleteReading,
+    /// Text with more readings at once than [`SplitResult::missed_cut`] follows, see
+    /// [`SplitResult::certain_cuts`].
+    TooManyReadings,
 }
 
 impl SplitResult {
@@ -132,13 +138,15 @@ impl SplitResult {
     /// The start of a statement that Postgres' grammar forces and the splitter misses: a
     /// statement keyword before which every reading of `sql` as complete statements cuts, see
     /// [`SplitResult::certain_cuts`], but no statement of the splitter starts, or `None` if
-    /// there's none. Text with COPY data, which Postgres doesn't scan, isn't compared.
+    /// there's none, or why not. Text with COPY data, which Postgres doesn't scan, isn't compared,
+    /// nor text with no reading or too many, see [`SplitResult::certain_cuts`], unless another of
+    /// its parts between the bare-label cuts below has a missed cut.
     ///
     /// This is exact: a statement keyword where every reading cuts can only continue a statement
     /// that doesn't parse. It says nothing about text with no such reading, e.g. a half-written
     /// statement, or one that only an action of `gram.y` rejects, where where to cut is recovery
-    /// policy. Its counterpart for text that parses as a whole, which has a reading without any
-    /// cut, is [`SplitResult::parser_difference`].
+    /// policy: [`Uncompared::NoCompleteReading`]. Its counterpart for text that parses as a whole,
+    /// which has a reading without any cut, is [`SplitResult::parser_difference`].
     ///
     /// The splitter cuts before a statement keyword after a complete statement by design, even
     /// where Postgres reads it as a bare column label, see [`SplitResult::has_bare_label_cut`]. So
@@ -149,46 +157,55 @@ impl SplitResult {
         if !self.copy_data.is_empty() {
             return Err(Uncompared::CopyData);
         }
+        let mut uncompared = None;
         let mut from = TextSize::from(0);
-        Ok(self
+        for to in self
             .bare_label_cuts(sql)
             .chain(std::iter::once(TextSize::of(sql)))
-            .flat_map(|to| {
-                let part = sql
-                    .get(usize::from(from)..usize::from(to))
-                    .unwrap_or_default();
-                let offset = from;
-                from = to;
-                Self::certain_cuts(part)
-                    .into_iter()
-                    .map(move |start| start + offset)
-            })
-            .find(|&start| {
+        {
+            let part = sql
+                .get(usize::from(from)..usize::from(to))
+                .unwrap_or_default();
+            let offset = from;
+            from = to;
+            let cuts = match Self::certain_cuts(part, READINGS_MAX) {
+                Ok(cuts) => cuts,
+                Err(reason) => {
+                    uncompared.get_or_insert(reason);
+                    continue;
+                }
+            };
+            let missed = cuts.into_iter().map(|start| start + offset).find(|&start| {
                 self.ranges
                     .binary_search_by_key(&start, |range| range.start())
                     .is_err()
-            }))
+            });
+            if missed.is_some() {
+                return Ok(missed);
+            }
+        }
+        uncompared.map_or(Ok(None), Err)
     }
 
     /// The statement keywords of `sql` at which every reading of it as complete statements cuts,
-    /// by their start, or none if there's no such reading. A reading cuts `sql` into statements
-    /// that each parse, at a `;` or before one of [`STATEMENT_START_TOKENS`], like the splitter
-    /// does where a `;` is missing.
+    /// by their start, or why none is certain: there's no such reading
+    /// ([`Uncompared::NoCompleteReading`]), or more than `readings_max` at once
+    /// ([`Uncompared::TooManyReadings`]). A reading cuts `sql` into statements that each parse,
+    /// at a `;` or before one of [`STATEMENT_START_TOKENS`], like the splitter does where a `;`
+    /// is missing.
     ///
     /// The readings are followed together, token by token, with [`LrParser`]: a reading whose
     /// statement so far parses can cut before a statement keyword, which starts another reading,
     /// and a reading that hits a syntax error ends. Readings in the same parser state go on
     /// alike, so they merge, keeping the cuts they share. Cost: O(tokens × readings), at most
-    /// [`READINGS_MAX`] readings.
+    /// `readings_max` readings, [`READINGS_MAX`] in [`SplitResult::missed_cut`].
     ///
     /// [`LrParser`] doesn't run the actions of `gram.y`, so it accepts statements that one of them
     /// rejects, like the role option `_` in `ALTER USER u _`. The cuts are certain only if
     /// Postgres' parser accepts the statements of one of the readings, actions included; then
     /// every reading it accepts is among the readings and has the cuts.
-    fn certain_cuts(sql: &str) -> Vec<TextSize> {
-        let Some(tokens) = LrParser::tokens(sql) else {
-            return Vec::new();
-        };
+    fn certain_cuts(sql: &str, readings_max: usize) -> Result<Vec<TextSize>, Uncompared> {
+        let tokens = LrParser::tokens(sql).ok_or(Uncompared::NoCompleteReading)?;
         // The readings, each with the cuts that all of its ways to its state share, and the cuts
         // of one of these ways, by token.
         let mut readings: Vec<(LrParser, Vec<usize>, Vec<usize>)> =
@@ -225,11 +242,8 @@ impl SplitResult {
                 }
             }
             readings = merged;
-            if readings.len() > READINGS_MAX {
-                tracing::warn!(
-                    "certain_cuts: more than {READINGS_MAX} readings at once, no cut is certain"
-                );
-                return Vec::new();
+            if readings.len() > readings_max {
+                return Err(Uncompared::TooManyReadings);
             }
         }
         let start = |index: usize| Some(tokens.get(index)?.1.start());
@@ -256,13 +270,13 @@ impl SplitResult {
             }
         }
         if !parsed {
-            return Vec::new();
+            return Err(Uncompared::NoCompleteReading);
         }
-        certain
+        Ok(certain
             .unwrap_or_default()
             .into_iter()
             .filter_map(start)
-            .collect()
+            .collect())
     }
 }
 
@@ -383,7 +397,7 @@ mod tests {
     use pgls_pretty_print::normalize_ast;
     use pgls_text_size::{TextRange, TextSize};
 
-    use super::Uncompared;
+    use super::{READINGS_MAX, Uncompared};
     use crate::{SplitResult, split};
 
     /// `ALTER USER u _` only fails in an action of `gram.y`, which rejects the role option `_`,
@@ -392,12 +406,18 @@ mod tests {
     #[test]
     fn no_certain_cut_before_a_statement_an_action_rejects() {
         assert_eq!(
-            SplitResult::certain_cuts("SELECT ALTER USER u LOGIN"),
-            [TextSize::from(7)]
+            SplitResult::certain_cuts("SELECT ALTER USER u LOGIN", READINGS_MAX),
+            Ok(vec![TextSize::from(7)])
         );
-        assert_eq!(SplitResult::certain_cuts("SELECT ALTER USER u _"), []);
+        assert_eq!(
+            SplitResult::certain_cuts("SELECT ALTER USER u _", READINGS_MAX),
+            Err(Uncompared::NoCompleteReading)
+        );
         let sql = "SELECT ALTER USER E _";
-        assert_eq!(split(sql).missed_cut(sql), Ok(None));
+        assert_eq!(
+            split(sql).missed_cut(sql),
+            Err(Uncompared::NoCompleteReading)
+        );
     }
 
     /// The splitter cuts before the second `SELECT` by design, though Postgres reads it as a bare
@@ -410,8 +430,16 @@ mod tests {
             "SELECT g\nSELECT,I ALL\nSELECT",
             "SELECT-S SELECT,d ALL SELECT",
         ] {
-            assert_eq!(SplitResult::certain_cuts(sql).len(), 1, "{sql:?}");
-            assert_eq!(split(sql).missed_cut(sql), Ok(None), "{sql:?}");
+            assert_eq!(
+                SplitResult::certain_cuts(sql, READINGS_MAX).map(|cuts| cuts.len()),
+                Ok(1),
+                "{sql:?}"
+            );
+            assert_eq!(
+                split(sql).missed_cut(sql),
+                Err(Uncompared::NoCompleteReading),
+                "{sql:?}"
+            );
         }
         // A cut that is certain in the text after such a cut is still reported.
         let sql = "SELECT g SELECT x FROM t SELECT";
@@ -472,6 +500,16 @@ mod tests {
                 Uncompared::Rejected,
             ),
             (split(copy_data).missed_cut(copy_data), Uncompared::CopyData),
+            (
+                split("select (").missed_cut("select ("),
+                Uncompared::NoCompleteReading,
+            ),
+            // `SELECT ALTER` is read both as one statement and as two; no text found has more
+            // than `READINGS_MAX` readings at once.
+            (
+                SplitResult::certain_cuts("SELECT ALTER USER u LOGIN", 1).map(|_| None),
+                Uncompared::TooManyReadings,
+            ),
             (
                 split(copy_data).parser_difference("select 1", normalize_ast),
                 Uncompared::CopyDataOffText,
