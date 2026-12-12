@@ -4628,15 +4628,20 @@ fn test_concurrently_in_a_function_body() {
 }
 
 #[test]
-fn statements_of_a_plpgsql_body_get_no_migration_rules() {
-    // A SQL body with the same statement is linted, see `test_concurrently_in_a_function_body`.
-    // The body of a PL/pgSQL function runs when it is called, not with the migration.
+fn statements_of_a_plpgsql_body_get_only_the_transaction_rules() {
+    // The body of a PL/pgSQL function runs when it is called, not with the migration, so the
+    // migration rules don't look at it. But it runs in the transaction of the statement that
+    // calls it, where `CONCURRENTLY` fails, as in a SQL body
+    // (`test_concurrently_in_a_function_body`).
     let diagnostics = migration_diagnostics(
         MigrationTool::Dbmate,
         None,
         "-- migrate:up transaction:false\ncreate function add_index() returns void language plpgsql as $$ begin create index concurrently users_email_idx on users (email); end $$;\n",
     );
-    assert_eq!(diagnostics, Vec::<String>::new());
+    assert_eq!(
+        diagnostics,
+        ["lint/banConcurrentIndexCreationInTransaction".to_string()]
+    );
 }
 
 /// The statements and expressions of a PL/pgSQL body are typechecked with the function's
