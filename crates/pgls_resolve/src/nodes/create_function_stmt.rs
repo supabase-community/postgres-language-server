@@ -284,6 +284,13 @@ impl FunctionContext {
         })
     }
 
+    /// The index in [`Self::params`] of the parameter named `name`.
+    pub(crate) fn param_index(&self, name: &str) -> Option<usize> {
+        self.params
+            .iter()
+            .position(|param| param.name.as_deref() == Some(name))
+    }
+
     /// The volatility that `n` declares, `VOLATILE` if it declares none ([`CreateFunction`]).
     /// `None` for a procedure.
     ///

@@ -8,7 +8,7 @@ declare_lint_rule! {
     ///
     /// `SELECT ... INTO a, b` and `FOR a, b IN SELECT ...` assign the columns of each row to the
     /// variables in order, and so do `EXECUTE ... INTO a, b` and `FOR a, b IN EXECUTE ...` of a
-    /// constant string. PL/pgSQL ignores the columns that have no variable, and sets the
+    /// constant string, and `FETCH c INTO a, b` of a cursor `c` bound to a query. PL/pgSQL ignores the columns that have no variable, and sets the
     /// variables that have no column to `NULL` ([`exec_move_row_from_fields`]), so the statement
     /// runs, but a column or a variable is likely missing.
     ///

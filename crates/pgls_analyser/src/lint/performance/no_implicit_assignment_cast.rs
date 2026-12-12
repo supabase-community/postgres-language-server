@@ -13,7 +13,9 @@ declare_lint_rule! {
     /// iteration, where a variable of the value's type, or a value of the variable's type, needs
     /// none. The rule checks assignments (`x := value`), the defaults of variables, the
     /// variables of `INTO` and of a `FOR` loop over a query, also of a constant `EXECUTE` string,
-    /// and the values that `RETURN` and `RETURN NEXT` return as a scalar result.
+    /// of `FETCH` from a cursor bound to a query, the items of `GET DIAGNOSTICS`, like
+    /// `ROW_COUNT`, a `bigint`, and the values that `RETURN` and `RETURN NEXT` return as a scalar
+    /// result.
     ///
     /// Values whose type is binary coercible to the variable's, like `varchar` to `text`, need
     /// no conversion, and the cast of a constant assigned to a variable, like `x numeric := 1`,
