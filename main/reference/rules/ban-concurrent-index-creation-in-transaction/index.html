@@ -1385,7 +1385,9 @@
 <p>Concurrent index operations are not allowed within a transaction.</p>
 <p><code>CREATE INDEX CONCURRENTLY</code>, <code>DROP INDEX CONCURRENTLY</code>, <code>REINDEX CONCURRENTLY</code> and
 <code>ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY</code> cannot be used within a transaction
-block, or in the body of a function. This will cause an error in Postgres.</p>
+block, or in the body of a function, procedure or <code>DO</code> block, also as a constant string of
+<code>EXECUTE</code>. This will cause an error in Postgres, in a body even when the caller runs
+outside of a transaction block.</p>
 <p>Migration tools usually run each migration in a transaction, so using <code>CONCURRENTLY</code> will fail in such tools.</p>
 <p>With <code>migrations.tool</code>, the rule knows whether the migration runs in a transaction:
 dbmate's <code>-- migrate:up transaction:false</code> and goose's <code>-- +goose NO TRANSACTION</code> disable it.

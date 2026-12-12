@@ -1399,10 +1399,13 @@ partitioned table, <code>REINDEX SCHEMA</code>, <code>REINDEX SYSTEM</code>, <co
 on a partitioned table, <code>REINDEX INDEX</code> on a partitioned index, <code>DISCARD ALL</code>,
 <code>COMMIT PREPARED</code>, <code>ROLLBACK PREPARED</code>, <code>CREATE SUBSCRIPTION</code> that creates a replication
 slot, and <code>ALTER SUBSCRIPTION ... REFRESH PUBLICATION</code> fail in a transaction block and in
-the body of a function. The statements with <code>CONCURRENTLY</code> are covered by
-<code>banConcurrentIndexCreationInTransaction</code>.</p>
+the body of a function, procedure or <code>DO</code> block, also as a constant string of <code>EXECUTE</code>.
+Postgres never runs the statements of a body at the top level, so they fail there even
+when the caller runs outside of a transaction block. The statements with <code>CONCURRENTLY</code>
+are covered by <code>banConcurrentIndexCreationInTransaction</code>, and <code>COMMIT PREPARED</code> and
+<code>ROLLBACK PREPARED</code> in PL/pgSQL by <code>noTransactionControlInFunction</code>.</p>
 <p>The rule only reports statements that surely run in a transaction block: between <code>BEGIN</code>
-and <code>COMMIT</code>, in a function body, or in a migration section that runs in a transaction
+and <code>COMMIT</code>, in a body, or in a migration section that runs in a transaction
 (see <code>migrations.tool</code>). Without a migration tool, we don't know whether the
 migration tool runs the file in a transaction, so the other statements aren't reported.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
