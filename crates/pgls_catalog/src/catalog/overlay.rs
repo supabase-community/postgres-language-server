@@ -94,11 +94,7 @@ impl Catalog {
             self.types.insert(
                 key.clone(),
                 Entry::defined(TypeInfo {
-                    schema: relation.schema.clone(),
-                    name: relation.name.clone(),
-                    attributes: relation.columns.clone(),
                     origin: Origin::File,
-
                     id: Some(
                         self.types
                             .get(&key)
@@ -108,13 +104,7 @@ impl Catalog {
                             })
                             .unwrap_or_else(|| self.allocate_type_id()),
                     ),
-                    kind: Some(crate::TypeKind::Composite),
-                    category: Some('C'),
-                    preferred: Some(false),
-                    element: None,
-                    array: None,
-                    base: None,
-                    relation: None,
+                    ..relation.row_type()
                 }),
             );
             self.ensure_array_type(&relation.schema, &relation.name, None);

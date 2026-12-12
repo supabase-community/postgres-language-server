@@ -1339,21 +1339,14 @@ end $$";
     );
 }
 
-#[test]
-fn fields_of_trigger_rows_have_the_types_of_the_table() {
-    let search_path = vec!["public".to_owned()];
-    let mut catalog = Catalog::from_base(database());
-    for stmt in pgls_query::parse("create table orders (id int8, total numeric);")
-        .expect("valid setup")
-        .stmts()
-    {
-        crate::apply_resolved(&mut catalog, stmt, &search_path);
-    }
-    let row = catalog
-        .type_(Some("public"), "orders", &search_path)
-        .found()
-        .and_then(|info| info.id)
-        .expect("the row type of orders");
+/// The types of `new.id, old.id, new.nope` in a trigger function whose `NEW` and `OLD` are
+/// `row`, resolved against `catalog`, with the findings.
+fn trigger_row_fields(
+    row: TypeInfo,
+    catalog: &Catalog,
+    search_path: &[String],
+) -> Vec<(Vec<Option<Type>>, Vec<FindingKind>)> {
+    let row = Arc::new(row);
     let sql = "create function tg() returns trigger language plpgsql as $$
         begin
           perform new.id, old.id, new.nope;
@@ -1363,12 +1356,12 @@ fn fields_of_trigger_rows_have_the_types_of_the_table() {
         .expect("valid sql")
         .into_root()
         .expect("one statement");
-    let types: Vec<_> = Expression::all(&stmt, sql)
+    Expression::all(&stmt, sql)
         .into_iter()
         .map(|mut expr| {
             expr.function = expr.function.with_trigger_row(row.clone());
             let resolution = expr
-                .resolve(&catalog, &search_path, None)
+                .resolve(catalog, search_path, None)
                 .expect("a resolution");
             let columns = resolution
                 .output
@@ -1382,9 +1375,53 @@ fn fields_of_trigger_rows_have_the_types_of_the_table() {
                 .collect();
             (types, findings)
         })
-        .collect();
+        .collect()
+}
+
+#[test]
+fn fields_of_trigger_rows_have_the_types_of_the_table() {
+    let search_path = vec!["public".to_owned()];
+    let mut catalog = Catalog::from_base(database());
+    for stmt in pgls_query::parse("create table orders (id int8, total numeric);")
+        .expect("valid setup")
+        .stmts()
+    {
+        crate::apply_resolved(&mut catalog, stmt, &search_path);
+    }
+    let row = catalog
+        .type_(Some("public"), "orders", &search_path)
+        .found()
+        .expect("the row type of orders");
     assert_eq!(
-        types,
+        trigger_row_fields(row, &catalog, &search_path),
+        [(
+            vec![int8(), int8(), None],
+            vec![FindingKind::UnknownColumn {
+                relation: Some("new".to_owned()),
+                column: "nope".to_owned(),
+            }]
+        )]
+    );
+}
+
+#[test]
+fn fields_of_trigger_rows_of_tables_the_catalog_doesnt_have_have_their_columns() {
+    let search_path = vec!["public".to_owned()];
+    let catalog = Catalog::from_base(database());
+    let Some(NodeEnum::CreateStmt(create)) =
+        pgls_query::parse("create table orders (id int8, total numeric);")
+            .expect("valid sql")
+            .into_root()
+    else {
+        panic!("a CREATE TABLE");
+    };
+    let row = catalog
+        .created_table(&create, &search_path)
+        .expect("the table it creates")
+        .row_type();
+    assert_eq!(row.id, None);
+    assert_eq!(
+        trigger_row_fields(row, &catalog, &search_path),
         [(
             vec![int8(), int8(), None],
             vec![FindingKind::UnknownColumn {
@@ -1408,7 +1445,7 @@ fn dynamic_parameters_of_trigger_rows_have_the_types_of_the_table() {
     let row = catalog
         .type_(Some("public"), "orders", &search_path)
         .found()
-        .and_then(|info| info.id)
+        .map(Arc::new)
         .expect("the row type of orders");
     let sql = "create function tg() returns trigger language plpgsql as $$
         begin
