@@ -29,29 +29,46 @@ const STATEMENT_START_TOKENS: [Token; 7] = [
 /// keywords in a row that could each start a statement; a text has a handful.
 const READINGS_MAX: usize = 64;
 
+/// Why [`SplitResult::parser_difference`] or [`SplitResult::missed_cut`] doesn't compare the
+/// splitter's statements of a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Uncompared {
+    /// The parser rejects the text psql sends, so [`SplitResult::parser_difference`] has no
+    /// statements to compare with; [`SplitResult::missed_cut`] compares such a text.
+    Rejected,
+    /// COPY data, which [`SplitResult::missed_cut`] reads as SQL.
+    CopyData,
+    /// COPY data out of the text or off its char boundaries, which only a text other than the one
+    /// that was split has.
+    CopyDataOffText,
+}
+
 impl SplitResult {
     /// Where the statements, each parsed on its own, first differ from the statements the parser
-    /// reads from the whole of `sql`, or `None` if they agree or `sql` doesn't parse. A statement
-    /// that doesn't parse on its own differs at its start, and statements of `sql` left over after
-    /// the last one at the end of `sql`. The statements are compared after `normalize`, which
-    /// clears their locations, like `pgls_pretty_print::normalize_ast`.
+    /// reads from the whole of `sql`, or `None` if they agree, or why they aren't compared. A
+    /// statement that doesn't parse on its own differs at its start, and statements of `sql` left
+    /// over after the last one at the end of `sql`. The statements are compared after
+    /// `normalize`, which clears their locations, like `pgls_pretty_print::normalize_ast`.
     ///
     /// The parser reads the text psql sends: without the COPY data, which psql sends as rows.
     pub fn parser_difference(
         &self,
         sql: &str,
         normalize: impl Fn(&mut NodeEnum),
-    ) -> Option<TextSize> {
+    ) -> Result<Option<TextSize>, Uncompared> {
         let mut sent = sql.as_bytes().to_vec();
         for &range in &self.copy_data {
-            for byte in sent.get_mut(std::ops::Range::<usize>::from(range))? {
+            let data = sent
+                .get_mut(std::ops::Range::<usize>::from(range))
+                .ok_or(Uncompared::CopyDataOffText)?;
+            for byte in data {
                 if *byte != b'\n' {
                     *byte = b' ';
                 }
             }
         }
-        // Only whole chars became spaces.
-        let sent = String::from_utf8(sent).ok()?;
+        // Only whole chars became spaces, unless the COPY data is off the char boundaries.
+        let sent = String::from_utf8(sent).map_err(|_| Uncompared::CopyDataOffText)?;
         let sql = sent.as_str();
         // The statements of a text that parses, normalized.
         let statements = |sql: &str| -> Option<Vec<NodeEnum>> {
@@ -69,20 +86,20 @@ impl SplitResult {
                     .collect(),
             )
         };
-        let whole = statements(sql)?;
+        let whole = statements(sql).ok_or(Uncompared::Rejected)?;
         let mut whole = whole.iter();
         for &range in &self.ranges {
             let Some(pieces) = sql
                 .get(std::ops::Range::<usize>::from(range))
                 .and_then(statements)
             else {
-                return Some(range.start());
+                return Ok(Some(range.start()));
             };
             if !pieces.iter().all(|piece| whole.next() == Some(piece)) {
-                return Some(range.start());
+                return Ok(Some(range.start()));
             }
         }
-        whole.next().map(|_| TextSize::of(sql))
+        Ok(whole.next().map(|_| TextSize::of(sql)))
     }
 
     /// Whether the splitter cut `sql` without a `;` where a complete statement is followed by one
@@ -114,8 +131,8 @@ impl SplitResult {
 
     /// The start of a statement that Postgres' grammar forces and the splitter misses: a
     /// statement keyword before which every reading of `sql` as complete statements cuts, see
-    /// [`SplitResult::certain_cuts`], but no statement of the splitter starts. `None` if there's
-    /// none, and for text with COPY data, which Postgres doesn't scan.
+    /// [`SplitResult::certain_cuts`], but no statement of the splitter starts, or `None` if
+    /// there's none. Text with COPY data, which Postgres doesn't scan, isn't compared.
     ///
     /// This is exact: a statement keyword where every reading cuts can only continue a statement
     /// that doesn't parse. It says nothing about text with no such reading, e.g. a half-written
@@ -128,12 +145,13 @@ impl SplitResult {
     /// the readings are those of the text between such cuts, e.g. of `SELECT,I ALL SELECT` in
     /// `SELECT g SELECT,I ALL SELECT`, which has none, rather than `SELECT g AS select, i AS all`
     /// and `SELECT`.
-    pub fn missed_cut(&self, sql: &str) -> Option<TextSize> {
+    pub fn missed_cut(&self, sql: &str) -> Result<Option<TextSize>, Uncompared> {
         if !self.copy_data.is_empty() {
-            return None;
+            return Err(Uncompared::CopyData);
         }
         let mut from = TextSize::from(0);
-        self.bare_label_cuts(sql)
+        Ok(self
+            .bare_label_cuts(sql)
             .chain(std::iter::once(TextSize::of(sql)))
             .flat_map(|to| {
                 let part = sql
@@ -149,7 +167,7 @@ impl SplitResult {
                 self.ranges
                     .binary_search_by_key(&start, |range| range.start())
                     .is_err()
-            })
+            }))
     }
 
     /// The statement keywords of `sql` at which every reading of it as complete statements cuts,
@@ -362,8 +380,10 @@ impl PlpgsqlSplit {
 
 #[cfg(test)]
 mod tests {
+    use pgls_pretty_print::normalize_ast;
     use pgls_text_size::{TextRange, TextSize};
 
+    use super::Uncompared;
     use crate::{SplitResult, split};
 
     /// `ALTER USER u _` only fails in an action of `gram.y`, which rejects the role option `_`,
@@ -377,7 +397,7 @@ mod tests {
         );
         assert_eq!(SplitResult::certain_cuts("SELECT ALTER USER u _"), []);
         let sql = "SELECT ALTER USER E _";
-        assert_eq!(split(sql).missed_cut(sql), None);
+        assert_eq!(split(sql).missed_cut(sql), Ok(None));
     }
 
     /// The splitter cuts before the second `SELECT` by design, though Postgres reads it as a bare
@@ -391,7 +411,7 @@ mod tests {
             "SELECT-S SELECT,d ALL SELECT",
         ] {
             assert_eq!(SplitResult::certain_cuts(sql).len(), 1, "{sql:?}");
-            assert_eq!(split(sql).missed_cut(sql), None, "{sql:?}");
+            assert_eq!(split(sql).missed_cut(sql), Ok(None), "{sql:?}");
         }
         // A cut that is certain in the text after such a cut is still reported.
         let sql = "SELECT g SELECT x FROM t SELECT";
@@ -400,26 +420,67 @@ mod tests {
             TextRange::new(0.into(), 8.into()),
             TextRange::new(9.into(), TextSize::of(sql)),
         ];
-        assert_eq!(result.missed_cut(sql), Some(TextSize::from(25)));
+        assert_eq!(result.missed_cut(sql), Ok(Some(TextSize::from(25))));
     }
 
     /// psql sends the rows after `COPY … FROM STDIN` as data, so Postgres never reads them as
     /// SQL. A quote opened in a row and closed after the `\.` makes the whole text parse, with
-    /// the rows and the `\.` in a string, but not the text psql sends. Found by the
-    /// `splitter_vs_parser` fuzz target.
+    /// the rows and the `\.` in a string, but not the text psql sends, which isn't compared.
+    /// Found by the `splitter_vs_parser` fuzz target.
     #[test]
     fn parser_difference_without_copy_data() {
-        let sql = "copy t from stdin;\nselect 'a\n\\.\n';\n";
-        assert_eq!(split(sql).parser_difference(sql, |_| {}), None);
         // The statements around COPY data are still compared. Neither has a location that
         // differs between the statement and the whole text.
         let sql = "copy t from stdin;\n1\n\\.\ndiscard all;\n";
-        assert_eq!(split(sql).parser_difference(sql, |_| {}), None);
+        assert_eq!(split(sql).parser_difference(sql, |_| {}), Ok(None));
         let mut result = split(sql);
         result.ranges.truncate(1);
         assert_eq!(
             result.parser_difference(sql, |_| {}),
-            Some(TextSize::of(sql))
+            Ok(Some(TextSize::of(sql)))
         );
+    }
+
+    /// A quote opened in COPY data that would only close in the statement after the `\.` doesn't
+    /// hide that statement from the parser: the text psql sends parses and is compared.
+    #[test]
+    fn statements_after_copy_data_with_an_open_quote_are_compared() {
+        for row in ["'a", "E'a", "B'0", "$$a", "\"a", "/*a"] {
+            let sql =
+                format!("copy t from stdin;\n{row}\n\\.\nselect 'b', $$c$$ as \"d\" /* e */;\n");
+            assert_eq!(
+                split(&sql).parser_difference(&sql, normalize_ast),
+                Ok(None),
+                "{sql:?}"
+            );
+        }
+    }
+
+    /// Why the oracles don't compare a text, one row per reason.
+    #[test]
+    fn uncompared_texts() {
+        // The close of the quote opened in the COPY data is all psql sends of it.
+        let open_after_copy_data = "copy t from stdin;\nselect 'a\n\\.\n';\n";
+        let copy_data = "copy t from stdin;\n1\n\\.\nselect 1;\n";
+        for (row, (found, uncompared)) in [
+            (
+                split("select 'a").parser_difference("select 'a", normalize_ast),
+                Uncompared::Rejected,
+            ),
+            (
+                split(open_after_copy_data).parser_difference(open_after_copy_data, normalize_ast),
+                Uncompared::Rejected,
+            ),
+            (split(copy_data).missed_cut(copy_data), Uncompared::CopyData),
+            (
+                split(copy_data).parser_difference("select 1", normalize_ast),
+                Uncompared::CopyDataOffText,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(found, Err(uncompared), "row {row}");
+        }
     }
 }

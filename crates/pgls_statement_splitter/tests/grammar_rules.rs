@@ -26,7 +26,7 @@ fn the_splitter_cuts_sentences_of_every_rule_like_the_parser() {
     for RuleSentence { rule, sql } in &sentences {
         if pgls_query::parse(sql).is_ok() {
             let split = split(sql);
-            if split.parser_difference(sql, normalize_ast).is_some()
+            if matches!(split.parser_difference(sql, normalize_ast), Ok(Some(_)))
                 && !split.has_bare_label_cut(sql)
             {
                 cut.push(format!("{sql:?} ({rule})"));
@@ -34,10 +34,10 @@ fn the_splitter_cuts_sentences_of_every_rule_like_the_parser() {
         }
         let sql = format!("{sql}\n{STATEMENT_AFTER}");
         let split = split(&sql);
-        if split.missed_cut(&sql).is_some() {
+        if matches!(split.missed_cut(&sql), Ok(Some(_))) {
             missed.push(format!("{sql:?} ({rule})"));
         } else if pgls_query::parse(&sql).is_ok()
-            && split.parser_difference(&sql, normalize_ast).is_some()
+            && matches!(split.parser_difference(&sql, normalize_ast), Ok(Some(_)))
             && !split.has_bare_label_cut(&sql)
         {
             cut.push(format!("{sql:?} ({rule})"));
