@@ -2,7 +2,7 @@
 source: crates/pgls_analyser/tests/postgres_regress.rs
 expression: "report(&version, &analysed, &rejected, &artefacts, &known_false_positives)"
 ---
-REL_17_11: 46227 statements and 2259 in function bodies, 1801 findings on statements Postgres rejected
+REL_17_11: 46227 statements and 2259 in function bodies, 1807 findings on statements Postgres rejected
 
 ambiguousColumn 42702: 6
 ambiguousColumn 42712: 2
@@ -10,7 +10,7 @@ ambiguousColumn 42P01: 1
 banDuplicateColumnAssignments 42601: 1
 banDuplicateColumnAssignments 42701: 2
 functionArgumentMismatch 42725: 5
-functionArgumentMismatch 42883: 5
+functionArgumentMismatch 42883: 6
 functionReturnTypeMismatch 42P13: 6
 generatedColumnAssignment 428C9: 13
 insertColumnMismatch 42601: 6
@@ -31,7 +31,7 @@ unknownRelation 0A000: 2
 unknownRelation 25006: 1
 unknownRelation 25P01: 3
 unknownRelation 42501: 1
-unknownRelation 42P01: 1452
+unknownRelation 42P01: 1457
 unknownType 42704: 88
 unknownType 42P01: 2
 
@@ -259,6 +259,11 @@ alter_table.sql:1022:1 42703 unknownColumn
 alter_table.sql:1025:1 42703 unknownColumn
 alter_table.sql:1026:1 42703 unknownColumn
 arrays.sql:176:1 42P01 unknownRelation
+arrays.sql:673:1 42P01 unknownRelation
+arrays.sql:674:1 42P01 unknownRelation
+arrays.sql:675:1 42P01 unknownRelation
+arrays.sql:676:1 42P01 unknownRelation
+arrays.sql:825:1 42883 functionArgumentMismatch
 brin.sql:31:1 42P01 unknownRelation
 brin.sql:62:1 42P01 unknownRelation
 brin_bloom.sql:26:1 42P01 unknownRelation
@@ -1210,6 +1215,7 @@ polymorphism.sql:841:1 42725 functionArgumentMismatch
 polymorphism.sql:863:1 42883 unknownFunction
 polymorphism.sql:921:1 42P13 functionReturnTypeMismatch
 polymorphism.sql:922:1 42P13 functionReturnTypeMismatch
+polymorphism.sql:988:1 42P01 unknownRelation
 portals.sql:7:1 42P01 unknownRelation
 portals.sql:9:1 42P01 unknownRelation
 portals.sql:11:1 42P01 unknownRelation

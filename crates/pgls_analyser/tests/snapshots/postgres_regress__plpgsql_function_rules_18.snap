@@ -59,6 +59,10 @@ numerology.sql:83 noUnusedVariables: i
 numerology.sql:85 noShadowedVariables: i
 object_address.sql:36 requireReturn: BEGIN
   an empty trigger function that the test attaches to list the trigger's address, and never fires
+object_address.sql:108 noImplicitAssignmentCast: FOR names IN VALUES ('{eins}'), ('{addr_nsp, zwei}'), ('{eins, zwei, drei}')
+        LOOP
+object_address.sql:110 noImplicitAssignmentCast: FOR args IN VALUES ('{}'), ('{integer}')
+            LOOP
 partition_prune.sql:16 noUnsafeDynamicSql: query
 partition_prune.sql:573 preferLowerVolatility: stable
 partition_prune.sql:606 noUnsafeDynamicSql: $1
