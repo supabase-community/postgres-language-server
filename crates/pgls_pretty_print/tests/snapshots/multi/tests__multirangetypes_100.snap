@@ -138,7 +138,7 @@ select unnest(textmultirange(textrange('\\\\', repeat('a', 200)), textrange('c',
 
 create table nummultirange_test (nmr nummultirange);
 
-create index nummultirange_test_btree on nummultirange_test using btree (nmr);
+create index nummultirange_test_btree on nummultirange_test (nmr);
 
 insert into nummultirange_test values ('{}');
 

@@ -1,0 +1,5 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/single/index_stmt_using_gin.sql
+---
+create index idx_docs_body on docs using gin (body);

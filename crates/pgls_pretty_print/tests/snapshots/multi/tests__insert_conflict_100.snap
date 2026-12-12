@@ -10,16 +10,13 @@ create table insertconflicttest (
 create view insertconflictview
 as select * from insertconflicttest;
 
-create unique index op_index_key on insertconflicttest using btree (key, fruit text_pattern_ops);
+create unique index op_index_key on insertconflicttest (key, fruit text_pattern_ops);
 
-create unique index collation_index_key on insertconflicttest using btree (key, fruit collate "C");
+create unique index collation_index_key on insertconflicttest (key, fruit collate "C");
 
-create unique index both_index_key on insertconflicttest using btree (
-  key,
-  fruit collate "C" text_pattern_ops
-);
+create unique index both_index_key on insertconflicttest (key, fruit collate "C" text_pattern_ops);
 
-create unique index both_index_expr_key on insertconflicttest using btree (
+create unique index both_index_expr_key on insertconflicttest (
   key,
   (lower(fruit)) collate "C" text_pattern_ops
 );
@@ -84,7 +81,7 @@ drop index both_index_key;
 
 drop index both_index_expr_key;
 
-create unique index cross_match on insertconflicttest using btree (
+create unique index cross_match on insertconflicttest (
   (lower(fruit)) collate "C",
   (upper(fruit)) text_pattern_ops
 );
@@ -99,7 +96,7 @@ on conflict ((lower(fruit)) collate "C", (upper(fruit)) text_pattern_ops) do not
 
 drop index cross_match;
 
-create unique index key_index on insertconflicttest using btree (key);
+create unique index key_index on insertconflicttest (key);
 
 insert into insertconflicttest
 values (0, 'Bilberry')
@@ -179,7 +176,7 @@ on conflict (key, fruit) do update set insertconflicttest."fruit" = 'Mango';
 
 drop index key_index;
 
-create unique index comp_key_index on insertconflicttest using btree (key, fruit);
+create unique index comp_key_index on insertconflicttest (key, fruit);
 
 insert into insertconflicttest
 values (7, 'Raspberry')
@@ -207,10 +204,9 @@ on conflict ((lower(fruit)), key) do update set fruit = excluded.fruit;
 
 drop index comp_key_index;
 
-create unique index part_comp_key_index on insertconflicttest using btree (key, fruit)
-where key < 5;
+create unique index part_comp_key_index on insertconflicttest (key, fruit) where key < 5;
 
-create unique index expr_part_comp_key_index on insertconflicttest using btree (key, (lower(fruit)))
+create unique index expr_part_comp_key_index on insertconflicttest (key, (lower(fruit)))
 where key < 5;
 
 insert into insertconflicttest
@@ -241,7 +237,7 @@ drop index part_comp_key_index;
 
 drop index expr_part_comp_key_index;
 
-create unique index expr_key_index on insertconflicttest using btree ((lower(fruit)));
+create unique index expr_key_index on insertconflicttest ((lower(fruit)));
 
 insert into insertconflicttest
 values (20, 'Quince')
@@ -261,9 +257,9 @@ on conflict (fruit) do update set fruit = excluded.fruit;
 
 drop index expr_key_index;
 
-create unique index expr_comp_key_index on insertconflicttest using btree (key, (lower(fruit)));
+create unique index expr_comp_key_index on insertconflicttest (key, (lower(fruit)));
 
-create unique index tricky_expr_comp_key_index on insertconflicttest using btree (
+create unique index tricky_expr_comp_key_index on insertconflicttest (
   key,
   (lower(fruit)),
   (upper(fruit))
@@ -297,9 +293,9 @@ drop index expr_comp_key_index;
 
 drop index tricky_expr_comp_key_index;
 
-create unique index key_index on insertconflicttest using btree (key);
+create unique index key_index on insertconflicttest (key);
 
-create unique index fruit_index on insertconflicttest using btree (fruit);
+create unique index fruit_index on insertconflicttest (fruit);
 
 insert into insertconflicttest
 values (26, 'Fig')
@@ -317,8 +313,7 @@ drop index key_index;
 
 drop index fruit_index;
 
-create unique index partial_key_index on insertconflicttest using btree (key)
-where fruit like '%berry';
+create unique index partial_key_index on insertconflicttest (key) where fruit like '%berry';
 
 insert into insertconflicttest
 values (23, 'Blackberry')
@@ -346,7 +341,7 @@ on conflict (fruit) where fruit like '%berry' do update set fruit = excluded.fru
 
 drop index partial_key_index;
 
-create unique index plain on insertconflicttest using btree (key);
+create unique index plain on insertconflicttest (key);
 
 insert into insertconflicttest as i
 values (23, 'Jackfruit')
@@ -400,9 +395,9 @@ create table insertconflict (
   b bigint
 );
 
-create unique index insertconflicti1 on insertconflict using btree ((coalesce(a, 0)));
+create unique index insertconflicti1 on insertconflict ((coalesce(a, 0)));
 
-create unique index insertconflicti2 on insertconflict using btree (b) where coalesce(a, 1) > 0;
+create unique index insertconflicti2 on insertconflict (b) where coalesce(a, 1) > 0;
 
 insert into insertconflict values (1, 2) on conflict ((coalesce(a, 0))) do nothing;
 
@@ -442,9 +437,9 @@ create table cities (
 create table capitals (state char(2))
 inherits (cities);
 
-create unique index cities_names_unique on cities using btree (name);
+create unique index cities_names_unique on cities (name);
 
-create unique index capitals_names_unique on capitals using btree (name);
+create unique index capitals_names_unique on capitals (name);
 
 insert into cities values ('San Francisco', 7.24E+5, 63);
 
@@ -785,9 +780,9 @@ partition by range(a);
 
 create table parted_conflict_1_1 partition of parted_conflict_1 for values from (0) to (500);
 
-create unique index on only parted_conflict_1 using btree (a);
+create unique index on only parted_conflict_1 (a);
 
-create unique index on only parted_conflict using btree (a);
+create unique index on only parted_conflict (a);
 
 alter index parted_conflict_a_idx
   attach partition
@@ -816,7 +811,7 @@ create table parted_conflict_1 (
 alter table parted_conflict_1
   drop column drp;
 
-create unique index on parted_conflict using btree (a, b);
+create unique index on parted_conflict (a, b);
 
 alter table parted_conflict
   attach partition

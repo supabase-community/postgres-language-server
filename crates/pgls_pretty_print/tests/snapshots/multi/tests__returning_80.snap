@@ -265,7 +265,7 @@ new.ctid,
 new.*,
 *;
 
-create unique index foo_f1_idx on foo using btree (f1);
+create unique index foo_f1_idx on foo (f1);
 
 update foo
 set f4 = 100

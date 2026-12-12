@@ -341,7 +341,7 @@ create table tststats.t (
   c text
 );
 
-create index ti on tststats.t using btree (a, b);
+create index ti on tststats.t (a, b);
 
 create sequence tststats.s;
 
@@ -735,9 +735,9 @@ create table functional_dependencies (
 )
 with (autovacuum_enabled = off);
 
-create index fdeps_ab_idx on functional_dependencies using btree (a, b);
+create index fdeps_ab_idx on functional_dependencies (a, b);
 
-create index fdeps_abc_idx on functional_dependencies using btree (a, b, c);
+create index fdeps_abc_idx on functional_dependencies (a, b, c);
 
 insert into functional_dependencies (a, b, c, filler1)
 select mod(i, 5), mod(i, 7), mod(i, 11), i from generate_series(1, 1000) as s (i);
