@@ -73,9 +73,7 @@ impl LinterRule for NoUnusedExecuteParameters {
             else {
                 continue;
             };
-            let location = plpgsql
-                .locations()
-                .and_then(|locations| locations.statements.get(index));
+            let location = plpgsql.locations().statements.get(index);
             for (number, value) in (1..).zip(values) {
                 if numbers.binary_search(&number).is_ok() {
                     continue;
@@ -84,7 +82,7 @@ impl LinterRule for NoUnusedExecuteParameters {
                     .and_then(|location| location.expression(value))
                     .map(|value| value.range)
                     .or_else(|| location.and_then(|location| location.range))
-                    .or_else(|| plpgsql.body_range());
+                    .or(Some(plpgsql.body_range()));
                 diagnostics.push(
                     LinterDiagnostic::new(
                         rule_category!(),

@@ -75,7 +75,7 @@ impl LinterRule for NoConstantExecute {
                 continue;
             }
             // A plain `SELECT INTO` stores the row in variables instead of creating a table.
-            let creates_table = |query: &PlpgsqlDynamicQuery| matches!(&query.root, NodeEnum::SelectStmt(select) if select.into_clause_of_query().is_some());
+            let creates_table = |query: &PlpgsqlDynamicQuery| matches!(&*query.root, NodeEnum::SelectStmt(select) if select.into_clause_of_query().is_some());
             if plpgsql
                 .dynamic_queries()
                 .get(index)
@@ -83,14 +83,12 @@ impl LinterRule for NoConstantExecute {
             {
                 continue;
             }
-            let location = plpgsql
-                .locations()
-                .and_then(|locations| locations.statements.get(index));
+            let location = plpgsql.locations().statements.get(index);
             let span = location
                 .and_then(|location| location.expression(query))
                 .map(|query| query.range)
                 .or_else(|| location.and_then(|location| location.range))
-                .or_else(|| plpgsql.body_range());
+                .or(Some(plpgsql.body_range()));
             diagnostics.push(
                 LinterDiagnostic::new(
                     rule_category!(),

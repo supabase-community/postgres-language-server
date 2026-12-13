@@ -101,7 +101,7 @@ impl LinterRule for NoRefcursorName {
                 continue;
             }
             let constant = select
-                .select
+                .select()
                 .single_expression()
                 .and_then(|target| target.val.as_deref()?.node.as_ref()?.constant());
             let Some(constant) = constant else {
