@@ -140,7 +140,10 @@ export interface FormatOptions {
 export interface FormatResult {
   /** The formatted SQL. Statements that could not be formatted are kept verbatim. */
   formatted: string;
-  /** Diagnostics for statements that could not be formatted. */
+  /**
+   * Diagnostics for statements that could not be formatted, and an information for each PL/pgSQL
+   * body left as written.
+   */
   diagnostics: Diagnostic[];
 }
 

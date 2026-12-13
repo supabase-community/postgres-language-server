@@ -58,6 +58,7 @@ check:
   lint/runningStatementWhileHoldingAccessExclusive: 25
   lint/transactionNesting: 116
 format:
+  plpgsql body left as written: 31
   would reformat: 1481
 format errors: 0
 reformatted files: 219

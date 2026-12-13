@@ -416,7 +416,8 @@ fn render(
 /// The most statements a body may have to be formatted, a bound on the walks over its tree.
 const PLPGSQL_STATEMENTS_MAX: u32 = 100_000;
 
-/// Why [`format_plpgsql_body`] leaves a body as written.
+/// Why [`format_plpgsql_body`] leaves a body as written. The message is the reason that the
+/// formatter reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Error)]
 pub enum PlpgsqlRefusal {
     /// The statement has no PL/pgSQL body: another language, or no string body.
@@ -424,23 +425,29 @@ pub enum PlpgsqlRefusal {
     NotPlpgsql,
     /// libpg_query doesn't compile the body, also with variables of unknown type, and also when it
     /// only fails for want of a catalog, see [`PlpgsqlBody::compiled`].
-    #[error("the body doesn't compile")]
+    #[error("the formatter can't compile the body")]
     Compile,
     /// The body has more statements than [`PLPGSQL_STATEMENTS_MAX`].
-    #[error("the body has more than {PLPGSQL_STATEMENTS_MAX} statements")]
+    #[error(
+        "the body has more than {PLPGSQL_STATEMENTS_MAX} statements, the most that the formatter \
+         formats"
+    )]
     TooManyStatements,
     /// A comment outside the SQL of the body, which the tree doesn't keep.
-    #[error("the body has a comment outside its SQL")]
+    #[error("the body has a comment outside an expression, which the formatter can't place yet")]
     Comment,
     /// A compiler option like `#variable_conflict use_column`, whose setting the tree has, but not
     /// whether it was written, which matters when the server's default differs.
-    #[error("the body sets a compiler option")]
+    #[error(
+        "the body sets a compiler option, like `#variable_conflict`, which the formatter can't \
+         print yet"
+    )]
     CompilerOption,
     /// A declaration the printer can't read, like an `ALIAS`, which declares no variable.
-    #[error("the body has a declaration that can't be read")]
+    #[error("the body has a declaration that the formatter can't print yet, like an `ALIAS`")]
     Declaration,
     /// The formatted body doesn't compile to the same function.
-    #[error("the formatted body compiles to another function")]
+    #[error("the formatted body would compile to another function")]
     RoundTrip,
 }
 

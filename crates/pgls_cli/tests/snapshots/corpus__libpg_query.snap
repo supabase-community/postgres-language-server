@@ -50,6 +50,7 @@ check:
   lint/transactionNesting: 34
   syntax: 18
 format:
+  plpgsql body left as written: 69
   would reformat: 571
 format errors: 0
 reformatted files: 60
