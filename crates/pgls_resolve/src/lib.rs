@@ -23,8 +23,9 @@ mod output;
 pub use output::{QueryOutput, Star, TargetOutput};
 mod plpgsql;
 pub use plpgsql::{
-    DynamicParam, PlpgsqlAlias, PlpgsqlLabel, PlpgsqlNames, PlpgsqlScope, PlpgsqlScopes,
-    PlpgsqlShadowed, PlpgsqlSymbol, PlpgsqlVariable, PlpgsqlVariableKind, VariableConflict,
+    DynamicParam, PlpgsqlAlias, PlpgsqlLabel, PlpgsqlLabelKind, PlpgsqlNames, PlpgsqlScope,
+    PlpgsqlScopes, PlpgsqlShadowed, PlpgsqlSymbol, PlpgsqlVariable, PlpgsqlVariableKind,
+    VariableConflict,
 };
 #[cfg(test)]
 mod plpgsql_tests;

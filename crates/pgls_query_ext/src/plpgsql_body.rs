@@ -30,7 +30,7 @@ use pgls_lexer::SyntaxKind;
 use pgls_query::NodeEnum;
 use pgls_query::protobuf::{
     CreateFunctionStmt, PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, PLpgSqlStmtBlock,
-    PLpgSqlType, Token, p_lpg_sql_datum, p_lpg_sql_stmt::Node,
+    PLpgSqlType, ScanToken, Token, p_lpg_sql_datum, p_lpg_sql_stmt::Node,
 };
 use pgls_query::{CASE_VARIABLE_PREFIX, Identifier, Whitespace};
 use pgls_statement_splitter::plpgsql::{
@@ -75,6 +75,8 @@ pub struct PlpgsqlBody {
     line_starts: Vec<TextSize>,
     /// The parse tree of the function, or why libpg_query doesn't compile it.
     compiled: PlpgsqlCompiled,
+    /// Where the function's name is in the statement, see [`Self::name`].
+    name: Option<TextRange>,
 }
 
 /// Where the statements, expressions and variables of a PL/pgSQL function are in the statement
@@ -270,6 +272,8 @@ pub struct VariableLocation<'f> {
     /// `users%rowtype` or `public.mood`. `None` where the name isn't located, and for
     /// cursors, aliases and the variables of `FOR` loops, which name no type.
     pub declared_type: Option<String>,
+    /// Where [`Self::declared_type`] is in the statement.
+    pub declared_type_range: Option<TextRange>,
     /// The expressions of [`PLpgSqlDatum::expressions`].
     pub expressions: Vec<ExpressionLocation<'f>>,
 }
@@ -363,6 +367,10 @@ impl PlpgsqlBody {
             "the body is in the statement"
         );
         let compiled = PlpgsqlCompiled::of(stmt, sql, &value, &split);
+        let name = match stmt {
+            NodeEnum::CreateFunctionStmt(_) => Self::name_in(&tokens),
+            _ => None,
+        };
         Some(Self {
             value,
             range,
@@ -370,7 +378,28 @@ impl PlpgsqlBody {
             split,
             line_starts,
             compiled,
+            name,
         })
+    }
+
+    /// Where the function's name is in the statement that creates it, without its schema, like
+    /// `f` of `create function public.f()`. `None` for a `DO` block.
+    pub fn name(&self) -> Option<TextRange> {
+        self.name
+    }
+
+    /// The last token of the name after `FUNCTION` or `PROCEDURE` among `tokens`, those of a
+    /// `CREATE FUNCTION` or `CREATE PROCEDURE`: the token before the `(` of its parameters.
+    fn name_in(tokens: &[ScanToken]) -> Option<TextRange> {
+        let keyword = tokens
+            .iter()
+            .position(|token| matches!(token.token(), Token::Function | Token::Procedure))?;
+        let open = keyword
+            + tokens
+                .get(keyword..)?
+                .iter()
+                .position(|token| token.token() == Token::Ascii40)?;
+        tokens.get(open.checked_sub(1)?)?.range()
     }
 
     /// What libpg_query's PL/pgSQL compiler makes of the statement.
@@ -742,8 +771,10 @@ impl PlpgsqlBody {
     /// - the targets of `GET DIAGNOSTICS` ([`stmt_getdiag`]),
     /// - the variables of a loop over a query or an array ([`for_control`],
     ///   [`stmt_foreach_a`]). An integer loop and a loop over a cursor declare theirs.
-    /// - and the cursor of an `OPEN`, a `FETCH` or `MOVE`, a `CLOSE` and a loop over a cursor
-    ///   ([`cursor_variable`], [`for_control`]).
+    /// - the cursor of an `OPEN`, a `FETCH` or `MOVE`, a `CLOSE` and a loop over a cursor
+    ///   ([`cursor_variable`], [`for_control`]),
+    /// - and the parameters of the cursor that the arguments of an `OPEN` and of a loop over a
+    ///   cursor name, like `p` of `OPEN c(p := 1)`, see [`Self::cursor_with_arguments`].
     ///
     /// A field of a record, like `r.f := ...`, names its record `r`, and its field `f` as the
     /// datum of the field, right after the record. `location` is where
@@ -813,7 +844,10 @@ impl PlpgsqlBody {
                 self.target_names(self.top_level_into(first, end), end),
                 stmt.target_dno,
             ),
-            Some(Node::StmtOpen(stmt)) => one(self.cursor_name(first + 1, end), stmt.curvar),
+            Some(Node::StmtOpen(stmt)) => {
+                let cursor = self.name_at(first + 1, end);
+                Some(self.cursor_with_arguments(cursor, end, stmt.curvar, function))
+            }
             Some(Node::StmtClose(stmt)) => one(self.cursor_name(first + 1, end), stmt.curvar),
             Some(Node::StmtFetch(stmt)) => {
                 let cursor = one(self.fetched_cursor(first, end), stmt.curvar);
@@ -842,7 +876,10 @@ impl PlpgsqlBody {
                 self.loop_names(first, end, "foreach", &["slice", "in"]),
                 stmt.varno,
             ),
-            Some(Node::StmtForc(stmt)) => one(self.loop_cursor(first, end), stmt.curvar),
+            Some(Node::StmtForc(stmt)) => {
+                let cursor = self.loop_cursor(first, end);
+                Some(self.cursor_with_arguments(cursor, end, stmt.curvar, function))
+            }
             _ => None,
         };
         let span = |words: &[usize]| {
@@ -885,7 +922,7 @@ impl PlpgsqlBody {
         (self.split.tokens.get(semicolon)?.kind == SyntaxKind::SEMICOLON).then_some(words)
     }
 
-    /// The words of the cursor of an `OPEN` or `CLOSE`, the name at `index`, before `end`.
+    /// The words of the cursor of a `CLOSE`, the name at `index`, before `end`.
     fn cursor_name(&self, index: usize, end: usize) -> Option<Vec<usize>> {
         self.name_at(index, end).map(|(words, _)| words)
     }
@@ -918,8 +955,80 @@ impl PlpgsqlBody {
         .then_some(words)
     }
 
-    /// The words of the cursor of the loop over a cursor at `first`, `FOR r IN c`, before `end`.
-    fn loop_cursor(&self, first: usize, end: usize) -> Option<Vec<usize>> {
+    /// The words of the cursor `curvar`, a name and the index of the token after it, before
+    /// `end`, and the words of each argument that names its parameter, like `p` of `c(p := 1)`
+    /// and `c(p => 1)`, with the parameter's datum ([`read_cursor_args`]), in source order.
+    ///
+    /// [`read_cursor_args`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3955
+    fn cursor_with_arguments(
+        &self,
+        cursor: Option<(Vec<usize>, usize)>,
+        end: usize,
+        curvar: i32,
+        function: &PLpgSqlFunction,
+    ) -> Vec<(Vec<usize>, usize)> {
+        let Some((words, after)) = cursor else {
+            return Vec::new();
+        };
+        let usize_of = |dno: i32| usize::try_from(dno).ok();
+        let mut named: Vec<(Vec<usize>, usize)> = usize_of(curvar)
+            .map(|dno| (words, dno))
+            .into_iter()
+            .collect();
+        // The cursor's parameters, the fields of its row of arguments.
+        let parameters = usize_of(curvar)
+            .and_then(|dno| match function.datums.get(dno)?.node.as_ref()? {
+                p_lpg_sql_datum::Node::Var(var) => usize_of(var.cursor_explicit_argrow),
+                _ => None,
+            })
+            .and_then(|row| function.datums.get(row)?.node.as_ref());
+        let Some(p_lpg_sql_datum::Node::Row(row)) = parameters else {
+            return named;
+        };
+        let Some(open) = self
+            .skip_comments(after, end)
+            .filter(|&open| self.token_text(open) == "(")
+        else {
+            return named;
+        };
+        let mut depth = 0usize;
+        let mut argument = true;
+        for i in open..end {
+            if self.is_comment(i) {
+                continue;
+            }
+            match self.token_text(i) {
+                "(" | "[" => depth += 1,
+                ")" | "]" => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                "," if depth == 1 => argument = true,
+                _ if argument && depth == 1 => {
+                    argument = false;
+                    let assigns = self
+                        .skip_comments(i + 1, end)
+                        .is_some_and(|next| matches!(self.token_text(next), ":=" | "=>"));
+                    let name = Identifier::new(self.token_text(i)).name();
+                    let parameter = row.fields.iter().find(|field| field.name == name);
+                    if let Some(dno) = parameter
+                        .and_then(|field| usize_of(field.varno))
+                        .filter(|_| assigns && self.is_word(i))
+                    {
+                        named.push((vec![i], dno));
+                    }
+                }
+                _ => {}
+            }
+        }
+        named
+    }
+
+    /// The words of the cursor of the loop over a cursor at `first`, `FOR r IN c`, before `end`,
+    /// and the index of the token after them.
+    fn loop_cursor(&self, first: usize, end: usize) -> Option<(Vec<usize>, usize)> {
         if !self.is_keyword(first, "for") {
             return None;
         }
@@ -928,7 +1037,7 @@ impl PlpgsqlBody {
         if !self.is_keyword(keyword, "in") {
             return None;
         }
-        self.cursor_name(keyword + 1, end)
+        self.name_at(keyword + 1, end)
     }
 
     /// The `INTO` of the SQL statement that `expression` is the query of, among the tokens
@@ -1160,6 +1269,7 @@ impl PlpgsqlBody {
                 datum,
                 name: None,
                 declared_type: None,
+                declared_type_range: None,
                 expressions: datum
                     .expressions()
                     .into_iter()
@@ -1539,6 +1649,7 @@ impl PlpgsqlBody {
             next += position + 1;
             variable.name = Some(self.to_statement(name));
             variable.declared_type = data_type.map(|data_type| self.text(data_type).to_owned());
+            variable.declared_type_range = data_type.map(|data_type| self.to_statement(data_type));
             if let Some(piece) = piece.and_then(|piece| paired.get_mut(piece)) {
                 *piece = Some(Paired::Variable(index));
             }
@@ -3454,6 +3565,7 @@ end $$";
             named(&[
                 ("c", "c"),
                 ("c", "blk.c"),
+                ("p", "p"),
                 ("rc", "rc"),
                 ("rc", "rc"),
                 ("c", "c"),
@@ -3474,6 +3586,7 @@ end $$";
                 ("c", "blk.c"),
                 ("c", "c"),
                 ("c", "blk.c"),
+                ("p", "p"),
             ])
         );
     }

@@ -231,7 +231,8 @@ pub struct PlpgsqlNames {
     /// The blocks of names: of the function, of each block, loop over a variable it declares,
     /// exception section, and of the arguments of cursors. Each block's parent comes before it.
     blocks: Vec<Block>,
-    /// The labels of the blocks and loops, in source order.
+    /// The labels of the blocks and loops in source order, the function's first, and then those
+    /// of the cursors, see [`PlpgsqlLabelKind`].
     pub labels: Vec<PlpgsqlLabel>,
     /// The names that `ALIAS FOR` declarations give to variables, which libpg_query's tree
     /// doesn't keep. `None` without the body's text, so that any name may be one.
@@ -276,7 +277,8 @@ pub struct PlpgsqlAlias {
 /// it to the names of the block or loop, where `EXIT label` and `CONTINUE label` name the
 /// innermost block or loop around them with the label ([`plpgsql_ns_lookup_label`]), and
 /// `label.x` the variable `x` of it ([`plpgsql_ns_lookup`]). There is one per labelled block or
-/// loop of the tree, so two blocks with the same label have two labels.
+/// loop of the tree, so two blocks with the same label have two labels. The function's name and
+/// the name of a cursor are labels too, see [`PlpgsqlLabelKind`].
 ///
 /// [`opt_block_label`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2448
 /// [`opt_loop_label`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2460
@@ -285,14 +287,33 @@ pub struct PlpgsqlAlias {
 #[derive(Debug, PartialEq, Eq)]
 pub struct PlpgsqlLabel {
     pub name: String,
-    /// Whether it labels a loop rather than a block.
-    pub of_loop: bool,
+    pub kind: PlpgsqlLabelKind,
     /// The line of the block or loop, see [`PlpgsqlVariable::lineno`]; a block is on the line
-    /// of its `BEGIN`.
+    /// of its `BEGIN`. `0` for the function's label, and that of the cursor for a cursor's.
     pub lineno: i32,
-    /// Where `<<label>>` declares the name in the statement that creates the function. `None` if
-    /// the statements of the body weren't located, see [`PlpgsqlNames::of`].
+    /// Where `<<label>>` declares the name in the statement that creates the function, and the
+    /// function's name in its signature for its label. `None` if the statements of the body
+    /// weren't located, see [`PlpgsqlNames::of`], and for the label of a cursor, whose name the
+    /// cursor declares.
     pub declaration: Option<TextRange>,
+}
+
+/// What a [`PlpgsqlLabel`] labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlpgsqlLabelKind {
+    Block,
+    Loop,
+    /// The function's own block, the outermost names of the body, whose label is the
+    /// function's name ([`plpgsql_compile_callback`]), like `f` of `f.x`.
+    ///
+    /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L271
+    Function,
+    /// The arguments of a cursor in its query, whose label is the cursor's name
+    /// ([`decl_statement`]), like `c` of `c.arg`. The cursor, by its index in
+    /// [`PlpgsqlNames::variables`].
+    ///
+    /// [`decl_statement`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L554
+    Cursor(usize),
 }
 
 /// What a name in a PL/pgSQL function names, see [`FunctionContext::plpgsql_symbol`].
@@ -625,13 +646,47 @@ impl PlpgsqlNames {
                 continue;
             };
             // The name of the alias and its target, if the target names a variable or parameter
-            // with all of its names, not the record of a field.
+            // with all of its names, or a record with all but the last, a field, which PL/pgSQL
+            // reads and leaves out: the alias of `r.f` is one of the record `r`
+            // ([`decl_aliasitem`]).
+            //
+            // [`decl_aliasitem`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L685
             let written = alias.target.as_ref().map_or(0, Vec::len);
             let taken = |label: Option<usize>| 1 + usize::from(label.is_some());
-            if let Some((found, label)) = target.filter(|&(_, label)| taken(label) == written) {
-                let target = declaration
+            if let Some((found, label)) = target
+                .filter(|&(_, label)| matches!(written.checked_sub(taken(label)), Some(0 | 1)))
+            {
+                let mut target = declaration
                     .alias_for
                     .map(|target| body.to_statement(target));
+                // The field of `r.f`, and `r` without it.
+                if taken(label) < written {
+                    let parts = target.map(|target| body.name_parts(target));
+                    let (record, field) = match parts.as_deref() {
+                        Some([first, .., record, field]) => {
+                            (Some(first.1.cover(record.1)), Some(field))
+                        }
+                        Some([record, field]) => (Some(record.1), Some(field)),
+                        _ => (None, None),
+                    };
+                    target = record;
+                    let dno = match found {
+                        PlpgsqlName::Variable(index) => self.variables.get(index).map(|v| v.dno),
+                        PlpgsqlName::Param(index) => Some(index),
+                        PlpgsqlName::Alias => None,
+                    };
+                    if let (Some(record), Some((name, span))) = (dno, field) {
+                        self.targets
+                            .extend(i32::try_from(u32::from(span.start())).ok().map(|location| {
+                                Reference::Field {
+                                    location,
+                                    span: Some(*span),
+                                    record,
+                                    name: name.clone(),
+                                }
+                            }));
+                    }
+                }
                 self.targets.extend(
                     [Some(name), target]
                         .into_iter()
@@ -752,13 +807,15 @@ impl PlpgsqlNames {
     /// and `a.b` like [`plpgsql_parse_cwordtype`]: a variable or parameter qualified with the
     /// label of its block or the function's name, else a column of the table `a`, which keeps no
     /// row type, as do three names. Runs after [`Self::scope_aliases`], since `x` may be an alias.
-    /// `params` are the function's parameters.
+    /// `params` are the function's parameters. Returns the variables declared `label.x%TYPE`, by
+    /// their index in [`Self::variables`], with the label, by its index in [`Self::labels`].
     ///
     /// Cost: O(variables × variables of the blocks around them × aliases), once per function.
     ///
     /// [`plpgsql_parse_wordtype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1514
     /// [`plpgsql_parse_cwordtype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1555
-    fn scope_type_copies(&mut self, params: &[FunctionParam]) {
+    fn scope_type_copies(&mut self, params: &[FunctionParam]) -> Vec<(usize, usize)> {
+        let mut labelled = Vec::new();
         let mut block_of = vec![None; self.variables.len()];
         for (index, block) in self.blocks.iter().enumerate() {
             for &variable in &block.variables {
@@ -798,7 +855,11 @@ impl PlpgsqlNames {
                         let names = [first.as_str(), second.as_str()];
                         self.lookup_qualified_at(block, variable.dno, &names, params, None)
                     })
-                    .and_then(|(found, label)| label.is_some().then_some(found)),
+                    .and_then(|(found, label)| {
+                        let declared = self.blocks.get(label?)?.declared_label;
+                        labelled.extend(declared.map(|declared| (index, declared)));
+                        Some(found)
+                    }),
                 _ => None,
             };
             let copied = copied.filter(|&copied| copied != PlpgsqlName::Alias);
@@ -820,6 +881,7 @@ impl PlpgsqlNames {
                 variable.row_type_name = row_type_name;
             }
         }
+        labelled
     }
 
     /// The names of the variables and labels where they are declared, as references to them, in
@@ -838,8 +900,11 @@ impl PlpgsqlNames {
                     index,
                 })
             });
+        // The function's name in its signature isn't the body's.
         let labels = self.labels.iter().enumerate().filter_map(|(index, label)| {
-            let span = label.declaration?;
+            let span = label
+                .declaration
+                .filter(|_| label.kind != PlpgsqlLabelKind::Function)?;
             Some(Reference::Label {
                 location: i32::try_from(u32::from(span.start())).ok()?,
                 span: Some(span),
@@ -852,20 +917,22 @@ impl PlpgsqlNames {
     /// The names that the statements of the body name without an expression for them, as
     /// references to the parameters, variables and labels in the statement that creates the
     /// function, like the targets of `x := ...` and `INTO x`, `x` of `RETURN x` and the cursor `c`
-    /// of `FETCH c`, see [`PlpgsqlBody::named_variables`]. The record of a field, like `r` of
-    /// `r.f := ...`, and the variable that an alias names are the datums that PL/pgSQL keeps. A
-    /// qualified target, like `outer.x := ...`, has a reference to its label too, and so have
-    /// `EXIT label`, `CONTINUE label` and `END label`, see [`PlpgsqlBody::label_names`]. The name
-    /// and target of an `ALIAS FOR` declaration, like `a` and `$1` of `a alias for $1`, reference
-    /// the variable or parameter that the target names, if it is certain and not a field, and a
+    /// of `FETCH c`, see [`PlpgsqlBody::named_variables`], and the named arguments of a cursor,
+    /// like `p` of `OPEN c(p := 1)`. The record of a field, like `r` of `r.f := ...`, and the
+    /// variable that an alias names are the datums that PL/pgSQL keeps, and the field has a
+    /// [`Reference::Field`]. A qualified target, like `outer.x := ...`, has a reference to its
+    /// label too, and so have `EXIT label`, `CONTINUE label` and `END label`, see
+    /// [`PlpgsqlBody::label_names`], and `outer.x%TYPE`. The name and target of an `ALIAS FOR`
+    /// declaration, like `a` and `$1` of `a alias for $1`, reference the variable or parameter
+    /// that the target names, if it is certain, also the record of `a alias for r.f`, and a
     /// qualified target its label. In source order.
     pub fn targets(&self) -> &[Reference] {
         &self.targets
     }
 
     /// The label that the `EXIT` or `CONTINUE` of a statement in the block at `block` names: of
-    /// the innermost block or loop around it with the label `name` ([`plpgsql_ns_lookup_label`]).
-    /// `None` if that is the function's own block, whose label is its name.
+    /// the innermost block or loop around it with the label `name` ([`plpgsql_ns_lookup_label`]),
+    /// or the function's own block, whose label is its name.
     ///
     /// [`plpgsql_ns_lookup_label`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_funcs.c#L195
     fn label_at(&self, block: usize, name: &str) -> Option<usize> {
@@ -1269,7 +1336,8 @@ impl FunctionContext {
     }
 
     /// What `reference` references of the PL/pgSQL function of `self`: a parameter or
-    /// variable, by its `dno`, or a label. `None` for other references.
+    /// variable, by its `dno`, or a label. The label of a cursor's arguments, like `c` of
+    /// `c.arg` in its query, is the cursor. `None` for other references.
     pub fn plpgsql_symbol(&self, reference: &Reference) -> Option<PlpgsqlSymbol> {
         match reference {
             Reference::Variable { index, .. } => {
@@ -1278,7 +1346,16 @@ impl FunctionContext {
                 Some(PlpgsqlSymbol::Datum(variable.dno))
             }
             Reference::Parameter { index, .. } => Some(PlpgsqlSymbol::Datum(*index)),
-            Reference::Label { index, .. } => Some(PlpgsqlSymbol::Label(*index)),
+            Reference::Label { index, .. } => {
+                let names = &self.plpgsql.as_ref()?.names;
+                match names.labels.get(*index)?.kind {
+                    // The label of a cursor's arguments is the cursor.
+                    PlpgsqlLabelKind::Cursor(variable) => {
+                        Some(PlpgsqlSymbol::Datum(names.variables.get(variable)?.dno))
+                    }
+                    _ => Some(PlpgsqlSymbol::Label(*index)),
+                }
+            }
             _ => None,
         }
     }
@@ -1730,7 +1807,26 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
             },
         };
         names.scope_aliases(declared, body, params);
-        names.scope_type_copies(params);
+        let labelled = names.scope_type_copies(params);
+        // The `x` of `x%TYPE`, and the label of `label.x%TYPE`.
+        let parts = |variable: usize| {
+            let variable = names.variables.get(variable)?;
+            let range = locations.get(variable.dno)?.declared_type_range?;
+            Some(body.name_parts(range))
+        };
+        let mut copies = Vec::new();
+        for &(variable, copied) in &names.type_copies {
+            if let Some([(_, first), .., (_, last)] | [(_, first @ last)]) =
+                parts(variable).as_deref()
+            {
+                copies.extend(copied.reference(first.cover(*last)));
+            }
+        }
+        for (variable, label) in labelled {
+            let first = parts(variable).and_then(|parts| Some(parts.first()?.1));
+            copies.extend(first.and_then(|span| Self::label_reference(label, span)));
+        }
+        names.targets.extend(copies);
         builder.name_statements(&mut names, body, statements, params);
         (names, scopes)
     }
@@ -1791,6 +1887,16 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
         }
         // The `<<label>>` of each block or loop, and the label after its `END`.
         for (index, label) in names.labels.iter_mut().enumerate() {
+            match label.kind {
+                // The function's name in its signature.
+                PlpgsqlLabelKind::Function => {
+                    label.declaration = body.name().filter(|_| !statements.is_empty());
+                    continue;
+                }
+                // The cursor declares its name.
+                PlpgsqlLabelKind::Cursor(_) => continue,
+                PlpgsqlLabelKind::Block | PlpgsqlLabelKind::Loop => {}
+            }
             let piece = match self.label_statements.get(index).copied().flatten() {
                 Some(at) => statements
                     .get(at)
@@ -1951,13 +2057,14 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
         index
     }
 
-    /// Declares the label of the blocks of names `blocks`, of a block or loop on line `lineno`,
-    /// if they have one, see [`PlpgsqlLabel`]. `statement` is the index of the statement in
-    /// [`Self::statements`], `None` for the function's block.
+    /// Declares the label of the blocks of names `blocks`, of a `kind` on line `lineno`, if they
+    /// have one, see [`PlpgsqlLabel`]. `statement` is the index of the statement in
+    /// [`Self::statements`], `None` for the function's block and for the labels that no
+    /// statement declares, of the function and of cursors.
     fn declare_label(
         &mut self,
         blocks: &[usize],
-        of_loop: bool,
+        kind: PlpgsqlLabelKind,
         lineno: i32,
         statement: Option<usize>,
     ) {
@@ -1970,7 +2077,7 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
         let index = self.labels.len();
         self.labels.push(PlpgsqlLabel {
             name,
-            of_loop,
+            kind,
             lineno,
             declaration: None,
         });
@@ -2050,6 +2157,7 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
         own.extend(promises);
         self.set_kind(&own, PlpgsqlVariableKind::Special);
         let root = self.push_block(None, label, own.into_iter().filter_map(Self::dno), true);
+        self.declare_label(&[root], PlpgsqlLabelKind::Function, 0, None);
 
         // Cursor arguments are declared in the block of the cursor, but only its query sees
         // them.
@@ -2104,13 +2212,13 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
                 Some(Stmt::StmtFori(n)) => {
                     self.set_kind(&[n.var_dno], PlpgsqlVariableKind::LoopVariable);
                     let loop_ = self.push_block(Some(block), &n.label, Self::dno(n.var_dno), false);
-                    self.declare_label(&[loop_], true, n.lineno, Some(at));
+                    self.declare_label(&[loop_], PlpgsqlLabelKind::Loop, n.lineno, Some(at));
                     self.push_children(&mut stack, n.body.iter(), loop_, [].iter(), loop_);
                 }
                 Some(Stmt::StmtForc(n)) => {
                     self.set_kind(&[n.var_dno], PlpgsqlVariableKind::LoopVariable);
                     let loop_ = self.push_block(Some(block), &n.label, Self::dno(n.var_dno), false);
-                    self.declare_label(&[loop_], true, n.lineno, Some(at));
+                    self.declare_label(&[loop_], PlpgsqlLabelKind::Loop, n.lineno, Some(at));
                     self.push_children(&mut stack, n.body.iter(), loop_, [].iter(), loop_);
                 }
                 Some(
@@ -2122,7 +2230,7 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
                 ) => {
                     let loop_ =
                         self.push_block(Some(block), stmt.label().unwrap_or_default(), [], false);
-                    self.declare_label(&[loop_], true, stmt.lineno(), Some(at));
+                    self.declare_label(&[loop_], PlpgsqlLabelKind::Loop, stmt.lineno(), Some(at));
                     let children = stmt.children();
                     stack.extend(children.into_iter().rev().map(|child| (child, loop_)));
                 }
@@ -2162,6 +2270,12 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
                     .map(|(_, arguments)| arguments.clone())
                     .unwrap_or_default();
                 let cursor = self.push_block(Some(block), label, arguments, false);
+                if let (Some(Some(variable)), Some(Datum::Var(var))) =
+                    (self.variable_of_dno.get(dno).copied(), &datum.node)
+                {
+                    let kind = PlpgsqlLabelKind::Cursor(variable);
+                    self.declare_label(&[cursor], kind, var.lineno, None);
+                }
                 scopes.push((query, cursor, dno));
             }
         }
@@ -2203,7 +2317,12 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
             }
             None => body,
         };
-        self.declare_label(&[body, handlers], false, n.lineno, statement);
+        self.declare_label(
+            &[body, handlers],
+            PlpgsqlLabelKind::Block,
+            n.lineno,
+            statement,
+        );
         (body, handlers)
     }
 
