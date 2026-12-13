@@ -5,9 +5,11 @@ use pgls_diagnostics::{
     Advices, Category, Diagnostic, Error, LogCategory, MessageAndDescription, Severity, Visit,
     category,
 };
+use pgls_line_index::LineIndex;
 use pgls_text_edit::TextEdit;
 use pgls_text_size::TextRange;
 use pgls_workspace::WorkspaceError;
+use pgls_workspace::features::format::PullFormattingResult;
 use std::fmt::{self, Formatter};
 use std::path::Path;
 use std::process::{ExitCode, Termination};
@@ -395,6 +397,40 @@ pub(crate) struct FormatDiffDiagnostic {
 }
 
 impl FormatDiffDiagnostic {
+    /// The diffs that `format` shows for a file without `--write`: one per changed statement, or
+    /// one of the whole file when only the blank lines between statements change.
+    pub(crate) fn of_file(file_name: &str, result: &PullFormattingResult) -> Vec<Self> {
+        // Lines end at `\n`, `\r\n` and a lone `\r`, like in the diagnostics' line numbers. One
+        // index for all the statements: counting the lines before each one is quadratic.
+        let line_index = LineIndex::new(&result.original);
+        let mut diffs: Vec<Self> = result
+            .statements
+            .iter()
+            .map(|stmt| {
+                let start_line = line_index
+                    .line_col(stmt.range.start())
+                    .map_or(0, |line_col| line_col.line);
+                Self {
+                    file_name: file_name.to_string(),
+                    diff: TextEdit::from_unicode_words(&stmt.original, &stmt.formatted),
+                    start_line,
+                    statement: true,
+                }
+            })
+            .collect();
+
+        // Only the blank lines between statements change: show the whole file.
+        if result.statements.is_empty() && result.original != result.formatted {
+            diffs.push(Self {
+                file_name: file_name.to_string(),
+                diff: TextEdit::from_unicode_words(&result.original, &result.formatted),
+                start_line: 0,
+                statement: false,
+            });
+        }
+        diffs
+    }
+
     /// The header names the line, because a diff of a single line is printed without line
     /// numbers, and in a large file it couldn't be found otherwise.
     fn message_text(&self) -> String {
@@ -516,6 +552,50 @@ impl Diagnostic for MigrateDiagnostic {
 #[cfg(test)]
 mod test {
     use crate::CliDiagnostic;
+    use crate::diagnostics::FormatDiffDiagnostic;
+    use pgls_test_utils::scaling::{CpuTime, LinearTime};
+    use pgls_text_size::{TextRange, TextSize};
+    use pgls_workspace::features::format::{PullFormattingResult, StatementFormatResult};
+
+    #[test]
+    fn the_diffs_of_a_file_take_linear_time() {
+        // A file where `format` changes every statement, as the workspace returns it.
+        let original = "select   1;";
+        let formatted = "select 1;";
+        LinearTime::new(
+            "the diffs of a file where every statement changes",
+            |repeats| {
+                let line = original.len() + "\n".len();
+                PullFormattingResult {
+                    original: format!("{original}\n").repeat(repeats),
+                    formatted: format!("{formatted}\n").repeat(repeats),
+                    statements: (0..repeats)
+                        .map(|i| StatementFormatResult {
+                            original: original.to_string(),
+                            formatted: formatted.to_string(),
+                            range: TextRange::at(
+                                TextSize::try_from(i * line).unwrap_or_default(),
+                                TextSize::of(original),
+                            ),
+                        })
+                        .collect(),
+                    diagnostics: Vec::new(),
+                }
+            },
+            |result| {
+                let start = CpuTime::now();
+                let diffs = FormatDiffDiagnostic::of_file("file.sql", result);
+                let elapsed = start.elapsed();
+                assert_eq!(diffs.len(), result.statements.len());
+                assert_eq!(
+                    diffs.last().map(|diff| diff.start_line as usize + 1),
+                    Some(result.statements.len()),
+                );
+                elapsed
+            },
+        )
+        .assert();
+    }
 
     #[test]
     fn termination_diagnostic_size() {
