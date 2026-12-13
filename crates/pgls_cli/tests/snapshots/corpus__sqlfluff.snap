@@ -85,6 +85,7 @@ check:
   lint/transactionNesting: 24
   syntax: 33
 format:
+  plpgsql body left as written: 4
   syntax: 29
   would reformat: 2312
 format errors: 0

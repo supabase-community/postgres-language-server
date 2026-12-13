@@ -2273,6 +2273,59 @@ async fn a_plpgsql_body_with_a_comment_is_left_as_written() {
     );
 }
 
+/// A PL/pgSQL body that the formatter leaves as written gets an information that says why, and
+/// the output stays the same. One that is formatted, or that `skipFnBodies` skips, gets none.
+#[test]
+fn plpgsql_bodies_left_as_written_say_why() {
+    let formatter = r#"{ "format": { "enabled": true } }"#;
+    let left_as_written =
+        |reason: &str| vec![format!("The PL/pgSQL body is left as written: {reason}.")];
+    for (configuration, content, diagnostics) in [
+        (
+            formatter,
+            "create function f()\nreturns int\nlanguage plpgsql\nas $$\nbegin\n  -- the answer\n  return 42;\nend $$;\n",
+            left_as_written(
+                "the body has a comment outside an expression, which the formatter can't place yet",
+            ),
+        ),
+        (
+            formatter,
+            "create function f(a int)\nreturns int\nlanguage plpgsql\nas $$\n#variable_conflict use_column\nbegin\n  return a;\nend $$;\n",
+            left_as_written(
+                "the body sets a compiler option, like `#variable_conflict`, which the formatter can't print yet",
+            ),
+        ),
+        (
+            formatter,
+            "create function f(int)\nreturns int\nlanguage plpgsql\nas $$\ndeclare\n  a alias for $1;\nbegin\n  return a;\nend $$;\n",
+            left_as_written(
+                "the body has a declaration that the formatter can't print yet, like an `ALIAS`",
+            ),
+        ),
+        (
+            formatter,
+            "do $$\nbegin\n  retrun 1;\nend $$;\n",
+            left_as_written("the formatter can't compile the body"),
+        ),
+        (
+            r#"{ "templating": { "syntax": "go-printf" }, "format": { "enabled": true } }"#,
+            "create function f()\nreturns int\nlanguage plpgsql\nas $$\nbegin\n  return %d;\nend $$;\n",
+            left_as_written(
+                "the statement has template placeholders, which the formatter can't place in a PL/pgSQL body yet",
+            ),
+        ),
+        (
+            r#"{ "format": { "enabled": true, "skipFnBodies": true } }"#,
+            "do $$ begin perform 1; end $$;\n",
+            vec![],
+        ),
+        (formatter, "do $$\nbegin\n  perform 1;\nend;\n$$;\n", vec![]),
+    ] {
+        let file = TemplateFile::open(configuration, "test.sql", content);
+        assert_eq!(file.formatted(), (content.to_string(), diagnostics));
+    }
+}
+
 #[tokio::test]
 async fn skip_fn_bodies_leaves_plpgsql_bodies_as_written() {
     let mut conf = PartialConfiguration::init();
