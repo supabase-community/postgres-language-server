@@ -12,12 +12,14 @@ use crate::{
 use super::helper::with_schema_or_alias;
 
 /// The names of the function whose body is completed: the named parameters, and in a PL/pgSQL
-/// function the variables in scope at the cursor, see [`PlpgsqlScope::visible_variables`], or
-/// after `label.` those of the blocks with the label, see [`PlpgsqlScope::labelled_variables`].
-/// A variable hides a parameter of the same name. Positional references like `$1` have no name
-/// to complete.
+/// function the variables and the names of `ALIAS FOR` declarations in scope at the cursor, see
+/// [`PlpgsqlScope::visible_variables`] and [`PlpgsqlScope::visible_aliases`], or after `label.`
+/// the variables of the blocks with the label, see [`PlpgsqlScope::labelled_variables`]. A
+/// variable or alias hides a parameter of the same name. Positional references like `$1` have no
+/// name to complete.
 ///
 /// [`PlpgsqlScope::visible_variables`]: pgls_resolve::PlpgsqlScope::visible_variables
+/// [`PlpgsqlScope::visible_aliases`]: pgls_resolve::PlpgsqlScope::visible_aliases
 /// [`PlpgsqlScope::labelled_variables`]: pgls_resolve::PlpgsqlScope::labelled_variables
 pub(crate) fn complete_parameters<'a>(
     ctx: &TreesitterContext<'a>,
@@ -39,7 +41,7 @@ pub(crate) fn complete_parameters<'a>(
         .unwrap_or_default();
 
     for &variable in &variables {
-        let relevance = CompletionRelevanceData::Variable(variable);
+        let relevance = CompletionRelevanceData::Variable(&variable.name);
 
         builder.add_item(PossibleCompletionItem {
             label: variable.name.clone(),
@@ -56,11 +58,50 @@ pub(crate) fn complete_parameters<'a>(
         });
     }
 
+    let aliases = match (&function.plpgsql, &label) {
+        (Some(scope), None) => scope.visible_aliases(),
+        _ => Vec::new(),
+    };
+    for alias in &aliases {
+        let relevance = CompletionRelevanceData::Variable(&alias.name);
+        // The type of the variable or parameter that the alias names.
+        let detail = function.plpgsql_datum_named(&alias.name).and_then(|dno| {
+            match function.params.get(dno) {
+                Some(param) => Some(param.type_label()),
+                None => function
+                    .plpgsql
+                    .as_ref()?
+                    .names
+                    .variables
+                    .iter()
+                    .find(|variable| variable.dno == dno)?
+                    .type_name
+                    .clone(),
+            }
+        });
+
+        builder.add_item(PossibleCompletionItem {
+            label: alias.name.clone(),
+            score: CompletionScore::from(relevance.clone()),
+            filter: CompletionFilter::from(relevance),
+            description: function.function_name.clone(),
+            kind: CompletionItemKind::Variable,
+            completion_text: Some(CompletionText {
+                is_snippet: false,
+                range: get_range_to_replace(ctx),
+                text: with_schema_or_alias(ctx, &alias.name, None, NamePosition::ColId),
+            }),
+            detail,
+        });
+    }
+
     for param in &function.params {
         let Some(name) = param.name.as_deref() else {
             continue;
         };
-        if variables.iter().any(|variable| variable.name == name) {
+        if variables.iter().any(|variable| variable.name == name)
+            || aliases.iter().any(|alias| alias.name == name)
+        {
             continue;
         }
         let relevance = CompletionRelevanceData::Parameter { function, param };

@@ -97,14 +97,19 @@ impl CompletionScore<'_> {
     }
 
     fn check_is_keyword(&mut self) {
-        if matches!(self.data, CompletionRelevanceData::Keyword(_)) {
+        if matches!(
+            self.data,
+            CompletionRelevanceData::Keyword(_) | CompletionRelevanceData::PlpgsqlKeyword(_)
+        ) {
             self.score -= 10;
         }
     }
 
     fn check_matches_query_input(&mut self, ctx: &TreesitterContext, input: &TypedInput) {
         let typed = match self.data {
-            CompletionRelevanceData::Keyword(_) => input.word.as_deref(),
+            CompletionRelevanceData::Keyword(_)
+            | CompletionRelevanceData::PlpgsqlKeyword(_)
+            | CompletionRelevanceData::Type(_) => input.word.as_deref(),
             _ => input.node.as_deref(),
         };
         let Some(typed) = typed else {
@@ -292,7 +297,10 @@ impl CompletionScore<'_> {
                 _ => -50,
             },
 
-            CompletionRelevanceData::NamedArgument(_) | CompletionRelevanceData::Keyword(_) => 0,
+            CompletionRelevanceData::NamedArgument(_)
+            | CompletionRelevanceData::Keyword(_)
+            | CompletionRelevanceData::PlpgsqlKeyword(_)
+            | CompletionRelevanceData::Type(_) => 0,
         }
     }
 
@@ -363,7 +371,9 @@ impl CompletionScore<'_> {
             | CompletionRelevanceData::Variable(_)
             | CompletionRelevanceData::Role(_)
             | CompletionRelevanceData::NamedArgument(_)
-            | CompletionRelevanceData::Keyword(_) => None,
+            | CompletionRelevanceData::Keyword(_)
+            | CompletionRelevanceData::PlpgsqlKeyword(_)
+            | CompletionRelevanceData::Type(_) => None,
         };
 
         let Some(schema_from_qualifier) = schema_from_qualifier else {
@@ -390,12 +400,14 @@ impl CompletionScore<'_> {
             CompletionRelevanceData::Parameter { param, .. } => {
                 param.name.as_deref().unwrap_or_default()
             }
-            CompletionRelevanceData::Variable(variable) => variable.name.as_str(),
+            CompletionRelevanceData::Variable(name) => name,
             CompletionRelevanceData::Schema(s) => s.name.as_str(),
             CompletionRelevanceData::Policy(p) => p.name.as_str(),
             CompletionRelevanceData::Role(r) => r.name.as_str(),
             CompletionRelevanceData::NamedArgument(arg) => arg.name.as_str(),
             CompletionRelevanceData::Keyword(k) => k.name,
+            CompletionRelevanceData::PlpgsqlKeyword(k) => k,
+            CompletionRelevanceData::Type(t) => t.name.as_str(),
         }
     }
 
@@ -411,6 +423,8 @@ impl CompletionScore<'_> {
             CompletionRelevanceData::Role(_) => None,
             CompletionRelevanceData::NamedArgument(_) => None,
             CompletionRelevanceData::Keyword(_) => None,
+            CompletionRelevanceData::PlpgsqlKeyword(_) => None,
+            CompletionRelevanceData::Type(t) => Some(t.schema.as_str()),
         }
     }
 

@@ -434,41 +434,54 @@ impl<'a> PlpgsqlSplitter<'a> {
             self.assignment();
             return;
         }
-        match self.keyword_of(self.p.current_pos) {
-            Some(PlpgsqlKeyword::Declare | PlpgsqlKeyword::Begin) => self.block(),
-            Some(PlpgsqlKeyword::If) => self.if_statement(),
-            Some(PlpgsqlKeyword::Case) => self.case_statement(),
-            Some(PlpgsqlKeyword::Loop) => self.loop_statement(PlpgsqlStatementKind::Loop),
-            Some(PlpgsqlKeyword::While) => self.loop_statement(PlpgsqlStatementKind::While),
-            Some(PlpgsqlKeyword::For) => self.for_statement(),
-            Some(PlpgsqlKeyword::Foreach) => self.foreach_statement(),
-            Some(PlpgsqlKeyword::Exit | PlpgsqlKeyword::Continue) => self.exit_statement(),
-            Some(PlpgsqlKeyword::Return) => self.return_statement(),
-            Some(PlpgsqlKeyword::Raise) => self.raise_statement(),
-            Some(PlpgsqlKeyword::Assert) => self.assert_statement(),
-            Some(PlpgsqlKeyword::Perform) => {
+        let kind = self
+            .keyword_of(self.p.current_pos)
+            .and_then(PlpgsqlStatementKind::starting_with);
+        match kind {
+            Some(PlpgsqlStatementKind::Block) => self.block(),
+            Some(PlpgsqlStatementKind::If) => self.if_statement(),
+            Some(PlpgsqlStatementKind::Case) => self.case_statement(),
+            Some(kind @ (PlpgsqlStatementKind::Loop | PlpgsqlStatementKind::While)) => {
+                self.loop_statement(kind);
+            }
+            Some(PlpgsqlStatementKind::For) => self.for_statement(),
+            Some(PlpgsqlStatementKind::Foreach) => self.foreach_statement(),
+            Some(PlpgsqlStatementKind::Exit | PlpgsqlStatementKind::Continue) => {
+                self.exit_statement();
+            }
+            Some(PlpgsqlStatementKind::Return) => self.return_statement(),
+            Some(PlpgsqlStatementKind::Raise) => self.raise_statement(),
+            Some(PlpgsqlStatementKind::Assert) => self.assert_statement(),
+            Some(PlpgsqlStatementKind::Perform) => {
                 let piece = self.start_statement(PlpgsqlStatementKind::Perform);
                 self.bump();
                 self.construct(PlpgsqlPieceKind::Expression, piece, &[]);
                 self.end_statement(piece);
             }
-            Some(PlpgsqlKeyword::Call | PlpgsqlKeyword::Do) => {
+            Some(PlpgsqlStatementKind::Call) => {
                 let piece = self.start_statement(PlpgsqlStatementKind::Call);
                 self.construct(PlpgsqlPieceKind::Query, piece, &[]);
                 self.end_statement(piece);
             }
-            Some(PlpgsqlKeyword::Execute) => self.execute_statement(),
-            Some(PlpgsqlKeyword::Open) => self.open_statement(),
-            Some(PlpgsqlKeyword::Fetch) => self.fetch_statement(PlpgsqlStatementKind::Fetch),
-            Some(PlpgsqlKeyword::Move) => self.fetch_statement(PlpgsqlStatementKind::Move),
-            Some(PlpgsqlKeyword::Get) => self.get_diagnostics_statement(),
-            Some(PlpgsqlKeyword::Close) => self.skipped_statement(PlpgsqlStatementKind::Close),
-            Some(PlpgsqlKeyword::Null) => self.skipped_statement(PlpgsqlStatementKind::Null),
-            Some(PlpgsqlKeyword::Commit) => self.skipped_statement(PlpgsqlStatementKind::Commit),
-            Some(PlpgsqlKeyword::Rollback) => {
-                self.skipped_statement(PlpgsqlStatementKind::Rollback);
+            Some(PlpgsqlStatementKind::DynExecute) => self.execute_statement(),
+            Some(PlpgsqlStatementKind::Open) => self.open_statement(),
+            Some(kind @ (PlpgsqlStatementKind::Fetch | PlpgsqlStatementKind::Move)) => {
+                self.fetch_statement(kind);
             }
-            _ => self.sql_statement(),
+            Some(PlpgsqlStatementKind::GetDiagnostics) => self.get_diagnostics_statement(),
+            Some(
+                kind @ (PlpgsqlStatementKind::Close
+                | PlpgsqlStatementKind::Null
+                | PlpgsqlStatementKind::Commit
+                | PlpgsqlStatementKind::Rollback),
+            ) => self.skipped_statement(kind),
+            Some(
+                PlpgsqlStatementKind::Assign
+                | PlpgsqlStatementKind::ExecSql
+                | PlpgsqlStatementKind::ReturnNext
+                | PlpgsqlStatementKind::ReturnQuery,
+            )
+            | None => self.sql_statement(),
         }
     }
 

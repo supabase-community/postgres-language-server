@@ -17,6 +17,7 @@ pub enum CompletionItemKind {
     Policy,
     Role,
     Keyword,
+    Type,
 }
 
 impl Display for CompletionItemKind {
@@ -31,6 +32,7 @@ impl Display for CompletionItemKind {
             CompletionItemKind::Policy => "Policy",
             CompletionItemKind::Role => "Role",
             CompletionItemKind::Keyword => "Keyword",
+            CompletionItemKind::Type => "Type",
         };
 
         write!(f, "{txt}")

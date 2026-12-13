@@ -1668,7 +1668,7 @@ impl Workspace for WorkspaceServer {
                 tracing::debug!("No statement found.");
                 Ok(CompletionsResult::default())
             }
-            Some((stmt, cst)) => {
+            Some((stmt, cst, plpgsql_slot)) => {
                 let position = stmt.statement_offset(params.position);
                 let request =
                     self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
@@ -1685,6 +1685,7 @@ impl Workspace for WorkspaceServer {
                     tree: &cst,
                     text: doc.sql(&stmt).to_string(),
                     function: stmt.function(),
+                    plpgsql_slot,
                 });
 
                 self.charge_document_caches(&params.path, doc);
