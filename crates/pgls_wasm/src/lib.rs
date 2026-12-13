@@ -95,7 +95,8 @@ impl From<pgls_diagnostics::serde::Diagnostic> for Diagnostic {
 pub struct FormatResult {
     /// The formatted SQL. Statements that could not be formatted are kept verbatim.
     pub formatted: String,
-    /// Diagnostics for statements that could not be formatted.
+    /// Diagnostics for statements that could not be formatted, and an information for each
+    /// PL/pgSQL body left as written.
     pub diagnostics: Vec<Diagnostic>,
 }
 

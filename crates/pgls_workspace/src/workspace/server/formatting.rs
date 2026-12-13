@@ -8,7 +8,7 @@ use std::{
 
 use pgls_analyser::STOP_CHECK_INTERVAL;
 use pgls_diagnostics::{DiagnosticExt, serde::Diagnostic as SDiagnostic};
-use pgls_pretty_print::{FormatConfig, FormatStatementParams};
+use pgls_pretty_print::{FormatConfig, FormatStatementParams, PlpgsqlRefusal};
 use pgls_text_size::{TextRange, TextSize};
 
 use pgls_query_ext::diagnostics::SyntaxDiagnostic;
@@ -17,6 +17,7 @@ use pgls_templating::Template;
 use super::{StatementId, document::Document, sql_function};
 use crate::{
     WorkspaceError,
+    diagnostics::PlpgsqlBodyLeftAsWritten,
     features::format::{PullFormattingResult, StatementFormatResult},
     settings::FormatterSettings,
 };
@@ -234,14 +235,38 @@ pub(super) fn format_document(
                         formatted_sql_fn_body,
                     );
                 } else if !settings.skip_fn_bodies
-                    && tagged.is_none()
                     // The body the linter reads, which isn't compiled again.
                     && let Some(body) = doc.plpgsql_body(stmt)
-                    // Left as written when it can't be formatted safely, see `PlpgsqlRefusal`.
-                    && let Ok(formatted) =
-                        pgls_pretty_print::format_plpgsql_body(&ast, &body, &config)
                 {
-                    sql_function::set_formatted_fn_body(Arc::make_mut(&mut ast), &formatted);
+                    // Left as written when it can't be formatted safely, see `PlpgsqlRefusal`,
+                    // with an information that says why.
+                    let reason = match &tagged {
+                        Some(_) => Some(
+                            "the statement has template placeholders, which the formatter can't \
+                             place in a PL/pgSQL body yet"
+                                .to_string(),
+                        ),
+                        None => {
+                            match pgls_pretty_print::format_plpgsql_body(&ast, &body, &config) {
+                                Ok(formatted) => {
+                                    sql_function::set_formatted_fn_body(
+                                        Arc::make_mut(&mut ast),
+                                        &formatted,
+                                    );
+                                    None
+                                }
+                                Err(PlpgsqlRefusal::NotPlpgsql) => None,
+                                Err(refusal) => Some(refusal.to_string()),
+                            }
+                        }
+                    };
+                    if let Some(reason) = reason {
+                        diagnostics.push(SDiagnostic::new(
+                            pgls_diagnostics::Error::from(PlpgsqlBodyLeftAsWritten { reason })
+                                .with_file_path(path)
+                                .with_file_span(stmt_range),
+                        ));
+                    }
                 }
 
                 match pgls_pretty_print::format_statement(FormatStatementParams {

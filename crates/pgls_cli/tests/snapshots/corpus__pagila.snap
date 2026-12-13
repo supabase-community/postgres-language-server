@@ -24,6 +24,7 @@ check:
   lint/requireTypeSchema: 176
   lint/runningStatementWhileHoldingAccessExclusive: 353
 format:
+  plpgsql body left as written: 3
   would reformat: 511
 format errors: 0
 reformatted files: 5
