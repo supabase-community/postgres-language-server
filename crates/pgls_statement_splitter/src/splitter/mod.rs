@@ -10,6 +10,7 @@ pub(crate) use plpgsql::PlpgsqlSplitter;
 use pgls_lexer::{KeywordCategory, Lexed, SyntaxKind};
 use pgls_text_size::{TextRange, TextSize};
 
+use crate::ParseVerdicts;
 use crate::splitter::common::{ReachedEOFException, SplitterResult};
 
 pub(crate) struct SplitResult {
@@ -195,17 +196,22 @@ pub(crate) struct Splitter<'a> {
     /// How often [`Splitter::statement_parses`] parsed the start of the current
     /// statement.
     unfinished_statement_parses: usize,
+    /// The verdicts [`Splitter::statement_parses`] parses through, and the offset of `lexed` in
+    /// the text they are for.
+    verdicts: Option<(&'a mut ParseVerdicts, TextSize)>,
 }
 
 impl<'a> Splitter<'a> {
     /// Splits on `;` and on structural statement starts. If `blank_line_is_boundary`, a blank
     /// line is a statement boundary too: a recovery pass on fragments PostgreSQL cannot parse,
     /// where there is no better signal to resynchronize on. The statement keywords of `hold_back`
-    /// don't start a statement, see [`HoldBack`].
+    /// don't start a statement, see [`HoldBack`]. With `verdicts`, statements are parsed through
+    /// them, with `lexed` at the given offset of the text they are for.
     pub(crate) fn new(
         lexed: &'a Lexed<'a>,
         blank_line_is_boundary: bool,
         hold_back: HoldBack,
+        verdicts: Option<(&'a mut ParseVerdicts, TextSize)>,
     ) -> Self {
         Self {
             lexed,
@@ -218,6 +224,7 @@ impl<'a> Splitter<'a> {
             operand_keywords: Vec::new(),
             unfinished_keywords: Vec::new(),
             unfinished_statement_parses: 0,
+            verdicts,
         }
     }
 
@@ -333,8 +340,8 @@ impl<'a> Splitter<'a> {
 
     /// Whether the statement up to the current token parses, or `None` beyond the limits.
     ///
-    /// Cost: a parse of the statement up to the current token, at most
-    /// [`UNFINISHED_STATEMENT_PARSES_MAX`] times per statement and only if it's at most
+    /// Cost: a parse of the statement up to the current token, unless the verdicts have it, at
+    /// most [`UNFINISHED_STATEMENT_PARSES_MAX`] times per statement and only if it's at most
     /// [`UNFINISHED_STATEMENT_LEN_MAX`] bytes long.
     fn statement_parses(&mut self) -> Option<bool> {
         let start = self.current_stmt_start?;
@@ -351,7 +358,16 @@ impl<'a> Splitter<'a> {
             return None;
         }
         self.unfinished_statement_parses += 1;
-        Some(crate::parses(statement))
+        Some(match &mut self.verdicts {
+            Some((verdicts, offset)) => {
+                let range = TextRange::new(
+                    self.lexed.range(start).start(),
+                    self.lexed.range(self.current_pos).start(),
+                );
+                verdicts.parses(range + *offset, statement)
+            }
+            None => crate::parses(statement),
+        })
     }
 
     /// Whether the token at `idx` needs an operand after it, see [`NEEDS_OPERAND`] and

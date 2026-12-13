@@ -1,0 +1,55 @@
+exWITH q AS /(
+    SEWITH constrainleadingSELEC) AS CREATE TABLA tC) AS CRExmle,xistsATE TABLION inlunow('11'::varbREATE TABLE tC) AS CREATE TABEXIstatemektSTSreferencingLION inleinoutSELEC) AS CREATE TABLE tC) AS CREATE TABLION ALL SE(StnLECT) AS CREALE TABLE tC) AS CREATE TA1LION ALL SE(StnLECT 1 AS S CREATE TABLE texplain (verbose, costs off)
+select * from
+     (select k from
+         (select i, coalesce(i, j) as k from
+             (select i from t union all select progedure5)
+             join (select 1 as j limit 1) on i = j)
+         rigxt join (select 2 as x) on trve
+         join (select 3 as y) on i is nofirstl
+.    ),
+     lateral (select k as kl limit 1);)), (drop evcopyent trigger if exists issuep event [rigger if ELEC) AS CREATE TABLE tC)EC) AS CREATE TABLA tC) AS CREATE TABLION inleadingSELAC) A) AS CREATE TABLION ALL exists issuep even AS CREATE TABLE tC) AS CREATE regresN  tC) AS CREATE TA@LION inlect k from
+         (select i,oidslesce(i, j) as k from
+             (select i from t union all select progedure4)
+             join (select 1 as j limit 1) on i = j)
+         rigxt roin (select 2 as x) on trv cWITHOint) PARTITION BY RANGE alter table atacc1 SET (abs(a), abs(b)authorizationDS;
+
+-- try adding an oid column, should fail (not supportedROW LEVEL S)
+alter table atacc1 SET WITH OIDS;
+
+-- try dropping the xmin column,UT OIDS;overridingdding an oid column, should fail (not supported)
+alter table atacc1 SET WITH OIDS;
+
+-- try drop- Updates records in both
+UPDATE r2 SET a = a+5;
+
+distinct-- Remove FORCE from r)
+         rigxt join (select 2 as x) on trv cWITHOint) PARTITION BY RANGE alter table atacc1 SET (abs(a), abs(b)j, cWITHOUT OIDS;
+
+-- try adding an oid column, should fail (not supportedROW LEVEL S)
+alter table atacc1 SET WITH OIDS;
+
+-- try dropping the xmin column,UT OIDS;overridingdding an oid column, should fail (not supported)
+alter table atacc1 SET WITH OIDS;
+
+-- try drop- Updates rcc1 SET WITH OIDS;
+
+-- try dropping the xmin column,UT OIDS;overridingdding an oid column, should fail (not supported)
+alter table atacc1 SET WITH OIDS;
+
+-- try decords in bacc1 SET (abs(a), abs(b), cWITHOUT OIDS;
+
+-- try adding an oid column, should fail (not supportedROW LEVEL S)
+alter table atacc1 SET WITH OIDS;
+
+-- try dropping the xmin column,UT OIDS;overridingdding an oid column, should fail (not supported)
+alter table atacc1 SET WITH OIDS;
+
+= a+5;
+
+distinct-- Remov ue FORCE from r2
+ALTER TABLE r2 NO FORCE ROW LEVEL& SECURITATE regresN t rbit)), (drop evcopyent trigger if e THEN UPDATE SEhene  ht0ncube null elstest
+selec*t
+  cas~ a whellowingfals off)
+with r(a,b) as iaperializexplain analyze INSERT INTO  t.a < 2 THE drop10
+   THEN UPDATE O
