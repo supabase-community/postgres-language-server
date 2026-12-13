@@ -653,8 +653,9 @@ impl CompletionFilter<'_> {
                 function.function_name == tail_qualifier && ctx.head_qualifier_sanitized().is_none()
             }
 
-            // Variables qualified with the label of their block aren't completed.
-            CompletionRelevanceData::Variable(_) => false,
+            // `label.variable`: the provider only offers the variables of the blocks with the
+            // label.
+            CompletionRelevanceData::Variable(_) => ctx.head_qualifier_sanitized().is_none(),
 
             // we should never allow schema suggestions if there already was one.
             CompletionRelevanceData::Schema(_) => false,

@@ -11,7 +11,7 @@ begin
   for [i:variable] in 1..[customer:parameter] loop
     [total:variable] := [total:variable] + [i:variable];
   end loop;
-  <<totals_block>>
+  <<[totals_block:namespace]>>
   declare
     [total:variable] numeric := [$1:parameter];
   begin

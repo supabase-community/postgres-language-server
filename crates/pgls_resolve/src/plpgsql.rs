@@ -237,12 +237,14 @@ pub struct PlpgsqlNames {
     /// The blocks of names: of the function, of each block, loop over a variable it declares,
     /// exception section, and of the arguments of cursors. Each block's parent comes before it.
     blocks: Vec<Block>,
+    /// The labels of the blocks and loops, in source order.
+    pub labels: Vec<PlpgsqlLabel>,
     /// The names that `ALIAS FOR` declarations give to variables, which libpg_query's tree
     /// doesn't keep. `None` without the body's text, so that any name may be one.
     aliases: Option<Vec<PlpgsqlAlias>>,
     /// The names that the statements of the body name without an expression for them, like
-    /// `x := ...`, `INTO x` and `RETURN x`, as references in the statement that creates the
-    /// function, see [`PlpgsqlBody::named_variables`]. Empty without the statements' locations.
+    /// `x := ...`, `INTO x`, `RETURN x` and `EXIT label`, as references in the statement that
+    /// creates the function, see [`Self::targets`]. Empty without the statements' locations.
     targets: Vec<Reference>,
     /// The variables declared `x%TYPE`, by their index in [`Self::variables`], in that order,
     /// with the variable or parameter that `x` names, see [`Self::scope_type_copies`].
@@ -272,6 +274,38 @@ pub struct PlpgsqlAlias {
     /// Where the alias is declared, and what it names. `None` if its block isn't known, so that
     /// the name may be the alias anywhere in the body.
     scope: Option<AliasScope>,
+}
+
+/// The `<<label>>` of a block or loop ([`opt_block_label`], [`opt_loop_label`]). PL/pgSQL adds
+/// it to the names of the block or loop, where `EXIT label` and `CONTINUE label` name the
+/// innermost block or loop around them with the label ([`plpgsql_ns_lookup_label`]), and
+/// `label.x` the variable `x` of it ([`plpgsql_ns_lookup`]). There is one per labelled block or
+/// loop of the tree, so two blocks with the same label have two labels.
+///
+/// [`opt_block_label`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2448
+/// [`opt_loop_label`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2460
+/// [`plpgsql_ns_lookup_label`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_funcs.c#L195
+/// [`plpgsql_ns_lookup`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_funcs.c#L130
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlpgsqlLabel {
+    pub name: String,
+    /// Whether it labels a loop rather than a block.
+    pub of_loop: bool,
+    /// The line of the block or loop, see [`PlpgsqlVariable::lineno`]; a block is on the line
+    /// of its `BEGIN`.
+    pub lineno: i32,
+    /// Where `<<label>>` declares the name in the statement that creates the function. `None` if
+    /// the statements of the body weren't located, see [`PlpgsqlNames::of`].
+    pub declaration: Option<TextRange>,
+}
+
+/// What a name in a PL/pgSQL function names, see [`FunctionContext::plpgsql_symbol`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlpgsqlSymbol {
+    /// A parameter or variable, by its `dno`. The parameters are the first datums.
+    Datum(usize),
+    /// A label, by its index in [`PlpgsqlNames::labels`].
+    Label(usize),
 }
 
 /// Where an [`PlpgsqlAlias`] is declared among the names of the function.
@@ -474,16 +508,17 @@ impl PlpgsqlNames {
             .then_some(PlpgsqlName::Alias)
     }
 
-    /// What the qualified name `names`, of two or three names, means in the block at `block`,
-    /// where the variables whose `dno` is below `declared_before` are declared, with how many of
-    /// the names it takes. Port of [`plpgsql_ns_lookup`]: in each block from the innermost out,
-    /// the first name as a variable, alias or, in the function's own block, parameter, unless it
-    /// is a scalar variable of a type that libpg_query knows, or with `catalog`, that the catalog
-    /// knows, see [`PlpgsqlVariable::is_scalar_in`], taking one name. Then, if the block's label
-    /// is the first name, the second name in the block, unless it is a scalar variable and there
-    /// is a third name, taking two. `params` are the function's parameters, whose types aren't
-    /// known here, so a parameter matches like a record. [`PlpgsqlName::Alias`] if an alias whose
-    /// target or block isn't known may be the name, like [`Self::lookup_at`].
+    /// What the qualified name `names`, of two or three names, means in the block at `block`, where
+    /// the variables whose `dno` is below `declared_before` are declared, with the block whose
+    /// label is the first name if it takes two names. Port of [`plpgsql_ns_lookup`]: in each block
+    /// from the innermost out, the first name as a variable, alias or, in the function's own block,
+    /// parameter, unless it is a scalar variable of a type that libpg_query knows, or with
+    /// `catalog`, that the catalog knows, see [`PlpgsqlVariable::is_scalar_in`], taking one name.
+    /// Then, if the block's label is the first name, the second name in the block, unless it is a
+    /// scalar variable and there is a third name, taking two. `params` are the function's
+    /// parameters, whose types aren't known here, so a parameter matches like a record.
+    /// [`PlpgsqlName::Alias`] if an alias whose target or block isn't known may be the name, like
+    /// [`Self::lookup_at`].
     ///
     /// Cost: O(depth of the blocks × (variables of a block + aliases + parameters)), and with
     /// `catalog` a type lookup per variable of the name whose type libpg_query doesn't know.
@@ -496,7 +531,7 @@ impl PlpgsqlNames {
         names: &[&str],
         params: &[FunctionParam],
         catalog: Option<(&Catalog, &[String])>,
-    ) -> Option<(PlpgsqlName, usize)> {
+    ) -> Option<(PlpgsqlName, Option<usize>)> {
         let [first, second, ..] = names else {
             return None;
         };
@@ -544,12 +579,12 @@ impl PlpgsqlNames {
         };
         for (index, names_of_block) in self.enclosing(block) {
             if let Some(found) = item(index, names_of_block, first, true) {
-                return Some((found, 1));
+                return Some((found, None));
             }
             if names_of_block.label.as_deref() == Some(*first)
                 && let Some(found) = item(index, names_of_block, second, names.len() > 2)
             {
-                return Some((found, 2));
+                return Some((found, Some(index)));
             }
         }
         self.aliases
@@ -559,7 +594,7 @@ impl PlpgsqlNames {
                     alias.scope.is_none() && (alias.name == *first || alias.name == *second)
                 })
             })
-            .then_some((PlpgsqlName::Alias, 1))
+            .then_some((PlpgsqlName::Alias, None))
     }
 
     /// Puts the alias at each index in its block, `declared` at the index (see
@@ -739,7 +774,7 @@ impl PlpgsqlNames {
                         let names = [first.as_str(), second.as_str()];
                         self.lookup_qualified_at(block, variable.dno, &names, params, None)
                     })
-                    .and_then(|(found, used)| (used == 2).then_some(found)),
+                    .and_then(|(found, label)| label.is_some().then_some(found)),
                 _ => None,
             };
             let copied = copied.filter(|&copied| copied != PlpgsqlName::Alias);
@@ -763,10 +798,12 @@ impl PlpgsqlNames {
         }
     }
 
-    /// The names of the variables where they are declared, as references to the variables, in
-    /// the statement that creates the function, see [`PlpgsqlVariable::declaration`].
+    /// The names of the variables and labels where they are declared, as references to them, in
+    /// the statement that creates the function, see [`PlpgsqlVariable::declaration`] and
+    /// [`PlpgsqlLabel::declaration`].
     pub fn declarations(&self) -> impl Iterator<Item = Reference> + '_ {
-        self.variables
+        let variables = self
+            .variables
             .iter()
             .enumerate()
             .filter_map(|(index, variable)| {
@@ -776,16 +813,39 @@ impl PlpgsqlNames {
                     span: Some(span),
                     index,
                 })
+            });
+        let labels = self.labels.iter().enumerate().filter_map(|(index, label)| {
+            let span = label.declaration?;
+            Some(Reference::Label {
+                location: i32::try_from(u32::from(span.start())).ok()?,
+                span: Some(span),
+                index,
             })
+        });
+        variables.chain(labels)
     }
 
     /// The names that the statements of the body name without an expression for them, as
-    /// references to the parameters and variables in the statement that creates the function,
-    /// like the targets of `x := ...` and `INTO x`, and `x` of `RETURN x`, see
+    /// references to the parameters, variables and labels in the statement that creates the
+    /// function, like the targets of `x := ...` and `INTO x`, and `x` of `RETURN x`, see
     /// [`PlpgsqlBody::named_variables`]. The record of a field, like `r` of `r.f := ...`, and the
-    /// variable that an alias names are the datums that PL/pgSQL keeps. In source order.
+    /// variable that an alias names are the datums that PL/pgSQL keeps. A qualified target, like
+    /// `outer.x := ...`, has a reference to its label too, and so have `EXIT label`,
+    /// `CONTINUE label` and `END label`, see [`PlpgsqlBody::label_names`]. In source order.
     pub fn targets(&self) -> &[Reference] {
         &self.targets
+    }
+
+    /// The label that the `EXIT` or `CONTINUE` of a statement in the block at `block` names: of
+    /// the innermost block or loop around it with the label `name` ([`plpgsql_ns_lookup_label`]).
+    /// `None` if that is the function's own block, whose label is its name.
+    ///
+    /// [`plpgsql_ns_lookup_label`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_funcs.c#L195
+    fn label_at(&self, block: usize, name: &str) -> Option<usize> {
+        self.enclosing(block)
+            .find(|(_, names)| names.label.as_deref() == Some(name))?
+            .1
+            .declared_label
     }
 }
 
@@ -794,6 +854,10 @@ impl PlpgsqlNames {
 struct Block {
     parent: Option<usize>,
     label: Option<String>,
+    /// The `<<label>>` of the block or loop, by its index in [`PlpgsqlNames::labels`]. `None`
+    /// for the function's own block, whose label is its name, and the block of the arguments of
+    /// a cursor, whose label is the cursor's name.
+    declared_label: Option<usize>,
     /// Indices into [`PlpgsqlNames::variables`].
     variables: Vec<usize>,
     /// Whether PL/pgSQL declares the variables itself: those of the function, like `FOUND`, of
@@ -887,6 +951,7 @@ impl PlpgsqlScope {
             names: Arc::new(PlpgsqlNames {
                 variables: Vec::new(),
                 blocks: Vec::new(),
+                labels: Vec::new(),
                 aliases: Some(Vec::new()),
                 targets: Vec::new(),
                 type_copies: Vec::new(),
@@ -938,13 +1003,34 @@ impl PlpgsqlScope {
         catalog: &Catalog,
         search_path: &[String],
     ) -> Option<(PlpgsqlName, usize)> {
-        self.names.lookup_qualified_at(
+        let (found, label) = self.names.lookup_qualified_at(
             self.block,
             self.declared_before,
             names,
             params,
             Some((catalog, search_path)),
-        )
+        )?;
+        Some((found, if label.is_some() { 2 } else { 1 }))
+    }
+
+    /// The label whose block the qualified name `names` takes its first name as, like `outer` of
+    /// `outer.total`, see [`Self::lookup_qualified`]. `None` if it takes one name, or the block
+    /// has no `<<label>>`, like the function's own block, whose label is its name.
+    pub(crate) fn qualifying_label(
+        &self,
+        names: &[&str],
+        params: &[FunctionParam],
+        catalog: &Catalog,
+        search_path: &[String],
+    ) -> Option<usize> {
+        let (_, block) = self.names.lookup_qualified_at(
+            self.block,
+            self.declared_before,
+            names,
+            params,
+            Some((catalog, search_path)),
+        )?;
+        self.names.blocks.get(block?)?.declared_label
     }
 
     /// Whether an enclosing block or loop has the label `label`.
@@ -962,8 +1048,34 @@ impl PlpgsqlScope {
     ///
     /// [`make_case`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L4041
     pub fn visible_variables(&self) -> Vec<&PlpgsqlVariable> {
+        self.variables_of(self.blocks())
+    }
+
+    /// The variables that `label.name` can refer to at the expression: of the enclosing blocks
+    /// and loops with the label `label`, innermost first, of each name the innermost one,
+    /// declared before the expression, like [`Self::visible_variables`]. The function's own
+    /// block has its name as its label, and `FOUND`, `NEW`, `OLD` and the `TG_` variables;
+    /// its parameters are [`FunctionContext::params`]. An inner block with the label doesn't
+    /// hide a variable of an outer one, since [`plpgsql_ns_lookup`] looks for the name in each.
+    ///
+    /// Cost: O(variables of the enclosing blocks).
+    ///
+    /// [`plpgsql_ns_lookup`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_funcs.c#L130
+    pub fn labelled_variables(&self, label: &str) -> Vec<&PlpgsqlVariable> {
+        self.variables_of(
+            self.blocks()
+                .filter(|block| block.label.as_deref() == Some(label)),
+        )
+    }
+
+    /// The variables of `blocks` declared before the expression, of each name the first one, see
+    /// [`Self::visible_variables`].
+    fn variables_of<'s>(
+        &'s self,
+        blocks: impl Iterator<Item = &'s Block>,
+    ) -> Vec<&'s PlpgsqlVariable> {
         let mut names = std::collections::HashSet::new();
-        self.blocks()
+        blocks
             .flat_map(|block| &block.variables)
             .filter_map(|&index| self.names.variables.get(index))
             .filter(|variable| {
@@ -1107,15 +1219,17 @@ impl FunctionContext {
         context
     }
 
-    /// The datum of the PL/pgSQL function of `self` that `reference` references, by its `dno`:
-    /// a parameter, which are its first datums, or a variable. `None` for other references.
-    pub fn plpgsql_datum(&self, reference: &Reference) -> Option<usize> {
+    /// What `reference` references of the PL/pgSQL function of `self`: a parameter or
+    /// variable, by its `dno`, or a label. `None` for other references.
+    pub fn plpgsql_symbol(&self, reference: &Reference) -> Option<PlpgsqlSymbol> {
         match reference {
             Reference::Variable { index, .. } => {
                 let names = &self.plpgsql.as_ref()?.names;
-                names.variables.get(*index).map(|variable| variable.dno)
+                let variable = names.variables.get(*index)?;
+                Some(PlpgsqlSymbol::Datum(variable.dno))
             }
-            Reference::Parameter { index, .. } => Some(*index),
+            Reference::Parameter { index, .. } => Some(PlpgsqlSymbol::Datum(*index)),
+            Reference::Label { index, .. } => Some(PlpgsqlSymbol::Label(*index)),
             _ => None,
         }
     }
@@ -1327,6 +1441,7 @@ impl FunctionContext {
         let mut scopes = vec![Block {
             parent: None,
             label: Some(function_name.clone()),
+            declared_label: None,
             variables: vec![0],
             implicit: true,
         }];
@@ -1356,6 +1471,7 @@ impl FunctionContext {
             scopes.push(Block {
                 parent: Some(parent),
                 label: None,
+                declared_label: None,
                 variables: indices,
                 implicit: false,
             });
@@ -1364,6 +1480,7 @@ impl FunctionContext {
         let names = PlpgsqlNames {
             variables,
             blocks: scopes,
+            labels: Vec::new(),
             aliases: Some(PlpgsqlNamesBuilder::aliases(body.split(), body.value())),
             targets: Vec::new(),
             type_copies: Vec::new(),
@@ -1424,6 +1541,13 @@ struct PlpgsqlNamesBuilder<'f> {
     block_of_dno: Vec<Option<usize>>,
     /// The block of names of each block of the body, by its address.
     stmt_blocks: FxHashMap<*const PLpgSqlStmtBlock, usize>,
+    labels: Vec<PlpgsqlLabel>,
+    /// The statement of each label, by its index in `statements`. `None` for the label of the
+    /// function's block, [`PLpgSqlFunction::action`].
+    label_statements: Vec<Option<usize>>,
+    /// The statements in the order of [`PLpgSqlFunction::statements`], each with the innermost
+    /// block of names around it.
+    statements: Vec<(&'f PLpgSqlStmt, usize)>,
 }
 
 /// An expression, the innermost block of names around it, and the `dno` below which variables
@@ -1483,19 +1607,18 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
             blocks: Vec::new(),
             block_of_dno: vec![None; function.datums.len()],
             stmt_blocks: FxHashMap::default(),
+            labels: Vec::new(),
+            label_statements: Vec::new(),
+            statements: Vec::new(),
         };
         let scopes = builder.walk(label);
         let declared = builder.alias_scopes(split);
-        let targets = statements
-            .iter()
-            .flat_map(|location| body.named_variables(location, function))
-            .filter_map(|(dno, span)| builder.reference(dno, span, params.len()))
-            .collect();
         let mut names = PlpgsqlNames {
-            variables: builder.variables,
-            blocks: builder.blocks,
+            variables: std::mem::take(&mut builder.variables),
+            blocks: std::mem::take(&mut builder.blocks),
+            labels: std::mem::take(&mut builder.labels),
             aliases: Some(Self::aliases(split, body.value())),
-            targets,
+            targets: Vec::new(),
             type_copies: Vec::new(),
             dml_trigger: function.fn_is_trigger() == PLpgSqlTrigtype::PlpgsqlDmlTrigger,
             variable_conflict: match function.resolve_option() {
@@ -1512,7 +1635,94 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
         };
         names.scope_aliases(declared, body, params);
         names.scope_type_copies(params);
+        builder.name_statements(&mut names, body, statements, params);
         (names, scopes)
+    }
+
+    /// Fills in where the statements of the body, located at `statements` (see
+    /// [`PlpgsqlBody::locate`]), name variables and labels: [`PlpgsqlNames::targets`] and the
+    /// declarations of the labels. `names` are the names that the builder built, with their
+    /// aliases, since the label of a qualified target is looked up like in an expression.
+    /// `params` are the function's parameters.
+    ///
+    /// Cost: O(statement) per statement, see [`PlpgsqlBody::named_variables`], and with labels,
+    /// a lookup per qualified target, `EXIT` and `CONTINUE` with a label, and O(log pieces) per
+    /// label, see [`PlpgsqlBody::label_names`].
+    fn name_statements(
+        &self,
+        names: &mut PlpgsqlNames,
+        body: &PlpgsqlBody,
+        statements: &[StatementLocation<'_>],
+        params: &[FunctionParam],
+    ) {
+        let function = self.function;
+        let labels = !names.labels.is_empty();
+        let mut targets = Vec::new();
+        for (index, location) in statements.iter().enumerate() {
+            // The block around the statement, if the walk visited it at this index.
+            let block = self
+                .statements
+                .get(index)
+                .filter(|(stmt, _)| std::ptr::eq(*stmt, location.stmt))
+                .map(|&(_, block)| block);
+            for (dno, span) in body.named_variables(location, function) {
+                targets.extend(self.reference(dno, span, params.len()));
+                // The label of `label.x`, as an expression would look it up.
+                let Some(block) = block.filter(|_| labels) else {
+                    continue;
+                };
+                let parts = body.name_parts(span);
+                let words: Vec<&str> = parts.iter().map(|(name, _)| name.as_str()).collect();
+                if words.len() < 2 {
+                    continue;
+                }
+                let label = names
+                    .lookup_qualified_at(block, usize::MAX, &words, params, None)
+                    .and_then(|(_, block)| names.blocks.get(block?)?.declared_label);
+                if let (Some(label), Some((_, span))) = (label, parts.first()) {
+                    targets.extend(Self::label_reference(label, *span));
+                }
+            }
+            if let (Some(Stmt::StmtExit(exit)), Some(block), Some(piece)) =
+                (&location.stmt.node, block, location.piece)
+                && !exit.label.is_empty()
+                && let Some(label) = names.label_at(block, &exit.label)
+                && let (_, Some(span)) = body.label_names(piece, &exit.label)
+            {
+                targets.extend(Self::label_reference(label, span));
+            }
+        }
+        // The `<<label>>` of each block or loop, and the label after its `END`.
+        for (index, label) in names.labels.iter_mut().enumerate() {
+            let piece = match self.label_statements.get(index).copied().flatten() {
+                Some(at) => statements
+                    .get(at)
+                    .filter(|location| {
+                        self.statements
+                            .get(at)
+                            .is_some_and(|(stmt, _)| std::ptr::eq(*stmt, location.stmt))
+                    })
+                    .and_then(|location| location.piece),
+                None => body.split().outermost_block(),
+            };
+            let Some(piece) = piece.filter(|_| !statements.is_empty()) else {
+                continue;
+            };
+            let (declaration, end) = body.label_names(piece, &label.name);
+            label.declaration = declaration;
+            targets.extend(end.and_then(|span| Self::label_reference(index, span)));
+        }
+        targets.sort_by_key(|target: &Reference| target.location());
+        names.targets = targets;
+    }
+
+    /// The reference by the name at `span` to the label at `index` of [`PlpgsqlNames::labels`].
+    fn label_reference(index: usize, span: TextRange) -> Option<Reference> {
+        Some(Reference::Label {
+            location: i32::try_from(u32::from(span.start())).ok()?,
+            span: Some(span),
+            index,
+        })
     }
 
     /// The reference by the name at `span` to the datum `dno`: a parameter, which are the first
@@ -1637,10 +1847,42 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
         self.blocks.push(Block {
             parent,
             label: (!label.is_empty()).then(|| label.to_owned()),
+            declared_label: None,
             variables,
             implicit,
         });
         index
+    }
+
+    /// Declares the label of the blocks of names `blocks`, of a block or loop on line `lineno`,
+    /// if they have one, see [`PlpgsqlLabel`]. `statement` is the index of the statement in
+    /// [`Self::statements`], `None` for the function's block.
+    fn declare_label(
+        &mut self,
+        blocks: &[usize],
+        of_loop: bool,
+        lineno: i32,
+        statement: Option<usize>,
+    ) {
+        let Some(name) = blocks
+            .first()
+            .and_then(|&block| self.blocks.get(block)?.label.clone())
+        else {
+            return;
+        };
+        let index = self.labels.len();
+        self.labels.push(PlpgsqlLabel {
+            name,
+            of_loop,
+            lineno,
+            declaration: None,
+        });
+        self.label_statements.push(statement);
+        for &block in blocks {
+            if let Some(block) = self.blocks.get_mut(block) {
+                block.declared_label = Some(index);
+            }
+        }
     }
 
     fn dno(varno: i32) -> Option<usize> {
@@ -1723,7 +1965,7 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
         let mut statements = Vec::new();
         let mut stack: Vec<(&'f PLpgSqlStmt, usize)> = Vec::new();
         if let Some(action) = &function.action {
-            let (body, handlers) = self.push_block_of(root, action, &arguments);
+            let (body, handlers) = self.push_block_of(root, action, &arguments, None);
             self.push_children(
                 &mut stack,
                 action.body.iter(),
@@ -1733,6 +1975,8 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
             );
         }
         while let Some((stmt, block)) = stack.pop() {
+            let at = self.statements.len();
+            self.statements.push((stmt, block));
             // A `CASE` with an expression compares it as the variable `__Case__Variable_<n>__`
             // in its `WHEN` expressions ([`make_case`]).
             //
@@ -1750,7 +1994,7 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
             );
             match &stmt.node {
                 Some(Stmt::StmtBlock(n)) => {
-                    let (body, handlers) = self.push_block_of(block, n, &arguments);
+                    let (body, handlers) = self.push_block_of(block, n, &arguments, Some(at));
                     self.push_children(
                         &mut stack,
                         n.body.iter(),
@@ -1763,11 +2007,13 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
                 Some(Stmt::StmtFori(n)) => {
                     self.set_kind(&[n.var_dno], PlpgsqlVariableKind::LoopVariable);
                     let loop_ = self.push_block(Some(block), &n.label, Self::dno(n.var_dno), false);
+                    self.declare_label(&[loop_], true, n.lineno, Some(at));
                     self.push_children(&mut stack, n.body.iter(), loop_, [].iter(), loop_);
                 }
                 Some(Stmt::StmtForc(n)) => {
                     self.set_kind(&[n.var_dno], PlpgsqlVariableKind::LoopVariable);
                     let loop_ = self.push_block(Some(block), &n.label, Self::dno(n.var_dno), false);
+                    self.declare_label(&[loop_], true, n.lineno, Some(at));
                     self.push_children(&mut stack, n.body.iter(), loop_, [].iter(), loop_);
                 }
                 Some(
@@ -1779,6 +2025,7 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
                 ) => {
                     let loop_ =
                         self.push_block(Some(block), stmt.label().unwrap_or_default(), [], false);
+                    self.declare_label(&[loop_], true, stmt.lineno(), Some(at));
                     let children = stmt.children();
                     stack.extend(children.into_iter().rev().map(|child| (child, loop_)));
                 }
@@ -1828,7 +2075,8 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
 
     /// Adds the block of names of `n` under `parent`, and that of its exception section, which
     /// also has `SQLSTATE` and `SQLERRM`. Returns both. PL/pgSQL adds these to the names of the
-    /// block ([`exception_sect`]), so the section has the block's label too.
+    /// block ([`exception_sect`]), so the section has the block's label too. `statement` is the
+    /// index of the block in [`Self::statements`], `None` for the function's block.
     ///
     /// [`exception_sect`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2316
     fn push_block_of(
@@ -1836,6 +2084,7 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
         parent: usize,
         n: &pgls_query::protobuf::PLpgSqlStmtBlock,
         cursor_arguments: &[usize],
+        statement: Option<usize>,
     ) -> (usize, usize) {
         let declared = n
             .initvarnos
@@ -1857,6 +2106,7 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
             }
             None => body,
         };
+        self.declare_label(&[body, handlers], false, n.lineno, statement);
         (body, handlers)
     }
 

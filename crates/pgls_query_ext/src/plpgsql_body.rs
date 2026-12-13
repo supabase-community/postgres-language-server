@@ -34,8 +34,8 @@ use pgls_query::protobuf::{
 };
 use pgls_query::{CASE_VARIABLE_PREFIX, Identifier, Whitespace};
 use pgls_statement_splitter::plpgsql::{
-    PlpgsqlDeclarationKind, PlpgsqlKeyword, PlpgsqlPieceKind, PlpgsqlSplit, PlpgsqlStatementKind,
-    PlpgsqlToken,
+    PlpgsqlDeclarationKind, PlpgsqlKeyword, PlpgsqlPiece, PlpgsqlPieceKind, PlpgsqlSplit,
+    PlpgsqlStatementKind, PlpgsqlToken,
 };
 use pgls_text_size::{TextRange, TextSize};
 
@@ -209,6 +209,9 @@ impl<'f> PlpgsqlLocations<'f> {
 #[derive(Debug, Clone)]
 pub struct StatementLocation<'f> {
     pub stmt: &'f PLpgSqlStmt,
+    /// The statement's piece of the body's [`PlpgsqlSplit`]. `None` for a statement that
+    /// PL/pgSQL adds, and where it wasn't found.
+    pub piece: Option<usize>,
     /// A statement up to its `;`, or the head of one with a body: an `IF` up to its `THEN`, a
     /// loop up to its `LOOP`, a `CASE` up to its test expression and a block's `BEGIN`. `None`
     /// for a statement that PL/pgSQL adds, which has no line.
@@ -434,9 +437,7 @@ impl PlpgsqlBody {
     ///
     /// [`opt_block_label`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2448
     pub fn label_before(&self, offset: TextSize, label: &str) -> Option<TextRange> {
-        let offset = self
-            .offsets
-            .to_statement(offset.checked_sub(self.range.start())?);
+        let offset = self.to_value(offset)?;
         let tokens = &self.split.tokens;
         self.split
             .pieces
@@ -453,6 +454,108 @@ impl PlpgsqlBody {
                 })
             })
             .map(|piece| self.to_statement(piece.range))
+    }
+
+    /// Where the statement at `piece` of the split names the label `label`, as PL/pgSQL reads it
+    /// ([`opt_block_label`]), in the statement: for a block or loop, the name in the `<<label>>`
+    /// before it, which declares the label, and the label after its `END`, which PL/pgSQL checks
+    /// against it ([`check_labels`]); for `EXIT` and `CONTINUE`, the label after the keyword
+    /// ([`stmt_exit`]), the second. `None` where the statement has no such name.
+    ///
+    /// Takes O(log pieces + log tokens).
+    ///
+    /// [`opt_block_label`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2448
+    /// [`check_labels`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3877
+    /// [`stmt_exit`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L1721
+    pub fn label_names(&self, piece: usize, label: &str) -> (Option<TextRange>, Option<TextRange>) {
+        let pieces = &self.split.pieces;
+        let Some(statement) = pieces.get(piece) else {
+            return (None, None);
+        };
+        // The first and the end of the tokens of a piece.
+        let tokens = |piece: &PlpgsqlPiece| {
+            (
+                self.split.token_index(piece.range.start()),
+                self.split.token_index(piece.range.end()),
+            )
+        };
+        // The label at the first token from `index` on that isn't a comment, before `end`.
+        let name = |index: usize, end: usize| {
+            let index = self.skip_comments(index, end).filter(|&index| {
+                self.is_word(index) && Identifier::new(self.token_text(index)).name() == label
+            })?;
+            Some(self.to_statement(self.split.tokens.get(index)?.range))
+        };
+        if let PlpgsqlPieceKind::Statement(
+            PlpgsqlStatementKind::Exit | PlpgsqlStatementKind::Continue,
+        ) = statement.kind
+        {
+            let (first, end) = tokens(statement);
+            return (None, name(first + 1, end));
+        }
+        // `<<`, the name and `>>`, right before the statement.
+        let declaration = piece
+            .checked_sub(1)
+            .and_then(|before| pieces.get(before))
+            .filter(|before| {
+                before.kind == PlpgsqlPieceKind::Label && before.parent == statement.parent
+            })
+            .and_then(|before| {
+                let (first, end) = tokens(before);
+                name(first + 1, end)
+            });
+        // The `END` is the last piece in the statement, after the `LOOP` of a loop.
+        let end = pieces
+            .partition_point(|piece| piece.range.start() < statement.range.end())
+            .checked_sub(1)
+            .filter(|&last| last > piece)
+            .and_then(|last| pieces.get(last))
+            .filter(|end| {
+                end.kind == PlpgsqlPieceKind::Keyword(PlpgsqlKeyword::End)
+                    && end.parent == Some(piece)
+            })
+            .and_then(|end_piece| {
+                let (first, end) = tokens(end_piece);
+                let after = match statement.kind {
+                    PlpgsqlPieceKind::Statement(PlpgsqlStatementKind::Block) => first + 1,
+                    _ => self.skip_comments(first + 1, end)? + 1,
+                };
+                name(after, end)
+            });
+        (declaration, end)
+    }
+
+    /// The names of the (possibly qualified) name at `range` of the statement, like `outer` and
+    /// `x` of `outer.x`, as PL/pgSQL reads them, each with its range in the statement. Empty if
+    /// no name of the body starts at `range`.
+    ///
+    /// Takes O(log tokens + names).
+    pub fn name_parts(&self, range: TextRange) -> Vec<(String, TextRange)> {
+        let (Some(start), Some(end)) = (self.to_value(range.start()), self.to_value(range.end()))
+        else {
+            return Vec::new();
+        };
+        let (first, end) = (self.split.token_index(start), self.split.token_index(end));
+        let Some((words, _)) = self.name_at(first, end) else {
+            return Vec::new();
+        };
+        words
+            .into_iter()
+            .filter_map(|word| {
+                let token = self.split.tokens.get(word)?;
+                Some((
+                    Identifier::new(self.text(token.range)).name(),
+                    self.to_statement(token.range),
+                ))
+            })
+            .collect()
+    }
+
+    /// The offset in the body's value of `offset` of the statement, if it is in the body.
+    fn to_value(&self, offset: TextSize) -> Option<TextSize> {
+        offset
+            .checked_sub(self.range.start())
+            .map(|offset| self.offsets.to_statement(offset))
     }
 
     /// The value of the body, which PL/pgSQL compiles and whose offsets [`Self::to_statement`]
@@ -656,12 +759,8 @@ impl PlpgsqlBody {
         let Some(range) = location.range else {
             return Vec::new();
         };
-        let value = |offset: TextSize| {
-            offset
-                .checked_sub(self.range.start())
-                .map(|offset| self.offsets.to_statement(offset))
-        };
-        let (Some(start), Some(end)) = (value(range.start()), value(range.end())) else {
+        let (Some(start), Some(end)) = (self.to_value(range.start()), self.to_value(range.end()))
+        else {
             return Vec::new();
         };
         // The tokens of the statement, its `;` included.
@@ -950,6 +1049,7 @@ impl PlpgsqlBody {
             }
             statements.push(StatementLocation {
                 stmt,
+                piece,
                 range: piece.and_then(|piece| self.statement_head(piece)),
                 expressions: expressions
                     .into_iter()
@@ -2646,6 +2746,69 @@ returns record language plpgsql as $$ begin end $$";
 
     /// The variables that the statements of `sql` name without an expression, by the name of
     /// the datum and the text that names it.
+    /// The names of labels and the parts of a name cover the quotes of a quoted name, with its
+    /// doubled quotes, like those of an unquoted one.
+    #[test]
+    fn label_names_and_name_parts_cover_quoted_names() {
+        let sql = r#"create function f() returns int language plpgsql as $$
+<<"Blk">>
+declare
+  total int := 0;
+begin
+  <<"a""b">>
+  loop
+    exit "a""b";
+  end loop "a""b";
+  <<scan>>
+  loop
+    exit scan when "Blk".total > 1;
+  end loop scan;
+  "Blk".total := 1;
+  return total;
+end "Blk" $$"#;
+        let (body, function) = parse(sql);
+        let text = |range: Option<pgls_text_size::TextRange>| range.map(|range| &sql[range]);
+        // The function returns a value, so its labelled block isn't wrapped in one of PL/pgSQL.
+        let outermost = body.split().outermost_block().expect("the body's block");
+        let (declaration, end) = body.label_names(outermost, "Blk");
+        assert_eq!(
+            (text(declaration), text(end)),
+            (Some("\"Blk\""), Some("\"Blk\""))
+        );
+        let labels: Vec<_> = body
+            .locate(&function)
+            .statements
+            .iter()
+            .filter_map(|location| {
+                let label = match &location.stmt.node {
+                    Some(super::Node::StmtExit(exit)) => exit.label.as_str(),
+                    _ => location.stmt.label()?,
+                };
+                let (declaration, end) = body.label_names(location.piece?, label);
+                Some((text(declaration), text(end)))
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                (Some("\"a\"\"b\""), Some("\"a\"\"b\"")),
+                (None, Some("\"a\"\"b\"")),
+                (Some("scan"), Some("scan")),
+                (None, Some("scan")),
+            ]
+        );
+        let target = sql.find("\"Blk\".total :=").expect("the target");
+        let parts = body.name_parts(pgls_text_size::TextRange::at(
+            TextSize::try_from(target).unwrap(),
+            TextSize::of("\"Blk\".total"),
+        ));
+        let parts: Vec<_> = parts
+            .iter()
+            .map(|(name, range)| (name.as_str(), &sql[*range]))
+            .collect();
+        assert_eq!(parts, [("Blk", "\"Blk\""), ("total", "total")]);
+    }
+
     fn named_variables(sql: &str) -> Vec<(String, &str)> {
         let (body, function) = parse(sql);
         let locations = body.locate(&function);

@@ -23,8 +23,8 @@ mod output;
 pub use output::{QueryOutput, Star, TargetOutput};
 mod plpgsql;
 pub use plpgsql::{
-    DynamicParam, PlpgsqlAlias, PlpgsqlNames, PlpgsqlScope, PlpgsqlScopes, PlpgsqlShadowed,
-    PlpgsqlVariable, PlpgsqlVariableKind, VariableConflict,
+    DynamicParam, PlpgsqlAlias, PlpgsqlLabel, PlpgsqlNames, PlpgsqlScope, PlpgsqlScopes,
+    PlpgsqlShadowed, PlpgsqlSymbol, PlpgsqlVariable, PlpgsqlVariableKind, VariableConflict,
 };
 #[cfg(test)]
 mod plpgsql_tests;
@@ -398,6 +398,18 @@ pub enum Reference {
         /// The index of the variable in [`PlpgsqlNames::variables`].
         index: usize,
     },
+    /// The label of a block or loop of the PL/pgSQL function whose body is resolved, as the
+    /// qualifier of a variable, like `outer` of `outer.total`. Where the statements of the body
+    /// name it, like `<<outer>>` and `EXIT outer`, see [`PlpgsqlNames::declarations`] and
+    /// [`PlpgsqlNames::targets`].
+    Label {
+        /// The location of the name in the statement.
+        location: i32,
+        /// The span of the label.
+        span: Option<TextRange>,
+        /// The index of the label in [`PlpgsqlNames::labels`].
+        index: usize,
+    },
     /// A string literal that is coerced to an enum type, like `'happy'` in `mood = 'happy'`, or
     /// to an array of it, like `'{happy,sad}'` in `mood = any('{happy,sad}')`. Only recorded
     /// where the enum type is certain: casts, operators whose other operand is the enum,
@@ -480,6 +492,7 @@ impl Reference {
             | Self::Type { location, .. }
             | Self::Parameter { location, .. }
             | Self::Variable { location, .. }
+            | Self::Label { location, .. }
             | Self::EnumLiteral { location, .. }
             | Self::Cte { location, .. }
             | Self::Alias { location, .. }
@@ -498,6 +511,7 @@ impl Reference {
             | Self::Type { span, .. }
             | Self::Parameter { span, .. }
             | Self::Variable { span, .. }
+            | Self::Label { span, .. }
             | Self::EnumLiteral { span, .. }
             | Self::Cte { span, .. }
             | Self::Alias { span, .. }

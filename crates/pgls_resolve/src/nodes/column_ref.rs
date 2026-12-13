@@ -45,6 +45,7 @@ pub(super) fn resolve_column_ref(r: &mut Resolver, n: &ColumnRef) {
                 && let Some((declared, 2)) = r.function_qualified_name(&[schema, relation, name])
             {
                 r.record_function_name(declared, n.location, 2);
+                r.record_label(&[schema, relation, name], n.location);
                 let row = r.function_name_row_type(declared);
                 r.check_field(row, relation, name, n.location);
                 return;
@@ -217,6 +218,7 @@ fn resolve_qualified_column(r: &mut Resolver, qualifier: &str, name: &str, locat
         Some((FunctionName::Alias, _)) => return,
         Some((declared, 2)) => {
             r.record_function_name(declared, location, 2);
+            r.record_label(&[qualifier, name], location);
             return;
         }
         Some((declared, _)) => {

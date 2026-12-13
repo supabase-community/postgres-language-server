@@ -83,9 +83,9 @@ pub(crate) fn resolved_function<'a>(
     })
 }
 
-/// The parameter or PL/pgSQL variable that the name at `position` references, if one of
-/// `references` is one, of `function`, the function whose body the statement is in. Nothing on
-/// the qualifier of a qualified name, like the label `outer` in `outer.total`.
+/// The parameter, PL/pgSQL variable or label that the name at `position` references, if one of
+/// `references` is one, of `function`, the function whose body the statement is in. On the label
+/// of a qualified name, like `outer` in `outer.total`, the label.
 pub(crate) fn resolved_variable(
     references: &[Reference],
     function: Option<&FunctionContext>,
@@ -105,6 +105,11 @@ pub(crate) fn resolved_variable(
                 if span.is_some_and(|span| is_in_last_part(sql, span, position)) =>
             {
                 Variable::plpgsql(function, *index)
+            }
+            Reference::Label { span, index, .. }
+                if span.is_some_and(|span| span.contains_inclusive(position)) =>
+            {
+                Variable::label(function, *index)
             }
             _ => None,
         })

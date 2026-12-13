@@ -1750,7 +1750,8 @@ impl Counts {
 }
 
 /// The names that statements name without an expression for them reference the parameter or
-/// variable that PL/pgSQL keeps: the variable that an alias names, and the record of a field.
+/// variable that PL/pgSQL keeps: the variable that an alias names, and the record of a field. A
+/// qualified name references its label too.
 #[test]
 fn targets_of_statements_reference_their_datums() {
     let sql = "create function f(n int) returns int language plpgsql as $$
@@ -1788,6 +1789,7 @@ end $$";
                     format!("${}", function.params[*index].name.as_deref().unwrap())
                 }
                 Reference::Variable { index, .. } => names.variables[*index].name.clone(),
+                Reference::Label { index, .. } => format!("label {}", names.labels[*index].name),
                 other => format!("{other:?}"),
             };
             let span = target.span().expect("a span");
@@ -1799,6 +1801,7 @@ end $$";
         [
             ("n", "$n".to_owned()),
             ("blk.total", "total".to_owned()),
+            ("blk", "label blk".to_owned()),
             ("t", "total".to_owned()),
             ("r", "r".to_owned()),
             ("r", "r".to_owned()),
@@ -1806,4 +1809,122 @@ end $$";
             ("total", "total".to_owned()),
         ]
     );
+}
+
+/// Each labelled block and loop has a label of its own, even with the name of another one.
+/// `<<label>>` declares it, and `EXIT`, `CONTINUE`, `END` and the qualifier of a target name it,
+/// like the qualifier of a variable in an expression. The function's own label, its name, is no
+/// label here.
+#[test]
+fn labels_are_named_by_their_statements_and_expressions() {
+    let sql = "create function f(n int) returns int language plpgsql as $$
+<<top>>
+declare
+  total int := 0;
+begin
+  <<scan>>
+  for i in 1..n loop
+    continue scan when i = 2;
+    top.total := top.total + f.n;
+    declare
+      total int := 1;
+    begin
+      exit scan when top.total > total;
+    end;
+  end loop scan;
+  <<scan>>
+  loop
+    exit scan;
+  end loop;
+  return total;
+end top $$";
+    let stmt = pgls_query::parse(sql)
+        .expect("valid sql")
+        .into_root()
+        .expect("one statement");
+    let body = PlpgsqlBody::of(&stmt, sql).expect("a PL/pgSQL body");
+    let contexts = FunctionContext::plpgsql_statements(&stmt, &body);
+    let function = contexts
+        .iter()
+        .find_map(|(_, function)| function.as_ref())
+        .expect("a context");
+    let names = &function.plpgsql.as_ref().expect("PL/pgSQL names").names;
+    let line = |span: TextRange| sql[..usize::from(span.start())].matches('\n').count();
+    let labels: Vec<_> = names
+        .labels
+        .iter()
+        .map(|label| {
+            let declaration = label.declaration.expect("a declaration");
+            (label.name.as_str(), label.of_loop, line(declaration))
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        [("top", false, 1), ("scan", true, 5), ("scan", true, 15)]
+    );
+
+    // The declarations and the names that statements name, by line.
+    let named = |references: &mut dyn Iterator<Item = Reference>| -> Vec<(usize, String)> {
+        references
+            .filter_map(|reference| match reference {
+                Reference::Label { span, index, .. } => {
+                    let span = span.expect("a span");
+                    assert_eq!(&sql[span], names.labels[index].name);
+                    Some((line(span), format!("label {index}")))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        named(&mut names.declarations()),
+        [
+            (1, "label 0".to_owned()),
+            (5, "label 1".to_owned()),
+            (15, "label 2".to_owned())
+        ]
+    );
+    assert_eq!(
+        named(&mut names.targets().iter().cloned()),
+        [
+            (7, "label 1".to_owned()),
+            (8, "label 0".to_owned()),
+            (12, "label 1".to_owned()),
+            (14, "label 1".to_owned()),
+            (17, "label 2".to_owned()),
+            (20, "label 0".to_owned())
+        ]
+    );
+
+    // In expressions, past the variable of the inner block that shadows `top.total`. `f.n` is
+    // qualified with the function's name, which is no label.
+    let catalog = Catalog::without_database();
+    let expressions: Vec<_> = contexts
+        .iter()
+        .filter_map(|(statement, function)| {
+            let stmt = pgls_query::parse(&statement.sql).ok()?.into_root()?;
+            let resolution = resolve(ResolveParams {
+                stmt: &stmt,
+                catalog: &catalog,
+                search_path: &[],
+                function: function.as_ref(),
+                transition_tables: None,
+                sql: Some(&statement.sql),
+                collect_references: true,
+                collect_lookups: false,
+            });
+            let labels: Vec<_> = resolution
+                .references
+                .iter()
+                .filter_map(|reference| match reference {
+                    Reference::Label { span, index, .. } => {
+                        Some((&statement.sql[span.expect("a span")], *index))
+                    }
+                    _ => None,
+                })
+                .collect();
+            (!labels.is_empty()).then_some(labels)
+        })
+        .collect();
+    assert_eq!(expressions, [vec![("top", 0)], vec![("top", 0)]]);
 }
