@@ -664,6 +664,26 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
     {
         return None;
     }
+    // Like psql, the lexer reads COPY data only after a `COPY ... FROM STDIN` outside
+    // parentheses, and counts them to the end of the text, through the blank lines where the
+    // splitter ends the statement of a `(` that's never closed. So the text after the region is
+    // lexed as before only if the lexer goes through the region's last statement, which is the
+    // same, and leaves it as deep in parentheses as before: the parentheses of the region before
+    // its last statement have to match as before. Otherwise COPY data after the region can come
+    // or go, unless no line after the region starts with `\.`, without which there is none.
+    // Cost: a fold of the region's signatures, and a search of the text after the region if
+    // they changed.
+    if let (Some(old_last), Some((_, new_before_last))) = (
+        last.checked_sub(1).filter(|_| last < ranges.len()),
+        region.paren_signatures.split_last(),
+    ) && ParenSignature::fold(previous.paren_signatures.get(first..old_last)?)
+        != ParenSignature::fold(new_before_last)
+        && old
+            .get(old_region_end..)
+            .is_none_or(|after| after.starts_with("\\.") || after.contains("\n\\."))
+    {
+        return None;
+    }
 
     // Step 3: the statements before and after the change come out as before, so the region
     // doesn't depend on the text around it. The context statements before the change must be
@@ -3113,10 +3133,19 @@ VALUES
         "case when true then 1 end",
     ];
 
-    fn document(rng: &mut Rng, statements: usize) -> String {
+    /// `statements` random statements of [`STATEMENTS`]. Without `meta_commands`, none is a psql
+    /// meta-command, which ends the statement before it for the lexer too, parentheses and all:
+    /// then a `(` typed above a COPY can hide its data.
+    fn document(rng: &mut Rng, statements: usize, meta_commands: bool) -> String {
         let mut sql = String::new();
-        for _ in 0..statements {
-            sql.push_str(STATEMENTS[rng.below(STATEMENTS.len())]);
+        let mut added = 0;
+        while added < statements {
+            let statement = STATEMENTS[rng.below(STATEMENTS.len())];
+            if !meta_commands && statement.contains('\\') && !statement.starts_with("copy") {
+                continue;
+            }
+            added += 1;
+            sql.push_str(statement);
             sql.push_str(["\n", "\n\n", " "][rng.below(3)]);
         }
         sql
@@ -3271,6 +3300,95 @@ VALUES
         }
     }
 
+    /// Like psql, the lexer reads no COPY data after a `(` that's never closed, even where the
+    /// splitter ends the statement of the `(` at a blank line, see [`Splitter::parenthesis`]. So
+    /// typing one above COPY data turns it into statements, and `split_edited` splits all of the
+    /// text, though the statements before the COPY don't change.
+    #[test]
+    fn no_copy_data_after_an_unclosed_parenthesis() {
+        let old = "select é, 😀 from t\rwhere x = 1;\rselect 1;\nupdate t set x = 1\n\nselect 2;\n\
+                   update t set x = 1\n\nselect 2;\nselect 1;\ncopy t from stdin;\n1\n\\.\n";
+        let new = old.replacen("update", "(pdate", 1);
+        Tester::from(new.as_str()).expect_statements(vec![
+            "select é, 😀 from t\rwhere x = 1;",
+            "select 1;",
+            "(pdate t set x = 1",
+            "select 2;",
+            "update t set x = 1",
+            "select 2;",
+            "select 1;",
+            "copy t from stdin;",
+            "1",
+        ]);
+        let previous = split(old);
+        assert_eq!(previous.copy_data.len(), 1);
+        assert_eq!(split_edited(old, &previous, &new), split(&new));
+
+        // The same with the `(` of the first statement, whose `)` an edit deletes. The `${...}`
+        // of a migration tool's placeholders, as written, hold no parenthesis.
+        let old = "insert into t values (${A}, ${B:-x});\nselect 1;\nselect x from t where y = 'é😀';\r\n\
+                   select 1;\nselect 1;\ncreate function f() returns int language sql as $$ select 1; select 2 $$;\n\
+                   copy t from stdin;\n1\n\\.\n";
+        let new = old.replacen("});", "update t set x = 1\n\nselect 2;\n;", 1);
+        let previous = split(old);
+        assert_eq!(previous.copy_data.len(), 1);
+        let expected = split(&new);
+        assert!(expected.copy_data.is_empty());
+        assert_eq!(
+            expected.paren_signatures.first(),
+            Some(&ParenSignature { close: 0, open: 1 })
+        );
+        assert_eq!(split_edited(old, &previous, &new), expected);
+    }
+
+    /// Parentheses typed above COPY data, which the lexer reads only after a COPY outside
+    /// parentheses. [`split_edited_is_split`] rarely gets there: its meta-commands end a
+    /// statement for the lexer, parentheses and all, and its other edits pile up parentheses
+    /// that close a typed `(` or hide the COPY data before it's typed.
+    #[test]
+    fn split_edited_above_copy_data_is_split() {
+        const PARTS: &[&str] = &[
+            "select 1;",
+            "update t set x = 1",
+            "insert into t (id) values (1);",
+            "select f(1,\n\n2);",
+            "copy t from stdin;\n1\tx\n\\.\n",
+        ];
+        const TYPED: &[&str] = &["(", ")", "\n\n", "select 2;", ";", "x", ""];
+        let seed =
+            std::env::var("SPLIT_SEED").map_or(0x2545_f491_4f6c_dd1d, |seed| seed.parse().unwrap());
+        let mut rng = Rng(seed);
+        let mut incremental_edits = 0;
+        for document_index in 0..20 {
+            let mut sql = String::new();
+            for _ in 0..30 {
+                sql.push_str(PARTS[rng.below(PARTS.len())]);
+                sql.push_str(["\n", "\n\n"][rng.below(2)]);
+            }
+            let mut previous = split(&sql);
+            for _ in 0..50 {
+                let at = char_boundary(&sql, rng.below(sql.len() + 1));
+                let end = char_boundary(&sql, (at + rng.below(2)).min(sql.len()));
+                let new = format!(
+                    "{}{}{}",
+                    &sql[..at],
+                    TYPED[rng.below(TYPED.len())],
+                    &sql[end..]
+                );
+                let expected = split(&new);
+                let edited = split_edited(&sql, &previous, &new);
+                assert_eq!(
+                    edited, expected,
+                    "document {document_index}, from\n{sql:?}\nto\n{new:?}"
+                );
+                incremental_edits += usize::from(split_region(&sql, &previous, &new).is_some());
+                sql = new;
+                previous = edited;
+            }
+        }
+        println!("{incremental_edits} of 1000 edits split incrementally");
+    }
+
     #[test]
     fn split_edited_is_split() {
         let seed =
@@ -3280,7 +3398,7 @@ VALUES
         let mut rng = Rng(seed);
         let mut incremental_edits = 0;
         for document_index in 0..10 {
-            let mut sql = document(&mut rng, 60);
+            let mut sql = document(&mut rng, 60, document_index % 2 == 0);
             let mut previous = split(&sql);
             for _ in 0..edits / 10 {
                 // Sometimes two edits at once, which the region has to cover together.
