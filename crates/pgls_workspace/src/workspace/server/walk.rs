@@ -264,7 +264,16 @@ impl WorkspaceServer {
             {
                 return;
             }
-            references.push((stmt.range, file_context.resolution(stmt).references.clone()));
+            // `NEW` and `OLD` as the statement's resolution sees them.
+            let trigger_row = file_context
+                .body_trigger_row()
+                .filter(|_| stmt.is_plpgsql())
+                .cloned();
+            references.push((
+                stmt.range,
+                file_context.resolution(stmt).references.clone(),
+                trigger_row,
+            ));
         });
 
         // An outdated or cancelled request has no result.
@@ -274,12 +283,15 @@ impl WorkspaceServer {
         // The statements were visited in order, so the references are in the same order.
         let mut resolved: Vec<Vec<ResolvedStatement>> = tops.iter().map(|_| Vec::new()).collect();
         let mut references = references.into_iter().peekable();
-        for stmt in stmts {
-            let Some((_, stmt_references)) =
-                references.next_if(|(stmt_range, _)| *stmt_range == stmt.range)
+        for mut stmt in stmts {
+            let Some((_, stmt_references, trigger_row)) =
+                references.next_if(|(stmt_range, _, _)| *stmt_range == stmt.range)
             else {
                 continue;
             };
+            if let Some(row) = trigger_row {
+                stmt.function = stmt.function.map(|function| function.with_trigger_row(row));
+            }
             if let Some(resolved) = top_of(&stmt).and_then(|top| resolved.get_mut(top)) {
                 resolved.push(ResolvedStatement {
                     stmt,
@@ -594,9 +606,10 @@ fn in_database(references: &[Reference], others: &[Reference]) -> bool {
             // The catalog only has the operators of the database.
             Reference::Operator { .. } => true,
             // Parameters, variables and labels belong to a function of the file.
-            Reference::Parameter { .. } | Reference::Variable { .. } | Reference::Label { .. } => {
-                false
-            }
+            Reference::Parameter { .. }
+            | Reference::Variable { .. }
+            | Reference::Field { .. }
+            | Reference::Label { .. } => false,
             // The columns of a `*` can come from objects that the file changed, and so can the
             // relations behind CTEs and aliases.
             Reference::Star { .. } | Reference::Cte { .. } | Reference::Alias { .. } => false,

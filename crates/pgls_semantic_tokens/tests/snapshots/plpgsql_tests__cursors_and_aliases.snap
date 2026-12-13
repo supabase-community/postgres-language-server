@@ -17,7 +17,7 @@ begin
   move relative 2 in [c:variable];
   close [c:variable];
   for [item:variable] in [c:variable]([a:parameter]) loop
-    [u:variable] := [a:parameter];
+    [u:variable] := [a:parameter] + [item:variable].[p:property];
   end loop;
   open [rc:parameter] for select 1;
   close [rc:parameter];

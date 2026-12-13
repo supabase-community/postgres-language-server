@@ -47,6 +47,7 @@ pub(super) fn resolve_column_ref(r: &mut Resolver, n: &ColumnRef) {
                 r.record_function_name(declared, n.location, 2);
                 r.record_label(&[schema, relation, name], n.location);
                 let row = r.function_name_row_type(declared);
+                r.record_field(declared, row.as_ref(), name, n.location, 2);
                 r.check_field(row, relation, name, n.location);
                 return;
             }
@@ -230,6 +231,7 @@ fn resolve_qualified_column(r: &mut Resolver, qualifier: &str, name: &str, locat
                 .is_some_and(|row| row.kind == Some(TypeKind::Composite));
             if composite || !r.is_scalar_plpgsql_name(declared) {
                 r.record_function_name(declared, location, 1);
+                r.record_field(declared, row.as_ref(), name, location, 1);
                 r.check_field(row, qualifier, name, location);
                 return;
             }

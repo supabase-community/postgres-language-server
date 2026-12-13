@@ -745,7 +745,8 @@ impl PlpgsqlBody {
     /// - and the cursor of an `OPEN`, a `FETCH` or `MOVE`, a `CLOSE` and a loop over a cursor
     ///   ([`cursor_variable`], [`for_control`]).
     ///
-    /// A field of a record, like `r.f := ...`, names its record `r`. `location` is where
+    /// A field of a record, like `r.f := ...`, names its record `r`, and its field `f` as the
+    /// datum of the field, right after the record. `location` is where
     /// [`Self::locate`] found the statement and `function` the parse tree of this body. Names
     /// that aren't found where PL/pgSQL reads them are left out, and so are all targets of a
     /// list that doesn't have as many names as the tree has variables.
@@ -844,22 +845,33 @@ impl PlpgsqlBody {
             Some(Node::StmtForc(stmt)) => one(self.loop_cursor(first, end), stmt.curvar),
             _ => None,
         };
-        named
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|(words, dno)| {
-                // A field of a record is a datum of its own, named by its record and its name.
-                let (dno, words) = match &function.datums.get(dno)?.node {
-                    Some(p_lpg_sql_datum::Node::Recfield(field)) => {
-                        (usize_of(field.recparentno)?, words.split_last()?.1)
-                    }
-                    _ => (dno, words.as_slice()),
-                };
-                let start = self.split.tokens.get(*words.first()?)?.range.start();
-                let end = self.split.tokens.get(*words.last()?)?.range.end();
-                Some((dno, self.to_statement(TextRange::new(start, end))))
-            })
-            .collect()
+        let span = |words: &[usize]| {
+            let start = self.split.tokens.get(*words.first()?)?.range.start();
+            let end = self.split.tokens.get(*words.last()?)?.range.end();
+            Some(self.to_statement(TextRange::new(start, end)))
+        };
+        let mut datums = Vec::new();
+        for (words, dno) in named.unwrap_or_default() {
+            // A field of a record is a datum of its own, named by its record and its name.
+            match function
+                .datums
+                .get(dno)
+                .and_then(|datum| datum.node.as_ref())
+            {
+                Some(p_lpg_sql_datum::Node::Recfield(field)) => {
+                    let (Some(record), Some((last, words))) =
+                        (usize_of(field.recparentno), words.split_last())
+                    else {
+                        continue;
+                    };
+                    datums.extend(span(words).map(|span| (record, span)));
+                    datums.extend(span(&[*last]).map(|span| (dno, span)));
+                }
+                Some(_) => datums.extend(span(&words).map(|span| (dno, span))),
+                None => {}
+            }
+        }
+        datums
     }
 
     /// The words of the variable that the `RETURN` statement at `first` returns, after its
@@ -3271,6 +3283,7 @@ end "Blk" $$"#;
         let refname = |dno: usize| match &function.datums[dno].node {
             Some(Datum::Var(var)) => var.refname.clone(),
             Some(Datum::Rec(rec)) => rec.refname.clone(),
+            Some(Datum::Recfield(field)) => format!(".{}", field.fieldname),
             other => format!("{other:?}"),
         };
         locations
@@ -3329,7 +3342,9 @@ end $$";
                 ("a", "a"),
                 ("r", "r"),
                 ("r", "r"),
+                (".f", "f"),
                 ("r", "blk.r"),
+                (".f", "f"),
                 ("x", "x"),
             ])
         );
@@ -3363,6 +3378,7 @@ end $$";
                 ("y", "blk.y"),
                 ("r", "r"),
                 ("r", "r"),
+                (".f", "f"),
                 ("x", "x"),
                 ("x", "blk.x"),
                 ("y", "y"),

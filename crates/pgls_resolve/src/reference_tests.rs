@@ -167,6 +167,7 @@ fn function_references_in(
                 Reference::Relation { relation, .. } => {
                     format!("relation {}.{}", relation.schema, relation.name)
                 }
+                Reference::Field { record, name, .. } => format!("field {name} of datum {record}"),
                 Reference::Operator { .. } => unreachable!("operators are filtered out"),
                 Reference::Type { type_info, .. } => {
                     format!("type {}.{}", type_info.schema, type_info.name)

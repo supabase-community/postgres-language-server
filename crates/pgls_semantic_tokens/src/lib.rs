@@ -35,7 +35,7 @@ pub enum SemanticTokenKind {
     Namespace,
     /// A table, view, or other relation, or a common table expression.
     Class,
-    /// A column.
+    /// A column, or a field of a record.
     Property,
     Function,
     Type,
@@ -98,9 +98,14 @@ pub fn semantic_tokens_of_references(references: &[Reference], sql: &str) -> Vec
             }
             continue;
         }
-        let Some((parts, next)) = name_parts(&scanned, reference.location()) else {
+        let Some((mut parts, next)) = name_parts(&scanned, reference.location()) else {
             continue;
         };
+        // Only the names of the reference, like `r` but not the field `f` of `r.f`, which has a
+        // reference of its own.
+        if let Some(span) = reference.span() {
+            parts.retain(|part| span.contains_range(*part));
+        }
         let mut push = |range: Option<&TextRange>, kind, schema: Option<&str>| {
             if let Some(range) = range {
                 tokens.push(SemanticToken {
@@ -201,6 +206,7 @@ pub fn semantic_tokens_of_references(references: &[Reference], sql: &str) -> Vec
                 }
                 push(parts.last(), SemanticTokenKind::Variable, None);
             }
+            Reference::Field { .. } => push(parts.last(), SemanticTokenKind::Property, None),
             // The label of `label.variable`, the first of its names.
             Reference::Label { .. } => push(parts.first(), SemanticTokenKind::Namespace, None),
             Reference::Cte { .. } => push(parts.last(), SemanticTokenKind::Class, None),
@@ -259,10 +265,9 @@ pub fn semantic_tokens_of_declarations(names: &PlpgsqlNames) -> Vec<SemanticToke
 
 /// The semantic tokens of the names that the statements of the PL/pgSQL function `names` name
 /// without an expression for them, in the statement `sql` that creates it, see
-/// [`PlpgsqlNames::targets`]: `x` of `x := ...`, `blk` and `x` of `INTO blk.x`, and `blk` of
-/// `EXIT blk`. The scan of
-/// the statement sees the body as one string constant, so the parts of a name are read from its
-/// text. Ordered by their start.
+/// [`PlpgsqlNames::targets`]: `x` of `x := ...`, `blk` and `x` of `INTO blk.x`, `r` and `f` of
+/// `r.f := ...`, and `blk` of `EXIT blk`. The scan of the statement sees the body as one string
+/// constant, so the parts of a name are read from its text. Ordered by their start.
 ///
 /// Cost: O(length of the names).
 pub fn semantic_tokens_of_targets(names: &PlpgsqlNames, sql: &str) -> Vec<SemanticToken> {
@@ -305,6 +310,7 @@ pub fn semantic_tokens_of_targets(names: &PlpgsqlNames, sql: &str) -> Vec<Semant
                 (SemanticTokenKind::Function, SemanticTokenKind::Parameter)
             }
             Reference::Label { .. } => (SemanticTokenKind::Namespace, SemanticTokenKind::Namespace),
+            Reference::Field { .. } => (SemanticTokenKind::Namespace, SemanticTokenKind::Property),
             _ => (SemanticTokenKind::Namespace, SemanticTokenKind::Variable),
         };
         let mut push = |part: Option<&std::ops::Range<usize>>, kind| {

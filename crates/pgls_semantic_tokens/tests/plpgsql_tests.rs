@@ -174,11 +174,32 @@ begin
   move relative 2 in c;
   close c;
   for item in c(a) loop
-    u := a;
+    u := a + item.p;
   end loop;
   open rc for select 1;
   close rc;
   return t;
+end $$"#,
+    };
+    insta::assert_snapshot!(function.highlighted());
+}
+
+#[test]
+fn record_fields() {
+    let function = Function {
+        sql: r#"create function fields(p int) returns int language plpgsql as $$
+<<blk>>
+declare
+  r record;
+  c cursor for select 1 as f;
+begin
+  select 1 as f into r;
+  r.f := r.f + p;
+  blk.r.f := blk.r."f";
+  for item in c loop
+    r."f" := item.f;
+  end loop;
+  return r.f;
 end $$"#,
     };
     insta::assert_snapshot!(function.highlighted());

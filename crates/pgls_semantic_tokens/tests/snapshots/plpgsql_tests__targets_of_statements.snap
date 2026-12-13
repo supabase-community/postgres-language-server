@@ -18,7 +18,7 @@ begin
   select 1 into [total:variable];
   execute 'select 1' into strict [total:variable];
   for [r:variable] in select 1 as f loop
-    [r:variable].f := 1;
+    [r:variable].[f:property] := 1;
   end loop;
   open [c:variable];
   fetch [c:variable] into [total:variable];
