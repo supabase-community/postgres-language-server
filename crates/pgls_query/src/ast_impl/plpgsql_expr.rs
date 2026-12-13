@@ -96,6 +96,53 @@ impl PLpgSqlExpr {
         }
     }
 
+    /// The name of an expression that is a single unqualified name, like `sql` of `EXECUTE sql`,
+    /// as Postgres reads it: folded to lower case unless it is quoted. PL/pgSQL resolves it to
+    /// the innermost variable of that name ([`resolve_column_ref`]). `None` for any other
+    /// expression.
+    ///
+    /// Cost: a parse of the expression.
+    ///
+    /// [`resolve_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1083
+    pub fn variable_name(&self) -> Option<String> {
+        let select = self.select()?;
+        let Some(NodeEnum::ColumnRef(column)) =
+            select.single_expression()?.val.as_deref()?.node.as_ref()
+        else {
+            return None;
+        };
+        match column.fields.as_slice() {
+            [field] => match field.node.as_ref()? {
+                NodeEnum::String(name) => Some(name.sval.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The numbers of the `$n` parameters that the SQL of the expression reads, sorted and without
+    /// repeats, if it is a string constant ([`Self::string_constant`]) that parses, like the
+    /// value that a statement runs as dynamic SQL. `None` for other expressions, and if the `$n`
+    /// of a statement of the SQL aren't the values of the `USING` clause, see
+    /// [`NodeEnum::passed_parameters`].
+    ///
+    /// Cost: a scan and two parses of the expression, and a walk over the parsed SQL.
+    pub fn dynamic_sql_parameters(&self) -> Option<Vec<i32>> {
+        let sql = self.string_constant()?;
+        let parsed = crate::parse(&sql).ok()?;
+        let mut numbers = Vec::new();
+        for stmt in parsed.stmts() {
+            numbers.extend(
+                stmt.passed_parameters()?
+                    .into_iter()
+                    .map(|param| param.number),
+            );
+        }
+        numbers.sort_unstable();
+        numbers.dedup();
+        Some(numbers)
+    }
+
     /// Whether the expression is a string constant without a statement, like `''`, `';'` or a
     /// comment, see [`Self::string_constant`]: dynamic SQL that runs nothing, which Postgres
     /// parses into no statement ([`stmtmulti`] drops empty ones).

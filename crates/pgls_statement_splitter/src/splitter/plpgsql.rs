@@ -99,7 +99,7 @@ pub(crate) struct PlpgsqlSplitter<'a> {
 impl<'a> PlpgsqlSplitter<'a> {
     pub(crate) fn new(lexed: &'a Lexed<'a>, text: &'a str) -> Self {
         let mut splitter = Self {
-            p: Splitter::new(lexed, false, HoldBack::Nothing),
+            p: Splitter::new(lexed, false, HoldBack::Nothing, None),
             text,
             pieces: Vec::new(),
             declarations: Vec::new(),

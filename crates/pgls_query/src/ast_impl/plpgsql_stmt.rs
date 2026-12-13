@@ -275,30 +275,6 @@ impl PLpgSqlStmt {
         }
     }
 
-    /// The numbers of the `$n` parameters that the dynamic SQL of the statement reads, sorted and
-    /// without repeats, if its query is a string constant ([`PLpgSqlExpr::string_constant`]) that
-    /// parses. `None` for other statements, and if the `$n` of a statement of the SQL aren't the
-    /// values of the `USING` clause, see [`NodeEnum::passed_parameters`].
-    ///
-    /// Cost: a scan and two parses of the query, and a walk over the parsed SQL.
-    ///
-    /// [`NodeEnum::passed_parameters`]: crate::NodeEnum::passed_parameters
-    pub fn dynamic_sql_parameters(&self) -> Option<Vec<i32>> {
-        let sql = self.dynamic_query()?.string_constant()?;
-        let parsed = crate::parse(&sql).ok()?;
-        let mut numbers = Vec::new();
-        for stmt in parsed.stmts() {
-            numbers.extend(
-                stmt.passed_parameters()?
-                    .into_iter()
-                    .map(|param| param.number),
-            );
-        }
-        numbers.sort_unstable();
-        numbers.dedup();
-        Some(numbers)
-    }
-
     /// Whether the statement is a `PERFORM` of a pragma of the plpgsql_check extension, like
     /// `PERFORM plpgsql_check_pragma('disable:check')` or `PERFORM 'PRAGMA:disable:check'`, see
     /// [`SelectStmt::is_plpgsql_check_pragma`](crate::protobuf::SelectStmt::is_plpgsql_check_pragma).
@@ -421,7 +397,8 @@ mod tests {
             .filter(|stmt| stmt.dynamic_query().is_some())
             .map(|stmt| {
                 (
-                    stmt.dynamic_sql_parameters(),
+                    stmt.dynamic_query()
+                        .and_then(|query| query.dynamic_sql_parameters()),
                     stmt.dynamic_parameters().len(),
                 )
             })

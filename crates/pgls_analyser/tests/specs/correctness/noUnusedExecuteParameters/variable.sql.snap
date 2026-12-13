@@ -1,0 +1,24 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- The USING values that a variable whose value is certainly a constant never reads.
+create function f(a int, b int) returns void language plpgsql as $$
+declare
+  sql constant text := 'select $1';
+begin
+  -- expect_lint/noUnusedExecuteParameters
+  execute sql using a, b;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noUnusedExecuteParameters ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The SQL never reads this value, $2.
+  
+  i Read it in the SQL as $2, or remove it from the USING clause.

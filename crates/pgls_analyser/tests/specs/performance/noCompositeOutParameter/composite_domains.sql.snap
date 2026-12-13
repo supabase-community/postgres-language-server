@@ -1,0 +1,39 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noCompositeOutParameter
+-- expect_lint/noCompositeOutParameter
+-- A domain over a composite type is a row too.
+create type pair as (a int, b int);
+create domain checked_pair as pair check ((value).a is not null);
+create domain checked_again as checked_pair;
+
+create function f(out p checked_pair, out n int) language plpgsql as $$
+begin
+end
+$$;
+
+create procedure p(out q checked_again) language plpgsql as $$
+begin
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noCompositeOutParameter ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The composite parameter p is one of several OUT parameters.
+  
+  i Callers can't assign the result with a simple expression, which makes calling the function slow. Make it the only OUT parameter, or return its fields as parameters.
+  
+
+
+lint/noCompositeOutParameter ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The composite parameter q is one of several OUT parameters.
+  
+  i Callers can't assign the result with a simple expression, which makes calling the function slow. Make it the only OUT parameter, or return its fields as parameters.

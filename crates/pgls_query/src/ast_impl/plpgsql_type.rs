@@ -7,6 +7,11 @@ use crate::protobuf::{PLpgSqlFunction, PLpgSqlType, PLpgSqlVar};
 /// [`pg_type.dat`]: https://github.com/postgres/postgres/blob/REL_18_6/src/include/catalog/pg_type.dat#L50-L290
 const STRING_TYPE_OIDS: [u32; 4] = [19, 25, 1042, 1043];
 
+/// The OID of `text` ([`pg_type.dat`]).
+///
+/// [`pg_type.dat`]: https://github.com/postgres/postgres/blob/REL_18_6/src/include/catalog/pg_type.dat#L81
+const TEXT_OID: u32 = 25;
+
 /// The OID of the type `refcursor`, of the variables that hold the name of a cursor.
 /// https://github.com/postgres/postgres/blob/REL_18_6/src/include/catalog/pg_type.dat#L356
 const REFCURSOR_OID: u32 = 1790;
@@ -16,6 +21,14 @@ impl PLpgSqlType {
     /// array of one.
     pub fn is_string(&self) -> bool {
         STRING_TYPE_OIDS.contains(&self.typoid)
+    }
+
+    /// Whether the type is `text`, which keeps any string as it is assigned. Not `char(n)`,
+    /// which pads it, `name`, which truncates it, nor a domain, whose constraints may reject it.
+    /// Nor `varchar`: libpg_query, without a catalog, keeps no length of `varchar(n)`, which
+    /// rejects a longer string.
+    pub fn is_text(&self) -> bool {
+        self.typoid == TEXT_OID
     }
 
     /// Whether the type is `refcursor`, the type of cursor variables, bound ones included.
