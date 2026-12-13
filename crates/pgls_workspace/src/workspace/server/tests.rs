@@ -9786,9 +9786,12 @@ end $$;
 ",
     );
     // From a use, by name, qualified by the function's name and by number.
-    for position in [file.at("a +", 0), file.at("add.a", 0), file.at("$1", 0)] {
+    let qualified = file.at("add.a", 0) + TextSize::from(4);
+    for position in [file.at("a +", 0), qualified, file.at("$1", 0)] {
         assert_eq!(file.definition(position), [(0, "a")]);
     }
+    // The function's name is the label of its own block.
+    assert_eq!(file.definition(file.at("add.a", 0)), [(0, "add")]);
     assert_eq!(file.definition(file.at("\"B\" +", 0)), [(0, "\"B\"")]);
     // From the declaration.
     assert_eq!(
@@ -10036,6 +10039,65 @@ end $$;
     );
 }
 
+/// The function's name is the label of its own block, declared in its signature, and the
+/// cursor's name that of its arguments in its query. The named arguments of `OPEN` and of a
+/// `FOR` loop over a cursor reference the cursor's arguments, the label of `blk.total%TYPE` its
+/// block, and an alias of a field of a record, which PL/pgSQL takes as the record, the record.
+#[pgls_test_utils::db_test]
+async fn references_of_plpgsql_function_labels_cursor_arguments_and_type_copies(test_db: PgPool) {
+    let file = NavigationFile::open(
+        &test_db,
+        "create function named(n int) returns int language plpgsql as $$
+<<blk>>
+declare
+  total int := 0;
+  c cursor (p int, q int) for select c.p + q;
+  copy blk.total%type;
+  r record;
+  a alias for r.f;
+begin
+  named.n := named.n + 1;
+  open c(q := 1, p => 2);
+  close c;
+  for item in c(p := 1, q := 2) loop
+    total := total + item.p;
+  end loop;
+  select 1 as f into r;
+  return a.f + copy;
+end $$;
+",
+    );
+    assert_eq!(file.definition(file.at("named.n :=", 0)), [(0, "named")]);
+    assert_eq!(file.definition(file.at("named.n +", 0)), [(0, "named")]);
+    assert_eq!(
+        file.references(file.at("named", 0), true),
+        [(0, "named"), (9, "named"), (9, "named")]
+    );
+    assert_eq!(file.definition(file.at("q := 1", 0)), [(4, "q")]);
+    assert_eq!(file.definition(file.at("p => 2", 0)), [(4, "p")]);
+    assert_eq!(file.definition(file.at("p := 1", 0)), [(4, "p")]);
+    assert_eq!(
+        file.references(file.at("p int", 0), true),
+        [(4, "p"), (4, "c.p"), (10, "p"), (12, "p")]
+    );
+    assert_eq!(file.definition(file.at("c.p", 0)), [(4, "c")]);
+    assert_eq!(
+        file.references(file.at("c cursor", 0), true),
+        [(4, "c"), (4, "c"), (10, "c"), (11, "c"), (12, "c")]
+    );
+    assert_eq!(file.definition(file.at("blk.total%type", 0)), [(1, "blk")]);
+    assert_eq!(
+        file.references(file.at("blk", 0), true),
+        [(1, "blk"), (5, "blk")]
+    );
+    assert_eq!(file.definition(file.at("a alias", 0)), [(6, "r")]);
+    assert_eq!(file.definition(file.at("r.f;", 0)), [(6, "r")]);
+    assert_eq!(
+        file.references(file.at("r record", 0), true),
+        [(6, "r"), (7, "a"), (7, "r"), (15, "r"), (16, "a")]
+    );
+}
+
 /// A `<<label>>` declares the label of its block or loop, and `EXIT`, `CONTINUE`, `END` and the
 /// qualifier of a name reference it: in an expression, `outer.total`, and as a target,
 /// `outer.total :=`. Two labels of the same name are two labels.
@@ -10106,8 +10168,8 @@ end $$;
     assert!(file.definition(file.at("price)", 0)).is_empty());
     assert!(file.definition(file.at("id =", 0)).is_empty());
     assert!(file.references(file.at("id =", 0), true).is_empty());
-    // The function's name and keywords aren't variables either.
-    assert!(file.definition(file.at("f(", 0)).is_empty());
+    // Keywords aren't variables either. The function's name is the label of its own block.
+    assert_eq!(file.definition(file.at("f(", 0)), [(1, "f")]);
     assert!(file.definition(file.at("return", 0)).is_empty());
     // The parameter in the same statement is.
     assert_eq!(file.definition(file.at("n;", 0)), [(1, "n")]);

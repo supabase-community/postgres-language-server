@@ -204,3 +204,26 @@ end $$"#,
     };
     insta::assert_snapshot!(function.highlighted());
 }
+
+#[test]
+fn function_labels_cursor_arguments_and_type_copies() {
+    let function = Function {
+        sql: r#"create function named(n int) returns int language plpgsql as $$
+<<blk>>
+declare
+  total int := 0;
+  c cursor (p int, q int) for select c.p + q;
+  copy blk.total%type;
+  r record;
+  a alias for r.f;
+begin
+  named.n := named.n + 1;
+  open c(q := 1, p => 2);
+  for item in c(p := 1, q := 2) loop
+    total := total + item.p;
+  end loop;
+  return a.f + copy;
+end $$"#,
+    };
+    insta::assert_snapshot!(function.highlighted());
+}

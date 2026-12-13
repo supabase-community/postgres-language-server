@@ -1,0 +1,24 @@
+---
+source: crates/pgls_hover/tests/plpgsql_hover_tests.rs
+expression: "FunctionHover ::\nnew(\"create function f() returns void language plpgsql as $$\ndeclare\n  c cursor (p int) for select c{}.p;\nbegin\nend $$\").in_file(\"\",\n\"\").snapshot()"
+---
+# Input
+```sql
+create function f() returns void language plpgsql as $$
+declare
+  c cursor (p int) for select c↑.p;
+begin
+end $$
+```
+
+# Hover Results
+**`c`**  
+```plain  
+refcursor - cursor
+  
+```  
+---    
+```plain  
+Declared on line 3 of function f
+  
+```

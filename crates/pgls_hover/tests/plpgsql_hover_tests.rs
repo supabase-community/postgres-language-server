@@ -341,6 +341,21 @@ begin
 end $$"
 );
 hover_test!(
+    plpgsql_function_name_as_a_label,
+    "create function f(n int) returns int language plpgsql as $$
+begin
+  return f{}.n + 1;
+end $$"
+);
+hover_test!(
+    plpgsql_cursor_name_in_its_query,
+    "create function f() returns void language plpgsql as $$
+declare
+  c cursor (p int) for select c{}.p;
+begin
+end $$"
+);
+hover_test!(
     plpgsql_alias_of_a_variable,
     "create function f() returns int language plpgsql as $$
 declare

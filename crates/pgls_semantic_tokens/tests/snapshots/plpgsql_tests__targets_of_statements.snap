@@ -14,7 +14,7 @@ begin
   [total:variable] := [n:parameter];
   ["Blk":namespace].[total:variable] = [total:variable] + 1;
   [t:variable] := 2;
-  [targets:function].[n:parameter] := [n:parameter] + 1;
+  [targets:namespace].[n:parameter] := [n:parameter] + 1;
   select 1 into [total:variable];
   execute 'select 1' into strict [total:variable];
   for [r:variable] in select 1 as f loop

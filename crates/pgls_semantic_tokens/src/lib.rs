@@ -192,9 +192,9 @@ pub fn semantic_tokens_of_references(references: &[Reference], sql: &str) -> Vec
                 }
                 push(parts.last(), SemanticTokenKind::Property, schema);
             }
-            Reference::Parameter { .. } => {
-                // `function_name.parameter`
-                if parts.len() == 2 {
+            Reference::Parameter { location, .. } => {
+                // `function_name.parameter`, unless the label has a reference of its own.
+                if parts.len() == 2 && !labels.contains(location) {
                     push(parts.first(), SemanticTokenKind::Function, None);
                 }
                 push(parts.last(), SemanticTokenKind::Parameter, None);

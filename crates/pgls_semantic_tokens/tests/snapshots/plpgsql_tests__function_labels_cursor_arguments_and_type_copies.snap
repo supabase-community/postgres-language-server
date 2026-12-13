@@ -1,0 +1,20 @@
+---
+source: crates/pgls_semantic_tokens/tests/plpgsql_tests.rs
+expression: function.highlighted()
+---
+create function named(n int) returns int language plpgsql as $$
+<<[blk:namespace]>>
+declare
+  [total:variable] int := 0;
+  [c:variable] cursor ([p:variable] int, [q:variable] int) for select [c:namespace].[p:variable] + [q:variable];
+  [copy:variable] [blk:namespace].[total:variable]%type;
+  [r:variable] record;
+  [a:variable] alias for [r:variable].[f:property];
+begin
+  [named:namespace].[n:parameter] := [named:namespace].[n:parameter] + 1;
+  open [c:variable]([q:variable] := 1, [p:variable] => 2);
+  for [item:variable] in [c:variable]([p:variable] := 1, [q:variable] := 2) loop
+    [total:variable] := [total:variable] + [item:variable].[p:property];
+  end loop;
+  return [a:variable].[f:property] + [copy:variable];
+end $$
