@@ -485,6 +485,8 @@ pub unsafe extern "C" fn pgls_lsp_handle_message(message: *const c_char) -> *mut
 
 #[cfg(test)]
 mod tests {
+    use pgls_text_size::TextRange;
+
     use super::*;
 
     #[test]
@@ -522,50 +524,31 @@ mod tests {
         }
     }
 
+    // The ranges of a PL/pgSQL variable are checked over the WASM build in the package's tests:
+    // a native build that unifies `pgls_workspace/db`, as `cargo nextest run --workspace` does,
+    // doesn't read the schema `pgls_set_schema` sets.
     #[test]
     fn test_ffi_definition_and_references() {
         pgls_init();
 
-        let sql = "create function f(n int) returns int language plpgsql as $$ \
-                   declare x int := n; begin return x; end $$;";
-        let declaration = sql.find("x int").unwrap();
-        let use_ = sql.rfind("x;").unwrap();
+        let range = Range::from(TextRange::new(68.into(), 69.into()));
+        assert_eq!(
+            serde_json::to_string(&range).unwrap(),
+            r#"{"start":68,"end":69}"#
+        );
+
         let path = CString::new("/ffi-definition.sql").unwrap();
-        let content = CString::new(sql).unwrap();
+        let content = CString::new("select 1;").unwrap();
 
         unsafe {
-            // Like hover, they need a schema
-            let schema = CString::new(r#"{"typing_metadata": true}"#).unwrap();
-            assert!(pgls_set_schema(schema.as_ptr()).is_null());
             assert!(pgls_insert_file(path.as_ptr(), content.as_ptr()).is_null());
 
-            let result = pgls_definition(path.as_ptr(), use_ as u32);
-            let result_str = CStr::from_ptr(result).to_str().unwrap();
-            let parsed: serde_json::Value = serde_json::from_str(result_str).unwrap();
-            assert_eq!(
-                parsed,
-                serde_json::json!([{"start": declaration, "end": declaration + 1}])
-            );
+            let result = pgls_definition(path.as_ptr(), 0);
+            assert_eq!(CStr::from_ptr(result).to_str().unwrap(), "[]");
             pgls_free_string(result);
 
-            let result = pgls_references(path.as_ptr(), use_ as u32, true);
-            let result_str = CStr::from_ptr(result).to_str().unwrap();
-            let parsed: serde_json::Value = serde_json::from_str(result_str).unwrap();
-            assert_eq!(
-                parsed,
-                serde_json::json!([
-                    {"start": declaration, "end": declaration + 1},
-                    {"start": use_, "end": use_ + 1},
-                ])
-            );
-            pgls_free_string(result);
-
-            let result = pgls_references(path.as_ptr(), use_ as u32, false);
-            let result_str = CStr::from_ptr(result).to_str().unwrap();
-            assert_eq!(
-                result_str,
-                format!(r#"[{{"start":{use_},"end":{}}}]"#, use_ + 1)
-            );
+            let result = pgls_references(path.as_ptr(), 0, true);
+            assert_eq!(CStr::from_ptr(result).to_str().unwrap(), "[]");
             pgls_free_string(result);
 
             let missing = CString::new("/missing.sql").unwrap();
