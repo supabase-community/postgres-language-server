@@ -3,6 +3,7 @@ use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
 use pgls_query::NodeEnum;
+use pgls_query::protobuf::PLpgSqlExpr;
 
 declare_lint_rule! {
     /// A PL/pgSQL `EXECUTE` of a string constant without parameters, which can be a plain SQL statement.
@@ -67,7 +68,10 @@ impl LinterRule for NoConstantExecute {
                 continue;
             };
             // The statements that PL/pgSQL adds are on line 0.
-            if stmt.lineno() <= 0 || !stmt.dynamic_sql_parameters().is_some_and(|n| n.is_empty()) {
+            let parameters = plpgsql
+                .dynamic_value(index)
+                .and_then(PLpgSqlExpr::dynamic_sql_parameters);
+            if stmt.lineno() <= 0 || !parameters.is_some_and(|n| n.is_empty()) {
                 continue;
             }
             // A plain `SELECT INTO` stores the row in variables instead of creating a table.

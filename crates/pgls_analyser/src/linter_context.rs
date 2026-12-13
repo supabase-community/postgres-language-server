@@ -657,11 +657,21 @@ impl<'a> PlpgsqlFunctionContext<'a> {
         })
     }
 
+    /// The string constant that the dynamic SQL of the statement at `index` of
+    /// [`PLpgSqlFunction::statements`] runs: its query, or the value of the variable that its
+    /// query names, if that is certainly a string constant, see
+    /// [`StatementLocation::dynamic_value`].
+    ///
+    /// [`StatementLocation::dynamic_value`]: pgls_query_ext::plpgsql_body::StatementLocation::dynamic_value
+    pub fn dynamic_value(&self, index: usize) -> Option<&'a PLpgSqlExpr> {
+        self.locations()?.statements.get(index)?.dynamic_value
+    }
+
     /// The statements of the dynamic SQL that each statement of the function runs, parsed, if
-    /// its query is a string constant: see [`StatementLocation::dynamic_sql`]. Empty for the
-    /// statements that run none, whose query isn't a constant, and where a statement of it doesn't
-    /// parse, as Postgres parses the whole string before it runs any. In the order of
-    /// [`PLpgSqlFunction::statements`].
+    /// it is a string constant, see [`Self::dynamic_value`]: see
+    /// [`StatementLocation::dynamic_sql`]. Empty for the statements that run none, whose SQL isn't
+    /// a constant, and where a statement of it doesn't parse, as Postgres parses the whole string
+    /// before it runs any. In the order of [`PLpgSqlFunction::statements`].
     ///
     /// Cost: a parse of each statement of constant dynamic SQL, once.
     ///

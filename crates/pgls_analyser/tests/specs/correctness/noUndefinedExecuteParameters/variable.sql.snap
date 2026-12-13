@@ -1,0 +1,27 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- The $n of a variable whose value is certainly a constant.
+create function f(a int) returns void language plpgsql as $$
+declare
+  sql text;
+begin
+  sql := 'select $1, $2';
+  -- expect_lint/noUndefinedExecuteParameters
+  execute sql using a;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noUndefinedExecuteParameters ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The SQL reads the parameter $2, which has no value.
+  
+  i Its USING clause passes 1 value.
+  
+  i Pass the value in the USING clause, or fix the number of the parameter.

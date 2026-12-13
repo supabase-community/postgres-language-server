@@ -62,6 +62,9 @@ pub struct StatementFlow {
     /// its [`Self::parent`], unless that is a loop that never runs its body, or an `IF` or `CASE`
     /// that never takes the branch.
     pub previous: Option<usize>,
+    /// The first statement of the list of statements the statement is in, as an index into
+    /// [`PlpgsqlFlow::statements`]: the same for all statements of a list.
+    pub list: usize,
     /// The compound statement whose list of statements the statement is in, as an index into
     /// [`PlpgsqlFlow::statements`]. `None` for the statements of the function's block.
     pub parent: Option<usize>,
@@ -319,10 +322,15 @@ impl PlpgsqlFlow {
             let reachable = frame.reachable && frame.live;
             let in_handler = frame.list_in_handler();
             let in_subtransaction = frame.list_in_subtransaction();
+            let previous = frame.previous.replace(index);
+            let list = previous
+                .and_then(|previous| statements.get(previous))
+                .map_or(index, |previous| previous.list);
             statements.push(StatementFlow {
                 reachable,
                 continues: true,
-                previous: frame.previous.replace(index),
+                previous,
+                list,
                 parent: frame.index,
                 in_handler,
                 in_subtransaction,
@@ -381,16 +389,44 @@ impl PlpgsqlFlow {
         stack.len() - target
     }
 
+    /// Whether control passes the statement `before` on every path from the start of the function
+    /// to the statement `at`, both indices into [`Self::statements`]: `before` comes before `at`,
+    /// or before a compound statement that `at` is in, in the same list of statements. Control
+    /// enters a list at its first statement and leaves it only after the statement it is at, so it
+    /// passes each statement before the one it reaches, also when a loop starts its body over.
+    /// Not a statement of another list of the same compound statement, like a branch of an `IF`
+    /// or a block's body for its exception handlers.
+    ///
+    /// Takes O(depth of `at`).
+    pub fn passes(&self, before: usize, at: usize) -> bool {
+        let Some(list) = self.statements.get(before).map(|flow| flow.list) else {
+            return false;
+        };
+        let mut current = Some(at);
+        while let Some(index) = current {
+            let Some(flow) = self.statements.get(index) else {
+                return false;
+            };
+            if flow.list == list {
+                return before < index;
+            }
+            current = flow.parent;
+        }
+        false
+    }
+
     /// The flow of `function` when it can't be followed: every statement may be reached,
     /// continued after and be in an exception handler, and none is known to be in a
     /// subtransaction.
     fn unknown(function: &PLpgSqlFunction) -> Self {
         let statements = function
             .statements()
-            .map(|_| StatementFlow {
+            .enumerate()
+            .map(|(index, _)| StatementFlow {
                 reachable: true,
                 continues: true,
                 previous: None,
+                list: index,
                 parent: None,
                 in_handler: true,
                 in_subtransaction: false,
@@ -785,6 +821,45 @@ $$",
             .collect();
         // `NULL` is no statement.
         assert_eq!(in_subtransaction, [4, 5, 6, 12, 15]);
+    }
+
+    #[test]
+    fn statements_before_in_the_same_list_are_passed() {
+        let (flow, lines) = flow_of(
+            "create function f(a int) returns void language plpgsql as $$begin
+ a := 1;
+ if a > 0 then
+  a := 2;
+  loop
+   a := 3;
+  end loop;
+ else
+  a := 4;
+ end if;
+ begin
+  a := 5;
+ exception when others then
+  a := 6;
+ end;
+ a := 7;
+end
+$$",
+        );
+        let at = |lineno: i32| lines.iter().position(|line| *line == lineno).unwrap();
+        let passes = |before: i32, to: i32| flow.passes(at(before), at(to));
+        // Before the statement, or before a compound statement that it is in.
+        assert!(passes(2, 3));
+        assert!(passes(2, 6));
+        assert!(passes(4, 6));
+        assert!(passes(2, 16));
+        // Not after it, not in another branch or the body for its handler, and not inside a
+        // statement before it.
+        assert!(!passes(3, 2));
+        assert!(!passes(4, 9));
+        assert!(!passes(12, 14));
+        assert!(!passes(4, 16));
+        assert!(!passes(6, 16));
+        assert!(!passes(2, 2));
     }
 
     #[test]
