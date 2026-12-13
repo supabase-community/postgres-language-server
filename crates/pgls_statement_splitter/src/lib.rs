@@ -10,7 +10,9 @@ mod testing;
 
 pub use change::TextChange;
 use diagnostics::SplitDiagnostic;
-use pgls_lexer::{Lexed, Lexer, SyntaxKind, convert_to_positional_params};
+use pgls_lexer::{
+    Lexed, Lexer, NamedParameterConversion, SyntaxKind, convert_to_positional_params,
+};
 use pgls_text_size::{TextRange, TextSize};
 use splitter::{HoldBack, SplitResult as PassResult, Splitter, TRIVIA_TOKENS, source};
 #[cfg(feature = "testing")]
@@ -134,18 +136,20 @@ pub fn split(sql: &str) -> SplitResult {
         });
         let holds_back =
             coarse.operand_keywords.any_in(range) || coarse.unfinished_keywords.any_in(range);
-        // The recovery of the range asks the parser about the same pieces of it again and again.
-        let mut verdicts = ParseVerdicts::default();
 
         // The two passes differ only in how they treat a blank line, so a
         // fragment without one would come back from the recovery pass
         // byte-identical, errors included. Nothing to ask PostgreSQL about.
         if !contains_blank_line {
-            if holds_back
-                && !verdicts.parses(range, &sql[range])
-                && result.push_split_at_operand_keywords(sql, range, false, &mut verdicts)
-            {
-                continue;
+            if holds_back {
+                // The recovery of the range asks the parser about the same pieces of it again and
+                // again.
+                let mut verdicts = ParseVerdicts::new(range, &Lexer::new(&sql[range]).lex());
+                if !verdicts.parses(range, &sql[range])
+                    && result.push_split_at_operand_keywords(sql, range, false, &mut verdicts)
+                {
+                    continue;
+                }
             }
             result.ranges.push(range);
             result.errors.extend(
@@ -162,6 +166,7 @@ pub fn split(sql: &str) -> SplitResult {
         // the whole-source lex above already reported them.
         let offset = range.start();
         let fragment = Lexer::new(&sql[range]).lex();
+        let mut verdicts = ParseVerdicts::new(range, &fragment);
         let recovered = split_pass(
             &fragment,
             true,
@@ -351,7 +356,7 @@ impl SplitResult {
     /// most [`OPERAND_KEYWORD_PARSES_MAX`] per range, each of at most
     /// [`OPERAND_KEYWORD_STATEMENT_LEN_MAX`] bytes, see [`OperandKeywordParses`]: 256 KiB per
     /// range, whatever its length. A 20k-statement file with 100 garbage statements of 3 KB
-    /// splits in about 0.4 s in a release build, a 200 KB range of such garbage in about 25 ms.
+    /// splits in about 0.2 s in a release build, a 200 KB range of such garbage in about 20 ms.
     fn push_split_at_operand_keywords(
         &mut self,
         sql: &str,
@@ -970,9 +975,16 @@ fn split_pass(
 /// AST, which is all that is needed to answer this question.
 fn parses(fragment: &str) -> bool {
     #[cfg(feature = "testing")]
+    testing::ParseCost::count_normalized(fragment);
+    parses_normalized(fragment, &convert_to_positional_params(fragment))
+}
+
+/// Whether PostgreSQL can parse `fragment`, given `normalized`, the fragment with its named
+/// parameters made positional, see [`parses`].
+fn parses_normalized(fragment: &str, normalized: &str) -> bool {
+    #[cfg(feature = "testing")]
     testing::ParseCost::count(fragment);
-    let normalized = convert_to_positional_params(fragment);
-    pgls_query::split_with_parser(&normalized).is_ok()
+    pgls_query::split_with_parser(normalized).is_ok()
         || (normalized != fragment && pgls_query::split_with_parser(fragment).is_ok())
 }
 
@@ -1006,24 +1018,65 @@ fn continues_schema_elements(fragment: &Lexed, pieces: &[TextRange]) -> bool {
 /// ordered by range. The recovery splits the range again and again, and asks about the same
 /// pieces each time; with them, each piece is parsed once. They are dropped with the range.
 ///
-/// Cost: a binary search per question, and per piece parsed an insertion into the verdicts,
-/// one per piece parsed so far in the range.
-#[derive(Debug, Default)]
-pub(crate) struct ParseVerdicts(Vec<(TextRange, bool)>);
+/// The range is normalized once, and a piece is parsed as its slice of it: normalizing a piece on
+/// its own would lex it again, which costs more than Postgres' parse, which stops at the first
+/// error. A named parameter is normalized by the range around it, then, not by the piece: the
+/// parameters are numbered through the range, so in a piece after nine others `$a` stands for an
+/// identifier, as `$10` doesn't fit. The range is normalized as [`parses`] would on its own, not as
+/// a part of the text, so its verdicts don't depend on the text around it, which [`split_edited`]
+/// relies on: an unclosed `[` statements before it would leave its `:id` as written.
+///
+/// Cost: a walk over the tokens of the range to normalize it, a binary search per question, and
+/// per piece parsed an insertion into the verdicts, one per piece parsed so far in the range.
+#[derive(Debug)]
+pub(crate) struct ParseVerdicts {
+    /// Where the range starts in the text.
+    start: TextSize,
+    /// The text of the range with its named parameters made positional, `None` if that's the
+    /// text itself.
+    normalized: Option<String>,
+    verdicts: Vec<(TextRange, bool)>,
+}
 
 impl ParseVerdicts {
+    /// The verdicts on the pieces of `range`, which `lexed` is the tokens of.
+    pub(crate) fn new(range: TextRange, lexed: &Lexed) -> Self {
+        let normalized = NamedParameterConversion::of(lexed).sql;
+        debug_assert_eq!(TextSize::of(&normalized), range.len());
+        #[cfg(feature = "testing")]
+        testing::ParseCost::count_normalized(&normalized);
+        let changed = normalized != lexed.text_between(0, lexed.len());
+        Self {
+            start: range.start(),
+            normalized: changed.then_some(normalized),
+            verdicts: Vec::new(),
+        }
+    }
+
     /// Whether PostgreSQL can parse `text`, the text at `range`, see [`parses`].
     pub(crate) fn parses(&mut self, range: TextRange, text: &str) -> bool {
         debug_assert_eq!(range.len(), TextSize::of(text));
         let key = (range.start(), range.end());
         match self
-            .0
+            .verdicts
             .binary_search_by_key(&key, |(range, _)| (range.start(), range.end()))
         {
-            Ok(at) => self.0.get(at).is_some_and(|&(_, verdict)| verdict),
+            Ok(at) => self.verdicts.get(at).is_some_and(|&(_, verdict)| verdict),
             Err(at) => {
-                let verdict = parses(text);
-                self.0.insert(at, (range, verdict));
+                let verdict = match &self.normalized {
+                    None => parses_normalized(text, text),
+                    Some(normalized) => {
+                        let piece = range.checked_sub(self.start).and_then(|piece| {
+                            normalized.get(std::ops::Range::<usize>::from(piece))
+                        });
+                        debug_assert!(piece.is_some(), "{range:?} outside of its range");
+                        match piece {
+                            Some(normalized) => parses_normalized(text, normalized),
+                            None => parses(text),
+                        }
+                    }
+                };
+                self.verdicts.insert(at, (range, verdict));
                 verdict
             }
         }
@@ -1033,10 +1086,10 @@ impl ParseVerdicts {
     fn verdict(&self, range: TextRange) -> Option<bool> {
         let key = (range.start(), range.end());
         let at = self
-            .0
+            .verdicts
             .binary_search_by_key(&key, |(range, _)| (range.start(), range.end()))
             .ok()?;
-        self.0.get(at).map(|&(_, verdict)| verdict)
+        self.verdicts.get(at).map(|&(_, verdict)| verdict)
     }
 }
 

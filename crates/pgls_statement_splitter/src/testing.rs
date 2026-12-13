@@ -51,18 +51,26 @@ pub enum Uncompared {
     TooManyReadings,
 }
 
-/// What [`crate::split`] asks of Postgres' parser: the parses, and the bytes they parse in all.
-/// The recovery of a range the parser rejects splits it again and again, and a parse costs about
-/// its length, so tests bound the bytes per byte of text.
+/// What [`crate::split`] asks of Postgres' parser: the parses, and the bytes they parse in all,
+/// and the bytes it normalizes for them, see `ParseVerdicts`. The recovery of a range the parser
+/// rejects splits it again and again, and a parse costs about its length, so tests bound the bytes
+/// per byte of text. Normalizing lexes the text, which costs more than a rejected parse.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ParseCost {
     pub parses: usize,
     pub bytes: usize,
+    pub normalized_bytes: usize,
 }
 
 thread_local! {
     /// The parses of the [`crate::split`] that [`ParseCost::of_split`] runs on this thread.
-    static PARSE_COST: Cell<ParseCost> = const { Cell::new(ParseCost { parses: 0, bytes: 0 }) };
+    static PARSE_COST: Cell<ParseCost> = const {
+        Cell::new(ParseCost {
+            parses: 0,
+            bytes: 0,
+            normalized_bytes: 0,
+        })
+    };
 }
 
 impl ParseCost {
@@ -79,6 +87,16 @@ impl ParseCost {
         PARSE_COST.set(ParseCost {
             parses: cost.parses + 1,
             bytes: cost.bytes + fragment.len(),
+            ..cost
+        });
+    }
+
+    /// Counts the normalization of `text`.
+    pub(crate) fn count_normalized(text: &str) {
+        let cost = PARSE_COST.get();
+        PARSE_COST.set(ParseCost {
+            normalized_bytes: cost.normalized_bytes + text.len(),
+            ..cost
         });
     }
 }
