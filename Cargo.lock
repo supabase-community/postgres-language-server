@@ -2514,6 +2514,7 @@ dependencies = [
  "pgls_text_size",
  "pgls_tokenizer",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -347,7 +347,11 @@ impl SplitResult {
     /// the rest and a parse of each statement in it with a keyword after an operand. Each piece
     /// of the range is parsed once, see [`ParseVerdicts`]: the statements of the rest are the
     /// same at each split up to the next keyword after an operand, and the two passes ask about
-    /// the same statements up to the first keyword they treat differently.
+    /// the same statements up to the first keyword they treat differently. Those parses are at
+    /// most [`OPERAND_KEYWORD_PARSES_MAX`] per range, each of at most
+    /// [`OPERAND_KEYWORD_STATEMENT_LEN_MAX`] bytes, see [`OperandKeywordParses`]: 256 KiB per
+    /// range, whatever its length. A 20k-statement file with 100 garbage statements of 3 KB
+    /// splits in about 0.4 s in a release build, a 200 KB range of such garbage in about 25 ms.
     fn push_split_at_operand_keywords(
         &mut self,
         sql: &str,
@@ -359,6 +363,7 @@ impl SplitResult {
         let mut errors: Vec<(TextRange, String)> = Vec::new();
         let mut starts_statement = false;
         let mut from = range.start();
+        let mut parses = OperandKeywordParses::default();
         for splits in 1..=OPERAND_KEYWORD_SPLITS_MAX {
             let rest = TextRange::new(from, range.end());
             let offset = rest.start();
@@ -374,7 +379,8 @@ impl SplitResult {
                 .iter()
                 .map(|piece| {
                     !held.operand_keywords.any_in(*piece)
-                        || verdicts.parses(*piece + offset, &sql[*piece + offset])
+                        || parses.parses(verdicts, *piece + offset, &sql[*piece + offset])
+                            == Some(true)
                 })
                 .collect();
             if from == range.start()
@@ -442,7 +448,11 @@ impl SplitResult {
                         || cut_stretch.iter().any(|piece| {
                             cut.unfinished_keywords.start(*piece)
                                 || (cut.operand_keywords.start(*piece)
-                                    && verdicts.parses(*piece + offset, &sql[*piece + offset]))
+                                    && parses.parses(
+                                        verdicts,
+                                        *piece + offset,
+                                        &sql[*piece + offset],
+                                    ) != Some(false))
                         });
                     let mut end = cut
                         .ranges
@@ -453,11 +463,11 @@ impl SplitResult {
                         .skip(1)
                         .position(|piece| cut.operand_keywords.start(*piece))
                     {
-                        if splits < OPERAND_KEYWORD_SPLITS_MAX {
+                        if splits < OPERAND_KEYWORD_SPLITS_MAX && !parses.beyond_limits {
                             cut_stretch = cut_stretch.get(..=at).unwrap_or_default();
                             split_again = cut.ranges.get(cut_start + at + 1);
                             end = split_again.map_or(end, |next| next.start());
-                        } else {
+                        } else if !parses.beyond_limits {
                             tracing::debug!(
                                 "push_split_at_operand_keywords: cutting the rest at every \
                                  keyword after an operand after {OPERAND_KEYWORD_SPLITS_MAX} \
@@ -515,6 +525,19 @@ impl SplitResult {
 /// each keyword after an operand that starts a statement. Past it, the rest of the range is cut at
 /// every such keyword.
 const OPERAND_KEYWORD_SPLITS_MAX: usize = 16;
+
+/// The most statements with a keyword after an operand that
+/// [`SplitResult::push_split_at_operand_keywords`] parses in one range. Postgres' regression SQL
+/// needs one; the fuzz corpus of `splitter_vs_parser`, garbage of at most 3,000 bytes, up to 65.
+/// Past it, the rest of the range is cut at every keyword after an operand, as past
+/// [`OPERAND_KEYWORD_SPLITS_MAX`].
+const OPERAND_KEYWORD_PARSES_MAX: usize = 32;
+
+/// The longest statement with a keyword after an operand that
+/// [`SplitResult::push_split_at_operand_keywords`] parses, in bytes, like
+/// `UNFINISHED_STATEMENT_LEN_MAX`. Beyond it, the rest of the range is cut at every keyword after
+/// an operand, as past [`OPERAND_KEYWORD_SPLITS_MAX`].
+const OPERAND_KEYWORD_STATEMENT_LEN_MAX: usize = 8 * 1024;
 
 /// The statements around a change that are split again by [`split_edited`], on each side of it.
 /// The ones farthest from the change have to come out as before, which shows that the split
@@ -1005,6 +1028,61 @@ impl ParseVerdicts {
             }
         }
     }
+
+    /// The verdict on `range`, if [`ParseVerdicts::parses`] parsed it.
+    fn verdict(&self, range: TextRange) -> Option<bool> {
+        let key = (range.start(), range.end());
+        let at = self
+            .0
+            .binary_search_by_key(&key, |(range, _)| (range.start(), range.end()))
+            .ok()?;
+        self.0.get(at).map(|&(_, verdict)| verdict)
+    }
+}
+
+/// The parses of the statements with a keyword after an operand in one range of
+/// [`SplitResult::push_split_at_operand_keywords`]: at most [`OPERAND_KEYWORD_PARSES_MAX`], each
+/// of at most [`OPERAND_KEYWORD_STATEMENT_LEN_MAX`] bytes, so at most their product in bytes per
+/// range, whatever its length.
+#[derive(Debug, Default)]
+struct OperandKeywordParses {
+    parses: usize,
+    /// Whether a statement was beyond the limits. Then the rest of the range is cut at every
+    /// keyword after an operand.
+    beyond_limits: bool,
+}
+
+impl OperandKeywordParses {
+    /// Whether PostgreSQL can parse `text`, the text at `range`, through `verdicts`, or `None`
+    /// beyond the limits. A verdict that `verdicts` already has costs no parse, and counts for
+    /// neither limit. Without a verdict, a statement held back at a keyword after an operand is
+    /// taken not to parse, and one cut at it to start a statement.
+    fn parses(
+        &mut self,
+        verdicts: &mut ParseVerdicts,
+        range: TextRange,
+        text: &str,
+    ) -> Option<bool> {
+        if let Some(verdict) = verdicts.verdict(range) {
+            return Some(verdict);
+        }
+        if text.len() > OPERAND_KEYWORD_STATEMENT_LEN_MAX
+            || self.parses == OPERAND_KEYWORD_PARSES_MAX
+        {
+            if !self.beyond_limits {
+                tracing::debug!(
+                    "push_split_at_operand_keywords: cutting the rest at every keyword after an \
+                     operand at a statement of {} bytes, beyond {OPERAND_KEYWORD_PARSES_MAX} \
+                     parses or {OPERAND_KEYWORD_STATEMENT_LEN_MAX} bytes",
+                    text.len()
+                );
+            }
+            self.beyond_limits = true;
+            return None;
+        }
+        self.parses += 1;
+        Some(verdicts.parses(range, text))
+    }
 }
 
 /// Whether splitting `fragment` on its blank lines yields more than one piece,
@@ -1056,7 +1134,36 @@ mod tests {
         }
     }
 
+    /// The debug logs written while [`Tester::with_logs`] splits.
+    #[derive(Clone, Default)]
+    struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     impl Tester {
+        /// Splits `input` like [`Tester::from`], and returns the debug logs of the split too.
+        fn with_logs(input: &str) -> (Self, String) {
+            let logs = Logs::default();
+            let writer = logs.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let tester = tracing::subscriber::with_default(subscriber, || Tester::from(input));
+            let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            (tester, logs)
+        }
+
         fn assert_single_statement(&self) -> &Self {
             assert_eq!(
                 self.result.ranges.len(),
@@ -2606,6 +2713,64 @@ VALUES
                 "select",
             ]);
         }
+    }
+
+    /// Past [`OPERAND_KEYWORD_PARSES_MAX`] parses in a range, the rest is cut at every keyword
+    /// after an operand: each `delete` after `+` would be a column of the `UPDATE`, but takes a
+    /// parse to find out.
+    #[test]
+    fn operand_keywords_beyond_the_parses_of_a_range() {
+        let statement = |deletes: usize| {
+            format!(
+                "update t set a = {}",
+                "b + delete from t where a = ".repeat(deletes)
+            )
+        };
+        let within = statement(OPERAND_KEYWORD_PARSES_MAX / 2);
+        let (tester, logs) = Tester::with_logs(&within);
+        tester.assert_single_statement();
+        assert!(!logs.contains("operand at a statement of"), "{logs}");
+
+        let beyond = statement(OPERAND_KEYWORD_PARSES_MAX + 1);
+        let (tester, logs) = Tester::with_logs(&beyond);
+        tester.expect_statements(
+            std::iter::once("update t set a = b +")
+                .chain(std::iter::repeat_n(
+                    "delete from t where a = b +",
+                    OPERAND_KEYWORD_PARSES_MAX,
+                ))
+                .chain(["delete from t where a ="])
+                .collect(),
+        );
+        assert!(
+            logs.contains(&format!("beyond {OPERAND_KEYWORD_PARSES_MAX} parses")),
+            "{logs}"
+        );
+    }
+
+    /// A statement longer than [`OPERAND_KEYWORD_STATEMENT_LEN_MAX`] isn't parsed: it's cut at
+    /// its keywords after an operand, like the `insert` after `%`, a column of the `SELECT INTO`.
+    #[test]
+    fn operand_keywords_in_a_statement_beyond_the_length() {
+        let statement = |columns: usize| format!("select {}e%insert into t", "e, ".repeat(columns));
+        let within = statement(100);
+        let (tester, logs) = Tester::with_logs(&format!("c\n{within}\nselect"));
+        tester.expect_statements(vec!["c", &within, "select"]);
+        assert!(!logs.contains("operand at a statement of"), "{logs}");
+
+        let beyond = statement(OPERAND_KEYWORD_STATEMENT_LEN_MAX / 3);
+        assert!(beyond.len() > OPERAND_KEYWORD_STATEMENT_LEN_MAX);
+        let (tester, logs) = Tester::with_logs(&format!("c\n{beyond}\nselect"));
+        let (select, insert) = beyond.split_at(beyond.len() - "insert into t".len());
+        tester.expect_statements(vec!["c", select, insert, "select"]);
+        assert!(
+            logs.contains(&format!(
+                "at a statement of {} bytes, beyond {OPERAND_KEYWORD_PARSES_MAX} parses or \
+                 {OPERAND_KEYWORD_STATEMENT_LEN_MAX} bytes",
+                beyond.len()
+            )),
+            "{logs}"
+        );
     }
 
     /// Next to a `.` a keyword is a name, even a reserved one: a column label after it, a
