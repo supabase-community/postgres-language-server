@@ -53,7 +53,8 @@ pub struct Lexer<'a> {
     has_copy: bool,
     /// Whether COPY data starts after the next line break.
     copy_data_next: bool,
-    /// Whether no line after the current offset is `\.`, so no COPY data follows any more.
+    /// Whether no COPY data follows any more: no line after the current offset is `\.`, or the
+    /// text holds none, see [`Lexer::without_copy_data`].
     copy_end_missing: bool,
     copy_data: Vec<u32>,
 }
@@ -77,6 +78,16 @@ impl<'a> Lexer<'a> {
             copy_end_missing: false,
             copy_data: Vec::new(),
         }
+    }
+
+    /// Lexes the text as one that holds no COPY data, like a statement or a run of statements
+    /// cut out of a longer text: whether data follows a `COPY … FROM STDIN` depends on where
+    /// psql's statement starts in the whole text, which may be before the text, as after the
+    /// `x` of `copy t from stdin; x`, whose line psql reads on after the data. The statements of
+    /// the splitter hold no COPY data, so this lexes them to the same tokens as the whole text.
+    pub fn without_copy_data(mut self) -> Self {
+        self.copy_end_missing = true;
+        self
     }
 
     /// Lex the input text and return the result
