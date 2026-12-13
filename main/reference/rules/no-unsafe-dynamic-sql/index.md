@@ -9,9 +9,11 @@
 
 A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoting it.
 
-`EXECUTE`, `FOR ... IN EXECUTE`, `OPEN ... FOR EXECUTE` and `RETURN QUERY EXECUTE` run the string they get as SQL. A parameter of type `text`, `varchar`, `char(n)` or `name` that is concatenated into it with `||` becomes SQL too: a caller who passes `users; drop table users` runs their own statement, in a `SECURITY DEFINER` function with the privileges of its owner. Quote the value with `quote_ident` for a name and `quote_literal` or `quote_nullable` for a value, use `format` with `%I` or `%L`, or better, pass a value with `USING`.
+`EXECUTE`, `FOR ... IN EXECUTE`, `OPEN ... FOR EXECUTE` and `RETURN QUERY EXECUTE` run the string they get as SQL. A string parameter, like one of type `text`, `varchar`, `char(n)`, `name`, `citext` or a domain over one of them, that is concatenated into it with `||` becomes SQL too: a caller who passes `users; drop table users` runs their own statement, in a `SECURITY DEFINER` function with the privileges of its owner. Quote the value with `quote_ident` for a name and `quote_literal` or `quote_nullable` for a value, use `format` with `%I` or `%L`, or better, pass a value with `USING`.
 
-The rule reports a parameter that is an operand of the `||` operators that build the query, an argument that `format` inserts with `%s`, or the whole query, and that the function never assigns, so that its value is the caller's. It doesn't follow values through variables or through function calls like `upper(p)`, `coalesce`, `CASE` and casts. The `USING` values aren't SQL and are never reported.
+The rule reports a parameter or variable that is an operand of the `||` operators that build the query, an argument that `format` inserts with `%s`, or the whole query, also through `upper`, `lower`, `concat`, `concat_ws`, `COALESCE`, `GREATEST`, `LEAST`, the results of `CASE`, `NULLIF`, `COLLATE` and casts to a string type, when its value there is certainly unquoted: like plpgsql\_check, the caller's value of a parameter, a value from the database, assigned by `INTO`, `FETCH`, `GET DIAGNOSTICS` or a loop over a query, or a value built from one of these. The target of `SELECT ... INTO` holds the value that the `SELECT` gives it, so that of `SELECT quote_ident(name) INTO n FROM t` is safe.
+
+It follows the last value assigned to a variable before the statement on every path, or else all the values assigned to it, and reports nothing if any of them may be safe or isn't known, like the result of a function of the schema. The `USING` values aren't SQL and are never reported.
 
 ## Examples
 

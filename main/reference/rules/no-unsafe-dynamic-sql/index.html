@@ -1395,17 +1395,24 @@
 <h2 id="description">Description<a class="headerlink" href="#description" title="Permanent link">&para;</a></h2>
 <p>A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoting it.</p>
 <p><code>EXECUTE</code>, <code>FOR ... IN EXECUTE</code>, <code>OPEN ... FOR EXECUTE</code> and <code>RETURN QUERY EXECUTE</code> run the
-string they get as SQL. A parameter of type <code>text</code>, <code>varchar</code>, <code>char(n)</code> or <code>name</code> that is
-concatenated into it with <code>||</code> becomes SQL too: a caller who passes
-<code>users; drop table users</code> runs their own statement, in a <code>SECURITY DEFINER</code> function
-with the privileges of its owner. Quote the value with <code>quote_ident</code> for a name and
-<code>quote_literal</code> or <code>quote_nullable</code> for a value, use <code>format</code> with <code>%I</code> or <code>%L</code>, or better,
-pass a value with <code>USING</code>.</p>
-<p>The rule reports a parameter that is an operand of the <code>||</code> operators that build the
-query, an argument that <code>format</code> inserts with <code>%s</code>, or the whole query, and that the
-function never assigns, so that its value is the caller's. It doesn't follow values
-through variables or through function calls like <code>upper(p)</code>, <code>coalesce</code>, <code>CASE</code> and casts.
-The <code>USING</code> values aren't SQL and are never reported.</p>
+string they get as SQL. A string parameter, like one of type <code>text</code>, <code>varchar</code>, <code>char(n)</code>,
+<code>name</code>, <code>citext</code> or a domain over one of them, that is concatenated into it with <code>||</code>
+becomes SQL too: a caller who passes <code>users; drop table users</code> runs their own statement,
+in a <code>SECURITY DEFINER</code> function with the privileges of its owner. Quote the value with
+<code>quote_ident</code> for a name and <code>quote_literal</code> or <code>quote_nullable</code> for a value, use <code>format</code>
+with <code>%I</code> or <code>%L</code>, or better, pass a value with <code>USING</code>.</p>
+<p>The rule reports a parameter or variable that is an operand of the <code>||</code> operators that
+build the query, an argument that <code>format</code> inserts with <code>%s</code>, or the whole query, also
+through <code>upper</code>, <code>lower</code>, <code>concat</code>, <code>concat_ws</code>, <code>COALESCE</code>, <code>GREATEST</code>, <code>LEAST</code>, the
+results of <code>CASE</code>, <code>NULLIF</code>, <code>COLLATE</code> and casts to a string type, when its value there is
+certainly unquoted: like plpgsql_check, the caller's value of a parameter, a value from the
+database, assigned by <code>INTO</code>, <code>FETCH</code>, <code>GET DIAGNOSTICS</code> or a loop over a query, or a
+value built from one of these. The target of <code>SELECT ... INTO</code> holds the value that the
+<code>SELECT</code> gives it, so that of <code>SELECT quote_ident(name) INTO n FROM t</code> is safe.</p>
+<p>It follows the last value assigned to a variable before the statement on every path, or
+else all the values assigned to it, and reports nothing if any of them may be safe or
+isn't known, like the result of a function of the schema. The <code>USING</code> values aren't SQL
+and are never reported.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">create</span><span class="w"> </span><span class="k">function</span><span class="w"> </span><span class="n">app</span><span class="p">.</span><span class="n">count_rows</span><span class="p">(</span><span class="n">tab</span><span class="w"> </span><span class="nb">text</span><span class="p">)</span><span class="w"> </span><span class="k">returns</span><span class="w"> </span><span class="nb">bigint</span><span class="w"> </span><span class="k">language</span><span class="w"> </span><span class="n">plpgsql</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="err">$$</span>
