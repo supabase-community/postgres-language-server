@@ -1127,7 +1127,9 @@ impl PlpgsqlBody {
                 arguments: Vec::new(),
             });
         }
-        self.trace_dynamic_values(function, &mut statements);
+        for (location, value) in statements.iter_mut().zip(self.dynamic_values(function)) {
+            location.dynamic_value = value;
+        }
         // The statements of dynamic SQL by the address of their value.
         let mut by_value: Vec<(usize, usize)> = statements
             .iter()
@@ -1791,8 +1793,9 @@ impl PlpgsqlBody {
         }
     }
 
-    /// Sets [`StatementLocation::dynamic_value`] of each of `statements`, the statements of
-    /// `function`: the query of its dynamic SQL if that is a single string constant, see
+    /// The [`StatementLocation::dynamic_value`] of each statement of
+    /// [`PLpgSqlFunction::statements`] of `function`, the parse tree of this body, in its order:
+    /// the query of its dynamic SQL if that is a single string constant, see
     /// [`PLpgSqlExpr::string_constant`], or else the value of the variable that the query names,
     /// see [`PLpgSqlExpr::variable_name`], if that is certainly a string constant when the
     /// statement runs:
@@ -1816,24 +1819,26 @@ impl PlpgsqlBody {
     ///
     /// [`resolve_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1083
     /// [`exec_stmt_block`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L1663
-    fn trace_dynamic_values<'f>(
+    pub fn dynamic_values<'f>(
         &self,
         function: &'f PLpgSqlFunction,
-        statements: &mut [StatementLocation<'f>],
-    ) {
+    ) -> Vec<Option<&'f PLpgSqlExpr>> {
+        let all: Vec<&PLpgSqlStmt> = function.statements().take(STATEMENTS_MAX).collect();
+        let mut values = Vec::with_capacity(all.len());
         let mut named: Vec<(usize, String)> = Vec::new();
-        for (index, location) in statements.iter_mut().enumerate() {
-            let Some(query) = location.stmt.dynamic_query() else {
-                continue;
-            };
-            if query.string_constant().is_some() {
-                location.dynamic_value = Some(query);
-            } else if let Some(name) = query.variable_name() {
-                named.push((index, name));
+        for (index, stmt) in all.iter().enumerate() {
+            let mut value = None;
+            if let Some(query) = stmt.dynamic_query() {
+                if query.string_constant().is_some() {
+                    value = Some(query);
+                } else if let Some(name) = query.variable_name() {
+                    named.push((index, name));
+                }
             }
+            values.push(value);
         }
         if named.is_empty() {
-            return;
+            return values;
         }
         let mut names: Vec<&str> = named.iter().map(|(_, name)| name.as_str()).collect();
         names.sort_unstable();
@@ -1872,7 +1877,6 @@ impl PlpgsqlBody {
             .collect();
 
         // The statements that assign each datum, and the names that a `CALL` passes.
-        let all: Vec<&PLpgSqlStmt> = statements.iter().map(|location| location.stmt).collect();
         let mut writes: Vec<(usize, Option<usize>)> = vec![(0, None); function.datums.len()];
         let mut called: Vec<String> = Vec::new();
         for (index, stmt) in all.iter().enumerate() {
@@ -1983,11 +1987,12 @@ impl PlpgsqlBody {
         traced.sort_unstable_by_key(|(address, index, _)| (*address, *index));
         for group in traced.chunk_by(|(a, _, _), (b, _, _)| a == b) {
             if let [(_, index, value)] = group
-                && let Some(location) = statements.get_mut(*index)
+                && let Some(traced) = values.get_mut(*index)
             {
-                location.dynamic_value = Some(value);
+                *traced = Some(value);
             }
         }
+        values
     }
 
     /// Adds the statements of dynamic SQL of the statements whose

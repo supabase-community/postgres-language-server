@@ -2512,6 +2512,7 @@ dependencies = [
  "pgls_query",
  "pgls_statement_splitter",
  "pgls_text_size",
+ "pgls_tokenizer",
  "tracing",
  "tracing-subscriber",
 ]

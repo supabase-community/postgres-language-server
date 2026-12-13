@@ -29,6 +29,65 @@ pub struct SplitResult {
     /// pass, at a blank line or a statement keyword, ordered. Whether and where the recovery cuts
     /// depends on the whole range, so [`split_edited`] doesn't split a part of it on its own.
     recovered_starts: Vec<TextSize>,
+    /// Per statement of `ranges`, its parentheses that don't match in it. Whether a `(` is closed
+    /// depends on all the text after it, see [`Splitter::parenthesis`], so [`split_edited`]
+    /// checks with them that the region matches parentheses with the text around it as before.
+    paren_signatures: Vec<ParenSignature>,
+}
+
+/// The parentheses of a text that don't match in it: `close` times `)`, then `open` times `(`.
+/// The signature of two texts one after the other is that of the first [`ParenSignature::then`]
+/// that of the second.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ParenSignature {
+    close: u32,
+    open: u32,
+}
+
+impl ParenSignature {
+    /// The signature of this text followed by `next`: the `)` of `next` close the `(` of this
+    /// one, the innermost first.
+    fn then(self, next: Self) -> Self {
+        let matched = self.open.min(next.close);
+        Self {
+            close: self.close + (next.close - matched),
+            open: (self.open - matched) + next.open,
+        }
+    }
+
+    /// The signature of the texts of `signatures`, one after the other.
+    fn fold(signatures: &[Self]) -> Self {
+        signatures
+            .iter()
+            .fold(Self::default(), |folded, &next| folded.then(next))
+    }
+
+    /// Per range of `ranges`, which are ordered, the signature of the tokens of `lexed` in it.
+    /// Every parenthesis is in a statement, so the signatures of the statements fold into that
+    /// of the text. Cost: one walk over the tokens.
+    fn of_ranges(lexed: &Lexed, ranges: &[TextRange]) -> Vec<Self> {
+        let mut signatures = vec![Self::default(); ranges.len()];
+        let mut at = 0;
+        for idx in 0..lexed.len() {
+            let paren = match lexed.kind(idx) {
+                SyntaxKind::L_PAREN => Self { close: 0, open: 1 },
+                SyntaxKind::R_PAREN => Self { close: 1, open: 0 },
+                _ => continue,
+            };
+            let start = lexed.range(idx).start();
+            while ranges.get(at).is_some_and(|range| range.end() <= start) {
+                at += 1;
+            }
+            debug_assert!(
+                ranges.get(at).is_some_and(|range| range.contains(start)),
+                "a parenthesis outside the statements at {start:?}"
+            );
+            if let Some(signature) = signatures.get_mut(at) {
+                *signature = signature.then(paren);
+            }
+        }
+        signatures
+    }
 }
 
 /// Splits `sql` into the ranges of the statements it contains.
@@ -73,6 +132,7 @@ pub fn split(sql: &str) -> SplitResult {
         errors,
         copy_data: lexed.copy_data().collect(),
         recovered_starts: Vec::new(),
+        paren_signatures: Vec::new(),
     };
     let coarse_starts: Vec<TextSize> = coarse.ranges.iter().map(|range| range.start()).collect();
 
@@ -198,6 +258,7 @@ pub fn split(sql: &str) -> SplitResult {
             coarse_starts.peek() != Some(&start)
         })
         .collect();
+    result.paren_signatures = ParenSignature::of_ranges(&lexed, &result.ranges);
     result
 }
 
@@ -604,6 +665,29 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
     }
     let region_ranges: Vec<TextRange> = region.ranges.iter().map(|range| *range + offset).collect();
 
+    // Whether a `(` is closed depends on all the text after it, see [`Splitter::parenthesis`].
+    // The parentheses before the region have to be closed as before: those that the `)` of the
+    // region and the `)` after it that the region's `(` don't take close, innermost first, so
+    // their number. And as the region is split without the text after it, none of the region's
+    // `(` may be closed after it. The parentheses after the region are closed as before, as the
+    // text after them is the same. Cost: a fold of the signatures of all the statements.
+    debug_assert_eq!(previous.paren_signatures.len(), ranges.len());
+    let before_region = ParenSignature::fold(previous.paren_signatures.get(..first)?);
+    let after_region = ParenSignature::fold(previous.paren_signatures.get(last..)?);
+    let closed_before = |region: ParenSignature| {
+        before_region
+            .open
+            .min(region.close + after_region.close.saturating_sub(region.open))
+    };
+    let new_signature = ParenSignature::fold(&region.paren_signatures);
+    if closed_before(ParenSignature::fold(
+        previous.paren_signatures.get(first..last)?,
+    )) != closed_before(new_signature)
+        || (new_signature.open > 0 && after_region.close > 0)
+    {
+        return None;
+    }
+
     // Step 3: the statements before and after the change come out as before, so the region
     // doesn't depend on the text around it. The context statements before the change must be
     // exactly the old ones, the context statements after it the old ones shifted. If the change
@@ -668,13 +752,21 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
         ranges.len()
     };
 
+    let in_region = |range: &TextRange| range.start() >= low && range.start() < new_high;
+    let mut paren_signatures = Vec::with_capacity(ranges.len() + region_ranges.len());
+    paren_signatures.extend_from_slice(previous.paren_signatures.get(..kept_before)?);
+    paren_signatures.extend(
+        region_ranges
+            .iter()
+            .zip(&region.paren_signatures)
+            .filter(|&(range, _)| in_region(range))
+            .map(|(_, signature)| *signature),
+    );
+    paren_signatures.extend_from_slice(previous.paren_signatures.get(kept_after..)?);
+
     let mut result_ranges = Vec::with_capacity(ranges.len() + region_ranges.len());
     result_ranges.extend_from_slice(ranges.get(..kept_before)?);
-    result_ranges.extend(
-        region_ranges
-            .into_iter()
-            .filter(|range| range.start() >= low && range.start() < new_high),
-    );
+    result_ranges.extend(region_ranges.into_iter().filter(|range| in_region(range)));
     for range in ranges.get(kept_after..)? {
         result_ranges.push(shift(*range)?);
     }
@@ -751,6 +843,7 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
         lex_errors,
         copy_data,
         recovered_starts,
+        paren_signatures,
     })
 }
 
@@ -2292,6 +2385,66 @@ VALUES
         );
     }
 
+    /// A `(` that's never closed ends its statement at a blank line before a statement keyword,
+    /// and the text after it is split as on its own, a blank line in a statement included.
+    #[test]
+    fn unclosed_parenthesis_ends_at_a_blank_line_before_a_statement_keyword() {
+        Tester::from(
+            "insert into t (id, name) values (1,\n\ncreate table u (id int);\n\nselect 1;",
+        )
+        .expect_statements(vec![
+            "insert into t (id, name) values (1,",
+            "create table u (id int);",
+            "select 1;",
+        ]);
+        Tester::from("insert into t values (1,\n\ngrant select on t to r;")
+            .expect_statements(vec!["insert into t values (1,", "grant select on t to r;"]);
+        Tester::from("select * from t where id in (1, 2\n\nselect b\n\nfrom u;").expect_statements(
+            vec!["select * from t where id in (1, 2", "select b\n\nfrom u;"],
+        );
+        Tester::from("with x as (\nselect 1\n\nselect * from x;")
+            .expect_statements(vec!["with x as (\nselect 1", "select * from x;"]);
+    }
+
+    /// A blank line in a parenthesis that's closed, or not before a statement keyword, keeps the
+    /// statement whole, and so does a statement keyword after a single line break.
+    #[test]
+    fn parenthesis_stays_whole_without_a_blank_line_before_a_statement_keyword() {
+        Tester::from("select * from t where id in (\n\nselect id from u\n);")
+            .assert_single_statement()
+            .assert_no_errors();
+        Tester::from("select f(1,\n\nselect 2) frm t;").assert_single_statement();
+        Tester::from("create table t (\nid int,\n\nname text").assert_single_statement();
+        Tester::from("insert into t values (1,\n\nx, select 2").assert_single_statement();
+        Tester::from("insert into t values (1,\ncreate table u (id int);\nselect 1;")
+            .assert_single_statement();
+    }
+
+    /// Only the innermost open `(` counts: a blank line in a parenthesis that's closed keeps it
+    /// whole, even in one that isn't.
+    #[test]
+    fn unclosed_nested_parentheses() {
+        Tester::from("select f(g(1,\n\nselect 2;")
+            .expect_statements(vec!["select f(g(1,", "select 2;"]);
+        Tester::from("select f((1,\n\nselect 2), 3,\n\nselect 4;")
+            .expect_statements(vec!["select f((1,\n\nselect 2), 3,", "select 4;"]);
+    }
+
+    /// The keywords a statement can start with are those that Postgres' grammar reads first.
+    #[test]
+    fn first_keywords_are_those_the_grammar_reads_first() {
+        let first: Vec<SyntaxKind> = pgls_tokenizer::Keyword::ALL
+            .iter()
+            .filter(|keyword| {
+                pgls_query::LrParser::tokens(keyword.name).is_some_and(|tokens| {
+                    matches!(tokens[..], [(token, _)] if pgls_query::LrParser::new().can_shift(token))
+                })
+            })
+            .map(|keyword| Lexer::new(keyword.name).lex().kind(0))
+            .collect();
+        assert_eq!(first, Splitter::FIRST_KEYWORDS);
+    }
+
     /// `where exists` and `where f` parse, the name being a column, and so does `(select 1);`,
     /// but Postgres reads a `(` after a blank line as the subquery of `EXISTS` or the arguments
     /// of a call. A line comment before the blank line changes nothing.
@@ -2791,6 +2944,42 @@ VALUES
         ]);
     }
 
+    /// The query after CTEs can be in parentheses, so a statement keyword after its `)` starts a
+    /// statement, also where the CTEs are in a statement that takes a query, e.g. a view, which
+    /// took the statement after it. Found by the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn statement_after_a_cte_query_in_parentheses() {
+        let cte = "with recursive t(n) as (select 1 union all select n + 1 from t)";
+        for first in [
+            "create view v as with c as (select 1) (select 1)".to_string(),
+            format!("create view v as {cte} search depth first by n set s (select * from t)"),
+            format!("create view v as {cte} cycle n set c using p (select * from t)"),
+            format!(
+                "create view v as {cte} search depth first by n set s cycle n set c using p \
+                 (select * from t)"
+            ),
+            format!("prepare p as {cte} (select * from t)"),
+            format!("insert into x {cte} (select * from t)"),
+            format!("{cte} search depth first by n set s (select * from t)"),
+            format!("{cte} cycle n set c using p (select * from t)"),
+            format!("explain {cte} (select * from t)"),
+        ] {
+            Tester::from(format!("{first}\nselect 1;").as_str())
+                .expect_statements(vec![first.as_str(), "select 1;"])
+                .assert_no_errors();
+        }
+        // The query of a CTE is in parentheses after `AS [[NOT] MATERIALIZED]`.
+        for sql in [
+            "create view v as with c as (select 1) select * from c;",
+            "prepare p as with c as materialized (select 1) select * from c;",
+            "create view v as with c as not materialized ((select 1))\nselect * from c;",
+        ] {
+            Tester::from(sql)
+                .expect_statements(vec![sql])
+                .assert_no_errors();
+        }
+    }
+
     #[test]
     fn intersect_and_distinct_before_select() {
         assert_splits_like_psql(&[
@@ -3221,6 +3410,32 @@ VALUES
         assert_eq!(split_edited(old, &previous, new), split(new));
     }
 
+    /// Whether a `(` is closed depends on all the text after it, so a `)` that closes the
+    /// unclosed `(` of the INSERT from a statement after the region splits the whole file. Other
+    /// changes around it split only the region, a `)` in the INSERT itself included.
+    #[test]
+    fn split_edited_around_an_unclosed_parenthesis() {
+        let old = "select 1;\n\nselect 2;\n\nselect 3;\n\ninsert into t (id, name) values (1,\n\n\
+                   select 4;\n\nselect 5;\n\nselect 6;\n\nselect 7 from t;\n\nselect 8;\n";
+        let previous = split(old);
+        for (new, incremental) in [
+            (old.replace("from t", "from tx"), true),
+            (old.replace("from t", "from t()"), true),
+            (old.replace("values (1,", "values (1, 2"), true),
+            (old.replace("select 1;", "select (1;"), true),
+            (old.replace("select 2;", "select 2 values (;"), true),
+            (old.replace("values (1,", "values (1)"), true),
+            (old.replace("from t", "from t)"), false),
+        ] {
+            assert_eq!(split_edited(old, &previous, &new), split(&new), "{new}");
+            assert_eq!(
+                split_region(old, &previous, &new).is_some(),
+                incremental,
+                "{new:?}"
+            );
+        }
+    }
+
     #[test]
     fn split_edited_is_split() {
         let seed =
@@ -3249,10 +3464,13 @@ VALUES
                 previous = edited;
             }
         }
-        // Most edits are split incrementally; the others fall back to a full split.
+        // Most edits are split incrementally; the others fall back to a full split. 30% rather
+        // than a third: the random `(` and `)` pile up unmatched parentheses over the edits of a
+        // document, which a real file doesn't, and a change that closes a `(` before the region
+        // or opens one that a `)` after it closes is split in full.
         println!("{incremental_edits} of {edits} edits split incrementally");
         assert!(
-            incremental_edits > edits / 3,
+            incremental_edits * 10 > edits * 3,
             "{incremental_edits} of {edits}"
         );
     }
