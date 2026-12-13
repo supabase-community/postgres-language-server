@@ -3,7 +3,7 @@
 use std::io;
 use std::io::{IsTerminal, Read, Write};
 use std::panic::RefUnwindSafe;
-use termcolor::{ColorChoice, StandardStream, StandardStreamLock};
+use termcolor::{BufferedStandardStream, ColorChoice};
 use write::Termcolor;
 
 pub mod fmt;
@@ -72,11 +72,15 @@ impl<T: Console + ?Sized> ConsoleExt for T {
 }
 
 /// Implementation of [Console] printing messages to the standard output and standard error
+///
+/// Both streams are buffered and flushed after every message, so a message costs a few `write`
+/// calls instead of one per character, and nothing is left in a buffer when the process exits,
+/// panics or reads stdin.
 pub struct EnvConsole {
     /// Channel to print messages
-    out: StandardStream,
+    out: BufferedStandardStream,
     /// Channel to print errors
-    err: StandardStream,
+    err: BufferedStandardStream,
     /// Channel to read arbitrary input
     r#in: io::Stdin,
     /// Whether the reader of `out` has gone away
@@ -124,8 +128,8 @@ impl EnvConsole {
         let (out_mode, err_mode) = Self::compute_color(colors);
 
         Self {
-            out: StandardStream::stdout(out_mode),
-            err: StandardStream::stderr(err_mode),
+            out: BufferedStandardStream::stdout(out_mode),
+            err: BufferedStandardStream::stderr(err_mode),
             r#in: io::stdin(),
             out_closed: false,
             err_closed: false,
@@ -134,11 +138,11 @@ impl EnvConsole {
 
     pub fn set_color(&mut self, colors: ColorMode) {
         let (out_mode, err_mode) = Self::compute_color(colors);
-        self.out = StandardStream::stdout(out_mode);
-        self.err = StandardStream::stderr(err_mode);
+        self.out = BufferedStandardStream::stdout(out_mode);
+        self.err = BufferedStandardStream::stderr(err_mode);
     }
 
-    /// Runs `func` with a lock on the stream for `level`.
+    /// Runs `func` on the stream for `level`, then flushes it, even if `func` failed halfway.
     ///
     /// A broken pipe means nobody reads the stream anymore, e.g. when the output is piped into
     /// `head`, so the stream is marked as closed and later output to it is dropped instead of
@@ -146,18 +150,19 @@ impl EnvConsole {
     fn write_with(
         &mut self,
         level: LogLevel,
-        func: impl FnOnce(&mut StandardStreamLock) -> io::Result<()>,
+        func: impl FnOnce(&mut BufferedStandardStream) -> io::Result<()>,
     ) {
         let (stream, closed) = match level {
-            LogLevel::Error => (&self.err, &mut self.err_closed),
-            LogLevel::Log => (&self.out, &mut self.out_closed),
+            LogLevel::Error => (&mut self.err, &mut self.err_closed),
+            LogLevel::Log => (&mut self.out, &mut self.out_closed),
         };
 
         if *closed {
             return;
         }
 
-        match func(&mut stream.lock()) {
+        let written = func(stream);
+        match written.and(stream.flush()) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => *closed = true,
             Err(error) => panic!("failed to write to the console: {error}"),
