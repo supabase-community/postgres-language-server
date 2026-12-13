@@ -1,7 +1,7 @@
 /**
  * A model test of the Workspace API over the real module: files inserted, changed and removed,
  * the schema set and cleared, the configuration changed, and the reads (lint, format, completions,
- * hover) at any offset.
+ * hover, definition, references) at any offset.
  *
  * Every Workspace method is synchronous, so calls can't overlap: the test runs one at a time.
  * Run it with `bun run test:tear`, after the WASM build.
@@ -44,6 +44,7 @@ const texts = [
   "select id, email from users where name = 'ü';",
   "SELECT * FROM posts p JOIN users u ON u.id = p.user_id",
   "create function f() returns int language plpgsql as $$ begin return 1; end $$;",
+  "create function g(n int) returns int language plpgsql as $$ declare x int := n; begin return x; end $$;",
 ];
 
 const configurations: Configuration[] = [
@@ -121,7 +122,7 @@ const schema = {
   typing_metadata: true,
 };
 
-type Read = "lint" | "format" | "complete" | "hover";
+type Read = "lint" | "format" | "complete" | "hover" | "definition" | "references";
 // Where a read at an offset points: the start, the middle, the end, past the end, and inside a
 // multi-byte character when the text has one.
 type At = "start" | "middle" | "end" | "past" | "insideChar";
@@ -204,6 +205,10 @@ function read(workspace: Workspace, kind: Read, path: string, offset: number): u
       return workspace.complete(path, offset);
     case "hover":
       return workspace.hover(path, offset);
+    case "definition":
+      return workspace.definition(path, offset);
+    case "references":
+      return workspace.references(path, offset, true);
   }
 }
 
@@ -259,6 +264,8 @@ function track(module: PGLSModule) {
     "_pgls_format",
     "_pgls_complete",
     "_pgls_hover",
+    "_pgls_definition",
+    "_pgls_references",
   ] as const) {
     const call = (module[name] as (...args: number[]) => number).bind(module);
     (module as unknown as Record<string, unknown>)[name] = (...args: number[]) => {
@@ -333,9 +340,11 @@ const workspaceHost = host<App, Act, Reply, Snap>({
   }),
 });
 
-/** The byte ranges a read returns: diagnostics of lint and format. */
+/** The byte ranges a read returns: diagnostics of lint and format, definitions and references. */
 function rangesOf(kind: Read, value: unknown): { start: number; end: number }[] {
-  if (kind === "lint") return value as { start: number; end: number }[];
+  if (kind === "lint" || kind === "definition" || kind === "references") {
+    return value as { start: number; end: number }[];
+  }
   if (kind === "format")
     return (value as { diagnostics: { start: number; end: number }[] }).diagnostics;
   return [];
@@ -362,7 +371,7 @@ export default test<Act, undefined, { workspace: typeof workspaceHost }>({
       for (const kind of ["lint", "format"] as const) {
         out.push(choice<Act>({ op: "read", read: kind, path, at: "start" }, 2));
       }
-      for (const kind of ["complete", "hover"] as const) {
+      for (const kind of ["complete", "hover", "definition", "references"] as const) {
         for (const at of ["start", "middle", "end", "past", "insideChar"] as const) {
           out.push(choice<Act>({ op: "read", read: kind, path, at }));
         }
