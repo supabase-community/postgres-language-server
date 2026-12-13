@@ -74,7 +74,7 @@ impl LinterRule for RequireSelectInto {
                 // utility statements).
                 //
                 // [`UtilityReturnsTuples`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/tcop/utility.c#L2044
-                let hint = match queries.get(index)?.as_ref()? {
+                let hint = match queries.get(index)?.as_deref()? {
                     // PL/pgSQL takes the `INTO` of a `SELECT`, so the statement has none.
                     NodeEnum::SelectStmt(select) if select.into_clause_of_query().is_none() => {
                         "Use PERFORM to run it for its side effects, or SELECT ... INTO to keep its first row."

@@ -65,7 +65,7 @@ impl LinterRule for NoLabeledExpression {
         };
         let mut diagnostics = Vec::new();
         for select in plpgsql.selects() {
-            let Some(target) = select.select.single_expression() else {
+            let Some(target) = select.select().single_expression() else {
                 continue;
             };
             if target.name.is_empty() {

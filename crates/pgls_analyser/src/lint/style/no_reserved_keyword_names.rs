@@ -110,7 +110,8 @@ impl LinterRule for NoReservedKeywordNames {
                 }
                 let span = plpgsql
                     .locations()
-                    .and_then(|locations| locations.variables.get(declared.dno))
+                    .variables
+                    .get(declared.dno)
                     .and_then(|variable| variable.name);
                 if span.is_some() {
                     report(span, "variable", &declared.name);
@@ -137,10 +138,11 @@ impl LinterRule for NoReservedKeywordNames {
             )
             .filter(|(_, label)| is_reserved(label));
         for (lineno, label) in labels {
-            let span = plpgsql
-                .body()
-                .and_then(|body| body.label_before(body.line_range(lineno)?.end(), label))
-                .or_else(|| plpgsql.body_range());
+            let body = plpgsql.body();
+            let span = body
+                .line_range(lineno)
+                .and_then(|line| body.label_before(line.end(), label))
+                .or(Some(plpgsql.body_range()));
             report(span, "label", label);
         }
         diagnostics

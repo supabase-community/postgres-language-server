@@ -65,12 +65,12 @@ impl LinterRule for NoQueryInExpression {
         };
         let mut diagnostics = Vec::new();
         for select in plpgsql.selects() {
-            let Some(clause) = select.select.query_clause() else {
+            let Some(clause) = select.select().query_clause() else {
                 continue;
             };
             // Postgres rejects an expression without a column or with several, which
             // `noMultiColumnExpression` reports.
-            if select.select.target_list.is_empty() || select.select.columns_min() > 1 {
+            if select.select().target_list.is_empty() || select.select().columns_min() > 1 {
                 continue;
             }
             diagnostics.push(
