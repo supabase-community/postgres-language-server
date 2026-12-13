@@ -174,11 +174,55 @@ begin
   move relative 2 in c;
   close c;
   for item in c(a) loop
-    u := a;
+    u := a + item.p;
   end loop;
   open rc for select 1;
   close rc;
   return t;
+end $$"#,
+    };
+    insta::assert_snapshot!(function.highlighted());
+}
+
+#[test]
+fn record_fields() {
+    let function = Function {
+        sql: r#"create function fields(p int) returns int language plpgsql as $$
+<<blk>>
+declare
+  r record;
+  c cursor for select 1 as f;
+begin
+  select 1 as f into r;
+  r.f := r.f + p;
+  blk.r.f := blk.r."f";
+  for item in c loop
+    r."f" := item.f;
+  end loop;
+  return r.f;
+end $$"#,
+    };
+    insta::assert_snapshot!(function.highlighted());
+}
+
+#[test]
+fn function_labels_cursor_arguments_and_type_copies() {
+    let function = Function {
+        sql: r#"create function named(n int) returns int language plpgsql as $$
+<<blk>>
+declare
+  total int := 0;
+  c cursor (p int, q int) for select c.p + q;
+  copy blk.total%type;
+  r record;
+  a alias for r.f;
+begin
+  named.n := named.n + 1;
+  open c(q := 1, p => 2);
+  for item in c(p := 1, q := 2) loop
+    total := total + item.p;
+  end loop;
+  return a.f + copy;
 end $$"#,
     };
     insta::assert_snapshot!(function.highlighted());

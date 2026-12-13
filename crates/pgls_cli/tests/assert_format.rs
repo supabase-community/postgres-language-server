@@ -14,6 +14,7 @@ const CONFIG_PATH: &str = "tests/fixtures/postgres-language-server.jsonc";
 const FORMATTED_PATH: &str = "tests/fixtures/format/formatted.sql";
 const UNFORMATTED_PATH: &str = "tests/fixtures/format/unformatted.sql";
 const BLANK_LINES_PATH: &str = "tests/fixtures/format/blank_lines.sql";
+const PLPGSQL_LEFT_AS_WRITTEN_PATH: &str = "tests/fixtures/format/plpgsql_left_as_written.sql";
 
 #[test]
 fn format_values_rows_from_cli_options() {
@@ -233,6 +234,17 @@ fn format_without_write_succeeds_on_formatted_files_snapshot() {
 )]
 fn format_without_write_reports_extra_blank_lines_snapshot() {
     assert_snapshot!(run_format(&[BLANK_LINES_PATH]));
+}
+
+/// A PL/pgSQL body that the formatter leaves as written is reported with an information, which
+/// doesn't fail the check.
+#[test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "snapshot expectations only validated on unix-like platforms"
+)]
+fn format_without_write_says_why_a_plpgsql_body_is_left_as_written_snapshot() {
+    assert_snapshot!(run_format(&[PLPGSQL_LEFT_AS_WRITTEN_PATH]));
 }
 
 /// With `--skip-errors`, a file with a syntax error is left as it is, and doesn't fail the run.

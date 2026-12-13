@@ -119,9 +119,25 @@ impl Expression {
                 let scope = self.function.plpgsql.as_ref()?;
                 Some(scope.names.variables.get(*index)?.name.clone())
             }
+            Reference::Field { record, name, .. } => {
+                Some(format!("{}.{name}", datum_name(&self.function, *record)?))
+            }
             _ => None,
         }
     }
+}
+
+/// The name of the parameter or variable of `function` at the datum `dno`.
+fn datum_name(function: &FunctionContext, dno: usize) -> Option<String> {
+    if let Some(param) = function.params.get(dno) {
+        return param.name.clone();
+    }
+    let names = &function.plpgsql.as_ref()?.names;
+    let variable = names
+        .variables
+        .iter()
+        .find(|variable| variable.dno == dno)?;
+    Some(variable.name.clone())
 }
 
 /// A PL/pgSQL function in the test database after `setup`.
@@ -688,7 +704,10 @@ fn label_paths_name_variables_and_fields() {
         |names: &[&str]| -> Vec<String> { names.iter().map(|name| (*name).to_owned()).collect() };
     assert_eq!(
         body.references()[0].1,
-        names(&["n", "it", "it", "$p", "$p", "$p", "it"])
+        names(&[
+            "n", "it", "it.id", "it", "it.label", "$p", "p.id", "$p", "p.id", "$p", "p.id", "it",
+            "it.id"
+        ])
     );
 }
 
@@ -1128,8 +1147,36 @@ fn fields_of_row_variables_reference_them() {
         body.references(),
         [(
             "SELECT it.id, r.anything".to_owned(),
-            vec!["it".to_owned(), "r".to_owned()]
+            vec![
+                "it".to_owned(),
+                "it.id".to_owned(),
+                "r".to_owned(),
+                "r.anything".to_owned()
+            ]
         )]
+    );
+}
+
+/// The field of `record.field` references the field, whether the record is a variable, also
+/// qualified with its label, or a composite parameter. A field that a composite parameter of
+/// known type doesn't have may be a function, and a scalar variable has no fields.
+#[test]
+fn fields_of_records_reference_them() {
+    let body = Body::after(
+        "create table items (id int8, label text); create type pair as (a int, b int);",
+        "create function f(p pair, n int) returns void language plpgsql as $$
+        <<blk>>
+        declare
+          it items;
+          r record;
+        begin
+          perform blk.it.label, p.a, f.p.b, r.\"Mixed\", n.x;
+        end $$",
+    )
+    .with_type_kinds();
+    assert_eq!(
+        body.references()[0].1,
+        ["it", "it.label", "$p", "p.a", "$p", "p.b", "r", "r.Mixed"]
     );
 }
 
@@ -1839,8 +1886,41 @@ end $$";
             ("t", "total".to_owned()),
             ("r", "r".to_owned()),
             ("r", "r".to_owned()),
+            ("f", "field f of r".to_owned()),
             ("total", "total".to_owned()),
             ("total", "total".to_owned()),
+        ]
+    );
+}
+
+/// The field of a target, like `f` of `r.f := ...` and `blk.r."F" := ...`, references the field
+/// of the record, also in an `INTO` list, and of a composite parameter.
+#[test]
+fn fields_of_targets_reference_them() {
+    let sql = r#"create function f(p pair) returns void language plpgsql as $$
+<<blk>>
+declare
+  r record;
+begin
+  r.f := 1;
+  blk.r."F" := 2;
+  p.a := 3;
+  select 1, 2 into r.f, p.b;
+end $$"#;
+    assert_eq!(
+        targets(sql),
+        [
+            ("r", "r".to_owned()),
+            ("f", "field f of r".to_owned()),
+            ("blk.r", "r".to_owned()),
+            ("blk", "label blk".to_owned()),
+            ("\"F\"", "field F of r".to_owned()),
+            ("p", "$p".to_owned()),
+            ("a", "field a of p".to_owned()),
+            ("r", "r".to_owned()),
+            ("f", "field f of r".to_owned()),
+            ("p", "$p".to_owned()),
+            ("b", "field b of p".to_owned()),
         ]
     );
 }
@@ -1876,8 +1956,8 @@ end $$";
 }
 
 /// An alias and its target reference what the target names where the alias is declared, if
-/// that is certain and the whole target: not the record of a field. A qualified target references
-/// its label too, but not the function's name.
+/// that is certain: for `r.f` the record, which PL/pgSQL takes for it, and the field its field. A
+/// qualified target references its label too, also the function's name.
 #[test]
 fn alias_declarations_reference_their_targets() {
     let sql = "create function f(n int, m int) returns int language plpgsql as $$
@@ -1905,15 +1985,60 @@ end $$";
             ("$1", "$n".to_owned()),
             ("b", "$m".to_owned()),
             ("f.m", "$m".to_owned()),
+            ("f", "label f".to_owned()),
             ("t", "total".to_owned()),
             ("blk.total", "total".to_owned()),
             ("blk", "label blk".to_owned()),
             ("u", "total".to_owned()),
             ("t", "total".to_owned()),
+            ("g", "r".to_owned()),
+            ("r", "r".to_owned()),
+            ("f", "field f of r".to_owned()),
             ("o", "total".to_owned()),
             ("blk.total", "total".to_owned()),
             ("blk", "label blk".to_owned()),
             ("total", "total".to_owned()),
+        ]
+    );
+}
+
+/// The function's name qualifies a target as the label of its block, the named arguments of
+/// `OPEN` and of a loop over a cursor reference the cursor's parameters, `x%TYPE` references `x`
+/// and the label of `label.x%TYPE`, and the alias of `r.f` and its target reference the record,
+/// which PL/pgSQL takes for it, and the field its field.
+#[test]
+fn function_labels_cursor_arguments_type_copies_and_aliases_of_fields_are_targets() {
+    let sql = "create function named(n int) returns int language plpgsql as $$
+<<blk>>
+declare
+  total int := 0;
+  c cursor (p int, q int) for select p + q;
+  copy blk.total%type;
+  other total%type;
+  r record;
+  a alias for r.f;
+begin
+  named.n := 1;
+  open c(q := 1, p => 2);
+  for item in c(1, /* q */ q := 2) loop end loop;
+  return 1;
+end $$";
+    assert_eq!(
+        targets(sql),
+        [
+            ("blk.total", "total".to_owned()),
+            ("blk", "label blk".to_owned()),
+            ("total", "total".to_owned()),
+            ("a", "r".to_owned()),
+            ("r", "r".to_owned()),
+            ("f", "field f of r".to_owned()),
+            ("named.n", "$n".to_owned()),
+            ("named", "label named".to_owned()),
+            ("c", "c".to_owned()),
+            ("q", "q".to_owned()),
+            ("p", "p".to_owned()),
+            ("c", "c".to_owned()),
+            ("q", "q".to_owned()),
         ]
     );
 }
@@ -1941,6 +2066,12 @@ fn targets(sql: &str) -> Vec<(&str, String)> {
                 }
                 Reference::Variable { index, .. } => names.variables[*index].name.clone(),
                 Reference::Label { index, .. } => format!("label {}", names.labels[*index].name),
+                Reference::Field { record, name, .. } => {
+                    format!(
+                        "field {name} of {}",
+                        datum_name(&function, *record).unwrap()
+                    )
+                }
                 other => format!("{other:?}"),
             };
             let span = target.span().expect("a span");
@@ -1951,8 +2082,8 @@ fn targets(sql: &str) -> Vec<(&str, String)> {
 
 /// Each labelled block and loop has a label of its own, even with the name of another one.
 /// `<<label>>` declares it, and `EXIT`, `CONTINUE`, `END` and the qualifier of a target name it,
-/// like the qualifier of a variable in an expression. The function's own label, its name, is no
-/// label here.
+/// like the qualifier of a variable in an expression. The function's own label, its name, is
+/// declared in its signature.
 #[test]
 fn labels_are_named_by_their_statements_and_expressions() {
     let sql = "create function f(n int) returns int language plpgsql as $$
@@ -1993,12 +2124,17 @@ end top $$";
         .iter()
         .map(|label| {
             let declaration = label.declaration.expect("a declaration");
-            (label.name.as_str(), label.of_loop, line(declaration))
+            (label.name.as_str(), label.kind, line(declaration))
         })
         .collect();
     assert_eq!(
         labels,
-        [("top", false, 1), ("scan", true, 5), ("scan", true, 15)]
+        [
+            ("f", PlpgsqlLabelKind::Function, 0),
+            ("top", PlpgsqlLabelKind::Block, 1),
+            ("scan", PlpgsqlLabelKind::Loop, 5),
+            ("scan", PlpgsqlLabelKind::Loop, 15)
+        ]
     );
 
     // The declarations and the names that statements name, by line.
@@ -2017,25 +2153,25 @@ end top $$";
     assert_eq!(
         named(&mut names.declarations()),
         [
-            (1, "label 0".to_owned()),
-            (5, "label 1".to_owned()),
-            (15, "label 2".to_owned())
+            (1, "label 1".to_owned()),
+            (5, "label 2".to_owned()),
+            (15, "label 3".to_owned())
         ]
     );
     assert_eq!(
         named(&mut names.targets().iter().cloned()),
         [
-            (7, "label 1".to_owned()),
-            (8, "label 0".to_owned()),
-            (12, "label 1".to_owned()),
-            (14, "label 1".to_owned()),
-            (17, "label 2".to_owned()),
-            (20, "label 0".to_owned())
+            (7, "label 2".to_owned()),
+            (8, "label 1".to_owned()),
+            (12, "label 2".to_owned()),
+            (14, "label 2".to_owned()),
+            (17, "label 3".to_owned()),
+            (20, "label 1".to_owned())
         ]
     );
 
     // In expressions, past the variable of the inner block that shadows `top.total`. `f.n` is
-    // qualified with the function's name, which is no label.
+    // qualified with the function's name, the label of its own block.
     let catalog = Catalog::without_database();
     let expressions: Vec<_> = contexts
         .iter()
@@ -2064,5 +2200,5 @@ end top $$";
             (!labels.is_empty()).then_some(labels)
         })
         .collect();
-    assert_eq!(expressions, [vec![("top", 0)], vec![("top", 0)]]);
+    assert_eq!(expressions, [vec![("top", 1), ("f", 0)], vec![("top", 1)]]);
 }

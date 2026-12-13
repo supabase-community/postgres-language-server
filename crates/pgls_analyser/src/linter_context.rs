@@ -402,7 +402,17 @@ pub struct PlpgsqlSelect<'a> {
     /// For an argument of a cursor, its index in the arguments of `expr`, see
     /// [`PlpgsqlLocations::arguments`].
     argument: Option<usize>,
-    pub select: SelectStmt,
+    /// A [`NodeEnum::SelectStmt`], see [`Self::select`].
+    statement: Arc<NodeEnum>,
+}
+
+impl PlpgsqlSelect<'_> {
+    pub fn select(&self) -> &SelectStmt {
+        let NodeEnum::SelectStmt(select) = self.statement.as_ref() else {
+            unreachable!("`PlpgsqlFunctionContext::selects` keeps the `SELECT`s");
+        };
+        select
+    }
 }
 
 /// A PL/pgSQL function or `DO` block that the rules over whole functions run on, see
@@ -415,9 +425,9 @@ pub struct PlpgsqlFunctionContext<'a> {
     body: &'a PlpgsqlBody,
     function: &'a PLpgSqlFunction,
     body_statements: &'a [AnalysableStatement],
-    locations: OnceCell<Option<PlpgsqlLocations<'a>>>,
+    locations: OnceCell<PlpgsqlLocations<'a>>,
     flow: OnceCell<PlpgsqlFlow>,
-    queries: OnceCell<Vec<Option<pgls_query::NodeEnum>>>,
+    queries: OnceCell<Vec<Option<Arc<NodeEnum>>>>,
     dynamic_queries: OnceCell<Vec<Vec<PlpgsqlDynamicQuery>>>,
     scopes: OnceCell<Option<PlpgsqlScopes<'a>>>,
     selects: OnceCell<Vec<PlpgsqlSelect<'a>>>,
@@ -438,7 +448,7 @@ pub struct PlpgsqlFunctionContext<'a> {
 pub struct PlpgsqlDynamicQuery {
     /// Where the statement is in the string constant.
     pub range: TextRange,
-    pub root: NodeEnum,
+    pub root: Arc<NodeEnum>,
     /// The index of the statement of the function that runs it in
     /// [`PLpgSqlFunction::statements`].
     statement: usize,
@@ -506,7 +516,7 @@ pub enum PlpgsqlReturnValue<'a> {
 /// [`PlpgsqlFunctionContext::resolved`].
 pub struct ResolvedExpression {
     /// The statement that Postgres parses the expression as, see [`PLpgSqlExpr::statement`].
-    pub statement: NodeEnum,
+    pub statement: Arc<NodeEnum>,
     /// What its query returns, see [`Resolution::output`].
     pub output: Option<QueryOutput>,
 }
@@ -540,7 +550,7 @@ impl ResolvedExpression {
 
     /// The constant that the value is, without its cast.
     fn constant(&self) -> Option<&AConst> {
-        let NodeEnum::SelectStmt(select) = &self.statement else {
+        let NodeEnum::SelectStmt(select) = self.statement.as_ref() else {
             return None;
         };
         let [target] = select.target_list.as_slice() else {
@@ -596,20 +606,19 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     }
 
     /// The statements and expressions of the body as the analyser lints them, already parsed,
-    /// see [`AnalysableStatement::body_statements`]. Empty where the caller passed none, like
-    /// for a `DO` block.
+    /// see [`AnalysableStatement::body_statements`]. Empty where the caller passed none.
     pub fn body_statements(&self) -> &'a [AnalysableStatement] {
         self.body_statements
     }
 
-    /// The body in the text of the statement, which the function is compiled from. Always set.
-    pub fn body(&self) -> Option<&'a PlpgsqlBody> {
-        Some(self.body)
+    /// The body in the text of the statement, which the function is compiled from.
+    pub fn body(&self) -> &'a PlpgsqlBody {
+        self.body
     }
 
     /// Where the body is in the statement: where a rule reports what has no location of its own.
-    pub fn body_range(&self) -> Option<TextRange> {
-        self.body().map(PlpgsqlBody::range)
+    pub fn body_range(&self) -> TextRange {
+        self.body.range()
     }
 
     /// Where the statements, expressions and variables of the function are in the statement,
@@ -617,18 +626,46 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     /// [`PLpgSqlFunction::statements`].
     ///
     /// Cost: O(body), once.
-    pub fn locations(&self) -> Option<&PlpgsqlLocations<'a>> {
+    pub fn locations(&self) -> &PlpgsqlLocations<'a> {
         self.locations
-            .get_or_init(|| Some(self.body()?.locate(self.function)))
-            .as_ref()
+            .get_or_init(|| self.body.locate(self.function))
+    }
+
+    /// The tree of `embedded`, a statement or expression of the body that [`Self::locations`]
+    /// found: that of the statement of [`Self::body_statements`] with its range and text, which
+    /// the walk parsed, or else `embedded` parsed. `None` if it doesn't parse.
+    ///
+    /// Cost: O(log body statements) and a comparison of the text, or a parse where the walk has
+    /// no such statement, like where the caller passed no body statements.
+    fn parsed(&self, embedded: &EmbeddedStatement) -> Option<Arc<NodeEnum>> {
+        let range = embedded.range + self.stmt.range.start();
+        let first = self
+            .body_statements
+            .partition_point(|stmt| stmt.range.start() < range.start());
+        let walked = self
+            .body_statements
+            .get(first..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|stmt| stmt.range.start() == range.start())
+            .find(|stmt| stmt.range == range && stmt.sql.as_deref() == Some(embedded.sql.as_str()));
+        match walked {
+            Some(stmt) => Some(Arc::clone(&stmt.root)),
+            None => pgls_query::parse(&embedded.sql)
+                .ok()?
+                .into_root()
+                .map(Arc::new),
+        }
     }
 
     /// Where the statement at `index` of [`PLpgSqlFunction::statements`] is, or else the body:
     /// where a rule reports a finding on the statement.
     pub fn statement_range(&self, index: usize) -> Option<TextRange> {
         self.locations()
-            .and_then(|locations| locations.statements.get(index)?.range)
-            .or_else(|| self.body_range())
+            .statements
+            .get(index)
+            .and_then(|location| location.range)
+            .or(Some(self.body_range()))
     }
 
     /// Where control can go in the function, see [`PlpgsqlFlow`]. Its statements are in the order
@@ -644,14 +681,24 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     /// statements that run none and where it doesn't parse. Dynamic SQL is in
     /// [`Self::dynamic_queries`]. In the order of [`PLpgSqlFunction::statements`].
     ///
-    /// Cost: a parse of each such statement, once.
-    pub fn queries(&self) -> &[Option<pgls_query::NodeEnum>] {
+    /// Cost: [`Self::parsed`] for each such statement, once.
+    pub fn queries(&self) -> &[Option<Arc<NodeEnum>>] {
         self.queries.get_or_init(|| {
+            let locations = self.locations();
             self.function
                 .statements()
                 .map(|stmt| {
                     let query = self.function.query_of(stmt)?;
-                    pgls_query::parse(&query.query).ok()?.into_root()
+                    match locations
+                        .expression(query)
+                        .filter(|embedded| embedded.sql == query.query)
+                    {
+                        Some(embedded) => self.parsed(embedded),
+                        None => pgls_query::parse(&query.query)
+                            .ok()?
+                            .into_root()
+                            .map(Arc::new),
+                    }
                 })
                 .collect()
         })
@@ -664,7 +711,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     ///
     /// [`StatementLocation::dynamic_value`]: pgls_query_ext::plpgsql_body::StatementLocation::dynamic_value
     pub fn dynamic_value(&self, index: usize) -> Option<&'a PLpgSqlExpr> {
-        self.locations()?.statements.get(index)?.dynamic_value
+        self.locations().statements.get(index)?.dynamic_value
     }
 
     /// The statements of the dynamic SQL that each statement of the function runs, parsed, if
@@ -673,15 +720,12 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     /// a constant, and where a statement of it doesn't parse, as Postgres parses the whole string
     /// before it runs any. In the order of [`PLpgSqlFunction::statements`].
     ///
-    /// Cost: a parse of each statement of constant dynamic SQL, once.
+    /// Cost: [`Self::parsed`] for each statement of constant dynamic SQL, once.
     ///
     /// [`StatementLocation::dynamic_sql`]: pgls_query_ext::plpgsql_body::StatementLocation::dynamic_sql
     pub fn dynamic_queries(&self) -> &[Vec<PlpgsqlDynamicQuery>] {
         self.dynamic_queries.get_or_init(|| {
-            let Some(locations) = self.locations() else {
-                return Vec::new();
-            };
-            locations
+            self.locations()
                 .statements
                 .iter()
                 .enumerate()
@@ -692,7 +736,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                         .map(|embedded| {
                             Some(PlpgsqlDynamicQuery {
                                 range: embedded.range,
-                                root: pgls_query::parse(&embedded.sql).ok()?.into_root()?,
+                                root: self.parsed(embedded)?,
                                 statement,
                                 output: OnceCell::new(),
                             })
@@ -730,7 +774,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             .map_or(&[][..], Vec::as_slice);
         let end = queries
             .iter()
-            .position(|query| match &query.root {
+            .position(|query| match query.root.as_ref() {
                 NodeEnum::SelectStmt(select) => select.into_clause_of_query().is_some(),
                 root => root.utility_returns_tuples().is_some(),
             })
@@ -756,7 +800,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             .get_or_init(|| {
                 let expressions = self.expressions();
                 let (_, scope) = expressions.first()?;
-                let stmt = self.locations()?.statements.get(query.statement)?.stmt;
+                let stmt = self.locations().statements.get(query.statement)?.stmt;
                 let function = scope.dynamic_sql(stmt, |value| {
                     let (_, context) = expressions.get(self.expression_index(value)?)?;
                     Some(context.clone())
@@ -784,38 +828,44 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     /// expression, like PL/pgSQL checks them, where they were found, see
     /// [`PlpgsqlLocations::arguments`]. Not the SQL statements, and not what doesn't parse.
     ///
-    /// Cost: a parse of each expression and argument, once.
+    /// Cost: [`Self::parsed`] for each expression and argument, once.
     pub fn selects(&self) -> &[PlpgsqlSelect<'a>] {
         self.selects.get_or_init(|| {
+            let locations = self.locations();
             let arguments: Vec<&PLpgSqlExpr> = self
                 .function
                 .statements()
                 .filter_map(PLpgSqlStmt::cursor_arguments)
                 .collect();
+            let is_select =
+                |statement: &Arc<NodeEnum>| matches!(**statement, NodeEnum::SelectStmt(_));
             let mut selects = Vec::new();
             for expr in self.function.expressions() {
                 if expr.is_statement() {
                     continue;
                 }
                 if !arguments.iter().any(|args| std::ptr::eq(*args, expr)) {
-                    selects.extend(expr.select().map(|select| PlpgsqlSelect {
+                    let statement = match locations.expression(expr) {
+                        Some(embedded) => self.parsed(embedded),
+                        None => expr
+                            .select()
+                            .map(|select| Arc::new(NodeEnum::SelectStmt(Box::new(select)))),
+                    };
+                    selects.extend(statement.filter(is_select).map(|statement| PlpgsqlSelect {
                         expr,
                         argument: None,
-                        select,
+                        statement,
                     }));
                     continue;
                 }
-                let located = self
-                    .locations()
-                    .map_or(&[][..], |locations| locations.arguments(expr));
-                for (index, argument) in located.iter().enumerate() {
-                    selects.extend(
-                        SelectStmt::parse(&argument.sql).map(|select| PlpgsqlSelect {
+                for (index, argument) in locations.arguments(expr).iter().enumerate() {
+                    selects.extend(self.parsed(argument).filter(is_select).map(|statement| {
+                        PlpgsqlSelect {
                             expr,
                             argument: Some(index),
-                            select,
-                        }),
-                    );
+                            statement,
+                        }
+                    }));
                 }
             }
             selects
@@ -825,7 +875,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     /// Where `select`, one of [`Self::selects`], is in the statement. `None` where it wasn't
     /// found.
     pub fn select_statement(&self, select: &PlpgsqlSelect) -> Option<&EmbeddedStatement> {
-        let locations = self.locations()?;
+        let locations = self.locations();
         match select.argument {
             Some(index) => locations.arguments(select.expr).get(index),
             None => locations.expression(select.expr),
@@ -837,7 +887,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     pub fn select_range(&self, select: &PlpgsqlSelect) -> Option<TextRange> {
         self.select_statement(select)
             .map(|statement| statement.range)
-            .or_else(|| self.body_range())
+            .or(Some(self.body_range()))
     }
 
     /// The names in scope at each expression of the function, in the order of
@@ -862,11 +912,8 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     fn scopes(&self) -> Option<&PlpgsqlScopes<'a>> {
         self.scopes
             .get_or_init(|| {
-                let locations = self
-                    .locations()
-                    .map_or(&[][..], |locations| locations.variables.as_slice());
                 // The rules don't read the targets of statements.
-                PlpgsqlNames::of(&self.stmt.root, self.body, locations, &[])
+                PlpgsqlNames::of(&self.stmt.root, self.body, &self.locations().variables, &[])
             })
             .as_ref()
     }
@@ -885,8 +932,10 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     /// text of the statement.
     pub fn variable_range(&self, dno: usize) -> Option<TextRange> {
         self.locations()
-            .and_then(|locations| locations.variables.get(dno)?.name)
-            .or_else(|| self.body_range())
+            .variables
+            .get(dno)
+            .and_then(|location| location.name)
+            .or(Some(self.body_range()))
     }
 
     /// Where the name of the parameter `index` of the `CREATE FUNCTION` or `CREATE PROCEDURE` is
@@ -920,7 +969,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                 .find(|&token| Identifier::new(tokens.text(token)).name() == parameter.name)
                 .map(|token| tokens.range(token))
         };
-        name_range().or_else(|| self.body_range())
+        name_range().or(Some(self.body_range()))
     }
 
     /// `expr`, an expression of the function, parsed and resolved against the catalog before
@@ -928,7 +977,8 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     /// [`Self::datum_types`] gives them. `None` where it doesn't parse, and if the function's
     /// parameters can't be read.
     ///
-    /// Cost: a parse and a resolution of the expression, once, and [`Self::with_trigger_row`].
+    /// Cost: [`Self::parsed`] and a resolution of the expression, once, and
+    /// [`Self::with_trigger_row`].
     pub fn resolved(
         &self,
         expr: &PLpgSqlExpr,
@@ -941,7 +991,10 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             .get(index)?
             .get_or_init(|| {
                 let (expr, function) = expressions.get(index)?;
-                let statement = expr.statement()?;
+                let statement = match self.locations().expression(expr) {
+                    Some(embedded) => self.parsed(embedded)?,
+                    None => Arc::new(expr.statement()?),
+                };
                 let trigger_context = self.with_trigger_row(function, file_context);
                 let output = pgls_resolve::resolve(ResolveParams {
                     stmt: &statement,
@@ -1123,7 +1176,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             ) else {
                 continue;
             };
-            let variable = locations.and_then(|locations| locations.variables.get(dno));
+            let variable = locations.variables.get(dno);
             let range = variable.and_then(|variable| {
                 let expression = variable.expressions.first()?.statement.as_ref();
                 expression
@@ -1131,7 +1184,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                     .or(variable.name)
             });
             assignments.push(PlpgsqlAssignment {
-                range: range.or_else(|| self.body_range()),
+                range: range.or(Some(self.body_range())),
                 target: PlpgsqlTarget::Variable(dno),
                 target_type,
                 source,
@@ -1299,7 +1352,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             return None;
         };
         let declared = self
-            .locations()?
+            .locations()
             .variables
             .get(dno)?
             .declared_type
@@ -1393,8 +1446,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             let mut types = FunctionContext::plpgsql_datum_types(
                 &self.stmt.root,
                 self.function,
-                self.locations()
-                    .map_or(&[][..], |locations| locations.variables.as_slice()),
+                &self.locations().variables,
                 self.names(),
                 catalog,
                 search_path,

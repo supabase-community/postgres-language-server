@@ -369,9 +369,8 @@ impl<'a> AnalysedFileContext<'a> {
                 .of(function.is_some());
             // `NEW` and `OLD` are rows of the table of the function's triggers.
             let with_trigger_row = self
-                .body
-                .as_ref()
-                .and_then(|body| body.trigger_row.clone())
+                .body_trigger_row()
+                .cloned()
                 .zip(function)
                 .map(|(row, function)| function.with_trigger_row(row));
             let function = with_trigger_row
@@ -941,6 +940,12 @@ impl<'a> AnalysedFileContext<'a> {
                     .map(Arc::new),
             });
         }
+    }
+
+    /// The row of `NEW` and `OLD` of the trigger function whose PL/pgSQL body the current
+    /// statement is in, if its triggers are on one table, see [`Self::trigger_row`].
+    pub fn body_trigger_row(&self) -> Option<&Arc<TypeInfo>> {
+        self.body.as_ref()?.trigger_row.as_ref()
     }
 
     /// The transition tables of the triggers that run the function whose PL/pgSQL body the

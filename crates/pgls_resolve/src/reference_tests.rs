@@ -167,6 +167,7 @@ fn function_references_in(
                 Reference::Relation { relation, .. } => {
                     format!("relation {}.{}", relation.schema, relation.name)
                 }
+                Reference::Field { record, name, .. } => format!("field {name} of datum {record}"),
                 Reference::Operator { .. } => unreachable!("operators are filtered out"),
                 Reference::Type { type_info, .. } => {
                     format!("type {}.{}", type_info.schema, type_info.name)
@@ -972,6 +973,7 @@ async fn parameter_references(test_db: PgPool) {
         type_schema: None,
         type_name: "int8".to_owned(),
         is_array: false,
+        mode: pgls_query::protobuf::FunctionParameterMode::FuncParamIn,
     };
     let function = FunctionContext {
         function_name: "lookup".to_owned(),

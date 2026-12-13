@@ -1,0 +1,16 @@
+---
+source: crates/pgls_hover/tests/plpgsql_hover_tests.rs
+expression: "FunctionHover ::\nnew(\"create function f() returns void language plpgsql as $$\ndeclare\n  r record;\nbegin\n  r.i{}d := 1;\nend $$\").in_file(\"\",\n\"\").snapshot()"
+---
+# Input
+```sql
+create function f() returns void language plpgsql as $$
+declare
+  r record;
+begin
+  r.i↑d := 1;
+end $$
+```
+
+# Hover Results
+No hover information found.

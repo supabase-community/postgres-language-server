@@ -103,8 +103,12 @@ impl CompletionFilter<'_> {
             self.check_keyword_requires_prefix(ctx, kw)?;
             self.valid_keyword(ctx, shared_tree)?;
             Some(())
-        } else if let CompletionRelevanceData::NamedArgument(_) = self.data {
-            // Only offered on the name of a named argument.
+        } else if let CompletionRelevanceData::NamedArgument(_)
+        | CompletionRelevanceData::PlpgsqlKeyword(_)
+        | CompletionRelevanceData::Type(_) = self.data
+        {
+            // Only offered on the name of a named argument, at the start of a statement of a
+            // PL/pgSQL body and at the type of a declaration.
             Some(())
         } else {
             self.completable_context(ctx)?;
@@ -535,7 +539,9 @@ impl CompletionFilter<'_> {
                     },
 
                     CompletionRelevanceData::NamedArgument(_)
-                    | CompletionRelevanceData::Keyword(_) => true,
+                    | CompletionRelevanceData::Keyword(_)
+                    | CompletionRelevanceData::PlpgsqlKeyword(_)
+                    | CompletionRelevanceData::Type(_) => true,
                 }
             })
             .and_then(|is_ok| if is_ok { Some(()) } else { None })
@@ -610,7 +616,7 @@ impl CompletionFilter<'_> {
     /// named argument, as in `greet(wh| => name)`, is a parameter of the function and neither.
     /// The grammar has no named arguments, so the `=>` or `:=` after the word tells them apart.
     fn check_invocation(&self, ctx: &TreesitterContext) -> Option<()> {
-        if ctx.named_argument_function().is_some() {
+        if ctx.named_argument().is_some() {
             return None;
         }
         // Not a named argument, as in `greet((wh| => name))`, but no value either.
@@ -669,9 +675,10 @@ impl CompletionFilter<'_> {
             CompletionRelevanceData::Schema(_) => false,
             // no policy or row completion if user typed a schema node first.
             CompletionRelevanceData::Policy(_) | CompletionRelevanceData::Role(_) => false,
-            CompletionRelevanceData::NamedArgument(_) | CompletionRelevanceData::Keyword(_) => {
-                false
-            }
+            CompletionRelevanceData::NamedArgument(_)
+            | CompletionRelevanceData::Keyword(_)
+            | CompletionRelevanceData::PlpgsqlKeyword(_)
+            | CompletionRelevanceData::Type(_) => false,
         };
 
         if !matches {

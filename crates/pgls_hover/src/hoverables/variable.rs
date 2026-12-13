@@ -1,7 +1,8 @@
 use std::fmt::Write;
 
 use pgls_catalog::Snapshot;
-use pgls_resolve::{FunctionContext, PlpgsqlVariableKind};
+use pgls_query::protobuf::FunctionParameterMode;
+use pgls_resolve::{FunctionContext, PlpgsqlLabelKind, PlpgsqlVariableKind};
 use pgls_treesitter::TreesitterContext;
 
 use crate::{contextual_priority::ContextualPriority, to_markdown::ToHoverMarkdown};
@@ -20,8 +21,11 @@ pub(crate) struct Variable {
 
 #[derive(Debug)]
 pub(crate) enum VariableKind {
-    /// The parameter `$number`.
-    Parameter { number: usize },
+    /// The parameter `$number`, passed as `mode`.
+    Parameter {
+        number: usize,
+        mode: FunctionParameterMode,
+    },
     Plpgsql {
         kind: PlpgsqlVariableKind,
         /// The line of the declaration, counted like Postgres does in the context of its errors,
@@ -29,9 +33,9 @@ pub(crate) enum VariableKind {
         /// PL/pgSQL declares itself.
         lineno: Option<i32>,
     },
-    /// The label of a block or loop.
+    /// The label of a block or loop, or of the function's own block.
     Label {
-        of_loop: bool,
+        kind: PlpgsqlLabelKind,
         /// The line of the block or loop, counted like that of a variable.
         lineno: i32,
     },
@@ -45,7 +49,10 @@ impl Variable {
         Some(Self {
             name: param.name.clone().unwrap_or_else(|| format!("${number}")),
             type_name: Some(param.type_label()),
-            kind: VariableKind::Parameter { number },
+            kind: VariableKind::Parameter {
+                number,
+                mode: param.mode,
+            },
             function: function.function_name.clone(),
         })
     }
@@ -54,10 +61,17 @@ impl Variable {
     pub(crate) fn plpgsql(function: &FunctionContext, index: usize) -> Option<Self> {
         let variable = function.plpgsql.as_ref()?.names.variables.get(index)?;
         // Without a declaration, a record is certainly one, like `NEW` or the record of a loop.
+        // An array type of `pg_catalog` is named after its element, like `_text` of `TG_ARGV`.
         let type_name = variable
             .declared_type
             .clone()
-            .or_else(|| variable.type_name.clone())
+            .or_else(|| {
+                let name = variable.type_name.as_deref()?;
+                Some(match name.strip_prefix('_') {
+                    Some(element) => format!("{element}[]"),
+                    None => name.to_owned(),
+                })
+            })
             .or_else(|| variable.record.then(|| "record".to_owned()));
         Some(Self {
             name: variable.name.clone(),
@@ -74,11 +88,15 @@ impl Variable {
     /// The PL/pgSQL label at `index` of the names of `function`.
     pub(crate) fn label(function: &FunctionContext, index: usize) -> Option<Self> {
         let label = function.plpgsql.as_ref()?.names.labels.get(index)?;
+        // The label of a cursor's arguments is the cursor.
+        if let PlpgsqlLabelKind::Cursor(cursor) = label.kind {
+            return Self::plpgsql(function, cursor);
+        }
         Some(Self {
             name: label.name.clone(),
             type_name: None,
             kind: VariableKind::Label {
-                of_loop: label.of_loop,
+                kind: label.kind,
                 lineno: label.lineno,
             },
             function: function.function_name.clone(),
@@ -101,12 +119,26 @@ impl ToHoverMarkdown for Variable {
         _snapshot: &Snapshot,
     ) -> Result<bool, std::fmt::Error> {
         let kind = match &self.kind {
-            VariableKind::Label { of_loop, .. } => {
-                let of = if *of_loop { "loop" } else { "block" };
-                writeln!(writer, "label of a {of}")?;
+            VariableKind::Label { kind, .. } => {
+                let of = match kind {
+                    PlpgsqlLabelKind::Loop => "a loop",
+                    PlpgsqlLabelKind::Function => "the function's block",
+                    PlpgsqlLabelKind::Block | PlpgsqlLabelKind::Cursor(_) => "a block",
+                };
+                writeln!(writer, "label of {of}")?;
                 return Ok(true);
             }
-            VariableKind::Parameter { .. } => "parameter",
+            // The columns of `RETURNS TABLE` are `OUT` parameters in the body.
+            VariableKind::Parameter { mode, .. } => match mode {
+                FunctionParameterMode::FuncParamOut | FunctionParameterMode::FuncParamTable => {
+                    "OUT parameter"
+                }
+                FunctionParameterMode::FuncParamInout => "INOUT parameter",
+                FunctionParameterMode::FuncParamVariadic => "VARIADIC parameter",
+                FunctionParameterMode::FuncParamIn
+                | FunctionParameterMode::FuncParamDefault
+                | FunctionParameterMode::Undefined => "parameter",
+            },
             VariableKind::Plpgsql { kind, .. } => match kind {
                 PlpgsqlVariableKind::Variable => "variable",
                 PlpgsqlVariableKind::Constant => "constant",
@@ -129,7 +161,7 @@ impl ToHoverMarkdown for Variable {
         _snapshot: &Snapshot,
     ) -> Result<bool, std::fmt::Error> {
         match &self.kind {
-            VariableKind::Parameter { number } => {
+            VariableKind::Parameter { number, .. } => {
                 writeln!(writer, "${number} of function {}", self.function)?;
             }
             VariableKind::Plpgsql {
@@ -143,8 +175,16 @@ impl ToHoverMarkdown for Variable {
             VariableKind::Plpgsql { lineno: None, .. } => {
                 writeln!(writer, "Declared by PL/pgSQL in function {}", self.function)?;
             }
-            VariableKind::Label { of_loop, lineno } => {
-                let of = if *of_loop { "loop" } else { "block" };
+            VariableKind::Label {
+                kind: PlpgsqlLabelKind::Function,
+                ..
+            } => writeln!(writer, "The name of function {}", self.function)?,
+            VariableKind::Label { kind, lineno } => {
+                let of = if *kind == PlpgsqlLabelKind::Loop {
+                    "loop"
+                } else {
+                    "block"
+                };
                 writeln!(
                     writer,
                     "Labels the {of} on line {lineno} of function {}",

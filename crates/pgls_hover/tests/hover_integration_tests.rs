@@ -102,6 +102,8 @@ async fn test_hover_in_file(
         ts_tree: &tree,
         references: &references,
         function: None,
+        catalog: None,
+        search_path: &[],
     })
     .unwrap_or_default();
 

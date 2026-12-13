@@ -221,6 +221,21 @@ pub struct FormatError {
     pub message: String,
 }
 
+/// A PL/pgSQL body that the formatter leaves as written, and why. An information: the rest of the
+/// statement is formatted.
+#[derive(Debug, Serialize, Deserialize, Diagnostic)]
+#[diagnostic(
+    category = "format",
+    severity = Information,
+    message(
+        message("The PL/pgSQL body is left as written: "{self.reason}"."),
+        description = "The PL/pgSQL body is left as written: {reason}."
+    )
+)]
+pub struct PlpgsqlBodyLeftAsWritten {
+    pub reason: String,
+}
+
 #[cfg(feature = "db")]
 impl From<JoinError> for WorkspaceError {
     fn from(err: JoinError) -> Self {

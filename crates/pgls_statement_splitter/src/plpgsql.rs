@@ -131,6 +131,40 @@ pub enum PlpgsqlStatementKind {
 }
 
 impl PlpgsqlStatementKind {
+    /// The kind of the statements that `keyword` starts at the start of a statement
+    /// ([`proc_stmt`]). `RETURN` also starts [`Self::ReturnNext`] and [`Self::ReturnQuery`].
+    /// `None` for the other keywords: a statement that starts with one is an assignment or SQL.
+    ///
+    /// [`proc_stmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L846
+    pub fn starting_with(keyword: PlpgsqlKeyword) -> Option<PlpgsqlStatementKind> {
+        Some(match keyword {
+            PlpgsqlKeyword::Declare | PlpgsqlKeyword::Begin => PlpgsqlStatementKind::Block,
+            PlpgsqlKeyword::If => PlpgsqlStatementKind::If,
+            PlpgsqlKeyword::Case => PlpgsqlStatementKind::Case,
+            PlpgsqlKeyword::Loop => PlpgsqlStatementKind::Loop,
+            PlpgsqlKeyword::While => PlpgsqlStatementKind::While,
+            PlpgsqlKeyword::For => PlpgsqlStatementKind::For,
+            PlpgsqlKeyword::Foreach => PlpgsqlStatementKind::Foreach,
+            PlpgsqlKeyword::Exit => PlpgsqlStatementKind::Exit,
+            PlpgsqlKeyword::Continue => PlpgsqlStatementKind::Continue,
+            PlpgsqlKeyword::Return => PlpgsqlStatementKind::Return,
+            PlpgsqlKeyword::Raise => PlpgsqlStatementKind::Raise,
+            PlpgsqlKeyword::Assert => PlpgsqlStatementKind::Assert,
+            PlpgsqlKeyword::Perform => PlpgsqlStatementKind::Perform,
+            PlpgsqlKeyword::Call | PlpgsqlKeyword::Do => PlpgsqlStatementKind::Call,
+            PlpgsqlKeyword::Execute => PlpgsqlStatementKind::DynExecute,
+            PlpgsqlKeyword::Open => PlpgsqlStatementKind::Open,
+            PlpgsqlKeyword::Fetch => PlpgsqlStatementKind::Fetch,
+            PlpgsqlKeyword::Move => PlpgsqlStatementKind::Move,
+            PlpgsqlKeyword::Get => PlpgsqlStatementKind::GetDiagnostics,
+            PlpgsqlKeyword::Close => PlpgsqlStatementKind::Close,
+            PlpgsqlKeyword::Null => PlpgsqlStatementKind::Null,
+            PlpgsqlKeyword::Commit => PlpgsqlStatementKind::Commit,
+            PlpgsqlKeyword::Rollback => PlpgsqlStatementKind::Rollback,
+            _ => return None,
+        })
+    }
+
     /// The kind of `stmt`, a statement of the tree that libpg_query compiles.
     pub fn of(stmt: &PLpgSqlStmt) -> Option<PlpgsqlStatementKind> {
         Some(match stmt.node.as_ref()? {
@@ -227,6 +261,17 @@ pub struct PlpgsqlTarget {
     pub piece: usize,
     /// The name with its fields, like `r` or `outer.r.f`.
     pub name: TextRange,
+}
+
+/// What a word at a cursor in a PL/pgSQL body is, outside of its SQL, see
+/// [`PlpgsqlSplit::slot_at`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlpgsqlSlot {
+    /// The start of a statement: a keyword of [`PlpgsqlStatementKind::starting_with`], the
+    /// target of an assignment, or SQL.
+    Statement,
+    /// The type of a variable of a `DECLARE` section, after its name and `CONSTANT`.
+    DataType,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,6 +469,95 @@ impl PlpgsqlSplit {
         })
     }
 
+    /// The word at `offset`, which it is in or right after, or the empty word that a cursor at
+    /// `offset` types between two tokens, with what it is in the body, see [`PlpgsqlSlot`]: the
+    /// start of a statement, after a `;` that ends one, or a `BEGIN`, `THEN`, `ELSE` or `LOOP`
+    /// before the statements of a block, branch or loop ([`proc_sect`]), or the type of a
+    /// variable, after its name ([`decl_statement`]). `None` elsewhere, like in SQL, in a
+    /// keyword of a block, branch or loop, or right after a token, like a `;`.
+    ///
+    /// Takes O(log tokens + log pieces + depth + declarations).
+    ///
+    /// [`proc_sect`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L834
+    /// [`decl_statement`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L506
+    pub fn slot_at(&self, offset: TextSize) -> Option<(PlpgsqlSlot, TextRange)> {
+        let index = self
+            .tokens
+            .partition_point(|token| token.range.end() < offset);
+        let word = match self.tokens.get(index) {
+            Some(token) if token.range.start() < offset => {
+                token.is_word().then_some(token.range)?
+            }
+            // A word typed right before a name or keyword would run into it.
+            Some(next) if next.range.start() == offset && next.is_word() => return None,
+            _ => TextRange::empty(offset),
+        };
+        // A keyword of a block, branch or loop, like `END`.
+        let first = self
+            .pieces
+            .partition_point(|piece| piece.range.start() < word.start());
+        if self
+            .pieces
+            .get(first..)?
+            .iter()
+            .take_while(|piece| piece.range.start() == word.start())
+            .any(|piece| matches!(piece.kind, PlpgsqlPieceKind::Keyword(_)))
+        {
+            return None;
+        }
+        let before = self.tokens.get(..index)?.iter().rev();
+        let mut before = before.filter(|token| !token.is_comment());
+        let previous = before.next()?;
+
+        // The innermost piece that the token before the word is in.
+        let piece = self.piece_at(previous.range.start()).and_then(|piece| {
+            std::iter::once(piece)
+                .chain(self.ancestors(piece))
+                .find(|&index| {
+                    self.pieces
+                        .get(index)
+                        .is_some_and(|piece| piece.range.contains_range(previous.range))
+                })
+        });
+        let ends_statement = piece.and_then(|index| {
+            let piece = self.pieces.get(index)?;
+            Some(match piece.kind {
+                PlpgsqlPieceKind::Statement(_) => previous.kind == SyntaxKind::SEMICOLON,
+                // Not the `END` of the outermost block, after which the body ends.
+                PlpgsqlPieceKind::Keyword(PlpgsqlKeyword::End) => {
+                    previous.kind == SyntaxKind::SEMICOLON
+                        && self
+                            .pieces
+                            .get(piece.parent?)
+                            .is_some_and(|block| block.parent.is_some())
+                }
+                PlpgsqlPieceKind::Keyword(
+                    PlpgsqlKeyword::Begin
+                    | PlpgsqlKeyword::Then
+                    | PlpgsqlKeyword::Else
+                    | PlpgsqlKeyword::Loop,
+                ) => true,
+                _ => false,
+            })
+        });
+        if ends_statement == Some(true) {
+            return Some((PlpgsqlSlot::Statement, word));
+        }
+
+        // The type of a variable, after its name or its name and `CONSTANT`.
+        let name = before.next();
+        let declares = |declaration: &PlpgsqlDeclaration| {
+            declaration.kind == PlpgsqlDeclarationKind::Variable
+                && (declaration.name == previous.range
+                    || declaration.constant
+                        && name.is_some_and(|name| declaration.name == name.range))
+        };
+        self.declarations
+            .iter()
+            .any(declares)
+            .then_some((PlpgsqlSlot::DataType, word))
+    }
+
     /// The pieces that the piece at `index` is in, innermost first.
     pub fn ancestors(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
         // A parent comes before its pieces, so this ends.
@@ -438,7 +572,7 @@ impl PlpgsqlSplit {
 mod tests {
     use pgls_text_size::{TextRange, TextSize};
 
-    use super::PlpgsqlSplit;
+    use super::{PlpgsqlSlot, PlpgsqlSplit};
 
     impl PlpgsqlSplit {
         /// The pieces of `body`, one per line, indented by how deep they are, and then the
@@ -499,6 +633,77 @@ mod tests {
                 piece.kind,
                 body.get(std::ops::Range::<usize>::from(piece.range))?
             ))
+        }
+
+        /// The slot at the `|` in `body`, and the text of its word.
+        fn slot_at_cursor(body: &str) -> Option<(PlpgsqlSlot, String)> {
+            let at = TextSize::try_from(body.find('|')?).ok()?;
+            let body = body.replace('|', "");
+            let (slot, word) = PlpgsqlSplit::new(&body).slot_at(at)?;
+            Some((
+                slot,
+                body.get(std::ops::Range::<usize>::from(word))?.to_owned(),
+            ))
+        }
+    }
+
+    #[test]
+    fn finds_the_starts_of_statements_and_the_types_of_declarations() {
+        let in_block = |statements: &str| {
+            PlpgsqlSplit::slot_at_cursor(&format!(
+                "begin\n  if x then\n    {statements}\n  end if;\nend"
+            ))
+        };
+        let statement = |word: &str| Some((PlpgsqlSlot::Statement, word.to_owned()));
+        assert_eq!(in_block("rai|"), statement("rai"));
+        assert_eq!(in_block("|"), statement(""));
+        assert_eq!(in_block("perform 1;\n    ret|"), statement("ret"));
+        assert_eq!(in_block("perform 1; |"), statement(""));
+        assert_eq!(in_block("null;\n    | ;"), statement(""));
+        assert_eq!(
+            PlpgsqlSplit::slot_at_cursor("begin\n  begin\n    null;\n  end;\n  |\nend"),
+            statement("")
+        );
+        assert_eq!(
+            PlpgsqlSplit::slot_at_cursor("begin\n  loop\n    exi|\n  end loop;\nend"),
+            statement("exi")
+        );
+        assert_eq!(
+            PlpgsqlSplit::slot_at_cursor("begin\n  null;\nexception when others then\n  rai|\nend"),
+            statement("rai")
+        );
+        // Not in an expression or SQL, right after or before a token, in a keyword of a block,
+        // after the outermost block or in a comment.
+        for statements in [
+            "perform rai|;",
+            "perform 1;|",
+            "|null;",
+            "select 1 from t where |",
+            "-- rai|",
+        ] {
+            assert_eq!(in_block(statements), None, "{statements}");
+        }
+        assert_eq!(PlpgsqlSplit::slot_at_cursor("begin\n  null;\ne|nd"), None);
+        assert_eq!(PlpgsqlSplit::slot_at_cursor("begin\nend; |"), None);
+
+        let declaration = |declaration: &str| {
+            PlpgsqlSplit::slot_at_cursor(&format!("declare\n  {declaration}\nbegin\nend"))
+        };
+        let data_type = |word: &str| Some((PlpgsqlSlot::DataType, word.to_owned()));
+        assert_eq!(declaration("x in|;"), data_type("in"));
+        assert_eq!(declaration("x in|"), data_type("in"));
+        assert_eq!(declaration("x |;"), data_type(""));
+        assert_eq!(declaration("x constant |:= 1;"), data_type(""));
+        assert_eq!(declaration("x constant in| := 1;"), data_type("in"));
+        // Not on the name, after the type, in the default, nor in a cursor's arguments.
+        for declaration_text in [
+            "x| int;",
+            "x int |;",
+            "x int := |;",
+            "c cursor (a |) for select 1;",
+            "x alias for |;",
+        ] {
+            assert_eq!(declaration(declaration_text), None, "{declaration_text}");
         }
     }
 

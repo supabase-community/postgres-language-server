@@ -88,10 +88,7 @@ impl LinterRule for PreferAssignment {
             if select.single_expression().is_none() {
                 continue;
             }
-            let span = plpgsql
-                .locations()
-                .and_then(|locations| locations.statements.get(index)?.range)
-                .or_else(|| plpgsql.body_range());
+            let span = plpgsql.statement_range(index);
             diagnostics.push(
                 LinterDiagnostic::new(
                     rule_category!(),

@@ -89,7 +89,7 @@ impl LinterRule for InvalidCallArgument {
             else {
                 continue;
             };
-            let NodeEnum::CallStmt(call_stmt) = &value.statement else {
+            let NodeEnum::CallStmt(call_stmt) = value.statement.as_ref() else {
                 continue;
             };
             let Some(funccall) = &call_stmt.funccall else {

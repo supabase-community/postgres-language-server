@@ -1,3 +1,4 @@
+use pgls_statement_splitter::plpgsql::PlpgsqlSlot;
 use pgls_text_size::TextSize;
 
 use pgls_treesitter::{TreeSitterContextParams, context::TreesitterContext};
@@ -7,8 +8,8 @@ use crate::{
     item::CompletionItem,
     providers::{
         DerivedColumns, complete_columns, complete_functions, complete_keywords,
-        complete_named_arguments, complete_parameters, complete_policies, complete_roles,
-        complete_schemas, complete_tables,
+        complete_named_arguments, complete_parameters, complete_plpgsql_keywords,
+        complete_policies, complete_roles, complete_schemas, complete_tables, complete_types,
     },
     sanitization::SanitizedCompletionParams,
 };
@@ -27,6 +28,10 @@ pub struct CompletionParams<'a> {
     pub tree: &'a tree_sitter::Tree,
     /// The SQL function whose body the statement is in. Its parameters are completed.
     pub function: Option<&'a pgls_resolve::FunctionContext>,
+    /// Where the statement is in a PL/pgSQL body, if it is the word at the start of a statement
+    /// of the body, where its keywords are completed too, or at the type of a declaration, where
+    /// only types are.
+    pub plpgsql_slot: Option<PlpgsqlSlot>,
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(
@@ -41,7 +46,12 @@ pub fn complete(params: CompletionParams) -> Vec<CompletionItem> {
         .filter(|word| word.chars().all(|c| c.is_alphabetic()))
         .any(|t| t == t.to_ascii_uppercase());
 
-    let (catalog, search_path, function) = (params.catalog, params.search_path, params.function);
+    let (catalog, search_path, function, plpgsql_slot) = (
+        params.catalog,
+        params.search_path,
+        params.function,
+        params.plpgsql_slot,
+    );
     let sanitized_params = SanitizedCompletionParams::from(params);
 
     let ctx = TreesitterContext::new(TreeSitterContextParams {
@@ -51,8 +61,13 @@ pub fn complete(params: CompletionParams) -> Vec<CompletionItem> {
         server_version_num: sanitized_params.schema.version.version_num,
     });
 
-    let derived_columns = DerivedColumns::new(&ctx, catalog, search_path, function);
     let mut builder = CompletionBuilder::new(&ctx);
+    if plpgsql_slot == Some(PlpgsqlSlot::DataType) {
+        complete_types(&ctx, sanitized_params.schema, &mut builder);
+        return builder.finish();
+    }
+
+    let derived_columns = DerivedColumns::new(&ctx, catalog, search_path, function);
 
     complete_tables(&ctx, sanitized_params.schema, &mut builder);
     complete_functions(&ctx, sanitized_params.schema, &mut builder);
@@ -68,6 +83,9 @@ pub fn complete(params: CompletionParams) -> Vec<CompletionItem> {
     complete_policies(&ctx, sanitized_params.schema, &mut builder);
     complete_roles(&ctx, sanitized_params.schema, &mut builder);
     complete_keywords(&ctx, &mut builder, uses_upper_case);
+    if plpgsql_slot == Some(PlpgsqlSlot::Statement) {
+        complete_plpgsql_keywords(&ctx, &mut builder, uses_upper_case);
+    }
 
     builder.finish()
 }

@@ -23,8 +23,9 @@ mod output;
 pub use output::{QueryOutput, Star, TargetOutput};
 mod plpgsql;
 pub use plpgsql::{
-    DynamicParam, PlpgsqlAlias, PlpgsqlLabel, PlpgsqlNames, PlpgsqlScope, PlpgsqlScopes,
-    PlpgsqlShadowed, PlpgsqlSymbol, PlpgsqlVariable, PlpgsqlVariableKind, VariableConflict,
+    DynamicParam, PlpgsqlAlias, PlpgsqlLabel, PlpgsqlLabelKind, PlpgsqlNames, PlpgsqlScope,
+    PlpgsqlScopes, PlpgsqlShadowed, PlpgsqlSymbol, PlpgsqlVariable, PlpgsqlVariableKind,
+    VariableConflict,
 };
 #[cfg(test)]
 mod plpgsql_tests;
@@ -59,6 +60,9 @@ pub struct FunctionParam {
     pub type_schema: Option<String>,
     pub type_name: String,
     pub is_array: bool,
+    /// How the function passes the parameter, like `OUT`. `FuncParamDefault` for a parameter
+    /// without a mode, which is an `IN` parameter.
+    pub mode: protobuf::FunctionParameterMode,
 }
 
 impl FunctionParam {
@@ -398,6 +402,23 @@ pub enum Reference {
         /// The index of the variable in [`PlpgsqlNames::variables`].
         index: usize,
     },
+    /// A field of a record of the function whose body is resolved, like `price` of `r.price`
+    /// and of `outer.r.price`: of a PL/pgSQL variable that PL/pgSQL reads as a record, or of a
+    /// composite parameter. Where the statements of the body name it, like `r.price := ...`, see
+    /// [`PlpgsqlNames::targets`]. Its column, if the record's row type is known, see
+    /// [`FunctionContext::plpgsql_field`].
+    Field {
+        /// The location of the field's name in the statement, or of the qualified name if the
+        /// statement's text isn't known.
+        location: i32,
+        /// The span of the field's name.
+        span: Option<TextRange>,
+        /// The record, by its `dno`: the parameters are the first datums, see
+        /// [`PlpgsqlSymbol::Datum`].
+        record: usize,
+        /// The field's name.
+        name: String,
+    },
     /// The label of a block or loop of the PL/pgSQL function whose body is resolved, as the
     /// qualifier of a variable, like `outer` of `outer.total`. Where the statements of the body
     /// name it, like `<<outer>>` and `EXIT outer`, see [`PlpgsqlNames::declarations`] and
@@ -492,6 +513,7 @@ impl Reference {
             | Self::Type { location, .. }
             | Self::Parameter { location, .. }
             | Self::Variable { location, .. }
+            | Self::Field { location, .. }
             | Self::Label { location, .. }
             | Self::EnumLiteral { location, .. }
             | Self::Cte { location, .. }
@@ -511,6 +533,7 @@ impl Reference {
             | Self::Type { span, .. }
             | Self::Parameter { span, .. }
             | Self::Variable { span, .. }
+            | Self::Field { span, .. }
             | Self::Label { span, .. }
             | Self::EnumLiteral { span, .. }
             | Self::Cte { span, .. }

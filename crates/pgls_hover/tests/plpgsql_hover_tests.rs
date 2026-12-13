@@ -108,6 +108,24 @@ impl FunctionHover {
         let at_cursor = |span: Option<pgls_text_size::TextRange>, position| {
             span.is_some_and(|span| span.contains_inclusive(position))
         };
+        // The names that the function declares, and that its statements name, also where an
+        // expression covers them, like the target of an assignment.
+        let plpgsql = embedded.iter().find_map(|(_, function)| {
+            function
+                .as_ref()
+                .filter(|function| function.plpgsql.is_some())
+        });
+        let declared: Vec<Reference> = plpgsql
+            .iter()
+            .flat_map(|function| {
+                let names = &function.plpgsql.as_ref().unwrap().names;
+                names.declarations().chain(names.targets().iter().cloned())
+            })
+            .filter(|reference| at_cursor(reference.span(), self.position))
+            .collect();
+        if !declared.is_empty() {
+            return (self.sql.clone(), self.position, declared, plpgsql.cloned());
+        }
         if let Some((stmt, function)) = embedded
             .iter()
             .rfind(|(stmt, _)| stmt.range.contains_inclusive(self.position))
@@ -132,16 +150,12 @@ impl FunctionHover {
             .collect();
             return (stmt.sql.clone(), position, references, function.clone());
         }
-        // The names that the function declares.
-        let function = embedded
-            .into_iter()
-            .find_map(|(_, function)| function.filter(|function| function.plpgsql.is_some()));
-        let references = function
-            .iter()
-            .flat_map(|function| function.plpgsql.as_ref().unwrap().names.declarations())
-            .filter(|reference| at_cursor(reference.span(), self.position))
-            .collect();
-        (self.sql.clone(), self.position, references, function)
+        (
+            self.sql.clone(),
+            self.position,
+            Vec::new(),
+            plpgsql.cloned(),
+        )
     }
 
     fn snapshot(&self) -> String {
@@ -151,7 +165,8 @@ impl FunctionHover {
             .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
             .unwrap();
         let tree = parser.parse(&sql, None).unwrap();
-        let snapshot = self.catalog().snapshot().unwrap();
+        let catalog = self.catalog();
+        let snapshot = catalog.snapshot().unwrap();
         let hover = on_hover(OnHoverParams {
             position,
             snapshot: &snapshot,
@@ -159,6 +174,8 @@ impl FunctionHover {
             ts_tree: &tree,
             references: &references,
             function: function.as_ref(),
+            catalog: Some(&catalog),
+            search_path: &Self::search_path(),
         })
         .unwrap_or_default();
 
@@ -264,6 +281,9 @@ hover_test!(plpgsql_declared_cursor, &at("c1 cursor", 0, 1));
 hover_test!(plpgsql_declared_refcursor, &at("c2 refcursor", 0, 1));
 hover_test!(plpgsql_declared_loop_variable, &at("i in 1..", 0, 0));
 hover_test!(plpgsql_type_is_not_a_variable, &at("int4 := 0", 0, 1));
+hover_test!(plpgsql_declared_parameter, &at("customer int", 0, 2));
+hover_test!(plpgsql_declared_out_parameter, &at("c text", 0, 0));
+hover_test!(plpgsql_out_parameter, &at("c := label", 0, 0));
 hover_test!(
     plpgsql_record_of_a_field,
     "create function f() returns void language plpgsql as $$
@@ -292,6 +312,50 @@ hover_test!(
     "create function f(p pg_class) returns name language plpgsql as $$
 begin
   return p{}.relname;
+end $$"
+);
+hover_test!(
+    plpgsql_field_of_a_rowtype_variable,
+    "create function f() returns int language plpgsql as $$
+declare
+  it items%rowtype;
+begin
+  return it.pri{}ce;
+end $$",
+    "create table items (id int, price numeric);",
+    ""
+);
+hover_test!(
+    plpgsql_field_of_a_composite_parameter_as_a_target,
+    "create function f(p pair) returns void language plpgsql as $$
+begin
+  p.ri{}ght_part := 'x';
+end $$",
+    "create type pair as (left_part int, right_part text);",
+    ""
+);
+hover_test!(
+    plpgsql_field_of_a_record_of_unknown_type,
+    "create function f() returns void language plpgsql as $$
+declare
+  r record;
+begin
+  r.i{}d := 1;
+end $$"
+);
+hover_test!(
+    plpgsql_function_name_as_a_label,
+    "create function f(n int) returns int language plpgsql as $$
+begin
+  return f{}.n + 1;
+end $$"
+);
+hover_test!(
+    plpgsql_cursor_name_in_its_query,
+    "create function f() returns void language plpgsql as $$
+declare
+  c cursor (p int) for select c{}.p;
+begin
 end $$"
 );
 hover_test!(
@@ -328,4 +392,37 @@ hover_test!(
 hover_test!(
     sql_function_numbered_parameter,
     "create function add_one(int) returns int language sql as $$ select $1{} + 1 $$"
+);
+hover_test!(
+    plpgsql_trigger_variable,
+    "create function f() returns trigger language plpgsql as $$
+begin
+  if tg_o{}p = 'INSERT' then
+    return new;
+  end if;
+  return null;
+end $$"
+);
+hover_test!(
+    plpgsql_trigger_arguments,
+    "create function f() returns trigger language plpgsql as $$
+begin
+  raise notice '%', tg_ar{}gv[0];
+  return null;
+end $$"
+);
+hover_test!(
+    plpgsql_trigger_relation,
+    "create function f() returns trigger language plpgsql as $$
+begin
+  raise notice '%', tg_rel{}id::regclass;
+  return null;
+end $$"
+);
+hover_test!(
+    plpgsql_event_trigger_variable,
+    "create function f() returns event_trigger language plpgsql as $$
+begin
+  raise notice '%', tg_t{}ag;
+end $$"
 );

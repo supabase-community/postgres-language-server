@@ -1668,7 +1668,7 @@ impl Workspace for WorkspaceServer {
                 tracing::debug!("No statement found.");
                 Ok(CompletionsResult::default())
             }
-            Some((stmt, cst)) => {
+            Some((stmt, cst, plpgsql_slot)) => {
                 let position = stmt.statement_offset(params.position);
                 let request =
                     self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
@@ -1685,6 +1685,7 @@ impl Workspace for WorkspaceServer {
                     tree: &cst,
                     text: doc.sql(&stmt).to_string(),
                     function: stmt.function(),
+                    plpgsql_slot,
                 });
 
                 self.charge_document_caches(&params.path, doc);
@@ -1723,6 +1724,15 @@ impl Workspace for WorkspaceServer {
             }) => {
                 let ts_tree = doc.tree(&stmt);
                 let position_in_stmt = stmt.statement_offset(params.position);
+                // The column of a field of a record needs the catalog.
+                let catalog = references
+                    .iter()
+                    .any(|reference| matches!(reference, pgls_resolve::Reference::Field { .. }))
+                    .then(|| self.catalog_before(&request, doc, &stmt).1)
+                    .flatten();
+                let search_path = settings
+                    .map(|settings| settings.db.search_path.as_slice())
+                    .unwrap_or_default();
 
                 let markdown_blocks = pgls_hover::on_hover(pgls_hover::OnHoverParams {
                     ts_tree: &ts_tree,
@@ -1731,6 +1741,8 @@ impl Workspace for WorkspaceServer {
                     stmt_sql: doc.sql(&stmt),
                     references: &references,
                     function: function.as_ref(),
+                    catalog: catalog.as_deref(),
+                    search_path,
                 })
                 .unwrap_or_default();
 
