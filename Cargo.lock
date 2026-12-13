@@ -2513,6 +2513,7 @@ dependencies = [
  "pgls_statement_splitter",
  "pgls_text_size",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
