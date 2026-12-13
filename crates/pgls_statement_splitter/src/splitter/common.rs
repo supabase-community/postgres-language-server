@@ -268,11 +268,23 @@ impl Splitter<'_> {
                     self.block()?;
                 }
                 SyntaxKind::L_PAREN => {
+                    let parenthesised_query = self.at_parenthesised_query();
+                    // The query after CTEs in parentheses, e.g. `WITH c AS (...) (SELECT ...)`,
+                    // rather than the query of a CTE after `AS [[NOT] MATERIALIZED]`: like a
+                    // query keyword, it ends the CTEs.
+                    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12868
+                    if parenthesised_query
+                        && !matches!(
+                            self.look_back(),
+                            Some(SyntaxKind::AS_KW | SyntaxKind::MATERIALIZED_KW)
+                        )
+                    {
+                        cte_query = false;
+                    }
                     // The query of `INSERT INTO t (SELECT ...)` in parentheses, rather than the
                     // column list.
                     // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12269
-                    let query =
-                        within.contains(&SyntaxKind::INSERT_KW) && self.at_parenthesised_query();
+                    let query = within.contains(&SyntaxKind::INSERT_KW) && parenthesised_query;
                     self.parenthesis()?;
                     if query {
                         within = within.map(Self::insert_query);

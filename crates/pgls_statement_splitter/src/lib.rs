@@ -2626,6 +2626,42 @@ VALUES
         ]);
     }
 
+    /// The query after CTEs can be in parentheses, so a statement keyword after its `)` starts a
+    /// statement, also where the CTEs are in a statement that takes a query, e.g. a view, which
+    /// took the statement after it. Found by the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn statement_after_a_cte_query_in_parentheses() {
+        let cte = "with recursive t(n) as (select 1 union all select n + 1 from t)";
+        for first in [
+            "create view v as with c as (select 1) (select 1)".to_string(),
+            format!("create view v as {cte} search depth first by n set s (select * from t)"),
+            format!("create view v as {cte} cycle n set c using p (select * from t)"),
+            format!(
+                "create view v as {cte} search depth first by n set s cycle n set c using p \
+                 (select * from t)"
+            ),
+            format!("prepare p as {cte} (select * from t)"),
+            format!("insert into x {cte} (select * from t)"),
+            format!("{cte} search depth first by n set s (select * from t)"),
+            format!("{cte} cycle n set c using p (select * from t)"),
+            format!("explain {cte} (select * from t)"),
+        ] {
+            Tester::from(format!("{first}\nselect 1;").as_str())
+                .expect_statements(vec![first.as_str(), "select 1;"])
+                .assert_no_errors();
+        }
+        // The query of a CTE is in parentheses after `AS [[NOT] MATERIALIZED]`.
+        for sql in [
+            "create view v as with c as (select 1) select * from c;",
+            "prepare p as with c as materialized (select 1) select * from c;",
+            "create view v as with c as not materialized ((select 1))\nselect * from c;",
+        ] {
+            Tester::from(sql)
+                .expect_statements(vec![sql])
+                .assert_no_errors();
+        }
+    }
+
     #[test]
     fn intersect_and_distinct_before_select() {
         assert_splits_like_psql(&[
