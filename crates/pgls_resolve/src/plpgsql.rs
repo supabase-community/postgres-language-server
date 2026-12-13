@@ -15,7 +15,7 @@ use std::sync::Arc;
 use pgls_catalog::typing::{
     Decision, Type, TypeId, lookup_rowtype_domain, normalize_type_name, type_is_rowtype,
 };
-use pgls_catalog::{Behavior, Catalog, TypeInfo, TypeKind};
+use pgls_catalog::{Behavior, Catalog, ColumnInfo, TypeInfo, TypeKind};
 use pgls_query::protobuf::{
     CreateFunctionStmt, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlPromiseType, PLpgSqlResolveOption,
     PLpgSqlStmt, PLpgSqlStmtBlock, PLpgSqlTrigtype, PLpgSqlTypeType, PLpgSqlVar, TypeName,
@@ -1283,6 +1283,44 @@ impl FunctionContext {
         }
     }
 
+    /// The row type of the record of `reference`, a [`Reference::Field`], and the field's
+    /// column in it, if the row type is known: a composite type or a domain over one, a
+    /// `%ROWTYPE`, or `NEW` and `OLD` with the row of the triggers, see
+    /// [`Self::with_trigger_row`]. `None` for other references, and a field that the row type
+    /// doesn't have.
+    ///
+    /// Cost: O(variables), a type lookup, and one per domain.
+    pub fn plpgsql_field(
+        &self,
+        reference: &Reference,
+        catalog: &Catalog,
+        search_path: &[String],
+    ) -> Option<(TypeInfo, ColumnInfo)> {
+        let Reference::Field { record, name, .. } = reference else {
+            return None;
+        };
+        let row = match self.params.get(*record) {
+            Some(param) => param.row_type(catalog, search_path),
+            None => {
+                let scope = self.plpgsql.as_ref()?;
+                let index = scope
+                    .names
+                    .variables
+                    .iter()
+                    .position(|variable| variable.dno == *record)?;
+                scope.row_type(index, catalog, search_path)
+            }
+        }
+        .filter(|row| row.kind == Some(TypeKind::Composite))?;
+        let column = row
+            .attributes
+            .as_ref()?
+            .iter()
+            .find(|column| column.name == *name)?
+            .clone();
+        Some((row, column))
+    }
+
     /// The statements and expressions of `body`, the PL/pgSQL body of `stmt`, where
     /// [`PlpgsqlBody::locate`] found them, in source order, each with the names in scope at it,
     /// see [`Self::plpgsql`]. Expressions that aren't statements are `SELECT`s of their value, see
@@ -1785,8 +1823,17 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
     }
 
     /// The reference by the name at `span` to the datum `dno`: a parameter, which are the first
-    /// `params` datums, or a variable. `None` for other datums, like the row of an `INTO` list.
+    /// `params` datums, a variable, or a field of a record. `None` for other datums, like the row
+    /// of an `INTO` list.
     fn reference(&self, dno: usize, span: TextRange, params: usize) -> Option<Reference> {
+        if let Some(Datum::Recfield(field)) = &self.function.datums.get(dno)?.node {
+            return Some(Reference::Field {
+                location: i32::try_from(u32::from(span.start())).ok()?,
+                span: Some(span),
+                record: usize::try_from(field.recparentno).ok()?,
+                name: field.fieldname.clone(),
+            });
+        }
         let name = if dno < params {
             PlpgsqlName::Param(dno)
         } else {

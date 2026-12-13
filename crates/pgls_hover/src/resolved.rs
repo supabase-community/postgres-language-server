@@ -1,11 +1,11 @@
 //! Hover for names that the resolver resolved to exactly one object.
 
-use pgls_catalog::{Function, FunctionInfo, Snapshot, TypeId};
+use pgls_catalog::{Catalog, Function, FunctionInfo, Snapshot, TypeId};
 use pgls_resolve::{ColumnSource, FunctionContext, Reference};
 use pgls_text_size::{TextRange, TextSize};
 
 use crate::{
-    hoverables::{Hoverable, Variable},
+    hoverables::{DerivedColumn, Hoverable, Variable},
     hovered_node::HoveredNode,
 };
 
@@ -35,21 +35,13 @@ pub(crate) fn resolved_hoverable<'a>(
                 },
             ) if span.is_some_and(|span| is_in_last_part(sql, span, position)) => match source {
                 ColumnSource::Relation { schema, name } => snapshot
-                    .columns
-                    .iter()
-                    .find(|candidate| {
-                        candidate.schema_name == *schema
-                            && candidate.table_name == *name
-                            && candidate.name == column.name
-                    })
+                    .find_cols(&column.name, Some(name), Some(schema))
+                    .into_iter()
+                    .next()
                     .map(Hoverable::Column),
-                ColumnSource::Cte { .. } | ColumnSource::Subquery { .. } => {
-                    Some(Hoverable::DerivedColumn(crate::hoverables::DerivedColumn {
-                        source: source.clone(),
-                        name: column.name.clone(),
-                        type_name: column.type_name.clone(),
-                    }))
-                }
+                ColumnSource::Cte { .. } | ColumnSource::Subquery { .. } => Some(
+                    Hoverable::DerivedColumn(DerivedColumn::new(source.clone(), column)),
+                ),
             },
             (HoveredNode::Table(_), Reference::Relation { relation, .. }) => snapshot
                 .tables
@@ -114,6 +106,35 @@ pub(crate) fn resolved_variable(
             _ => None,
         })
         .map(Hoverable::Variable)
+}
+
+/// The column of the field of a record that one of `references` references, like `price` of
+/// `r.price` and of `r.price := ...`, see [`FunctionContext::plpgsql_field`]: the column of the
+/// relation whose row type the record has, or else of the composite type. `function` is the
+/// function whose body the statement is in, and `catalog` the catalog as the statement sees it.
+pub(crate) fn resolved_field<'a>(
+    references: &[Reference],
+    function: Option<&FunctionContext>,
+    catalog: Option<&Catalog>,
+    search_path: &[String],
+    snapshot: &'a Snapshot,
+) -> Option<Hoverable<'a>> {
+    let (function, catalog) = (function?, catalog?);
+    references.iter().find_map(|reference| {
+        let (row, column) = function.plpgsql_field(reference, catalog, search_path)?;
+        let in_snapshot = snapshot.find_cols(&column.name, Some(&row.name), Some(&row.schema));
+        let hoverable = match in_snapshot.into_iter().next() {
+            Some(column) => Hoverable::Column(column),
+            None => Hoverable::DerivedColumn(DerivedColumn::new(
+                ColumnSource::Relation {
+                    schema: row.schema,
+                    name: row.name,
+                },
+                &column,
+            )),
+        };
+        Some(hoverable)
+    })
 }
 
 /// Whether `position` is in the last part of the qualified name at `span`, like `name` in

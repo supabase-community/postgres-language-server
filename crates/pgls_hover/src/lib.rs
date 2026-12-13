@@ -1,4 +1,4 @@
-use pgls_catalog::Snapshot;
+use pgls_catalog::{Catalog, Snapshot};
 use pgls_resolve::{FunctionContext, Reference};
 use pgls_text_size::TextSize;
 use pgls_treesitter::TreeSitterContextParams;
@@ -7,7 +7,7 @@ use crate::{
     contextual_priority::prioritize_by_context,
     hoverables::Hoverable,
     hovered_node::HoveredNode,
-    resolved::{resolved_function, resolved_hoverable, resolved_variable},
+    resolved::{resolved_field, resolved_function, resolved_hoverable, resolved_variable},
     to_markdown::format_hover_markdown,
 };
 
@@ -31,6 +31,11 @@ pub struct OnHoverParams<'a> {
     /// reference. For the names that a
     /// PL/pgSQL function declares, the function that the statement creates.
     pub function: Option<&'a FunctionContext>,
+    /// The catalog as the statement sees it, for the column of a field of a record, see
+    /// [`Reference::Field`]. `None` if no reference is one.
+    pub catalog: Option<&'a Catalog>,
+    /// The search path that `catalog` resolves names with.
+    pub search_path: &'a [String],
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(
@@ -45,6 +50,19 @@ pub fn on_hover(params: OnHoverParams) -> Option<Vec<String>> {
         params.function,
         params.stmt_sql,
         params.position,
+    ) {
+        return format_hover_markdown(&item, params.snapshot)
+            .ok()
+            .map(|markdown| vec![markdown]);
+    }
+    // The field of a record, also where a statement of a PL/pgSQL body names it, outside of the
+    // grammar.
+    if let Some(item) = resolved_field(
+        params.references,
+        params.function,
+        params.catalog,
+        params.search_path,
+        params.snapshot,
     ) {
         return format_hover_markdown(&item, params.snapshot)
             .ok()
@@ -193,6 +211,8 @@ mod tests {
             ts_tree: &tree,
             references: &[],
             function: None,
+            catalog: None,
+            search_path: &[],
         });
 
         assert!(hover.is_none());
@@ -238,6 +258,8 @@ mod tests {
             ts_tree: &tree,
             references: &[],
             function: None,
+            catalog: None,
+            search_path: &[],
         })
     }
 

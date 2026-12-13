@@ -119,9 +119,25 @@ impl Expression {
                 let scope = self.function.plpgsql.as_ref()?;
                 Some(scope.names.variables.get(*index)?.name.clone())
             }
+            Reference::Field { record, name, .. } => {
+                Some(format!("{}.{name}", datum_name(&self.function, *record)?))
+            }
             _ => None,
         }
     }
+}
+
+/// The name of the parameter or variable of `function` at the datum `dno`.
+fn datum_name(function: &FunctionContext, dno: usize) -> Option<String> {
+    if let Some(param) = function.params.get(dno) {
+        return param.name.clone();
+    }
+    let names = &function.plpgsql.as_ref()?.names;
+    let variable = names
+        .variables
+        .iter()
+        .find(|variable| variable.dno == dno)?;
+    Some(variable.name.clone())
 }
 
 /// A PL/pgSQL function in the test database after `setup`.
@@ -688,7 +704,10 @@ fn label_paths_name_variables_and_fields() {
         |names: &[&str]| -> Vec<String> { names.iter().map(|name| (*name).to_owned()).collect() };
     assert_eq!(
         body.references()[0].1,
-        names(&["n", "it", "it", "$p", "$p", "$p", "it"])
+        names(&[
+            "n", "it", "it.id", "it", "it.label", "$p", "p.id", "$p", "p.id", "$p", "p.id", "it",
+            "it.id"
+        ])
     );
 }
 
@@ -1128,8 +1147,36 @@ fn fields_of_row_variables_reference_them() {
         body.references(),
         [(
             "SELECT it.id, r.anything".to_owned(),
-            vec!["it".to_owned(), "r".to_owned()]
+            vec![
+                "it".to_owned(),
+                "it.id".to_owned(),
+                "r".to_owned(),
+                "r.anything".to_owned()
+            ]
         )]
+    );
+}
+
+/// The field of `record.field` references the field, whether the record is a variable, also
+/// qualified with its label, or a composite parameter. A field that a composite parameter of
+/// known type doesn't have may be a function, and a scalar variable has no fields.
+#[test]
+fn fields_of_records_reference_them() {
+    let body = Body::after(
+        "create table items (id int8, label text); create type pair as (a int, b int);",
+        "create function f(p pair, n int) returns void language plpgsql as $$
+        <<blk>>
+        declare
+          it items;
+          r record;
+        begin
+          perform blk.it.label, p.a, f.p.b, r.\"Mixed\", n.x;
+        end $$",
+    )
+    .with_type_kinds();
+    assert_eq!(
+        body.references()[0].1,
+        ["it", "it.label", "$p", "p.a", "$p", "p.b", "r", "r.Mixed"]
     );
 }
 
@@ -1839,8 +1886,41 @@ end $$";
             ("t", "total".to_owned()),
             ("r", "r".to_owned()),
             ("r", "r".to_owned()),
+            ("f", "field f of r".to_owned()),
             ("total", "total".to_owned()),
             ("total", "total".to_owned()),
+        ]
+    );
+}
+
+/// The field of a target, like `f` of `r.f := ...` and `blk.r."F" := ...`, references the field
+/// of the record, also in an `INTO` list, and of a composite parameter.
+#[test]
+fn fields_of_targets_reference_them() {
+    let sql = r#"create function f(p pair) returns void language plpgsql as $$
+<<blk>>
+declare
+  r record;
+begin
+  r.f := 1;
+  blk.r."F" := 2;
+  p.a := 3;
+  select 1, 2 into r.f, p.b;
+end $$"#;
+    assert_eq!(
+        targets(sql),
+        [
+            ("r", "r".to_owned()),
+            ("f", "field f of r".to_owned()),
+            ("blk.r", "r".to_owned()),
+            ("blk", "label blk".to_owned()),
+            ("\"F\"", "field F of r".to_owned()),
+            ("p", "$p".to_owned()),
+            ("a", "field a of p".to_owned()),
+            ("r", "r".to_owned()),
+            ("f", "field f of r".to_owned()),
+            ("p", "$p".to_owned()),
+            ("b", "field b of p".to_owned()),
         ]
     );
 }
@@ -1941,6 +2021,12 @@ fn targets(sql: &str) -> Vec<(&str, String)> {
                 }
                 Reference::Variable { index, .. } => names.variables[*index].name.clone(),
                 Reference::Label { index, .. } => format!("label {}", names.labels[*index].name),
+                Reference::Field { record, name, .. } => {
+                    format!(
+                        "field {name} of {}",
+                        datum_name(&function, *record).unwrap()
+                    )
+                }
                 other => format!("{other:?}"),
             };
             let span = target.span().expect("a span");

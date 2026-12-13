@@ -5828,6 +5828,152 @@ end $$;
     );
 }
 
+/// The fields of records, in expressions and as targets, have hover with their column and type,
+/// and a token: of a `%ROWTYPE` variable, a domain over a composite type, a composite
+/// parameter, and `NEW` and `OLD` of a trigger function whose trigger is in the database.
+#[pgls_test_utils::db_test]
+async fn hover_and_semantic_tokens_of_plpgsql_record_fields(test_db: PgPool) {
+    test_db
+        .execute(
+            "create table field_items (id int, price int);
+            create function touch() returns trigger language plpgsql as $$ begin return new; end $$;
+            create trigger touch before update on field_items
+              for each row execute function touch();",
+        )
+        .await
+        .expect("setup sql failed");
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+
+    let path = PgLSPath::new("test.sql");
+    let content = "create type field_pair as (left_part int, right_part text);
+create domain field_item_row as field_items;
+create function fields(p field_pair) returns int language plpgsql as $$
+declare
+  it field_items%rowtype;
+  d field_item_row;
+  total int;
+begin
+  total := it.price + p.left_part + d.id;
+  it.price := 1;
+  p.right_part := 'x';
+  d.id := 2;
+  return total;
+end $$;
+create or replace function touch() returns trigger language plpgsql as $$
+begin
+  new.price := old.price + 1;
+  return new;
+end $$;
+";
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    let hover = |needle: &str| {
+        let offset = content.find(needle).expect("needle in content");
+        workspace
+            .on_hover(OnHoverParams {
+                project_key,
+                path: path.clone(),
+                position: u32::try_from(offset).unwrap().into(),
+                generation: None,
+            })
+            .expect("Unable to hover")
+            .markdown_blocks
+    };
+
+    let hovers = [
+        // In expressions.
+        ("price + p", "`public.field_items.price`"),
+        ("left_part + d", "`field_pair.left_part`"),
+        ("id;\n  it.price", "`public.field_items.id`"),
+        ("price + 1", "`public.field_items.price`"),
+        // As targets.
+        ("price := 1", "`public.field_items.price`"),
+        ("right_part := ", "`field_pair.right_part`"),
+        ("id := 2", "`public.field_items.id`"),
+        ("price := old", "`public.field_items.price`"),
+    ];
+    let missing_hovers: Vec<_> = hovers
+        .into_iter()
+        .filter_map(|(needle, expected)| {
+            let blocks = hover(needle);
+            (blocks.len() != 1 || !blocks[0].contains(expected)).then_some((needle, blocks))
+        })
+        .collect();
+    // With the type of the field.
+    let types = [
+        ("left_part + d", "int4"),
+        ("right_part := ", "text"),
+        ("price := old", "int4"),
+    ];
+    let missing_types: Vec<_> = types
+        .into_iter()
+        .filter_map(|(needle, expected)| {
+            let blocks = hover(needle);
+            (!blocks.iter().any(|block| block.contains(expected))).then_some((needle, blocks))
+        })
+        .collect();
+
+    let tokens = workspace
+        .pull_semantic_tokens(PullSemanticTokensParams {
+            project_key,
+            path: path.clone(),
+            range: None,
+            generation: None,
+        })
+        .expect("Unable to pull semantic tokens")
+        .tokens
+        .into_iter()
+        .map(|token| (usize::from(token.range.start()), token.kind))
+        .collect::<Vec<_>>();
+    let expected = [
+        ("it.price +", SemanticTokenKind::Variable),
+        ("price + p", SemanticTokenKind::Property),
+        ("p.left_part", SemanticTokenKind::Parameter),
+        ("left_part + d", SemanticTokenKind::Property),
+        ("id;\n  it.price", SemanticTokenKind::Property),
+        ("it.price := 1", SemanticTokenKind::Variable),
+        ("price := 1", SemanticTokenKind::Property),
+        ("right_part := ", SemanticTokenKind::Property),
+        ("id := 2", SemanticTokenKind::Property),
+        ("new.price", SemanticTokenKind::Variable),
+        ("price := old", SemanticTokenKind::Property),
+        ("old.price", SemanticTokenKind::Variable),
+        ("price + 1", SemanticTokenKind::Property),
+    ];
+    let missing: Vec<_> = expected
+        .into_iter()
+        .filter(|(needle, kind)| {
+            let offset = content.find(needle).expect("needle in content");
+            !tokens.contains(&(offset, *kind))
+        })
+        .collect();
+    assert!(
+        missing_hovers.is_empty() && missing_types.is_empty() && missing.is_empty(),
+        "hovers: {missing_hovers:#?}\ntypes: {missing_types:#?}\ntokens: {missing:?} not in {tokens:?}"
+    );
+}
+
 /// Labels have hover and a token where they are declared and wherever they are referenced. The
 /// function returns `void`, so PL/pgSQL wraps its labelled block in one of its own.
 #[pgls_test_utils::db_test]

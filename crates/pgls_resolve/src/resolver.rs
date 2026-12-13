@@ -482,6 +482,60 @@ impl<'a> Resolver<'a> {
         });
     }
 
+    /// Records a reference to the field `name` of `record`, a parameter or variable whose type
+    /// is `row`, by the name at `part`, counted from 0, of the qualified name at `location`, like
+    /// `id` of `outer.r.id` for 2. Only if the name is certainly a field: PL/pgSQL reads the name
+    /// after a record as its field, whether or not the record has it ([`resolve_column_ref`]),
+    /// but skips a scalar. Elsewhere, a field that the row type doesn't have may be a function.
+    ///
+    /// [`resolve_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1083
+    pub(crate) fn record_field(
+        &mut self,
+        record: FunctionName,
+        row: Option<&TypeInfo>,
+        name: &str,
+        location: i32,
+        part: usize,
+    ) {
+        if !self.collects_references() {
+            return;
+        }
+        let has_field = row
+            .and_then(|row| row.attributes.as_ref())
+            .is_some_and(|fields| fields.iter().any(|field| field.name == name));
+        if !has_field && (self.plpgsql().is_none() || self.is_scalar_plpgsql_name(record)) {
+            return;
+        }
+        let record = match record {
+            FunctionName::Param(index) => index,
+            FunctionName::Variable(index) => {
+                match self.plpgsql().and_then(|scope| scope.variable(index)) {
+                    Some(variable) => variable.dno,
+                    None => return,
+                }
+            }
+            FunctionName::Alias => return,
+        };
+        let span = usize::try_from(location)
+            .ok()
+            .and_then(|start| self.tokens()?.name_part(start, part))
+            .and_then(|(start, end)| {
+                Some(TextRange::new(
+                    TextSize::try_from(start).ok()?,
+                    TextSize::try_from(end).ok()?,
+                ))
+            });
+        let location = span
+            .and_then(|span| i32::try_from(u32::from(span.start())).ok())
+            .unwrap_or(location);
+        self.record(Reference::Field {
+            location,
+            span,
+            record,
+            name: name.to_owned(),
+        });
+    }
+
     /// Records a reference to the label that the qualified name `names` at `location` takes its
     /// first name as, like `outer` of `outer.total`, see
     /// [`crate::PlpgsqlScope::qualifying_label`].

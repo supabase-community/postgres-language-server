@@ -1,0 +1,24 @@
+---
+source: crates/pgls_hover/tests/plpgsql_hover_tests.rs
+expression: "FunctionHover ::\nnew(\"create function f() returns int language plpgsql as $$\ndeclare\n  it items%rowtype;\nbegin\n  return it.pri{}ce;\nend $$\").in_file(\"create table items (id int, price numeric);\",\n\"\").snapshot()"
+---
+# Input
+```sql
+create function f() returns int language plpgsql as $$
+declare
+  it items%rowtype;
+begin
+  return it.pri↑ce;
+end $$
+```
+
+# Hover Results
+**`public.items.price`**  
+```plain  
+numeric - nullable
+  
+```  
+---    
+```plain  
+  
+```

@@ -1,0 +1,18 @@
+---
+source: crates/pgls_semantic_tokens/tests/plpgsql_tests.rs
+expression: function.highlighted()
+---
+create function fields(p int) returns int language plpgsql as $$
+<<[blk:namespace]>>
+declare
+  [r:variable] record;
+  [c:variable] cursor for select 1 as f;
+begin
+  select 1 as f into [r:variable];
+  [r:variable].[f:property] := [r:variable].[f:property] + [p:parameter];
+  [blk:namespace].[r:variable].[f:property] := [blk:namespace].[r:variable].["f":property];
+  for [item:variable] in [c:variable] loop
+    [r:variable].["f":property] := [item:variable].[f:property];
+  end loop;
+  return [r:variable].[f:property];
+end $$
