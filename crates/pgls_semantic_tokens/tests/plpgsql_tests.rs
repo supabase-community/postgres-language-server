@@ -62,6 +62,7 @@ impl Function<'_> {
             );
         }
         tokens.sort_by_key(|token| token.range.start());
+        assert_no_overlap(&tokens);
         tokens
     }
 
@@ -83,6 +84,16 @@ impl Function<'_> {
             result.insert(usize::from(token.range.start()), '[');
         }
         result
+    }
+}
+
+/// Tokens that overlap are invalid in the LSP: each starts after the one before it ends.
+fn assert_no_overlap(tokens: &[SemanticToken]) {
+    for pair in tokens.windows(2) {
+        assert!(
+            pair[0].range.end() <= pair[1].range.start(),
+            "overlapping tokens: {pair:?}"
+        );
     }
 }
 

@@ -173,6 +173,7 @@ fn function_references_in(
                 }
                 Reference::Parameter { index, .. } => format!("parameter {index}"),
                 Reference::Variable { index, .. } => format!("variable {index}"),
+                Reference::Label { index, .. } => format!("label {index}"),
                 Reference::EnumLiteral { type_info, .. } => {
                     format!("enum literal {}.{}", type_info.schema, type_info.name)
                 }

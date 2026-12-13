@@ -6,8 +6,8 @@ use pgls_treesitter::TreesitterContext;
 
 use crate::{contextual_priority::ContextualPriority, to_markdown::ToHoverMarkdown};
 
-/// A parameter of the function whose body the statement is in, or a variable of a PL/pgSQL
-/// function, which aren't in the snapshot.
+/// A parameter of the function whose body the statement is in, or a variable or label of a
+/// PL/pgSQL function, which aren't in the snapshot.
 #[derive(Debug)]
 pub(crate) struct Variable {
     pub name: String,
@@ -28,6 +28,12 @@ pub(crate) enum VariableKind {
         /// from the line of the opening `$$` of the body. `None` for the variables that
         /// PL/pgSQL declares itself.
         lineno: Option<i32>,
+    },
+    /// The label of a block or loop.
+    Label {
+        of_loop: bool,
+        /// The line of the block or loop, counted like that of a variable.
+        lineno: i32,
     },
 }
 
@@ -64,6 +70,20 @@ impl Variable {
             function: function.function_name.clone(),
         })
     }
+
+    /// The PL/pgSQL label at `index` of the names of `function`.
+    pub(crate) fn label(function: &FunctionContext, index: usize) -> Option<Self> {
+        let label = function.plpgsql.as_ref()?.names.labels.get(index)?;
+        Some(Self {
+            name: label.name.clone(),
+            type_name: None,
+            kind: VariableKind::Label {
+                of_loop: label.of_loop,
+                lineno: label.lineno,
+            },
+            function: function.function_name.clone(),
+        })
+    }
 }
 
 impl ToHoverMarkdown for Variable {
@@ -81,6 +101,11 @@ impl ToHoverMarkdown for Variable {
         _snapshot: &Snapshot,
     ) -> Result<bool, std::fmt::Error> {
         let kind = match &self.kind {
+            VariableKind::Label { of_loop, .. } => {
+                let of = if *of_loop { "loop" } else { "block" };
+                writeln!(writer, "label of a {of}")?;
+                return Ok(true);
+            }
             VariableKind::Parameter { .. } => "parameter",
             VariableKind::Plpgsql { kind, .. } => match kind {
                 PlpgsqlVariableKind::Variable => "variable",
@@ -117,6 +142,14 @@ impl ToHoverMarkdown for Variable {
             )?,
             VariableKind::Plpgsql { lineno: None, .. } => {
                 writeln!(writer, "Declared by PL/pgSQL in function {}", self.function)?;
+            }
+            VariableKind::Label { of_loop, lineno } => {
+                let of = if *of_loop { "loop" } else { "block" };
+                writeln!(
+                    writer,
+                    "Labels the {of} on line {lineno} of function {}",
+                    self.function
+                )?;
             }
         }
         Ok(true)

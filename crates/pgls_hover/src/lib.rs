@@ -26,8 +26,9 @@ pub struct OnHoverParams<'a> {
     /// When one of them is of the hovered kind, hover shows the object it resolves to instead of
     /// the objects found by name.
     pub references: &'a [Reference],
-    /// The function whose body the statement is in, whose parameters and PL/pgSQL variables
-    /// [`Reference::Parameter`] and [`Reference::Variable`] reference. For the names that a
+    /// The function whose body the statement is in, whose parameters, PL/pgSQL variables and
+    /// labels [`Reference::Parameter`], [`Reference::Variable`] and [`Reference::Label`]
+    /// reference. For the names that a
     /// PL/pgSQL function declares, the function that the statement creates.
     pub function: Option<&'a FunctionContext>,
 }

@@ -1,6 +1,6 @@
 ---
 source: crates/pgls_hover/tests/plpgsql_hover_tests.rs
-expression: "FunctionHover :: new(&at(\"totals_block.total\", 0, 2)).snapshot()"
+expression: "FunctionHover ::\nnew(&at(\"totals_block.total\", 0, 2)).in_file(\"\", \"\").snapshot()"
 ---
 # Input
 ```sql
@@ -31,4 +31,13 @@ end $$
 ```
 
 # Hover Results
-No hover information found.
+**`totals_block`**  
+```plain  
+label of a block
+  
+```  
+---    
+```plain  
+Labels the block on line 15 of function totals
+  
+```

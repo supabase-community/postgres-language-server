@@ -482,6 +482,28 @@ impl<'a> Resolver<'a> {
         });
     }
 
+    /// Records a reference to the label that the qualified name `names` at `location` takes its
+    /// first name as, like `outer` of `outer.total`, see
+    /// [`crate::PlpgsqlScope::qualifying_label`].
+    pub(crate) fn record_label(&mut self, names: &[&str], location: i32) {
+        if !self.collects_references() {
+            return;
+        }
+        let (Some(scope), Some(function)) = (self.plpgsql(), self.function) else {
+            return;
+        };
+        let Some(index) =
+            scope.qualifying_label(names, &function.params, self.catalog, self.search_path)
+        else {
+            return;
+        };
+        self.record(Reference::Label {
+            location,
+            span: self.name_parts_span(location, 1),
+            index,
+        });
+    }
+
     /// The name of a select list entry: its alias, or else the name Postgres chooses for it
     /// ([`FigureColname`]). Scalar subqueries the resolver has resolved are named after their
     /// first output column, which is also known when it is a `*`, as in `(select * from t)`.

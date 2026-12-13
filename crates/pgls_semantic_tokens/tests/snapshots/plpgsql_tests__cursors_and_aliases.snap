@@ -3,7 +3,7 @@ source: crates/pgls_semantic_tokens/tests/plpgsql_tests.rs
 expression: function.highlighted()
 ---
 create function cursors(n int, rc refcursor) returns int language plpgsql as $$
-<<blk>>
+<<[blk:namespace]>>
 declare
   [c:variable] cursor ([p:variable] int) for select [p:variable];
   [total:variable] int := 0;

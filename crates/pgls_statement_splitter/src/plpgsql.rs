@@ -416,6 +416,14 @@ impl PlpgsqlSplit {
         sections.next().is_none().then_some(by_dno)
     }
 
+    /// The piece of the body's own block, the outermost one: the first block, after the
+    /// compiler options and the label before it. Takes O(options).
+    pub fn outermost_block(&self) -> Option<usize> {
+        self.pieces.iter().position(|piece| {
+            piece.kind == PlpgsqlPieceKind::Statement(PlpgsqlStatementKind::Block)
+        })
+    }
+
     /// The pieces that the piece at `index` is in, innermost first.
     pub fn ancestors(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
         // A parent comes before its pieces, so this ends.
