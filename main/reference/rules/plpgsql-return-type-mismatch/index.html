@@ -1394,8 +1394,8 @@
 <p><strong>Sources</strong>: inspired by <a href="https://github.com/okbob/plpgsql_check"><code>plpgsql_check/return-composite-mismatch</code></a>, <a href="https://github.com/okbob/plpgsql_check"><code>plpgsql_check/return-query-structure</code></a>, <a href="https://github.com/okbob/plpgsql_check"><code>plpgsql_check/return-next-type</code></a></p>
 <h2 id="description">Description<a class="headerlink" href="#description" title="Permanent link">&para;</a></h2>
 <p>A PL/pgSQL function returns a row that doesn't match its declared result.</p>
-<p>A function that returns a composite type, like a table's row type or several <code>OUT</code>
-parameters, fails when it returns a value that isn't a row (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L3197"><code>exec_stmt_return</code></a>), unless
+<p>A function that returns a composite type, like a table's row type, a domain over a
+composite type or several <code>OUT</code> parameters, fails when it returns a value that isn't a row (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L3197"><code>exec_stmt_return</code></a>), unless
 the value is <code>NULL</code>. A row it returns with <code>RETURN</code> or <code>RETURN NEXT</code>, and the rows of
 <code>RETURN QUERY</code>, also of <code>RETURN QUERY EXECUTE</code> of a constant string, must have the declared
 columns: as many, and each of exactly the declared
