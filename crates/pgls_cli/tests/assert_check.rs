@@ -59,6 +59,49 @@ fn check_into_a_closed_pipe_does_not_panic() {
     assert_eq!(output.status.code(), expected.status.code(), "{stderr}");
 }
 
+/// Diagnostics go to stderr and the summary to stdout. The console flushes every message as it
+/// prints it, so on one terminal they come out in the order they were printed.
+#[cfg(unix)]
+#[test]
+fn check_prints_to_stdout_and_stderr_in_order() {
+    use std::io::{Read, Seek};
+
+    let mut output = tempfile::tempfile().expect("failed to create the output file");
+    let status =
+        std::process::Command::new(assert_cmd::cargo::cargo_bin!("postgres-language-server"))
+            .args([
+                "check",
+                "--config-path",
+                CONFIG_PATH,
+                "--log-level",
+                "none",
+                "--disable-db",
+                "tests/fixtures/test.sql",
+            ])
+            .stdout(output.try_clone().expect("failed to share the output file"))
+            .stderr(output.try_clone().expect("failed to share the output file"))
+            .status()
+            .expect("failed to run CLI");
+    let mut printed = String::new();
+    output.rewind().expect("failed to rewind the output file");
+    output
+        .read_to_string(&mut printed)
+        .expect("failed to read the output file");
+
+    let positions = [
+        "Invalid statement",
+        "Checked 1 file",
+        "Some errors were emitted",
+    ]
+    .map(|text| {
+        printed
+            .find(text)
+            .unwrap_or_else(|| panic!("{text}: {printed}"))
+    });
+    assert!(!status.success(), "{printed}");
+    assert!(positions.is_sorted(), "{printed}");
+}
+
 #[test]
 #[cfg_attr(
     target_os = "windows",
