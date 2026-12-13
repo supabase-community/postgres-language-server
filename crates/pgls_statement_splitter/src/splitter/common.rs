@@ -7,6 +7,8 @@ use super::{
     dml::{cte, explain, query},
 };
 
+/// The statement ends before the current token: at the end of the text, or at a blank line in a
+/// parenthesis that's never closed, see [`Splitter::parenthesis`].
 #[derive(Debug)]
 pub(crate) struct ReachedEOFException;
 
@@ -205,17 +207,32 @@ impl Splitter<'_> {
         }
     }
 
+    /// Skips a parenthesis, up to its `)`.
+    ///
+    /// A `(` that no `)` closes before the end of the text, e.g. one being typed in `insert into t
+    /// (id) values (1,` above other statements, ends its statement at the first blank line in it
+    /// that a statement keyword follows, see [`Splitter::FIRST_KEYWORDS`]. The text after it is
+    /// split as on its own. psql would send the rest of the file as one statement, which Postgres
+    /// rejects, so no text that parses changes. Only the innermost open `(` counts: a blank line
+    /// in a parenthesis that's closed, e.g. in `f((a,\n\nselect b), c`, keeps it whole.
+    ///
+    /// Cost: per token, a look back over the trivia before it, and at a blank line before a
+    /// statement keyword, two binary searches in [`Splitter::unclosed_parens`].
     pub(crate) fn parenthesis(&mut self) -> SplitterResult {
         // Without the `(`, e.g. in half-written SQL, there's no `)` to look for: the next one
         // could be statements away.
         if self.current() != SyntaxKind::L_PAREN {
             return self.expect(SyntaxKind::L_PAREN);
         }
+        let open = self.current_pos;
         self.advance()?;
 
-        let mut depth = 1;
+        let mut depth: usize = 1;
 
         loop {
+            if self.at_unclosed_parenthesis_end(open, depth) {
+                return Err(ReachedEOFException);
+            }
             match self.current() {
                 SyntaxKind::L_PAREN => {
                     self.advance()?;
@@ -235,6 +252,66 @@ impl Splitter<'_> {
         }
 
         Ok(())
+    }
+
+    /// Whether the walk of [`Splitter::parenthesis`] from the `(` at `open`, `depth` parentheses
+    /// deep at the current token, ends before it: a statement keyword follows a blank line, and
+    /// the innermost open `(` is never closed. The open `(` that are never closed are the
+    /// outermost ones, as closing one closes those in it, so that's all `depth` of them.
+    fn at_unclosed_parenthesis_end(&self, open: usize, depth: usize) -> bool {
+        let Some(next) = self.after_blank_line() else {
+            return false;
+        };
+        if !Self::FIRST_KEYWORDS.contains(&self.kind(next)) {
+            return false;
+        }
+        let unclosed = self.unclosed_parens();
+        let open_unclosed = unclosed.partition_point(|&token| token < self.current_pos)
+            - unclosed.partition_point(|&token| token < open);
+        open_unclosed == depth
+    }
+
+    /// The token after the blank line that is the current token or right before it, ignoring
+    /// trivia. A blank line is trivia in the first pass and a token in the recovery pass, see
+    /// [`Splitter::is_trivia`].
+    fn after_blank_line(&self) -> Option<usize> {
+        let blank = |idx: usize| {
+            self.kind(idx) == SyntaxKind::LINE_ENDING && self.lexed.line_ending_count(idx) >= 2
+        };
+        if blank(self.current_pos) {
+            return (self.current_pos + 1..self.lexed.len()).find(|&idx| !self.is_trivia(idx));
+        }
+        (0..self.current_pos)
+            .rev()
+            .take_while(|&idx| self.is_trivia(idx))
+            .any(blank)
+            .then_some(self.current_pos)
+    }
+
+    /// The `(` tokens that no `)` closes before the end of the text, ordered. A `)` after a psql
+    /// meta-command or COPY data closes one before it too, though the statement ends at them
+    /// anyway: this way whether a `(` is closed depends on the parentheses after it alone, which
+    /// [`crate::split_edited`] relies on.
+    ///
+    /// Cost: computed on first use, one walk back over the tokens with a counter, and a token
+    /// index per `(` that's never closed.
+    fn unclosed_parens(&self) -> &[usize] {
+        self.unclosed_parens.get_or_init(|| {
+            // Walking back, a `(` is closed by one of the `)` after it that no `(` between
+            // closes.
+            let mut closing: usize = 0;
+            let mut unclosed = Vec::new();
+            for idx in (0..self.lexed.len()).rev() {
+                match self.kind(idx) {
+                    SyntaxKind::R_PAREN => closing += 1,
+                    SyntaxKind::L_PAREN if closing > 0 => closing -= 1,
+                    SyntaxKind::L_PAREN => unclosed.push(idx),
+                    _ => {}
+                }
+            }
+            unclosed.reverse();
+            unclosed
+        })
     }
 
     /// Skips the rest of a statement up to its `;` or the next statement start, see
@@ -268,11 +345,23 @@ impl Splitter<'_> {
                     self.block()?;
                 }
                 SyntaxKind::L_PAREN => {
+                    let parenthesised_query = self.at_parenthesised_query();
+                    // The query after CTEs in parentheses, e.g. `WITH c AS (...) (SELECT ...)`,
+                    // rather than the query of a CTE after `AS [[NOT] MATERIALIZED]`: like a
+                    // query keyword, it ends the CTEs.
+                    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12868
+                    if parenthesised_query
+                        && !matches!(
+                            self.look_back(),
+                            Some(SyntaxKind::AS_KW | SyntaxKind::MATERIALIZED_KW)
+                        )
+                    {
+                        cte_query = false;
+                    }
                     // The query of `INSERT INTO t (SELECT ...)` in parentheses, rather than the
                     // column list.
                     // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12269
-                    let query =
-                        within.contains(&SyntaxKind::INSERT_KW) && self.at_parenthesised_query();
+                    let query = within.contains(&SyntaxKind::INSERT_KW) && parenthesised_query;
                     self.parenthesis()?;
                     if query {
                         within = within.map(Self::insert_query);
