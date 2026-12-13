@@ -21,14 +21,13 @@ begin
   -- Not a string.
   execute 'delete from t where id = ' || n;
   execute 'delete from t where id = any(''' || ids || ''')';
-  -- Not a parameter: variables aren't followed.
+  -- A variable with a constant value.
   execute 'delete from ' || v;
   -- An OUT parameter, and a parameter that the function assigns.
   execute 'select ' || deleted;
   sanitized := quote_ident(sanitized);
   execute 'delete from ' || sanitized;
-  -- Not an operand of the concatenation: function calls and casts aren't followed.
-  execute 'delete from ' || upper(tab);
+  -- A cast to a type that isn't a string.
   execute 'delete from ' || tab::regclass;
   -- Static SQL.
   delete from t where name = tab;

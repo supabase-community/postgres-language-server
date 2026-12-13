@@ -137,9 +137,13 @@ impl PlpgsqlUsage {
     /// Whether the body may assign the datum `dno`: it does, a `CALL` may pass it to an `OUT`
     /// parameter, or not every statement was looked at.
     pub fn may_be_assigned(&self, dno: usize) -> bool {
-        !self.complete
-            || self.assigned.get(dno).copied().unwrap_or(true)
-            || self.call_arguments.get(dno).copied().unwrap_or(true)
+        self.assigned.get(dno).copied().unwrap_or(true) || self.may_be_call_argument(dno)
+    }
+
+    /// Whether a `CALL` may pass the datum `dno` to an `OUT` parameter, which assigns it, or
+    /// not every statement was looked at.
+    pub fn may_be_call_argument(&self, dno: usize) -> bool {
+        !self.complete || self.call_arguments.get(dno).copied().unwrap_or(true)
     }
 
     /// Marks the datum `dno` and its members as assigned, see [`PLpgSqlDatum::members`].
