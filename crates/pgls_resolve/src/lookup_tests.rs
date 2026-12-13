@@ -325,6 +325,7 @@ fn parameters_of_sql_functions_are_not_columns() {
             type_schema: None,
             type_name: "int8".into(),
             is_array: false,
+            mode: pgls_query::protobuf::FunctionParameterMode::FuncParamIn,
         }],
         plpgsql: None,
         volatility: None,

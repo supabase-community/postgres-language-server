@@ -120,7 +120,9 @@ impl LinterRule for NoUnassignedRecord {
             }
             let Some(range) = plpgsql
                 .locations()
-                .and_then(|locations| locations.variables.get(dno)?.name)
+                .variables
+                .get(dno)
+                .and_then(|variable| variable.name)
                 .filter(|range| Self::is_declared_record(ctx.sql(), *range))
             else {
                 continue;

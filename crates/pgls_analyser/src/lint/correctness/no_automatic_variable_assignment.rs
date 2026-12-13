@@ -103,10 +103,7 @@ impl LinterRule for NoAutomaticVariableAssignment {
                 let Some(name) = function.datums.get(dno).and_then(|datum| datum.name()) else {
                     continue;
                 };
-                let span = plpgsql
-                    .locations()
-                    .and_then(|locations| locations.statements.get(index)?.range)
-                    .or_else(|| plpgsql.body_range());
+                let span = plpgsql.statement_range(index);
                 diagnostics.push(
                     LinterDiagnostic::new(
                         rule_category!(),

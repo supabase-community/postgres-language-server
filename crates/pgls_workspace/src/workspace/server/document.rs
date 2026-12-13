@@ -9,7 +9,7 @@ use pgls_query_ext::{
     function_body::{EmbeddedKind, OffsetMap},
     plpgsql_body::{PlpgsqlBody, UncompiledStatement},
 };
-use pgls_statement_splitter::{SplitResult, TextChange};
+use pgls_statement_splitter::{SplitResult, TextChange, plpgsql::PlpgsqlSlot};
 use pgls_suppressions::Suppressions;
 use pgls_text_size::{TextRange, TextSize};
 use pgls_walk::{AnalysableStatement, UnparsableStatement};
@@ -608,20 +608,28 @@ impl Document {
     /// unless `position` is in the body of the PL/pgSQL function that the top-level statement
     /// `stmt` creates, or of the `DO` block it is.
     ///
-    /// If the body compiles, its statements and expressions are embedded statements, and the
-    /// rest of it is PL/pgSQL, where nothing is completed: keywords, labels and declarations. If
-    /// it doesn't, like while a statement is typed, the statement or expression at `position` is
-    /// read from the text of the body, with the variables declared before it, see
-    /// [`PlpgsqlBody::uncompiled_at`]. Only completions see it, and its tree isn't cached: its
-    /// text changes with every keystroke, and nothing removes it from the cache.
+    /// At the start of a statement of the body and at the type of a declaration, the statement
+    /// is the word at `position`, with where it is, see [`PlpgsqlBody::slot_at`]. Elsewhere, if
+    /// the body compiles, its statements and expressions are embedded statements, and the rest
+    /// of it is PL/pgSQL, where nothing is completed: keywords, labels and names. If it doesn't,
+    /// like while a statement is typed, the statement or expression at `position` is read from
+    /// the text of the body, with the variables declared before it, see
+    /// [`PlpgsqlBody::uncompiled_at`]. Only completions see these statements, and their trees
+    /// aren't cached: their text changes with every keystroke, and nothing removes them from the
+    /// cache.
     ///
-    /// Cost: the cached body of `stmt`. If it doesn't compile, a tree-sitter parse of the
-    /// statement at `position`.
+    /// Cost: the cached body of `stmt`, and a lookup of the word at `position` in its split. At
+    /// a word or in a body that doesn't compile, a tree-sitter parse of the statement at
+    /// `position`.
     pub(crate) fn completion_statement(
         &self,
         stmt: DocumentStatement,
         position: TextSize,
-    ) -> Option<(DocumentStatement, Arc<tree_sitter::Tree>)> {
+    ) -> Option<(
+        DocumentStatement,
+        Arc<tree_sitter::Tree>,
+        Option<PlpgsqlSlot>,
+    )> {
         let body = if stmt.is_embedded() {
             None
         } else {
@@ -632,15 +640,30 @@ impl Document {
         };
         let Some((parsed, body)) = body else {
             let tree = self.tree(&stmt);
-            return Some((stmt, tree));
+            return Some((stmt, tree, None));
         };
+        if let Some((word, slot)) = body.slot_at(position - stmt.range.start()) {
+            let word = DocumentStatement {
+                id: stmt.id.create_child(&word.sql),
+                range: word.range + stmt.range.start(),
+                offsets: word.offsets,
+                kind: Some(word.kind),
+                function: None,
+            };
+            let tree = self.cache.uncached_tree(&word.id);
+            return Some((word, tree, Some(slot)));
+        }
         if body.function().is_some() {
             return None;
         }
         let ast = parsed.as_ref().as_ref().ok()?;
-        let UncompiledStatement { statement, blocks } =
-            body.uncompiled_at(position - stmt.range.start())?;
-        let function = pgls_resolve::FunctionContext::uncompiled_plpgsql(ast, &body, blocks);
+        let UncompiledStatement {
+            statement,
+            blocks,
+            labels,
+        } = body.uncompiled_at(position - stmt.range.start())?;
+        let function =
+            pgls_resolve::FunctionContext::uncompiled_plpgsql(ast, &body, blocks, labels);
         let uncompiled = DocumentStatement {
             id: stmt.id.create_child(&statement.sql),
             range: statement.range + stmt.range.start(),
@@ -649,7 +672,7 @@ impl Document {
             function: function.map(Arc::new),
         };
         let tree = self.cache.uncached_tree(&uncompiled.id);
-        Some((uncompiled, tree))
+        Some((uncompiled, tree, None))
     }
 
     /// The first statement with the id `id`. Only the top-level statement that it is or that it
@@ -726,23 +749,16 @@ impl Document {
     /// body. `None` for one that isn't found, like `found`. `None` if `stmt` is neither or its
     /// body doesn't compile.
     ///
-    /// Cost: O(statement), to scan it for the parameters and locate the declarations of the body,
-    /// see [`PlpgsqlBody::locate`]. The body is cached.
+    /// Cost: O(statement), to locate the declarations of the body, see [`PlpgsqlBody::locate`].
+    /// The body is cached.
     pub(crate) fn plpgsql_declarations(
         &self,
         stmt: &DocumentStatement,
     ) -> Option<Vec<Option<TextRange>>> {
         let body = self.cache.plpgsql(&stmt.id, self.generation)?;
         let function = body.function()?;
-        let parsed = self.parse(stmt);
-        let ast = parsed.as_ref().as_ref().ok()?;
         // The parameters are the first datums. A `DO` block has none.
-        let parameters = match ast.as_ref() {
-            pgls_query::NodeEnum::CreateFunctionStmt(create_fn) => {
-                body.parameter_names(create_fn, self.sql(stmt))
-            }
-            _ => Vec::new(),
-        };
+        let parameters = body.parameter_names();
         let locations = body.locate(function);
         let declarations = locations
             .variables

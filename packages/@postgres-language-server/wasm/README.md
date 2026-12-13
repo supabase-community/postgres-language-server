@@ -14,10 +14,10 @@ bun add @postgres-language-server/wasm
 
 This package provides two separate APIs. Choose the one that fits your use case:
 
-| API                | Use Case                                    | Import Path                                |
-| ------------------ | ------------------------------------------- | ------------------------------------------ |
-| **Workspace**      | Direct parse, lint, format, complete, hover | `@postgres-language-server/wasm/workspace` |
-| **LanguageServer** | Full LSP JSON-RPC protocol                  | `@postgres-language-server/wasm/lsp`       |
+| API                | Use Case                                                            | Import Path                                |
+| ------------------ | ------------------------------------------------------------------- | ------------------------------------------ |
+| **Workspace**      | Direct parse, lint, format, complete, hover, definition, references | `@postgres-language-server/wasm/workspace` |
+| **LanguageServer** | Full LSP JSON-RPC protocol                                          | `@postgres-language-server/wasm/lsp`       |
 
 Each API manages its own workspace independently. Use one or the other, not both.
 
@@ -199,21 +199,23 @@ lsp.handleMessage({
 
 ### Workspace
 
-| Method                      | Description                                 |
-| --------------------------- | ------------------------------------------- |
-| `parse(sql: string)`        | Parse SQL, returns array of error messages  |
-| `splitStatements(sql)`      | Split SQL into statements with byte offsets |
-| `insertFile(path, content)` | Add or update a file in the workspace       |
-| `removeFile(path)`          | Remove a file from the workspace            |
-| `lint(path)`                | Get diagnostics for a file                  |
-| `format(path, options?)`    | Format a file, returns `FormatResult`       |
-| `formatSql(sql, options?)`  | Format a SQL string, returns `FormatResult` |
-| `complete(path, offset)`    | Get completions at position                 |
-| `hover(path, offset)`       | Get hover info at position                  |
-| `configure(configuration)`  | Set the configuration                       |
-| `setSchema(json)`           | Set database schema                         |
-| `clearSchema()`             | Clear the current schema                    |
-| `version()`                 | Get library version                         |
+| Method                                         | Description                                 |
+| ---------------------------------------------- | ------------------------------------------- |
+| `parse(sql: string)`                           | Parse SQL, returns array of error messages  |
+| `splitStatements(sql)`                         | Split SQL into statements with byte offsets |
+| `insertFile(path, content)`                    | Add or update a file in the workspace       |
+| `removeFile(path)`                             | Remove a file from the workspace            |
+| `lint(path)`                                   | Get diagnostics for a file                  |
+| `format(path, options?)`                       | Format a file, returns `FormatResult`       |
+| `formatSql(sql, options?)`                     | Format a SQL string, returns `FormatResult` |
+| `complete(path, offset)`                       | Get completions at position                 |
+| `hover(path, offset)`                          | Get hover info at position                  |
+| `definition(path, offset)`                     | Get the declaration of the name at position |
+| `references(path, offset, includeDeclaration)` | Get the uses of the name at position        |
+| `configure(configuration)`                     | Set the configuration                       |
+| `setSchema(json)`                              | Set database schema                         |
+| `clearSchema()`                                | Clear the current schema                    |
+| `version()`                                    | Get library version                         |
 
 The top-level `format(sql, options?)` function returns a `Promise<string>` with the formatted SQL.
 
@@ -232,6 +234,7 @@ The top-level `format(sql, options?)` function returns a `Promise<string>` with 
 - `textDocument/didClose`
 - `textDocument/completion`
 - `textDocument/hover`
+- `textDocument/definition`, `textDocument/references`: variables, parameters and labels of PL/pgSQL functions
 - `textDocument/codeAction`: the fixes of the lint diagnostics at the cursor, an action that suppresses each of them, and with `context.only` set to `source.fixAll.pgls`, an action that applies all safe fixes
 - `workspace/didChangeConfiguration`, with the configuration as `settings`
 - `pgls/setSchema` (custom notification)

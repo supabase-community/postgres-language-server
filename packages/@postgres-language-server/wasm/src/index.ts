@@ -3,7 +3,8 @@
  *
  * This package provides two independent APIs:
  *
- * 1. **Workspace API** - Direct access to parse, lint, format, complete, hover
+ * 1. **Workspace API** - Direct access to parse, lint, format, complete, hover, definition,
+ *    references
  *    ```ts
  *    import { createWorkspace } from '@postgres-language-server/wasm/workspace';
  *    ```
@@ -28,6 +29,7 @@ export type {
   CompletionItem,
   FormatOptions,
   FormatResult,
+  Range,
   Snapshot,
   Statement,
   WorkspaceOptions,

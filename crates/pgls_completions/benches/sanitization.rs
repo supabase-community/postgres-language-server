@@ -40,6 +40,7 @@ fn to_params<'a>(
         text,
         tree,
         function: None,
+        plpgsql_slot: None,
     }
 }
 

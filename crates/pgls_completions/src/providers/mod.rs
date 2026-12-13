@@ -8,6 +8,7 @@ mod policies;
 mod roles;
 mod schemas;
 mod tables;
+mod types;
 
 pub(crate) use columns::*;
 pub(crate) use functions::*;
@@ -18,3 +19,4 @@ pub(crate) use policies::*;
 pub(crate) use roles::*;
 pub(crate) use schemas::*;
 pub(crate) use tables::*;
+pub(crate) use types::*;

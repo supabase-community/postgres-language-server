@@ -80,9 +80,9 @@ pub struct PlpgsqlVariable {
     /// The index of the variable in [`PLpgSqlFunction::datums`].
     pub dno: usize,
     /// The variable's type in `pg_catalog`, like `int4` or `_text`, if it is certain. `None` for
-    /// records, `NEW` and `OLD`, the `TG_` variables, `%TYPE` and `%ROWTYPE`, and any type outside
-    /// `pg_catalog`, which libpg_query reads as `record` because it has no catalog. In a body that
-    /// doesn't compile, the type as written.
+    /// records, `NEW` and `OLD`, `%TYPE` and `%ROWTYPE`, and any type outside `pg_catalog`, which
+    /// libpg_query reads as `record` because it has no catalog. In a body that doesn't compile,
+    /// the type as written.
     pub type_name: Option<String>,
     /// The type as the declaration writes it, like `int[]` or `users%rowtype`, see
     /// [`VariableLocation::declared_type`].
@@ -125,11 +125,16 @@ pub enum PlpgsqlVariableKind {
 
 impl PlpgsqlVariable {
     /// The variable that `var` declares, with its type if libpg_query knows it with certainty.
+    /// The `TG_` variables have the fixed types that PL/pgSQL declares them with
+    /// ([`plpgsql_compile_callback`]), like `text` for `TG_OP` and `_text` for `TG_ARGV`, and
+    /// only get their values when the function reads them ([`plpgsql_fulfill_promise`]).
+    ///
+    /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L506
+    /// [`plpgsql_fulfill_promise`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L1384
     fn of_var(dno: usize, var: &PLpgSqlVar) -> Self {
         // A type libpg_query couldn't resolve has no OID, like `users%rowtype` or `x%type`.
         let type_name = var.datatype.as_ref().and_then(|datatype| {
-            (var.promise() == PLpgSqlPromiseType::PlpgsqlPromiseNone
-                && datatype.typoid != 0
+            (datatype.typoid != 0
                 && datatype.ttype() == PLpgSqlTypeType::PlpgsqlTtypeScalar
                 && datatype.typtype != "p")
                 .then(|| datatype.typname.clone())
@@ -228,6 +233,9 @@ impl PlpgsqlVariable {
 pub struct PlpgsqlNames {
     /// The variables of the function besides its parameters, in the order of their declaration.
     pub variables: Vec<PlpgsqlVariable>,
+    /// Where each parameter of [`FunctionContext::params`] is declared by its name in the
+    /// signature, see [`PlpgsqlBody::parameter_names`]. Empty for a `DO` block.
+    parameters: Vec<Option<TextRange>>,
     /// The blocks of names: of the function, of each block, loop over a variable it declares,
     /// exception section, and of the arguments of cursors. Each block's parent comes before it.
     blocks: Vec<Block>,
@@ -884,10 +892,23 @@ impl PlpgsqlNames {
         labelled
     }
 
-    /// The names of the variables and labels where they are declared, as references to them, in
-    /// the statement that creates the function, see [`PlpgsqlVariable::declaration`] and
+    /// The names of the parameters, variables and labels where they are declared, as references
+    /// to them, in the statement that creates the function, see
+    /// [`PlpgsqlBody::parameter_names`], [`PlpgsqlVariable::declaration`] and
     /// [`PlpgsqlLabel::declaration`].
     pub fn declarations(&self) -> impl Iterator<Item = Reference> + '_ {
+        let parameters = self
+            .parameters
+            .iter()
+            .enumerate()
+            .filter_map(|(index, span)| {
+                let span = (*span)?;
+                Some(Reference::Parameter {
+                    location: i32::try_from(u32::from(span.start())).ok()?,
+                    span: Some(span),
+                    index,
+                })
+            });
         let variables = self
             .variables
             .iter()
@@ -911,7 +932,7 @@ impl PlpgsqlNames {
                 index,
             })
         });
-        variables.chain(labels)
+        parameters.chain(variables).chain(labels)
     }
 
     /// The names that the statements of the body name without an expression for them, as
@@ -1066,6 +1087,7 @@ impl PlpgsqlScope {
         Self {
             names: Arc::new(PlpgsqlNames {
                 variables: Vec::new(),
+                parameters: Vec::new(),
                 blocks: Vec::new(),
                 labels: Vec::new(),
                 aliases: Some(Vec::new()),
@@ -1165,6 +1187,30 @@ impl PlpgsqlScope {
     /// [`make_case`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L4041
     pub fn visible_variables(&self) -> Vec<&PlpgsqlVariable> {
         self.variables_of(self.blocks())
+    }
+
+    /// The `ALIAS FOR` declarations whose names an unqualified name at the expression can refer
+    /// to, in source order, of each name one: those of the blocks around the expression declared
+    /// before it that no variable or alias of an inner block hides, and those whose block isn't
+    /// known, like in a body that doesn't compile, see [`PlpgsqlNames::lookup_at`].
+    ///
+    /// Cost: O(aliases × (variables of the enclosing blocks + aliases)).
+    pub fn visible_aliases(&self) -> Vec<&PlpgsqlAlias> {
+        let mut names = std::collections::HashSet::new();
+        self.names
+            .aliases
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|alias| {
+                let names_target = alias
+                    .scope
+                    .as_ref()
+                    .and_then(|scope| scope.target)
+                    .unwrap_or(PlpgsqlName::Alias);
+                self.lookup(&alias.name) == Some(names_target) && names.insert(alias.name.as_str())
+            })
+            .collect()
     }
 
     /// The variables that `label.name` can refer to at the expression: of the enclosing blocks
@@ -1376,19 +1422,18 @@ impl FunctionContext {
         let Reference::Field { record, name, .. } = reference else {
             return None;
         };
-        let row = match self.params.get(*record) {
-            Some(param) => param.row_type(catalog, search_path),
-            None => {
-                let scope = self.plpgsql.as_ref()?;
-                let index = scope
-                    .names
+        let record = if *record < self.params.len() {
+            PlpgsqlName::Param(*record)
+        } else {
+            let names = &self.plpgsql.as_ref()?.names;
+            PlpgsqlName::Variable(
+                names
                     .variables
                     .iter()
-                    .position(|variable| variable.dno == *record)?;
-                scope.row_type(index, catalog, search_path)
-            }
-        }
-        .filter(|row| row.kind == Some(TypeKind::Composite))?;
+                    .position(|variable| variable.dno == *record)?,
+            )
+        };
+        let row = self.plpgsql_row_type(record, catalog, search_path)?;
         let column = row
             .attributes
             .as_ref()?
@@ -1396,6 +1441,48 @@ impl FunctionContext {
             .find(|column| column.name == *name)?
             .clone();
         Some((row, column))
+    }
+
+    /// The row type of the record that the names `record` name in the PL/pgSQL expression of
+    /// this context, if it is known, like `r` and `label.r` of `r.f` and `label.r.f`, or a
+    /// parameter: see [`Self::plpgsql_field`]. `None` if they name no record, like a scalar
+    /// variable or a label.
+    ///
+    /// Cost: a lookup of the qualified name, see [`PlpgsqlNames::lookup_qualified_at`], a type
+    /// lookup, and one per domain.
+    pub fn plpgsql_record_type(
+        &self,
+        record: &[&str],
+        catalog: &Catalog,
+        search_path: &[String],
+    ) -> Option<TypeInfo> {
+        let scope = self.plpgsql.as_ref()?;
+        // The lookup takes the field after the record as one more name.
+        let names: Vec<&str> = record.iter().copied().chain([""]).collect();
+        let (found, taken) = scope.lookup_qualified(&names, &self.params, catalog, search_path)?;
+        if taken != record.len() {
+            return None;
+        }
+        self.plpgsql_row_type(found, catalog, search_path)
+    }
+
+    /// The row type of the record `record`, if it is known, see [`Self::plpgsql_field`].
+    ///
+    /// Cost: a type lookup, and one per domain.
+    fn plpgsql_row_type(
+        &self,
+        record: PlpgsqlName,
+        catalog: &Catalog,
+        search_path: &[String],
+    ) -> Option<TypeInfo> {
+        match record {
+            PlpgsqlName::Param(index) => self.params.get(index)?.row_type(catalog, search_path),
+            PlpgsqlName::Variable(index) => {
+                self.plpgsql.as_ref()?.row_type(index, catalog, search_path)
+            }
+            PlpgsqlName::Alias => None,
+        }
+        .filter(|row| row.kind == Some(TypeKind::Composite))
     }
 
     /// The statements and expressions of `body`, the PL/pgSQL body of `stmt`, where
@@ -1588,16 +1675,19 @@ impl FunctionContext {
     /// The PL/pgSQL function of `stmt`, whose body `body` doesn't compile, with the names in scope
     /// at a statement of it that were read from its split, see [`PlpgsqlBody::uncompiled_at`]: its
     /// parameters, `FOUND`, and the variables of `blocks`, the blocks around the statement,
-    /// outermost first, with the types as written. `None` if `stmt` isn't a `CREATE FUNCTION`,
-    /// `CREATE PROCEDURE` or `DO`, or a parameter can't be read.
+    /// outermost first, with the types as written, and `labels`, the label of each block.
+    /// `None` if `stmt` isn't a `CREATE FUNCTION`, `CREATE PROCEDURE` or `DO`, or a parameter
+    /// can't be read.
     ///
     /// Only completions use it: the walk and the rules only see bodies that compile.
     ///
-    /// Cost: O(variables + declarations of the body).
+    /// Cost: O(variables + declarations of the body), and a parse of the type of each variable,
+    /// see [`PlpgsqlVariable::row_type`].
     pub fn uncompiled_plpgsql(
         stmt: &NodeEnum,
         body: &PlpgsqlBody,
         blocks: Vec<Vec<DeclaredVariable>>,
+        labels: Vec<Option<String>>,
     ) -> Option<FunctionContext> {
         let (function_name, params, volatility) = Self::plpgsql_signature(stmt)?;
         let mut variables = vec![PlpgsqlVariable {
@@ -1618,7 +1708,7 @@ impl FunctionContext {
             variables: vec![0],
             implicit: true,
         }];
-        for block in blocks {
+        for (block, label) in blocks.into_iter().zip(labels) {
             let parent = scopes.len() - 1;
             let mut indices = Vec::with_capacity(block.len());
             for DeclaredVariable { name, type_name } in block {
@@ -1629,21 +1719,30 @@ impl FunctionContext {
                 } else {
                     PlpgsqlVariableKind::Cursor
                 };
-                variables.push(PlpgsqlVariable {
+                let mut variable = PlpgsqlVariable {
                     name,
                     lineno: 0,
                     dno: variables.len(),
-                    declared_type: type_name.clone(),
-                    type_name,
+                    declared_type: type_name,
+                    type_name: None,
                     record: false,
                     kind,
                     declaration: None,
                     row_type_name: None,
-                });
+                };
+                // The written type may be a composite type, whose fields are completed.
+                // libpg_query compiles a type outside of `pg_catalog` as a record.
+                variable.row_type_name = variable.declared_row_type_name();
+                variable.record = variable
+                    .row_type_name
+                    .as_ref()
+                    .is_some_and(|(schema, _)| schema.as_deref() != Some("pg_catalog"));
+                variable.type_name = variable.declared_type.clone();
+                variables.push(variable);
             }
             scopes.push(Block {
                 parent: Some(parent),
-                label: None,
+                label,
                 declared_label: None,
                 variables: indices,
                 implicit: false,
@@ -1652,6 +1751,7 @@ impl FunctionContext {
         let block = scopes.len() - 1;
         let names = PlpgsqlNames {
             variables,
+            parameters: Vec::new(),
             blocks: scopes,
             labels: Vec::new(),
             aliases: Some(PlpgsqlNamesBuilder::aliases(body.split(), body.value())),
@@ -1788,6 +1888,7 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
         let declared = builder.alias_scopes(split);
         let mut names = PlpgsqlNames {
             variables: std::mem::take(&mut builder.variables),
+            parameters: body.parameter_names().to_vec(),
             blocks: std::mem::take(&mut builder.blocks),
             labels: std::mem::take(&mut builder.labels),
             aliases: Some(Self::aliases(split, body.value())),

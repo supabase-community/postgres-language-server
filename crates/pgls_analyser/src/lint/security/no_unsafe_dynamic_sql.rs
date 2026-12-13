@@ -106,11 +106,9 @@ impl LinterRule for NoUnsafeDynamicSql {
             else {
                 continue;
             };
-            let statement_range = plpgsql
-                .locations()
-                .and_then(|locations| locations.statements.get(index)?.range);
-            let embedded = plpgsql.locations().and_then(|locations| {
-                let location = locations.statements.get(index)?;
+            let location = plpgsql.locations().statements.get(index);
+            let statement_range = location.and_then(|location| location.range);
+            let embedded = location.and_then(|location| {
                 let expression = location
                     .expressions
                     .iter()
@@ -134,7 +132,7 @@ impl LinterRule for NoUnsafeDynamicSql {
                     .zip(operand.span)
                     .map(|(embedded, span)| embedded.source_range(span))
                     .or(statement_range)
-                    .or_else(|| plpgsql.body_range());
+                    .or(Some(plpgsql.body_range()));
                 let kind = if operand.dno < create_fn.parameters.len() {
                     "Parameter"
                 } else {

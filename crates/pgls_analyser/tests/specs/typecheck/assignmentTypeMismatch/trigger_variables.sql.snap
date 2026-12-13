@@ -1,0 +1,51 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- The variables that PL/pgSQL declares for triggers have fixed types: TG_NARGS is int4, TG_ARGV text[], TG_WHEN text.
+create function typecheck_trigger_variables() returns trigger language plpgsql as $$
+declare
+  n int;
+begin
+  -- expect_lint/assignmentTypeMismatch
+  tg_nargs := current_date;
+  -- expect_lint/assignmentTypeMismatch
+  n := tg_argv;
+  -- expect_lint/assignmentTypeMismatch
+  n := tg_when = 'BEFORE';
+  return null;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable tg_nargs is of type integer but the value is of type date.
+  
+  i There is no assignment cast from date to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
+  
+  i Convert the value explicitly, or change the type of the variable or of the result.
+  
+
+
+lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable n is of type integer but the value is of type text[].
+  
+  i There is no assignment cast from text[] to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
+  
+  i Convert the value explicitly, or change the type of the variable or of the result.
+  
+
+
+lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable n is of type integer but the value is of type boolean.
+  
+  i There is no assignment cast from boolean to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
+  
+  i Convert the value explicitly, or change the type of the variable or of the result.

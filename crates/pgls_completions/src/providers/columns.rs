@@ -45,19 +45,23 @@ pub(crate) fn complete_columns<'a>(
 }
 
 /// The columns of the CTEs and of the subqueries in FROM of the statement, which aren't in the
-/// snapshot. Each is a column of a relation without a schema, named like the CTE or the alias of
-/// the subquery, so that it is filtered and ranked like the columns of the snapshot.
+/// snapshot, and the fields of the record of a PL/pgSQL function before the cursor. Each is a
+/// column of a relation without a schema, named like the CTE, the alias of the subquery or the
+/// record, so that it is filtered and ranked like the columns of the snapshot. The fields of
+/// `label.record` have the label as their schema.
 pub(crate) struct DerivedColumns {
     columns: Vec<Column>,
 }
 
 impl DerivedColumns {
     /// Resolves the query of each CTE and subquery against `catalog`, like hover does, with the
-    /// parameters of `function` in scope in a SQL function body. Without a catalog, there are
-    /// none.
+    /// parameters of `function` in scope in a SQL function body, and looks up the row type of the
+    /// record that the qualifier at the cursor names in a PL/pgSQL function, see
+    /// [`FunctionContext::plpgsql_record_type`]. Without a catalog, there are none.
     ///
     /// Cost: a parse and a resolution of each CTE and subquery of the statement, up to
-    /// [`DERIVED_RELATIONS_MAX`], with the CTEs before it.
+    /// [`DERIVED_RELATIONS_MAX`], with the CTEs before it, and after a qualifier in a PL/pgSQL
+    /// function, the lookup of the record.
     pub(crate) fn new(
         ctx: &TreesitterContext,
         catalog: Option<&Catalog>,
@@ -68,6 +72,24 @@ impl DerivedColumns {
         let Some(catalog) = catalog else {
             return Self { columns };
         };
+
+        if let (Some(function), Some(record)) = (function, ctx.tail_qualifier_sanitized()) {
+            let label = ctx.head_qualifier_sanitized();
+            let names: Vec<&str> = label.iter().chain([&record]).map(String::as_str).collect();
+            let fields = function
+                .plpgsql_record_type(&names, catalog, search_path)
+                .and_then(|row| row.attributes)
+                .unwrap_or_default();
+            columns.extend(fields.into_iter().zip(1..).map(|(field, number)| {
+                Self::column(
+                    field.name,
+                    record.clone(),
+                    label.clone(),
+                    number,
+                    field.type_name,
+                )
+            }));
+        }
 
         let mut executor = TreeSitterQueriesExecutor::new(ctx.tree.root_node(), ctx.text);
         executor.add_query_results::<DerivedRelationMatch>();
@@ -101,29 +123,40 @@ impl DerivedColumns {
                     Some(Type::Named(id)) => catalog.type_by_id(id).found().map(|info| info.name),
                     _ => None,
                 };
-                // Completions read the names, the type name and whether it is a primary key.
-                Column {
-                    name: column.name,
-                    table_name: table_name.clone(),
-                    table_oid: 0,
-                    class_kind: ColumnClassKind::Unknown,
-                    number,
-                    schema_name: String::new(),
-                    type_id: 0,
-                    type_name,
-                    is_nullable: true,
-                    is_primary_key: false,
-                    is_unique: false,
-                    default_expr: None,
-                    generated: Default::default(),
-                    identity: Default::default(),
-                    varchar_length: None,
-                    comment: None,
-                }
+                Self::column(column.name, table_name.clone(), None, number, type_name)
             }));
         }
 
         Self { columns }
+    }
+
+    /// The column `name` of the relation `table_name` in the schema `schema_name`, if any.
+    /// Completions read the names, the type name and whether it is a primary key.
+    fn column(
+        name: String,
+        table_name: String,
+        schema_name: Option<String>,
+        number: i64,
+        type_name: Option<String>,
+    ) -> Column {
+        Column {
+            name,
+            table_name,
+            table_oid: 0,
+            class_kind: ColumnClassKind::Unknown,
+            number,
+            schema_name: schema_name.unwrap_or_default(),
+            type_id: 0,
+            type_name,
+            is_nullable: true,
+            is_primary_key: false,
+            is_unique: false,
+            default_expr: None,
+            generated: Default::default(),
+            identity: Default::default(),
+            varchar_length: None,
+            comment: None,
+        }
     }
 }
 
@@ -1300,6 +1333,7 @@ mod tests {
             type_schema: Some("pg_catalog".to_owned()),
             type_name: type_name.to_owned(),
             is_array,
+            mode: pgls_query::protobuf::FunctionParameterMode::FuncParamIn,
         };
         let function = pgls_resolve::FunctionContext {
             function_name: "fn".to_owned(),
