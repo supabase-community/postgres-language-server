@@ -15,8 +15,10 @@ sequence ([`sequence_open`](https://github.com/postgres/postgres/blob/REL_18_6/s
 often a table named instead of its sequence.
 
 The rule checks the calls of the built-in functions with a constant name, in any
-statement and in function bodies. A name that isn't certainly a table, a view, a
-materialized view or a foreign table isn't reported.
+statement and in function bodies. The name may be cast to `text` or `varchar`, which
+Postgres converts to `regclass` when the call runs ([`text_regclass`](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/regproc.c#L1774)).
+A name that isn't certainly a table, a view, a materialized view, a foreign table, an
+index or a composite type isn't reported.
 
 ## Examples
 

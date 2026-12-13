@@ -6,7 +6,7 @@ use crate::Snapshot;
 
 use super::{Catalog, CatalogBase};
 use crate::Behavior;
-use crate::lookup::{FunctionKind, Lookup, Origin, RelationKind};
+use crate::lookup::{ClassKind, FunctionKind, Lookup, Origin, RelationKind};
 
 fn schema(name: &str) -> crate::Schema {
     crate::Schema {
@@ -696,6 +696,40 @@ fn composite_types_are_not_missing_relations() {
     );
     let point = catalog.type_(None, "point2", &search_path).found().unwrap();
     assert_eq!(point.attributes.unwrap().len(), 2);
+}
+
+#[test]
+fn class_is_the_first_relation_index_or_composite_type_of_the_name() {
+    let search_path = path(&["app", "public"]);
+    let catalog = catalog_after(
+        "create type app.shared as (x int);
+         create sequence public.shared;
+         create index users_name_idx on users (name);
+         create type app.gone as (x int);
+         drop type app.gone;
+         create type app.shell;",
+        &search_path,
+    );
+    let class = |schema, name| catalog.class(schema, name, &search_path);
+    assert_eq!(
+        class(None, "shared"),
+        Lookup::Found(ClassKind::CompositeType)
+    );
+    assert_eq!(
+        class(Some("public"), "shared"),
+        Lookup::Found(ClassKind::Relation(RelationKind::Other))
+    );
+    assert_eq!(
+        class(None, "users"),
+        Lookup::Found(ClassKind::Relation(RelationKind::Table))
+    );
+    assert_eq!(
+        class(None, "users_name_idx"),
+        Lookup::Found(ClassKind::Index)
+    );
+    assert_eq!(class(None, "gone"), Lookup::Unknown);
+    assert_eq!(class(None, "shell"), Lookup::Missing);
+    assert_eq!(class(None, "nothing"), Lookup::Missing);
 }
 
 #[test]
@@ -1585,6 +1619,10 @@ fn create_index_if_not_exists_skips_names_of_other_relations() {
             "create sequence s; create index if not exists s on users (id);",
             "s",
         ),
+        (
+            "create type c as (a int); create index if not exists c on users (id);",
+            "c",
+        ),
     ] {
         assert_eq!(
             after(sql).index(None, name, &search_path),
@@ -1592,9 +1630,6 @@ fn create_index_if_not_exists_skips_names_of_other_relations() {
             "{sql}"
         );
     }
-    // A composite type is a relation, but the catalog doesn't track it as one.
-    let catalog = after("create type c as (a int); create index if not exists c on users (id);");
-    assert_eq!(catalog.index(None, "c", &search_path), Lookup::Unknown);
 
     // On a partitioned table, the indexes of the partitions are skipped with it.
     let catalog = after(

@@ -82,6 +82,27 @@ impl RelationKind {
     }
 }
 
+/// What a name of the namespace of relations (`pg_class`) names. Relations, indexes and
+/// composite types share their names in a schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassKind {
+    Relation(RelationKind),
+    Index,
+    /// A composite type, or a relation that only its row type is known of.
+    CompositeType,
+}
+
+impl ClassKind {
+    /// The kind as a noun with its article, e.g. "an index", for diagnostic messages.
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Relation(kind) => kind.noun(),
+            Self::Index => "an index",
+            Self::CompositeType => "a composite type",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnInfo {
     pub name: String,

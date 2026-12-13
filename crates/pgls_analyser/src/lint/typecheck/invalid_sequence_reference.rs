@@ -1,6 +1,6 @@
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext};
 use pgls_analyse::{RuleSource, declare_lint_rule};
-use pgls_catalog::{Lookup, RelationKind};
+use pgls_catalog::{ClassKind, Lookup, RelationKind};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
 use pgls_query::protobuf::{FuncCall, Node, a_const::Val};
@@ -16,8 +16,10 @@ declare_lint_rule! {
     /// often a table named instead of its sequence.
     ///
     /// The rule checks the calls of the built-in functions with a constant name, in any
-    /// statement and in function bodies. A name that isn't certainly a table, a view, a
-    /// materialized view or a foreign table isn't reported.
+    /// statement and in function bodies. The name may be cast to `text` or `varchar`, which
+    /// Postgres converts to `regclass` when the call runs ([`text_regclass`](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/regproc.c#L1774)).
+    /// A name that isn't certainly a table, a view, a materialized view, a foreign table, an
+    /// index or a composite type isn't reported.
     ///
     /// ## Examples
     ///
@@ -57,8 +59,8 @@ impl LinterRule for InvalidSequenceReference {
             let NodeRef::FuncCall(call) = node else {
                 continue;
             };
-            let Some((function, (name, location))) = Self::sequence_function(call)
-                .zip(call.args.first().and_then(Self::regclass_constant))
+            let Some((function, (name, location))) =
+                Self::sequence_function(call).zip(call.args.first().and_then(Self::name_constant))
             else {
                 continue;
             };
@@ -85,18 +87,17 @@ impl LinterRule for InvalidSequenceReference {
                 [schema, relation] | [_, schema, relation] => (Some(schema.as_str()), relation),
                 _ => continue,
             };
-            let Lookup::Found(relation) =
-                ctx.catalog().relation(schema, relation_name, search_path)
+            let Lookup::Found(kind) = ctx.catalog().class(schema, relation_name, search_path)
             else {
                 continue;
             };
             // A relation of another kind may be a sequence.
-            if relation.kind == RelationKind::Other {
+            if kind == ClassKind::Relation(RelationKind::Other) {
                 continue;
             }
             let span = ctx.tokens().and_then(|tokens| tokens.range_at(location));
-            let kind = relation.kind.noun();
-            let relation = relation.name.as_str();
+            let kind = kind.noun();
+            let relation = relation_name.as_str();
             diagnostics.push(
                 LinterDiagnostic::new(
                     rule_category!(),
@@ -130,21 +131,25 @@ impl InvalidSequenceReference {
         (!call.func_variadic).then_some(function)
     }
 
-    /// The text and the location of a string constant, as written or cast to `regclass`.
-    fn regclass_constant(arg: &Node) -> Option<(&str, i32)> {
+    /// The text and the location of a string constant, as written or cast to `regclass`,
+    /// `text` or `varchar`, which the sequence functions take as a `regclass` (`pg_cast` has
+    /// implicit casts to it from `text` and `varchar`, not from `name` or `bpchar`).
+    fn name_constant(arg: &Node) -> Option<(&str, i32)> {
         let constant = match arg.node.as_ref()? {
             NodeEnum::AConst(constant) => constant,
             NodeEnum::TypeCast(cast) => {
                 let type_name = cast.type_name.as_ref()?;
+                // A cast to `varchar(n)` can cut the name off.
                 if !type_name.array_bounds.is_empty()
-                    || QualifiedName::of_type_name(type_name)?.builtin()? != "regclass"
+                    || !type_name.typmods.is_empty()
+                    || !matches!(
+                        QualifiedName::of_type_name(type_name)?.builtin()?,
+                        "regclass" | "text" | "varchar"
+                    )
                 {
                     return None;
                 }
-                match cast.arg.as_deref()?.node.as_ref()? {
-                    NodeEnum::AConst(constant) => constant,
-                    _ => return None,
-                }
+                return Self::name_constant(cast.arg.as_deref()?);
             }
             _ => return None,
         };

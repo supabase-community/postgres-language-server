@@ -25,7 +25,8 @@ use pgls_query::protobuf::CallStmt;
 
 use crate::Candidates;
 use crate::lookup::{
-    ColumnInfo, FunctionInfo, FunctionKind, IndexInfo, Lookup, RelationInfo, RelationKind, TypeInfo,
+    ClassKind, ColumnInfo, FunctionInfo, FunctionKind, IndexInfo, Lookup, RelationInfo,
+    RelationKind, TypeInfo, TypeKind,
 };
 use crate::typing::TypeId;
 use crate::{CastInfo, OperatorInfo, OperatorKind};
@@ -325,13 +326,30 @@ impl Catalog {
         }
     }
 
-    /// Whether a relation or an index has the name in the schema. Indexes share their namespace
-    /// with tables, views, sequences and composite types, but live in their own map.
-    fn relation_or_index_in(&self, schema: &str, name: &str) -> Lookup<()> {
-        match (self.relation_in(schema, name), self.index_in(schema, name)) {
-            (Lookup::Found(_), _) | (_, Lookup::Found(_)) => Lookup::Found(()),
-            (Lookup::Unknown, _) | (_, Lookup::Unknown) => Lookup::Unknown,
+    /// What the name names in the schema: a relation, an index, or a composite type. Indexes
+    /// share their namespace with tables, views, sequences and composite types, but live in
+    /// their own map, and a composite type is only known as a type.
+    fn class_in(&self, schema: &str, name: &str) -> Lookup<ClassKind> {
+        let relation = match self.relation_in(schema, name) {
+            Lookup::Found(relation) => return Lookup::Found(ClassKind::Relation(relation.kind)),
+            relation => relation,
+        };
+        let index = match self.index_in(schema, name) {
+            Lookup::Found(_) => return Lookup::Found(ClassKind::Index),
+            index => index,
+        };
+        // The row type of a relation has its name, so no sequence can.
+        if let Lookup::Found(TypeInfo {
+            kind: Some(TypeKind::Composite),
+            attributes: Some(_),
+            ..
+        }) = self.type_in(schema, name)
+        {
+            return Lookup::Found(ClassKind::CompositeType);
+        }
+        match (relation, index) {
             (Lookup::Missing, Lookup::Missing) => Lookup::Missing,
+            _ => Lookup::Unknown,
         }
     }
 
@@ -420,8 +438,8 @@ impl Catalog {
     ) -> (String, String) {
         let name = QualifiedName::of_range_var(range_var);
         let in_schema = |schema: &str| {
-            self.relation_or_index_in(schema, name.name)
-                .map(|()| key(schema, name.name))
+            self.class_in(schema, name.name)
+                .map(|_| key(schema, name.name))
         };
         let found = match name.schema {
             Some(schema) => in_schema(schema),
@@ -609,6 +627,22 @@ impl Catalog {
             Some(schema) => self.relation_in(schema, name),
             None => self.search(relation_search_path(search_path), |schema| {
                 self.relation_in(schema, name)
+            }),
+        }
+    }
+
+    /// Looks up what a name of the namespace of relations names, like the `regclass` input
+    /// does. With `schema: None`, the search path is used.
+    pub fn class(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+        search_path: &[String],
+    ) -> Lookup<ClassKind> {
+        match schema {
+            Some(schema) => self.class_in(schema, name),
+            None => self.search(relation_search_path(search_path), |schema| {
+                self.class_in(schema, name)
             }),
         }
     }
