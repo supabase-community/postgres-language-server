@@ -92,6 +92,15 @@ const KEYWORD_LISTS_AVOIDED: &[&str] = &["a_expr", "b_expr"];
 /// [`LrParser::keyword_list_sentences`] puts in. `TableLikeOption` has the most, 10.
 const KEYWORD_RULES_PER_SYMBOL_MAX: usize = 16;
 
+/// How many steps out from the left side of a pair, in its shortest context, the statement may be
+/// that [`LrParser::nested_pair_sentences`] puts in its other places: two reach `with_clause
+/// select_clause` in a SELECT. Three would add 3,800 sentences to the 5,600.
+const STATEMENT_STEPS_MAX: usize = 2;
+
+/// The most places of a statement other than its own that [`LrParser::nested_pair_sentences`]
+/// puts it in. A SELECT has the most, 16.
+const PLACES_PER_STATEMENT_MAX: usize = 32;
+
 /// A sentence of Postgres' grammar whose derivation uses a given rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleSentence {
@@ -186,7 +195,7 @@ impl LrParser {
     /// and per spelling tried, at most [`PARSES_PER_SENTENCE_MAX`]; about 0.5 s in debug.
     pub fn rule_sentences() -> Vec<RuleSentence> {
         let derivations = Derivations::new();
-        derivations.written((2..derivations.rules.lhs.len()).map(|rule| (rule, Vec::new())))
+        derivations.written((2..derivations.rules.lhs.len()).map(|rule| (rule, Vec::new(), None)))
     }
 
     /// One sentence per pair of a rule and a rule of a nonterminal on its right side, like
@@ -201,8 +210,21 @@ impl LrParser {
         derivations.written(
             derivations
                 .pairs()
-                .map(|(rule, at, inner)| (rule, vec![(at, inner)])),
+                .map(|(rule, at, inner)| (rule, vec![(at, inner)], None)),
         )
+    }
+
+    /// The pairs of [`LrParser::rule_pair_sentences`] in a statement, at most
+    /// [`STATEMENT_STEPS_MAX`] steps out in the shortest context of the pair's left side, with
+    /// the statement in each of its other places: inside each statement that takes it, like a
+    /// SELECT after `CREATE VIEW a AS`, `PREPARE a AS` or `INSERT INTO a`, where the shortest
+    /// context is the SELECT on its own. A statement is the symbol of a rule `stmt: symbol`.
+    /// About a fifth as many as the pairs, spelled the same way but without [`Edit`]s.
+    ///
+    /// Cost: about 1.5 s in debug, most of it parsing each sentence.
+    pub fn nested_pair_sentences() -> Vec<RuleSentence> {
+        let derivations = Derivations::new();
+        derivations.written(derivations.nested_pairs())
     }
 
     /// One sentence per pair of a rule of a left-recursive list and a rule of the list in its
@@ -215,7 +237,11 @@ impl LrParser {
     /// and spelling of the few dozen.
     pub fn keyword_list_sentences() -> Vec<RuleSentence> {
         let derivations = Derivations::new();
-        derivations.written(derivations.keyword_lists())
+        derivations.written(
+            derivations
+                .keyword_lists()
+                .map(|(rule, inner)| (rule, inner, None)),
+        )
     }
 }
 
@@ -234,17 +260,21 @@ impl Derivations {
     }
 
     /// The sentences of `rule`s, each with the positions and the rules put in of
-    /// [`Derivations::sentence`], in the first spelling that Postgres parses as one statement.
+    /// [`Derivations::sentence`] and the place of its context, in the first spelling that Postgres
+    /// parses as one statement.
     fn written(
         &self,
-        rules: impl Iterator<Item = (usize, Vec<(usize, usize)>)>,
+        rules: impl Iterator<Item = (usize, Vec<(usize, usize)>, Option<Edit>)>,
     ) -> Vec<RuleSentence> {
         let mut unparsed = 0;
         let sentences = rules
-            .filter_map(|(rule, inner)| {
-                let (sql, parsed) = self.spelled(rule, &inner)?;
+            .filter_map(|(rule, inner, place)| {
+                let (sql, parsed) = self.spelled(rule, &inner, place)?;
                 unparsed += usize::from(!parsed);
-                let rule = self.describe_inner(rule, &inner);
+                let mut rule = self.describe_inner(rule, &inner);
+                if let Some(Edit::Context { rule: place, at, .. }) = place {
+                    rule.push_str(&format!(" in {} at {at}", self.rules.describe(place)));
+                }
                 Some(RuleSentence { rule, sql })
             })
             .collect::<Vec<_>>();
@@ -261,8 +291,14 @@ impl Derivations {
     /// with each of [`Derivations::edits`] as is and then in the other spellings, in at most
     /// [`PARSES_PER_SENTENCE_MAX`] parses. Else the sentence as is and `false`. A sentence the
     /// tables reject is a reading the precedences of `gram.y` remove, which no other spelling or
-    /// context brings back.
-    fn spelled(&self, rule: usize, inner: &[(usize, usize)]) -> Option<(String, bool)> {
+    /// context brings back. With a `place`, an [`Edit::Context`], each spelling has that edit and
+    /// none other.
+    fn spelled(
+        &self,
+        rule: usize,
+        inner: &[(usize, usize)],
+        place: Option<Edit>,
+    ) -> Option<(String, bool)> {
         let swaps = SWAPS
             .iter()
             .filter_map(|&(from, to)| Some((Rules::symbol(from)?, Rules::symbol(to)?)))
@@ -275,13 +311,14 @@ impl Derivations {
         let edits = std::cell::OnceCell::new();
         let each_edit = || {
             std::iter::once_with(|| edits.get_or_init(|| self.edits(rule, inner)))
+                .filter(|_| place.is_none())
                 .flatten()
                 .map(|&edit| Some(edit))
         };
         // Each edit as is first: most need no other spelling.
         let attempts = spellings
             .clone()
-            .map(|spelling| (None, spelling))
+            .map(|spelling| (place, spelling))
             .chain(each_edit().map(|edit| (edit, (&[][..], IDENTIFIERS))))
             .chain(each_edit().flat_map(|edit| {
                 spellings
@@ -451,37 +488,17 @@ impl Derivations {
         for (at, &symbol) in self.body(rule, inner).iter().flatten().enumerate() {
             edits.extend(variants(symbol).map(|rule| Edit::Operand { at, rule }));
         }
-        let mut symbol = self.rules.lhs.get(rule).copied();
+        let Some(mut symbol) = self.rules.lhs.get(rule).copied() else {
+            return edits;
+        };
         for depth in 1..=CONTEXT_DEPTH_MAX {
-            let Some(context) = symbol.and_then(|symbol| self.contexts.get(symbol)?.as_ref())
-            else {
+            let Some(context) = self.contexts.get(symbol).and_then(Option::as_ref) else {
                 break;
             };
-            // The other places, the shortest context first, ties in the order of the rules.
-            let mut places = symbol
-                .and_then(|symbol| self.rules.uses.get(symbol))
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter(|&(rule, at)| {
-                    Some((rule, at)) != context.step && !self.rules.avoided.contains(&rule)
-                })
-                .filter_map(|(rule, at)| {
-                    let context = self.contexts.get(*self.rules.lhs.get(rule)?)?.as_ref()?;
-                    let siblings = self.rules.rhs.get(rule)?.iter().enumerate();
-                    let len = siblings.filter(|&(sibling, _)| sibling != at).try_fold(
-                        context.prefix.len() + context.suffix.len(),
-                        |len, (_, &symbol)| Some(len + self.shortest.get(symbol)?.as_ref()?.len()),
-                    )?;
-                    Some((len, Edit::Context { depth, rule, at }))
-                })
-                .collect::<Vec<_>>();
-            places.sort_by_key(|&(len, _)| len);
             edits.extend(
-                places
+                self.other_places(symbol, depth)
                     .into_iter()
-                    .take(CONTEXTS_PER_STEP_MAX)
-                    .map(|(_, edit)| edit),
+                    .take(CONTEXTS_PER_STEP_MAX),
             );
             let Some((step, step_at)) = context.step else {
                 break;
@@ -491,9 +508,87 @@ impl Derivations {
                     edits.extend(variants(symbol).map(|rule| Edit::Sibling { depth, at, rule }));
                 }
             }
-            symbol = self.rules.lhs.get(step).copied();
+            let Some(&lhs) = self.rules.lhs.get(step) else {
+                break;
+            };
+            symbol = lhs;
         }
         edits
+    }
+
+    /// The places of `symbol` other than the step of its shortest context, as
+    /// [`Edit::Context`]s at `depth`: the rules with `symbol` on their right side, without those
+    /// of [`AVOIDED_IN_SHORTEST`], the shortest context first, ties in the order of the rules.
+    fn other_places(&self, symbol: usize, depth: usize) -> Vec<Edit> {
+        let Some(context) = self.contexts.get(symbol).and_then(Option::as_ref) else {
+            return Vec::new();
+        };
+        let mut places = self
+            .rules
+            .uses
+            .get(symbol)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&(rule, at)| {
+                Some((rule, at)) != context.step && !self.rules.avoided.contains(&rule)
+            })
+            .filter_map(|(rule, at)| {
+                let context = self.contexts.get(*self.rules.lhs.get(rule)?)?.as_ref()?;
+                let siblings = self.rules.rhs.get(rule)?.iter().enumerate();
+                let len = siblings.filter(|&(sibling, _)| sibling != at).try_fold(
+                    context.prefix.len() + context.suffix.len(),
+                    |len, (_, &symbol)| Some(len + self.shortest.get(symbol)?.as_ref()?.len()),
+                )?;
+                Some((len, Edit::Context { depth, rule, at }))
+            })
+            .collect::<Vec<_>>();
+        places.sort_by_key(|&(len, _)| len);
+        places.into_iter().map(|(_, edit)| edit).collect()
+    }
+
+    /// The pairs of [`Derivations::pairs`] with each place of [`LrParser::nested_pair_sentences`]
+    /// as an [`Edit::Context`]: the other places of the statement the shortest context of the
+    /// pair's left side goes through, if it's at most [`STATEMENT_STEPS_MAX`] steps out.
+    fn nested_pairs(
+        &self,
+    ) -> impl Iterator<Item = (usize, Vec<(usize, usize)>, Option<Edit>)> + '_ {
+        let stmt = Rules::symbol("stmt");
+        self.pairs().flat_map(move |(rule, at, inner)| {
+            let mut places = self
+                .rules
+                .lhs
+                .get(rule)
+                .zip(stmt)
+                .and_then(|(&lhs, stmt)| self.statement(lhs, stmt))
+                .map(|(statement, steps)| self.other_places(statement, steps + 1))
+                .unwrap_or_default();
+            if places.len() > PLACES_PER_STATEMENT_MAX {
+                tracing::warn!(
+                    "rule_sentences: a statement in over {PLACES_PER_STATEMENT_MAX} places, the \
+                     rules are misread"
+                );
+                places.truncate(PLACES_PER_STATEMENT_MAX);
+            }
+            places
+                .into_iter()
+                .map(move |place| (rule, vec![(at, inner)], Some(place)))
+        })
+    }
+
+    /// The statement that the shortest context of `symbol` goes through, the symbol of a rule
+    /// `stmt: statement`, and how many steps out it is, if at most [`STATEMENT_STEPS_MAX`].
+    fn statement(&self, symbol: usize, stmt: usize) -> Option<(usize, usize)> {
+        let mut symbol = symbol;
+        for steps in 0..=STATEMENT_STEPS_MAX {
+            let (rule, _) = self.contexts.get(symbol)?.as_ref()?.step?;
+            let lhs = *self.rules.lhs.get(rule)?;
+            if lhs == stmt {
+                return Some((symbol, steps));
+            }
+            symbol = lhs;
+        }
+        None
     }
 
     /// Each rule with the position of a nonterminal on its right side and a rule of that
@@ -944,6 +1039,23 @@ mod tests {
         assert_eq!(
             sentence.as_deref(),
             Some("CREATE TABLE a ( LIKE \"MixedCase\" INCLUDING ALL EXCLUDING COMMENTS )")
+        );
+    }
+
+    /// The query after a WITH clause in parentheses in a view, which the splitter took the
+    /// statement after for (#1767): its shortest context is a SELECT on its own.
+    #[test]
+    fn a_pair_inside_each_statement_that_takes_it() {
+        let rule = "select_clause: select_with_parens at 1 of select_no_parens: with_clause \
+                    select_clause in ViewStmt: CREATE OptTemp VIEW qualified_name opt_column_list \
+                    opt_reloptions AS SelectStmt opt_check_option at 7";
+        let sentence = LrParser::nested_pair_sentences()
+            .into_iter()
+            .find(|sentence| sentence.rule == rule)
+            .map(|sentence| sentence.sql);
+        assert_eq!(
+            sentence.as_deref(),
+            Some("CREATE VIEW a AS WITH \"MixedCase\" AS ( SELECT ) ( SELECT )")
         );
     }
 
