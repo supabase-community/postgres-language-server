@@ -12,6 +12,8 @@ pub(crate) enum CompletionRelevanceData<'a> {
         function: &'a pgls_resolve::FunctionContext,
         param: &'a pgls_resolve::FunctionParam,
     },
+    /// A parameter of the called function, on the name of a named argument.
+    NamedArgument(&'a pgls_catalog::FunctionArg),
     /// A variable of a PL/pgSQL function in scope at the cursor.
     Variable(&'a pgls_resolve::PlpgsqlVariable),
     Schema(&'a pgls_catalog::Schema),
