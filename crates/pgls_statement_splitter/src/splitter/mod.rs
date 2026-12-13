@@ -7,6 +7,8 @@ mod start;
 pub(crate) use common::source;
 pub(crate) use plpgsql::PlpgsqlSplitter;
 
+use std::cell::OnceCell;
+
 use pgls_lexer::{KeywordCategory, Lexed, SyntaxKind};
 use pgls_text_size::{TextRange, TextSize};
 
@@ -199,6 +201,8 @@ pub(crate) struct Splitter<'a> {
     /// The verdicts [`Splitter::statement_parses`] parses through, and the offset of `lexed` in
     /// the text they are for.
     verdicts: Option<(&'a mut ParseVerdicts, TextSize)>,
+    /// The `(` tokens that no `)` closes, see [`Splitter::unclosed_parens`].
+    unclosed_parens: OnceCell<Vec<usize>>,
 }
 
 impl<'a> Splitter<'a> {
@@ -225,6 +229,7 @@ impl<'a> Splitter<'a> {
             unfinished_keywords: Vec::new(),
             unfinished_statement_parses: 0,
             verdicts,
+            unclosed_parens: OnceCell::new(),
         }
     }
 
