@@ -271,11 +271,14 @@ impl Derivations {
             .filter_map(|(rule, inner, place)| {
                 let (sql, parsed) = self.spelled(rule, &inner, place)?;
                 unparsed += usize::from(!parsed);
-                let mut rule = self.describe_inner(rule, &inner);
-                if let Some(Edit::Context { rule: place, at, .. }) = place {
-                    rule.push_str(&format!(" in {} at {at}", self.rules.describe(place)));
+                let mut described = self.describe_inner(rule, &inner);
+                if let Some(Edit::Context { rule, at, .. }) = place {
+                    described.push_str(&format!(" in {} at {at}", self.rules.describe(rule)));
                 }
-                Some(RuleSentence { rule, sql })
+                Some(RuleSentence {
+                    rule: described,
+                    sql,
+                })
             })
             .collect::<Vec<_>>();
         tracing::debug!(
