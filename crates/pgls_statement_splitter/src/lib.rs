@@ -14,7 +14,7 @@ use pgls_lexer::{Lexed, Lexer, SyntaxKind, convert_to_positional_params};
 use pgls_text_size::{TextRange, TextSize};
 use splitter::{HoldBack, SplitResult as PassResult, Splitter, TRIVIA_TOKENS, source};
 #[cfg(feature = "testing")]
-pub use testing::Uncompared;
+pub use testing::{ParseCost, Uncompared};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SplitResult {
@@ -48,7 +48,7 @@ pub struct SplitResult {
 /// two just because it is formatted across a blank line.
 pub fn split(sql: &str) -> SplitResult {
     let lexed = Lexer::new(sql).lex();
-    let coarse = split_pass(&lexed, false, HoldBack::All);
+    let coarse = split_pass(&lexed, false, HoldBack::All, None);
 
     // Resolved to text ranges up front so each one can be attributed to the
     // fragment that contains it. There is normally none at all.
@@ -89,12 +89,17 @@ pub fn split(sql: &str) -> SplitResult {
         });
         let holds_back =
             coarse.operand_keywords.any_in(range) || coarse.unfinished_keywords.any_in(range);
+        // The recovery of the range asks the parser about the same pieces of it again and again.
+        let mut verdicts = ParseVerdicts::default();
 
         // The two passes differ only in how they treat a blank line, so a
         // fragment without one would come back from the recovery pass
         // byte-identical, errors included. Nothing to ask PostgreSQL about.
         if !contains_blank_line {
-            if holds_back && result.push_split_at_operand_keywords(sql, range, false) {
+            if holds_back
+                && !verdicts.parses(range, &sql[range])
+                && result.push_split_at_operand_keywords(sql, range, false, &mut verdicts)
+            {
                 continue;
             }
             result.ranges.push(range);
@@ -112,12 +117,22 @@ pub fn split(sql: &str) -> SplitResult {
         // the whole-source lex above already reported them.
         let offset = range.start();
         let fragment = Lexer::new(&sql[range]).lex();
-        let recovered = split_pass(&fragment, true, HoldBack::All);
+        let recovered = split_pass(
+            &fragment,
+            true,
+            HoldBack::All,
+            Some((&mut verdicts, offset)),
+        );
 
-        let whole_parses = parses(&sql[range]);
+        let whole_parses = verdicts.parses(range, &sql[range]);
         if whole_parses
             && (continues_schema_elements(&fragment, &recovered.ranges)
-                || !splits_into_valid_statements(&sql[range], &recovered.ranges))
+                || !splits_into_valid_statements(
+                    &sql[range],
+                    &recovered.ranges,
+                    &mut verdicts,
+                    offset,
+                ))
         {
             // PostgreSQL is happy with the fragment as a whole, so any splitter
             // complaint about it was a false positive. Drop it with the blank line.
@@ -130,13 +145,16 @@ pub fn split(sql: &str) -> SplitResult {
         // line and `RETURNING x`. Then Postgres reads it so, whatever the pieces between the
         // blank lines are. Cost: a split at the keywords as below, and a parse of each statement.
         let (ranges_len, errors_len) = (result.ranges.len(), result.errors.len());
-        if !whole_parses && holds_back && result.push_split_at_operand_keywords(sql, range, false) {
+        if !whole_parses
+            && holds_back
+            && result.push_split_at_operand_keywords(sql, range, false, &mut verdicts)
+        {
             if result
                 .ranges
                 .get(ranges_len..)
                 .unwrap_or_default()
                 .iter()
-                .all(|statement| parses(&sql[*statement]))
+                .all(|statement| verdicts.parses(*statement, &sql[*statement]))
             {
                 continue;
             }
@@ -150,7 +168,8 @@ pub fn split(sql: &str) -> SplitResult {
         for piece in recovered.ranges {
             if (recovered.operand_keywords.any_in(piece)
                 || recovered.unfinished_keywords.any_in(piece))
-                && result.push_split_at_operand_keywords(sql, piece + offset, true)
+                && !verdicts.parses(piece + offset, &sql[piece + offset])
+                && result.push_split_at_operand_keywords(sql, piece + offset, true, &mut verdicts)
             {
                 split_again.push(piece);
             } else {
@@ -196,7 +215,7 @@ impl SplitResult {
     /// `insert` after `randomness`, starts a statement if the range doesn't parse, whether the
     /// statement after it does or not. Pushes the statements and their errors, and returns
     /// whether it did. A range that stays whole is one statement, finished or not, like `where
-    /// update = ` while typing.
+    /// update = ` while typing. The caller has found out that the range doesn't parse.
     ///
     /// The keywords after a token that needs an operand are tried as operands first: if each
     /// statement that holds one back parses once the range is cut at the other keywords, they
@@ -209,18 +228,18 @@ impl SplitResult {
     /// as (select 1) cycle (1; select s%insert into t select`, the `with` starts a statement, and
     /// the `insert` is a column.
     ///
-    /// Cost: a parse of the range, and per split of the rest, at most
-    /// [`OPERAND_KEYWORD_SPLITS_MAX`], two split passes over the rest and a parse of each
-    /// statement in it with a keyword after an operand.
+    /// Cost: per split of the rest, at most [`OPERAND_KEYWORD_SPLITS_MAX`], two split passes over
+    /// the rest and a parse of each statement in it with a keyword after an operand. Each piece
+    /// of the range is parsed once, see [`ParseVerdicts`]: the statements of the rest are the
+    /// same at each split up to the next keyword after an operand, and the two passes ask about
+    /// the same statements up to the first keyword they treat differently.
     fn push_split_at_operand_keywords(
         &mut self,
         sql: &str,
         range: TextRange,
         blank_line_is_boundary: bool,
+        verdicts: &mut ParseVerdicts,
     ) -> bool {
-        if parses(&sql[range]) {
-            return false;
-        }
         let mut ranges = Vec::new();
         let mut errors: Vec<(TextRange, String)> = Vec::new();
         let mut starts_statement = false;
@@ -229,11 +248,19 @@ impl SplitResult {
             let rest = TextRange::new(from, range.end());
             let offset = rest.start();
             let fragment = Lexer::new(&sql[rest]).lex();
-            let held = split_pass(&fragment, blank_line_is_boundary, HoldBack::Operands);
+            let held = split_pass(
+                &fragment,
+                blank_line_is_boundary,
+                HoldBack::Operands,
+                Some((&mut *verdicts, offset)),
+            );
             let held_parses: Vec<bool> = held
                 .ranges
                 .iter()
-                .map(|piece| !held.operand_keywords.any_in(*piece) || parses(&sql[*piece + offset]))
+                .map(|piece| {
+                    !held.operand_keywords.any_in(*piece)
+                        || verdicts.parses(*piece + offset, &sql[*piece + offset])
+                })
                 .collect();
             if from == range.start()
                 && held.ranges.len() > 1
@@ -248,7 +275,12 @@ impl SplitResult {
                 );
                 return true;
             }
-            let cut = split_pass(&fragment, blank_line_is_boundary, HoldBack::Nothing);
+            let cut = split_pass(
+                &fragment,
+                blank_line_is_boundary,
+                HoldBack::Nothing,
+                Some((&mut *verdicts, offset)),
+            );
             // Both passes start a statement at the first token, and from a statement start they
             // share they go on alike up to the next keyword after an operand. Between two such
             // starts, the statements of the first pass are taken if each that holds back a
@@ -295,7 +327,7 @@ impl SplitResult {
                         || cut_stretch.iter().any(|piece| {
                             cut.unfinished_keywords.start(*piece)
                                 || (cut.operand_keywords.start(*piece)
-                                    && parses(&sql[*piece + offset]))
+                                    && verdicts.parses(*piece + offset, &sql[*piece + offset]))
                         });
                     let mut end = cut
                         .ranges
@@ -699,8 +731,15 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
     })
 }
 
-fn split_pass(lexed: &Lexed, blank_line_is_boundary: bool, hold_back: HoldBack) -> PassResult {
-    let mut splitter = Splitter::new(lexed, blank_line_is_boundary, hold_back);
+/// Splits `lexed`, see [`Splitter::new`]. With `verdicts`, the pass parses statements through
+/// them, with `lexed` at the offset in the text they are for.
+fn split_pass(
+    lexed: &Lexed,
+    blank_line_is_boundary: bool,
+    hold_back: HoldBack,
+    verdicts: Option<(&mut ParseVerdicts, TextSize)>,
+) -> PassResult {
+    let mut splitter = Splitter::new(lexed, blank_line_is_boundary, hold_back, verdicts);
 
     let _ = source(&mut splitter);
 
@@ -718,6 +757,8 @@ fn split_pass(lexed: &Lexed, blank_line_is_boundary: bool, hold_back: HoldBack) 
 /// `split_with_parser` runs the raw parser without deserializing the protobuf
 /// AST, which is all that is needed to answer this question.
 fn parses(fragment: &str) -> bool {
+    #[cfg(feature = "testing")]
+    testing::ParseCost::count(fragment);
     let normalized = convert_to_positional_params(fragment);
     pgls_query::split_with_parser(&normalized).is_ok()
         || (normalized != fragment && pgls_query::split_with_parser(fragment).is_ok())
@@ -749,8 +790,37 @@ fn continues_schema_elements(fragment: &Lexed, pieces: &[TextRange]) -> bool {
         && tokens.any(|kind| matches!(kind, SyntaxKind::CREATE_KW | SyntaxKind::GRANT_KW))
 }
 
+/// The verdicts of [`parses`] on the pieces of one range of the text that [`split`] recovers,
+/// ordered by range. The recovery splits the range again and again, and asks about the same
+/// pieces each time; with them, each piece is parsed once. They are dropped with the range.
+///
+/// Cost: a binary search per question, and per piece parsed an insertion into the verdicts,
+/// one per piece parsed so far in the range.
+#[derive(Debug, Default)]
+pub(crate) struct ParseVerdicts(Vec<(TextRange, bool)>);
+
+impl ParseVerdicts {
+    /// Whether PostgreSQL can parse `text`, the text at `range`, see [`parses`].
+    pub(crate) fn parses(&mut self, range: TextRange, text: &str) -> bool {
+        debug_assert_eq!(range.len(), TextSize::of(text));
+        let key = (range.start(), range.end());
+        match self
+            .0
+            .binary_search_by_key(&key, |(range, _)| (range.start(), range.end()))
+        {
+            Ok(at) => self.0.get(at).is_some_and(|&(_, verdict)| verdict),
+            Err(at) => {
+                let verdict = parses(text);
+                self.0.insert(at, (range, verdict));
+                verdict
+            }
+        }
+    }
+}
+
 /// Whether splitting `fragment` on its blank lines yields more than one piece,
-/// each a valid statement on its own.
+/// each a valid statement on its own. The `pieces` are parsed through `verdicts`, with `fragment`
+/// at `offset` of the text.
 ///
 /// This is what a missing `;` between two statements looks like. Without the
 /// check, `SELECT ... FROM t` followed by a blank line and `BEGIN;` would be
@@ -759,13 +829,20 @@ fn continues_schema_elements(fragment: &Lexed, pieces: &[TextRange]) -> bool {
 /// A piece after the first that starts with `(` continues the one before it, though: in a
 /// fragment that parses, Postgres reads it as the subquery of `EXISTS` or the arguments of a
 /// call, e.g. `WHERE exists` and `(SELECT 1)` each parse, `exists` being a column.
-fn splits_into_valid_statements(fragment: &str, pieces: &[TextRange]) -> bool {
+fn splits_into_valid_statements(
+    fragment: &str,
+    pieces: &[TextRange],
+    verdicts: &mut ParseVerdicts,
+    offset: TextSize,
+) -> bool {
     pieces.len() > 1
         && !pieces
             .iter()
             .skip(1)
             .any(|piece| fragment[*piece].starts_with('('))
-        && pieces.iter().all(|piece| parses(&fragment[*piece]))
+        && pieces
+            .iter()
+            .all(|piece| verdicts.parses(*piece + offset, &fragment[*piece]))
 }
 
 #[cfg(test)]

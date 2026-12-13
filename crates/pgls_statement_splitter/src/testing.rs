@@ -2,6 +2,8 @@
 //! `splitter_vs_parser` and the sweeps over the regression statements, and the PL/pgSQL splitter
 //! with PL/pgSQL's parse tree.
 
+use std::cell::Cell;
+
 use pgls_lexer::KeywordCategory;
 use pgls_query::Identifier;
 use pgls_query::protobuf::{PLpgSqlFunction, Token, p_lpg_sql_datum, p_lpg_sql_stmt::Node};
@@ -47,6 +49,38 @@ pub enum Uncompared {
     /// Text with more readings at once than [`SplitResult::missed_cut`] follows, see
     /// [`SplitResult::certain_cuts`].
     TooManyReadings,
+}
+
+/// What [`crate::split`] asks of Postgres' parser: the parses, and the bytes they parse in all.
+/// The recovery of a range the parser rejects splits it again and again, and a parse costs about
+/// its length, so tests bound the bytes per byte of text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ParseCost {
+    pub parses: usize,
+    pub bytes: usize,
+}
+
+thread_local! {
+    /// The parses of the [`crate::split`] that [`ParseCost::of_split`] runs on this thread.
+    static PARSE_COST: Cell<ParseCost> = const { Cell::new(ParseCost { parses: 0, bytes: 0 }) };
+}
+
+impl ParseCost {
+    /// Splits `sql`, and counts the parses.
+    pub fn of_split(sql: &str) -> (SplitResult, ParseCost) {
+        PARSE_COST.set(ParseCost::default());
+        let result = crate::split(sql);
+        (result, PARSE_COST.take())
+    }
+
+    /// Counts a parse of `fragment`.
+    pub(crate) fn count(fragment: &str) {
+        let cost = PARSE_COST.get();
+        PARSE_COST.set(ParseCost {
+            parses: cost.parses + 1,
+            bytes: cost.bytes + fragment.len(),
+        });
+    }
 }
 
 impl SplitResult {
