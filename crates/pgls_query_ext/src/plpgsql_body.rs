@@ -34,8 +34,8 @@ use pgls_query::protobuf::{
 };
 use pgls_query::{CASE_VARIABLE_PREFIX, Identifier, Whitespace};
 use pgls_statement_splitter::plpgsql::{
-    PlpgsqlDeclarationKind, PlpgsqlKeyword, PlpgsqlPiece, PlpgsqlPieceKind, PlpgsqlSplit,
-    PlpgsqlStatementKind, PlpgsqlToken,
+    PlpgsqlDeclarationKind, PlpgsqlKeyword, PlpgsqlPiece, PlpgsqlPieceKind, PlpgsqlSlot,
+    PlpgsqlSplit, PlpgsqlStatementKind, PlpgsqlToken,
 };
 use pgls_text_size::{TextRange, TextSize};
 
@@ -291,6 +291,11 @@ pub struct UncompiledStatement {
     /// before it, and those of the integer `FOR` loops around it, of the outermost block or loop
     /// first, each in the order of the declarations.
     pub blocks: Vec<Vec<DeclaredVariable>>,
+    /// The `<<label>>` of each of [`Self::blocks`], if it has one, as PL/pgSQL reads it
+    /// ([`opt_block_label`]).
+    ///
+    /// [`opt_block_label`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2448
+    pub labels: Vec<Option<String>>,
 }
 
 /// A variable that a `DECLARE` section or an integer `FOR` loop declares, read from the text of
@@ -2232,6 +2237,30 @@ impl PlpgsqlBody {
 }
 
 impl PlpgsqlBody {
+    /// The word at `offset` of the statement where the body names PL/pgSQL rather than SQL: the
+    /// start of a statement or the type of a declaration, see [`PlpgsqlSplit::slot_at`]. The
+    /// word, or the empty word the cursor types, is a statement of the body, so that a
+    /// completion replaces it.
+    ///
+    /// Takes O(log tokens + log pieces + depth + declarations): the body was split once, by
+    /// [`Self::of`].
+    pub fn slot_at(&self, offset: TextSize) -> Option<(EmbeddedStatement, PlpgsqlSlot)> {
+        if !self.range.contains_inclusive(offset) {
+            return None;
+        }
+        let at = self.offsets.to_statement(offset - self.range.start());
+        let (slot, word) = self.split.slot_at(at)?;
+        let text = self.value.get(std::ops::Range::<usize>::from(word))?;
+        let found = Found {
+            range: word,
+            replaced: Vec::new(),
+        };
+        Some((
+            self.embedded(text, found, EmbeddedKind::PlpgsqlStatement),
+            slot,
+        ))
+    }
+
     /// The statement or expression at `offset` of the statement, in a body that libpg_query
     /// doesn't compile, like while a statement is typed, and the variables declared before it,
     /// read from the pieces of its split, see [`PlpgsqlSplit`]. The piece at `offset` is a query, read
@@ -2320,6 +2349,20 @@ impl PlpgsqlBody {
             }
             inner = outer;
         }
+        // The name in the `<<label>>` right before a block or loop.
+        let label_of = |scope: usize| {
+            let statement = split.pieces.get(scope)?;
+            let label = split.pieces.get(scope.checked_sub(1)?).filter(|label| {
+                label.kind == PlpgsqlPieceKind::Label && label.parent == statement.parent
+            })?;
+            let name = self.skip_comments(
+                split.token_index(label.range.start()) + 1,
+                split.token_index(label.range.end()),
+            )?;
+            self.is_word(name)
+                .then(|| Identifier::new(self.token_text(name)).name())
+        };
+        let labels = scopes.iter().rev().map(|&scope| label_of(scope)).collect();
         let blocks = scopes
             .into_iter()
             .rev()
@@ -2358,7 +2401,11 @@ impl PlpgsqlBody {
                     .collect()
             })
             .collect();
-        Some(UncompiledStatement { statement, blocks })
+        Some(UncompiledStatement {
+            statement,
+            blocks,
+            labels,
+        })
     }
 }
 
