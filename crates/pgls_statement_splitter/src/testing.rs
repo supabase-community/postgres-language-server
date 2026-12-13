@@ -221,6 +221,15 @@ impl SplitResult {
         uncompared.map_or(Ok(None), Err)
     }
 
+    /// Whether some reading of `sql` as complete statements, see [`SplitResult::certain_cuts`],
+    /// is one Postgres' parser accepts: `sql` has a part that [`SplitResult::missed_cut`] checks
+    /// if the splitter makes no bare-label cut in it, and parses if the reading has no cut. The
+    /// fuzz target `splitter_vs_parser` keeps the mutations that have one. Cost: that of
+    /// [`SplitResult::certain_cuts`].
+    pub fn has_complete_reading(sql: &str) -> bool {
+        Self::certain_cuts(sql, READINGS_MAX).is_ok()
+    }
+
     /// The statement keywords of `sql` at which every reading of it as complete statements cuts,
     /// by their start, or why none is certain: there's no such reading
     /// ([`Uncompared::NoCompleteReading`]), or more than `readings_max` at once
@@ -452,6 +461,22 @@ mod tests {
             split(sql).missed_cut(sql),
             Err(Uncompared::NoCompleteReading)
         );
+    }
+
+    /// A reading may cut before a statement keyword, and Postgres' parser accepts it.
+    #[test]
+    fn complete_readings() {
+        for (sql, reading) in [
+            ("select 1; select 2", true),
+            ("select 1 select 2", true),
+            ("SELECT ALTER USER u LOGIN", true),
+            ("SELECT ALTER USER u _", false),
+            ("select 1;\nselect from where", false),
+            ("selecj 1", false),
+            ("select 'a", false),
+        ] {
+            assert_eq!(SplitResult::has_complete_reading(sql), reading, "{sql:?}");
+        }
     }
 
     /// The splitter cuts before the second `SELECT` by design, though Postgres reads it as a bare

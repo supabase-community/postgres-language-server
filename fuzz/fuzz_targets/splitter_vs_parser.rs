@@ -11,18 +11,25 @@
 //! When the input doesn't parse, the splitter cuts it where Postgres' grammar forces a cut: at a
 //! statement keyword where every reading of the input as complete statements cuts
 //! (`SplitResult::missed_cut`). The inputs either oracle doesn't compare are counted by reason
-//! (`Uncompared`).
+//! (`Uncompared`), as are the inputs that aren't SQL and those that parse.
+//!
+//! Half of the mutations edit the input at token boundaries (`TokenMutator`), keeping an edit
+//! whose text Postgres accepts under some reading as complete statements
+//! (`SplitResult::has_complete_reading`), which one of the oracles checks; the crossover joins
+//! statements of two inputs. libFuzzer's byte edits mostly make text that neither checks.
 
 #![no_main]
 
-use libfuzzer_sys::fuzz_target;
-use pgls_fuzz::{Skip, Skips};
+use libfuzzer_sys::{fuzz_crossover, fuzz_mutator, fuzz_target, fuzzer_mutate};
+use pgls_fuzz::{Skip, Skips, TokenMutator};
 use pgls_statement_splitter::{SplitResult, Uncompared};
 use pgls_text_size::TextSize;
 
 /// Longer inputs mostly cost time; the splitter's decisions are local.
 const INPUT_LEN_MAX: usize = 3000;
 
+static INVALID: Skip = Skip::new("not UTF-8, a NUL or longer than INPUT_LEN_MAX");
+static PARSES: Skip = Skip::new("not skipped: the text parses, compared by parser_difference");
 static BARE_LABEL_CUT: Skip = Skip::new("a cut without `;` before a keyword (by design)");
 static REJECTED: Skip = Skip::new("the parser rejects the text (only the grammar's cuts checked)");
 static COPY_DATA: Skip = Skip::new("COPY data in a text the parser rejects");
@@ -33,6 +40,8 @@ static TOO_MANY_READINGS: Skip =
 static SKIPS: Skips = Skips::new(
     "splitter_vs_parser",
     &[
+        &INVALID,
+        &PARSES,
         &BARE_LABEL_CUT,
         &REJECTED,
         &COPY_DATA,
@@ -43,9 +52,11 @@ static SKIPS: Skips = Skips::new(
 
 fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
     let Ok(sql) = std::str::from_utf8(data) else {
+        INVALID.count();
         return;
     };
     if sql.len() > INPUT_LEN_MAX || sql.contains('\0') {
+        INVALID.count();
         return;
     }
     // libpg_query's own splitter mustn't panic on any text either.
@@ -68,7 +79,7 @@ fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
         end = range.end();
     }
     match split.result.parser_difference(sql, pgls_pretty_print::normalize_ast) {
-        Ok(None) => {}
+        Ok(None) => PARSES.count(),
         Ok(Some(_)) if split.result.has_bare_label_cut(sql) => BARE_LABEL_CUT.count(),
         Ok(Some(offset)) => panic!(
             "splitter_vs_parser: the statements differ from the input's at {offset:?}\n\
@@ -98,6 +109,16 @@ fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
             unreachable!("parser_difference doesn't compare for {uncompared:?}")
         }
     }
+});
+
+fuzz_mutator!(|data: &mut [u8], size: usize, max_size: usize, seed: u32| {
+    TokenMutator::new(seed)
+        .mutate(data, size, max_size, SplitResult::has_complete_reading)
+        .unwrap_or_else(|| fuzzer_mutate(data, size, max_size))
+});
+
+fuzz_crossover!(|data1: &[u8], data2: &[u8], out: &mut [u8], seed: u32| {
+    TokenMutator::new(seed).crossover(data1, data2, out)
 });
 
 struct Split<'a> {
