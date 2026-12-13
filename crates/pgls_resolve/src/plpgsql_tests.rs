@@ -1828,6 +1828,99 @@ begin
   get diagnostics total = row_count;
   return total;
 end $$";
+    assert_eq!(
+        targets(sql),
+        [
+            ("t", "total".to_owned()),
+            ("total", "total".to_owned()),
+            ("n", "$n".to_owned()),
+            ("blk.total", "total".to_owned()),
+            ("blk", "label blk".to_owned()),
+            ("t", "total".to_owned()),
+            ("r", "r".to_owned()),
+            ("r", "r".to_owned()),
+            ("total", "total".to_owned()),
+            ("total", "total".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn cursors_of_statements_reference_their_variables() {
+    let sql = "create function f(rc refcursor) returns void language plpgsql as $$
+<<blk>>
+declare
+  c cursor (p int) for select p;
+  x int;
+begin
+  open c(1);
+  fetch next from blk.c into x;
+  move c;
+  close c;
+  open rc for select 1;
+  for r in c(2) loop end loop;
+end $$";
+    assert_eq!(
+        targets(sql),
+        [
+            ("c", "c".to_owned()),
+            ("blk.c", "c".to_owned()),
+            ("blk", "label blk".to_owned()),
+            ("x", "x".to_owned()),
+            ("c", "c".to_owned()),
+            ("c", "c".to_owned()),
+            ("rc", "$rc".to_owned()),
+            ("c", "c".to_owned()),
+        ]
+    );
+}
+
+/// An alias and its target reference what the target names where the alias is declared, if
+/// that is certain and the whole target: not the record of a field. A qualified target references
+/// its label too, but not the function's name.
+#[test]
+fn alias_declarations_reference_their_targets() {
+    let sql = "create function f(n int, m int) returns int language plpgsql as $$
+<<blk>>
+declare
+  total int := 0;
+  r record;
+  a alias for $1;
+  b alias for f.m;
+  t alias for blk.total;
+  u alias for t;
+  g alias for r.f;
+begin
+  declare
+    total int;
+    o alias for blk.total;
+  begin
+  end;
+  return total;
+end $$";
+    assert_eq!(
+        targets(sql),
+        [
+            ("a", "$n".to_owned()),
+            ("$1", "$n".to_owned()),
+            ("b", "$m".to_owned()),
+            ("f.m", "$m".to_owned()),
+            ("t", "total".to_owned()),
+            ("blk.total", "total".to_owned()),
+            ("blk", "label blk".to_owned()),
+            ("u", "total".to_owned()),
+            ("t", "total".to_owned()),
+            ("o", "total".to_owned()),
+            ("blk.total", "total".to_owned()),
+            ("blk", "label blk".to_owned()),
+            ("total", "total".to_owned()),
+        ]
+    );
+}
+
+/// The text of each of [`PlpgsqlNames::targets`] of the function that `sql` creates, with the
+/// name of what it references.
+fn targets(sql: &str) -> Vec<(&str, String)> {
     let stmt = pgls_query::parse(sql)
         .expect("valid sql")
         .into_root()
@@ -1838,7 +1931,7 @@ end $$";
         .find_map(|(_, function)| function)
         .expect("a context");
     let names = &function.plpgsql.as_ref().expect("PL/pgSQL names").names;
-    let targets: Vec<(&str, String)> = names
+    names
         .targets()
         .iter()
         .map(|target| {
@@ -1853,20 +1946,7 @@ end $$";
             let span = target.span().expect("a span");
             (&sql[std::ops::Range::<usize>::from(span)], name)
         })
-        .collect();
-    assert_eq!(
-        targets,
-        [
-            ("n", "$n".to_owned()),
-            ("blk.total", "total".to_owned()),
-            ("blk", "label blk".to_owned()),
-            ("t", "total".to_owned()),
-            ("r", "r".to_owned()),
-            ("r", "r".to_owned()),
-            ("total", "total".to_owned()),
-            ("total", "total".to_owned()),
-        ]
-    );
+        .collect()
 }
 
 /// Each labelled block and loop has a label of its own, even with the name of another one.

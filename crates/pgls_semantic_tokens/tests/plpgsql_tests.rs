@@ -155,3 +155,31 @@ end $$"#,
     };
     insta::assert_snapshot!(function.highlighted());
 }
+
+#[test]
+fn cursors_and_aliases() {
+    let function = Function {
+        sql: r#"create function cursors(n int, rc refcursor) returns int language plpgsql as $$
+<<blk>>
+declare
+  c cursor (p int) for select p;
+  total int := 0;
+  a alias for $1;
+  t alias for blk.total;
+  u alias for t;
+begin
+  open c(1);
+  fetch c into total;
+  fetch next from blk.c into total;
+  move relative 2 in c;
+  close c;
+  for item in c(a) loop
+    u := a;
+  end loop;
+  open rc for select 1;
+  close rc;
+  return t;
+end $$"#,
+    };
+    insta::assert_snapshot!(function.highlighted());
+}

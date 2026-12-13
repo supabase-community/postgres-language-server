@@ -7,7 +7,7 @@ create function targets(n int) returns int language plpgsql as $$
 declare
   [total:variable] int := 0;
   [r:variable] record;
-  t alias for total;
+  [t:variable] alias for [total:variable];
   [c:variable] cursor for select 1;
   [counted:variable] int;
 begin
@@ -20,8 +20,8 @@ begin
   for [r:variable] in select 1 as f loop
     [r:variable].f := 1;
   end loop;
-  open c;
-  fetch c into [total:variable];
+  open [c:variable];
+  fetch [c:variable] into [total:variable];
   get diagnostics [counted:variable] = row_count;
   return [total:variable];
 end $$

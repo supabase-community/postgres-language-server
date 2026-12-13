@@ -740,8 +740,10 @@ impl PlpgsqlBody {
     /// - the targets of the `INTO` of a SQL statement, an `EXECUTE` and a `FETCH`
     ///   ([`read_into_target`]),
     /// - the targets of `GET DIAGNOSTICS` ([`stmt_getdiag`]),
-    /// - and the variables of a loop over a query or an array ([`for_control`],
+    /// - the variables of a loop over a query or an array ([`for_control`],
     ///   [`stmt_foreach_a`]). An integer loop and a loop over a cursor declare theirs.
+    /// - and the cursor of an `OPEN`, a `FETCH` or `MOVE`, a `CLOSE` and a loop over a cursor
+    ///   ([`cursor_variable`], [`for_control`]).
     ///
     /// A field of a record, like `r.f := ...`, names its record `r`. `location` is where
     /// [`Self::locate`] found the statement and `function` the parse tree of this body. Names
@@ -757,6 +759,7 @@ impl PlpgsqlBody {
     /// [`stmt_getdiag`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L1013
     /// [`for_control`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L1366
     /// [`stmt_foreach_a`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L1673
+    /// [`cursor_variable`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2282
     pub fn named_variables(
         &self,
         location: &StatementLocation<'_>,
@@ -809,10 +812,18 @@ impl PlpgsqlBody {
                 self.target_names(self.top_level_into(first, end), end),
                 stmt.target_dno,
             ),
-            Some(Node::StmtFetch(stmt)) if !stmt.is_move => list(
-                self.target_names(self.top_level_into(first, end), end),
-                stmt.target_dno,
-            ),
+            Some(Node::StmtOpen(stmt)) => one(self.cursor_name(first + 1, end), stmt.curvar),
+            Some(Node::StmtClose(stmt)) => one(self.cursor_name(first + 1, end), stmt.curvar),
+            Some(Node::StmtFetch(stmt)) => {
+                let cursor = one(self.fetched_cursor(first, end), stmt.curvar);
+                let targets = (!stmt.is_move)
+                    .then(|| {
+                        let into = self.top_level_into(first, end);
+                        list(self.target_names(into, end), stmt.target_dno)
+                    })
+                    .flatten();
+                Some(cursor.into_iter().chain(targets).flatten().collect())
+            }
             Some(Node::StmtGetdiag(stmt)) => {
                 let targets = stmt.diag_items.iter().map(|item| usize_of(item.target));
                 zip(
@@ -830,6 +841,7 @@ impl PlpgsqlBody {
                 self.loop_names(first, end, "foreach", &["slice", "in"]),
                 stmt.varno,
             ),
+            Some(Node::StmtForc(stmt)) => one(self.loop_cursor(first, end), stmt.curvar),
             _ => None,
         };
         named
@@ -859,6 +871,52 @@ impl PlpgsqlBody {
         let (words, after) = self.name_at(start, end)?;
         let semicolon = self.skip_comments(after, end)?;
         (self.split.tokens.get(semicolon)?.kind == SyntaxKind::SEMICOLON).then_some(words)
+    }
+
+    /// The words of the cursor of an `OPEN` or `CLOSE`, the name at `index`, before `end`.
+    fn cursor_name(&self, index: usize, end: usize) -> Option<Vec<usize>> {
+        self.name_at(index, end).map(|(words, _)| words)
+    }
+
+    /// The words of the cursor of the `FETCH` or `MOVE` at `first`, among the tokens
+    /// `first..end`: the name before its `INTO` or `;`, after the direction, which ends with
+    /// `FROM` or `IN` outside of parentheses, or else right after the keyword
+    /// ([`read_fetch_direction`]).
+    ///
+    /// [`read_fetch_direction`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3197
+    fn fetched_cursor(&self, first: usize, end: usize) -> Option<Vec<usize>> {
+        let is_from = |i: usize| self.is_keyword(i, "from") || self.is_keyword(i, "in");
+        let mut depth = 0usize;
+        let stop = (first + 1..end).find(|&i| {
+            match self.split.tokens.get(i).map(|token| token.kind) {
+                Some(SyntaxKind::L_PAREN | SyntaxKind::L_BRACK) => depth += 1,
+                Some(SyntaxKind::R_PAREN | SyntaxKind::R_BRACK) => depth = depth.saturating_sub(1),
+                Some(SyntaxKind::INTO_KW | SyntaxKind::SEMICOLON) => return depth == 0,
+                _ => return depth == 0 && is_from(i),
+            }
+            false
+        });
+        let start = stop.filter(|&i| is_from(i)).unwrap_or(first) + 1;
+        let (words, after) = self.name_at(start, end)?;
+        let next = self.skip_comments(after, end)?;
+        matches!(
+            self.split.tokens.get(next)?.kind,
+            SyntaxKind::INTO_KW | SyntaxKind::SEMICOLON
+        )
+        .then_some(words)
+    }
+
+    /// The words of the cursor of the loop over a cursor at `first`, `FOR r IN c`, before `end`.
+    fn loop_cursor(&self, first: usize, end: usize) -> Option<Vec<usize>> {
+        if !self.is_keyword(first, "for") {
+            return None;
+        }
+        let (_, after) = self.name_at(first + 1, end)?;
+        let keyword = self.skip_comments(after, end)?;
+        if !self.is_keyword(keyword, "in") {
+            return None;
+        }
+        self.cursor_name(keyword + 1, end)
     }
 
     /// The `INTO` of the SQL statement that `expression` is the query of, among the tokens
@@ -3330,12 +3388,71 @@ end $$";
         assert_eq!(
             named_variables(sql),
             named(&[
+                ("c", "c"),
+                ("c", "c"),
+                ("x", "x"),
+                ("y", "y"),
+                ("c", "c"),
+                ("x", "x"),
+                ("c", "c"),
                 ("x", "x"),
                 ("y", "y"),
                 ("x", "x"),
+            ])
+        );
+    }
+
+    #[test]
+    fn names_cursors() {
+        let sql = "create function f(rc refcursor) returns void language plpgsql as $$
+<<blk>>
+declare
+  c cursor (p int) for select p;
+  x int;
+begin
+  open c(1);
+  open /* c */ blk.c (p := 2);
+  open rc scroll for select 1;
+  open rc for execute 'select 1';
+  fetch c into x;
+  fetch from blk.c into x;
+  fetch prior in c into x;
+  fetch absolute (select 1 from generate_series(1, 2) where 1 in (1)) from c into x;
+  fetch relative -1 in c into x;
+  move c;
+  move forward all in c;
+  move backward 2 from rc;
+  move last from /* c */ c;
+  close c;
+  close blk.c;
+  for r in c(1) loop end loop;
+  <<l>> for r in blk.c (p := 1) loop end loop;
+end $$";
+        assert_eq!(
+            named_variables(sql),
+            named(&[
+                ("c", "c"),
+                ("c", "blk.c"),
+                ("rc", "rc"),
+                ("rc", "rc"),
+                ("c", "c"),
                 ("x", "x"),
-                ("y", "y"),
+                ("c", "blk.c"),
                 ("x", "x"),
+                ("c", "c"),
+                ("x", "x"),
+                ("c", "c"),
+                ("x", "x"),
+                ("c", "c"),
+                ("x", "x"),
+                ("c", "c"),
+                ("c", "c"),
+                ("rc", "rc"),
+                ("c", "c"),
+                ("c", "c"),
+                ("c", "blk.c"),
+                ("c", "c"),
+                ("c", "blk.c"),
             ])
         );
     }
