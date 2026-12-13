@@ -83,6 +83,19 @@ pub struct StatementFlow {
     pub in_subtransaction: bool,
 }
 
+/// The statement that last assigns a variable before a statement runs, see
+/// [`PlpgsqlFlow::last_assignment`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LastAssignment {
+    /// The statement with this index into [`PlpgsqlFlow::statements`].
+    Statement(usize),
+    /// No statement: the variable has the value it starts with, the value of a parameter or the
+    /// default of a variable.
+    Initial,
+    /// Not certain.
+    Unknown,
+}
+
 /// A compound statement whose lists of statements the walk of [`PlpgsqlFlow::of`] is in.
 struct Frame<'f> {
     /// The statement's index, `None` for the block of the function.
@@ -415,6 +428,131 @@ impl PlpgsqlFlow {
         false
     }
 
+    /// The statement that assigns the variable `dno` last before control reaches the statement
+    /// `at`, on every path to it. `statements` are the statements of the function, in the order
+    /// of [`Self::statements`], and `assignments` the indices of those that may assign the
+    /// variable, sorted.
+    ///
+    /// The walk goes back from `at` through the statements before it in its list, then to the
+    /// compound statement that has the list, and so on, like control comes there:
+    ///
+    /// - A statement without statements of its own that assigns the variable is the last one.
+    ///   One with statements that may assign it, like an `IF` or a `FOR` loop that may run its
+    ///   body zero times, isn't certain.
+    /// - The body of a loop starts over after any of its statements, so a loop whose statements
+    ///   assign the variable after `at`, or `at` itself, isn't certain, but a `FOR` or `FOREACH`
+    ///   loop over the variable assigns it before each run of its body.
+    /// - An exception handler of a block runs after any statement of the block's body, so one
+    ///   whose block's body assigns the variable isn't certain.
+    /// - A block that declares the variable assigns it its default when it starts
+    ///   ([`exec_stmt_block`]), and at the start of the function each variable has its initial
+    ///   value.
+    ///
+    /// Takes O(depth of `at` × (log of the assignments + depth of `at`)): the statements before
+    /// a statement in its list, with the statements in them, are those from the list's first
+    /// one up to it.
+    ///
+    /// [`exec_stmt_block`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L1663
+    pub fn last_assignment(
+        &self,
+        statements: &[&PLpgSqlStmt],
+        dno: usize,
+        assignments: &[usize],
+        at: usize,
+    ) -> LastAssignment {
+        let assigns = |index: usize| assignments.binary_search(&index).is_ok();
+        let first_from = |start: usize| assignments.partition_point(|&index| index < start);
+        // The last assignment in `range`.
+        let last_in = |range: std::ops::Range<usize>| {
+            first_from(range.end)
+                .checked_sub(1)
+                .and_then(|last| assignments.get(last))
+                .copied()
+                .filter(|&index| index >= range.start)
+        };
+        if self.statements.len() != statements.len() {
+            return LastAssignment::Unknown;
+        }
+        let mut current = at;
+        loop {
+            let Some(flow) = self.statements.get(current) else {
+                return LastAssignment::Unknown;
+            };
+            if let Some(last) = last_in(flow.list..current) {
+                // The statement of the list that it is, or is in.
+                let is_last = self.in_list(last, flow.list) == Some(last)
+                    && statements
+                        .get(last)
+                        .is_some_and(|stmt| stmt.children().is_empty());
+                return if is_last {
+                    LastAssignment::Statement(last)
+                } else {
+                    LastAssignment::Unknown
+                };
+            }
+            let Some(parent) = flow.parent else {
+                // The handlers of the function's block, after its body, which starts at 0.
+                if flow.list != 0 && last_in(0..flow.list).is_some() {
+                    return LastAssignment::Unknown;
+                }
+                return LastAssignment::Initial;
+            };
+            match statements.get(parent).and_then(|stmt| stmt.node.as_ref()) {
+                Some(Node::StmtBlock(block)) => {
+                    // A handler, after the body, which starts after the block.
+                    if flow.list != parent + 1 && last_in(parent + 1..flow.list).is_some() {
+                        return LastAssignment::Unknown;
+                    }
+                    if block
+                        .initvarnos
+                        .iter()
+                        .any(|&varno| usize::try_from(varno).ok() == Some(dno))
+                    {
+                        return LastAssignment::Initial;
+                    }
+                }
+                Some(
+                    Node::StmtLoop(_)
+                    | Node::StmtWhile(_)
+                    | Node::StmtFori(_)
+                    | Node::StmtFors(_)
+                    | Node::StmtForc(_)
+                    | Node::StmtDynfors(_)
+                    | Node::StmtForeachA(_),
+                ) => {
+                    if assigns(parent) {
+                        return LastAssignment::Statement(parent);
+                    }
+                    // The statements of the loop come after it, so the first assignment at or
+                    // after `at` outside the loop has none of the loop after it.
+                    if assignments
+                        .get(first_from(at))
+                        .is_some_and(|&index| self.in_list(index, flow.list).is_some())
+                    {
+                        return LastAssignment::Unknown;
+                    }
+                }
+                _ => {}
+            }
+            current = parent;
+        }
+    }
+
+    /// The statement of the list of statements that starts with the statement `list` that the
+    /// statement `index` is, or is in, at any depth, both indices into [`Self::statements`].
+    /// Takes O(depth of `index`).
+    fn in_list(&self, index: usize, list: usize) -> Option<usize> {
+        let mut current = Some(index);
+        while let Some(statement) = current {
+            let flow = self.statements.get(statement)?;
+            if flow.list == list {
+                return Some(statement);
+            }
+            current = flow.parent;
+        }
+        None
+    }
+
     /// The flow of `function` when it can't be followed: every statement may be reached,
     /// continued after and be in an exception handler, and none is known to be in a
     /// subtransaction.
@@ -443,7 +581,7 @@ impl PlpgsqlFlow {
 mod tests {
     use pgls_test_utils::scaling::{CpuTime, LinearTime};
 
-    use super::PlpgsqlFlow;
+    use super::{LastAssignment, PlpgsqlFlow};
 
     impl PlpgsqlFlow {
         /// The first statement of each piece of unreachable code: the statements that control
@@ -863,6 +1001,91 @@ $$",
     }
 
     #[test]
+    fn the_last_assignment_on_every_path() {
+        let sql = "create function f(p text, c boolean) returns void language plpgsql as $$
+declare v text;
+begin
+ v := p;
+ perform v;
+ if c then
+  v := 'a';
+ end if;
+ perform v;
+ for i in 1..2 loop
+  perform v;
+  v := 'b';
+ end loop;
+ for v in select 'c' loop
+  perform v;
+ end loop;
+ begin
+  v := 'd';
+  perform v;
+ exception when others then
+  perform v;
+ end;
+ declare w text := v;
+ begin
+  perform w;
+  if c then
+   perform w;
+  end if;
+ end;
+ p := 'e';
+ perform p;
+exception when others then
+ perform p;
+end
+$$";
+        let function = pgls_query::parse_plpgsql(sql)
+            .unwrap()
+            .into_functions()
+            .remove(0);
+        let flow = PlpgsqlFlow::of(&function);
+        let statements: Vec<_> = function.statements().collect();
+        let lines: Vec<i32> = statements.iter().map(|stmt| stmt.lineno()).collect();
+        let at = |lineno: i32| lines.iter().position(|line| *line == lineno).unwrap();
+        let last = |name: &str, lineno: i32| {
+            let dno = function
+                .datums
+                .iter()
+                .position(|datum| datum.name() == Some(name))
+                .unwrap();
+            let assignments: Vec<usize> = statements
+                .iter()
+                .enumerate()
+                .filter(|(_, stmt)| {
+                    stmt.targets().into_iter().any(|target| {
+                        target == dno || function.datums[target].members().contains(&dno)
+                    })
+                })
+                .map(|(index, _)| index)
+                .collect();
+            match flow.last_assignment(&statements, dno, &assignments, at(lineno)) {
+                LastAssignment::Statement(index) => Some(lines[index]),
+                LastAssignment::Initial => Some(0),
+                LastAssignment::Unknown => None,
+            }
+        };
+        // The statement before, not an `IF` that may assign it.
+        assert_eq!(last("v", 5), Some(4));
+        assert_eq!(last("v", 9), None);
+        // A loop whose body assigns it after, and a loop over the variable.
+        assert_eq!(last("v", 11), None);
+        assert_eq!(last("v", 15), Some(14));
+        // A block's body, and its handler after a body that assigns it.
+        assert_eq!(last("v", 19), Some(18));
+        assert_eq!(last("v", 21), None);
+        // The default of a block's variable, also in a branch.
+        assert_eq!(last("w", 25), Some(0));
+        assert_eq!(last("w", 27), Some(0));
+        // A parameter, and the function's handler after a body that assigns it.
+        assert_eq!(last("p", 4), Some(0));
+        assert_eq!(last("p", 31), Some(30));
+        assert_eq!(last("p", 33), None);
+    }
+
+    #[test]
     fn unreachable_code_is_reported_once_per_piece() {
         // Only the `IF`, not the statements of its branches.
         let body =
@@ -942,6 +1165,44 @@ end$$",
                 assert_eq!(flow.statements.len(), repeats * 4 + 1);
                 assert_eq!(flow.unreachable().count(), 0);
                 elapsed
+            },
+        )
+        .assert();
+    }
+
+    /// The last assignment before each of many statements of a list is found without walking
+    /// back through the statements between them.
+    #[test]
+    fn last_assignments_are_found_in_linear_time() {
+        LinearTime::new(
+            "finding the last assignments",
+            |repeats| {
+                let mut function = pgls_query::parse_plpgsql(
+                    "create function f(a text) returns void language plpgsql as $$
+begin
+a := 'x';
+perform a;
+end$$",
+                )
+                .unwrap()
+                .into_functions()
+                .remove(0);
+                let body = &mut function.action.as_mut().unwrap().body;
+                let unit = body.remove(1);
+                body.splice(1..1, std::iter::repeat_n(unit, repeats));
+                function
+            },
+            |function| {
+                let flow = PlpgsqlFlow::of(function);
+                let statements: Vec<_> = function.statements().collect();
+                let start = CpuTime::now();
+                for at in 1..statements.len() {
+                    assert_eq!(
+                        flow.last_assignment(&statements, 0, &[0], at),
+                        LastAssignment::Statement(0)
+                    );
+                }
+                start.elapsed()
             },
         )
         .assert();

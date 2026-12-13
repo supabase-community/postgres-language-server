@@ -423,18 +423,35 @@ fn debug_assert_in_statement(diagnostic: &LinterDiagnostic, stmt: &AnalysableSta
 
 #[cfg(test)]
 pub(crate) fn spanned_texts(group: &str, rule: &str, sql: &str) -> Vec<String> {
-    spanned_texts_of(group, rule, sql, false)
+    spanned_texts_of(group, rule, sql, false, None)
 }
 
 /// Like [`spanned_texts`], with the statements of function bodies after their function, like the
 /// workspace passes them.
 #[cfg(test)]
 pub(crate) fn spanned_texts_with_bodies(group: &str, rule: &str, sql: &str) -> Vec<String> {
-    spanned_texts_of(group, rule, sql, true)
+    spanned_texts_of(group, rule, sql, true, None)
+}
+
+/// Like [`spanned_texts`], with `catalog` as the database.
+#[cfg(test)]
+pub(crate) fn spanned_texts_with_catalog(
+    group: &str,
+    rule: &str,
+    sql: &str,
+    catalog: Arc<CatalogBase>,
+) -> Vec<String> {
+    spanned_texts_of(group, rule, sql, false, Some(catalog))
 }
 
 #[cfg(test)]
-fn spanned_texts_of(group: &str, rule: &str, sql: &str, bodies: bool) -> Vec<String> {
+fn spanned_texts_of(
+    group: &str,
+    rule: &str,
+    sql: &str,
+    bodies: bool,
+    catalog_base: Option<Arc<CatalogBase>>,
+) -> Vec<String> {
     let rule_filter = pgls_analyse::RuleFilter::Rule(group, rule);
     let options = LinterOptions::default();
     let analyser = Analyser::new(AnalyserConfig {
@@ -472,6 +489,7 @@ fn spanned_texts_of(group: &str, rule: &str, sql: &str, bodies: bool) -> Vec<Str
     analyser
         .analyse(AnalyserParams {
             stmts,
+            catalog_base,
             search_path: vec!["public".into()],
             ..Default::default()
         })
