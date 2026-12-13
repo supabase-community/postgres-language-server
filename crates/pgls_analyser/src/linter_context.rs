@@ -1350,7 +1350,9 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                     file_context.session().search_path(),
                 )?;
                 match declared {
-                    DeclaredResult::Value { shape, .. } => shape,
+                    DeclaredResult::Value { shape, .. } => {
+                        shape.map(|shape| shape.in_plpgsql(file_context.catalog()))
+                    }
                     DeclaredResult::Void => None,
                 }
             })

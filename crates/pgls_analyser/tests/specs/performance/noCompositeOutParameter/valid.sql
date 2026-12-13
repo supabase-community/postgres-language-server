@@ -14,3 +14,9 @@ create function g(p pair, out ps pair[], out m mood, out d positive, out u unkno
 begin
 end
 $$;
+
+-- A domain over a scalar, and a domain the catalog doesn't know.
+create function g(out p positive, out q other_domain) language plpgsql as $$
+begin
+end
+$$;

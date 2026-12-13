@@ -1,0 +1,91 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- A function that returns a domain over a composite type returns rows of the composite type's
+-- columns, and fails on a value that isn't a row.
+create type pair as (a int, b int);
+create domain checked_pair as pair check ((value).a is not null);
+
+create function scalar_pair() returns checked_pair language plpgsql as $$
+begin
+  -- expect_lint/plpgsqlReturnTypeMismatch
+  return 1;
+end
+$$;
+
+create function text_pair() returns checked_pair language plpgsql as $$
+begin
+  -- expect_lint/plpgsqlReturnTypeMismatch
+  return row(1, 'x'::text);
+end
+$$;
+
+create function pairs() returns setof checked_pair language plpgsql as $$
+begin
+  -- expect_lint/plpgsqlReturnTypeMismatch
+  return query select 1, 2, 3;
+  -- expect_lint/plpgsqlReturnTypeMismatch
+  return next row(1::int8, 2);
+end
+$$;
+
+create function out_pair(out p checked_pair) returns setof checked_pair language plpgsql as $$
+begin
+  -- expect_lint/plpgsqlReturnTypeMismatch
+  return query select 1;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The function returns rows, but this value is of type integer.
+  
+  i PL/pgSQL fails when a function that returns a composite type returns a value that isn't a row, unless it is NULL.
+  
+  i Return a row of the declared columns.
+  
+
+
+lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Column 2 of the row is of type text, but the function returns integer.
+  
+  i PL/pgSQL matches the columns by position, and each must be of exactly the declared type. It fails when the statement runs.
+  
+  i Return the declared columns, and cast those of another type.
+  
+
+
+lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Column 1 of the row is of type bigint, but the function returns integer.
+  
+  i PL/pgSQL matches the columns by position, and each must be of exactly the declared type. It fails when the statement runs.
+  
+  i Return the declared columns, and cast those of another type.
+  
+
+
+lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The query has 3 columns, but the function returns 2.
+  
+  i PL/pgSQL matches the columns by position, and each must be of exactly the declared type. It fails when the statement runs.
+  
+  i Return the declared columns, and cast those of another type.
+  
+
+
+lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The query has 1 columns, but the function returns 2.
+  
+  i PL/pgSQL matches the columns by position, and each must be of exactly the declared type. It fails when the statement runs.
+  
+  i Return the declared columns, and cast those of another type.

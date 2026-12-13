@@ -1,5 +1,6 @@
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, RuleScope};
 use pgls_analyse::{RuleSource, declare_lint_rule};
+use pgls_catalog::typing::lookup_rowtype_domain;
 use pgls_catalog::{Lookup, TypeKind};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
@@ -14,8 +15,11 @@ declare_lint_rule! {
     /// Return the composite value as the only `OUT` parameter, or its fields as parameters of
     /// their own.
     ///
-    /// The rule needs the catalog to tell a composite type: a table's row type or a type created
-    /// with `CREATE TYPE ... AS (...)`. Domains over composite types aren't reported.
+    /// The rule needs the catalog to tell a composite type: a table's row type, a type created
+    /// with `CREATE TYPE ... AS (...)`, or a domain over one, which PL/pgSQL compiles as a record
+    /// too ([`build_datatype`]).
+    ///
+    /// [`build_datatype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1974
     ///
     /// ## Examples
     ///
@@ -90,7 +94,8 @@ impl LinterRule for NoCompositeOutParameter {
                 else {
                     return None;
                 };
-                if type_info.kind != Some(TypeKind::Composite) {
+                let row_type = lookup_rowtype_domain(ctx.catalog(), type_info)?;
+                if row_type.kind != Some(TypeKind::Composite) {
                     return None;
                 }
                 let parameter_name = plpgsql.function().datums.get(dno)?.name()?;

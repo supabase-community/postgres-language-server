@@ -1303,6 +1303,64 @@ fn type_copies_of_rows_have_their_row_type() {
 }
 
 #[test]
+fn rowtypes_have_the_row_type_of_their_relation() {
+    let setup = "create table items (id int8, label text);";
+    // libpg_query compiles a variable whose fields the body assigns as a record, and keeps the
+    // others scalars of unknown type, which have no type.
+    let sql = "create function f() returns void language plpgsql as $$
+        declare
+          a items%rowtype;
+          b public.items % ROWTYPE;
+          c items%rowtype;
+          d missing%rowtype;
+        begin
+          a.id := 1;
+          b.label := 'b';
+          d.id := 1;
+        end $$";
+    let search_path = vec!["public".to_owned()];
+    let mut catalog = Catalog::from_base(database());
+    for stmt in pgls_query::parse(setup).expect("valid setup").stmts() {
+        crate::apply_resolved(&mut catalog, stmt, &search_path);
+    }
+    let items = catalog
+        .type_(Some("public"), "items", &search_path)
+        .found()
+        .and_then(|info| info.id)
+        .map(Type::Named);
+    let stmt = pgls_query::parse(sql)
+        .expect("valid sql")
+        .into_root()
+        .expect("one statement");
+    let body = PlpgsqlBody::of(&stmt, sql).expect("a PL/pgSQL body");
+    let function = body.function().expect("a valid PL/pgSQL function");
+    let locations = body.locate(function);
+    let scopes = PlpgsqlNames::of(&stmt, &body, &locations.variables, &[]).expect("the names");
+    let types = FunctionContext::plpgsql_datum_types(
+        &stmt,
+        function,
+        &locations.variables,
+        Some(&scopes.names),
+        &catalog,
+        &search_path,
+    );
+    let of = |name: &str| {
+        let variable = scopes
+            .names
+            .variables
+            .iter()
+            .find(|variable| variable.name == name)
+            .expect("the variable");
+        types.get(variable.dno).cloned().flatten()
+    };
+    assert!(items.is_some());
+    assert_eq!(of("a"), items);
+    assert_eq!(of("b"), items);
+    assert_eq!(of("c"), None);
+    assert_eq!(of("d"), None);
+}
+
+#[test]
 fn scalar_qualifiers_are_missing_from_clause_entries() {
     let body = Body::after(
         "create table items (id int8, label text); create domain pos as int;",
