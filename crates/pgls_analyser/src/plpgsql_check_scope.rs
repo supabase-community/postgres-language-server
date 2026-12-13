@@ -66,9 +66,7 @@ impl PlpgsqlCheckScope {
     /// mentions `pragma`, and, if there is a pragma, the locations of the statements, where they
     /// end and the lists they are in (O(body)), and O(1) amortized per pragma.
     pub(crate) fn of(plpgsql: &PlpgsqlFunctionContext<'_>, len: TextSize) -> Vec<Self> {
-        let Some(body) = plpgsql.body() else {
-            return Vec::new();
-        };
+        let body = plpgsql.body();
         let mut options = PlpgsqlCheckSwitches::default();
         options.apply_options(
             body.comments()
@@ -162,9 +160,7 @@ impl PlpgsqlCheckScope {
             return Vec::new();
         }
 
-        let (Some(body), Some(locations)) = (plpgsql.body(), plpgsql.locations()) else {
-            return Vec::new();
-        };
+        let (body, locations) = (plpgsql.body(), plpgsql.locations());
         let ends = body.statement_ends(function, locations);
         // The first statement of the list of each statement, which names the list, and where each
         // list ends: at its last statement with a known end. A statement comes after the one

@@ -94,8 +94,8 @@ impl LinterRule for NoConstantAssignment {
                 Some(Node::StmtCall(call)) => call,
                 _ => continue,
             };
-            let (Some(expr), Some(Some(root @ NodeEnum::CallStmt(call_stmt)))) =
-                (&call.expr, queries.get(index))
+            let (Some(expr), Some(root @ NodeEnum::CallStmt(call_stmt))) =
+                (&call.expr, queries.get(index).and_then(Option::as_deref))
             else {
                 continue;
             };

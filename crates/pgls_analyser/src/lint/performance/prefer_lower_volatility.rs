@@ -143,7 +143,7 @@ impl LinterRule for PreferLowerVolatility {
         // Where the volatility is declared or would be, which costs no scan of the body.
         let span = Self::option_keyword_range(create, ctx.sql(), "volatility", declared.keyword())
             .or_else(|| Self::option_keyword_range(create, ctx.sql(), "language", "language"))
-            .or_else(|| plpgsql.body_range());
+            .or(Some(plpgsql.body_range()));
         let diagnostic = if immutable {
             LinterDiagnostic::new(
                 rule_category!(),

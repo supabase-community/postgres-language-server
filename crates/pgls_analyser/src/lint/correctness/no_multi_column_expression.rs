@@ -63,7 +63,7 @@ impl LinterRule for NoMultiColumnExpression {
         };
         let mut diagnostics = Vec::new();
         for select in plpgsql.selects() {
-            let columns = select.select.columns_min();
+            let columns = select.select().columns_min();
             if columns < 2 {
                 continue;
             }

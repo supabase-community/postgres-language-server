@@ -82,14 +82,12 @@ impl LinterRule for NoUndefinedExecuteParameters {
             let undefined = numbers
                 .into_iter()
                 .filter(|number| usize::try_from(*number).map_or(true, |n| n == 0 || n > passed));
-            let location = plpgsql
-                .locations()
-                .and_then(|locations| locations.statements.get(index));
+            let location = plpgsql.locations().statements.get(index);
             let span = location
                 .and_then(|location| location.expression(query))
                 .map(|query| query.range)
                 .or_else(|| location.and_then(|location| location.range))
-                .or_else(|| plpgsql.body_range());
+                .or(Some(plpgsql.body_range()));
             for number in undefined {
                 let passed_values = match passed {
                     0 => "The statement has no USING clause.".to_owned(),
