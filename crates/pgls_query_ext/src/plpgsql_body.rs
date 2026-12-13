@@ -34,8 +34,8 @@ use pgls_query::protobuf::{
 };
 use pgls_query::{CASE_VARIABLE_PREFIX, Identifier, Whitespace};
 use pgls_statement_splitter::plpgsql::{
-    PlpgsqlDeclarationKind, PlpgsqlKeyword, PlpgsqlPiece, PlpgsqlPieceKind, PlpgsqlSplit,
-    PlpgsqlStatementKind, PlpgsqlToken,
+    PlpgsqlDeclarationKind, PlpgsqlKeyword, PlpgsqlPiece, PlpgsqlPieceKind, PlpgsqlSlot,
+    PlpgsqlSplit, PlpgsqlStatementKind, PlpgsqlToken,
 };
 use pgls_text_size::{TextRange, TextSize};
 
@@ -77,6 +77,9 @@ pub struct PlpgsqlBody {
     compiled: PlpgsqlCompiled,
     /// Where the function's name is in the statement, see [`Self::name`].
     name: Option<TextRange>,
+    /// Where each parameter is declared by its name in the statement, see
+    /// [`Self::parameter_names`].
+    parameter_names: Vec<Option<TextRange>>,
 }
 
 /// Where the statements, expressions and variables of a PL/pgSQL function are in the statement
@@ -291,6 +294,11 @@ pub struct UncompiledStatement {
     /// before it, and those of the integer `FOR` loops around it, of the outermost block or loop
     /// first, each in the order of the declarations.
     pub blocks: Vec<Vec<DeclaredVariable>>,
+    /// The `<<label>>` of each of [`Self::blocks`], if it has one, as PL/pgSQL reads it
+    /// ([`opt_block_label`]).
+    ///
+    /// [`opt_block_label`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L2448
+    pub labels: Vec<Option<String>>,
 }
 
 /// A variable that a `DECLARE` section or an integer `FOR` loop declares, read from the text of
@@ -367,9 +375,12 @@ impl PlpgsqlBody {
             "the body is in the statement"
         );
         let compiled = PlpgsqlCompiled::of(stmt, sql, &value, &split);
-        let name = match stmt {
-            NodeEnum::CreateFunctionStmt(_) => Self::name_in(&tokens),
-            _ => None,
+        let (name, parameter_names) = match stmt {
+            NodeEnum::CreateFunctionStmt(create_fn) => (
+                Self::name_in(&tokens),
+                Self::parameter_names_in(create_fn, &tokens, sql),
+            ),
+            _ => (None, Vec::new()),
         };
         Some(Self {
             value,
@@ -379,6 +390,7 @@ impl PlpgsqlBody {
             line_starts,
             compiled,
             name,
+            parameter_names,
         })
     }
 
@@ -722,21 +734,26 @@ impl PlpgsqlBody {
         None
     }
 
-    /// Where each parameter of `create_fn`, the statement of this body, is declared by its name
-    /// in the statement, in the order of [`CreateFunctionStmt::parameters`], which is the order
-    /// of the first datums of the function ([`plpgsql_compile_callback`]). `None` for a
-    /// parameter without a name. A parameter's location is that of its first token, its mode or
-    /// its name, so the name is one of its first two tokens.
-    ///
-    /// Takes O(statement): it scans `sql`, the text of the statement, again.
+    /// Where each parameter of the `CREATE FUNCTION` of this body is declared by its name in the
+    /// statement, in the order of [`CreateFunctionStmt::parameters`], which is the order of the
+    /// first datums of the function ([`plpgsql_compile_callback`]). `None` for a parameter
+    /// without a name. Empty for a `DO` block.
     ///
     /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L262
-    pub fn parameter_names(
-        &self,
+    pub fn parameter_names(&self) -> &[Option<TextRange>] {
+        &self.parameter_names
+    }
+
+    /// [`Self::parameter_names`] among `tokens`, those of `create_fn`, whose text is `sql`. A
+    /// parameter's location is that of its first token, its mode or its name, so the name is one
+    /// of its first two tokens.
+    ///
+    /// Cost: a binary search of `tokens` per parameter.
+    fn parameter_names_in(
         create_fn: &CreateFunctionStmt,
+        tokens: &[ScanToken],
         sql: &str,
     ) -> Vec<Option<TextRange>> {
-        let tokens = tokens(sql).unwrap_or_default();
         create_fn
             .parameters
             .iter()
@@ -2232,6 +2249,30 @@ impl PlpgsqlBody {
 }
 
 impl PlpgsqlBody {
+    /// The word at `offset` of the statement where the body names PL/pgSQL rather than SQL: the
+    /// start of a statement or the type of a declaration, see [`PlpgsqlSplit::slot_at`]. The
+    /// word, or the empty word the cursor types, is a statement of the body, so that a
+    /// completion replaces it.
+    ///
+    /// Takes O(log tokens + log pieces + depth + declarations): the body was split once, by
+    /// [`Self::of`].
+    pub fn slot_at(&self, offset: TextSize) -> Option<(EmbeddedStatement, PlpgsqlSlot)> {
+        if !self.range.contains_inclusive(offset) {
+            return None;
+        }
+        let at = self.offsets.to_statement(offset - self.range.start());
+        let (slot, word) = self.split.slot_at(at)?;
+        let text = self.value.get(std::ops::Range::<usize>::from(word))?;
+        let found = Found {
+            range: word,
+            replaced: Vec::new(),
+        };
+        Some((
+            self.embedded(text, found, EmbeddedKind::PlpgsqlStatement),
+            slot,
+        ))
+    }
+
     /// The statement or expression at `offset` of the statement, in a body that libpg_query
     /// doesn't compile, like while a statement is typed, and the variables declared before it,
     /// read from the pieces of its split, see [`PlpgsqlSplit`]. The piece at `offset` is a query, read
@@ -2320,6 +2361,20 @@ impl PlpgsqlBody {
             }
             inner = outer;
         }
+        // The name in the `<<label>>` right before a block or loop.
+        let label_of = |scope: usize| {
+            let statement = split.pieces.get(scope)?;
+            let label = split.pieces.get(scope.checked_sub(1)?).filter(|label| {
+                label.kind == PlpgsqlPieceKind::Label && label.parent == statement.parent
+            })?;
+            let name = self.skip_comments(
+                split.token_index(label.range.start()) + 1,
+                split.token_index(label.range.end()),
+            )?;
+            self.is_word(name)
+                .then(|| Identifier::new(self.token_text(name)).name())
+        };
+        let labels = scopes.iter().rev().map(|&scope| label_of(scope)).collect();
         let blocks = scopes
             .into_iter()
             .rev()
@@ -2358,7 +2413,11 @@ impl PlpgsqlBody {
                     .collect()
             })
             .collect();
-        Some(UncompiledStatement { statement, blocks })
+        Some(UncompiledStatement {
+            statement,
+            blocks,
+            labels,
+        })
     }
 }
 
@@ -3309,12 +3368,9 @@ end $$"#;
 returns record language plpgsql as $$ begin end $$";
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let body = PlpgsqlBody::of(&ast, sql).expect("a PL/pgSQL body");
-        let pgls_query::NodeEnum::CreateFunctionStmt(create_fn) = &ast else {
-            panic!("{ast:?}");
-        };
         let names: Vec<_> = body
-            .parameter_names(create_fn, sql)
-            .into_iter()
+            .parameter_names()
+            .iter()
             .map(|range| range.map(|range| &sql[range]))
             .collect();
         assert_eq!(

@@ -349,6 +349,7 @@ impl FunctionParam {
             type_name: type_.name.to_owned(),
             type_schema: type_.schema.map(str::to_owned),
             is_array: !type_name.array_bounds.is_empty(),
+            mode: param.mode(),
         })
     }
 }

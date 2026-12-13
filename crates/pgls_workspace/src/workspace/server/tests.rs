@@ -2273,6 +2273,59 @@ async fn a_plpgsql_body_with_a_comment_is_left_as_written() {
     );
 }
 
+/// A PL/pgSQL body that the formatter leaves as written gets an information that says why, and
+/// the output stays the same. One that is formatted, or that `skipFnBodies` skips, gets none.
+#[test]
+fn plpgsql_bodies_left_as_written_say_why() {
+    let formatter = r#"{ "format": { "enabled": true } }"#;
+    let left_as_written =
+        |reason: &str| vec![format!("The PL/pgSQL body is left as written: {reason}.")];
+    for (configuration, content, diagnostics) in [
+        (
+            formatter,
+            "create function f()\nreturns int\nlanguage plpgsql\nas $$\nbegin\n  -- the answer\n  return 42;\nend $$;\n",
+            left_as_written(
+                "the body has a comment outside an expression, which the formatter can't place yet",
+            ),
+        ),
+        (
+            formatter,
+            "create function f(a int)\nreturns int\nlanguage plpgsql\nas $$\n#variable_conflict use_column\nbegin\n  return a;\nend $$;\n",
+            left_as_written(
+                "the body sets a compiler option, like `#variable_conflict`, which the formatter can't print yet",
+            ),
+        ),
+        (
+            formatter,
+            "create function f(int)\nreturns int\nlanguage plpgsql\nas $$\ndeclare\n  a alias for $1;\nbegin\n  return a;\nend $$;\n",
+            left_as_written(
+                "the body has a declaration that the formatter can't print yet, like an `ALIAS`",
+            ),
+        ),
+        (
+            formatter,
+            "do $$\nbegin\n  retrun 1;\nend $$;\n",
+            left_as_written("the formatter can't compile the body"),
+        ),
+        (
+            r#"{ "templating": { "syntax": "go-printf" }, "format": { "enabled": true } }"#,
+            "create function f()\nreturns int\nlanguage plpgsql\nas $$\nbegin\n  return %d;\nend $$;\n",
+            left_as_written(
+                "the statement has template placeholders, which the formatter can't place in a PL/pgSQL body yet",
+            ),
+        ),
+        (
+            r#"{ "format": { "enabled": true, "skipFnBodies": true } }"#,
+            "do $$ begin perform 1; end $$;\n",
+            vec![],
+        ),
+        (formatter, "do $$\nbegin\n  perform 1;\nend;\n$$;\n", vec![]),
+    ] {
+        let file = TemplateFile::open(configuration, "test.sql", content);
+        assert_eq!(file.formatted(), (content.to_string(), diagnostics));
+    }
+}
+
 #[tokio::test]
 async fn skip_fn_bodies_leaves_plpgsql_bodies_as_written() {
     let mut conf = PartialConfiguration::init();
@@ -3259,6 +3312,253 @@ async fn completions_in_a_do_block(test_db: PgPool) {
     );
 }
 
+/// A workspace with the database `test_db`.
+fn get_test_workspace_with_database(test_db: &PgPool) -> (WorkspaceServer, ProjectKey) {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    get_test_workspace(Some(conf)).expect("Unable to create test workspace")
+}
+
+/// The labels of the completions of the kind named `kind`, like `Column`, at the `|` in
+/// `content`, sorted.
+fn completion_labels(
+    workspace: &WorkspaceServer,
+    project_key: ProjectKey,
+    content: &str,
+    kind: &str,
+) -> Vec<String> {
+    let path = PgLSPath::new("test.sql");
+    let at = content.find('|').expect("a cursor");
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.replace('|', ""),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    let completions = workspace
+        .get_completions(crate::features::completions::GetCompletionsParams {
+            project_key,
+            path: path.clone(),
+            position: TextSize::new(u32::try_from(at).unwrap()),
+            generation: None,
+        })
+        .expect("Unable to request completions");
+    workspace
+        .close_file(crate::workspace::CloseFileParams { project_key, path })
+        .expect("Unable to close test file");
+    let mut labels: Vec<_> = completions
+        .items
+        .into_iter()
+        .filter(|item| item.kind.to_string() == kind)
+        .map(|item| item.label)
+        .collect();
+    labels.sort();
+    labels
+}
+
+/// After the name of a record whose row type is known, its fields: of a `%ROWTYPE`, a composite
+/// type, a domain over one and a parameter of a row type, also after the label of its block.
+#[pgls_test_utils::db_test]
+async fn completions_of_the_fields_of_a_plpgsql_record(test_db: PgPool) {
+    test_db
+        .execute(
+            "create table field_users (id int primary key, user_name text);
+            create type field_pair as (a int, b text);
+            create domain field_pair_domain as field_pair;",
+        )
+        .await
+        .expect("setup sql failed");
+    let (workspace, project_key) = get_test_workspace_with_database(&test_db);
+    let fields = |content: String| completion_labels(&workspace, project_key, &content, "Column");
+
+    for (expression, expected) in [
+        ("r.|", ["id", "user_name"]),
+        ("outer.r.|", ["id", "user_name"]),
+        ("c.|", ["a", "b"]),
+        ("d.|", ["a", "b"]),
+        ("p.|", ["id", "user_name"]),
+    ] {
+        let content = format!(
+            "select 1;
+create function field_f(p field_users) returns void language plpgsql as $$
+<<outer>>
+declare
+  r field_users%rowtype;
+  c field_pair;
+  d field_pair_domain;
+begin
+  perform {expression};
+end $$;"
+        );
+        assert_eq!(fields(content), expected, "{expression}");
+    }
+    // Not of a scalar, nor of a record whose row type isn't known.
+    for expression in ["n.|", "x.|"] {
+        let content = format!(
+            "create function field_g() returns void language plpgsql as $$
+declare
+  n int;
+  x record;
+begin
+  perform {expression};
+end $$;"
+        );
+        assert_eq!(fields(content), Vec::<String>::new(), "{expression}");
+    }
+
+    assert_eq!(
+        fields("do $$\ndeclare\n  r field_users;\nbegin\n  perform r.|;\nend $$;".to_owned()),
+        ["id", "user_name"]
+    );
+}
+
+/// The names of `ALIAS FOR` declarations in scope, after the declaration.
+#[pgls_test_utils::db_test]
+async fn completions_of_plpgsql_aliases(test_db: PgPool) {
+    let (workspace, project_key) = get_test_workspace_with_database(&test_db);
+    let variables = |content: &str| completion_labels(&workspace, project_key, content, "Variable");
+
+    assert_eq!(
+        variables(
+            "create function alias_f(int) returns void language plpgsql as $$
+declare
+  ali_first alias for $1;
+  ali_total int;
+  ali_sum alias for ali_total;
+begin
+  perform ali|;
+end $$;"
+        ),
+        ["ali_first", "ali_sum", "ali_total"]
+    );
+    // Not before the declaration, nor outside of its block.
+    assert_eq!(
+        variables(
+            "create function alias_g(int) returns void language plpgsql as $$
+begin
+  perform ali|;
+  declare
+    ali_first alias for $1;
+  begin
+  end;
+end $$;"
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        variables(
+            "do $$\ndeclare\n  ali_total int;\n  ali_sum alias for ali_total;\nbegin\n  perform ali|;\nend $$;"
+        ),
+        ["ali_sum", "ali_total"]
+    );
+}
+
+/// The type of a declaration of a `DECLARE` section, after its name, from the catalog, also
+/// while the declaration is typed and the body doesn't compile.
+#[pgls_test_utils::db_test]
+async fn completions_of_types_in_plpgsql_declarations(test_db: PgPool) {
+    test_db
+        .execute("create type decl_mood as enum ('sad', 'happy');")
+        .await
+        .expect("setup sql failed");
+    let (workspace, project_key) = get_test_workspace_with_database(&test_db);
+    let types = |content: &str| completion_labels(&workspace, project_key, content, "Type");
+
+    for declaration in [
+        "m decl_m|;",
+        "m decl_m|",
+        "m constant decl_m| := 'sad';",
+        "m |;",
+    ] {
+        let content = format!(
+            "create function decl_f() returns void language plpgsql as $$
+declare
+  {declaration}
+begin
+end $$;"
+        );
+        assert!(
+            types(&content).contains(&"decl_mood".to_owned()),
+            "{declaration}: {:?}",
+            types(&content)
+        );
+    }
+    // Not on the name, nor in the default.
+    for declaration in ["decl_m| int;", "m int := decl_m|;"] {
+        let content = format!(
+            "create function decl_f() returns void language plpgsql as $$
+declare
+  {declaration}
+begin
+end $$;"
+        );
+        assert_eq!(types(&content), Vec::<String>::new(), "{declaration}");
+    }
+
+    assert!(types("do $$\ndeclare\n  m decl_m|\nbegin\nend $$;").contains(&"decl_mood".to_owned()));
+}
+
+/// At the start of a statement of a PL/pgSQL body, the keywords that start PL/pgSQL's
+/// statements besides those of SQL, also where nothing is typed yet and the body compiles.
+#[pgls_test_utils::db_test]
+async fn completions_of_plpgsql_statement_keywords(test_db: PgPool) {
+    let (workspace, project_key) = get_test_workspace_with_database(&test_db);
+    let keywords =
+        |content: String| completion_labels(&workspace, project_key, &content, "Keyword");
+
+    for (statements, expected) in [
+        ("rai|", "raise"),
+        ("perform 1;\n  ret|", "return"),
+        ("if true then\n    per|\n  end if;", "perform"),
+        ("|", "raise"),
+        ("perform 1;\n  |\n  perform 2;", "raise"),
+        ("sel|", "select"),
+    ] {
+        let content = format!(
+            "create function kw_f() returns void language plpgsql as $$
+begin
+  {statements}
+end $$;"
+        );
+        let found = keywords(content);
+        assert!(
+            found.iter().any(|label| label == expected),
+            "{statements}: {found:?}"
+        );
+    }
+    // Not in an expression.
+    for statements in ["perform rai|;", "if rai| then null; end if;"] {
+        let content = format!(
+            "create function kw_f() returns void language plpgsql as $$
+begin
+  {statements}
+end $$;"
+        );
+        let found = keywords(content);
+        assert!(
+            !found.iter().any(|label| label == "raise"),
+            "{statements}: {found:?}"
+        );
+    }
+
+    let found = keywords("do $$\nbegin\n  rai|\nend $$;".to_owned());
+    assert!(found.iter().any(|label| label == "raise"), "{found:?}");
+}
+
 /// A completion in a PL/pgSQL body costs O(statement at the cursor + variables in scope) on top of
 /// a completion in any statement: the names in scope are kept with the embedded statement, and
 /// finding the body around the cursor scans its function. A file of 2,200 PL/pgSQL functions has
@@ -3268,6 +3568,12 @@ async fn completions_in_a_do_block(test_db: PgPool) {
 ///
 /// In a body that doesn't compile, a completion also scans the body and parses the statement at
 /// the cursor with tree-sitter, O(body), each time: nothing is cached.
+///
+/// Outside of the SQL, at the start of a statement or at the type of a declaration, a completion
+/// looks the word at the cursor up in the body's split, O(log tokens + log pieces + depth +
+/// declarations), parses the word with tree-sitter, and offers the keywords of PL/pgSQL besides
+/// those of SQL, or the types of the snapshot, O(types). In a debug build, they take 51 ms and
+/// 3 ms after the first completion, and the next completion in an expression 157 ms.
 #[pgls_test_utils::db_test]
 async fn completions_in_a_plpgsql_body_of_a_large_file(test_db: PgPool) {
     test_db
@@ -3321,30 +3627,61 @@ end $$;\n"
         })
         .expect("Unable to open test file");
 
+    // The time a completion at `position` takes, which offers `label` of `kind`.
+    let complete_with =
+        |position: usize, label: &str, kind: pgls_completions::CompletionItemKind| {
+            let start = Instant::now();
+            let completions = workspace
+                .get_completions(crate::features::completions::GetCompletionsParams {
+                    project_key,
+                    path: path.clone(),
+                    position: TextSize::new(u32::try_from(position).unwrap()),
+                    generation: None,
+                })
+                .expect("Unable to request completions");
+            let elapsed = start.elapsed();
+            assert!(
+                completions
+                    .items
+                    .iter()
+                    .any(|item| item.label == label && item.kind == kind),
+                "{:?}",
+                completions.items
+            );
+            elapsed
+        };
     let complete = |position: usize| {
-        let start = Instant::now();
-        let completions = workspace
-            .get_completions(crate::features::completions::GetCompletionsParams {
-                project_key,
-                path: path.clone(),
-                position: TextSize::new(u32::try_from(position).unwrap()),
-                generation: None,
-            })
-            .expect("Unable to request completions");
-        let elapsed = start.elapsed();
-        assert!(
-            completions.items.iter().any(|item| item.label == "b"
-                && item.kind == pgls_completions::CompletionItemKind::Variable),
-            "{:?}",
-            completions.items
-        );
-        elapsed
+        complete_with(
+            position,
+            "b",
+            pgls_completions::CompletionItemKind::Variable,
+        )
     };
     let first = complete(condition + 1);
     let next = complete(condition + 1);
     eprintln!("first completion: {first:?}, next: {next:?}");
     assert!(first < Duration::from_secs(60), "{first:?}");
     assert!(next < Duration::from_secs(5), "{next:?}");
+
+    // At the start of a statement and at the type of a declaration, outside of the SQL.
+    let statement_start = content.rfind("\n  if b").unwrap() + "\n ".len();
+    let declaration_type = content.rfind("b int").unwrap() + "b in".len();
+    for (position, label, kind) in [
+        (
+            statement_start,
+            "raise",
+            pgls_completions::CompletionItemKind::Keyword,
+        ),
+        (
+            declaration_type,
+            "int4",
+            pgls_completions::CompletionItemKind::Type,
+        ),
+    ] {
+        let elapsed = complete_with(position, label, kind);
+        eprintln!("{label}: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{label}: {elapsed:?}");
+    }
 
     // The last function's condition is being typed, so its body doesn't compile.
     let typed = "b > ".len();

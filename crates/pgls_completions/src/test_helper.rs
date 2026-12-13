@@ -75,6 +75,7 @@ pub(crate) fn get_test_params<'a>(
         tree,
         text,
         function: None,
+        plpgsql_slot: None,
     }
 }
 
@@ -540,6 +541,7 @@ impl TestCompletionsCase {
             search_path: &["public".to_owned()],
             tree: &tree,
             function: None,
+            plpgsql_slot: None,
         };
 
         let items = complete(params);

@@ -2,7 +2,7 @@
 source: crates/pgls_semantic_tokens/tests/plpgsql_tests.rs
 expression: function.highlighted()
 ---
-create function named(n int) returns int language plpgsql as $$
+create function named([n:parameter] int) returns int language plpgsql as $$
 <<[blk:namespace]>>
 declare
   [total:variable] int := 0;

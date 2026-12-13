@@ -71,7 +71,7 @@ impl LinterRule for NoCopyClientInFunction {
                 Some(Node::StmtExecsql(_)) => {
                     if queries
                         .get(index)
-                        .and_then(Option::as_ref)
+                        .and_then(Option::as_deref)
                         .is_some_and(is_client_copy)
                     {
                         ranges.push(plpgsql.statement_range(index));

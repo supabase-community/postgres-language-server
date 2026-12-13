@@ -239,17 +239,18 @@ pub fn semantic_tokens_of_references(references: &[Reference], sql: &str) -> Vec
 }
 
 /// The semantic tokens of the names that the PL/pgSQL function `names` declares, in the
-/// statement that creates it, see [`PlpgsqlNames::declarations`]: the variables of its blocks
-/// and of its `FOR` loops, and the labels of its blocks and loops, like the label of
-/// `label.variable`. Ordered by their start.
+/// statement that creates it, see [`PlpgsqlNames::declarations`]: its parameters in the
+/// signature, the variables of its blocks and of its `FOR` loops, and the labels of its blocks and
+/// loops, like the label of `label.variable`. Ordered by their start.
 ///
-/// Cost: O(variables + labels).
+/// Cost: O(parameters + variables + labels).
 pub fn semantic_tokens_of_declarations(names: &PlpgsqlNames) -> Vec<SemanticToken> {
     let mut tokens: Vec<SemanticToken> = names
         .declarations()
         .filter_map(|reference| {
             let kind = match reference {
                 Reference::Label { .. } => SemanticTokenKind::Namespace,
+                Reference::Parameter { .. } => SemanticTokenKind::Parameter,
                 _ => SemanticTokenKind::Variable,
             };
             Some(SemanticToken {

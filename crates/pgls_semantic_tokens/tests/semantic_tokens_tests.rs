@@ -277,6 +277,7 @@ async fn function_parameters(test_db: PgPool) {
         type_schema: None,
         type_name: "int8".to_owned(),
         is_array: false,
+        mode: pgls_query::protobuf::FunctionParameterMode::FuncParamIn,
     };
     let function = FunctionContext {
         function_name: "lookup".to_owned(),

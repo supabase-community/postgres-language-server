@@ -84,10 +84,6 @@ impl LinterRule for NoUnreachableCode {
                 .get(index)
                 .is_some_and(|stmt| stmt.lineno() > 0 && !stmt.is_plpgsql_check_pragma())
         };
-        let range = |index: Option<usize>| {
-            let locations = plpgsql.locations()?;
-            locations.statements.get(index?)?.range
-        };
 
         let mut diagnostics = Vec::new();
         for (index, statement) in flow.iter().enumerate() {
@@ -116,14 +112,21 @@ impl LinterRule for NoUnreachableCode {
             if !flow.get(previous).is_some_and(|flow| flow.reachable) {
                 continue;
             }
-            let span = range(Some(index)).or_else(|| plpgsql.body_range());
+            let span = plpgsql.statement_range(index);
             diagnostics.push(
                 LinterDiagnostic::new(
                     rule_category!(),
                     span,
                     markup! { "This code is unreachable." },
                 )
-                .detail(range(Some(previous)), detail)
+                .detail(
+                    plpgsql
+                        .locations()
+                        .statements
+                        .get(previous)
+                        .and_then(|location| location.range),
+                    detail,
+                )
                 .note("Remove the code, or fix the statement before it.")
                 .unnecessary(),
             );

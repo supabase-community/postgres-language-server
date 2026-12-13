@@ -117,5 +117,6 @@ fn to_lsp_types_completion_item_kind(
         pgls_completions::CompletionItemKind::Policy => ls_types::CompletionItemKind::CONSTANT,
         pgls_completions::CompletionItemKind::Role => ls_types::CompletionItemKind::CONSTANT,
         pgls_completions::CompletionItemKind::Keyword => ls_types::CompletionItemKind::KEYWORD,
+        pgls_completions::CompletionItemKind::Type => ls_types::CompletionItemKind::STRUCT,
     }
 }

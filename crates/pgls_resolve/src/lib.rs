@@ -60,6 +60,9 @@ pub struct FunctionParam {
     pub type_schema: Option<String>,
     pub type_name: String,
     pub is_array: bool,
+    /// How the function passes the parameter, like `OUT`. `FuncParamDefault` for a parameter
+    /// without a mode, which is an `IN` parameter.
+    pub mode: protobuf::FunctionParameterMode,
 }
 
 impl FunctionParam {

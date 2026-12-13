@@ -79,7 +79,7 @@ impl LinterRule for NoShadowedVariables {
         };
         let name_range = |dno: usize| {
             plpgsql
-                .locations()?
+                .locations()
                 .variables
                 .get(dno)
                 .and_then(|variable| variable.name)

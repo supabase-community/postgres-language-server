@@ -1,3 +1,4 @@
+use pgls_statement_splitter::plpgsql::{PlpgsqlKeyword, PlpgsqlStatementKind};
 use pgls_treesitter::TreesitterContext;
 
 use crate::{
@@ -436,6 +437,44 @@ pub(crate) fn complete_keywords<'a>(
         };
 
         builder.add_item(item);
+    }
+}
+
+/// The keywords that start the statements of PL/pgSQL, see
+/// [`PlpgsqlStatementKind::starting_with`], at the start of a statement of a PL/pgSQL body.
+///
+/// Cost: O(PL/pgSQL keywords).
+pub(crate) fn complete_plpgsql_keywords<'a>(
+    ctx: &TreesitterContext<'a>,
+    builder: &mut CompletionBuilder<'a>,
+    use_upper_case: bool,
+) {
+    let keywords = PlpgsqlKeyword::ALL
+        .iter()
+        .filter(|(_, keyword)| PlpgsqlStatementKind::starting_with(*keyword).is_some());
+
+    for &(name, _) in keywords {
+        let relevance = CompletionRelevanceData::PlpgsqlKeyword(name);
+
+        let label = if use_upper_case {
+            name.to_ascii_uppercase()
+        } else {
+            name.to_string()
+        };
+
+        builder.add_item(PossibleCompletionItem {
+            label: label.clone(),
+            score: CompletionScore::from(relevance.clone()),
+            filter: CompletionFilter::from(relevance),
+            description: "".into(),
+            kind: CompletionItemKind::Keyword,
+            completion_text: Some(CompletionText {
+                text: label,
+                range: get_keyword_range_to_replace(ctx),
+                is_snippet: false,
+            }),
+            detail: None,
+        });
     }
 }
 

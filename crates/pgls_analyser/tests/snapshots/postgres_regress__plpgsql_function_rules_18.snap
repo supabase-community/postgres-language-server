@@ -262,6 +262,7 @@ triggers.sql:1214 requireReturn: begin
   an empty trigger function for a trigger on a view that Postgres rejects
 triggers.sql:1226 requireReturn: begin
   an empty trigger function that the test attaches to partitioned tables to check how triggers are created and dropped, and never fires
+triggers.sql:1444 noImplicitAssignmentCast: TG_ARGV[1]
 triggers.sql:2558 requireReturn: begin
   an empty trigger function that the test leaves attached to an empty table for other tests, and never fires
 updatable_views.sql:421 requireReturn: BEGIN

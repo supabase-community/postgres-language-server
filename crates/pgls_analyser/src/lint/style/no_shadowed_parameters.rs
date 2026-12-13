@@ -97,7 +97,8 @@ impl LinterRule for NoShadowedParameters {
             // in the body.
             let Some(span) = plpgsql
                 .locations()
-                .and_then(|locations| locations.variables.get(declared.dno))
+                .variables
+                .get(declared.dno)
                 .and_then(|variable| variable.name)
             else {
                 continue;
@@ -136,7 +137,7 @@ impl LinterRule for NoShadowedParameters {
             diagnostics.push(
                 LinterDiagnostic::new(
                     rule_category!(),
-                    parameter_range(FOUND).or_else(|| plpgsql.body_range()),
+                    parameter_range(FOUND).or(Some(plpgsql.body_range())),
                     markup! { "The parameter "<Emphasis>"found"</Emphasis>" is shadowed by the variable "<Emphasis>"FOUND"</Emphasis>" of PL/pgSQL." },
                 )
                 .note("PL/pgSQL declares FOUND in every function, so the parameter can only be read qualified with the function's name. Rename the parameter."),

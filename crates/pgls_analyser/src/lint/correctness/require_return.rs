@@ -3,7 +3,6 @@ use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
 use pgls_query::protobuf::p_lpg_sql_stmt::Node;
-use pgls_query_ext::plpgsql_body::PlpgsqlBody;
 
 declare_lint_rule! {
     /// PL/pgSQL functions whose control reaches the end of the body without a `RETURN`.
@@ -135,13 +134,11 @@ impl LinterRule for RequireReturn {
         };
         // At the head of the body, where plpgsql_check's finding, which covers the body, starts.
         let body = plpgsql.body();
-        let span = body
-            .and_then(PlpgsqlBody::head)
-            .or_else(|| plpgsql.body_range());
+        let span = body.head().or(Some(body.range()));
         vec![
             LinterDiagnostic::new(rule_category!(), span, markup! { {message} })
                 .detail(
-                    body.and_then(PlpgsqlBody::end),
+                    body.end(),
                     "The end of the function's body.",
                 )
                 .note(

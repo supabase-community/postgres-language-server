@@ -95,7 +95,8 @@ impl From<pgls_diagnostics::serde::Diagnostic> for Diagnostic {
 pub struct FormatResult {
     /// The formatted SQL. Statements that could not be formatted are kept verbatim.
     pub formatted: String,
-    /// Diagnostics for statements that could not be formatted.
+    /// Diagnostics for statements that could not be formatted, and an information for each
+    /// PL/pgSQL body left as written.
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -136,6 +137,25 @@ pub struct Statement {
     pub start: u32,
     /// End byte offset in the original SQL string
     pub end: u32,
+}
+
+/// A range of a file, e.g. a declaration from [`Workspace::definition`].
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Range {
+    /// Start byte offset in the file
+    pub start: u32,
+    /// End byte offset in the file
+    pub end: u32,
+}
+
+impl From<TextRange> for Range {
+    fn from(range: TextRange) -> Self {
+        Range {
+            start: u32::from(range.start()),
+            end: u32::from(range.end()),
+        }
+    }
 }
 
 /// In-memory file system for storing SQL files.
@@ -565,6 +585,7 @@ impl Workspace {
                     pgls_completions::CompletionItemKind::Policy => "policy",
                     pgls_completions::CompletionItemKind::Role => "role",
                     pgls_completions::CompletionItemKind::Keyword => "keyword",
+                    pgls_completions::CompletionItemKind::Type => "type",
                 };
                 CompletionItem {
                     label: c.label,

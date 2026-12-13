@@ -87,7 +87,10 @@ impl LinterRule for NoTransactionControlInFunction {
                 Some(Node::StmtCommit(_)) => "COMMIT",
                 Some(Node::StmtRollback(_)) => "ROLLBACK",
                 Some(Node::StmtExecsql(_)) => {
-                    if matches!(queries.get(index), Some(Some(NodeEnum::TransactionStmt(_)))) {
+                    if matches!(
+                        queries.get(index).and_then(Option::as_deref),
+                        Some(NodeEnum::TransactionStmt(_))
+                    ) {
                         let span = plpgsql.statement_range(index);
                         diagnostics.push(
                             LinterDiagnostic::new(
@@ -109,7 +112,7 @@ impl LinterRule for NoTransactionControlInFunction {
                         .get(index)
                         .into_iter()
                         .flatten()
-                        .filter(|query| matches!(query.root, NodeEnum::TransactionStmt(_)));
+                        .filter(|query| matches!(*query.root, NodeEnum::TransactionStmt(_)));
                     diagnostics.extend(commands.map(|query| {
                         LinterDiagnostic::new(
                             rule_category!(),
