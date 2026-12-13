@@ -138,6 +138,25 @@ pub struct Statement {
     pub end: u32,
 }
 
+/// A range of a file, e.g. a declaration from [`Workspace::definition`].
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Range {
+    /// Start byte offset in the file
+    pub start: u32,
+    /// End byte offset in the file
+    pub end: u32,
+}
+
+impl From<TextRange> for Range {
+    fn from(range: TextRange) -> Self {
+        Range {
+            start: u32::from(range.start()),
+            end: u32::from(range.end()),
+        }
+    }
+}
+
 /// In-memory file system for storing SQL files.
 ///
 /// This wraps `pgls_fs::MemoryFileSystem` with a simpler API
