@@ -19,12 +19,13 @@ pgls_text_size.workspace = true
 tracing.workspace        = true
 
 [dev-dependencies]
-criterion.workspace         = true
-insta.workspace             = true
-ntest                       = "0.9.3"
-pgls_pretty_print.workspace = true
-pgls_statement_splitter     = { workspace = true, features = ["testing"] }
-pgls_tokenizer.workspace    = true
+criterion.workspace          = true
+insta.workspace              = true
+ntest                        = "0.9.3"
+pgls_pretty_print.workspace  = true
+pgls_statement_splitter      = { workspace = true, features = ["testing"] }
+pgls_tokenizer.workspace     = true
+tracing-subscriber.workspace = true
 
 [features]
 # `SplitResult::parser_difference` and `SplitResult::missed_cut`, for tests that compare the

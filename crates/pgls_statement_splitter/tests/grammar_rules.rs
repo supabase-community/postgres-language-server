@@ -1,10 +1,13 @@
 //! Splits one sentence per rule of Postgres' grammar and per pair of a rule and a rule of a
 //! nonterminal on its right side (`LrParser::rule_sentences`, `LrParser::rule_pair_sentences`),
-//! and those of lists of keyword options (`LrParser::keyword_list_sentences`), on its own and with
-//! a statement after it where a `;` is missing, and compares the cuts with the parser
+//! those of lists of keyword options (`LrParser::keyword_list_sentences`), and the pairs of a
+//! statement inside each statement that takes it (`LrParser::nested_pair_sentences`), on its own
+//! and with a statement after it where a `;` is missing, and compares the cuts with the parser
 //! (`SplitResult::parser_difference`) and the grammar (`SplitResult::missed_cut`). The
 //! regression statements don't use every rule, and the cut checks of `pgls_postgres_regress` only
-//! put statements after their prefixes, not after a statement that ends in each rule.
+//! put statements after their prefixes, not after a statement that ends in each rule. A pair in a
+//! statement inside another, like `WITH a AS (SELECT) (SELECT)` in a view, is in a state of the
+//! splitter that the same pair on its own isn't (#1767).
 
 use pgls_pretty_print::normalize_ast;
 use pgls_query::{LrParser, RuleSentence};
@@ -21,6 +24,7 @@ fn the_splitter_cuts_sentences_of_every_rule_like_the_parser() {
     let mut sentences = LrParser::rule_sentences();
     sentences.extend(LrParser::rule_pair_sentences());
     sentences.extend(LrParser::keyword_list_sentences());
+    sentences.extend(LrParser::nested_pair_sentences());
     let mut cut = Vec::new();
     let mut missed = Vec::new();
     for RuleSentence { rule, sql } in &sentences {

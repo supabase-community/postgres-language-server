@@ -1,4 +1,4 @@
-use pgls_catalog::Snapshot;
+use pgls_catalog::{Function, Snapshot};
 use pgls_tokenizer::NamePosition;
 use pgls_treesitter::TreesitterContext;
 
@@ -10,26 +10,34 @@ use crate::{
 };
 
 /// On the name of a named argument, as in `greet(wh| => 'x')`, the names of the parameters of
-/// the called function. With several functions of that name, only the names they all have:
-/// which one the call picks isn't resolved, and a name one of them lacks may not fit.
+/// the called function that the call doesn't give yet: not those of its other named arguments,
+/// nor the first ones, which its positional arguments fill. With several functions of that
+/// name, only the names they all have left: which one the call picks isn't resolved, and a name
+/// one of them lacks may not fit.
 pub(crate) fn complete_named_arguments<'a>(
     ctx: &TreesitterContext<'a>,
     snapshot: &'a Snapshot,
     builder: &mut CompletionBuilder<'a>,
 ) {
-    let Some(called) = ctx.named_argument_function() else {
+    let Some(named) = ctx.named_argument() else {
         return;
     };
+    let called = &named.function;
     let functions = snapshot.find_functions(&called.name, called.schema.as_deref());
     let Some((first, others)) = functions.split_first() else {
         return;
     };
+    let left = |function: &'a Function| {
+        function
+            .call_arguments()
+            .skip(named.positional)
+            .filter(|arg| !arg.name.is_empty() && !named.given.contains(&arg.name))
+    };
 
-    for arg in first.call_arguments().filter(|arg| !arg.name.is_empty()) {
+    for arg in left(first) {
         let mut same_type = true;
         let in_all = others.iter().all(|function| {
-            function
-                .call_arguments()
+            left(function)
                 .find(|other| other.name == arg.name)
                 .inspect(|other| same_type &= other.type_id == arg.type_id)
                 .is_some()
@@ -128,7 +136,7 @@ mod tests {
 
         // Every name, quoted where it has to be.
         assert_eq!(
-            items_at(&pool, &format!("select greet('x', {cursor} => true)")).await,
+            items_at(&pool, &format!("select greet({cursor} => true)")).await,
             [
                 r#"Parameter Times: integer => "Times""#,
                 "Parameter loud: boolean => loud",
@@ -144,6 +152,74 @@ mod tests {
             )
             .await,
             ["Parameter said: text => said"]
+        );
+    }
+
+    /// Not the parameters that the call already gives: those of the other named arguments, and
+    /// the first ones, which the positional arguments before them fill, as Postgres assigns them
+    /// (`MatchNamedCall`), so that a name given twice isn't offered.
+    #[pgls_test_utils::db_test]
+    async fn leaves_out_the_parameters_already_given(pool: PgPool) {
+        pool.execute(
+            r#"
+            create function greet(who text, loud bool default false, "Times" int default 1)
+              returns text language sql as 'select who';
+            create function greet(who varchar, loud bool, quiet bool) returns text
+              language sql as 'select who';
+            create function wave(who text, loud bool default false, "Times" int default 1)
+              returns text language sql as 'select who';
+            "#,
+        )
+        .await
+        .unwrap();
+        let cursor = QueryWithCursorPosition::cursor_marker();
+
+        for sql in [
+            format!("select wave(who => 'x', {cursor} => true)"),
+            format!("select wave(who := 'x', {cursor} := true)"),
+            format!("select wave({cursor} => true, who => 'x')"),
+            format!("select wave('x', {cursor} => true)"),
+            format!("select wave('x', {cursor} := true)"),
+        ] {
+            assert_eq!(
+                items_at(&pool, &sql).await,
+                [
+                    r#"Parameter Times: integer => "Times""#,
+                    "Parameter loud: boolean => loud",
+                ],
+                "{sql}"
+            );
+        }
+
+        for sql in [
+            format!("select wave('x', {cursor} => 1, loud => true)"),
+            format!("select wave('x', true, {cursor} => 1)"),
+            format!("select wave(loud => true, who => 'x', {cursor} => 1)"),
+        ] {
+            assert_eq!(
+                items_at(&pool, &sql).await,
+                [r#"Parameter Times: integer => "Times""#],
+                "{sql}"
+            );
+        }
+
+        // A quoted name.
+        assert_eq!(
+            items_at(
+                &pool,
+                &format!(r#"select wave("Times" => 1, {cursor} => true)"#)
+            )
+            .await,
+            [
+                "Parameter loud: boolean => loud",
+                "Parameter who: text => who",
+            ]
+        );
+
+        // Of the overloads of `greet`, `loud` is the only name left in both.
+        assert_eq!(
+            items_at(&pool, &format!("select greet('x', {cursor} => true)")).await,
+            ["Parameter loud: boolean => loud"]
         );
     }
 

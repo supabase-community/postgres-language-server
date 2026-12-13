@@ -610,7 +610,7 @@ impl CompletionFilter<'_> {
     /// named argument, as in `greet(wh| => name)`, is a parameter of the function and neither.
     /// The grammar has no named arguments, so the `=>` or `:=` after the word tells them apart.
     fn check_invocation(&self, ctx: &TreesitterContext) -> Option<()> {
-        if ctx.named_argument_function().is_some() {
+        if ctx.named_argument().is_some() {
             return None;
         }
         // Not a named argument, as in `greet((wh| => name))`, but no value either.
