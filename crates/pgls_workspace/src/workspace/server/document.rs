@@ -726,23 +726,16 @@ impl Document {
     /// body. `None` for one that isn't found, like `found`. `None` if `stmt` is neither or its
     /// body doesn't compile.
     ///
-    /// Cost: O(statement), to scan it for the parameters and locate the declarations of the body,
-    /// see [`PlpgsqlBody::locate`]. The body is cached.
+    /// Cost: O(statement), to locate the declarations of the body, see [`PlpgsqlBody::locate`].
+    /// The body is cached.
     pub(crate) fn plpgsql_declarations(
         &self,
         stmt: &DocumentStatement,
     ) -> Option<Vec<Option<TextRange>>> {
         let body = self.cache.plpgsql(&stmt.id, self.generation)?;
         let function = body.function()?;
-        let parsed = self.parse(stmt);
-        let ast = parsed.as_ref().as_ref().ok()?;
         // The parameters are the first datums. A `DO` block has none.
-        let parameters = match ast.as_ref() {
-            pgls_query::NodeEnum::CreateFunctionStmt(create_fn) => {
-                body.parameter_names(create_fn, self.sql(stmt))
-            }
-            _ => Vec::new(),
-        };
+        let parameters = body.parameter_names();
         let locations = body.locate(function);
         let declarations = locations
             .variables

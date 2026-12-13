@@ -80,9 +80,9 @@ pub struct PlpgsqlVariable {
     /// The index of the variable in [`PLpgSqlFunction::datums`].
     pub dno: usize,
     /// The variable's type in `pg_catalog`, like `int4` or `_text`, if it is certain. `None` for
-    /// records, `NEW` and `OLD`, the `TG_` variables, `%TYPE` and `%ROWTYPE`, and any type outside
-    /// `pg_catalog`, which libpg_query reads as `record` because it has no catalog. In a body that
-    /// doesn't compile, the type as written.
+    /// records, `NEW` and `OLD`, `%TYPE` and `%ROWTYPE`, and any type outside `pg_catalog`, which
+    /// libpg_query reads as `record` because it has no catalog. In a body that doesn't compile,
+    /// the type as written.
     pub type_name: Option<String>,
     /// The type as the declaration writes it, like `int[]` or `users%rowtype`, see
     /// [`VariableLocation::declared_type`].
@@ -125,11 +125,16 @@ pub enum PlpgsqlVariableKind {
 
 impl PlpgsqlVariable {
     /// The variable that `var` declares, with its type if libpg_query knows it with certainty.
+    /// The `TG_` variables have the fixed types that PL/pgSQL declares them with
+    /// ([`plpgsql_compile_callback`]), like `text` for `TG_OP` and `_text` for `TG_ARGV`, and
+    /// only get their values when the function reads them ([`plpgsql_fulfill_promise`]).
+    ///
+    /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L506
+    /// [`plpgsql_fulfill_promise`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L1384
     fn of_var(dno: usize, var: &PLpgSqlVar) -> Self {
         // A type libpg_query couldn't resolve has no OID, like `users%rowtype` or `x%type`.
         let type_name = var.datatype.as_ref().and_then(|datatype| {
-            (var.promise() == PLpgSqlPromiseType::PlpgsqlPromiseNone
-                && datatype.typoid != 0
+            (datatype.typoid != 0
                 && datatype.ttype() == PLpgSqlTypeType::PlpgsqlTtypeScalar
                 && datatype.typtype != "p")
                 .then(|| datatype.typname.clone())
@@ -228,6 +233,9 @@ impl PlpgsqlVariable {
 pub struct PlpgsqlNames {
     /// The variables of the function besides its parameters, in the order of their declaration.
     pub variables: Vec<PlpgsqlVariable>,
+    /// Where each parameter of [`FunctionContext::params`] is declared by its name in the
+    /// signature, see [`PlpgsqlBody::parameter_names`]. Empty for a `DO` block.
+    parameters: Vec<Option<TextRange>>,
     /// The blocks of names: of the function, of each block, loop over a variable it declares,
     /// exception section, and of the arguments of cursors. Each block's parent comes before it.
     blocks: Vec<Block>,
@@ -884,10 +892,23 @@ impl PlpgsqlNames {
         labelled
     }
 
-    /// The names of the variables and labels where they are declared, as references to them, in
-    /// the statement that creates the function, see [`PlpgsqlVariable::declaration`] and
+    /// The names of the parameters, variables and labels where they are declared, as references
+    /// to them, in the statement that creates the function, see
+    /// [`PlpgsqlBody::parameter_names`], [`PlpgsqlVariable::declaration`] and
     /// [`PlpgsqlLabel::declaration`].
     pub fn declarations(&self) -> impl Iterator<Item = Reference> + '_ {
+        let parameters = self
+            .parameters
+            .iter()
+            .enumerate()
+            .filter_map(|(index, span)| {
+                let span = (*span)?;
+                Some(Reference::Parameter {
+                    location: i32::try_from(u32::from(span.start())).ok()?,
+                    span: Some(span),
+                    index,
+                })
+            });
         let variables = self
             .variables
             .iter()
@@ -911,7 +932,7 @@ impl PlpgsqlNames {
                 index,
             })
         });
-        variables.chain(labels)
+        parameters.chain(variables).chain(labels)
     }
 
     /// The names that the statements of the body name without an expression for them, as
@@ -1066,6 +1087,7 @@ impl PlpgsqlScope {
         Self {
             names: Arc::new(PlpgsqlNames {
                 variables: Vec::new(),
+                parameters: Vec::new(),
                 blocks: Vec::new(),
                 labels: Vec::new(),
                 aliases: Some(Vec::new()),
@@ -1652,6 +1674,7 @@ impl FunctionContext {
         let block = scopes.len() - 1;
         let names = PlpgsqlNames {
             variables,
+            parameters: Vec::new(),
             blocks: scopes,
             labels: Vec::new(),
             aliases: Some(PlpgsqlNamesBuilder::aliases(body.split(), body.value())),
@@ -1788,6 +1811,7 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
         let declared = builder.alias_scopes(split);
         let mut names = PlpgsqlNames {
             variables: std::mem::take(&mut builder.variables),
+            parameters: body.parameter_names().to_vec(),
             blocks: std::mem::take(&mut builder.blocks),
             labels: std::mem::take(&mut builder.labels),
             aliases: Some(Self::aliases(split, body.value())),

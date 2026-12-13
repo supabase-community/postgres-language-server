@@ -281,6 +281,9 @@ hover_test!(plpgsql_declared_cursor, &at("c1 cursor", 0, 1));
 hover_test!(plpgsql_declared_refcursor, &at("c2 refcursor", 0, 1));
 hover_test!(plpgsql_declared_loop_variable, &at("i in 1..", 0, 0));
 hover_test!(plpgsql_type_is_not_a_variable, &at("int4 := 0", 0, 1));
+hover_test!(plpgsql_declared_parameter, &at("customer int", 0, 2));
+hover_test!(plpgsql_declared_out_parameter, &at("c text", 0, 0));
+hover_test!(plpgsql_out_parameter, &at("c := label", 0, 0));
 hover_test!(
     plpgsql_record_of_a_field,
     "create function f() returns void language plpgsql as $$
@@ -389,4 +392,37 @@ hover_test!(
 hover_test!(
     sql_function_numbered_parameter,
     "create function add_one(int) returns int language sql as $$ select $1{} + 1 $$"
+);
+hover_test!(
+    plpgsql_trigger_variable,
+    "create function f() returns trigger language plpgsql as $$
+begin
+  if tg_o{}p = 'INSERT' then
+    return new;
+  end if;
+  return null;
+end $$"
+);
+hover_test!(
+    plpgsql_trigger_arguments,
+    "create function f() returns trigger language plpgsql as $$
+begin
+  raise notice '%', tg_ar{}gv[0];
+  return null;
+end $$"
+);
+hover_test!(
+    plpgsql_trigger_relation,
+    "create function f() returns trigger language plpgsql as $$
+begin
+  raise notice '%', tg_rel{}id::regclass;
+  return null;
+end $$"
+);
+hover_test!(
+    plpgsql_event_trigger_variable,
+    "create function f() returns event_trigger language plpgsql as $$
+begin
+  raise notice '%', tg_t{}ag;
+end $$"
 );

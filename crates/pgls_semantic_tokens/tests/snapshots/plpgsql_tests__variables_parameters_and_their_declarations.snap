@@ -2,7 +2,7 @@
 source: crates/pgls_semantic_tokens/tests/plpgsql_tests.rs
 expression: function.highlighted()
 ---
-create function totals(customer int) returns int language plpgsql as $$
+create function totals([customer:parameter] int) returns int language plpgsql as $$
 declare
   [total:variable] int := 0;
   [r:variable] record;

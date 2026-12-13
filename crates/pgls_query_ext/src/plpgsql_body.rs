@@ -77,6 +77,9 @@ pub struct PlpgsqlBody {
     compiled: PlpgsqlCompiled,
     /// Where the function's name is in the statement, see [`Self::name`].
     name: Option<TextRange>,
+    /// Where each parameter is declared by its name in the statement, see
+    /// [`Self::parameter_names`].
+    parameter_names: Vec<Option<TextRange>>,
 }
 
 /// Where the statements, expressions and variables of a PL/pgSQL function are in the statement
@@ -367,9 +370,12 @@ impl PlpgsqlBody {
             "the body is in the statement"
         );
         let compiled = PlpgsqlCompiled::of(stmt, sql, &value, &split);
-        let name = match stmt {
-            NodeEnum::CreateFunctionStmt(_) => Self::name_in(&tokens),
-            _ => None,
+        let (name, parameter_names) = match stmt {
+            NodeEnum::CreateFunctionStmt(create_fn) => (
+                Self::name_in(&tokens),
+                Self::parameter_names_in(create_fn, &tokens, sql),
+            ),
+            _ => (None, Vec::new()),
         };
         Some(Self {
             value,
@@ -379,6 +385,7 @@ impl PlpgsqlBody {
             line_starts,
             compiled,
             name,
+            parameter_names,
         })
     }
 
@@ -722,21 +729,26 @@ impl PlpgsqlBody {
         None
     }
 
-    /// Where each parameter of `create_fn`, the statement of this body, is declared by its name
-    /// in the statement, in the order of [`CreateFunctionStmt::parameters`], which is the order
-    /// of the first datums of the function ([`plpgsql_compile_callback`]). `None` for a
-    /// parameter without a name. A parameter's location is that of its first token, its mode or
-    /// its name, so the name is one of its first two tokens.
-    ///
-    /// Takes O(statement): it scans `sql`, the text of the statement, again.
+    /// Where each parameter of the `CREATE FUNCTION` of this body is declared by its name in the
+    /// statement, in the order of [`CreateFunctionStmt::parameters`], which is the order of the
+    /// first datums of the function ([`plpgsql_compile_callback`]). `None` for a parameter
+    /// without a name. Empty for a `DO` block.
     ///
     /// [`plpgsql_compile_callback`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L262
-    pub fn parameter_names(
-        &self,
+    pub fn parameter_names(&self) -> &[Option<TextRange>] {
+        &self.parameter_names
+    }
+
+    /// [`Self::parameter_names`] among `tokens`, those of `create_fn`, whose text is `sql`. A
+    /// parameter's location is that of its first token, its mode or its name, so the name is one
+    /// of its first two tokens.
+    ///
+    /// Cost: a binary search of `tokens` per parameter.
+    fn parameter_names_in(
         create_fn: &CreateFunctionStmt,
+        tokens: &[ScanToken],
         sql: &str,
     ) -> Vec<Option<TextRange>> {
-        let tokens = tokens(sql).unwrap_or_default();
         create_fn
             .parameters
             .iter()
@@ -3309,12 +3321,9 @@ end $$"#;
 returns record language plpgsql as $$ begin end $$";
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let body = PlpgsqlBody::of(&ast, sql).expect("a PL/pgSQL body");
-        let pgls_query::NodeEnum::CreateFunctionStmt(create_fn) = &ast else {
-            panic!("{ast:?}");
-        };
         let names: Vec<_> = body
-            .parameter_names(create_fn, sql)
-            .into_iter()
+            .parameter_names()
+            .iter()
             .map(|range| range.map(|range| &sql[range]))
             .collect();
         assert_eq!(
