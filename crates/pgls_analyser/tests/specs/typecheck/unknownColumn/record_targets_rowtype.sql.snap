@@ -1,0 +1,37 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- Fields that a %ROWTYPE variable doesn't have, as targets of assignments.
+-- expect_lint/unknownColumn
+-- expect_lint/unknownColumn
+create table items (id int8, label text);
+
+create function set_fields() returns void language plpgsql as $$
+declare
+  u items%rowtype;
+  q public.items%rowtype;
+begin
+  u.nope := 1;
+  u.id := 1;
+  q.lable := 'x';
+end $$;
+
+```
+
+# Diagnostics
+lint/unknownColumn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Column nope does not exist on u.
+  
+  i u is of type public.items, which has no field nope. PL/pgSQL fails when it runs the statement.
+  
+
+
+lint/unknownColumn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Column lable does not exist on q.
+  
+  i q is of type public.items, which has no field lable. PL/pgSQL fails when it runs the statement.
