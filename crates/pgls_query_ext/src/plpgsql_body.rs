@@ -2746,6 +2746,69 @@ returns record language plpgsql as $$ begin end $$";
 
     /// The variables that the statements of `sql` name without an expression, by the name of
     /// the datum and the text that names it.
+    /// The names of labels and the parts of a name cover the quotes of a quoted name, with its
+    /// doubled quotes, like those of an unquoted one.
+    #[test]
+    fn label_names_and_name_parts_cover_quoted_names() {
+        let sql = r#"create function f() returns int language plpgsql as $$
+<<"Blk">>
+declare
+  total int := 0;
+begin
+  <<"a""b">>
+  loop
+    exit "a""b";
+  end loop "a""b";
+  <<scan>>
+  loop
+    exit scan when "Blk".total > 1;
+  end loop scan;
+  "Blk".total := 1;
+  return total;
+end "Blk" $$"#;
+        let (body, function) = parse(sql);
+        let text = |range: Option<pgls_text_size::TextRange>| range.map(|range| &sql[range]);
+        // The function returns a value, so its labelled block isn't wrapped in one of PL/pgSQL.
+        let outermost = body.split().outermost_block().expect("the body's block");
+        let (declaration, end) = body.label_names(outermost, "Blk");
+        assert_eq!(
+            (text(declaration), text(end)),
+            (Some("\"Blk\""), Some("\"Blk\""))
+        );
+        let labels: Vec<_> = body
+            .locate(&function)
+            .statements
+            .iter()
+            .filter_map(|location| {
+                let label = match &location.stmt.node {
+                    Some(super::Node::StmtExit(exit)) => exit.label.as_str(),
+                    _ => location.stmt.label()?,
+                };
+                let (declaration, end) = body.label_names(location.piece?, label);
+                Some((text(declaration), text(end)))
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                (Some("\"a\"\"b\""), Some("\"a\"\"b\"")),
+                (None, Some("\"a\"\"b\"")),
+                (Some("scan"), Some("scan")),
+                (None, Some("scan")),
+            ]
+        );
+        let target = sql.find("\"Blk\".total :=").expect("the target");
+        let parts = body.name_parts(pgls_text_size::TextRange::at(
+            TextSize::try_from(target).unwrap(),
+            TextSize::of("\"Blk\".total"),
+        ));
+        let parts: Vec<_> = parts
+            .iter()
+            .map(|(name, range)| (name.as_str(), &sql[*range]))
+            .collect();
+        assert_eq!(parts, [("Blk", "\"Blk\""), ("total", "total")]);
+    }
+
     fn named_variables(sql: &str) -> Vec<(String, &str)> {
         let (body, function) = parse(sql);
         let locations = body.locate(&function);

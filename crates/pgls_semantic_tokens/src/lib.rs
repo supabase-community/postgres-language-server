@@ -82,6 +82,7 @@ pub fn semantic_tokens_of_references(references: &[Reference], sql: &str) -> Vec
         return Vec::new();
     };
 
+    let labels = labelled_names(references);
     let mut tokens = Vec::new();
     for reference in references {
         if let Reference::EnumLiteral {
@@ -193,15 +194,15 @@ pub fn semantic_tokens_of_references(references: &[Reference], sql: &str) -> Vec
                 }
                 push(parts.last(), SemanticTokenKind::Parameter, None);
             }
-            Reference::Variable { .. } => {
-                // `label.variable`
-                if parts.len() == 2 {
+            Reference::Variable { location, .. } => {
+                // `label.variable`, unless the label has a reference of its own.
+                if parts.len() == 2 && !labels.contains(location) {
                     push(parts.first(), SemanticTokenKind::Namespace, None);
                 }
                 push(parts.last(), SemanticTokenKind::Variable, None);
             }
-            // Like the label of `label.variable`.
-            Reference::Label { .. } => push(parts.last(), SemanticTokenKind::Namespace, None),
+            // The label of `label.variable`, the first of its names.
+            Reference::Label { .. } => push(parts.first(), SemanticTokenKind::Namespace, None),
             Reference::Cte { .. } => push(parts.last(), SemanticTokenKind::Class, None),
             Reference::Alias { .. } => push(parts.last(), SemanticTokenKind::Variable, None),
             Reference::Schema { name, .. } => {
@@ -265,6 +266,7 @@ pub fn semantic_tokens_of_declarations(names: &PlpgsqlNames) -> Vec<SemanticToke
 ///
 /// Cost: O(length of the names).
 pub fn semantic_tokens_of_targets(names: &PlpgsqlNames, sql: &str) -> Vec<SemanticToken> {
+    let labels = labelled_names(names.targets());
     let mut tokens = Vec::new();
     for reference in names.targets() {
         let Some(span) = reference.span() else {
@@ -314,12 +316,24 @@ pub fn semantic_tokens_of_targets(names: &PlpgsqlNames, sql: &str) -> Vec<Semant
                 });
             }
         };
-        if parts.len() == 2 {
+        // A label with a reference of its own has its token from it.
+        if parts.len() == 2 && !labels.contains(&reference.location()) {
             push(parts.first(), qualifier);
         }
         push(parts.last(), kind);
     }
     tokens
+}
+
+/// The locations of the qualified names among `references` whose label has a reference of its
+/// own, [`Reference::Label`], at the location of the name: its token, rather than the qualifier
+/// of the variable's, is the label's, so that the two don't overlap.
+fn labelled_names(references: &[Reference]) -> Vec<i32> {
+    references
+        .iter()
+        .filter(|reference| matches!(reference, Reference::Label { .. }))
+        .map(Reference::location)
+        .collect()
 }
 
 /// Splits a token that spans several lines, like a string constant continued on the next line

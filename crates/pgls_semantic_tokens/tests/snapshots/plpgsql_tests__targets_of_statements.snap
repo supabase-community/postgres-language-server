@@ -3,7 +3,7 @@ source: crates/pgls_semantic_tokens/tests/plpgsql_tests.rs
 expression: function.highlighted()
 ---
 create function targets(n int) returns int language plpgsql as $$
-<<"Blk">>
+<<["Blk":namespace]>>
 declare
   [total:variable] int := 0;
   [r:variable] record;
