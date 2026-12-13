@@ -835,7 +835,8 @@ end $$;
         ]))
     );
 
-    // `f` is no variable.
+    // `f` is no variable, but the label of the function's parameters, so it is its own
+    // definition.
     let definition: Option<Option<lsp::GotoDefinitionResponse>> = server
         .request(
             "textDocument/definition",
@@ -847,7 +848,12 @@ end $$;
             },
         )
         .await?;
-    assert_eq!(definition, Some(None));
+    assert_eq!(
+        definition,
+        Some(Some(lsp::GotoDefinitionResponse::Array(vec![location(
+            0, 16, 17
+        )])))
+    );
 
     server.shutdown().await?;
     reader.abort();
