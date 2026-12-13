@@ -74,6 +74,16 @@ export interface Statement {
 }
 
 /**
+ * A range of a file, e.g. where a name is declared or used.
+ */
+export interface Range {
+  /** Start byte offset in the file */
+  start: number;
+  /** End byte offset in the file */
+  end: number;
+}
+
+/**
  * Formatter options.
  *
  * Mirrors the `format` section of `postgres-language-server.jsonc` (same names
@@ -173,6 +183,8 @@ export interface PGLSModule {
   _pgls_format_sql(sqlPtr: number, optionsPtr: number): number;
   _pgls_complete(pathPtr: number, offset: number): number;
   _pgls_hover(pathPtr: number, offset: number): number;
+  _pgls_definition(pathPtr: number, offset: number): number;
+  _pgls_references(pathPtr: number, offset: number, includeDeclaration: number): number;
   _pgls_parse(sqlPtr: number): number;
   _pgls_split_statements(sqlPtr: number): number;
   _pgls_version(): number;

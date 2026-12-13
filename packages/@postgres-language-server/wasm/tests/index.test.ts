@@ -749,7 +749,7 @@ const TEST_SCHEMA = {
   typing_metadata: true,
 };
 
-describe("Schema-based Workspace completions and hover", () => {
+describe("Schema-based Workspace completions, hover, definition and references", () => {
   let workspace: Workspace;
 
   beforeAll(async () => {
@@ -808,6 +808,37 @@ describe("Schema-based Workspace completions and hover", () => {
     expect(typeof hover).toBe("string");
     // The hover text should mention the type
     expect(hover?.toLowerCase()).toContain("text");
+  });
+
+  test("definition and references of a PL/pgSQL variable", () => {
+    const sql =
+      "create function f(n int) returns int language plpgsql as $$ declare x int := n; begin return x; end $$;";
+    workspace.insertFile("/definition-variable.sql", sql);
+    const declaration = sql.indexOf("x int");
+    const use = sql.lastIndexOf("x;");
+
+    expect(workspace.definition("/definition-variable.sql", use)).toEqual([
+      { start: declaration, end: declaration + 1 },
+    ]);
+    expect(workspace.references("/definition-variable.sql", use, true)).toEqual([
+      { start: declaration, end: declaration + 1 },
+      { start: use, end: use + 1 },
+    ]);
+    expect(workspace.references("/definition-variable.sql", use, false)).toEqual([
+      { start: use, end: use + 1 },
+    ]);
+  });
+
+  test("definition and references of a table are empty", () => {
+    workspace.insertFile("/definition-table.sql", "SELECT * FROM users;");
+    // Only PL/pgSQL variables, parameters and labels have them
+    expect(workspace.definition("/definition-table.sql", 14)).toEqual([]);
+    expect(workspace.references("/definition-table.sql", 14, true)).toEqual([]);
+  });
+
+  test("definition of a file that doesn't exist throws", () => {
+    expect(() => workspace.definition("/missing.sql", 0)).toThrow();
+    expect(() => workspace.references("/missing.sql", 0, true)).toThrow();
   });
 
   test("clearSchema removes schema and hover returns null", () => {

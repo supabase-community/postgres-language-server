@@ -2,7 +2,8 @@
 //!
 //! This module provides two independent APIs:
 //!
-//! 1. **Workspace API** (`pgls_*` functions) - Direct access to parse, lint, format, complete, hover
+//! 1. **Workspace API** (`pgls_*` functions) - Direct access to parse, lint, format, complete, hover,
+//!    definition, references
 //! 2. **Language Server API** (`pgls_lsp_*` functions) - LSP JSON-RPC message handling
 //!
 //! Each API has its own independent workspace. Choose one based on your use case:
@@ -23,7 +24,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::sync::{Mutex, PoisonError};
 
-use crate::{WasmError, Workspace};
+use crate::{Range, WasmError, Workspace};
 
 // =============================================================================
 // Workspace API - Direct access to parse, lint, complete, hover
@@ -331,6 +332,59 @@ pub unsafe extern "C" fn pgls_hover(path: *const c_char, offset: u32) -> *mut c_
     })
 }
 
+/// Get where the name at a position in a file is declared.
+/// Returns a JSON array of ranges (byte offsets), or an error message starting with "ERROR:".
+/// The returned string must be freed with `pgls_free_string`.
+///
+/// # Safety
+/// The path pointer must be valid and point to a null-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pgls_definition(path: *const c_char, offset: u32) -> *mut c_char {
+    // SAFETY: Caller guarantees path is valid
+    let path_str = match unsafe { c_str_to_str(path) } {
+        Some(s) => s,
+        None => return str_to_c_string("ERROR: Invalid path pointer"),
+    };
+
+    with_workspace(|ws| {
+        let result = ws.definition(path_str, offset).map(|ranges| {
+            let ranges: Vec<Range> = ranges.into_iter().map(Range::from).collect();
+            serde_json::to_string(&ranges).unwrap_or_else(|e| format!("ERROR: {e}"))
+        });
+        result_to_c_string(result)
+    })
+}
+
+/// Get the uses of the name at a position in a file, in order, with its declaration first if
+/// `include_declaration` is set.
+/// Returns a JSON array of ranges (byte offsets), or an error message starting with "ERROR:".
+/// The returned string must be freed with `pgls_free_string`.
+///
+/// # Safety
+/// The path pointer must be valid and point to a null-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pgls_references(
+    path: *const c_char,
+    offset: u32,
+    include_declaration: bool,
+) -> *mut c_char {
+    // SAFETY: Caller guarantees path is valid
+    let path_str = match unsafe { c_str_to_str(path) } {
+        Some(s) => s,
+        None => return str_to_c_string("ERROR: Invalid path pointer"),
+    };
+
+    with_workspace(|ws| {
+        let result = ws
+            .references(path_str, offset, include_declaration)
+            .map(|ranges| {
+                let ranges: Vec<Range> = ranges.into_iter().map(Range::from).collect();
+                serde_json::to_string(&ranges).unwrap_or_else(|e| format!("ERROR: {e}"))
+            });
+        result_to_c_string(result)
+    })
+}
+
 /// Parse SQL and return any parse errors.
 /// Returns a JSON array of error messages, or an empty array if parsing succeeded.
 /// The returned string must be freed with `pgls_free_string`.
@@ -431,6 +485,8 @@ pub unsafe extern "C" fn pgls_lsp_handle_message(message: *const c_char) -> *mut
 
 #[cfg(test)]
 mod tests {
+    use pgls_text_size::TextRange;
+
     use super::*;
 
     #[test]
@@ -465,6 +521,41 @@ mod tests {
             let diagnostics_str = CStr::from_ptr(diagnostics).to_str().unwrap();
             assert!(diagnostics_str.starts_with('['));
             pgls_free_string(diagnostics);
+        }
+    }
+
+    // The ranges of a PL/pgSQL variable are checked over the WASM build in the package's tests:
+    // a native build that unifies `pgls_workspace/db`, as `cargo nextest run --workspace` does,
+    // doesn't read the schema `pgls_set_schema` sets.
+    #[test]
+    fn test_ffi_definition_and_references() {
+        pgls_init();
+
+        let range = Range::from(TextRange::new(68.into(), 69.into()));
+        assert_eq!(
+            serde_json::to_string(&range).unwrap(),
+            r#"{"start":68,"end":69}"#
+        );
+
+        let path = CString::new("/ffi-definition.sql").unwrap();
+        let content = CString::new("select 1;").unwrap();
+
+        unsafe {
+            assert!(pgls_insert_file(path.as_ptr(), content.as_ptr()).is_null());
+
+            let result = pgls_definition(path.as_ptr(), 0);
+            assert_eq!(CStr::from_ptr(result).to_str().unwrap(), "[]");
+            pgls_free_string(result);
+
+            let result = pgls_references(path.as_ptr(), 0, true);
+            assert_eq!(CStr::from_ptr(result).to_str().unwrap(), "[]");
+            pgls_free_string(result);
+
+            let missing = CString::new("/missing.sql").unwrap();
+            let result = pgls_definition(missing.as_ptr(), 0);
+            let result_str = CStr::from_ptr(result).to_str().unwrap();
+            assert!(result_str.starts_with("ERROR:"), "{result_str}");
+            pgls_free_string(result);
         }
     }
 
