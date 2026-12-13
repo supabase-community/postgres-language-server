@@ -149,6 +149,7 @@ mod tests {
                 type_schema: Some("pg_catalog".to_owned()),
                 type_name: type_name.to_owned(),
                 is_array,
+                mode: pgls_query::protobuf::FunctionParameterMode::FuncParamIn,
             };
             let function = FunctionContext {
                 function_name: "fn".to_owned(),

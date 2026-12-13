@@ -1211,13 +1211,16 @@ fn function_context_has_the_input_parameters() {
         };
         FunctionContext::from_create_function(&n).unwrap()
     };
-    let param =
-        |name: Option<&str>, type_schema: Option<&str>, type_name: &str, is_array| FunctionParam {
+    use pgls_query::protobuf::FunctionParameterMode as Mode;
+    let param = |name: Option<&str>, type_schema: Option<&str>, type_name: &str, is_array, mode| {
+        FunctionParam {
             name: name.map(Into::into),
             type_schema: type_schema.map(Into::into),
             type_name: type_name.into(),
             is_array,
-        };
+            mode,
+        }
+    };
 
     let add = context(
         "create function public.add(a integer[], int) returns int language sql as 'select 1'",
@@ -1226,15 +1229,33 @@ fn function_context_has_the_input_parameters() {
     assert_eq!(
         add.params,
         [
-            param(Some("a"), Some("pg_catalog"), "int4", true),
-            param(None, Some("pg_catalog"), "int4", false),
+            param(
+                Some("a"),
+                Some("pg_catalog"),
+                "int4",
+                true,
+                Mode::FuncParamDefault
+            ),
+            param(
+                None,
+                Some("pg_catalog"),
+                "int4",
+                false,
+                Mode::FuncParamDefault
+            ),
         ]
     );
     // `OUT` and `RETURNS TABLE` columns are not in scope, and don't count for `$n`.
     assert_eq!(
         context("create function f(p bigint) returns table(id bigint) language sql as 'select 1'")
             .params,
-        [param(Some("p"), Some("pg_catalog"), "int8", false)]
+        [param(
+            Some("p"),
+            Some("pg_catalog"),
+            "int8",
+            false,
+            Mode::FuncParamDefault
+        )]
     );
     assert_eq!(
         context(
@@ -1242,9 +1263,9 @@ fn function_context_has_the_input_parameters() {
         )
         .params,
         [
-            param(Some("a"), None, "text", false),
-            param(Some("b"), Some("pg_catalog"), "int4", false),
-            param(Some("c"), Some("pg_catalog"), "int4", true),
+            param(Some("a"), None, "text", false, Mode::FuncParamDefault),
+            param(Some("b"), Some("pg_catalog"), "int4", false, Mode::FuncParamInout),
+            param(Some("c"), Some("pg_catalog"), "int4", true, Mode::FuncParamVariadic),
         ]
     );
 }
@@ -1259,12 +1280,14 @@ fn function_bodies() {
                 type_schema: Some("public".into()),
                 type_name: "users".into(),
                 is_array: false,
+                mode: pgls_query::protobuf::FunctionParameterMode::FuncParamIn,
             },
             FunctionParam {
                 name: Some("prefix".into()),
                 type_schema: None,
                 type_name: "text".into(),
                 is_array: false,
+                mode: pgls_query::protobuf::FunctionParameterMode::FuncParamIn,
             },
         ],
         plpgsql: None,

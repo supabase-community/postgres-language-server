@@ -1,0 +1,23 @@
+---
+source: crates/pgls_hover/tests/plpgsql_hover_tests.rs
+expression: "FunctionHover ::\nnew(\"create function f() returns event_trigger language plpgsql as $$\nbegin\n  raise notice '%', tg_t{}ag;\nend $$\").in_file(\"\",\n\"\").snapshot()"
+---
+# Input
+```sql
+create function f() returns event_trigger language plpgsql as $$
+begin
+  raise notice '%', tg_t↑ag;
+end $$
+```
+
+# Hover Results
+**`tg_tag`**  
+```plain  
+text - special variable
+  
+```  
+---    
+```plain  
+Declared by PL/pgSQL in function f
+  
+```

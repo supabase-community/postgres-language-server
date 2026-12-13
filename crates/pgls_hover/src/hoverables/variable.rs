@@ -1,6 +1,7 @@
 use std::fmt::Write;
 
 use pgls_catalog::Snapshot;
+use pgls_query::protobuf::FunctionParameterMode;
 use pgls_resolve::{FunctionContext, PlpgsqlLabelKind, PlpgsqlVariableKind};
 use pgls_treesitter::TreesitterContext;
 
@@ -20,8 +21,11 @@ pub(crate) struct Variable {
 
 #[derive(Debug)]
 pub(crate) enum VariableKind {
-    /// The parameter `$number`.
-    Parameter { number: usize },
+    /// The parameter `$number`, passed as `mode`.
+    Parameter {
+        number: usize,
+        mode: FunctionParameterMode,
+    },
     Plpgsql {
         kind: PlpgsqlVariableKind,
         /// The line of the declaration, counted like Postgres does in the context of its errors,
@@ -45,7 +49,10 @@ impl Variable {
         Some(Self {
             name: param.name.clone().unwrap_or_else(|| format!("${number}")),
             type_name: Some(param.type_label()),
-            kind: VariableKind::Parameter { number },
+            kind: VariableKind::Parameter {
+                number,
+                mode: param.mode,
+            },
             function: function.function_name.clone(),
         })
     }
@@ -54,10 +61,17 @@ impl Variable {
     pub(crate) fn plpgsql(function: &FunctionContext, index: usize) -> Option<Self> {
         let variable = function.plpgsql.as_ref()?.names.variables.get(index)?;
         // Without a declaration, a record is certainly one, like `NEW` or the record of a loop.
+        // An array type of `pg_catalog` is named after its element, like `_text` of `TG_ARGV`.
         let type_name = variable
             .declared_type
             .clone()
-            .or_else(|| variable.type_name.clone())
+            .or_else(|| {
+                let name = variable.type_name.as_deref()?;
+                Some(match name.strip_prefix('_') {
+                    Some(element) => format!("{element}[]"),
+                    None => name.to_owned(),
+                })
+            })
             .or_else(|| variable.record.then(|| "record".to_owned()));
         Some(Self {
             name: variable.name.clone(),
@@ -114,7 +128,17 @@ impl ToHoverMarkdown for Variable {
                 writeln!(writer, "label of {of}")?;
                 return Ok(true);
             }
-            VariableKind::Parameter { .. } => "parameter",
+            // The columns of `RETURNS TABLE` are `OUT` parameters in the body.
+            VariableKind::Parameter { mode, .. } => match mode {
+                FunctionParameterMode::FuncParamOut | FunctionParameterMode::FuncParamTable => {
+                    "OUT parameter"
+                }
+                FunctionParameterMode::FuncParamInout => "INOUT parameter",
+                FunctionParameterMode::FuncParamVariadic => "VARIADIC parameter",
+                FunctionParameterMode::FuncParamIn
+                | FunctionParameterMode::FuncParamDefault
+                | FunctionParameterMode::Undefined => "parameter",
+            },
             VariableKind::Plpgsql { kind, .. } => match kind {
                 PlpgsqlVariableKind::Variable => "variable",
                 PlpgsqlVariableKind::Constant => "constant",
@@ -137,7 +161,7 @@ impl ToHoverMarkdown for Variable {
         _snapshot: &Snapshot,
     ) -> Result<bool, std::fmt::Error> {
         match &self.kind {
-            VariableKind::Parameter { number } => {
+            VariableKind::Parameter { number, .. } => {
                 writeln!(writer, "${number} of function {}", self.function)?;
             }
             VariableKind::Plpgsql {
