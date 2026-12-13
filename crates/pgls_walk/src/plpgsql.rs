@@ -4,6 +4,7 @@ use pgls_query::{
     Identifier, NodeEnum,
     protobuf::{PLpgSqlExpr, PLpgSqlFunction, Token},
 };
+use pgls_query_ext::plpgsql_body::PlpgsqlBody;
 
 use crate::is_plain_query;
 
@@ -11,8 +12,8 @@ use crate::is_plain_query;
 /// hundred thousand only stops generated input, and looking at them takes a few milliseconds.
 const PLPGSQL_NODES_MAX: usize = 100_000;
 
-/// Whether running the PL/pgSQL function `function`, the parse tree of the body of a
-/// `CREATE FUNCTION` statement, may change the catalog. It may if its body has
+/// Whether running the PL/pgSQL function `function`, the parse tree of `body`, the body of a
+/// `CREATE FUNCTION` statement or a `DO` block, may change the catalog. It may if its body has
 ///
 /// - a SQL statement that isn't a plain query, see [`is_plain_query`]. PL/pgSQL takes the
 ///   `INTO` of a `SELECT` out of the statement, so `SELECT ... INTO var` is a plain query, and
@@ -20,17 +21,21 @@ const PLPGSQL_NODES_MAX: usize = 100_000;
 ///   regression tests: `FOR line IN EXPLAIN (ANALYZE) SELECT ...`.
 /// - dynamic SQL: `EXECUTE`, `FOR ... IN EXECUTE`, `OPEN ... FOR EXECUTE` and
 ///   `RETURN QUERY EXECUTE`, whose statements are only known when they run. A string constant,
-///   like `EXECUTE 'DROP INDEX i'`, is the statement it runs.
+///   like `EXECUTE 'DROP INDEX i'`, is the statement it runs, and so is the value of a variable
+///   that is certainly one, like `'DROP INDEX i'` of `sql := 'DROP INDEX i'; EXECUTE sql`, see
+///   [`PlpgsqlBody::dynamic_values`].
 /// - a call of a function for which `calls_catalog_function` is true. The statements of the
 ///   body are parsed and passed to it; in expressions, like `x := f(y)`, any name followed by
 ///   `(` counts as a call to the function `is_catalog_function` tells about.
 ///
 /// It may also when the body has more than [`PLPGSQL_NODES_MAX`] statements and expressions.
 ///
-/// Cost: parsing each SQL statement of the body with the SQL parser. Expressions are only
-/// scanned when `any_catalog_function`: the file created a function that may change the catalog,
-/// or the walk has a database.
+/// Cost: parsing each SQL statement of the body with the SQL parser, and
+/// [`PlpgsqlBody::dynamic_values`] once the body runs dynamic SQL whose query isn't a string
+/// constant. Expressions are only scanned when `any_catalog_function`: the file created a
+/// function that may change the catalog, or the walk has a database.
 pub(crate) fn may_change_catalog(
+    body: &PlpgsqlBody,
     function: &PLpgSqlFunction,
     calls_catalog_function: impl Fn(&NodeEnum) -> bool,
     is_catalog_function: impl Fn(&str) -> bool,
@@ -47,12 +52,21 @@ pub(crate) fn may_change_catalog(
         }
         too_many
     };
-    for stmt in function.statements() {
+    let mut values = None;
+    for (index, stmt) in function.statements().enumerate() {
         if too_many() {
             return true;
         }
         if let Some(dynamic) = stmt.dynamic_query() {
-            let Some(sql) = dynamic.string_constant() else {
+            let sql = dynamic.string_constant().or_else(|| {
+                values
+                    .get_or_insert_with(|| body.dynamic_values(function))
+                    .get(index)
+                    .copied()
+                    .flatten()?
+                    .string_constant()
+            });
+            let Some(sql) = sql else {
                 return true;
             };
             if statement_may_change_catalog(&sql, &calls_catalog_function) {
@@ -168,6 +182,7 @@ mod tests {
         let is_catalog_function = |name: &str| name == "make_table";
         let body = self::body(&plpgsql(body));
         may_change_catalog(
+            &body,
             body.function().expect("a body that compiles"),
             |stmt| {
                 stmt.iter().any(|node| {
@@ -230,6 +245,23 @@ mod tests {
         assert!(!changes(
             "execute 'select a from t where a = $1' into x using a;"
         ));
+    }
+
+    #[test]
+    fn dynamic_sql_of_variables_with_a_certain_value() {
+        let traced = |body: &str| changes(&format!("declare sql text; begin {body} end;"));
+        assert!(!traced("sql := 'insert into t values (1)'; execute sql;"));
+        assert!(!changes(
+            "declare sql text := 'select 1'; begin for x in execute sql loop end loop; end;"
+        ));
+        assert!(traced("sql := 'create table t (a int)'; execute sql;"));
+        assert!(traced("sql := 'select make_table()'; execute sql;"));
+        // Values that aren't certainly one constant.
+        assert!(traced(
+            "sql := 'select 1'; if a > 0 then sql := 'drop table t'; end if; execute sql;"
+        ));
+        assert!(traced("sql := 'select ' || a; execute sql;"));
+        assert!(traced("execute sql;"));
     }
 
     #[test]
