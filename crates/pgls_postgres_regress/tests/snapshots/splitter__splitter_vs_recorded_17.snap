@@ -2,7 +2,12 @@
 source: crates/pgls_postgres_regress/tests/splitter.rs
 expression: report
 ---
-REL_17_11: 46227 recorded statements, 4 differences
+REL_17_11: 46227 recorded statements, 5 differences
+
+psql.sql:885:5:
+  recorded 885:5-889:7 (bogus forty_two; select
+  splitter 885:5-887:13 (bogus forty_two;
+  splitter 889:1-889:7 select
 
 psql.sql:1428:1:
   recorded 1428:1-1465:14 BEGIN \; SELECT 8 AS eight \; SELECT 9/0 AS nine \; ROLLBACK \; SELECT 10 AS ten…

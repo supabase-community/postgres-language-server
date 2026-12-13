@@ -572,30 +572,21 @@ impl CatalogFunctions {
         runs_if_rejected: bool,
         database: &DatabaseCalls,
     ) -> bool {
-        stmt.plpgsql_body().is_none_or(|body| {
-            self.compiled_may_change_catalog(body.compiled(), runs_if_rejected, database)
-        })
-    }
-
-    /// [`Self::body_may_change_catalog`] of the compiled body `compiled`.
-    fn compiled_may_change_catalog(
-        &self,
-        compiled: &PlpgsqlCompiled,
-        runs_if_rejected: bool,
-        database: &DatabaseCalls,
-    ) -> bool {
-        match compiled {
-            PlpgsqlCompiled::Function(function) => crate::plpgsql::may_change_catalog(
-                function,
-                |stmt| self.called_by(stmt, database),
-                |name| {
-                    self.names.contains(name) || self.call_may_change_catalog(None, name, database)
-                },
-                !self.names.is_empty() || database.catalog.has_base(),
-            ),
-            PlpgsqlCompiled::RejectedWithoutCatalog(_) => true,
-            PlpgsqlCompiled::Rejected(_) => runs_if_rejected,
-        }
+        stmt.plpgsql_body()
+            .is_none_or(|body| match body.compiled() {
+                PlpgsqlCompiled::Function(function) => crate::plpgsql::may_change_catalog(
+                    &body,
+                    function,
+                    |stmt| self.called_by(stmt, database),
+                    |name| {
+                        self.names.contains(name)
+                            || self.call_may_change_catalog(None, name, database)
+                    },
+                    !self.names.is_empty() || database.catalog.has_base(),
+                ),
+                PlpgsqlCompiled::RejectedWithoutCatalog(_) => true,
+                PlpgsqlCompiled::Rejected(_) => runs_if_rejected,
+            })
     }
 
     /// Whether `stmt` calls one of the functions, or a database function that may change the
@@ -728,6 +719,7 @@ impl DatabaseFunctionBody {
                         match body.compiled() {
                             PlpgsqlCompiled::Function(compiled) => {
                                 crate::plpgsql::may_change_catalog(
+                                    &body,
                                     compiled,
                                     record,
                                     |name| {
@@ -1394,6 +1386,31 @@ select * from missing_c;";
             tainted("do language plpython3u $$pass$$"),
             [false, false, true]
         );
+    }
+
+    #[test]
+    fn dynamic_sql_of_variables_taints_the_catalog_if_its_value_may_change_it() {
+        let in_do_block = |body: &str| {
+            let sql = format!("do $$ declare sql text; begin {body} end $$; select 1;");
+            WalkedFile::with_function_body(&sql, "").tainted().0
+        };
+        let in_function = |body: &str| {
+            let sql = format!(
+                "create function f() returns void language plpgsql as $$declare sql text; begin {body} end$$;
+                select f(); select 1;"
+            );
+            WalkedFile::with_function_body(&sql, "").tainted().0
+        };
+        let data_only = "sql := 'insert into t values (1)'; execute sql;";
+        let ddl = "sql := 'create table t (a int)'; execute sql;";
+        let untraced =
+            "sql := 'select 1'; if random() > 0.5 then sql := 'drop table t'; end if; execute sql;";
+        assert_eq!(in_do_block(data_only), [false, false]);
+        assert_eq!(in_do_block(ddl), [false, true]);
+        assert_eq!(in_do_block(untraced), [false, true]);
+        assert_eq!(in_function(data_only), [false, false, false]);
+        assert_eq!(in_function(ddl), [false, false, true]);
+        assert_eq!(in_function(untraced), [false, false, true]);
     }
 
     #[test]
