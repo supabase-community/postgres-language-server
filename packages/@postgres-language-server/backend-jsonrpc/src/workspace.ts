@@ -590,6 +590,7 @@ export type CompletionItemKind =
   | "policy"
   | "role"
   | "keyword"
+  | "type"
   | "variable";
 export interface OnHoverParams {
   /**

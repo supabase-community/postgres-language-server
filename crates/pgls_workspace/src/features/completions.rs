@@ -3,6 +3,7 @@ use std::{borrow::Cow, sync::Arc};
 use pgls_completions::CompletionItem;
 use pgls_fs::PgLSPath;
 use pgls_query_ext::function_body::{OffsetMap, Quoting};
+use pgls_statement_splitter::plpgsql::PlpgsqlSlot;
 use pgls_text_size::TextSize;
 
 use crate::workspace::{Document, DocumentStatement};
@@ -90,10 +91,16 @@ impl IntoIterator for CompletionsResult {
     }
 }
 
+/// The statement that a completion at `position` completes, with its tree, and where it is in
+/// a PL/pgSQL body if it is a word there, see [`Document::completion_statement`].
 pub(crate) fn get_statement_for_completions(
     doc: &Document,
     position: TextSize,
-) -> Option<(DocumentStatement, Arc<tree_sitter::Tree>)> {
+) -> Option<(
+    DocumentStatement,
+    Arc<tree_sitter::Tree>,
+    Option<PlpgsqlSlot>,
+)> {
     // Only whether the document has no statement, one, or more matters.
     let count = doc.statements().take(2).count();
     // no arms no cookies
@@ -167,7 +174,7 @@ mod tests {
     /// text, and how they come out in the document.
     fn completed(function: &str, texts: &[(&str, bool)]) -> Vec<(String, String)> {
         let (doc, position) = get_doc_and_pos(function);
-        let (stmt, _) =
+        let (stmt, _, _) =
             get_statement_for_completions(&doc, position).expect("a statement at the cursor");
         assert!(stmt.is_embedded(), "the body of the function");
         let at = stmt.statement_offset(position);
@@ -255,7 +262,7 @@ mod tests {
             "create function f() returns int language sql as 'select {} from t'",
             QueryWithCursorPosition::cursor_marker()
         ));
-        let (stmt, _) = get_statement_for_completions(&doc, position).expect("a statement");
+        let (stmt, _, _) = get_statement_for_completions(&doc, position).expect("a statement");
         let item = |label: &str| CompletionItem {
             label: label.to_string(),
             description: String::new(),
@@ -288,7 +295,8 @@ mod tests {
 
         let (doc, position) = get_doc_and_pos(sql.as_str());
 
-        let (stmt, _) = get_statement_for_completions(&doc, position).expect("Expected Statement");
+        let (stmt, _, _) =
+            get_statement_for_completions(&doc, position).expect("Expected Statement");
 
         assert_eq!(doc.sql(&stmt), "update users set email = 'myemail@com';")
     }
@@ -326,7 +334,8 @@ mod tests {
 
         let (doc, position) = get_doc_and_pos(sql.as_str());
 
-        let (stmt, _) = get_statement_for_completions(&doc, position).expect("Expected Statement");
+        let (stmt, _, _) =
+            get_statement_for_completions(&doc, position).expect("Expected Statement");
 
         assert_eq!(doc.sql(&stmt), "select * from          ;")
     }
@@ -337,7 +346,8 @@ mod tests {
 
         let (doc, position) = get_doc_and_pos(sql.as_str());
 
-        let (stmt, _) = get_statement_for_completions(&doc, position).expect("Expected Statement");
+        let (stmt, _, _) =
+            get_statement_for_completions(&doc, position).expect("Expected Statement");
 
         assert_eq!(doc.sql(&stmt), "select * from")
     }
@@ -360,7 +370,8 @@ mod tests {
 
         let (doc, position) = get_doc_and_pos(sql);
 
-        let (stmt, _) = get_statement_for_completions(&doc, position).expect("Expected Statement");
+        let (stmt, _, _) =
+            get_statement_for_completions(&doc, position).expect("Expected Statement");
 
         assert_eq!(doc.sql(&stmt).trim(), "select  from cool;")
     }
@@ -374,7 +385,8 @@ mod tests {
 
         let (doc, position) = get_doc_and_pos(&sql);
 
-        let (stmt, _) = get_statement_for_completions(&doc, position).expect("Expected Statement");
+        let (stmt, _, _) =
+            get_statement_for_completions(&doc, position).expect("Expected Statement");
 
         assert!(stmt.is_plpgsql());
         assert_eq!(doc.sql(&stmt), "select  from cool");
@@ -389,7 +401,8 @@ mod tests {
 
         let (doc, position) = get_doc_and_pos(&sql);
 
-        let (stmt, _) = get_statement_for_completions(&doc, position).expect("Expected Statement");
+        let (stmt, _, _) =
+            get_statement_for_completions(&doc, position).expect("Expected Statement");
 
         assert!(stmt.is_plpgsql());
         assert_eq!(doc.sql(&stmt), "select  from cool");
@@ -410,7 +423,7 @@ end $$;";
         let at = |needle: &str, offset: usize| {
             let position = sql.find(needle).expect(needle) + offset;
             get_statement_for_completions(&doc, TextSize::new(position as u32))
-                .map(|(stmt, _)| sql[stmt.range()].to_owned())
+                .map(|(stmt, _, _)| sql[stmt.range()].to_owned())
         };
 
         // In and at the end of a statement or expression.
@@ -448,7 +461,7 @@ end $$;";
             let sql = sql.replace('|', "");
             let doc = Document::new(sql.clone(), 1, &mut Generations::default());
             let position = TextSize::new(position as u32);
-            let (stmt, _) =
+            let (stmt, _, _) =
                 get_statement_for_completions(&doc, position).expect("the statement at the cursor");
             assert!(stmt.is_plpgsql(), "{body}");
             assert_eq!(&sql[stmt.range()], head, "{body}");
@@ -486,7 +499,7 @@ begin
 end $$;";
         let doc = Document::new(sql.to_owned(), 1, &mut Generations::default());
         let position = sql.find("id = ").unwrap() + "id = ".len();
-        let (stmt, tree) = get_statement_for_completions(&doc, TextSize::new(position as u32))
+        let (stmt, tree, _) = get_statement_for_completions(&doc, TextSize::new(position as u32))
             .expect("the statement at the cursor");
         // It ends at its last token, and the cursor is where the next one is written.
         assert_eq!(
@@ -518,7 +531,7 @@ end $$;";
         let at = |needle: &str| {
             let position = sql.find(needle).expect(needle);
             get_statement_for_completions(&doc, TextSize::new(position as u32))
-                .map(|(stmt, _)| sql[stmt.range()].to_owned())
+                .map(|(stmt, _, _)| sql[stmt.range()].to_owned())
         };
         assert_eq!(at("total int"), None);
         assert_eq!(at("end $$"), None);
@@ -553,7 +566,8 @@ end $$;\n"
 
         let find = || {
             let start = std::time::Instant::now();
-            let (stmt, _) = get_statement_for_completions(&doc, position).expect("the statement");
+            let (stmt, _, _) =
+                get_statement_for_completions(&doc, position).expect("the statement");
             assert_eq!(doc.sql(&stmt), "SELECT b >");
             start.elapsed()
         };
@@ -618,7 +632,7 @@ end $$;\n"
             }
             assert_eq!(
                 get_statement_for_completions(&doc, position)
-                    .map(|(stmt, _)| (stmt.id().clone(), stmt.range())),
+                    .map(|(stmt, _, _)| (stmt.id().clone(), stmt.range())),
                 expected.map(|stmt| (stmt.id().clone(), stmt.range())),
                 "at {position:?}"
             );

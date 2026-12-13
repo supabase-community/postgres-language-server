@@ -565,6 +565,7 @@ impl Workspace {
                     pgls_completions::CompletionItemKind::Policy => "policy",
                     pgls_completions::CompletionItemKind::Role => "role",
                     pgls_completions::CompletionItemKind::Keyword => "keyword",
+                    pgls_completions::CompletionItemKind::Type => "type",
                 };
                 CompletionItem {
                     label: c.label,

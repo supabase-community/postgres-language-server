@@ -14,10 +14,14 @@ pub(crate) enum CompletionRelevanceData<'a> {
     },
     /// A parameter of the called function, on the name of a named argument.
     NamedArgument(&'a pgls_catalog::FunctionArg),
-    /// A variable of a PL/pgSQL function in scope at the cursor.
-    Variable(&'a pgls_resolve::PlpgsqlVariable),
+    /// The name of a variable or an `ALIAS FOR` of a PL/pgSQL function in scope at the cursor.
+    Variable(&'a str),
     Schema(&'a pgls_catalog::Schema),
     Policy(&'a pgls_catalog::Policy),
     Role(&'a pgls_catalog::Role),
     Keyword(&'static SqlKeyword),
+    /// A keyword that starts a statement of a PL/pgSQL body, at the start of one.
+    PlpgsqlKeyword(&'static str),
+    /// A type, as the type of a declaration of a PL/pgSQL body.
+    Type(&'a pgls_catalog::PostgresType),
 }
