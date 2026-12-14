@@ -56,6 +56,15 @@ impl<T> Entry<T> {
     }
 }
 
+impl<T: Clone> Entry<T> {
+    /// Changes the object, if the file defined it. Copies it if a clone of the catalog shares it.
+    fn change(&mut self, change: impl FnOnce(&mut T)) {
+        if let Self::Defined(value) = self {
+            change(Arc::make_mut(value));
+        }
+    }
+}
+
 /// The catalog as seen by a statement: the database snapshot plus the changes made by the
 /// statements before it.
 #[derive(Clone)]
@@ -63,13 +72,19 @@ pub struct Catalog {
     base: Option<Arc<CatalogBase>>,
     /// Schemas created (`true`) or dropped (`false`) by the file.
     schemas: JournaledMap<String, bool>,
-    /// Schemas dropped at some point of the file. The database objects in them are gone, even if
-    /// the schema was created again afterwards.
+    /// Schemas dropped or renamed at some point of the file. The database objects in them are gone
+    /// from that name, even if the schema was created again afterwards.
     dropped_schemas: JournaledSet<String>,
+    /// Schemas renamed by the file: the database schema whose objects each new name holds. The
+    /// lookups of database objects go through it, so a rename doesn't copy them.
+    renamed_schemas: JournaledMap<String, String>,
     relations: JournaledMap<Key, Entry<RelationInfo>>,
     types: JournaledMap<Key, Entry<TypeInfo>>,
     /// All overloads with a given name.
     functions: JournaledMap<Key, Entry<Vec<FunctionInfo>>>,
+    /// The operators created by the file, by schema and name. Those of the database stay in the
+    /// snapshot.
+    operators: JournaledMap<Key, Entry<Vec<OperatorInfo>>>,
     /// Inheritance children and partitions created or attached by the file, by parent.
     children: JournaledChildren,
     /// Inheritance children of [`Catalog::children`] whose inherited columns may also be their own,
@@ -102,7 +117,7 @@ pub struct Catalog {
 }
 
 /// How many maps [`Catalog::journals`] returns.
-const JOURNALS: usize = 8;
+const JOURNALS: usize = 10;
 
 /// `BEGIN` (`name: None`) or `SAVEPOINT`: the length of each map's undo log and the flags at
 /// that point.
@@ -146,9 +161,11 @@ impl Catalog {
             base,
             schemas: JournaledMap::default(),
             dropped_schemas: JournaledSet::default(),
+            renamed_schemas: JournaledMap::default(),
             relations: JournaledMap::default(),
             types: JournaledMap::default(),
             functions: JournaledMap::default(),
+            operators: JournaledMap::default(),
             children: JournaledChildren::default(),
             children_with_own_columns: JournaledSet::default(),
             indexes: JournaledMap::default(),
@@ -169,9 +186,11 @@ impl Catalog {
         [
             &mut self.schemas,
             &mut self.dropped_schemas,
+            &mut self.renamed_schemas,
             &mut self.relations,
             &mut self.types,
             &mut self.functions,
+            &mut self.operators,
             &mut self.children,
             &mut self.children_with_own_columns,
             &mut self.indexes,
@@ -264,11 +283,28 @@ impl Catalog {
         }
     }
 
-    /// The database snapshot, unless the file dropped the schema.
-    fn base_for(&self, schema: &str) -> Option<&CatalogBase> {
-        self.base
-            .as_deref()
-            .filter(|_| !self.dropped_schemas.contains(schema))
+    /// The database snapshot and the name the objects of `schema` have in it: the schema itself,
+    /// or the one the file renamed to `schema`. `None` if the file dropped the schema or renamed
+    /// it away.
+    fn base_for<'a>(&'a self, schema: &'a str) -> Option<(&'a CatalogBase, &'a str)> {
+        let base = self.base.as_deref()?;
+        match self.renamed_schemas.get(schema) {
+            Some(database_schema) => Some((base, database_schema)),
+            None => (!self.dropped_schemas.contains(schema)).then_some((base, schema)),
+        }
+    }
+
+    /// The name that the database schema `database_schema` has in the file, the inverse of
+    /// [`Catalog::base_for`]. `None` if the file dropped it. A scan of the renames, which are few.
+    fn file_schema<'a>(&'a self, database_schema: &'a str) -> Option<&'a str> {
+        match self
+            .renamed_schemas
+            .iter()
+            .find(|(_, renamed)| *renamed == database_schema)
+        {
+            Some((schema, _)) => Some(schema),
+            None => (!self.dropped_schemas.contains(database_schema)).then_some(database_schema),
+        }
     }
 
     fn entry_lookup<T: Clone>(&self, entry: &Entry<T>) -> Lookup<T> {
@@ -284,14 +320,17 @@ impl Catalog {
             return self.entry_lookup(entry);
         }
         match self.base_for(schema) {
-            Some(base) => {
-                if let Some(relation) = base.relation(schema, name) {
+            Some((base, database_schema)) => {
+                if let Some(relation) = base.relation(database_schema, name) {
                     let mut relation = relation.clone();
-                    if self.database_columns_changed && base.is_inheritance_child(schema, name) {
+                    if self.database_columns_changed
+                        && base.is_inheritance_child(database_schema, name)
+                    {
                         relation.columns = None;
                     }
+                    schema.clone_into(&mut relation.schema);
                     Lookup::Found(relation)
-                } else if base.may_have_relation(schema, name) {
+                } else if base.may_have_relation(database_schema, name) {
                     Lookup::Unknown
                 } else {
                     self.not_found()
@@ -316,9 +355,13 @@ impl Catalog {
             };
         }
         match self.base_for(schema) {
-            Some(base) => match base.index(schema, name) {
-                Some(index) => Lookup::Found(index.clone()),
-                None if base.may_have_index(schema, name) => Lookup::Unknown,
+            Some((base, database_schema)) => match base.index(database_schema, name) {
+                Some(index) => {
+                    let mut index = index.clone();
+                    schema.clone_into(&mut index.schema);
+                    Lookup::Found(index)
+                }
+                None if base.may_have_index(database_schema, name) => Lookup::Unknown,
                 None => not_found(),
             },
             None => not_found(),
@@ -341,9 +384,13 @@ impl Catalog {
         }
         match self
             .base_for(schema)
-            .and_then(|base| base.type_(schema, name))
+            .and_then(|(base, database_schema)| base.type_(database_schema, name))
         {
-            Some(type_info) => Lookup::Found(type_info.clone()),
+            Some(type_info) => {
+                let mut type_info = type_info.clone();
+                schema.clone_into(&mut type_info.schema);
+                Lookup::Found(type_info)
+            }
             None => self.not_found(),
         }
     }
@@ -357,11 +404,35 @@ impl Catalog {
         }
         match self
             .base_for(schema)
-            .and_then(|base| base.functions(schema, name))
+            .and_then(|(base, database_schema)| base.functions(database_schema, name))
         {
-            Some(overloads) => Lookup::Found(overloads.to_vec()),
+            Some(overloads) => {
+                let mut overloads = overloads.to_vec();
+                for overload in &mut overloads {
+                    schema.clone_into(&mut overload.schema);
+                }
+                Lookup::Found(overloads)
+            }
             None => self.not_found(),
         }
+    }
+
+    /// The operators with this name in a schema: those of the database, then those of the file.
+    fn operators_in(&self, schema: &str, name: &str) -> Vec<OperatorInfo> {
+        let mut operators = self
+            .base_for(schema)
+            .and_then(|(base, database_schema)| base.operators(database_schema, name))
+            .unwrap_or_default()
+            .to_vec();
+        for operator in &mut operators {
+            schema.clone_into(&mut operator.schema);
+        }
+        if !self.operators.is_empty()
+            && let Some(Entry::Defined(created)) = self.operators.get(&key(schema, name))
+        {
+            operators.extend(created.iter().cloned());
+        }
+        operators
     }
 
     /// Looks `name` up in the schemas of the search path, in order.
@@ -632,7 +703,7 @@ impl Catalog {
             Some(false) => self.not_found(),
             None if self
                 .base_for(name)
-                .is_some_and(|base| base.has_schema(name)) =>
+                .is_some_and(|(base, database_schema)| base.has_schema(database_schema)) =>
             {
                 Lookup::Found(())
             }
@@ -730,7 +801,13 @@ impl Catalog {
                 .base
                 .as_ref()
                 .and_then(|b| b.type_by_id(id))
-                .cloned()
+                .map(|info| {
+                    let mut info = info.clone();
+                    if let Some(schema) = self.file_schema(&info.schema) {
+                        info.schema = schema.to_owned();
+                    }
+                    info
+                })
                 .map(Lookup::Found)
                 .unwrap_or_else(|| self.not_found()),
             TypeId::File(id) => self
@@ -814,19 +891,19 @@ impl Catalog {
         };
         let items = schemas
             .iter()
-            .filter_map(|s| base.operators(s, name))
-            .flatten()
+            .flat_map(|s| self.operators_in(s, name))
             .filter(|op| op.kind == kind)
-            .cloned()
             .collect();
         Candidates {
             items,
             complete: !self.lookups_tainted()
                 && !self.operators_incomplete
                 && base.snapshot().typing_metadata
-                && !schemas
-                    .iter()
-                    .any(|s| base.has_operator_of_unknown_kind(s, name)),
+                && !schemas.iter().any(|s| {
+                    self.base_for(s).is_some_and(|(base, database_schema)| {
+                        base.has_operator_of_unknown_kind(database_schema, name)
+                    })
+                }),
         }
     }
 

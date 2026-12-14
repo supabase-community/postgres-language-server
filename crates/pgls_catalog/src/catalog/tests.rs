@@ -530,6 +530,175 @@ fn dropped_schema_hides_database_objects_after_recreation() {
     );
 }
 
+/// `ALTER SCHEMA ... RENAME` moves every object of the schema to the new name, the database's
+/// and the file's, like [`RenameSchema`] renames the `pg_namespace` row they all point to.
+///
+/// [`RenameSchema`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/schemacmds.c#L249
+#[test]
+fn schema_renames_move_their_objects() {
+    let search_path = path(&["public"]);
+    let catalog = catalog_after(
+        "create table orders (id int);
+         create index orders_id_idx on orders (id);
+         create function shout(text) returns text language sql as 'select $1';
+         drop function greet;
+         alter schema public rename to renamed;",
+        &search_path,
+    );
+    assert!(!catalog.is_tainted());
+    assert_eq!(catalog.schema("public"), Lookup::Missing);
+    assert_eq!(catalog.schema("renamed"), Lookup::Found(()));
+    for table in ["users", "orders"] {
+        assert_eq!(
+            catalog.relation(Some("public"), table, &search_path),
+            Lookup::Missing,
+            "{table}"
+        );
+        let relation = catalog.relation(Some("renamed"), table, &search_path);
+        assert_eq!(
+            relation.found().map(|relation| relation.schema),
+            Some("renamed".to_owned()),
+            "{table}"
+        );
+    }
+    assert_eq!(
+        column_names(&catalog, Some("renamed"), "users", &search_path),
+        Some(vec!["id".to_owned(), "name".to_owned()])
+    );
+    for index in ["users_name_idx", "orders_id_idx"] {
+        assert_eq!(
+            catalog.index(Some("public"), index, &search_path),
+            Lookup::Missing
+        );
+        assert_eq!(
+            catalog
+                .index(Some("renamed"), index, &search_path)
+                .found()
+                .map(|index| index.schema),
+            Some("renamed".to_owned()),
+            "{index}"
+        );
+    }
+    let shout = catalog.functions(Some("renamed"), "shout", &search_path);
+    assert_eq!(
+        shout.found().map(|overloads| overloads[0].schema.clone()),
+        Some("renamed".to_owned())
+    );
+    // The file dropped `greet` before the rename.
+    assert_eq!(
+        catalog.functions(Some("renamed"), "greet", &search_path),
+        Lookup::Missing
+    );
+
+    let snapshot = catalog.snapshot().unwrap();
+    assert!(
+        snapshot
+            .schemas
+            .iter()
+            .any(|schema| schema.name == "renamed")
+    );
+    assert!(
+        !snapshot
+            .schemas
+            .iter()
+            .any(|schema| schema.name == "public")
+    );
+    assert_eq!(table_columns(&snapshot, "renamed", "users"), ["id", "name"]);
+    assert_eq!(table_columns(&snapshot, "renamed", "orders"), ["id"]);
+    assert!(table_columns(&snapshot, "public", "users").is_empty());
+
+    // A schema created with the old name is empty.
+    let catalog = catalog_after(
+        "alter schema public rename to renamed; create schema public;",
+        &search_path,
+    );
+    assert_eq!(
+        catalog.relation(Some("public"), "users", &search_path),
+        Lookup::Missing
+    );
+    assert!(
+        catalog
+            .relation(Some("renamed"), "users", &search_path)
+            .found()
+            .is_some()
+    );
+
+    // Swapping two schemas, and dropping a renamed one.
+    let catalog = catalog_after(
+        "alter schema public rename to swap;
+         alter schema app rename to public;
+         alter schema swap rename to app;",
+        &search_path,
+    );
+    assert_eq!(
+        catalog.relation(Some("public"), "users", &search_path),
+        Lookup::Missing
+    );
+    assert!(
+        catalog
+            .relation(Some("app"), "users", &search_path)
+            .found()
+            .is_some()
+    );
+    let snapshot = catalog.snapshot().unwrap();
+    assert_eq!(table_columns(&snapshot, "app", "users"), ["id", "name"]);
+    let catalog = catalog_after(
+        "alter schema public rename to renamed; drop schema renamed cascade;",
+        &search_path,
+    );
+    assert_eq!(
+        catalog.relation(Some("renamed"), "users", &search_path),
+        Lookup::Missing
+    );
+
+    // A rollback undoes the rename.
+    let catalog = catalog_after(
+        "begin; alter schema public rename to renamed; rollback;",
+        &search_path,
+    );
+    assert!(
+        catalog
+            .relation(Some("public"), "users", &search_path)
+            .found()
+            .is_some()
+    );
+    assert_eq!(catalog.schema("renamed"), Lookup::Missing);
+}
+
+/// Postgres rejects the rename of a schema that doesn't exist and the rename to a name that does,
+/// which change nothing. A rename the catalog can't be sure of still taints it.
+#[test]
+fn schema_renames_that_postgres_rejects_or_we_cant_follow() {
+    let search_path = path(&["public"]);
+    for sql in [
+        "alter schema missing rename to other;",
+        "alter schema public rename to app;",
+    ] {
+        let catalog = catalog_after(sql, &search_path);
+        assert!(!catalog.is_tainted(), "{sql}");
+        assert!(
+            catalog
+                .relation(Some("public"), "users", &search_path)
+                .found()
+                .is_some(),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "alter schema pg_catalog rename to other;",
+        "alter schema public rename to pg_other;",
+    ] {
+        assert!(catalog_after(sql, &search_path).is_tainted(), "{sql}");
+    }
+    // Without a database, we don't know which schemas exist.
+    let mut catalog = Catalog::without_database();
+    let parsed = pgls_query::parse("alter schema app rename to other;").unwrap();
+    for stmt in parsed.stmts() {
+        catalog.apply(stmt, &search_path, None);
+    }
+    assert!(catalog.is_tainted());
+}
+
 #[test]
 fn function_overloads() {
     let search_path = path(&["public"]);
@@ -667,7 +836,6 @@ fn unmodelled_statements_taint_the_catalog() {
         "do $$ begin create table x (); end $$;",
         "call something();",
         "create extension not_installed;",
-        "alter schema app rename to other;",
     ] {
         let catalog = catalog_after(sql, &search_path);
         assert!(catalog.is_tainted(), "{sql}");
@@ -2504,4 +2672,113 @@ fn snapshot_json_needs_the_typing_metadata() {
             .unwrap_err()
             .starts_with("Invalid schema JSON")
     );
+}
+
+/// A database with the types `int4` and `bool`, for operators.
+fn operator_catalog_after(sql: &str) -> Catalog {
+    let builtin = |id: i64, name: &str| crate::PostgresType {
+        id,
+        schema: "pg_catalog".into(),
+        name: name.into(),
+        typtype: "b".into(),
+        ..Default::default()
+    };
+    let snapshot = Snapshot {
+        schemas: vec![schema("public"), schema("pg_catalog")],
+        types: vec![builtin(16, "bool"), builtin(23, "int4")],
+        typing_metadata: true,
+        ..Default::default()
+    };
+    let mut catalog = Catalog::from_snapshot(snapshot);
+    for stmt in pgls_query::parse(sql).expect("valid sql").stmts() {
+        catalog.apply(stmt, &path(&["public"]), None);
+    }
+    catalog
+}
+
+/// `CREATE OPERATOR` adds the operator with its argument types, the result type of its function
+/// and the function's volatility ([`DefineOperator`]).
+///
+/// [`DefineOperator`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/operatorcmds.c#L67
+#[test]
+fn created_operators_have_the_signature_of_their_function() {
+    use crate::typing::TypeId;
+    use crate::{OperatorInfo, OperatorKind};
+
+    let search_path = path(&["public"]);
+    let catalog = operator_catalog_after(
+        "create function same(int, int) returns bool stable language sql as 'select $1 = $2';
+         create function negate(int) returns int immutable language sql as 'select -$1';
+         create operator <~> (leftarg = int, rightarg = int, function = same, commutator = <~>);
+         create operator public.<~> (rightarg = int4, procedure = public.negate);",
+    );
+    let operators = |kind| catalog.operator_candidates(None, "<~>", kind, &search_path);
+    let infix = operators(OperatorKind::Infix);
+    assert!(infix.complete);
+    assert_eq!(
+        infix.items,
+        [OperatorInfo {
+            oid: 0,
+            schema: "public".into(),
+            name: "<~>".into(),
+            kind: OperatorKind::Infix,
+            left: Some(TypeId::Snapshot(23)),
+            right: Some(TypeId::Snapshot(23)),
+            result: Some(TypeId::Snapshot(16)),
+            volatility: Some(Behavior::Stable),
+        }]
+    );
+    let prefix = operators(OperatorKind::Prefix);
+    assert!(prefix.complete);
+    assert_eq!(
+        prefix
+            .items
+            .iter()
+            .map(|operator| (&operator.left, &operator.result, operator.volatility))
+            .collect::<Vec<_>>(),
+        [(
+            &None,
+            &Some(TypeId::Snapshot(23)),
+            Some(Behavior::Immutable)
+        )]
+    );
+
+    // The operators follow a rename of their schema.
+    let catalog = operator_catalog_after(
+        "create function same(int, int) returns bool stable language sql as 'select $1 = $2';
+         create operator <~> (leftarg = int, rightarg = int, function = same);
+         alter schema public rename to renamed;",
+    );
+    let renamed =
+        catalog.operator_candidates(Some("renamed"), "<~>", OperatorKind::Infix, &search_path);
+    assert!(renamed.complete);
+    assert_eq!(
+        renamed
+            .items
+            .iter()
+            .map(|operator| operator.schema.as_str())
+            .collect::<Vec<_>>(),
+        ["renamed"]
+    );
+
+    // Operators we can't describe leave the operators incomplete: an unknown function or type,
+    // a function without those argument types, and a commutator or negator that Postgres may
+    // create as a shell.
+    for sql in [
+        "create operator <~> (leftarg = int, rightarg = int, function = missing);",
+        "create operator <~> (leftarg = int, rightarg = unknown_type, function = same);",
+        "create operator <~> (leftarg = int, rightarg = bool, function = same);",
+        "create operator <~> (leftarg = int, rightarg = int, function = same, commutator = ~>);",
+        "create operator <~> (leftarg = int, rightarg = int, function = same, negator = !<~>);",
+    ] {
+        let catalog = operator_catalog_after(&format!(
+            "create function same(int, int) returns bool language sql as 'select $1 = $2'; {sql}"
+        ));
+        assert!(
+            !catalog
+                .operator_candidates(None, "<~>", OperatorKind::Infix, &search_path)
+                .complete,
+            "{sql}"
+        );
+    }
 }
