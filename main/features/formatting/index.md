@@ -179,7 +179,7 @@ postgres-language-server format migrations/ --write
 
 ### Check mode
 
-Without `--write`, `format` does not modify any file. For every statement that would be reformatted it prints a diagnostic with the file path and a diff to stderr, followed by a summary (`Processed N files ... Found N errors.`). The command exits with a non-zero code if any file is not formatted or could not be formatted (e.g. because of a syntax error), and with `0` otherwise. This makes it suitable for CI:
+Without `--write`, `format` does not modify any file. For every statement that would be reformatted it prints a diagnostic with the file path and a diff to stderr, followed by a summary (`Processed N files ... Found N errors.`). Like `check`, it prints at most 20 diffs by default; the summary and the exit code count all of them. Pass `--max-diagnostics=none` to print every diff, or a number to change the limit. The command exits with a non-zero code if any file is not formatted or could not be formatted (e.g. because of a syntax error), and with `0` otherwise. This makes it suitable for CI:
 
 ```
 postgres-language-server format migrations/

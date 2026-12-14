@@ -195,7 +195,7 @@ Exports the database schema to JSON, for `db.schemaFile` and the WASM bindings. 
 - **`--use-server`** — Connect to a running instance of the daemon server.
 - **`--verbose`** — Print additional diagnostics, and some diagnostics show more information. Also, print out what files were processed and which ones were modified.
 - **`--config-path`**=*`PATH`* — Set the file path to the configuration file, or the directory path to find `postgres-language-server.jsonc`. If used, it disables the default configuration file resolution.
-- **`--max-diagnostics`**=*`<none|<NUMBER>>`* — Cap the amount of diagnostics displayed. When `none` is provided, the limit is lifted. Default: `20`.
+- **`--max-diagnostics`**=*`<none|<NUMBER>>`* — Cap the amount of diagnostics displayed, including the diffs of `format`. When `none` is provided, the limit is lifted. Default: `20`.
 - **`--skip-errors`** — Skip over files containing syntax errors instead of emitting an error diagnostic.
 - **`--no-errors-on-unmatched`** — Silence errors that would be emitted in case no files were processed during the execution of the command.
 - **`--error-on-warnings`** — Tell Postgres Language Server to exit with an error code if some diagnostics emit warnings.
