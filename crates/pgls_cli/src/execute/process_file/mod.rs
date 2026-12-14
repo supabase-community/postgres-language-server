@@ -37,6 +37,8 @@ pub(crate) enum Message {
         diagnostics: Vec<Error>,
         skipped_diagnostics: u32,
     },
+    /// Diagnostics that a worker counted and rendered for the terminal reporter.
+    Rendered(Vec<u8>),
 }
 
 impl<D> From<D> for Message

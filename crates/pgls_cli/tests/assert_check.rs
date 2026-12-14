@@ -1013,6 +1013,36 @@ fn diagnostics_that_are_not_printed_still_fail_the_run() {
     assert!(!success, "{output}");
 }
 
+/// The workers render the diagnostics of the terminal reporter: they print exactly
+/// `--max-diagnostics` of them, and with `--colors=force` in color.
+#[test]
+fn check_prints_exactly_max_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    for index in 0..6 {
+        std::fs::write(dir.path().join(format!("{index}.sql")), "selec 1;\n").unwrap();
+    }
+    for limit in [0, 2, 6] {
+        let (success, output) = check_in(
+            dir.path(),
+            &[".", "--max-diagnostics", &limit.to_string()],
+            &[],
+        );
+        assert!(!success, "{output}");
+        assert_eq!(
+            output.matches("Invalid statement").count(),
+            limit,
+            "{output}"
+        );
+        assert!(output.contains("Found 6 errors."), "{output}");
+    }
+
+    let (_, plain) = check_in(dir.path(), &["."], &[]);
+    assert!(!plain.contains('\u{1b}'), "{plain}");
+    let (_, colored) = check_in(dir.path(), &[".", "--colors=force"], &[]);
+    assert_eq!(colored.matches("Invalid statement").count(), 6, "{colored}");
+    assert!(colored.contains("\u{1b}[31m"), "{colored}");
+}
+
 /// The summary says how many diagnostics `--max-diagnostics` kept from being printed.
 #[test]
 fn check_says_how_many_diagnostics_are_not_shown() {
