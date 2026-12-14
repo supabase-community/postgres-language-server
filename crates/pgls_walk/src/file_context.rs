@@ -1,6 +1,6 @@
 //! What a statement sees of the file: the catalog and the session after the statements before it.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::Arc;
 
 use pgls_catalog::{
@@ -48,11 +48,32 @@ impl CollectReferences {
     }
 }
 
+/// What the current statement looked at of the statements after it, since the last
+/// [`AnalysedFileContext::take_lookahead`]. Lint keeps the diagnostics of the statements before
+/// an edit only if they didn't, see `pgls_analyser::AnalysisResult::lookahead`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Lookahead {
+    /// The statements after it, or anything that depends on them, like the end of the file or
+    /// the number of its statements.
+    pub later_statements: bool,
+    /// Only whether the file has more than one statement, see
+    /// [`AnalysedFileContext::in_transaction`].
+    pub statement_count: bool,
+}
+
+impl Lookahead {
+    pub fn any(self) -> bool {
+        self.later_statements || self.statement_count
+    }
+}
+
 /// State of the file being analysed, as seen by the current statement.
 ///
 /// In a file with migration sections, the file context is that of the current section.
 pub struct AnalysedFileContext<'a> {
-    pub stmts: &'a [&'a pgls_query::NodeEnum],
+    /// Private, so that what reads the statements after the current one records it, see
+    /// [`Lookahead`].
+    stmts: &'a [&'a pgls_query::NodeEnum],
     pos: usize,
     /// The `CREATE FUNCTION` statements that the file runs, and those that alter, rename, move or
     /// drop a function ([`NodeEnum::function_objects`]), as the name of the function without its
@@ -99,6 +120,8 @@ pub struct AnalysedFileContext<'a> {
     /// What the body of each database function that a statement called says, by
     /// `pg_proc.oid`, sorted, see [`Self::database_function_body`].
     database_function_bodies: RefCell<Vec<(i64, Arc<DatabaseFunctionBody>)>>,
+    /// See [`Self::take_lookahead`].
+    lookahead: Cell<Lookahead>,
 }
 
 impl<'a> AnalysedFileContext<'a> {
@@ -153,6 +176,7 @@ impl<'a> AnalysedFileContext<'a> {
             triggers: OnceCell::new(),
             relation_changes: OnceCell::new(),
             database_function_bodies: RefCell::new(Vec::new()),
+            lookahead: Cell::new(Lookahead::default()),
         }
     }
 
@@ -178,6 +202,27 @@ impl<'a> AnalysedFileContext<'a> {
             .borrow_mut()
             .insert(position, (function.id, Arc::clone(&body)));
         body
+    }
+
+    /// What was looked at of the statements after the current one since the last call, see
+    /// [`Lookahead`]. The methods that read them, or what depends on them, record it.
+    pub fn take_lookahead(&self) -> Lookahead {
+        self.lookahead.take()
+    }
+
+    /// Records that the current statement looked at the statements after it.
+    fn looks_ahead(&self) {
+        let mut lookahead = self.lookahead.get();
+        lookahead.later_statements = true;
+        self.lookahead.set(lookahead);
+    }
+
+    /// Starts the walk at the statement at `pos`, after statements that an earlier walk
+    /// visited, see `WalkParams::from`. They are only looked at, like by
+    /// [`Self::triggers_of`], which sees the statements before the current one.
+    pub(crate) fn skip_to(&mut self, pos: usize) {
+        debug_assert_eq!(self.pos, 0, "only before the first statement");
+        self.pos = pos;
     }
 
     /// Leaves the statements of function bodies, by position, out of
@@ -223,6 +268,7 @@ impl<'a> AnalysedFileContext<'a> {
     /// statement `sql` after the last statement of the file, or of the section: on a new line,
     /// after a semicolon if the last statement doesn't end with one.
     pub fn append_statement(&self, sql: &str) -> Option<(TextSize, String)> {
+        self.looks_ahead();
         let offset = self.end?.checked_sub(*self.starts.get(self.pos)?)?;
         let separator = if self.terminated { "\n" } else { ";\n" };
         Some((offset, format!("{separator}{sql}")))
@@ -242,6 +288,7 @@ impl<'a> AnalysedFileContext<'a> {
 
     /// The statements after the current one.
     pub fn later_stmts(&self) -> &[&'a pgls_query::NodeEnum] {
+        self.looks_ahead();
         self.stmts.get(self.pos + 1..).unwrap_or_default()
     }
 
@@ -255,6 +302,7 @@ impl<'a> AnalysedFileContext<'a> {
         name: &'s str,
         after: Option<usize>,
     ) -> impl Iterator<Item = (usize, &'a NodeEnum)> + 's {
+        self.looks_ahead();
         let after = after.map_or(self.pos, |after| after.max(self.pos));
         let start = self
             .function_stmts
@@ -278,6 +326,7 @@ impl<'a> AnalysedFileContext<'a> {
         after: Option<usize>,
         before: usize,
     ) -> impl Iterator<Item = &'a DropStmt> + '_ {
+        self.looks_ahead();
         let after = after.map_or(self.pos, |after| after.max(self.pos));
         let start = self
             .schema_drops
@@ -296,6 +345,7 @@ impl<'a> AnalysedFileContext<'a> {
     /// The number of statements that the file runs, including those that don't parse.
     /// Statements in function bodies don't count.
     pub fn stmt_count(&self) -> usize {
+        self.looks_ahead();
         self.stmt_count
     }
 
@@ -303,9 +353,12 @@ impl<'a> AnalysedFileContext<'a> {
     /// don't know whether the migration tool runs the file in a transaction. Migration tools
     /// usually do, so a file with more than one statement is assumed to.
     pub fn in_transaction(&self) -> bool {
-        self.session
-            .in_transaction()
-            .unwrap_or_else(|| self.stmt_count() > 1)
+        self.session.in_transaction().unwrap_or_else(|| {
+            let mut lookahead = self.lookahead.get();
+            lookahead.statement_count = true;
+            self.lookahead.set(lookahead);
+            self.stmt_count > 1
+        })
     }
 
     /// The catalog that the current statement sees: that of the file, or in a PL/pgSQL body,
@@ -502,6 +555,7 @@ impl<'a> AnalysedFileContext<'a> {
         &'s self,
         name: &'s str,
     ) -> impl Iterator<Item = (usize, &'a NodeEnum)> + 's {
+        self.looks_ahead();
         let stmts = self.stmts;
         let changes = self.relation_changes.get_or_init(|| {
             stmts
@@ -676,6 +730,8 @@ impl<'a> AnalysedFileContext<'a> {
         &'s self,
         function: &'s str,
     ) -> impl Iterator<Item = (usize, &'a CreateTrigStmt)> + 's {
+        // The triggers that the statements after the current one create.
+        self.looks_ahead();
         let stmts = self.stmts;
         // The trigger at an index of `stmts`, with the name of the function it executes.
         let trigger = move |index: usize| match stmts.get(index) {
@@ -903,6 +959,7 @@ impl<'a> AnalysedFileContext<'a> {
     ///
     /// Cost: a copy of the catalog's maps, and applying the rest of the section.
     fn later_catalog(&self) -> &Catalog {
+        self.looks_ahead();
         self.later_catalog.get_or_init(|| {
             let mut catalog = self.catalog.clone();
             let drops = |stmt: &NodeEnum| {

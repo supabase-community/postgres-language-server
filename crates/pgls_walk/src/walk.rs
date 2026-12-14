@@ -32,7 +32,9 @@ pub struct WalkParams<'a> {
     /// likely refer to; lint only reports what is certain.
     pub best_effort: bool,
     /// Resumes a walk where it stopped instead of starting at the beginning of the file. The
-    /// statements are then those from [`WalkState::at`] on.
+    /// statements may then be those from [`WalkState::at`] on, or all of them: those before it
+    /// aren't visited, but what looks at the statements before the current one, like
+    /// [`AnalysedFileContext::triggers_of`], sees them, as in a walk from the start.
     pub from: Option<WalkState>,
     /// The starts of top-level statements where to record the state of the walk, in file
     /// order, see [`Walk::checkpoints`].
@@ -144,6 +146,11 @@ pub fn walk_statements(
     let mut from = params.from;
     // The walk can't record the states before where it resumes.
     let resumes_at = from.as_ref().map_or(TextSize::from(0), WalkState::at);
+    // The state already has what those that don't parse did to the catalog.
+    while unparsable
+        .next_if(|skipped| skipped.range.start() < resumes_at)
+        .is_some()
+    {}
     let mut checkpoint_at = params
         .checkpoints
         .iter()
@@ -167,8 +174,17 @@ pub fn walk_statements(
             .section
             .is_some_and(|section| section.direction == Direction::Down);
         let mut implicit_block = None;
+        // The statements of the unit before where the walk resumes, which it doesn't visit.
+        let mut skipped = 0;
         let (unit_catalog, session) = match from.take() {
             Some(from) => {
+                skipped = params
+                    .stmts
+                    .get(unit.stmts.clone())
+                    .unwrap_or_default()
+                    .iter()
+                    .position(|stmt| stmt.range.start() >= from.at)
+                    .unwrap_or(unit.stmts.len());
                 debug_assert_eq!(
                     from.section_start, unit.start,
                     "the state fits the sections"
@@ -194,7 +210,8 @@ pub fn walk_statements(
             }
         };
         // The units split the statements, so their ranges lie inside them.
-        let stmts = params.stmts.get(unit.stmts.clone()).unwrap_or_default();
+        let unit_stmts = params.stmts.get(unit.stmts.clone()).unwrap_or_default();
+        let stmts = unit_stmts.get(skipped..).unwrap_or_default();
         let unit_unparsable = {
             let starts = |end: TextSize| {
                 params
@@ -208,7 +225,7 @@ pub fn walk_statements(
         };
         // The last statement of the unit, including those that don't parse. The statements of a
         // function body end within their `CREATE FUNCTION`.
-        let last = stmts
+        let last = unit_stmts
             .iter()
             .filter(|stmt| stmt.function.is_none())
             .map(|stmt| (stmt.range, stmt.sql.as_deref()))
@@ -241,17 +258,18 @@ pub fn walk_statements(
             session,
         )
         .without_body_stmts(|position| {
-            stmts
+            unit_stmts
                 .get(position)
                 .is_some_and(|stmt| stmt.function.is_some())
         })
         .with_resolve_options(params.resolve)
         .with_positions(
-            stmts.iter().map(|stmt| stmt.range.start()).collect(),
+            unit_stmts.iter().map(|stmt| stmt.range.start()).collect(),
             last_end,
             terminated,
         )
         .with_stmt_count(statements_before(unit.end) - statements_before(unit.start));
+        file_context.skip_to(skipped);
         let state = |at: TextSize,
                      file_context: &AnalysedFileContext,
                      catalog: &Catalog,
@@ -1182,6 +1200,83 @@ mod tests {
             |stmt, file_context| visit(stmt, file_context),
         )
         .catalog
+    }
+
+    /// A walk resumed from a checkpoint with all statements visits those from the checkpoint on
+    /// like a walk from the start: with the same catalog and session, and the statements before
+    /// the checkpoint before them. What looks at the statements after the current one records
+    /// it.
+    #[test]
+    fn a_resumed_walk_sees_the_statements_before_it() {
+        let sql = "create table t (a int);\nbegin;\nselec 1;\nalter table t add column b int;\nselect b from t;\ncommit;\nselect a from t;";
+        let statement_ranges = pgls_statement_splitter::split(sql).ranges;
+        let mut stmts = Vec::new();
+        let mut unparsable = Vec::new();
+        for &range in &statement_ranges {
+            let text = &sql[range];
+            match pgls_query::parse(text)
+                .ok()
+                .and_then(|parsed| parsed.into_root())
+            {
+                Some(root) => stmts.push(AnalysableStatement::new(root, range).with_sql(text)),
+                None => unparsable.push(UnparsableStatement {
+                    range,
+                    sql: text.to_string(),
+                }),
+            }
+        }
+        let at = TextSize::try_from(sql.find("alter table").unwrap()).unwrap();
+        type Seen = (String, usize, bool, Option<bool>, bool);
+        let walk = |from: Option<super::WalkState>, seen: &mut Vec<Seen>| {
+            walk_statements(
+                WalkParams {
+                    stmts: &stmts,
+                    unparsable: &unparsable,
+                    statement_ranges: &statement_ranges,
+                    catalog_base: None,
+                    search_path: &["public".into()],
+                    sections: &[],
+                    end: TextSize::of(sql),
+                    best_effort: false,
+                    from,
+                    checkpoints: &[at],
+                    resolve: Default::default(),
+                    should_stop: &|| false,
+                },
+                |stmt, file_context| {
+                    let looked_ahead = stmt
+                        .sql
+                        .as_deref()
+                        .is_some_and(|sql| sql.contains("b from"))
+                        && !file_context.later_stmts().is_empty();
+                    seen.push((
+                        stmt.sql.clone().unwrap_or_default(),
+                        file_context.previous_stmts().len(),
+                        file_context.catalog().is_tainted(),
+                        file_context.session().in_transaction(),
+                        looked_ahead && file_context.take_lookahead().later_statements,
+                    ));
+                },
+            )
+        };
+        let mut full = Vec::new();
+        let checkpoint = walk(None, &mut full).checkpoints.pop().unwrap();
+        assert_eq!(checkpoint.at(), at);
+        let mut resumed = Vec::new();
+        walk(Some(checkpoint), &mut resumed);
+        assert_eq!(resumed.as_slice(), &full[2..]);
+        assert_eq!(
+            resumed
+                .first()
+                .map(|(sql, previous, tainted, transaction, _)| (
+                    sql.as_str(),
+                    *previous,
+                    *tainted,
+                    *transaction
+                )),
+            Some(("alter table t add column b int;", 2, true, Some(true)))
+        );
+        assert!(resumed.iter().any(|(.., looked_ahead)| *looked_ahead));
     }
 
     #[test]

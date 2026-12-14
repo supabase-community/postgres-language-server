@@ -1,0 +1,352 @@
+//! The analysis after an edit resumes where the edit is and keeps the diagnostics of the
+//! statements before it. Random editing sessions check that the diagnostics after each edit are
+//! those of a document opened on the same text: statements that change the catalog and the
+//! session, statements whose rules look at the statements after them (triggers, transactions,
+//! functions called before they are created), statements that don't parse, placeholder names and
+//! migration sections, typed and deleted character by character or statement by statement.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
+)]
+
+use std::path::Path;
+
+use pgls_analyse::RuleCategories;
+use pgls_configuration::{
+    PartialConfiguration, database::PartialDatabaseConfiguration,
+    migrations::PartialMigrationsConfiguration,
+};
+use pgls_fs::PgLSPath;
+use pgls_migrations::MigrationTool;
+use pgls_workspace::{
+    Workspace,
+    features::diagnostics::PullFileDiagnosticsParams,
+    workspace::{
+        ChangeFileParams, CloseFileParams, OpenFileParams, ProjectKey, RegisterProjectFolderParams,
+        UpdateSettingsParams, server::WorkspaceServer,
+    },
+};
+use proptest::{prelude::*, test_runner::TestRunner};
+use sqlx::{Executor, PgPool};
+
+/// The number of sessions, without `PROPTEST_CASES`.
+const SESSIONS_DEFAULT: u32 = 48;
+
+/// The statements a session puts together. They create, change and drop the same few objects,
+/// so that an edit of one changes what the later ones see.
+const STATEMENTS: &[&str] = &[
+    "create table a (id int primary key, name text);",
+    "create table b (id int, a_id int references a (id));",
+    "create table c (id int);",
+    "alter table a add column note text;",
+    "alter table a drop column name;",
+    "alter table a alter column id type bigint;",
+    "alter table a rename to a2;",
+    "drop table a;",
+    "drop table b;",
+    "create view v as select id, name from a;",
+    "select name, note from a;",
+    "select nope from a;",
+    "select * from v;",
+    "select * from items where id = 1;",
+    "insert into a (id, name) values (1, 'x');",
+    "update b set a_id = 2 where id = 1;",
+    "delete from items;",
+    "create index concurrently a_name_idx on a (name);",
+    "create index a_id_idx on a (id);",
+    "begin;",
+    "commit;",
+    "rollback;",
+    "savepoint s;",
+    "create function f(x int) returns int language sql as $$ select x + 1 $$;",
+    "select f(1), f('a');",
+    "alter function f(int) rename to f2;",
+    "select f2(1);",
+    "create function g() returns int language plpgsql as $$\ndeclare r int;\nbegin\n  select count(*) into r from c;\n  return r;\nend $$;",
+    "create function h() returns void language plpgsql as $$\nbegin\n  create table e (id int);\n  insert into e values (1);\nend $$;",
+    "select g(), h();",
+    "create function trg() returns trigger language plpgsql as $$\nbegin\n  new.name := upper(new.nope);\n  return new;\nend $$;",
+    "create trigger a_trg before insert on a for each row execute function trg();",
+    "create trigger b_trg before insert on b for each row execute function trg();",
+    "drop trigger a_trg on a;",
+    "do $$ begin create table d (id int); end $$;",
+    "do $$ begin perform 1; end $$;",
+    "select * from d;",
+    "alter table :tbl add column x int;",
+    "select * from a where id = :id;",
+    "selec 1;",
+    "create table (;",
+    "create type mood as enum ('happy');",
+    "alter type mood add value 'sad';",
+    "select 'happy'::mood, 'angry'::mood;",
+    "create schema other;",
+    "set search_path to other, public;",
+    "create table other.a (id int, other_name text);",
+    "drop schema other cascade;",
+    "vacuum a;",
+    "lock table a;",
+    "truncate a;",
+    "-- a comment",
+    "-- pgls-ignore banDropTable",
+    "-- migrate:up",
+    "-- migrate:down",
+];
+
+/// Characters that typing inserts: they start and end statements, strings and dollar quotes.
+const TYPED: &[char] = &[' ', ';', 'a', '(', ')', '\'', '$', '\n', ':', '-', 'x'];
+
+#[derive(Debug, Clone)]
+enum Edit {
+    /// Inserts the statement of [`STATEMENTS`] before the statement at the index, modulo the
+    /// number of statements plus one.
+    InsertStatement(usize, usize),
+    /// Removes the line at the index, modulo the number of lines.
+    RemoveLine(usize),
+    /// Replaces the line at the index with a statement of [`STATEMENTS`].
+    ReplaceLine(usize, usize),
+    /// Types a character of [`TYPED`] at the offset, modulo the length of the text plus one.
+    Type(usize, usize),
+    /// Deletes up to the number of characters at the offset.
+    Delete(usize, usize),
+}
+
+fn edit() -> impl Strategy<Value = Edit> {
+    let statement = 0..STATEMENTS.len();
+    prop_oneof![
+        (any::<usize>(), statement.clone()).prop_map(|(at, s)| Edit::InsertStatement(at, s)),
+        any::<usize>().prop_map(Edit::RemoveLine),
+        (any::<usize>(), statement).prop_map(|(at, s)| Edit::ReplaceLine(at, s)),
+        (any::<usize>(), 0..TYPED.len()).prop_map(|(at, c)| Edit::Type(at, c)),
+        (any::<usize>(), 1..12usize).prop_map(|(at, n)| Edit::Delete(at, n)),
+    ]
+}
+
+impl Edit {
+    /// The text after the edit. The statements are ASCII, so every offset is a char boundary.
+    fn apply(&self, text: &str) -> String {
+        let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
+        match *self {
+            Edit::InsertStatement(at, statement) => {
+                let at = at % (lines.len() + 1);
+                let line = format!("{}\n", STATEMENTS[statement]);
+                lines.insert(at, &line);
+                lines.concat()
+            }
+            Edit::RemoveLine(at) if !lines.is_empty() => {
+                lines.remove(at % lines.len());
+                lines.concat()
+            }
+            Edit::ReplaceLine(at, statement) if !lines.is_empty() => {
+                let line = format!("{}\n", STATEMENTS[statement]);
+                let at = at % lines.len();
+                lines[at] = &line;
+                lines.concat()
+            }
+            Edit::Type(at, c) => {
+                let mut text = text.to_string();
+                text.insert(at % (text.len() + 1), TYPED[c]);
+                text
+            }
+            Edit::Delete(at, n) if !text.is_empty() => {
+                let at = at % text.len();
+                let end = (at + n).min(text.len());
+                format!("{}{}", &text[..at], &text[end..])
+            }
+            Edit::RemoveLine(_) | Edit::ReplaceLine(..) | Edit::Delete(..) => text.to_string(),
+        }
+    }
+}
+
+/// A workspace whose catalog is that of the test database, from a schema file, so that the
+/// typecheck rules run without database calls.
+struct Session {
+    workspace: WorkspaceServer,
+    project_key: ProjectKey,
+    edited: PgLSPath,
+    fresh: PgLSPath,
+}
+
+impl Session {
+    fn new(folder: &Path, tool: Option<MigrationTool>) -> Self {
+        let workspace = WorkspaceServer::new();
+        let project_key = workspace
+            .register_project_folder(RegisterProjectFolderParams {
+                path: Some(folder.to_path_buf()),
+                real_path: None,
+            })
+            .unwrap();
+        workspace
+            .update_settings(UpdateSettingsParams {
+                project_key,
+                configuration: PartialConfiguration {
+                    db: Some(PartialDatabaseConfiguration {
+                        disable_connection: Some(true),
+                        schema_file: Some("schema.json".into()),
+                        ..Default::default()
+                    }),
+                    migrations: tool.map(|tool| PartialMigrationsConfiguration {
+                        tool: Some(tool),
+                        // The down sections aren't analysed.
+                        lint_down: Some(false),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                gitignore_matches: vec![],
+                vcs_base_path: None,
+                workspace_directory: Some(folder.to_path_buf()),
+                replace: true,
+            })
+            .unwrap();
+        let path = |name: &str| PgLSPath::new(folder.join(name));
+        Self {
+            workspace,
+            project_key,
+            edited: path("20250301120000_edited.sql"),
+            fresh: path("20250301120000_fresh.sql"),
+        }
+    }
+
+    fn pull(&self, path: &PgLSPath) -> Vec<String> {
+        let result = self
+            .workspace
+            .pull_file_diagnostics(PullFileDiagnosticsParams {
+                project_key: self.project_key,
+                path: path.clone(),
+                categories: RuleCategories::all(),
+                max_diagnostics: u32::MAX,
+                only: vec![],
+                skip: vec![],
+            })
+            .unwrap();
+        assert!(!result.stopped);
+        // The same for both documents, whose paths differ.
+        result
+            .diagnostics
+            .iter()
+            .map(|diagnostic| format!("{diagnostic:?}").replace("_fresh.sql", "_edited.sql"))
+            .collect()
+    }
+
+    /// The diagnostics of a document opened on `text`.
+    fn fresh(&self, text: &str) -> Vec<String> {
+        self.workspace
+            .open_file(OpenFileParams {
+                project_key: self.project_key,
+                path: self.fresh.clone(),
+                content: text.to_string(),
+                version: 1,
+            })
+            .unwrap();
+        let diagnostics = self.pull(&self.fresh);
+        self.workspace
+            .close_file(CloseFileParams {
+                project_key: self.project_key,
+                path: self.fresh.clone(),
+            })
+            .unwrap();
+        diagnostics
+    }
+
+    /// Opens `text`, applies `edits` one by one and checks the diagnostics after each.
+    fn run(&self, text: String, edits: &[Edit]) -> Result<(), TestCaseError> {
+        self.workspace
+            .open_file(OpenFileParams {
+                project_key: self.project_key,
+                path: self.edited.clone(),
+                content: text.clone(),
+                version: 1,
+            })
+            .unwrap();
+        let mut text = text;
+        let mut result = Ok(());
+        prop_assert_eq!(self.pull(&self.edited), self.fresh(&text));
+        for (version, edit) in (2..).zip(edits) {
+            text = edit.apply(&text);
+            self.workspace
+                .change_file(ChangeFileParams {
+                    project_key: self.project_key,
+                    path: self.edited.clone(),
+                    version,
+                    content: text.clone(),
+                })
+                .unwrap();
+            let edited = self.pull(&self.edited);
+            let fresh = self.fresh(&text);
+            if edited != fresh {
+                result = Err(TestCaseError::fail(format!(
+                    "after {edit:?} the diagnostics of\n{text}\ndiffer from a fresh document's:\nedited: {edited:#?}\nfresh: {fresh:#?}"
+                )));
+                break;
+            }
+        }
+        self.workspace
+            .close_file(CloseFileParams {
+                project_key: self.project_key,
+                path: self.edited.clone(),
+            })
+            .unwrap();
+        result
+    }
+}
+
+fn sessions(folder: &Path, tool: Option<MigrationTool>) {
+    let session = Session::new(folder, tool);
+    let cases = std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|cases| cases.parse().ok())
+        .unwrap_or(SESSIONS_DEFAULT);
+    let mut runner = TestRunner::new(ProptestConfig {
+        cases,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    });
+    let strategy = (
+        prop::collection::vec(0..STATEMENTS.len(), 1..24),
+        prop::collection::vec(edit(), 1..12),
+    );
+    runner
+        .run(&strategy, |(statements, edits)| {
+            let text: String = statements
+                .iter()
+                .map(|statement| format!("{}\n", STATEMENTS[*statement]))
+                .collect();
+            session.run(text, &edits)
+        })
+        .unwrap();
+}
+
+/// A folder with `schema.json`, the snapshot of the test database with a table `items`.
+async fn schema_folder(test_db: &PgPool) -> tempfile::TempDir {
+    test_db
+        .execute("create table items (id int, name text);")
+        .await
+        .unwrap();
+    let snapshot = pgls_catalog::Snapshot::load(test_db).await.unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(
+        folder.path().join("schema.json"),
+        serde_json::to_string(&snapshot).unwrap(),
+    )
+    .unwrap();
+    folder
+}
+
+#[pgls_test_utils::db_test]
+async fn diagnostics_after_edits_are_those_of_a_fresh_document(test_db: PgPool) {
+    let folder = schema_folder(&test_db).await;
+    tokio::task::spawn_blocking(move || sessions(folder.path(), None))
+        .await
+        .unwrap();
+}
+
+#[pgls_test_utils::db_test]
+async fn diagnostics_after_edits_of_a_migration_are_those_of_a_fresh_document(test_db: PgPool) {
+    let folder = schema_folder(&test_db).await;
+    tokio::task::spawn_blocking(move || sessions(folder.path(), Some(MigrationTool::Dbmate)))
+        .await
+        .unwrap();
+}
