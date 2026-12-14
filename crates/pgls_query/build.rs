@@ -307,8 +307,10 @@ const PL_SCANNER_PATCHES: &[(&str, &str)] = &[
 /// an upgrade of libpg_query changed it, so that the patch can't get lost silently: then port
 /// it to the new text, or drop it if Postgres fixed the function.
 fn patch_pl_scanner(original: &Path, out_dir: &Path) -> Result<PathBuf, String> {
+    // A checkout on Windows may have CRLF line endings, which the patches don't.
     let mut text = std::fs::read_to_string(original)
-        .map_err(|error| format!("reading {}: {error}", original.display()))?;
+        .map_err(|error| format!("reading {}: {error}", original.display()))?
+        .replace("\r\n", "\n");
     for (find, replace) in PL_SCANNER_PATCHES {
         if text.matches(find).count() != 1 {
             return Err(format!(
