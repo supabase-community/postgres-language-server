@@ -144,6 +144,15 @@ impl LanguageServer for LSPServer {
         info!("Starting Language Server...");
         self.is_initialized.store(true, Ordering::Relaxed);
 
+        // The tree-sitter queries of completions compile on their first use, which made the
+        // first completion take about 170 ms longer. Compile them on a blocking thread instead,
+        // without waiting for it: a completion before they're done waits for them as before.
+        tokio::task::spawn_blocking(|| {
+            if !pgls_treesitter::compile_queries() {
+                error!("a tree-sitter query of completions doesn't compile");
+            }
+        });
+
         let server_capabilities = server_capabilities(&params.capabilities);
 
         self.session.initialize(
