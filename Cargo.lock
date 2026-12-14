@@ -1997,6 +1997,7 @@ version = "0.0.0"
 dependencies = [
  "futures-util",
  "globset",
+ "indexmap 2.13.0",
  "insta",
  "pgls_query",
  "pgls_test_utils",
