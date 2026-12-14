@@ -917,6 +917,58 @@ create function g() returns void language plpgsql as 'begin perform ''x'' || mis
         .assert();
     }
 
+    /// `noUnassignedRecord` follows each read of a field of a record that a statement assigns
+    /// back to the last assignment, in O(depth of the statement × log of the assignments), and
+    /// resolves the expressions of a statement only where it reports one.
+    #[test]
+    fn field_reads_before_an_assignment_are_checked_in_linear_time() {
+        use pgls_text_size::TextSize;
+
+        LinearTime::new(
+            "following the reads of a record",
+            |reads| {
+                let sql = format!(
+                    "create function f() returns int language plpgsql as $$
+declare
+  r record;
+begin
+{}  select 1 as id into r;
+  return r.id;
+end $$",
+                    "  raise notice '%', r.id;\n".repeat(reads)
+                );
+                (reads, sql)
+            },
+            |(reads, sql)| {
+                // The analyser takes the statements, so each run parses them again.
+                let range = TextRange::at(TextSize::from(0), TextSize::of(sql.as_str()));
+                let root = pgls_query::parse(sql).unwrap().into_root().unwrap();
+                let body = AnalysableStatement::function_body(&root, sql, range);
+                let mut stmts = vec![AnalysableStatement::new(root, range).with_sql(sql)];
+                stmts.extend(body);
+                let rule_filter = RuleFilter::Rule("correctness", "noUnassignedRecord");
+                let options = LinterOptions::default();
+                let analyser = Analyser::new(crate::AnalyserConfig {
+                    options: &options,
+                    filter: AnalysisFilter {
+                        enabled_rules: Some(slice::from_ref(&rule_filter)),
+                        ..Default::default()
+                    },
+                });
+                let started = CpuTime::now();
+                let result = analyser.analyse(crate::AnalyserParams {
+                    stmts,
+                    search_path: vec!["public".into()],
+                    ..Default::default()
+                });
+                let elapsed = started.elapsed();
+                assert_eq!(result.diagnostics.len(), *reads);
+                elapsed
+            },
+        )
+        .assert();
+    }
+
     /// Lints `functions` PL/pgSQL functions, checks what is reported and returns how long the
     /// analyser took by [`CpuTime`], without parsing them.
     fn lint_plpgsql_functions(

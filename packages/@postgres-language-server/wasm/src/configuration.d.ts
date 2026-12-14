@@ -797,7 +797,7 @@ export interface LinterRules {
    */
   noUnassignedOutParameters?: RuleConfiguration_for_Null;
   /**
-   * A record variable of a PL/pgSQL function or DO block whose fields are used, but that is never assigned.
+   * A record variable of a PL/pgSQL function or DO block whose fields are used before it is assigned.
    */
   noUnassignedRecord?: RuleConfiguration_for_Null;
   /**
