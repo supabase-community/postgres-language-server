@@ -580,6 +580,23 @@ fn types_of_renamed_schemas_are_seen_in_their_new_schema() {
 }
 
 #[test]
+fn function_lookups_share_the_records_of_the_database() {
+    let search_path = path(&["public"]);
+    let catalog = Catalog::from_base(base());
+    let lookup = || catalog.functions(None, "greet", &search_path).found();
+    let (Some(first), Some(second)) = (lookup(), lookup()) else {
+        panic!("greet is in the database");
+    };
+    assert_eq!(first.len(), second.len());
+    assert!(
+        first
+            .iter()
+            .zip(&second)
+            .all(|(first, second)| Arc::ptr_eq(first, second))
+    );
+}
+
+#[test]
 fn schema_renames_move_their_objects() {
     let search_path = path(&["public"]);
     let catalog = catalog_after(

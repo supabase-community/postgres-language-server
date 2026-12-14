@@ -82,7 +82,7 @@ pub struct Catalog {
     relations: JournaledMap<Key, Entry<RelationInfo>>,
     types: JournaledMap<Key, Entry<TypeInfo>>,
     /// All overloads with a given name.
-    functions: JournaledMap<Key, Entry<Vec<FunctionInfo>>>,
+    functions: JournaledMap<Key, Entry<Vec<Arc<FunctionInfo>>>>,
     /// The operators created by the file, by schema and name. Those of the database stay in the
     /// snapshot.
     operators: JournaledMap<Key, Entry<Vec<OperatorInfo>>>,
@@ -411,7 +411,10 @@ impl Catalog {
         }
     }
 
-    fn functions_in(&self, schema: &str, name: &str) -> Lookup<Vec<FunctionInfo>> {
+    /// The overloads with this name in a schema. They are shared with the catalog; a database
+    /// function is copied only when the file renamed its schema, so that `schema` is the new
+    /// name.
+    fn functions_in(&self, schema: &str, name: &str) -> Lookup<Vec<Arc<FunctionInfo>>> {
         if let Some(entry) = self.functions.get(&(schema, name) as &dyn KeyRef) {
             return match self.entry_lookup(entry) {
                 Lookup::Found(overloads) if overloads.is_empty() => self.not_found(),
@@ -422,13 +425,20 @@ impl Catalog {
             .base_for(schema)
             .and_then(|(base, database_schema)| base.functions(database_schema, name))
         {
-            Some(overloads) => {
-                let mut overloads = overloads.to_vec();
-                for overload in &mut overloads {
-                    schema.clone_into(&mut overload.schema);
-                }
-                Lookup::Found(overloads)
-            }
+            Some(overloads) => Lookup::Found(
+                overloads
+                    .iter()
+                    .map(|overload| {
+                        if overload.schema == schema {
+                            Arc::clone(overload)
+                        } else {
+                            let mut overload = FunctionInfo::clone(overload);
+                            schema.clone_into(&mut overload.schema);
+                            Arc::new(overload)
+                        }
+                    })
+                    .collect(),
+            ),
             None => self.not_found(),
         }
     }
@@ -811,7 +821,7 @@ impl Catalog {
         schema: Option<&str>,
         name: &str,
         search_path: &[String],
-    ) -> Lookup<Vec<FunctionInfo>> {
+    ) -> Lookup<Vec<Arc<FunctionInfo>>> {
         if let Some(schema) = schema {
             return self.functions_in(schema, name);
         }
@@ -931,7 +941,7 @@ impl Catalog {
         schema: Option<&str>,
         name: &str,
         search_path: &[String],
-    ) -> Candidates<FunctionInfo> {
+    ) -> Candidates<Arc<FunctionInfo>> {
         let schemas: Vec<String> = match schema {
             Some(schema) => vec![schema.to_owned()],
             None => function_search_path(search_path).collect(),
