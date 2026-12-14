@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 /// `StatementId` can represent IDs for nested statements.
 ///
@@ -25,6 +25,32 @@ pub enum StatementId {
         content: Arc<str>,        // child's actual content
         parent_content: Arc<str>, // parent's content for lookups
     },
+}
+
+/// Hashes the content of the statement, and of a child only the length of its parent.
+///
+/// The caches key every statement of a function body by its id, so hashing the parent's
+/// content would hash the whole function once per statement in its body: a body of n
+/// statements cost O(n × body) per lookup pass. Equality still compares the parent, so ids
+/// of the same child in different parents stay apart; they only share a hash when the
+/// parents have the same length.
+impl std::hash::Hash for StatementId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            StatementId::Root { content } => {
+                0u8.hash(state);
+                content.hash(state);
+            }
+            StatementId::Child {
+                content,
+                parent_content,
+            } => {
+                1u8.hash(state);
+                content.hash(state);
+                parent_content.len().hash(state);
+            }
+        }
+    }
 }
 
 // this is only here for strum to work on the code actions enum
@@ -94,5 +120,38 @@ impl StatementId {
                 content: parent_content.clone(),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::hash::BuildHasher;
+
+    use rustc_hash::{FxBuildHasher, FxHashMap};
+
+    use super::StatementId;
+
+    #[test]
+    fn children_of_different_parents_are_different_keys() {
+        // Same child, parents of the same length: the hashes collide, equality tells them apart.
+        let a = StatementId::new("create function a() as $$ select 1 $$");
+        let b = StatementId::new("create function b() as $$ select 1 $$");
+        let child_a = a.create_child("select 1");
+        let child_b = b.create_child("select 1");
+        assert_eq!(
+            FxBuildHasher.hash_one(&child_a),
+            FxBuildHasher.hash_one(&child_b)
+        );
+        assert_ne!(child_a, child_b);
+
+        let mut map = FxHashMap::default();
+        map.insert(child_a.clone(), 1);
+        map.insert(child_b.clone(), 2);
+        map.insert(a.clone(), 3);
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.get(&child_a), Some(&1));
+        assert_eq!(map.get(&child_b), Some(&2));
+        assert_eq!(map.get(&a.create_child("select 1")), Some(&1));
+        assert_eq!(map.get(&StatementId::new("select 1")), None);
     }
 }

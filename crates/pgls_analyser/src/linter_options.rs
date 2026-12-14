@@ -7,11 +7,11 @@ use crate::linter_rule::LinterRule;
 
 /// A convenient new type data structure to store the options that belong to a rule
 #[derive(Debug)]
-pub struct RuleOptions(TypeId, Box<dyn Any>);
+pub struct RuleOptions(TypeId, Box<dyn Any + Send + Sync>);
 
 impl RuleOptions {
     /// Creates a new [RuleOptions]
-    pub fn new<O: 'static>(options: O) -> Self {
+    pub fn new<O: Send + Sync + 'static>(options: O) -> Self {
         Self(TypeId::of::<O>(), Box::new(options))
     }
 

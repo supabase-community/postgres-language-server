@@ -5,7 +5,7 @@ use std::{borrow::Cow, path::Path, sync::Arc, time::Duration};
 use pgls_analyse::{AnalysisFilter, RuleCategories, RuleCategoriesBuilder, RuleFilter};
 use pgls_analyser::{
     Analyser, AnalyserConfig, AnalyserParams, AnalysisResult, Direction, FileKind,
-    LinterDiagnostic, LinterOptions, STOP_CHECK_INTERVAL,
+    LinterDiagnostic, STOP_CHECK_INTERVAL,
 };
 use pgls_configuration::RuleSelector;
 use pgls_fs::PgLSPath;
@@ -16,11 +16,9 @@ use pgls_text_size::{TextRange, TextSize};
 
 use super::{
     WorkspaceServer,
-    analyser::AnalyserVisitorBuilder,
     document::{Document, StatementWalkInput},
 };
 use crate::{
-    configuration::to_analyser_rules,
     settings::{PathSettings, Settings},
     workspace::ProjectKey,
 };
@@ -191,13 +189,9 @@ impl WorkspaceServer {
             .as_ref()
             .map(|snapshot| self.catalog_base(snapshot));
 
-        let (enabled_rules, disabled_rules) = AnalyserVisitorBuilder::new(settings)
-            .with_linter_rules(settings.path(), only, skip)
-            .finish();
-
-        let options = LinterOptions {
-            rules: to_analyser_rules(settings),
-        };
+        let rule_set = settings.linter_rule_set(only, skip);
+        let enabled_rules = rule_set.enabled_rules(settings, settings.path());
+        let disabled_rules = rule_set.disabled_rules.clone();
 
         let filter = AnalysisFilter {
             categories,
@@ -206,7 +200,7 @@ impl WorkspaceServer {
         };
 
         let analyser = Analyser::new(AnalyserConfig {
-            options: &options,
+            options: &rule_set.options,
             filter,
         });
         // Which rules a lint run spends its time in, with `--log-level=debug`. The clock isn't

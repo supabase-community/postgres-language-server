@@ -21,27 +21,45 @@ pub(crate) struct PossibleCompletionItem<'a> {
 }
 
 pub(crate) struct CompletionBuilder<'a> {
+    /// The items that passed their filter.
     items: Vec<PossibleCompletionItem<'a>>,
     ctx: &'a TreesitterContext<'a>,
+    /// The tree the filters of keywords parse with, see [`CompletionFilter::is_relevant`].
+    shared_tree: tree_sitter::Tree,
 }
 
 impl<'a> CompletionBuilder<'a> {
     pub(crate) fn new(ctx: &'a TreesitterContext) -> Self {
-        CompletionBuilder { items: vec![], ctx }
+        CompletionBuilder {
+            items: vec![],
+            ctx,
+            shared_tree: ctx.tree.clone(),
+        }
     }
 
+    /// Adds `item` if its filter lets it through.
     pub(crate) fn add_item(&mut self, item: PossibleCompletionItem<'a>) {
+        if self.is_relevant(&item.filter) {
+            self.items.push(item);
+        }
+    }
+
+    /// Whether an item with `filter` is relevant at the cursor. A provider asks before it builds
+    /// an item whose text is costly, of which most are filtered out, e.g. the thousands of
+    /// functions and columns of a catalog, and then adds it with [`Self::add_relevant_item`].
+    pub(crate) fn is_relevant(&mut self, filter: &CompletionFilter<'a>) -> bool {
+        filter
+            .is_relevant(self.ctx, &mut self.shared_tree)
+            .is_some()
+    }
+
+    /// Adds `item`, whose filter [`Self::is_relevant`] let through.
+    pub(crate) fn add_relevant_item(&mut self, item: PossibleCompletionItem<'a>) {
         self.items.push(item);
     }
 
     pub(crate) fn finish(self) -> Vec<CompletionItem> {
-        let mut shared_tree = self.ctx.tree.clone();
-
-        let mut items: Vec<PossibleCompletionItem> = self
-            .items
-            .into_iter()
-            .filter(|i| i.filter.is_relevant(self.ctx, &mut shared_tree).is_some())
-            .collect();
+        let mut items = self.items;
 
         let input = TypedInput::new(self.ctx);
         for item in items.iter_mut() {

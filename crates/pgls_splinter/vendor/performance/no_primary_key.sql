@@ -37,6 +37,7 @@ from
         on pgi.indrelid = pgc.oid
     left join pg_catalog.pg_depend dep
         on pgc.oid = dep.objid
+        and dep.classid = 'pg_catalog.pg_class'::regclass
         and dep.deptype = 'e'
 where
     pgc.relkind = 'r' -- regular tables

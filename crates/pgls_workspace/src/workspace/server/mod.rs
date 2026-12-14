@@ -70,7 +70,7 @@ use super::{
 
 pub use statement_identifier::StatementId;
 
-mod analyser;
+pub(crate) mod analyser;
 mod analysis;
 #[cfg(feature = "db")]
 mod backoff;
@@ -880,12 +880,18 @@ impl Workspace for WorkspaceServer {
     #[ignored_path(project=params.project_key, path=&params.path)]
     #[tracing::instrument(level = "info", skip_all, fields(path = params.path.as_path().as_os_str().to_str()), err)]
     fn open_file(&self, params: OpenFileParams) -> Result<OpenFileResult, WorkspaceError> {
-        let (generation, replaced) = self.state.lock().open(
-            params.project_key,
-            params.path.clone(),
-            params.content,
-            params.version,
-        );
+        // The content is split without the lock, which every request waits for: O(content), as
+        // long as the splitter takes on the file. A change of the settings in between makes
+        // `open_read` read it again under the lock.
+        let settings = self
+            .state
+            .lock()
+            .document_settings(params.project_key, &params.path);
+        let document = Document::read_content(settings, params.content, params.version);
+        let (generation, replaced) =
+            self.state
+                .lock()
+                .open_read(params.project_key, params.path.clone(), document);
         self.document_caches.remove(&params.path);
         drop(replaced);
 
