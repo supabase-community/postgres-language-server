@@ -28,12 +28,13 @@ mod markers;
 mod psql;
 mod supabase;
 
-use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 
 use pgls_fs::FileSystem;
 use pgls_text_size::TextRange;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 pub use detect::{Detected, LocalDatabase, Root};
@@ -274,29 +275,91 @@ impl Script {
 /// The migrations folder of a project, `migrations.migrationsDir`, with its symlinks resolved
 /// once. [`MigrationTool::file`] is asked about every file several times per run, and resolving
 /// both paths each time took about a tenth of `check` on 20,000 files.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// A file that is neither below the folder as written nor relative to the working directory
+/// below it is resolved once too: whether it is in the folder is kept per path, for as long as
+/// these settings apply. Clones share what is kept.
+#[derive(Debug, Clone)]
 pub struct MigrationsDir {
     path: PathBuf,
     /// The real path of the folder, `None` if it didn't exist when the settings were read: it is
     /// then resolved on each use, so that a folder created later is found.
     canonical: Option<PathBuf>,
+    /// Whether the real path of a file, by the path it was asked about, is in the folder. Only
+    /// kept while `canonical` is known, and only for files that exist.
+    resolved: Arc<Mutex<FxHashMap<PathBuf, bool>>>,
 }
+
+/// The most files whose resolution [`MigrationsDir`] keeps. Past it, it forgets them all and
+/// starts over: a project rarely has this many SQL files, and each entry is a path.
+const RESOLVED_FILES_MAX: usize = 100_000;
+
+impl PartialEq for MigrationsDir {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && self.canonical == other.canonical
+    }
+}
+
+impl Eq for MigrationsDir {}
 
 impl MigrationsDir {
     pub fn new(path: PathBuf) -> Self {
         let canonical = path.canonicalize().ok();
-        Self { path, canonical }
+        Self {
+            path,
+            canonical,
+            resolved: Arc::default(),
+        }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    fn canonical(&self) -> Option<Cow<'_, Path>> {
-        match &self.canonical {
-            Some(canonical) => Some(Cow::Borrowed(canonical)),
-            None => self.path.canonicalize().ok().map(Cow::Owned),
+    /// Whether the real path of `path` is below the real path of the folder. Resolves `path` at
+    /// most once while the folder's real path is known.
+    fn contains_resolved(&self, path: &Path) -> bool {
+        let Some(canonical_dir) = &self.canonical else {
+            // The folder didn't exist when the settings were read; it may exist now.
+            let Ok(canonical_dir) = self.path.canonicalize() else {
+                return false;
+            };
+            return path
+                .canonicalize()
+                .is_ok_and(|canonical_child| canonical_child.starts_with(&canonical_dir));
+        };
+        // A poisoned lock only means another thread panicked while it held it; the map is
+        // still a map of paths to answers.
+        let lock = || {
+            self.resolved
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+        };
+        if let Some(&inside) = lock().get(path) {
+            return inside;
         }
+        // Resolve without holding the lock, so that other files are resolved meanwhile. A file
+        // that doesn't exist yet, like a new one of the editor, is resolved again next time.
+        let Ok(canonical_child) = path.canonicalize() else {
+            return false;
+        };
+        let inside = canonical_child.starts_with(canonical_dir);
+        let mut resolved = lock();
+        if resolved.len() >= RESOLVED_FILES_MAX {
+            tracing::warn!(
+                "More than {RESOLVED_FILES_MAX} files resolved against the migrations folder {}, forgetting them",
+                self.path.display()
+            );
+            resolved.clear();
+        }
+        resolved.insert(path.to_path_buf(), inside);
+        inside
+    }
+
+    /// How many files' resolutions are kept. Only the unix test, which needs symlinks, reads it.
+    #[cfg(all(test, unix))]
+    fn resolved_len(&self) -> usize {
+        self.resolved.lock().map_or(0, |resolved| resolved.len())
     }
 }
 
@@ -352,11 +415,7 @@ fn is_in_migrations_dir(path: &Path, migrations_dir: &MigrationsDir) -> bool {
     {
         return true;
     }
-    let Some(canonical_dir) = migrations_dir.canonical() else {
-        return false;
-    };
-    path.canonicalize()
-        .is_ok_and(|canonical_child| canonical_child.starts_with(&canonical_dir))
+    migrations_dir.contains_resolved(path)
 }
 
 #[cfg(test)]
@@ -538,5 +597,50 @@ mod tests {
             .unwrap();
         let file = numbered(&temp_dir.path().join("link2/0002_b.sql"), &later, number);
         assert_eq!(file.role, Role::Migration);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_outside_the_folder_is_resolved_once() {
+        let temp_dir = setup();
+        let migrations_dir = temp_dir.path().join("migrations");
+        fs::create_dir(&migrations_dir).unwrap();
+        fs::write(migrations_dir.join("0001_init.sql"), "").unwrap();
+        fs::create_dir(temp_dir.path().join("other")).unwrap();
+        let other = temp_dir.path().join("other/0002_b.sql");
+        fs::write(&other, "").unwrap();
+        let link = temp_dir.path().join("link");
+        std::os::unix::fs::symlink(&migrations_dir, &link).unwrap();
+        let through_link = link.join("0001_init.sql");
+        let migrations_dir = MigrationsDir::new(migrations_dir.clone());
+
+        for _ in 0..3 {
+            let file = numbered(&other, &migrations_dir, number);
+            assert_eq!(file.role, Role::Other);
+            let file = numbered(&through_link, &migrations_dir, number);
+            assert_eq!(file.role, Role::Migration);
+            assert_eq!(file.version, Some(Version::Number(1)));
+            // Below the folder as written, nothing is resolved.
+            let file = numbered(
+                &temp_dir.path().join("migrations/0001_init.sql"),
+                &migrations_dir,
+                number,
+            );
+            assert_eq!(file.role, Role::Migration);
+        }
+        assert_eq!(migrations_dir.resolved_len(), 2);
+        // Clones are of the same settings and share what is kept.
+        assert_eq!(migrations_dir.clone().resolved_len(), 2);
+
+        // A file that doesn't exist yet is resolved again once it does.
+        let later = link.join("0003_c.sql");
+        assert_eq!(numbered(&later, &migrations_dir, number).role, Role::Other);
+        assert_eq!(migrations_dir.resolved_len(), 2);
+        fs::write(temp_dir.path().join("migrations/0003_c.sql"), "").unwrap();
+        assert_eq!(
+            numbered(&later, &migrations_dir, number).role,
+            Role::Migration
+        );
+        assert_eq!(migrations_dir.resolved_len(), 3);
     }
 }
