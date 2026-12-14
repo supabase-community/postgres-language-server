@@ -210,8 +210,8 @@ impl CompletionFilter<'_> {
         }
 
         // No autocompletions if there are two identifiers without a separator.
-        if ctx.node_under_cursor.prev_sibling().is_some_and(|p| {
-            (p.kind() == "any_identifier" || p.kind() == "object_reference")
+        if ctx.node_under_cursor_prev_sibling_kind().is_some_and(|p| {
+            (p == "any_identifier" || p == "object_reference")
                 && ctx.node_under_cursor.kind() == "any_identifier"
         }) {
             return None;
@@ -219,9 +219,10 @@ impl CompletionFilter<'_> {
 
         // no completions if we're right after an asterisk:
         // `select * {}`
-        if ctx.node_under_cursor.prev_sibling().is_some_and(|p| {
-            (p.kind() == "all_fields") && ctx.node_under_cursor.kind() == "any_identifier"
-        }) {
+        if ctx
+            .node_under_cursor_prev_sibling_kind()
+            .is_some_and(|p| p == "all_fields" && ctx.node_under_cursor.kind() == "any_identifier")
+        {
             return None;
         }
 
