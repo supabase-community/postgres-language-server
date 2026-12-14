@@ -172,7 +172,8 @@ impl UnknownColumn {
                     .found()
                     .and_then(|info| lookup_rowtype_domain(catalog, info))
                     .filter(|info| info.kind == Some(TypeKind::Composite));
-                let Some(fields) = row_type.and_then(|info| info.attributes) else {
+                let Some(fields) = row_type.as_ref().and_then(|info| info.attributes.as_ref())
+                else {
                     continue;
                 };
                 if fields.iter().any(|column| column.name == field) {
