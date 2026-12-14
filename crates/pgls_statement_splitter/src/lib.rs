@@ -144,10 +144,16 @@ pub fn split(sql: &str) -> SplitResult {
             if holds_back {
                 // The recovery of the range asks the parser about the same pieces of it again and
                 // again.
-                let mut verdicts =
-                    ParseVerdicts::new(range, &Lexer::new(&sql[range]).without_copy_data().lex());
+                let lexed = Lexer::new(&sql[range]).without_copy_data().lex();
+                let mut verdicts = ParseVerdicts::new(range, &lexed);
                 if !verdicts.parses(range, &sql[range])
-                    && result.push_split_at_operand_keywords(sql, range, false, &mut verdicts)
+                    && result.push_split_at_operand_keywords(
+                        sql,
+                        range,
+                        &lexed,
+                        false,
+                        &mut verdicts,
+                    )
                 {
                     continue;
                 }
@@ -198,7 +204,7 @@ pub fn split(sql: &str) -> SplitResult {
         let (ranges_len, errors_len) = (result.ranges.len(), result.errors.len());
         if !whole_parses
             && holds_back
-            && result.push_split_at_operand_keywords(sql, range, false, &mut verdicts)
+            && result.push_split_at_operand_keywords(sql, range, &fragment, false, &mut verdicts)
         {
             if result
                 .ranges
@@ -220,7 +226,13 @@ pub fn split(sql: &str) -> SplitResult {
             if (recovered.operand_keywords.any_in(piece)
                 || recovered.unfinished_keywords.any_in(piece))
                 && !verdicts.parses(piece + offset, &sql[piece + offset])
-                && result.push_split_at_operand_keywords(sql, piece + offset, true, &mut verdicts)
+                && result.push_split_at_operand_keywords(
+                    sql,
+                    piece + offset,
+                    &Lexer::new(&sql[piece + offset]).without_copy_data().lex(),
+                    true,
+                    &mut verdicts,
+                )
             {
                 split_again.push(piece);
             } else {
@@ -349,19 +361,23 @@ impl SplitResult {
     /// as (select 1) cycle (1; select s%insert into t select`, the `with` starts a statement, and
     /// the `insert` is a column.
     ///
-    /// Cost: per split of the rest, at most [`OPERAND_KEYWORD_SPLITS_MAX`], two split passes over
-    /// the rest and a parse of each statement in it with a keyword after an operand. Each piece
-    /// of the range is parsed once, see [`ParseVerdicts`]: the statements of the rest are the
-    /// same at each split up to the next keyword after an operand, and the two passes ask about
-    /// the same statements up to the first keyword they treat differently. Those parses are at
-    /// most [`OPERAND_KEYWORD_PARSES_MAX`] per range, each of at most
+    /// `lexed` is the tokens of the range, lexed without COPY data. The rest of the range from a
+    /// split on is its tokens from there on, see [`Lexed::suffix`], so the range is lexed once.
+    ///
+    /// Cost: per split of the rest, at most [`OPERAND_KEYWORD_SPLITS_MAX`], a copy of its tokens,
+    /// two split passes over it and a parse of each statement in it with a keyword after an
+    /// operand. Each piece of the range is parsed once, see [`ParseVerdicts`]: the statements of
+    /// the rest are the same at each split up to the next keyword after an operand, and the two
+    /// passes ask about the same statements up to the first keyword they treat differently. Those
+    /// parses are at most [`OPERAND_KEYWORD_PARSES_MAX`] per range, each of at most
     /// [`OPERAND_KEYWORD_STATEMENT_LEN_MAX`] bytes, see [`OperandKeywordParses`]: 256 KiB per
-    /// range, whatever its length. A 20k-statement file with 100 garbage statements of 3 KB
-    /// splits in about 0.2 s in a release build, a 200 KB range of such garbage in about 20 ms.
+    /// range, whatever its length. A 20k-statement file with 100 garbage statements of 3 KB splits
+    /// in about 0.14 s in a release build, a 200 KB range of such garbage in about 20 ms.
     fn push_split_at_operand_keywords(
         &mut self,
         sql: &str,
         range: TextRange,
+        lexed: &Lexed,
         blank_line_is_boundary: bool,
         verdicts: &mut ParseVerdicts,
     ) -> bool {
@@ -373,9 +389,21 @@ impl SplitResult {
         for splits in 1..=OPERAND_KEYWORD_SPLITS_MAX {
             let rest = TextRange::new(from, range.end());
             let offset = rest.start();
-            let fragment = Lexer::new(&sql[rest]).without_copy_data().lex();
+            let suffix;
+            let fragment = if from == range.start() {
+                lexed
+            } else {
+                let sliced = lexed.suffix(from - range.start());
+                debug_assert!(sliced.is_some(), "no token of the range starts at {from:?}");
+                suffix = sliced.unwrap_or_else(|| Lexer::new(&sql[rest]).without_copy_data().lex());
+                debug_assert!(
+                    suffix.same_tokens(&Lexer::new(&sql[rest]).without_copy_data().lex()),
+                    "the tokens of the range from {from:?} on differ from a lex of the rest"
+                );
+                &suffix
+            };
             let held = split_pass(
-                &fragment,
+                fragment,
                 blank_line_is_boundary,
                 HoldBack::Operands,
                 Some((&mut *verdicts, offset)),
@@ -403,7 +431,7 @@ impl SplitResult {
                 return true;
             }
             let cut = split_pass(
-                &fragment,
+                fragment,
                 blank_line_is_boundary,
                 HoldBack::Nothing,
                 Some((&mut *verdicts, offset)),
