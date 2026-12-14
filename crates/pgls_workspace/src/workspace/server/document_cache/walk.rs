@@ -139,6 +139,11 @@ pub(crate) struct WalkCache {
     snapshot: Option<SnapshotBefore>,
     /// The context of the document that the entries were computed in.
     context: MigrationContext,
+    /// The start of the first top-level statement that a walk saw look at the statements after
+    /// it, like a trigger function at its triggers, see [`pgls_walk::Lookahead`]. What it
+    /// resolved, and the entries after it, then depend on the text after it too, see
+    /// [`Self::content_changed`].
+    lookahead: Option<TextSize>,
 }
 
 struct SnapshotBefore {
@@ -180,6 +185,18 @@ impl WalkCache {
             self.checkpoints.remove(0);
         }
         self.checkpoints.push(state);
+    }
+
+    /// A walk saw the top-level statement at `at` look at the statements after it.
+    pub(crate) fn record_lookahead(&mut self, at: TextSize) {
+        self.lookahead = Some(self.lookahead.map_or(at, |first| first.min(at)));
+    }
+
+    /// Whether an entry at the top-level statement at `at` depends on the text after the first
+    /// statement that looks ahead, see [`Self::lookahead`]: the state before that statement
+    /// doesn't, but what it resolved, its function body, and everything after it do.
+    fn after_lookahead(lookahead: Option<TextSize>, at: TextSize, of_statement: bool) -> bool {
+        lookahead.is_some_and(|first| at > first || (of_statement && at == first))
     }
 
     /// The resolved statements of the top-level statement that starts at `at`.
@@ -226,42 +243,70 @@ impl WalkCache {
             return WalkCache::default();
         };
         self.context = context.clone();
-        let (checkpoints, invalid) = std::mem::take(&mut self.checkpoints)
-            .into_iter()
-            .partition(|checkpoint| checkpoint.at() < changed);
+        let lookahead = self.lookahead;
+        let (checkpoints, invalid) =
+            std::mem::take(&mut self.checkpoints)
+                .into_iter()
+                .partition(|checkpoint| {
+                    checkpoint.at() < changed
+                        && !Self::after_lookahead(lookahead, checkpoint.at(), false)
+                });
         self.checkpoints = checkpoints;
+        let resolved_from = self.lookahead.map_or(changed, |first| first.min(changed));
+        let snapshot = self.snapshot.take_if(|cached| {
+            cached.at >= changed || Self::after_lookahead(lookahead, cached.at, cached.in_body)
+        });
+        // Nothing that depends on the statements after it is left.
+        self.lookahead = None;
         WalkCache {
             checkpoints: invalid,
-            resolved: self.resolved.split_off(&changed),
-            snapshot: self.snapshot.take_if(|cached| cached.at >= changed),
+            resolved: self.resolved.split_off(&resolved_from),
+            snapshot,
             context: MigrationContext::default(),
+            lookahead: None,
         }
     }
 
     /// Takes out what `change` invalidates, and returns it. A checkpoint, and the snapshot of a
     /// top-level statement, stay valid while the text before their statement and the statements
     /// before it are the same. The resolved statements, and the snapshot of a function body,
-    /// also need their statement to be the same.
+    /// also need their statement to be the same. After the first statement that looks at the
+    /// statements after it, what it resolved and everything after it is taken out too, see
+    /// [`Self::lookahead`]: the change is after it, or the rest is taken out anyway.
     pub(crate) fn content_changed(&mut self, change: ContentChange) -> WalkCache {
         let before_statement =
             |at: TextSize| at <= change.unchanged && at <= change.first_changed_statement;
-        let (checkpoints, invalid) = std::mem::take(&mut self.checkpoints)
-            .into_iter()
-            .partition(|checkpoint| before_statement(checkpoint.at()));
+        let lookahead = self.lookahead;
+        let (checkpoints, invalid) =
+            std::mem::take(&mut self.checkpoints)
+                .into_iter()
+                .partition(|checkpoint| {
+                    before_statement(checkpoint.at())
+                        && !Self::after_lookahead(lookahead, checkpoint.at(), false)
+                });
         self.checkpoints = checkpoints;
-        let resolved = self.resolved.split_off(&change.first_changed_statement);
+        let resolved_from = self
+            .lookahead
+            .map_or(change.first_changed_statement, |first| {
+                first.min(change.first_changed_statement)
+            });
+        let resolved = self.resolved.split_off(&resolved_from);
         let snapshot = self.snapshot.take_if(|cached| {
-            if cached.in_body {
-                cached.at >= change.first_changed_statement
-            } else {
-                !before_statement(cached.at)
-            }
+            Self::after_lookahead(lookahead, cached.at, cached.in_body)
+                || if cached.in_body {
+                    cached.at >= change.first_changed_statement
+                } else {
+                    !before_statement(cached.at)
+                }
         });
+        // Nothing that depends on the statements after it is left.
+        self.lookahead = None;
         WalkCache {
             checkpoints: invalid,
             resolved,
             snapshot,
             context: MigrationContext::default(),
+            lookahead: None,
         }
     }
 
