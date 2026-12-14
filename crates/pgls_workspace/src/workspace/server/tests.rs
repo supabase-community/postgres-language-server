@@ -6744,6 +6744,115 @@ async fn test_code_actions_expand_star(test_db: PgPool) {
     assert!(expand_actions("* */").is_empty());
 }
 
+/// In `'...'` and `E'...'` bodies, whose text isn't the source text, the `*` is replaced at its
+/// place in the file, also after escaped quotes, and the columns are written as the body quotes
+/// them. A `$$` body takes them as they are.
+#[pgls_test_utils::db_test]
+async fn test_code_actions_expand_star_in_quoted_bodies(test_db: PgPool) {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+
+    let path = PgLSPath::new("test.sql");
+    let content = r#"create table star_quoted (id int, "Mixed Case" text, "it's" text, "a\b" text);
+create function quoted_sql() returns setof record language sql
+as 'select ''x'' as tag, * from star_quoted';
+create function quoted_plpgsql() returns void language plpgsql as '
+declare
+  label text := ''a'';
+begin
+  perform ''b'' || label, * from star_quoted;
+end';
+create function escaped_plpgsql() returns void language plpgsql as E'
+begin
+  perform \'c\', * from star_quoted;
+end';
+create function dollar_plpgsql() returns void language plpgsql as $$
+begin
+  perform 'd', * from star_quoted;
+end $$;
+"#;
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+
+    // The edits of the actions on the `*` after `before`.
+    let expand_edits = |before: &str| {
+        let star = content.find(before).expect("needle in content") + before.len();
+        assert_eq!(&content[star..star + 1], "*");
+        let edits = workspace
+            .pull_code_actions(crate::features::code_actions::CodeActionsParams {
+                generation: None,
+                project_key,
+                path: path.clone(),
+                cursor_position: u32::try_from(star).unwrap().into(),
+                only: vec![],
+                skip: vec![],
+            })
+            .expect("Unable to pull code actions")
+            .actions
+            .into_iter()
+            .filter_map(|action| match action.kind {
+                CodeActionKind::Edit(edit) if edit.rule.is_none() => Some(edit.edits),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let range = TextRange::at(u32::try_from(star).unwrap().into(), 1.into());
+        (edits, range)
+    };
+
+    let (edits, range) = expand_edits("''x'' as tag, ");
+    assert_eq!(
+        edits,
+        [vec![RangeEdit {
+            range,
+            new_text: r#"id, "Mixed Case", "it''s", "a\b""#.into(),
+        }]]
+    );
+    let (edits, range) = expand_edits("''b'' || label, ");
+    assert_eq!(
+        edits,
+        [vec![RangeEdit {
+            range,
+            new_text: r#"id, "Mixed Case", "it''s", "a\b""#.into(),
+        }]]
+    );
+    let (edits, range) = expand_edits(r"\'c\', ");
+    assert_eq!(
+        edits,
+        [vec![RangeEdit {
+            range,
+            new_text: r#"id, "Mixed Case", "it''s", "a\\b""#.into(),
+        }]]
+    );
+    let (edits, range) = expand_edits("'d', ");
+    assert_eq!(
+        edits,
+        [vec![RangeEdit {
+            range,
+            new_text: r#"id, "Mixed Case", "it's", "a\b""#.into(),
+        }]]
+    );
+}
+
 #[pgls_test_utils::db_test]
 async fn test_inlay_hints_follow_migration_sections(test_db: PgPool) {
     let mut conf = PartialConfiguration::init();
