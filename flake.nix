@@ -62,7 +62,7 @@
 
           # Node.js ecosystem
           bun
-          nodejs_20
+          nodejs_24
 
           # Python for additional tooling
           python3

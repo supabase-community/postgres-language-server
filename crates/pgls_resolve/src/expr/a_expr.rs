@@ -63,7 +63,7 @@ pub(super) fn infer_a_expr(r: &mut Resolver<'_>, n: &pgls_query::protobuf::AExpr
                         .catalog
                         .type_by_id(&id)
                         .found()
-                        .and_then(|i| i.element)
+                        .and_then(|i| i.element.clone())
                         .map(Type::Named),
                     _ => None,
                 };

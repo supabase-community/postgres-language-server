@@ -652,6 +652,7 @@ jobs:
         uses: ./.github/actions/cargo-cache
         with:
           name: wasm
+          toolchain-key: ${{ hashFiles('flake.lock', 'flake.nix') }}
 
       # The Bun of the other jobs, not the Nix shell's: the flake's Bun 1.2.17 fails about 1 in 330 runs with
       # "Out of bounds memory access" inside the module, like oven-sh/bun#22551.

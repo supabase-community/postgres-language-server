@@ -113,7 +113,11 @@ impl ItemSource {
             .map(|column| {
                 let ty = column.ty.clone().filter(|_| types_known);
                 let type_name = match &ty {
-                    Some(Type::Named(id)) => r.catalog.type_by_id(id).found().map(|info| info.name),
+                    Some(Type::Named(id)) => r
+                        .catalog
+                        .type_by_id(id)
+                        .found()
+                        .map(|info| info.name.clone()),
                     _ => None,
                 };
                 ColumnInfo::new(column.name.clone(), type_name, ty)

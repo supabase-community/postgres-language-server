@@ -109,7 +109,8 @@ pub enum CoercionContext {
 /// A selected function and its resolved result type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedFunction {
-    pub function: crate::FunctionInfo,
+    /// Shared with the catalog.
+    pub function: std::sync::Arc<crate::FunctionInfo>,
     pub result: Option<Type>,
     /// The type each argument of the call is coerced to, in the order of the call's arguments,
     /// with polymorphic parameter types resolved from the arguments. `None` where it is unknown,

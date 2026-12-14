@@ -8,7 +8,7 @@ use pgls_query::QualifiedName;
 use pgls_query::{Node, NodeEnum, protobuf};
 use rustc_hash::FxHashSet;
 
-use super::{Catalog, Entry, Key, explicit_schemas, key};
+use super::{Catalog, Entry, Key, KeyRef, explicit_schemas, key};
 use crate::lookup::{
     ColumnInfo, FunctionInfo, FunctionKind, IndexInfo, Lookup, Origin, RelationInfo, RelationKind,
     TypeInfo,
@@ -140,7 +140,7 @@ impl Catalog {
         self.functions.move_schema(old, new, |entry| {
             entry.change(|overloads| {
                 for overload in overloads {
-                    new.clone_into(&mut overload.schema);
+                    new.clone_into(&mut Arc::make_mut(overload).schema);
                 }
             });
         });
@@ -386,7 +386,11 @@ impl Catalog {
         if let Some((base, database_schema)) = self.base_for(schema) {
             indexes.extend(
                 base.table_indexes(database_schema, table)
-                    .filter(|index| !self.indexes.contains_key(&key(schema, &index.name)))
+                    .filter(|index| {
+                        !self
+                            .indexes
+                            .contains_key(&(schema, &index.name) as &dyn KeyRef)
+                    })
                     .map(|index| {
                         let mut index = index.clone();
                         schema.clone_into(&mut index.schema);
@@ -690,6 +694,7 @@ impl Catalog {
             .type_(name.schema, name.name, search_path)
             .found()
             .filter(|type_info| type_info.schema != "pg_catalog")
+            .map(Arc::unwrap_or_clone)
         else {
             return;
         };
@@ -707,7 +712,11 @@ impl Catalog {
         new_name: Option<&str>,
         search_path: &[String],
     ) {
-        let Some(mut type_info) = self.type_(name.schema, name.name, search_path).found() else {
+        let Some(mut type_info) = self
+            .type_(name.schema, name.name, search_path)
+            .found()
+            .map(Arc::unwrap_or_clone)
+        else {
             return;
         };
         let old_key = key(&type_info.schema, &type_info.name);
@@ -773,7 +782,7 @@ impl Catalog {
     /// database into the overlay the first time.
     fn change_operators(&mut self, key: Key, change: impl FnOnce(&mut Vec<OperatorInfo>)) {
         if !matches!(self.operators.get(&key), Some(Entry::Defined(_))) {
-            let operators = self.operators_in(&key.0, &key.1);
+            let operators = self.operators_in(&key.0, &key.1, None);
             self.operators
                 .insert(key.clone(), Entry::defined(operators));
         }
@@ -889,6 +898,7 @@ impl Catalog {
                         existing.as_ref() == Some(&types)
                     })
                 });
+                let function = Arc::new(function);
                 if let Some(slot) = replaced.and_then(|position| overloads.get_mut(position)) {
                     *slot = function;
                 } else {
@@ -896,7 +906,7 @@ impl Catalog {
                 }
                 Entry::defined(overloads)
             }
-            Lookup::Missing => Entry::defined(vec![function]),
+            Lookup::Missing => Entry::defined(vec![Arc::new(function)]),
             Lookup::Unknown => Entry::Unknown,
         };
         self.functions.insert(key, entry);
@@ -908,7 +918,7 @@ impl Catalog {
         &mut self,
         object: &protobuf::ObjectWithArgs,
         search_path: &[String],
-    ) -> Option<FunctionInfo> {
+    ) -> Option<Arc<FunctionInfo>> {
         let name = QualifiedName::of(&object.objname)?;
         let key = self.function_key(name.schema, name.name, search_path)?;
         let Lookup::Found(mut overloads) = self.functions_in(&key.0, &key.1) else {
@@ -992,7 +1002,8 @@ impl Catalog {
     ) {
         let function = self.take_function(object, search_path);
         match function {
-            Some(mut function) => {
+            Some(function) => {
+                let mut function = Arc::unwrap_or_clone(function);
                 if let Some(schema) = new_schema {
                     function.schema = schema.to_owned();
                 }

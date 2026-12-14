@@ -128,6 +128,11 @@ impl<'a> Query<'a> for DerivedRelationMatch<'a> {
     }
 }
 
+/// Compiles the queries of this module, see [`super::compile_queries`]. Whether they compiled.
+pub(super) fn compile() -> bool {
+    TS_QUERY.is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use crate::queries::TreeSitterQueriesExecutor;

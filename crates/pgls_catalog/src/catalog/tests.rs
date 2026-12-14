@@ -534,6 +534,125 @@ fn dropped_schema_hides_database_objects_after_recreation() {
 /// and the file's, like [`RenameSchema`] renames the `pg_namespace` row they all point to.
 ///
 /// [`RenameSchema`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/schemacmds.c#L249
+/// The lookups of a database type share it with the snapshot, and copy it only when the file
+/// renamed its schema: both the lookup by name and by identity then see the new schema.
+#[test]
+fn types_of_renamed_schemas_are_seen_in_their_new_schema() {
+    let mut database = Snapshot::clone(base().snapshot());
+    database.types.push(crate::PostgresType {
+        id: 100,
+        schema: "public".into(),
+        name: "status".into(),
+        ..Default::default()
+    });
+    let search_path = path(&["public"]);
+    let lookups = |catalog: &Catalog, schema: &str| {
+        let by_name = catalog
+            .type_(Some(schema), "status", &search_path)
+            .found()
+            .map(|info| info.schema.clone());
+        let by_id = catalog
+            .type_by_id(&crate::typing::TypeId::Snapshot(100))
+            .found()
+            .map(|info| info.schema.clone());
+        (by_name, by_id)
+    };
+
+    let mut catalog = Catalog::from_snapshot(database);
+    assert_eq!(
+        lookups(&catalog, "public"),
+        (Some("public".to_owned()), Some("public".to_owned()))
+    );
+    for stmt in pgls_query::parse("alter schema public rename to renamed;")
+        .expect("valid sql")
+        .stmts()
+    {
+        catalog.apply(stmt, &search_path, None);
+    }
+    assert_eq!(
+        catalog.type_(Some("public"), "status", &search_path),
+        Lookup::Missing
+    );
+    assert_eq!(
+        lookups(&catalog, "renamed"),
+        (Some("renamed".to_owned()), Some("renamed".to_owned()))
+    );
+}
+
+#[test]
+fn polymorphic_types_are_found_like_lookups_of_their_names() {
+    use crate::typing::Polymorphic;
+
+    let mut database = Snapshot::clone(base().snapshot());
+    // `anyrange` and the others are missing from this database.
+    for (id, name) in [(2283, "anyelement"), (2277, "anyarray"), (2276, "any")] {
+        database.types.push(crate::PostgresType {
+            id,
+            schema: "pg_catalog".into(),
+            name: name.into(),
+            ..Default::default()
+        });
+    }
+    let database = Arc::new(CatalogBase::new(Arc::new(database)));
+    let by_name = |catalog: &Catalog| {
+        Polymorphic::ALL.map(|polymorphic| {
+            catalog
+                .type_(Some("pg_catalog"), polymorphic.name(), &[])
+                .map(|info| info.id.clone())
+        })
+    };
+    let search_path = path(&["public"]);
+    for sql in [
+        "",
+        "create type pg_catalog.anyrange as enum ('a');",
+        "drop type pg_catalog.anyelement;",
+        "do $$ begin end $$;",
+        "alter schema pg_catalog rename to old_catalog;",
+        "alter schema app rename to pg_catalog;",
+        "alter schema pg_catalog rename to old_catalog; alter schema app rename to pg_catalog;",
+        "drop schema pg_catalog;",
+    ] {
+        let mut catalog = Catalog::from_base(Arc::clone(&database));
+        for stmt in pgls_query::parse(sql).expect("valid sql").stmts() {
+            catalog.apply(stmt, &search_path, None);
+        }
+        assert_eq!(catalog.polymorphic_types(), by_name(&catalog), "{sql}");
+        let catalog = catalog.best_effort();
+        assert_eq!(catalog.polymorphic_types(), by_name(&catalog), "{sql}");
+    }
+    let catalog = Catalog::without_database();
+    assert_eq!(catalog.polymorphic_types(), by_name(&catalog));
+
+    let catalog = Catalog::from_base(database);
+    let [any, anyelement, .., last] = catalog.polymorphic_types();
+    assert_eq!(
+        any,
+        Lookup::Found(Some(crate::typing::TypeId::Snapshot(2276)))
+    );
+    assert_eq!(
+        anyelement,
+        Lookup::Found(Some(crate::typing::TypeId::Snapshot(2283)))
+    );
+    assert_eq!(last, Lookup::Missing);
+}
+
+#[test]
+fn function_lookups_share_the_records_of_the_database() {
+    let search_path = path(&["public"]);
+    let catalog = Catalog::from_base(base());
+    let lookup = || catalog.functions(None, "greet", &search_path).found();
+    let (Some(first), Some(second)) = (lookup(), lookup()) else {
+        panic!("greet is in the database");
+    };
+    assert_eq!(first.len(), second.len());
+    assert!(
+        first
+            .iter()
+            .zip(&second)
+            .all(|(first, second)| Arc::ptr_eq(first, second))
+    );
+}
+
 #[test]
 fn schema_renames_move_their_objects() {
     let search_path = path(&["public"]);
@@ -863,7 +982,7 @@ fn composite_types_are_not_missing_relations() {
         Lookup::Unknown
     );
     let point = catalog.type_(None, "point2", &search_path).found().unwrap();
-    assert_eq!(point.attributes.unwrap().len(), 2);
+    assert_eq!(point.attributes.as_ref().unwrap().len(), 2);
 }
 
 #[test]
@@ -2239,7 +2358,7 @@ mod typing_overlay_tests {
         catalog
             .type_(Some("pg_catalog"), name, path)
             .found()
-            .and_then(|ty| ty.id)
+            .and_then(|ty| ty.id.clone())
             .unwrap_or_else(|| panic!("missing pg_catalog.{name}"))
     }
 
@@ -2303,6 +2422,7 @@ mod typing_overlay_tests {
                 .found()
                 .unwrap()
                 .id
+                .clone()
                 .unwrap();
             assert_eq!(
                 column_type(&catalog, "typed", column, &path),
@@ -2333,9 +2453,9 @@ mod typing_overlay_tests {
         let pair = catalog.type_(None, "pair", &path).found().unwrap();
         assert_eq!(pair.kind, Some(TypeKind::Composite));
         assert_eq!(pair.category, Some('C'));
-        assert_eq!(pair.attributes.unwrap().len(), 2);
+        assert_eq!(pair.attributes.as_ref().unwrap().len(), 2);
 
-        let original_id = mood.id.unwrap();
+        let original_id = mood.id.clone().unwrap();
         apply(
             &mut catalog,
             "alter type mood rename to feeling; alter type feeling set schema public;",

@@ -81,6 +81,34 @@ impl Generations {
     }
 }
 
+/// A document whose content was read, see [`Document::read_content`], before it is opened.
+pub(crate) struct ReadDocument(Document);
+
+impl ReadDocument {
+    /// The version of the settings it was read with.
+    pub(crate) fn settings_version(&self) -> u64 {
+        self.0.settings_version
+    }
+
+    /// Reads the content again with other settings.
+    pub(crate) fn reread(self, settings: DocumentSettings) -> ReadDocument {
+        let Document {
+            content, version, ..
+        } = self.0;
+        Document::read_content(settings, content, version)
+    }
+
+    /// The document, with a generation from `generations` and an empty cache of it.
+    pub(crate) fn open(self, generations: &mut Generations) -> Document {
+        let mut document = self.0;
+        let generation = generations.next();
+        document.generation = generation;
+        document.content_generation = generation;
+        document.cache = Arc::new(DocumentCache::new(generation));
+        document
+    }
+}
+
 /// What a document takes from the settings that apply to its file, see [`Document::open`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DocumentSettings {
@@ -118,6 +146,18 @@ impl Document {
     /// and limit its size. When the settings or the project change, [`Document::set_settings`]
     /// applies them. Its generations come from `generations`.
     pub(crate) fn open(
+        settings: DocumentSettings,
+        content: String,
+        version: i32,
+        generations: &mut Generations,
+    ) -> Document {
+        Self::read_content(settings, content, version).open(generations)
+    }
+
+    /// Reads `content` like [`Document::open`]: runs the migration tool on it, splits it and
+    /// finds its suppressions, which takes O(content). It needs no generation, so that the
+    /// workspace does it without its lock, see [`ReadDocument::open`].
+    pub(crate) fn read_content(
         DocumentSettings {
             project_key,
             settings_version,
@@ -127,17 +167,16 @@ impl Document {
         }: DocumentSettings,
         content: String,
         version: i32,
-        generations: &mut Generations,
-    ) -> Document {
-        let generation = generations.next();
+    ) -> ReadDocument {
         let mut document = Document {
             split: pgls_statement_splitter::split(""),
             diagnostics: Vec::new(),
             content,
-            generation,
-            content_generation: generation,
+            // Given by `ReadDocument::open`.
+            generation: 0,
+            content_generation: 0,
             version,
-            cache: Arc::new(DocumentCache::new(generation)),
+            cache: Arc::new(DocumentCache::new(0)),
             suppressions: Suppressions::default(),
             project_key,
             settings_version,
@@ -149,7 +188,7 @@ impl Document {
             too_large: false,
         };
         document.read();
-        document
+        ReadDocument(document)
     }
 
     /// Splits the whole content, unless it is larger than `max_size`. Returns the previous

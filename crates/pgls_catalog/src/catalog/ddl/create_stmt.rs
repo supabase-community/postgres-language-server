@@ -114,7 +114,7 @@ fn new_table(
         let attributes = QualifiedName::of_type_name(of_type).and_then(|name| {
             c.type_(name.schema, name.name, search_path)
                 .found()
-                .and_then(|type_info| type_info.attributes)
+                .and_then(|type_info| type_info.attributes.clone())
         });
         add_columns(attributes);
     }

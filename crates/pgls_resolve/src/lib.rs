@@ -47,6 +47,8 @@ mod utils;
 mod volatility;
 pub use volatility::contains_volatile_functions;
 
+use std::sync::Arc;
+
 use pgls_catalog::typing::{Type, TypedColumn, lookup_rowtype_domain, resolve_unknown_outputs};
 use pgls_catalog::{Catalog, ColumnInfo, Lookup, TypeInfo, TypeKind};
 use pgls_query::{NodeEnum, protobuf};
@@ -88,7 +90,7 @@ impl FunctionParam {
     /// [`prepare_sql_fn_parse_info`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/functions.c#L286
     /// [`fmgr_sql_validator`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_proc.c#L873
     pub fn type_in(&self, catalog: &Catalog, search_path: &[String]) -> Option<Type> {
-        let Lookup::Found(mut info) =
+        let Lookup::Found(info) =
             catalog.type_(self.type_schema.as_deref(), &self.type_name, search_path)
         else {
             return None;
@@ -101,9 +103,9 @@ impl FunctionParam {
             let Lookup::Found(array) = catalog.type_by_id(element) else {
                 return None;
             };
-            return array.array.map(Type::Named);
+            return array.array.clone().map(Type::Named);
         }
-        info.id.take().map(Type::Named)
+        info.id.clone().map(Type::Named)
     }
 
     /// The parameter's type if it isn't an array, or the base type of a domain, see
@@ -117,7 +119,7 @@ impl FunctionParam {
         let info = catalog
             .type_(self.type_schema.as_deref(), &self.type_name, search_path)
             .found()?;
-        lookup_rowtype_domain(catalog, info)
+        lookup_rowtype_domain(catalog, info).map(Arc::unwrap_or_clone)
     }
 }
 
@@ -335,7 +337,8 @@ pub enum Reference {
         location: i32,
         /// The span of the (possibly qualified) function name.
         span: Option<TextRange>,
-        function: pgls_catalog::FunctionInfo,
+        /// Shared with the catalog.
+        function: std::sync::Arc<pgls_catalog::FunctionInfo>,
         /// The parameter that each argument of the call is passed to, in the order of the call's
         /// arguments. Expanded variadic arguments all go to the variadic parameter.
         arguments: Vec<ResolvedCallArgument>,

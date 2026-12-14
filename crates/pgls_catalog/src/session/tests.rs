@@ -494,7 +494,7 @@ fn autocommit_releases_locks_after_each_statement() {
     // Session-level settings persist, the locks and SET LOCAL end with the statement.
     assert!(s.has_lock_timeout() && created(&s, "", "made"));
     assert_eq!(s.search_path(), ["public"]);
-    assert!(!s.is_holding_access_exclusive() && s.access_exclusive_tables().is_empty());
+    assert!(!s.is_holding_access_exclusive() && s.access_exclusive_tables().len() == 0);
     assert!(!not_valid(&s, "users", "c"));
 
     apply(&mut s, "BEGIN");
@@ -606,8 +606,8 @@ fn created_relations_are_resolved_with_the_catalog() {
         "ALTER TABLE users ADD COLUMN email text"
     ));
     assert_eq!(
-        s.access_exclusive_tables(),
-        [("public".to_string(), "users".to_string())]
+        s.access_exclusive_tables().collect::<Vec<_>>(),
+        [("public", "users")]
     );
 }
 #[test]

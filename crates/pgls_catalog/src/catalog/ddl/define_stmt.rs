@@ -153,7 +153,7 @@ fn operator_info(
         })
         .filter(|function| function.kind != FunctionKind::Procedure)?;
     // Only a shell has no result type.
-    let result = function.signature?.return_type?;
+    let result = function.signature.as_ref()?.return_type.clone()?;
     let (schema, name) = c.creation_key(name, search_path);
     Some(OperatorInfo {
         // Not an oid of a built-in operator.
