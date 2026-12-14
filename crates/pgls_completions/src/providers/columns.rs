@@ -6,7 +6,8 @@ use pgls_treesitter::{DerivedRelationMatch, TreeSitterQueriesExecutor, Treesitte
 
 use crate::{
     CompletionItemKind, CompletionText,
-    builder::{CompletionBuilder, PossibleCompletionItem},
+    builder::{CompletionBuilder, Description, PossibleCompletionItem},
+    providers::ItemText,
     providers::helper::get_range_to_replace,
     relevance::{CompletionRelevanceData, filtering::CompletionFilter, scoring::CompletionScore},
 };
@@ -18,7 +19,6 @@ use super::helper::{Qualifier, with_schema_or_alias};
 const DERIVED_RELATIONS_MAX: usize = 32;
 
 pub(crate) fn complete_columns<'a>(
-    ctx: &TreesitterContext<'a>,
     snapshot: &'a Snapshot,
     derived: &'a DerivedColumns,
     builder: &mut CompletionBuilder<'a>,
@@ -32,17 +32,17 @@ pub(crate) fn complete_columns<'a>(
         }
 
         let item = PossibleCompletionItem {
-            label: col.name.clone(),
+            label: col.name.as_str().into(),
             score: CompletionScore::from(relevance.clone()),
             filter,
             description: if col.schema_name.is_empty() {
-                col.table_name.clone()
+                Description::new(col.table_name.as_str())
             } else {
-                format!("{}.{}", col.schema_name, col.table_name)
+                Description::joined(&col.schema_name, ".", &col.table_name)
             },
             kind: CompletionItemKind::Column,
-            completion_text: Some(get_completion_text(ctx, col)),
-            detail: col.type_name.as_ref().map(|t| t.to_string()),
+            completion_text: ItemText::Column(col),
+            detail: col.type_name.as_deref().map(Into::into),
         };
 
         builder.add_relevant_item(item);
@@ -167,7 +167,7 @@ impl DerivedColumns {
     }
 }
 
-fn get_completion_text(ctx: &TreesitterContext, col: &Column) -> CompletionText {
+pub(super) fn get_completion_text(ctx: &TreesitterContext, col: &Column) -> CompletionText {
     // A `column_identifier` is a column name that can't be qualified, like the target of
     // `SET col = ...` or a column of an INSERT column list. The alias is a name, which is quoted
     // again if needed.

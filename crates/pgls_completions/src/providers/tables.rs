@@ -4,47 +4,44 @@ use pgls_treesitter::TreesitterContext;
 
 use crate::{
     CompletionText,
-    builder::{CompletionBuilder, PossibleCompletionItem},
+    builder::{CompletionBuilder, Description, PossibleCompletionItem},
     item::CompletionItemKind,
+    providers::ItemText,
     providers::helper::get_range_to_replace,
     relevance::{CompletionRelevanceData, filtering::CompletionFilter, scoring::CompletionScore},
 };
 
 use super::helper::{Qualifier, with_schema_or_alias};
 
-pub(crate) fn complete_tables<'a>(
-    ctx: &'a TreesitterContext,
-    snapshot: &'a Snapshot,
-    builder: &mut CompletionBuilder<'a>,
-) {
+pub(crate) fn complete_tables<'a>(snapshot: &'a Snapshot, builder: &mut CompletionBuilder<'a>) {
     let available_tables = &snapshot.tables;
 
     for table in available_tables {
         let relevance = CompletionRelevanceData::Table(table);
 
-        let detail: Option<String> = match table.table_kind {
+        let detail: Option<&str> = match table.table_kind {
             pgls_catalog::TableKind::Ordinary
             | pgls_catalog::TableKind::Partitioned
             | pgls_catalog::TableKind::Unknown => None,
-            pgls_catalog::TableKind::View => Some("View".into()),
-            pgls_catalog::TableKind::MaterializedView => Some("MView".into()),
+            pgls_catalog::TableKind::View => Some("View"),
+            pgls_catalog::TableKind::MaterializedView => Some("MView"),
         };
 
         let item = PossibleCompletionItem {
-            label: table.name.clone(),
+            label: table.name.as_str().into(),
             score: CompletionScore::from(relevance.clone()),
             filter: CompletionFilter::from(relevance),
-            description: table.schema.to_string(),
+            description: Description::new(table.schema.as_str()),
             kind: CompletionItemKind::Table,
-            detail,
-            completion_text: Some(get_completion_text(ctx, table)),
+            detail: detail.map(Into::into),
+            completion_text: ItemText::Table(table),
         };
 
         builder.add_item(item);
     }
 }
 
-fn get_completion_text(ctx: &TreesitterContext, table: &Table) -> CompletionText {
+pub(super) fn get_completion_text(ctx: &TreesitterContext, table: &Table) -> CompletionText {
     let text = with_schema_or_alias(
         ctx,
         table.name.as_str(),
