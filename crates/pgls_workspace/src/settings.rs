@@ -37,6 +37,8 @@ use pgls_configuration::{
 use pgls_fs::{PgLSPath, normalize_path};
 use pgls_matcher::Matcher;
 use pgls_migrations::MigrationsDir;
+
+use crate::workspace::server::analyser::{LinterRuleSet, LinterRuleSets};
 #[cfg(feature = "db")]
 use sqlx::postgres::PgConnectOptions;
 
@@ -194,7 +196,10 @@ impl WorkspaceSettings {
 
     /// The root settings of a project.
     pub fn get_settings_mut(&mut self, key: ProjectKey) -> Option<&mut Settings> {
-        self.data.get_mut(key).map(|project| &mut project.settings)
+        self.data.get_mut(key).map(|project| {
+            project.settings.linter_rule_sets.clear();
+            &mut project.settings
+        })
     }
 
     /// The settings of a project that apply to `path`, so that a file uses the nearest
@@ -272,6 +277,9 @@ pub struct Settings {
 
     /// Semantic token settings for the workspace
     pub semantic_tokens: SemanticTokensSettings,
+
+    /// The lint and typecheck rules of each selection, see [`Settings::linter_rule_set`].
+    pub(crate) linter_rule_sets: LinterRuleSets,
 }
 
 impl Settings {
@@ -284,6 +292,7 @@ impl Settings {
         vcs_path: Option<PathBuf>,
         gitignore_matches: &[String],
     ) -> Result<(), WorkspaceError> {
+        self.linter_rule_sets.clear();
         // Filesystem settings
         if let Some(files) = to_file_settings(
             working_directory.clone(),
@@ -366,6 +375,18 @@ impl Settings {
     /// Retrieves the settings of the linter
     pub fn linter(&self) -> &LinterSettings {
         &self.linter
+    }
+
+    /// The lint and typecheck rules that `only` and `skip` select with these settings, built
+    /// once per selection. Every change of the settings in a [`WorkspaceSettings`] goes through
+    /// [`WorkspaceSettings::get_settings_mut`] or [`Settings::merge_with_configuration`], which
+    /// drop them, or replaces the settings.
+    pub(crate) fn linter_rule_set(
+        &self,
+        only: &[pgls_configuration::RuleSelector],
+        skip: &[pgls_configuration::RuleSelector],
+    ) -> Arc<LinterRuleSet> {
+        self.linter_rule_sets.get(self, only, skip)
     }
 
     /// Returns the rule settings of the linter.

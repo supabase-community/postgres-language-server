@@ -38,3 +38,62 @@ impl SnapshotItem for Schema {
             .await
     }
 }
+
+#[cfg(all(test, feature = "db"))]
+mod tests {
+    use sqlx::{Executor, PgPool};
+
+    use super::Schema;
+    use crate::snapshot::SnapshotItem;
+
+    #[pgls_test_utils::db_test]
+    async fn counts_objects_per_schema(test_db: PgPool) {
+        let setup = r#"
+            create schema counted;
+            create table counted.a (id int);
+            create table counted.b (id int primary key);
+            create view counted.v as select * from counted.a;
+            create materialized view counted.mv as select * from counted.a;
+            create sequence counted.s;
+            create function counted.f1() returns int language sql as 'select 1';
+            create function counted.f2() returns int language sql as 'select 2';
+            create procedure counted.p() language sql as 'select 1';
+
+            create schema empty_schema;
+        "#;
+
+        test_db
+            .execute(setup)
+            .await
+            .expect("Failed to setup test database");
+
+        let schemas = Schema::load(&test_db)
+            .await
+            .expect("Failed to load schemas");
+
+        let counted = schemas
+            .iter()
+            .find(|s| s.name == "counted")
+            .expect("schema counted");
+        // Only ordinary tables and views are counted; indexes, sequences and
+        // materialized views are not. Procedures count as functions.
+        assert_eq!(
+            (
+                counted.table_count,
+                counted.view_count,
+                counted.function_count
+            ),
+            (2, 1, 3)
+        );
+
+        let empty = schemas
+            .iter()
+            .find(|s| s.name == "empty_schema")
+            .expect("schema empty_schema");
+        assert_eq!(
+            (empty.table_count, empty.view_count, empty.function_count),
+            (0, 0, 0)
+        );
+        assert_eq!(empty.total_size, "0 bytes");
+    }
+}
