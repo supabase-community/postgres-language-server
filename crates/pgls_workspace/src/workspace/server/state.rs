@@ -29,7 +29,7 @@ use super::{
     connection_key::ConnectionKey,
 };
 use super::{
-    document::{Document, DocumentSettings, Generations},
+    document::{Document, DocumentSettings, Generations, ReadDocument},
     document_cache::StaleEntries,
 };
 
@@ -477,7 +477,11 @@ impl WorkspaceState {
     }
 
     /// What the document at `path` takes from the current settings of `project_key`.
-    fn document_settings(&self, project_key: ProjectKey, path: &Path) -> DocumentSettings {
+    pub(super) fn document_settings(
+        &self,
+        project_key: ProjectKey,
+        path: &Path,
+    ) -> DocumentSettings {
         let path_settings = self.settings.get_settings_for_path(project_key, path);
         // The `include` and `ignore` globs match the path that the settings resolved.
         let template = path_settings.as_ref().map_or(Template::None, |settings| {
@@ -512,6 +516,26 @@ impl WorkspaceState {
     ) -> (u64, Option<Arc<Document>>) {
         let settings = self.document_settings(project_key, &path);
         let document = Document::open(settings, content, version, &mut self.generations);
+        let generation = document.content_generation();
+        (generation, self.documents.insert(path, Arc::new(document)))
+    }
+
+    /// Opens the document at `path` like [`Self::open`], with a content that was read without the
+    /// lock, see [`Document::read_content`]. If the settings changed since `document_settings`
+    /// gave the ones it was read with, it is read again with the current ones, so that no
+    /// document gets older settings than it had.
+    pub(super) fn open_read(
+        &mut self,
+        project_key: ProjectKey,
+        path: PgLSPath,
+        document: ReadDocument,
+    ) -> (u64, Option<Arc<Document>>) {
+        let document = if document.settings_version() == self.settings_version {
+            document
+        } else {
+            document.reread(self.document_settings(project_key, &path))
+        };
+        let document = document.open(&mut self.generations);
         let generation = document.content_generation();
         (generation, self.documents.insert(path, Arc::new(document)))
     }
@@ -638,5 +662,50 @@ impl WorkspaceState {
             pools.is_empty() || self.next_deadline().is_some(),
             "W5: pools without a deadline"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use pgls_fs::PgLSPath;
+    use pgls_migrations::MigrationTool;
+
+    use super::WorkspaceState;
+    use crate::{settings::MigrationSettings, workspace::server::document::Document};
+
+    #[test]
+    fn a_document_read_without_the_lock_is_opened_with_the_current_settings() {
+        let mut state = WorkspaceState::default();
+        let key = state.register_project(PathBuf::from("/project"), None);
+        let path = PgLSPath::new("/project/0001_init.sql");
+        let text = "-- migrate:up\ncreate table t (a int);\n-- migrate:down\ndrop table t;\n";
+
+        // Read with the settings as they are when it opens.
+        let read = Document::read_content(state.document_settings(key, &path), text.to_string(), 1);
+        let (generation, replaced) = state.open_read(key, path.clone(), read);
+        assert!(replaced.is_none());
+        let doc = state.document(&path).unwrap();
+        assert_eq!(doc.content_generation(), generation);
+        assert!(doc.has_migration_tool_of(key, state.settings_version));
+        assert!(doc.migration_sections().is_empty());
+
+        // The settings change while the document is read: it is read again with the new ones.
+        let read = Document::read_content(state.document_settings(key, &path), text.to_string(), 2);
+        state
+            .settings_mut()
+            .get_settings_mut(key)
+            .unwrap()
+            .migrations = Some(MigrationSettings {
+            tool: MigrationTool::Dbmate,
+            ..Default::default()
+        });
+        let (generation, replaced) = state.open_read(key, path.clone(), read);
+        assert!(replaced.is_some());
+        let doc = state.document(&path).unwrap();
+        assert!(generation > replaced.unwrap().content_generation());
+        assert!(doc.has_migration_tool_of(key, state.settings_version));
+        assert_eq!(doc.migration_sections().len(), 2);
     }
 }
