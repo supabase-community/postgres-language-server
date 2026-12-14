@@ -82,3 +82,79 @@ begin
   return total + d.id;
 end
 $$;
+
+-- Records read in a loop that a later statement of the loop assigns, where the first read may
+-- come after an assignment.
+create function unassigned_loops(n int) returns int language plpgsql as $$
+declare
+  a record;
+  b record;
+  c record;
+  d record;
+  e record;
+  f record;
+  g record;
+  k int;
+  total int := 0;
+begin
+  -- Assigned before the loop.
+  select 0 as id into a;
+  loop
+    total := total + a.id;
+    select total + 1 as id into a;
+    exit when a.id > 3;
+  end loop;
+  -- Assigned before the loop on some paths.
+  if n > 0 then
+    select n as id into b;
+  end if;
+  while total < n loop
+    total := total + b.id;
+    select total + 1 as id into b;
+  end loop;
+  -- Assigned before the read in a run that a `CONTINUE` ends.
+  loop
+    if total < n then
+      select total as id into c;
+      total := total + 1;
+      continue;
+    end if;
+    total := total + c.id;
+    exit;
+  end loop;
+  -- Assigned in an inner loop that an `EXIT` may leave before the assignment.
+  loop
+    loop
+      exit when total > n;
+      select total as id into d;
+      exit;
+    end loop;
+    total := total + d.id;
+    exit when total > 2 * n;
+  end loop;
+  -- Read in an inner loop that may not run, assigned after it in the outer loop.
+  for i in 1..n loop
+    for j in 2..i loop
+      total := total + e.id;
+    end loop;
+    select i as id into e;
+  end loop;
+  -- Read and assigned in different branches.
+  foreach k in array array[1, 2] loop
+    if k > 1 then
+      total := total + f.id;
+    else
+      select k as id into f;
+    end if;
+  end loop;
+  -- Assigned in an earlier branch, which an earlier run may take.
+  foreach k in array array[1, 2] loop
+    if k = 1 then
+      select k as id into g;
+    else
+      total := total + g.id;
+    end if;
+  end loop;
+  return total;
+end
+$$;

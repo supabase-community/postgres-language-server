@@ -15,10 +15,12 @@ and isn't reported. Reading or assigning one of its fields before fails with
 `55000 object_not_in_prerequisite_state`, `record "r" is not assigned yet`
 ([`instantiate_empty_record_variable`](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L7810)). The rule reports records that nothing assigns,
 so that every use of their fields fails, at their declaration, and the statements that
-use a field of a record that no statement assigns on any path to them, see
-[`PlpgsqlFlow::last_assignment`](pgls_query_ext::plpgsql_flow::PlpgsqlFlow::last_assignment). A record assigned on only some of the paths, like in an
-`IF`, or later in a loop, may be assigned there, and isn't reported. A variable of a
-composite type isn't reported: its fields are `NULL` until it is assigned.
+use a field of a record that no statement assigns on any path to their first run, see
+[`PlpgsqlFlow::last_assignment_on_first_visit`](pgls_query_ext::plpgsql_flow::PlpgsqlFlow::last_assignment_on_first_visit), like a read in a loop before the
+statement of the loop that assigns the record. A record assigned on only some of the paths,
+like in an `IF` before, or after an `IF` in a loop that the read is in, may be assigned
+there, and isn't reported. A variable of a composite type isn't reported: its fields are
+`NULL` until it is assigned.
 
 ## Examples
 

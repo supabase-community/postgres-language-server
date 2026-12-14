@@ -19,14 +19,16 @@ declare_lint_rule! {
     /// `55000 object_not_in_prerequisite_state`, `record "r" is not assigned yet`
     /// ([`instantiate_empty_record_variable`]). The rule reports records that nothing assigns,
     /// so that every use of their fields fails, at their declaration, and the statements that
-    /// use a field of a record that no statement assigns on any path to them, see
-    /// [`PlpgsqlFlow::last_assignment`]. A record assigned on only some of the paths, like in an
-    /// `IF`, or later in a loop, may be assigned there, and isn't reported. A variable of a
-    /// composite type isn't reported: its fields are `NULL` until it is assigned.
+    /// use a field of a record that no statement assigns on any path to their first run, see
+    /// [`PlpgsqlFlow::last_assignment_on_first_visit`], like a read in a loop before the
+    /// statement of the loop that assigns the record. A record assigned on only some of the paths,
+    /// like in an `IF` before, or after an `IF` in a loop that the read is in, may be assigned
+    /// there, and isn't reported. A variable of a composite type isn't reported: its fields are
+    /// `NULL` until it is assigned.
     ///
     /// [`exec_stmt_block`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L1729
     /// [`instantiate_empty_record_variable`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L7810
-    /// [`PlpgsqlFlow::last_assignment`]: pgls_query_ext::plpgsql_flow::PlpgsqlFlow::last_assignment
+    /// [`PlpgsqlFlow::last_assignment_on_first_visit`]: pgls_query_ext::plpgsql_flow::PlpgsqlFlow::last_assignment_on_first_visit
     ///
     /// ## Examples
     ///
@@ -185,7 +187,7 @@ impl LinterRule for NoUnassignedRecord {
         }
 
         // The statements that use a field of a record that is assigned somewhere, but not before
-        // them on any path.
+        // them on any path to their first run.
         let flow = plpgsql.flow();
         field_targets.sort_unstable_by_key(|read| (read.statement, read.datum));
         let mut uses: Vec<PlpgsqlFieldRead> = plpgsql
@@ -210,8 +212,12 @@ impl LinterRule for NoUnassignedRecord {
                 .statements
                 .get(read.statement)
                 .is_some_and(|statement| statement.reachable)
-                && flow.last_assignment(&statements, read.datum, assignments, read.statement)
-                    == LastAssignment::Initial;
+                && flow.last_assignment_on_first_visit(
+                    &statements,
+                    read.datum,
+                    assignments,
+                    read.statement,
+                ) == LastAssignment::Initial;
             if !unassigned
                 || !(field_targets
                     .binary_search_by_key(&(read.statement, read.datum), |target| {
