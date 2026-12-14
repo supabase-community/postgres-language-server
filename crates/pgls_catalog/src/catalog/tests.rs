@@ -2470,19 +2470,96 @@ mod typing_overlay_tests {
                 .collect::<Vec<_>>(),
             [(&int4, &int4, &int4)]
         );
-        // An operator we can't describe, and one whose commutator Postgres creates as a shell,
-        // leave the operators incomplete.
-        for sql in [
+        // An operator we can't describe leaves the operators incomplete.
+        let mut incomplete = catalog.clone();
+        apply(
+            &mut incomplete,
             "create operator public.#! (leftarg = int, rightarg = int, function = no_such_function);",
-            "create operator public.#! (leftarg = int, rightarg = int, function = int4pl, commutator = !#);",
-        ] {
-            let mut catalog = catalog.clone();
-            apply(&mut catalog, sql, &path);
-            assert!(!operators(&catalog).complete, "{sql}");
-        }
+            &path,
+        );
+        assert!(!operators(&incomplete).complete);
         apply(&mut catalog, "do $$ begin null; end $$;", &path);
         assert!(catalog.is_tainted());
         assert!(!catalog.function_candidates(None, "abs", &path).complete);
+    }
+
+    /// Operator typing sees the operators the file leaves after each statement: the shell of a
+    /// commutator, the operator that fills it in, and those that `DROP OPERATOR` and
+    /// `ALTER OPERATOR` leave.
+    #[pgls_test_utils::db_test]
+    async fn operator_typing_follows_each_operator_statement(test_db: PgPool) {
+        use crate::OperatorKind;
+        use crate::typing::{Selection, select_operator};
+
+        let path = path(&["public"]);
+        let mut catalog = database_catalog(&test_db).await;
+        let int4 = Type::Named(type_id(&catalog, "int4", &path));
+        let bool_ = Type::Named(type_id(&catalog, "bool", &path));
+        // The result type of `left name right`, by name.
+        let typed = |catalog: &Catalog, left: &Type, name: &str, right: &Type| match select_operator(
+            catalog,
+            None,
+            name,
+            OperatorKind::Infix,
+            Some(left),
+            right,
+            &path,
+        ) {
+            Selection::Match(resolved) if resolved.result == Some(bool_.clone()) => "bool",
+            Selection::Match(_) => "other",
+            Selection::NoMatch => "no operator",
+            Selection::Ambiguous => "ambiguous",
+            Selection::Unknown => "unknown",
+        };
+        apply(
+            &mut catalog,
+            "create schema app;
+             create function before(int, bool) returns bool immutable language sql as 'select $2';
+             create function after(bool, int) returns bool immutable language sql as 'select $1';
+             create operator <%% (leftarg = int, rightarg = bool, function = before, commutator = %%>);",
+            &path,
+        );
+        assert_eq!(typed(&catalog, &int4, "<%%", &bool_), "bool");
+        // Postgres rejects the shell: "operator is only a shell".
+        assert_eq!(typed(&catalog, &bool_, "%%>", &int4), "unknown");
+        assert_eq!(typed(&catalog, &int4, "%%>", &int4), "no operator");
+
+        apply(
+            &mut catalog,
+            "create operator %%> (leftarg = bool, rightarg = int, function = after, commutator = <%%);",
+            &path,
+        );
+        assert_eq!(typed(&catalog, &bool_, "%%>", &int4), "bool");
+
+        apply(&mut catalog, "drop operator <%% (int, bool);", &path);
+        assert_eq!(typed(&catalog, &int4, "<%%", &bool_), "no operator");
+
+        apply(
+            &mut catalog,
+            "alter operator %%> (bool, int) set (restrict = eqsel, join = eqjoinsel);",
+            &path,
+        );
+        assert_eq!(typed(&catalog, &bool_, "%%>", &int4), "bool");
+
+        apply(
+            &mut catalog,
+            "alter operator %%> (bool, int) set schema app;",
+            &path,
+        );
+        assert_eq!(typed(&catalog, &bool_, "%%>", &int4), "no operator");
+        let app = ["app".to_owned()];
+        assert!(matches!(
+            select_operator(
+                &catalog,
+                None,
+                "%%>",
+                OperatorKind::Infix,
+                Some(&bool_),
+                &int4,
+                &app
+            ),
+            Selection::Match(_)
+        ));
     }
 
     #[pgls_test_utils::db_test]
@@ -2729,7 +2806,8 @@ fn snapshot_json_needs_the_typing_metadata() {
     );
 }
 
-/// A database with the types `int4` and `bool`, for operators.
+/// A database with the schemas `public` and `app`, the types `int4` and `bool`, the operator
+/// `public.=== (int4, int4)` and the shell operator `public.=!= (int4, int4)`, for operators.
 fn operator_catalog_after(sql: &str) -> Catalog {
     let builtin = |id: i64, name: &str| crate::PostgresType {
         id,
@@ -2738,9 +2816,23 @@ fn operator_catalog_after(sql: &str) -> Catalog {
         typtype: "b".into(),
         ..Default::default()
     };
+    let operator = |oid: i64, name: &str, result: i64, volatility: &str| crate::PostgresOperator {
+        oid,
+        schema: "public".into(),
+        name: name.into(),
+        kind: "infix".into(),
+        left: 23,
+        right: 23,
+        result,
+        volatility: volatility.into(),
+    };
     let snapshot = Snapshot {
-        schemas: vec![schema("public"), schema("pg_catalog")],
+        schemas: vec![schema("public"), schema("app"), schema("pg_catalog")],
         types: vec![builtin(16, "bool"), builtin(23, "int4")],
+        operators: vec![
+            operator(20000, "===", 16, "i"),
+            operator(20001, "=!=", 0, ""),
+        ],
         typing_metadata: true,
         ..Default::default()
     };
@@ -2817,14 +2909,11 @@ fn created_operators_have_the_signature_of_their_function() {
     );
 
     // Operators we can't describe leave the operators incomplete: an unknown function or type,
-    // a function without those argument types, and a commutator or negator that Postgres may
-    // create as a shell.
+    // and a function without those argument types.
     for sql in [
         "create operator <~> (leftarg = int, rightarg = int, function = missing);",
         "create operator <~> (leftarg = int, rightarg = unknown_type, function = same);",
         "create operator <~> (leftarg = int, rightarg = bool, function = same);",
-        "create operator <~> (leftarg = int, rightarg = int, function = same, commutator = ~>);",
-        "create operator <~> (leftarg = int, rightarg = int, function = same, negator = !<~>);",
     ] {
         let catalog = operator_catalog_after(&format!(
             "create function same(int, int) returns bool language sql as 'select $1 = $2'; {sql}"
@@ -2836,4 +2925,267 @@ fn created_operators_have_the_signature_of_their_function() {
             "{sql}"
         );
     }
+}
+
+/// The operators with a name that the catalog lists, by `(schema, left, right, shell)`, and
+/// whether they are all of them.
+type ListedOperators = (Vec<(String, Option<i64>, Option<i64>, bool)>, bool);
+
+fn listed_operators(catalog: &Catalog, name: &str) -> ListedOperators {
+    use crate::OperatorKind;
+    use crate::typing::TypeId;
+
+    let id = |ty: &Option<TypeId>| match ty {
+        Some(TypeId::Snapshot(id)) => Some(*id),
+        _ => None,
+    };
+    let mut items = Vec::new();
+    let mut complete = true;
+    for kind in [OperatorKind::Infix, OperatorKind::Prefix] {
+        let candidates = catalog.operator_candidates(None, name, kind, &path(&["public", "app"]));
+        complete &= candidates.complete;
+        items.extend(candidates.items.iter().map(|operator| {
+            (
+                operator.schema.clone(),
+                id(&operator.left),
+                id(&operator.right),
+                operator.result.is_none(),
+            )
+        }));
+    }
+    (items, complete)
+}
+
+/// `CREATE OPERATOR` creates a shell operator for a commutator or negator that doesn't exist,
+/// unless it is the operator itself ([`OperatorCreate`], [`get_other_operator`]). A later
+/// `CREATE OPERATOR` fills in the shell.
+///
+/// [`OperatorCreate`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_operator.c#L321
+/// [`get_other_operator`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_operator.c#L622
+#[test]
+fn commutators_and_negators_that_dont_exist_are_shells() {
+    let functions = "create function same(int, int) returns bool language sql as 'select $1 = $2';
+         create function before(int, bool) returns bool language sql as 'select true';
+         create function after(bool, int) returns bool language sql as 'select true';
+         create function plus(int, int) returns int language sql as 'select $1 + $2';
+         create function negate(int) returns int language sql as 'select -$1';";
+    let after = |sql: &str| operator_catalog_after(&format!("{functions} {sql}"));
+    let public = |left, right, shell| ("public".to_owned(), left, right, shell);
+
+    // A commutator that doesn't exist is a shell with the argument types swapped, in the
+    // schema the name says.
+    let catalog = after(
+        "create operator <~ (leftarg = int, rightarg = bool, function = before, commutator = ~>);
+         create operator <~~ (leftarg = int, rightarg = bool, function = before, commutator = operator(app.~~>));",
+    );
+    assert_eq!(
+        listed_operators(&catalog, "<~"),
+        (vec![public(Some(23), Some(16), false)], true)
+    );
+    assert_eq!(
+        listed_operators(&catalog, "~>"),
+        (vec![public(Some(16), Some(23), true)], true)
+    );
+    assert_eq!(
+        listed_operators(&catalog, "~~>"),
+        (vec![("app".to_owned(), Some(16), Some(23), true)], true)
+    );
+
+    // The operator that fills in the shell takes its place.
+    let catalog = after(
+        "create operator <~ (leftarg = int, rightarg = bool, function = before, commutator = ~>);
+         create operator ~> (leftarg = bool, rightarg = int, function = after, commutator = <~);",
+    );
+    assert_eq!(
+        listed_operators(&catalog, "<~"),
+        (vec![public(Some(23), Some(16), false)], true)
+    );
+    assert_eq!(
+        listed_operators(&catalog, "~>"),
+        (vec![public(Some(16), Some(23), false)], true)
+    );
+    // So does one that fills in a shell of the database.
+    let catalog = after("create operator =!= (leftarg = int, rightarg = int, function = same);");
+    assert_eq!(
+        listed_operators(&catalog, "=!="),
+        (vec![public(Some(23), Some(23), false)], true)
+    );
+
+    // A commutator or negator that exists makes no shell.
+    let catalog = after(
+        "create operator !=== (leftarg = int, rightarg = int, function = same, commutator = ===, negator = ===);",
+    );
+    assert_eq!(
+        listed_operators(&catalog, "==="),
+        (vec![public(Some(23), Some(23), false)], true)
+    );
+    // The commutator is looked up in the search path, and its shell made in the schema where
+    // new objects go, even for an operator of another schema.
+    let catalog = after(
+        "create operator app.<~> (leftarg = int, rightarg = int, function = same, commutator = <~>);",
+    );
+    assert_eq!(
+        listed_operators(&catalog, "<~>"),
+        (
+            vec![
+                public(Some(23), Some(23), true),
+                ("app".to_owned(), Some(23), Some(23), false)
+            ],
+            true
+        )
+    );
+
+    // An operator that is its own commutator makes no shell, but one with other argument types
+    // is another operator.
+    let catalog = after(
+        "create operator <~> (leftarg = int, rightarg = int, function = same, commutator = <~>);
+         create operator <~> (leftarg = int, rightarg = bool, function = before, commutator = <~>);",
+    );
+    assert_eq!(
+        listed_operators(&catalog, "<~>"),
+        (
+            vec![
+                public(Some(23), Some(23), false),
+                public(Some(16), Some(23), true),
+                public(Some(23), Some(16), false),
+            ],
+            true
+        )
+    );
+
+    // A negator that doesn't exist is a shell with the same argument types.
+    let catalog = after(
+        "create operator <~> (leftarg = int, rightarg = int, function = same, negator = !<~>);",
+    );
+    assert_eq!(
+        listed_operators(&catalog, "!<~>"),
+        (vec![public(Some(23), Some(23), true)], true)
+    );
+
+    // Postgres rejects these, so they create nothing: an operator that exists, a commutator of a
+    // prefix operator, a negator of an operator that doesn't return a boolean, and an operator
+    // that is its own negator, also as the shell it fills in.
+    for sql in [
+        "create operator === (leftarg = int, rightarg = int, function = same, commutator = ~>);",
+        "create operator ~ (rightarg = int, function = negate, commutator = ~>);",
+        "create operator ~ (leftarg = int, rightarg = int, function = plus, negator = ~>);",
+        "create operator ~ (leftarg = int, rightarg = int, function = same, commutator = ~>, negator = ~);",
+        "create operator =!= (leftarg = int, rightarg = int, function = same, commutator = ~>, negator = =!=);",
+    ] {
+        let catalog = after(sql);
+        assert_eq!(listed_operators(&catalog, "~>"), (vec![], true), "{sql}");
+        assert_eq!(listed_operators(&catalog, "~").1, true, "{sql}");
+        assert!(
+            listed_operators(&catalog, "~").0.is_empty()
+                && listed_operators(&catalog, "=!=").0 == [public(Some(23), Some(23), true)],
+            "{sql}"
+        );
+    }
+
+    // Without the operators of the database, we don't know whether the commutator exists.
+    let catalog = after(
+        "do $$ begin null; end $$;
+         create operator <~ (leftarg = int, rightarg = bool, function = before, commutator = ~>);",
+    );
+    assert!(!listed_operators(&catalog, "~>").1);
+}
+
+/// `DROP OPERATOR` drops the operator with exactly the argument types it names, the first in
+/// the search path ([`LookupOperWithArgs`], [`RemoveOperatorById`]). `ALTER OPERATOR ... SET`
+/// changes nothing we model, and `SET SCHEMA` moves the operator ([`AlterOperator`],
+/// [`AlterObjectNamespace_internal`]).
+///
+/// [`LookupOperWithArgs`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_oper.c#L133
+/// [`RemoveOperatorById`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/operatorcmds.c#L446
+/// [`AlterOperator`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/operatorcmds.c#L495
+/// [`AlterObjectNamespace_internal`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/alter.c#L692
+#[test]
+fn dropped_altered_and_moved_operators() {
+    let functions = "create function same(int, int) returns bool language sql as 'select $1 = $2';
+         create function negate(int) returns int language sql as 'select -$1';
+         create operator <~> (leftarg = int, rightarg = int, function = same);
+         create operator <~> (rightarg = int, function = negate);
+         create operator app.<~> (leftarg = int, rightarg = int, function = same);";
+    let after = |sql: &str| operator_catalog_after(&format!("{functions} {sql}"));
+    let operator = |schema: &str, left, right| (schema.to_owned(), left, right, false);
+
+    // The operator of the first schema of the search path with those argument types.
+    let catalog = after("drop operator <~> (int, int);");
+    assert_eq!(
+        listed_operators(&catalog, "<~>"),
+        (
+            vec![
+                operator("app", Some(23), Some(23)),
+                operator("public", None, Some(23))
+            ],
+            true
+        )
+    );
+    let catalog = after("drop operator app.<~> (int4, int4), <~> (none, int);");
+    assert_eq!(
+        listed_operators(&catalog, "<~>"),
+        (vec![operator("public", Some(23), Some(23))], true)
+    );
+    // Operators of the database.
+    let catalog = after("drop operator === (int, int); drop operator =!= (int, int);");
+    assert_eq!(listed_operators(&catalog, "==="), (vec![], true));
+    assert_eq!(listed_operators(&catalog, "=!="), (vec![], true));
+    // An operator that doesn't exist drops nothing: Postgres rejects it, or skips it with
+    // `IF EXISTS`.
+    let catalog = after("drop operator if exists <~> (bool, int), === (int, bool);");
+    assert_eq!(listed_operators(&catalog, "<~>").0.len(), 3);
+    assert_eq!(listed_operators(&catalog, "===").0.len(), 1);
+    // We don't know which operator an unknown type names.
+    let catalog = after("drop operator <~> (int, unknown_type);");
+    assert!(!listed_operators(&catalog, "<~>").1);
+
+    // `ALTER OPERATOR ... SET` and `OWNER TO` change nothing we model.
+    let catalog = after(
+        "alter operator <~> (int, int) set (restrict = eqsel, join = eqjoinsel, hashes, merges);
+         alter operator === (int, int) set (commutator = ===);
+         alter operator <~> (int, int) owner to someone;",
+    );
+    assert_eq!(listed_operators(&catalog, "<~>").1, true);
+    assert_eq!(listed_operators(&catalog, "===").1, true);
+
+    // `SET SCHEMA` moves the operator, unless one with its argument types is there.
+    let catalog = after(
+        "alter operator <~> (none, int) set schema app; alter operator === (int, int) set schema app;",
+    );
+    assert_eq!(
+        listed_operators(&catalog, "<~>"),
+        (
+            vec![
+                operator("public", Some(23), Some(23)),
+                operator("app", Some(23), Some(23)),
+                operator("app", None, Some(23)),
+            ],
+            true
+        )
+    );
+    assert_eq!(
+        listed_operators(&catalog, "==="),
+        (vec![operator("app", Some(23), Some(23))], true)
+    );
+    // Postgres rejects a move to a schema with the operator, or one that doesn't exist.
+    for sql in [
+        "alter operator <~> (int, int) set schema app;",
+        "alter operator <~> (int, int) set schema missing;",
+    ] {
+        let catalog = after(sql);
+        assert_eq!(listed_operators(&catalog, "<~>").0.len(), 3, "{sql}");
+        assert_eq!(listed_operators(&catalog, "<~>").0[0].0, "public", "{sql}");
+    }
+
+    // `ROLLBACK` undoes them.
+    let catalog = after(
+        "begin;
+         drop operator === (int, int);
+         alter operator <~> (none, int) set schema app;
+         create operator <~ (leftarg = int, rightarg = int, function = same, commutator = ~>);
+         rollback;",
+    );
+    assert_eq!(listed_operators(&catalog, "===").0.len(), 1);
+    assert_eq!(listed_operators(&catalog, "<~>").0[2].0, "public");
+    assert_eq!(listed_operators(&catalog, "~>"), (vec![], true));
 }

@@ -83,8 +83,8 @@ pub struct Catalog {
     types: JournaledMap<Key, Entry<TypeInfo>>,
     /// All overloads with a given name.
     functions: JournaledMap<Key, Entry<Vec<FunctionInfo>>>,
-    /// The operators created by the file, by schema and name. Those of the database stay in the
-    /// snapshot.
+    /// The operators with a schema and name that the file changed: those of the database it kept,
+    /// then those it created. The database's operators of the other names stay in the snapshot.
     operators: JournaledMap<Key, Entry<Vec<OperatorInfo>>>,
     /// Inheritance children and partitions created or attached by the file, by parent.
     children: JournaledChildren,
@@ -437,20 +437,27 @@ impl Catalog {
 
     /// The operators with this name in a schema: those of the database, then those of the file.
     fn operators_in(&self, schema: &str, name: &str) -> Vec<OperatorInfo> {
-        let mut operators = self
-            .base_for(schema)
-            .and_then(|(base, database_schema)| base.operators(database_schema, name))
-            .unwrap_or_default()
-            .to_vec();
+        let mut operators = self.stored_operators(schema, name).to_vec();
         for operator in &mut operators {
             schema.clone_into(&mut operator.schema);
         }
-        if !self.operators.is_empty()
-            && let Some(Entry::Defined(created)) = self.operators.get(&key(schema, name))
-        {
-            operators.extend(created.iter().cloned());
-        }
         operators
+    }
+
+    /// [`Catalog::operators_in`] without copying them. Those of the database have the schema
+    /// they have in the database, which a rename may have changed.
+    fn stored_operators(&self, schema: &str, name: &str) -> &[OperatorInfo] {
+        if !self.operators.is_empty()
+            && let Some(Entry::Defined(operators)) = self.operators.get(&key(schema, name))
+        {
+            return operators;
+        }
+        let Some(base) = self.base.as_deref() else {
+            return &[];
+        };
+        self.base_for(schema)
+            .and_then(|(_, database_schema)| base.operators(database_schema, name))
+            .unwrap_or_default()
     }
 
     /// Looks `name` up in the schemas of the search path, in order.
@@ -637,6 +644,14 @@ impl Catalog {
                 .find(|schema| matches!(self.functions_in(schema, name), Lookup::Found(_)))
                 .map(|schema| (schema, name.to_owned())),
         }
+    }
+}
+
+/// The schemas searched for an operator: its own, or those of the search path.
+fn operator_schemas(schema: Option<&str>, search_path: &[String]) -> Vec<String> {
+    match schema {
+        Some(schema) => vec![schema.to_owned()],
+        None => function_search_path(search_path).collect(),
     }
 }
 
@@ -919,10 +934,7 @@ impl Catalog {
                 complete: false,
             };
         };
-        let schemas: Vec<String> = match schema {
-            Some(s) => vec![s.to_owned()],
-            None => function_search_path(search_path).collect(),
-        };
+        let schemas = operator_schemas(schema, search_path);
         let items = schemas
             .iter()
             .flat_map(|s| self.operators_in(s, name))
@@ -930,14 +942,87 @@ impl Catalog {
             .collect();
         Candidates {
             items,
-            complete: !self.lookups_tainted()
-                && !self.operators_incomplete
-                && base.snapshot().typing_metadata
-                && !schemas.iter().any(|s| {
-                    self.base_for(s).is_some_and(|(base, database_schema)| {
-                        base.has_operator_of_unknown_kind(database_schema, name)
-                    })
-                }),
+            complete: self.operators_complete(base, &schemas, name),
+        }
+    }
+
+    /// Whether the catalog knows all operators with this name in these schemas.
+    fn operators_complete(&self, base: &CatalogBase, schemas: &[String], name: &str) -> bool {
+        !self.lookups_tainted()
+            && !self.operators_incomplete
+            && base.snapshot().typing_metadata
+            && !schemas.iter().any(|s| {
+                self.base_for(s).is_some_and(|(base, database_schema)| {
+                    base.has_operator_of_unknown_kind(database_schema, name)
+                })
+            })
+    }
+
+    /// The operator with this name and exactly these argument types: in `name`'s schema, or in the
+    /// first schema of the search path that has one. Shell operators too. Port of
+    /// [`OpernameGetOprid`].
+    ///
+    /// [`OpernameGetOprid`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/namespace.c#L1785
+    fn operator(
+        &self,
+        name: QualifiedName,
+        left: Option<&TypeId>,
+        right: &TypeId,
+        search_path: &[String],
+    ) -> Lookup<OperatorInfo> {
+        let schemas = operator_schemas(name.schema, search_path);
+        if !self
+            .base
+            .as_deref()
+            .is_some_and(|base| self.operators_complete(base, &schemas, name.name))
+        {
+            return Lookup::Unknown;
+        }
+        for schema in schemas {
+            if let Some(operator) = self
+                .stored_operators(&schema, name.name)
+                .iter()
+                .find(|operator| operator.has_arguments(left, right))
+            {
+                return Lookup::Found(OperatorInfo {
+                    schema,
+                    ..operator.clone()
+                });
+            }
+        }
+        Lookup::Missing
+    }
+
+    /// The operator that `DROP OPERATOR` or `ALTER OPERATOR` names with its argument types, like
+    /// [`LookupOperWithArgs`]. Unknown if we don't know an argument type.
+    ///
+    /// [`LookupOperWithArgs`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_oper.c#L133
+    fn operator_with_args(
+        &self,
+        object: &pgls_query::protobuf::ObjectWithArgs,
+        search_path: &[String],
+    ) -> Lookup<OperatorInfo> {
+        let Some(name) = QualifiedName::of(&object.objname) else {
+            return Lookup::Unknown;
+        };
+        // `NONE` is an argument without a node.
+        let argument = |node: &pgls_query::protobuf::Node| match node.node.as_ref() {
+            None => Some(None),
+            Some(pgls_query::NodeEnum::TypeName(type_name)) => {
+                crate::typing::normalize_type_name(self, type_name, search_path)
+                    .0
+                    .map(Some)
+            }
+            Some(_) => None,
+        };
+        let [left, right] = object.objargs.as_slice() else {
+            return Lookup::Unknown;
+        };
+        match (argument(left), argument(right)) {
+            (Some(left), Some(Some(right))) => {
+                self.operator(name, left.as_ref(), &right, search_path)
+            }
+            _ => Lookup::Unknown,
         }
     }
 

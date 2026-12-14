@@ -2,7 +2,8 @@ use pgls_query::NodeEnum;
 use pgls_query::QualifiedName;
 use pgls_query::protobuf::{DefElem, DefineStmt, Node, ObjectType};
 
-use crate::catalog::{Catalog, overlay::function_info};
+use crate::catalog::Catalog;
+use crate::catalog::overlay::{OtherOperator, function_info};
 use crate::lookup::FunctionKind;
 use crate::typing::{TypeId, normalize_type_name};
 use crate::{OperatorInfo, OperatorKind};
@@ -35,9 +36,9 @@ pub(super) fn apply_define_stmt(c: &mut Catalog, n: &DefineStmt, search_path: &[
 }
 
 /// Adds the operator with its argument types, and the result type and volatility of its
-/// function. The operators are incomplete if we can't tell what the operator is, and if
-/// [`OperatorCreate`] may create a shell operator for its commutator or negator, which we don't
-/// follow.
+/// function, like [`OperatorCreate`]: after the shell operators it makes for a commutator or
+/// negator that doesn't exist. The operators are incomplete if we can't tell what the operator
+/// is, or whether its commutator or negator exists.
 ///
 /// [`OperatorCreate`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_operator.c#L321
 fn define_operator(
@@ -50,24 +51,60 @@ fn define_operator(
         c.operators_incomplete = true;
         return;
     };
-    // `get_other_operator` creates no shell for an operator that is its own commutator.
-    let shell = DefElem::find(definition, "negator").is_some()
-        || DefElem::find(definition, "commutator").is_some_and(|commutator| {
-            commutator.qualified_name().is_none_or(|commutator| {
-                commutator.name != operator.name
-                    || c.creation_schema(commutator.schema, search_path) != operator.schema
-                    || operator.left != operator.right
-            })
-        });
-    if shell {
-        c.operators_incomplete = true;
+    let Some(right) = operator.right.clone() else {
+        return;
+    };
+    let left = operator.left.clone();
+    let commutator = DefElem::find(definition, "commutator").map(DefElem::qualified_name);
+    let negator = DefElem::find(definition, "negator").map(DefElem::qualified_name);
+    // Postgres rejects a commutator of a prefix operator and a negator of an operator that
+    // doesn't return a boolean (`OperatorValidateParams`), and an operator that exists, unless
+    // it is a shell.
+    let returns_boolean = c
+        .builtin_type("bool")
+        .is_none_or(|boolean| operator.result.as_ref() == Some(&boolean));
+    if commutator.is_some() && left.is_none()
+        || negator.is_some() && !returns_boolean
+        || c.existing_operator(&operator)
+            .is_some_and(|existing| existing.result.is_some())
+    {
+        return;
+    }
+    let mut commutator_shell = None;
+    if let (Some(commutator), Some(left)) = (commutator, &left) {
+        // The commutator has the argument types swapped.
+        let other = c.other_operator(
+            commutator,
+            Some(right.clone()),
+            left.clone(),
+            &operator,
+            search_path,
+        );
+        if let OtherOperator::Shell(shell) = other {
+            commutator_shell = Some(shell);
+        }
+    }
+    if let Some(negator) = negator {
+        let itself = match c.other_operator(negator, left, right, &operator, search_path) {
+            OtherOperator::Existing(other) => other.is_same_operator(&operator),
+            OtherOperator::Itself => true,
+            OtherOperator::Shell(_) | OtherOperator::Unknown => false,
+        };
+        // Postgres rejects an operator that is its own negator, so the commutator's shell is
+        // gone too.
+        if itself {
+            if let Some(shell) = commutator_shell {
+                c.remove_operator(&shell);
+            }
+            return;
+        }
     }
     c.add_operator(operator);
 }
 
 /// The operator that `CREATE OPERATOR` creates, like [`DefineOperator`]. Its function is the one
-/// with exactly its argument types, like [`LookupFuncName`]. `None` if we don't know the types or
-/// the function, or Postgres rejects the statement.
+/// with exactly its argument types, like [`LookupFuncName`]. `None` if we don't know the types,
+/// the function or its result type, or Postgres rejects the statement.
 ///
 /// [`DefineOperator`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/operatorcmds.c#L67
 /// [`LookupFuncName`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c#L2197
@@ -115,6 +152,8 @@ fn operator_info(
                 .is_some_and(|types| types == input_types)
         })
         .filter(|function| function.kind != FunctionKind::Procedure)?;
+    // Only a shell has no result type.
+    let result = function.signature?.return_type?;
     let (schema, name) = c.creation_key(name, search_path);
     Some(OperatorInfo {
         // Not an oid of a built-in operator.
@@ -126,9 +165,7 @@ fn operator_info(
         } else {
             OperatorKind::Prefix
         },
-        result: function
-            .signature
-            .and_then(|signature| signature.return_type),
+        result: Some(result),
         volatility: function.volatility,
         left,
         right: Some(right),

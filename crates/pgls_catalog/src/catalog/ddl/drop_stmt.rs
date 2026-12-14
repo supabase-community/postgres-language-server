@@ -8,14 +8,14 @@ use crate::catalog::{Catalog, Entry, key};
 use crate::lookup::Lookup;
 
 /// `DROP TABLE`, `DROP TYPE`, `DROP FUNCTION`, and the other `DROP` statements. Models
-/// [`RemoveRelations`] and [`RemoveObjects`].
+/// [`RemoveRelations`], [`RemoveObjects`] and [`RemoveOperatorById`].
 ///
 /// [`RemoveRelations`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L1547
 /// [`RemoveObjects`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/dropcmds.c#L53
+/// [`RemoveOperatorById`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/operatorcmds.c#L446
 pub(super) fn apply_drop_stmt(c: &mut Catalog, n: &DropStmt, search_path: &[String]) {
     match n.remove_type() {
         ObjectType::ObjectCast => c.casts_incomplete = true,
-        ObjectType::ObjectOperator => c.operators_incomplete = true,
         _ => {}
     }
     for object in &n.objects {
@@ -87,6 +87,15 @@ pub(super) fn apply_drop_stmt(c: &mut Catalog, n: &DropStmt, search_path: &[Stri
             | ObjectType::ObjectAggregate => {
                 if let NodeEnum::ObjectWithArgs(function) = object {
                     c.take_function(function, search_path);
+                }
+            }
+            // `RemoveOperatorById` also clears the links of its commutator and negator to it,
+            // which we don't model.
+            ObjectType::ObjectOperator => {
+                if let NodeEnum::ObjectWithArgs(operator) = object
+                    && let Some(operator) = c.named_operator(operator, search_path)
+                {
+                    c.remove_operator(&operator);
                 }
             }
             ObjectType::ObjectSchema => {
