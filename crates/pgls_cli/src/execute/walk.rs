@@ -93,6 +93,7 @@ pub(crate) fn traverse(
     let diagnostics_not_printed = printer.not_printed_diagnostics();
     let errors = printer.errors.load(Ordering::Relaxed);
     let warnings = printer.warnings.load(Ordering::Relaxed);
+    let infos = printer.infos.load(Ordering::Relaxed);
 
     let traversal = TraversalData {
         evaluated_paths,
@@ -115,6 +116,7 @@ pub(crate) fn traverse(
     // The diagnostics beyond `--max-diagnostics` aren't printed, but still decide the exit code.
     report.errors = errors;
     report.warnings = warnings;
+    report.infos = infos;
     Ok(report)
 }
 
@@ -173,6 +175,8 @@ struct DiagnosticsPrinter {
     errors: AtomicU32,
     /// Count of the warnings, printed or not
     warnings: AtomicU32,
+    /// Count of the information and hint diagnostics, printed or not
+    infos: AtomicU32,
 }
 
 impl DiagnosticsPrinter {
@@ -185,15 +189,16 @@ impl DiagnosticsPrinter {
             fixable_diagnostics: AtomicU32::new(0),
             errors: AtomicU32::new(0),
             warnings: AtomicU32::new(0),
+            infos: AtomicU32::new(0),
         }
     }
 
-    /// Counts a diagnostic towards the errors or warnings, whether it is printed or not.
+    /// Counts a diagnostic towards the errors, warnings or infos, whether it is printed or not.
     fn count_severity(&self, severity: Severity) {
         match severity {
             Severity::Error | Severity::Fatal => self.errors.fetch_add(1, Ordering::Relaxed),
             Severity::Warning => self.warnings.fetch_add(1, Ordering::Relaxed),
-            Severity::Hint | Severity::Information => 0,
+            Severity::Hint | Severity::Information => self.infos.fetch_add(1, Ordering::Relaxed),
         };
     }
 
