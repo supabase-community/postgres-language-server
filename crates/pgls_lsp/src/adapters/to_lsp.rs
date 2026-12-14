@@ -273,4 +273,31 @@ line 7 new";
         let applied = RangeEdit::apply_all(old, 0u32.into(), &edits);
         assert_eq!(applied.as_deref(), Some(new.as_str()), "{edits:?}");
     }
+
+    /// The edits of a formatting, which changes the whitespace and the case of the keywords,
+    /// turn the document into the formatted text, also with non-ASCII text and `\r\n`.
+    #[test]
+    fn formatting_edits_apply_to_the_formatted_text() {
+        let old = "SELECT a,  'ä😀' FROM t WHERE a = 1 AND b = 2;\r\n\r\n\r\nINSERT INTO t(a) VALUES (1),(2);\r\nselect\u{a0}1;";
+        let new = "select\n  a,\n  'ä😀'\nfrom\n  t\nwhere\n  a = 1 and\n  b = 2;\n\ninsert into t (a)\nvalues\n  (1),\n  (2);\n\nselect 1;\n";
+        for encoding in [
+            PositionEncoding::Utf8,
+            PositionEncoding::Wide(WideEncoding::Utf16),
+        ] {
+            for (old, new) in [(old, new), (new, old)] {
+                let index = LineIndex::new(old);
+                let diff = TextEdit::from_unicode_words(old, new);
+                let edits: Vec<RangeEdit> = text_edits(&diff, old, &index, encoding)
+                    .unwrap()
+                    .into_iter()
+                    .map(|edit| {
+                        let range = from_lsp::text_range(&index, edit.range, encoding).unwrap();
+                        RangeEdit::new(range, edit.new_text)
+                    })
+                    .collect();
+                let applied = RangeEdit::apply_all(old, 0u32.into(), &edits);
+                assert_eq!(applied.as_deref(), Some(new), "{edits:?}");
+            }
+        }
+    }
 }
