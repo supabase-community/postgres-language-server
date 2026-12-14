@@ -214,6 +214,12 @@ pub struct TreesitterContext<'a> {
     mentioned_columns: HashMap<Option<WrappingClause<'a>>, HashSet<MentionedColumn>>,
 
     scope_tracker: ScopeTracker<'a>,
+
+    /// See [`Self::before_cursor_matches_kind`]. Computed once: the completion filters ask for
+    /// it per candidate, and each walk up the tree costs tree-sitter a search from the root.
+    before_cursor_kind: Option<&'a str>,
+    /// See [`Self::node_under_cursor_prev_sibling_kind`].
+    node_under_cursor_prev_sibling_kind: Option<&'a str>,
 }
 
 impl<'a> TreesitterContext<'a> {
@@ -242,6 +248,8 @@ impl<'a> TreesitterContext<'a> {
             possible_keywords_at_position: vec![],
             current_clause: None,
             previous_clause: None,
+            before_cursor_kind: None,
+            node_under_cursor_prev_sibling_kind: None,
         };
 
         ctx.gather_tree_context();
@@ -251,6 +259,11 @@ impl<'a> TreesitterContext<'a> {
         ctx.gather_possible_keywords_at_position();
         ctx.check_previous_clause();
         ctx.check_current_clause();
+        ctx.before_cursor_kind = ctx.find_before_cursor_kind();
+        ctx.node_under_cursor_prev_sibling_kind = ctx
+            .node_under_cursor
+            .prev_sibling()
+            .map(|sibling| sibling.kind());
 
         ctx
     }
@@ -628,7 +641,21 @@ impl<'a> TreesitterContext<'a> {
         }
     }
 
+    /// Whether the node before the cursor is of one of `kinds`: the previous sibling of the node
+    /// under the cursor, or of its closest ancestor that has one.
     pub fn before_cursor_matches_kind(&self, kinds: &[&'static str]) -> bool {
+        self.before_cursor_kind
+            .is_some_and(|kind| kinds.contains(&kind))
+    }
+
+    /// The kind of the previous sibling of the node under the cursor.
+    pub fn node_under_cursor_prev_sibling_kind(&self) -> Option<&'a str> {
+        self.node_under_cursor_prev_sibling_kind
+    }
+
+    /// See [`Self::before_cursor_matches_kind`]. Cost: O(depth of the node under the cursor)
+    /// sibling lookups, each a search down from the root in tree-sitter.
+    fn find_before_cursor_kind(&self) -> Option<&'a str> {
         let mut current = self.node_under_cursor;
 
         // move up to the parent until we're at top OR we have a prev sibling
@@ -638,9 +665,7 @@ impl<'a> TreesitterContext<'a> {
             current = parent;
         }
 
-        current
-            .prev_sibling()
-            .is_some_and(|sib| kinds.contains(&sib.kind()))
+        current.prev_sibling().map(|sibling| sibling.kind())
     }
 
     /// Verifies whether the node_under_cursor has the passed in ancestors in the right order.

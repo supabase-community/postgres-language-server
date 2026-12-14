@@ -28,7 +28,8 @@ mod markers;
 mod psql;
 mod supabase;
 
-use std::path::Path;
+use std::borrow::Cow;
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 use pgls_fs::FileSystem;
@@ -132,7 +133,7 @@ impl MigrationTool {
     /// migration, and its version.
     ///
     /// Every tool names its files the same way, `<version>_<name>.sql`, see [`numbered`].
-    pub fn file(self, path: &Path, migrations_dir: &Path) -> FileInfo {
+    pub fn file(self, path: &Path, migrations_dir: &MigrationsDir) -> FileInfo {
         numbered(path, migrations_dir, |text| self.version(text))
     }
 
@@ -270,11 +271,40 @@ impl Script {
     }
 }
 
+/// The migrations folder of a project, `migrations.migrationsDir`, with its symlinks resolved
+/// once. [`MigrationTool::file`] is asked about every file several times per run, and resolving
+/// both paths each time took about a tenth of `check` on 20,000 files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationsDir {
+    path: PathBuf,
+    /// The real path of the folder, `None` if it didn't exist when the settings were read: it is
+    /// then resolved on each use, so that a folder created later is found.
+    canonical: Option<PathBuf>,
+}
+
+impl MigrationsDir {
+    pub fn new(path: PathBuf) -> Self {
+        let canonical = path.canonicalize().ok();
+        Self { path, canonical }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn canonical(&self) -> Option<Cow<'_, Path>> {
+        match &self.canonical {
+            Some(canonical) => Some(Cow::Borrowed(canonical)),
+            None => self.path.canonicalize().ok().map(Cow::Owned),
+        }
+    }
+}
+
 /// A file in the migrations folder is a migration. Its version is the number that starts its
 /// name, `<version>_<name>.sql`, or the name of its folder, `<version>_<name>/up.sql`.
 fn numbered(
     path: &Path,
-    migrations_dir: &Path,
+    migrations_dir: &MigrationsDir,
     version: impl Fn(&str) -> Option<Version>,
 ) -> FileInfo {
     if !is_in_migrations_dir(path, migrations_dir) {
@@ -304,20 +334,29 @@ fn number(text: &str) -> Option<Version> {
     text.parse().ok().map(Version::Number)
 }
 
-/// Whether the path is inside the migrations directory.
-fn is_in_migrations_dir(path: &Path, migrations_dir: &Path) -> bool {
-    if path.starts_with(migrations_dir) {
+/// Whether the path is inside the migrations directory: below it as written, or relative to the
+/// working directory, or else once the symlinks of both are resolved.
+fn is_in_migrations_dir(path: &Path, migrations_dir: &MigrationsDir) -> bool {
+    if path.starts_with(&migrations_dir.path) {
         return true;
     }
+    // The CLI names the files relative to the working directory, while the folder is absolute.
+    // Without `..`, the absolute path is below the folder exactly when the relative one is.
+    if path.is_relative()
+        && migrations_dir.path.is_absolute()
+        && !path
+            .components()
+            .any(|component| component == Component::ParentDir)
+        && std::path::absolute(path)
+            .is_ok_and(|absolute| absolute.starts_with(&migrations_dir.path))
+    {
+        return true;
+    }
+    let Some(canonical_dir) = migrations_dir.canonical() else {
+        return false;
+    };
     path.canonicalize()
-        .ok()
-        .and_then(|canonical_child| {
-            migrations_dir
-                .canonicalize()
-                .ok()
-                .map(|canonical_dir| canonical_child.starts_with(&canonical_dir))
-        })
-        .unwrap_or(false)
+        .is_ok_and(|canonical_child| canonical_child.starts_with(&canonical_dir))
 }
 
 #[cfg(test)]
@@ -375,7 +414,11 @@ mod tests {
     }
 
     fn version_of(path: &Path, migrations_dir: &Path) -> Option<Version> {
-        let file = numbered(path, migrations_dir, number);
+        let file = numbered(
+            path,
+            &MigrationsDir::new(migrations_dir.to_path_buf()),
+            number,
+        );
         assert_eq!(file.role == Role::Migration, file.version.is_some());
         file.version
     }
@@ -436,7 +479,7 @@ mod tests {
         let migrations_dir = PathBuf::from("/tmp/migrations");
         let path = migrations_dir.join("not_a_migration.sql");
 
-        let file = numbered(&path, &migrations_dir, number);
+        let file = numbered(&path, &MigrationsDir::new(migrations_dir), number);
         assert_eq!(file.role, Role::Migration);
         assert_eq!(file.version, None);
     }
@@ -446,8 +489,54 @@ mod tests {
         let migrations_dir = PathBuf::from("/tmp/migrations");
         let path = PathBuf::from("/tmp/other/1234567890_create_users.sql");
 
-        let file = numbered(&path, &migrations_dir, number);
+        let file = numbered(&path, &MigrationsDir::new(migrations_dir), number);
         assert_eq!(file.role, Role::Other);
         assert_eq!(file.version, None);
+    }
+
+    #[test]
+    fn a_relative_path_below_the_working_directory_is_in_it() {
+        let working_directory = std::env::current_dir().unwrap();
+        let migrations_dir = MigrationsDir::new(working_directory.join("migrations"));
+        let file = numbered(
+            Path::new("migrations/0001_init.sql"),
+            &migrations_dir,
+            number,
+        );
+        assert_eq!(file.role, Role::Migration);
+        assert_eq!(file.version, Some(Version::Number(1)));
+
+        let file = numbered(Path::new("other/0001_init.sql"), &migrations_dir, number);
+        assert_eq!(file.role, Role::Other);
+        // `..` can leave the folder, so it is only below it once resolved.
+        let file = numbered(
+            Path::new("migrations/../other/0001_init.sql"),
+            &migrations_dir,
+            number,
+        );
+        assert_eq!(file.role, Role::Other);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_reached_through_a_symlink_is_in_the_folder() {
+        let temp_dir = setup();
+        let migrations_dir = temp_dir.path().join("migrations");
+        fs::create_dir(&migrations_dir).unwrap();
+        fs::write(migrations_dir.join("0001_init.sql"), "").unwrap();
+        let link = temp_dir.path().join("link");
+        std::os::unix::fs::symlink(&migrations_dir, &link).unwrap();
+
+        let migrations_dir = MigrationsDir::new(migrations_dir);
+        let file = numbered(&link.join("0001_init.sql"), &migrations_dir, number);
+        assert_eq!(file.role, Role::Migration);
+        // A folder created after the settings were read is still found.
+        let later = MigrationsDir::new(temp_dir.path().join("later"));
+        fs::create_dir(temp_dir.path().join("later")).unwrap();
+        fs::write(temp_dir.path().join("later/0002_b.sql"), "").unwrap();
+        std::os::unix::fs::symlink(temp_dir.path().join("later"), temp_dir.path().join("link2"))
+            .unwrap();
+        let file = numbered(&temp_dir.path().join("link2/0002_b.sql"), &later, number);
+        assert_eq!(file.role, Role::Migration);
     }
 }
