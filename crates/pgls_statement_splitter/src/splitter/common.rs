@@ -194,14 +194,17 @@ impl Splitter<'_> {
 
     /// Whether the `(` at the current token opens a query in parentheses rather than a list of
     /// names, e.g. the columns of `INSERT INTO t (...)` or the options of `EXPLAIN (...)`:
-    /// `SELECT` and `WITH` are reserved, a `(` can't start a name, and a name `values` isn't
-    /// followed by `(`. Looks at most two tokens ahead.
+    /// `SELECT`, `TABLE` and `WITH` are reserved, a `(` can't start a name, and a name `values`
+    /// isn't followed by `(`. Looks at most two tokens ahead.
     ///
     /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12827
     /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11986
     pub(crate) fn at_parenthesised_query(&self) -> bool {
         match self.look_ahead() {
-            SyntaxKind::SELECT_KW | SyntaxKind::WITH_KW | SyntaxKind::L_PAREN => true,
+            SyntaxKind::SELECT_KW
+            | SyntaxKind::TABLE_KW
+            | SyntaxKind::WITH_KW
+            | SyntaxKind::L_PAREN => true,
             SyntaxKind::VALUES_KW => self.nth(2) == SyntaxKind::L_PAREN,
             _ => false,
         }

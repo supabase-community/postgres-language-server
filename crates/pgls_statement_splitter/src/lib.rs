@@ -1330,6 +1330,12 @@ mod tests {
             .expect_statements(vec!["explain (values (1))", "select 2"]);
         Tester::from("explain (select 1) union select 2")
             .expect_statements(vec!["explain (select 1) union select 2"]);
+        // `TABLE` is reserved, so `(TABLE off)` is a query rather than an option `table` set to
+        // `off`. Found by the `splitter_vs_parser` fuzz target.
+        Tester::from("EXPLAIN (TABLE OFF)\nSELECT 1;")
+            .expect_statements(vec!["EXPLAIN (TABLE OFF)", "SELECT 1;"]);
+        Tester::from("explain (table t) select 2")
+            .expect_statements(vec!["explain (table t)", "select 2"]);
     }
 
     #[test]
@@ -1712,6 +1718,8 @@ SELECT 1",
             "insert into t table u *",
             "insert into t overriding system value table s.u",
             "with c as (select 1) insert into t table u",
+            "insert into t (table u)",
+            "with c as (select 1) (table u)",
             "create table t as table u",
         ] {
             Tester::from(format!("{insert}\nselect a").as_str())
@@ -3650,6 +3658,13 @@ VALUES
             Some(&ParenSignature { close: 0, open: 1 })
         );
         assert_eq!(split_edited(old, &previous, &new), expected);
+
+        // The same with a `(` and a blank line typed at the start of the text. Found by the
+        // `split_edited` search of the Nightly of 2026-12-13, before #1775.
+        let old = "create;a;copy from stdin;\n\\.";
+        let new = format!("(\n\n{old}");
+        let previous = split(old);
+        assert_eq!(split_edited(old, &previous, &new), split(&new));
     }
 
     /// The parentheses typed above COPY data that keep it data: a `)` that closes no `(`, and a
