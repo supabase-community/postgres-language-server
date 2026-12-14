@@ -22,14 +22,7 @@ select
 
   coalesce(rel_counts.table_count, 0) as "table_count!",
   coalesce(rel_counts.view_count, 0) as "view_count!",
-  coalesce(proc_counts.function_count, 0) as "function_count!",
-
-  coalesce(
-  (select pg_size_pretty(sum(pg_total_relation_size(c.oid)))
-    from pg_class c 
-    where c.relnamespace = n.oid and c.relkind in ('r', 'i', 'm')),
-  '0 bytes'
-) as "total_size!"
+  coalesce(proc_counts.function_count, 0) as "function_count!"
 from
   pg_namespace n
   join pg_roles u on n.nspowner = u.oid

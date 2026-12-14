@@ -1,0 +1,87 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select\n  n.oid :: int8 as \"id!\",\n  n.nspname as name,\n  u.rolname as \"owner!\",\n  obj_description(n.oid, 'pg_namespace') as \"comment\",\n\n  coalesce((\n    select array_agg(grantee::regrole::text)\n    from aclexplode(n.nspacl)\n    where privilege_type = 'USAGE'\n    and grantee::regrole::text <> ''\n    and grantee::regrole::text <> '-'\n  ), ARRAY[]::text[]) as \"allowed_users!\",\n\n  coalesce((\n    select array_agg(grantee::regrole::text)\n    from aclexplode(n.nspacl)\n    where privilege_type = 'CREATE'\n    and grantee::regrole::text <> ''\n    and grantee::regrole::text <> '-'\n  ), ARRAY[]::text[]) as \"allowed_creators!\",\n\n  coalesce(rel_counts.table_count, 0) as \"table_count!\",\n  coalesce(rel_counts.view_count, 0) as \"view_count!\",\n  coalesce(proc_counts.function_count, 0) as \"function_count!\"\nfrom\n  pg_namespace n\n  join pg_roles u on n.nspowner = u.oid\n  -- Count each catalog once, grouped by schema, instead of once per schema.\n  left join (\n    select\n      c.relnamespace,\n      count(*) filter (where c.relkind = 'r') as table_count,\n      count(*) filter (where c.relkind = 'v') as view_count\n    from pg_class c\n    where c.relkind in ('r', 'v')\n    group by c.relnamespace\n  ) rel_counts on rel_counts.relnamespace = n.oid\n  left join (\n    select p.pronamespace, count(*) as function_count\n    from pg_proc p\n    group by p.pronamespace\n  ) proc_counts on proc_counts.pronamespace = n.oid\nwhere\n  (\n    pg_has_role(n.nspowner, 'USAGE')\n    or has_schema_privilege(n.oid, 'CREATE, USAGE')\n  )\n  and not pg_catalog.starts_with(n.nspname, 'pg_temp_')\n  and not pg_catalog.starts_with(n.nspname, 'pg_toast_temp_');",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Name",
+        "origin": {
+          "Table": {
+            "table": "pg_namespace",
+            "name": "nspname"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "owner!",
+        "type_info": "Name",
+        "origin": {
+          "Table": {
+            "table": "pg_roles",
+            "name": "rolname"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "comment",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "allowed_users!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "allowed_creators!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "table_count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "view_count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "function_count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      false,
+      true,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "45c45f73a683a41182fce0e4a66dd9e93389f52f897bd2efe19ffd144dab6974"
+}
