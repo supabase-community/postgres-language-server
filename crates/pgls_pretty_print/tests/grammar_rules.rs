@@ -8,7 +8,7 @@
 //! regression statement has (#1582). `LrParser::keyword_list_sentences` goes a level further in
 //! lists of keyword options, like `INCLUDING ALL EXCLUDING COMMENTS`, and
 //! `LrParser::nested_pair_sentences` puts the pairs of a statement inside each statement that
-//! takes it, like a SELECT in `CREATE VIEW a AS`.
+//! takes it, like a SELECT in `CREATE VIEW a AS` or `COPY (...) TO`.
 //!
 //! A refusal of the printer fails the test too: it leaves a statement as written for a comment it
 //! can't place or an empty string `''` the AST doesn't keep (`FormatError`), and a sentence has
@@ -16,7 +16,8 @@
 //!
 //! A sentence of the grammar that Postgres doesn't parse as one statement in any of the spellings
 //! `LrParser::rule_sentences` tries is skipped: the precedences and the actions of `gram.y` reject
-//! some. Takes about a second in debug for the rules and two for the pairs.
+//! some. Takes about a second in debug for the rules, two for the pairs and three for the nested
+//! pairs.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 

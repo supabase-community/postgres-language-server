@@ -12,7 +12,10 @@
 //! `(` can also open a list, like `EXPLAIN (TABLE a)`: the pairs only reach `select_with_parens`
 //! with its shortest SELECT inside, so the sentence of each rule that is a SELECT is put there,
 //! and the chains put a few rules of the SELECT there and in the other places of the pairs, like
-//! `TABLE a` after CTEs in a view.
+//! `TABLE a` after CTEs in a view. The places of a statement include those of a rule that takes it
+//! alone, like `COPY (...) TO` and a CTE for `PreparableStmt: SelectStmt`, and the nested pairs
+//! before a `(` come again after each optional clause that can end the text before it, like
+//! `SEARCH` at the end of the CTEs in `WITH a AS (SELECT) SEARCH ... (SELECT)` in a view.
 
 use pgls_pretty_print::normalize_ast;
 use pgls_query::{LrParser, NodeEnum, RuleSentence};
