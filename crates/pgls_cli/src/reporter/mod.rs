@@ -90,6 +90,9 @@ pub(crate) struct Report {
     pub infos: u32,
     pub skipped_diagnostics: u32,
     pub traversal: Option<TraversalData>,
+    /// The diagnostics of the files that the traversal rendered for the terminal reporter as it
+    /// went, printed after `diagnostics`. Only the terminal reporter prints them.
+    pub rendered: Vec<u8>,
 }
 
 impl Report {
@@ -108,6 +111,7 @@ impl Report {
             infos,
             skipped_diagnostics,
             traversal,
+            rendered: Vec::new(),
         }
     }
 
@@ -245,5 +249,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The terminal reporter prints the diagnostics that the traversal rendered after the
+    /// others, which come from outside the traversal, like the errors of the configuration.
+    #[test]
+    fn terminal_reporter_prints_the_rendered_diagnostics_after_the_others() {
+        let mut report = Report::new(vec![diagnostic("config.sql")], Duration::ZERO, 0, None);
+        report.rendered = b"rendered.sql\n".to_vec();
+        let mut reporter = Reporter {
+            config: ReportConfig {
+                mode: ReportMode::Terminal,
+                verbose: false,
+                diagnostic_level: Severity::Hint,
+            },
+        };
+        let mut console = BufferConsole::default();
+        reporter.report(&mut console, "check", &report).unwrap();
+
+        let output: String = console
+            .out_buffer
+            .iter()
+            .map(|message| StdDisplay(&message.content).to_string())
+            .collect();
+        let config = output.find("config.sql").unwrap();
+        let rendered = output.find("rendered.sql").unwrap();
+        assert!(config < rendered, "{output}");
     }
 }

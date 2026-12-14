@@ -3,7 +3,8 @@
 //! - Per statement text: the parse results and the tree-sitter trees. An edit only drops what
 //!   was cached for the statements it removed, see [`DocumentCache::remove_statements`].
 //! - Per [`CacheKey`]: what also depends on the settings and the database, like the analysis of
-//!   the document. It is dropped when the key changes, and the analysis when the content does.
+//!   the document. It is dropped when the key changes. When the content changes, the analysis is
+//!   kept to resume the next one from, see [`LintCache`].
 //!
 //! All of it can be recomputed. [`DocumentCache::usage`] says how much a document keeps, and
 //! the workspace drops the caches of the least recently used documents when all of them keep more
@@ -15,6 +16,7 @@ use std::sync::{
 };
 
 use parking_lot::{Mutex, MutexGuard};
+use pgls_analyser::AnalysisCheckpoint;
 use pgls_catalog::CatalogBase;
 use pgls_query_ext::plpgsql_body::PlpgsqlBody;
 
@@ -24,11 +26,13 @@ use super::{StatementId, analysis::DocumentAnalysis};
 use crate::workspace::ProjectKey;
 
 mod budget;
+mod lint;
 mod parse;
 mod tree;
 mod walk;
 
 pub(crate) use budget::CacheBudget;
+pub(crate) use lint::{LintCache, LintContext, LintResumption};
 pub(crate) use parse::{Embedded, ParseResult};
 use parse::{ParseEntries, PgQueryStore};
 use tree::TreeSitterStore;
@@ -45,7 +49,7 @@ pub(crate) use walk::{ContentChange, MigrationContext, ResolvedStatement, WalkCa
 /// open files of 5,000 statements each kept 2.7 GB.
 pub const DOCUMENT_CACHE_ENTRIES_MAX: usize = 20_000;
 
-/// What a walk checkpoint counts as in [`DocumentCache::usage`]. It copies the maps of the
+/// What a walk or lint checkpoint counts as in [`DocumentCache::usage`]. It copies the maps of the
 /// objects that the file changed before it, about 100 bytes per object, so a checkpoint after
 /// the 5,000 tables of a 20,000-statement file takes about as much as 50 entries.
 const CHECKPOINT_ENTRIES: usize = 50;
@@ -63,6 +67,8 @@ pub struct DocumentCacheStats {
     /// The statements whose references are kept, see [`WalkCache`].
     pub resolved_statements: usize,
     pub walk_checkpoints: usize,
+    /// The states the analysis resumes from after an edit, see [`LintCache`].
+    pub lint_checkpoints: usize,
 }
 
 /// What an edit invalidated in a document's cache, or all of it when the cache is cleared. On a
@@ -74,6 +80,7 @@ pub struct DocumentCacheStats {
 pub(crate) struct StaleEntries {
     analysis: Option<Arc<DocumentAnalysis>>,
     walk: WalkCache,
+    lint: LintCache,
     /// Only taken out by [`DocumentCache::clear`]: an edit drops the parse results and trees of
     /// the statements it removed in place, see [`DocumentCache::remove_statements`].
     parses: ParseEntries,
@@ -96,6 +103,7 @@ impl StaleEntries {
     pub(crate) fn drop_in_background(self) {
         if self.analysis.is_none()
             && self.walk.is_empty()
+            && self.lint.is_empty()
             && self.parses.is_empty()
             && self.trees.is_empty()
         {
@@ -205,6 +213,7 @@ struct KeyedCaches {
     key: Option<CacheKey>,
     analysis: Option<Arc<DocumentAnalysis>>,
     walk: WalkCache,
+    lint: LintCache,
 }
 
 impl DocumentCache {
@@ -220,30 +229,59 @@ impl DocumentCache {
     }
 
     /// The analysis of the content of `generation` for `key`. `analyse` computes it if it isn't
-    /// cached. It returns `None` if the analysis stopped early, which isn't cached.
+    /// cached, resuming from what the analysis before the last edits left, if anything, see
+    /// [`LintCache::resumption`], and recording checkpoints at the starts it is given, see
+    /// [`LintCache::checkpoints_to_record`]. It returns `None` if the analysis stopped early,
+    /// which isn't cached. `edited` is the start of the top-level statement of the last edit,
+    /// and `context` the migration context of the content.
     pub(crate) fn analysis(
         &self,
         key: &CacheKey,
         generation: u64,
-        analyse: impl FnOnce() -> Option<DocumentAnalysis>,
+        lint: &LintContext,
+        context: &MigrationContext,
+        edited: Option<pgls_text_size::TextSize>,
+        analyse: impl FnOnce(
+            Option<LintResumption>,
+            Vec<pgls_text_size::TextSize>,
+        ) -> Option<(DocumentAnalysis, Vec<AnalysisCheckpoint>)>,
     ) -> Option<Arc<DocumentAnalysis>> {
         let analysing = self.analysing.lock();
-        match self.keyed(key, generation) {
-            Some(keyed) => {
+        let (resumption, checkpoints, stale) = match self.keyed(key, generation) {
+            Some(mut keyed) => {
                 if let Some(analysis) = &keyed.analysis {
                     return Some(Arc::clone(analysis));
                 }
+                let stale = keyed.lint.set_context(context);
+                let resumption = keyed.lint.resumption(lint);
+                let from = resumption
+                    .as_ref()
+                    .map_or(pgls_text_size::TextSize::from(0), |resumption| {
+                        resumption.from.at()
+                    });
+                let checkpoints = keyed.lint.checkpoints_to_record(edited, from);
+                (resumption, checkpoints, stale)
             }
             None => {
                 drop(analysing);
-                return analyse().map(Arc::new);
+                return analyse(None, Vec::new()).map(|(analysis, _)| Arc::new(analysis));
             }
+        };
+        StaleEntries {
+            analysis: None,
+            walk: WalkCache::default(),
+            lint: stale,
+            parses: ParseEntries::default(),
+            trees: FxHashMap::default(),
         }
-        let analysis = Arc::new(analyse()?);
+        .drop_in_background();
+        let (analysis, checkpoints) = analyse(resumption, checkpoints)?;
+        let analysis = Arc::new(analysis);
         // Unless the content or the key changed meanwhile.
         let mut keyed = self.keyed.lock();
         if self.is_current(generation) && keyed.key.as_ref() == Some(key) {
             keyed.analysis = Some(Arc::clone(&analysis));
+            keyed.lint.record(Arc::clone(&analysis), checkpoints);
         }
         drop(keyed);
         drop(analysing);
@@ -251,10 +289,13 @@ impl DocumentCache {
     }
 
     /// How much the document keeps, in entries: one per parse result, tree and resolved
-    /// statement, see [`DOCUMENT_CACHE_ENTRIES_MAX`], and [`CHECKPOINT_ENTRIES`] per walk
-    /// checkpoint.
+    /// statement, see [`DOCUMENT_CACHE_ENTRIES_MAX`], and [`CHECKPOINT_ENTRIES`] per walk and
+    /// lint checkpoint.
     pub(crate) fn usage(&self) -> usize {
-        let (resolved, checkpoints) = self.keyed.lock().walk.len();
+        let keyed = self.keyed.lock();
+        let (resolved, checkpoints) = keyed.walk.len();
+        let checkpoints = checkpoints + keyed.lint.checkpoints();
+        drop(keyed);
         self.parses.len() + self.trees.len() + resolved + checkpoints * CHECKPOINT_ENTRIES
     }
 
@@ -265,6 +306,7 @@ impl DocumentCache {
         StaleEntries {
             analysis: keyed.analysis,
             walk: keyed.walk,
+            lint: keyed.lint,
             parses: self.parses.take(),
             trees: self.trees.take(),
         }
@@ -287,6 +329,7 @@ impl DocumentCache {
             analysis: keyed.analysis.is_some(),
             resolved_statements,
             walk_checkpoints,
+            lint_checkpoints: keyed.lint.checkpoints(),
         }
     }
 
@@ -332,6 +375,7 @@ impl DocumentCache {
         StaleEntries {
             analysis: None,
             walk: stale,
+            lint: LintCache::default(),
             parses: ParseEntries::default(),
             trees: FxHashMap::default(),
         }
@@ -345,14 +389,16 @@ impl DocumentCache {
     }
 
     /// The document's content changed to `generation`. Takes out what `change` invalidates, see
-    /// [`WalkCache::content_changed`], and the analysis. [`Self::remove_statements`] then drops
-    /// what was cached for the statements that the change removed.
+    /// [`WalkCache::content_changed`] and [`LintCache::content_changed`], and the analysis, which
+    /// the [`LintCache`] keeps. [`Self::remove_statements`] then drops what was cached for the
+    /// statements that the change removed.
     pub(crate) fn content_changed(&self, change: ContentChange, generation: u64) -> StaleEntries {
         let mut keyed = self.keyed.lock();
         self.generation.store(generation, Ordering::Release);
         StaleEntries {
             analysis: keyed.analysis.take(),
             walk: keyed.walk.content_changed(change),
+            lint: keyed.lint.content_changed(change),
             parses: ParseEntries::default(),
             trees: FxHashMap::default(),
         }
