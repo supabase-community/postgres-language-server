@@ -356,8 +356,8 @@ impl MigrationsDir {
         inside
     }
 
-    /// How many files' resolutions are kept.
-    #[cfg(test)]
+    /// How many files' resolutions are kept. Only the unix test, which needs symlinks, reads it.
+    #[cfg(all(test, unix))]
     fn resolved_len(&self) -> usize {
         self.resolved.lock().map_or(0, |resolved| resolved.len())
     }
