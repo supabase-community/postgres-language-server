@@ -70,7 +70,7 @@ use super::{
 
 pub use statement_identifier::StatementId;
 
-mod analyser;
+pub(crate) mod analyser;
 mod analysis;
 #[cfg(feature = "db")]
 mod backoff;
