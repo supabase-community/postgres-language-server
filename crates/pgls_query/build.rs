@@ -16,7 +16,9 @@ struct Layout {
 }
 
 impl Layout {
-    /// libpg_query installed at `prefix` by `make install prefix=...`, e.g. by Homebrew.
+    /// libpg_query installed at `prefix` by `make install prefix=...`, e.g. by Homebrew. It is
+    /// linked as it is, without the patches of the vendored sources (`PL_SCANNER_PATCHES`), so
+    /// its line numbers of PL/pgSQL statements take time quadratic in the size of a body.
     fn system(prefix: &Path, vendor_root: &Path) -> Result<Layout, String> {
         let include = prefix.join("include");
         let lib = prefix.join("lib");
@@ -233,28 +235,130 @@ fn maybe_generate_prost(
     Ok(())
 }
 
+/// The file of libpg_query that [`patch_pl_scanner`] patches, compiled from `OUT_DIR` instead.
+const PL_SCANNER_FILE: &str = "src_pl_plpgsql_src_pl_scanner.c";
+
+/// The text of the file that [`patch_pl_scanner`] replaces, each with what replaces it.
+///
+/// `plpgsql_location_to_lineno` counts the lines of a body from its top again whenever a
+/// location goes backwards, which it does for every statement that PL/pgSQL reduces after the
+/// statements inside it (`IF`, `LOOP`, `CASE`, a block), so that a body costs
+/// O(statements × lines): about half of `check` on a body of 32k lines. The patch finds the line
+/// of a location before the current line by binary search in a table of the line starts that
+/// it builds the first time a location goes backwards, O(lines) once and O(log lines) per
+/// statement, and counts forward from the current line as before, so that the lines are the
+/// same.
+/// https://github.com/pganalyze/libpg_query/blob/c55d8c6b46520f360c8af3d134585428fb0a5434/src/postgres/src_pl_plpgsql_src_pl_scanner.c#L597-L618
+const PL_SCANNER_PATCHES: &[(&str, &str)] = &[
+    (
+        "\tconst char *cur_line_start;\n\tconst char *cur_line_end;\n\tint\t\t\tcur_line_num;\n};",
+        "\tconst char *cur_line_start;\n\tconst char *cur_line_end;\n\tint\t\t\tcur_line_num;\n\n\t/* pgls: the offsets of the line starts, built on the first backward location */\n\tint\t\t   *pgls_line_starts;\n\tint\t\t\tpgls_num_line_starts;\n};",
+    ),
+    (
+        "\t/* be correct, but not fast, if input location goes backwards */\n\tif (loc < yyextra->cur_line_start)\n\t\tlocation_lineno_init(yyscanner);\n",
+        r#"	/*
+	 * pgls: if the location goes backwards, find its line by binary search in
+	 * a table of the line starts instead of counting from the top again.
+	 */
+	if (loc < yyextra->cur_line_start)
+	{
+		const int  *starts;
+		int			lo;
+		int			hi;
+
+		if (yyextra->pgls_line_starts == NULL)
+		{
+			const char *p;
+			int			n = 1;
+			int			i = 0;
+
+			for (p = strchr(yyextra->scanorig, '\n'); p != NULL; p = strchr(p + 1, '\n'))
+				n++;
+			yyextra->pgls_line_starts = (int *) palloc(sizeof(int) * (Size) n);
+			yyextra->pgls_line_starts[i++] = 0;
+			for (p = strchr(yyextra->scanorig, '\n'); p != NULL; p = strchr(p + 1, '\n'))
+				yyextra->pgls_line_starts[i++] = (int) (p + 1 - yyextra->scanorig);
+			yyextra->pgls_num_line_starts = n;
+		}
+
+		/* the last line that starts at or before the location; line 1 starts at 0 */
+		starts = yyextra->pgls_line_starts;
+		lo = 0;
+		hi = yyextra->pgls_num_line_starts - 1;
+		while (lo < hi)
+		{
+			int			mid = lo + (hi - lo + 1) / 2;
+
+			if (starts[mid] <= location)
+				lo = mid;
+			else
+				hi = mid - 1;
+		}
+		yyextra->cur_line_start = yyextra->scanorig + starts[lo];
+		yyextra->cur_line_num = lo + 1;
+		yyextra->cur_line_end = strchr(yyextra->cur_line_start, '\n');
+	}
+"#,
+    ),
+];
+
+/// Writes libpg_query's `pl_scanner.c` with [`PL_SCANNER_PATCHES`] applied to `out_dir` and
+/// returns its path. Fails if the text to replace isn't in the file exactly once, e.g. after
+/// an upgrade of libpg_query changed it, so that the patch can't get lost silently: then port
+/// it to the new text, or drop it if Postgres fixed the function.
+fn patch_pl_scanner(original: &Path, out_dir: &Path) -> Result<PathBuf, String> {
+    let mut text = std::fs::read_to_string(original)
+        .map_err(|error| format!("reading {}: {error}", original.display()))?;
+    for (find, replace) in PL_SCANNER_PATCHES {
+        if text.matches(find).count() != 1 {
+            return Err(format!(
+                "{} doesn't contain this text exactly once, so the patch of `plpgsql_location_to_lineno` in crates/pgls_query/build.rs needs porting to it:\n{find}",
+                original.display()
+            ));
+        }
+        text = text.replacen(find, replace, 1);
+    }
+    let patched = out_dir.join(PL_SCANNER_FILE);
+    std::fs::write(&patched, text)
+        .map_err(|error| format!("writing {}: {error}", patched.display()))?;
+    Ok(patched)
+}
+
 fn compile_c_if_needed(
     layout: &Layout,
     is_emscripten: bool,
     target: &str,
+    out_dir: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if layout.lib_dir.is_some() {
         return Ok(());
-    } // System lib, nothing to compile.
+    } // System lib, nothing to compile, so nothing to patch either (see `PL_SCANNER_PATCHES`).
 
     let mut cc = cc::Build::new();
     if is_emscripten {
         cc.compiler("emcc").archiver("emar");
     }
 
+    let mut pl_scanner_patched = false;
     for root in &layout.c_src_roots {
         let pattern = root.join("*.c");
         let pattern = pattern
             .to_str()
             .ok_or_else(|| format!("source path {} is not UTF-8", pattern.display()))?;
         for p in glob(pattern)?.flatten() {
-            cc.file(p);
+            if p.file_name().and_then(|name| name.to_str()) == Some(PL_SCANNER_FILE) {
+                cc.file(patch_pl_scanner(&p, out_dir)?);
+                pl_scanner_patched = true;
+            } else {
+                cc.file(p);
+            }
         }
+    }
+    if !pl_scanner_patched {
+        return Err(format!(
+            "{PL_SCANNER_FILE} not found in libpg_query, so the patch of `plpgsql_location_to_lineno` in crates/pgls_query/build.rs needs porting"
+        )
+        .into());
     }
 
     // Add vendor files (see `UPB_SRC_FILES` in libpg_query's Makefile)
@@ -318,7 +422,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("cargo:rustc-link-lib={LIB_NAME}");
     }
 
-    compile_c_if_needed(&layout, is_emscripten, &target)?;
+    compile_c_if_needed(&layout, is_emscripten, &target, &out_dir)?;
 
     let mut include_dirs = vec![layout.include_dir.clone()];
     include_dirs.extend(layout.extra_includes.clone());
