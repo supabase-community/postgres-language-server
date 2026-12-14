@@ -3194,7 +3194,7 @@ fn commutators_and_negators_that_dont_exist_are_shells() {
     ] {
         let catalog = after(sql);
         assert_eq!(listed_operators(&catalog, "~>"), (vec![], true), "{sql}");
-        assert_eq!(listed_operators(&catalog, "~").1, true, "{sql}");
+        assert!(listed_operators(&catalog, "~").1, "{sql}");
         assert!(
             listed_operators(&catalog, "~").0.is_empty()
                 && listed_operators(&catalog, "=!=").0 == [public(Some(23), Some(23), true)],
@@ -3265,8 +3265,8 @@ fn dropped_altered_and_moved_operators() {
          alter operator === (int, int) set (commutator = ===);
          alter operator <~> (int, int) owner to someone;",
     );
-    assert_eq!(listed_operators(&catalog, "<~>").1, true);
-    assert_eq!(listed_operators(&catalog, "===").1, true);
+    assert!(listed_operators(&catalog, "<~>").1);
+    assert!(listed_operators(&catalog, "===").1);
 
     // `SET SCHEMA` moves the operator, unless one with its argument types is there.
     let catalog = after(

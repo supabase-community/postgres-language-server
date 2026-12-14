@@ -14,9 +14,8 @@ use crate::lookup::Lookup;
 /// [`RemoveObjects`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/dropcmds.c#L53
 /// [`RemoveOperatorById`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/operatorcmds.c#L446
 pub(super) fn apply_drop_stmt(c: &mut Catalog, n: &DropStmt, search_path: &[String]) {
-    match n.remove_type() {
-        ObjectType::ObjectCast => c.casts_incomplete = true,
-        _ => {}
+    if n.remove_type() == ObjectType::ObjectCast {
+        c.casts_incomplete = true;
     }
     for object in &n.objects {
         let Some(object) = &object.node else {
