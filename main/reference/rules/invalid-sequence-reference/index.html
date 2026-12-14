@@ -1400,8 +1400,10 @@ relation is accepted, and fails only when the call runs and opens the relation a
 sequence (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/sequence/sequence.c#L37"><code>sequence_open</code></a>):
 often a table named instead of its sequence.</p>
 <p>The rule checks the calls of the built-in functions with a constant name, in any
-statement and in function bodies. A name that isn't certainly a table, a view, a
-materialized view or a foreign table isn't reported.</p>
+statement and in function bodies. The name may be cast to <code>text</code> or <code>varchar</code>, which
+Postgres converts to <code>regclass</code> when the call runs (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/regproc.c#L1774"><code>text_regclass</code></a>).
+A name that isn't certainly a table, a view, a materialized view, a foreign table, an
+index or a composite type isn't reported.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">create</span><span class="w"> </span><span class="k">table</span><span class="w"> </span><span class="n">orders</span><span class="w"> </span><span class="p">(</span><span class="n">id</span><span class="w"> </span><span class="nb">int8</span><span class="w"> </span><span class="k">primary</span><span class="w"> </span><span class="k">key</span><span class="p">,</span><span class="w"> </span><span class="n">total</span><span class="w"> </span><span class="nb">numeric</span><span class="p">);</span>
