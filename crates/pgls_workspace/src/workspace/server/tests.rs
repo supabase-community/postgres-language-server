@@ -9112,6 +9112,140 @@ async fn walks_resume_from_checkpoints_before_the_edit(test_db: PgPool) {
     );
 }
 
+/// A walk that resumes from a checkpoint sees the whole file, like a walk from the start: hover
+/// in a trigger function after an edit in it knows `NEW` from the trigger created before the
+/// checkpoint, and from a trigger after the function, also after an edit of the trigger.
+#[pgls_test_utils::db_test]
+async fn resumed_walks_see_the_whole_file(test_db: PgPool) {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("test.sql");
+    let file = |value: &str| {
+        format!(
+            "create table resumed_items (id int, price int);
+create function resumed_touch() returns trigger language plpgsql as $$ begin return new; end $$;
+create trigger resumed_touch before update on resumed_items
+  for each row execute function resumed_touch();
+create or replace function resumed_touch() returns trigger language plpgsql as $$
+begin
+  new.price := {value};
+  return new;
+end $$;
+"
+        )
+    };
+    let hover = |content: &str| {
+        let offset = content.find("price :=").expect("needle in content");
+        workspace
+            .on_hover(OnHoverParams {
+                generation: None,
+                project_key,
+                path: path.clone(),
+                position: u32::try_from(offset).unwrap().into(),
+            })
+            .expect("Unable to hover")
+            .markdown_blocks
+    };
+
+    let content = file("1");
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.clone(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    let blocks = hover(&content);
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains("`public.resumed_items.price`")),
+        "{blocks:?}"
+    );
+
+    // The walk resumes from the checkpoint at the function, after the trigger.
+    let content = file("2");
+    workspace
+        .change_file(crate::workspace::ChangeFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.clone(),
+            version: 2,
+        })
+        .expect("Unable to change test file");
+    let blocks = hover(&content);
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains("`public.resumed_items.price`")),
+        "{blocks:?}"
+    );
+
+    // A trigger function also sees the triggers after it. What it resolved depends on them, so
+    // an edit of one after it takes it out of the cache.
+    let later = |table: &str| {
+        format!(
+            "create table resumed_items (id int, price int);
+create table resumed_others (id int, price text);
+create function resumed_later() returns trigger language plpgsql as $$
+begin
+  new.price := 1;
+  return new;
+end $$;
+create trigger resumed_later before update on {table}
+  for each row execute function resumed_later();
+"
+        )
+    };
+    let content = later("resumed_items");
+    workspace
+        .change_file(crate::workspace::ChangeFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.clone(),
+            version: 3,
+        })
+        .expect("Unable to change test file");
+    let blocks = hover(&content);
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains("`public.resumed_items.price`")),
+        "{blocks:?}"
+    );
+    let content = later("resumed_others");
+    workspace
+        .change_file(crate::workspace::ChangeFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.clone(),
+            version: 4,
+        })
+        .expect("Unable to change test file");
+    let blocks = hover(&content);
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains("`public.resumed_others.price`")),
+        "{blocks:?}"
+    );
+}
+
 /// After an edit, the analysis resumes at the statement of the edit and keeps the diagnostics
 /// of the statements before it, unless one of them looks at the statements after it, like a
 /// `BEGIN` that is never committed. The diagnostics are those of a document opened on the text.

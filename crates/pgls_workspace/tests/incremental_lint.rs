@@ -4,6 +4,9 @@
 //! session, statements whose rules look at the statements after them (triggers, transactions,
 //! functions called before they are created), statements that don't parse, placeholder names and
 //! migration sections, typed and deleted character by character or statement by statement.
+//!
+//! Hover and inlay hints, whose walk resumes from the checkpoints that the editor requests leave,
+//! are checked the same way.
 
 #![allow(
     clippy::unwrap_used,
@@ -21,9 +24,13 @@ use pgls_configuration::{
 };
 use pgls_fs::PgLSPath;
 use pgls_migrations::MigrationTool;
+use pgls_text_size::{TextRange, TextSize};
 use pgls_workspace::{
     Workspace,
-    features::diagnostics::PullFileDiagnosticsParams,
+    features::{
+        diagnostics::PullFileDiagnosticsParams, inlay_hints::PullInlayHintsParams,
+        on_hover::OnHoverParams,
+    },
     workspace::{
         ChangeFileParams, CloseFileParams, OpenFileParams, ProjectKey, RegisterProjectFolderParams,
         UpdateSettingsParams, server::WorkspaceServer,
@@ -111,6 +118,9 @@ enum Edit {
     Type(usize, usize),
     /// Deletes up to the number of characters at the offset.
     Delete(usize, usize),
+    /// Types a character of [`TYPED`] where the last edit changed the text, like a second
+    /// keystroke, whose walk resumes from the checkpoint the first one left.
+    TypeAgain(usize),
 }
 
 fn edit() -> impl Strategy<Value = Edit> {
@@ -121,12 +131,14 @@ fn edit() -> impl Strategy<Value = Edit> {
         (any::<usize>(), statement).prop_map(|(at, s)| Edit::ReplaceLine(at, s)),
         (any::<usize>(), 0..TYPED.len()).prop_map(|(at, c)| Edit::Type(at, c)),
         (any::<usize>(), 1..12usize).prop_map(|(at, n)| Edit::Delete(at, n)),
+        (0..TYPED.len()).prop_map(Edit::TypeAgain),
     ]
 }
 
 impl Edit {
-    /// The text after the edit. The statements are ASCII, so every offset is a char boundary.
-    fn apply(&self, text: &str) -> String {
+    /// The text after the edit. `last` is where the last edit changed the text. The statements
+    /// are ASCII, so every offset is a char boundary.
+    fn apply(&self, text: &str, last: usize) -> String {
         let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
         match *self {
             Edit::InsertStatement(at, statement) => {
@@ -148,6 +160,11 @@ impl Edit {
             Edit::Type(at, c) => {
                 let mut text = text.to_string();
                 text.insert(at % (text.len() + 1), TYPED[c]);
+                text
+            }
+            Edit::TypeAgain(c) => {
+                let mut text = text.to_string();
+                text.insert(last.min(text.len()), TYPED[c]);
                 text
             }
             Edit::Delete(at, n) if !text.is_empty() => {
@@ -231,8 +248,53 @@ impl Session {
             .collect()
     }
 
-    /// The diagnostics of a document opened on `text`.
-    fn fresh(&self, text: &str) -> Vec<String> {
+    /// The diagnostics, and the hover and inlay hints of the document at `path` whose text is
+    /// `text`. Hover is requested where the last edit changed the text, `edited`, like after a
+    /// keystroke, then at two offsets of each line from the top, with the inlay hints of each
+    /// line after it, like an editor scrolling through the file.
+    fn features(&self, path: &PgLSPath, text: &str, edited: usize) -> (Vec<String>, Vec<String>) {
+        let diagnostics = self.pull(path);
+        let hover = |at: usize| {
+            let hover = self
+                .workspace
+                .on_hover(OnHoverParams {
+                    project_key: self.project_key,
+                    path: path.clone(),
+                    position: TextSize::try_from(at).unwrap(),
+                    generation: None,
+                })
+                .unwrap();
+            let blocks: Vec<String> = hover.into_iter().collect();
+            format!("hover {at}: {blocks:?}")
+        };
+        let mut features = vec![hover(edited.min(text.len()))];
+        let mut start = 0;
+        for line in text.split_inclusive('\n') {
+            for at in [start + line.len() / 3, start + line.len() * 2 / 3] {
+                features.push(hover(at));
+            }
+            let end = start + line.len();
+            let hints = self
+                .workspace
+                .pull_inlay_hints(PullInlayHintsParams {
+                    project_key: self.project_key,
+                    path: path.clone(),
+                    range: TextRange::new(
+                        TextSize::try_from(start).unwrap(),
+                        TextSize::try_from(end).unwrap(),
+                    ),
+                    generation: None,
+                })
+                .unwrap();
+            features.push(format!("hints {start}..{end}: {:?}", hints.hints));
+            start = end;
+        }
+        (diagnostics, features)
+    }
+
+    /// The diagnostics, hover and inlay hints of a document opened on `text`, see
+    /// [`Self::features`].
+    fn fresh(&self, text: &str, edited: usize) -> (Vec<String>, Vec<String>) {
         self.workspace
             .open_file(OpenFileParams {
                 project_key: self.project_key,
@@ -241,14 +303,14 @@ impl Session {
                 version: 1,
             })
             .unwrap();
-        let diagnostics = self.pull(&self.fresh);
+        let features = self.features(&self.fresh, text, edited);
         self.workspace
             .close_file(CloseFileParams {
                 project_key: self.project_key,
                 path: self.fresh.clone(),
             })
             .unwrap();
-        diagnostics
+        features
     }
 
     /// Opens `text`, applies `edits` one by one and checks the diagnostics after each.
@@ -263,9 +325,17 @@ impl Session {
             .unwrap();
         let mut text = text;
         let mut result = Ok(());
-        prop_assert_eq!(self.pull(&self.edited), self.fresh(&text));
+        prop_assert_eq!(self.features(&self.edited, &text, 0), self.fresh(&text, 0));
+        // Where the last edit changed the text.
+        let mut last = 0;
         for (version, edit) in (2..).zip(edits) {
-            text = edit.apply(&text);
+            let edited_text = edit.apply(&text, last);
+            last = text
+                .bytes()
+                .zip(edited_text.bytes())
+                .take_while(|(before, after)| before == after)
+                .count();
+            text = edited_text;
             self.workspace
                 .change_file(ChangeFileParams {
                     project_key: self.project_key,
@@ -274,11 +344,11 @@ impl Session {
                     content: text.clone(),
                 })
                 .unwrap();
-            let edited = self.pull(&self.edited);
-            let fresh = self.fresh(&text);
+            let edited = self.features(&self.edited, &text, last);
+            let fresh = self.fresh(&text, last);
             if edited != fresh {
                 result = Err(TestCaseError::fail(format!(
-                    "after {edit:?} the diagnostics of\n{text}\ndiffer from a fresh document's:\nedited: {edited:#?}\nfresh: {fresh:#?}"
+                    "after {edit:?} the diagnostics, hover or inlay hints of\n{text}\ndiffer from a fresh document's:\nedited: {edited:#?}\nfresh: {fresh:#?}"
                 )));
                 break;
             }

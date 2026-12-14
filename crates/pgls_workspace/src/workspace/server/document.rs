@@ -595,18 +595,6 @@ impl Document {
         self.statements_in(&self.split.ranges)
     }
 
-    /// The statements from the first top-level statement that starts at or after `offset` on.
-    pub(crate) fn statements_from(
-        &self,
-        offset: TextSize,
-    ) -> impl Iterator<Item = DocumentStatement> + '_ {
-        let first = self
-            .split
-            .ranges
-            .partition_point(|range| range.start() < offset);
-        self.statements_in(self.split.ranges.get(first..).unwrap_or_default())
-    }
-
     /// The statements that contain `position`, outermost first: the top-level statement, and the
     /// body of a SQL function if `position` is in it. Only the top-level statement at `position`
     /// is looked at.
