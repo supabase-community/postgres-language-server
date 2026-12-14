@@ -85,6 +85,10 @@ pub(crate) struct StaleEntries {
 #[cfg(not(target_family = "wasm"))]
 const DROP_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
+/// The threads that drop [`StaleEntries`] in tests, for [`StaleEntries::join_drop_threads`].
+#[cfg(all(feature = "testing", not(target_family = "wasm")))]
+static DROP_THREADS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
 impl StaleEntries {
     /// Drops the entries on a thread of its own, so that the request doesn't wait for it. If the
     /// thread can't be started, and in WebAssembly, which has no threads, they are dropped right
@@ -103,14 +107,33 @@ impl StaleEntries {
         self.drop_on_thread();
     }
 
+    /// The thread is detached: it only frees memory, so nothing waits for it, and the process
+    /// may exit while it runs. Tests keep its handle, see [`Self::join_drop_threads`].
     #[cfg(not(target_family = "wasm"))]
     fn drop_on_thread(self) {
         let spawned = std::thread::Builder::new()
             .name("pgls-cache-drop".into())
             .stack_size(DROP_THREAD_STACK_BYTES)
             .spawn(move || drop(self));
-        if let Err(error) = spawned {
-            tracing::debug!("Dropped stale cache entries in place: {error}");
+        match spawned {
+            #[cfg(feature = "testing")]
+            Ok(handle) => DROP_THREADS.lock().push(handle),
+            #[cfg(not(feature = "testing"))]
+            Ok(_) => {}
+            Err(error) => tracing::debug!("Dropped stale cache entries in place: {error}"),
+        }
+    }
+
+    /// Waits until the entries that were dropped in the background so far are dropped. The
+    /// workspace calls it when a test drops it, so that no thread frees trees while the test
+    /// process exits.
+    #[cfg(all(feature = "testing", not(target_family = "wasm")))]
+    pub(crate) fn join_drop_threads() {
+        // Held while joining, so that concurrent calls each return after all of them.
+        let mut threads = DROP_THREADS.lock();
+        for thread in threads.drain(..) {
+            // A drop that panicked already printed its panic.
+            let _ = thread.join();
         }
     }
 }
@@ -380,5 +403,20 @@ impl DocumentCache {
         }
         self.parses.shrink();
         self.trees.shrink();
+    }
+}
+
+#[cfg(all(test, feature = "testing", not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joining_the_drop_threads_waits_for_the_drop() {
+        let cache = DocumentCache::new(0);
+        let tree = cache.tree(&StatementId::new("select 1;"), 0);
+
+        cache.clear().drop_in_background();
+        StaleEntries::join_drop_threads();
+        assert_eq!(Arc::strong_count(&tree), 1);
     }
 }
