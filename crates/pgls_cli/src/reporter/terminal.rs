@@ -218,6 +218,26 @@ impl fmt::Display for Found<'_> {
     }
 }
 
+/// The diagnostics that `--max-diagnostics` kept from being printed.
+struct NotShown<'a>(&'a Report);
+
+impl fmt::Display for NotShown<'_> {
+    fn fmt(&self, fmt: &mut Formatter) -> std::io::Result<()> {
+        let not_shown = self.0.skipped_diagnostics;
+        if not_shown == 0 {
+            return Ok(());
+        }
+        let noun = if not_shown == 1 {
+            "diagnostic"
+        } else {
+            "diagnostics"
+        };
+        fmt.write_markup(markup! {
+            "\n"<Info>{not_shown}" "{noun}" not shown. Rerun with "<Emphasis>"--max-diagnostics=none"</Emphasis>" to show all of them."</Info>
+        })
+    }
+}
+
 pub(crate) struct ConsoleTraversalSummary<'a>(pub &'a str, pub &'a Report, pub &'a TraversalData);
 
 impl fmt::Display for ConsoleTraversalSummary<'_> {
@@ -231,6 +251,7 @@ impl fmt::Display for ConsoleTraversalSummary<'_> {
         ))?;
 
         fmt.write_markup(markup!({ Found(self.1) }))?;
+        fmt.write_markup(markup!({ NotShown(self.1) }))?;
         fmt.write_markup(markup!({ FixesLeft(self.2) }))
     }
 }
@@ -246,7 +267,8 @@ impl fmt::Display for ConsoleDiagnosticSummary<'_> {
             </Info>
         })?;
 
-        fmt.write_markup(markup!({ Found(self.1) }))
+        fmt.write_markup(markup!({ Found(self.1) }))?;
+        fmt.write_markup(markup!({ NotShown(self.1) }))
     }
 }
 

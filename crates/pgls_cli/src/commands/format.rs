@@ -31,8 +31,16 @@ pub(crate) fn format(
         VcsIntegration::Enabled,
     )?;
 
+    // Like `check`, the terminal reporter prints at most `--max-diagnostics` diffs; the others
+    // still count towards the summary and the exit code.
+    let max_diagnostics = if cli_options.reporter.is_default() {
+        cli_options.max_diagnostics.into()
+    } else {
+        u32::MAX
+    };
+
     let mode = ExecutionMode::Format { write: args.write };
-    let execution = ExecutionConfig::new(mode, u32::MAX, &args.targets)
+    let execution = ExecutionConfig::new(mode, max_diagnostics, &args.targets)
         .with_skip_errors(cli_options.skip_errors)
         .with_report_config(ReportConfig::from_cli_options(cli_options));
 
