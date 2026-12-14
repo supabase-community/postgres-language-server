@@ -20,18 +20,23 @@ pub(crate) fn complete_functions<'a>(
 
     for func in available_functions {
         let relevance = CompletionRelevanceData::Function(func);
+        let filter = CompletionFilter::from(relevance.clone());
+        // Most candidates are filtered out: skip building their text.
+        if !builder.is_relevant(&filter) {
+            continue;
+        }
 
         let item = PossibleCompletionItem {
             label: func.name.clone(),
             score: CompletionScore::from(relevance.clone()),
-            filter: CompletionFilter::from(relevance),
+            filter,
             description: format!("Schema: {}", func.schema),
             kind: CompletionItemKind::Function,
             detail: None,
             completion_text: Some(get_completion_text(ctx, func)),
         };
 
-        builder.add_item(item);
+        builder.add_relevant_item(item);
     }
 }
 
