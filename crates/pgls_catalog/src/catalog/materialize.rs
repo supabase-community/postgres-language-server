@@ -42,12 +42,8 @@ impl Catalog {
             sequences: FxHashSet::default(),
         };
 
-        // Before the schemas are dropped, so that a function moved out of a dropped schema
-        // stays.
+        builder.apply_schemas(self);
         builder.update_database_functions(&self.functions);
-        for schema in &self.dropped_schemas {
-            builder.drop_schema(schema);
-        }
         for (name, exists) in &self.schemas {
             if *exists {
                 builder.create_schema(name);
@@ -166,25 +162,59 @@ impl Builder {
         id
     }
 
-    fn drop_schema(&mut self, name: &str) {
+    /// Gives the database objects the names their schemas have in the file, and removes those of
+    /// the schemas it dropped. A database function the file still has stays, wherever it is:
+    /// [`Self::update_database_functions`] moves it to its schema in the file.
+    fn apply_schemas(&mut self, catalog: &Catalog) {
+        if catalog.dropped_schemas.is_empty() && catalog.renamed_schemas.is_empty() {
+            return;
+        }
+        let kept: FxHashSet<i64> = catalog
+            .functions
+            .values()
+            .filter_map(|entry| match entry {
+                Entry::Defined(overloads) => Some(overloads.iter().filter_map(|f| f.id)),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        // Whether an object in `schema` stays, after renaming its schema.
+        let stays = |schema: &mut String| match catalog.file_schema(schema) {
+            Some(name) => {
+                if name != schema {
+                    *schema = name.to_owned();
+                }
+                true
+            }
+            None => false,
+        };
         let snapshot = &mut self.snapshot;
-        snapshot.schemas.retain(|schema| schema.name != name);
-        snapshot.tables.retain(|table| table.schema != name);
-        snapshot.columns.retain(|column| column.schema_name != name);
+        snapshot
+            .schemas
+            .retain_mut(|schema| stays(&mut schema.name));
+        snapshot.tables.retain_mut(|table| stays(&mut table.schema));
+        snapshot
+            .columns
+            .retain_mut(|column| stays(&mut column.schema_name));
         snapshot
             .functions
-            .retain(|function| function.schema != name);
-        snapshot.types.retain(|type_| type_.schema != name);
+            .retain_mut(|function| kept.contains(&function.id) || stays(&mut function.schema));
+        snapshot.types.retain_mut(|type_| stays(&mut type_.schema));
+        snapshot
+            .operators
+            .retain_mut(|operator| stays(&mut operator.schema));
         snapshot
             .sequences
-            .retain(|sequence| sequence.schema != name);
-        snapshot.indexes.retain(|index| index.schema != name);
+            .retain_mut(|sequence| stays(&mut sequence.schema));
+        snapshot
+            .indexes
+            .retain_mut(|index| stays(&mut index.schema));
         snapshot
             .policies
-            .retain(|policy| policy.schema_name != name);
+            .retain_mut(|policy| stays(&mut policy.schema_name));
         snapshot
             .triggers
-            .retain(|trigger| trigger.table_schema != name);
+            .retain_mut(|trigger| stays(&mut trigger.table_schema));
     }
 
     fn create_schema(&mut self, name: &str) {

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use crate::{FunctionSignature, Generated, Identity};
+use crate::{FunctionSignature, Generated, Identity, OperatorInfo};
 use pgls_query::QualifiedName;
 use pgls_query::{Node, NodeEnum, protobuf};
 use rustc_hash::FxHashSet;
@@ -79,10 +79,68 @@ impl Catalog {
     pub(super) fn drop_schema(&mut self, name: &str) {
         self.schemas.insert(name.to_owned(), false);
         self.dropped_schemas.insert(name.to_owned());
+        self.renamed_schemas.remove(name);
         self.relations.retain(|(schema, _), _| schema != name);
         self.types.retain(|(schema, _), _| schema != name);
         self.functions.retain(|(schema, _), _| schema != name);
+        self.operators.retain(|(schema, _), _| schema != name);
         self.indexes.retain(|(schema, _), _| schema != name);
+    }
+
+    /// Renames a schema, like [`RenameSchema`]. Its objects follow it: the database's through
+    /// [`Catalog::renamed_schemas`], in O(1), and the file's by moving their entries, in
+    /// O(objects of the file). Postgres rejects the rename of a schema that doesn't exist, and to
+    /// a name that does, which change nothing. System schemas and names, and schemas we don't
+    /// know about, aren't followed.
+    ///
+    /// [`RenameSchema`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/schemacmds.c#L249
+    pub(super) fn rename_schema(&mut self, old: &str, new: &str) {
+        if old.starts_with("pg_") || new.starts_with("pg_") {
+            self.tainted = true;
+            return;
+        }
+        match (self.schema(old), self.schema(new)) {
+            (Lookup::Found(()), Lookup::Missing) => {}
+            (Lookup::Missing, _) | (_, Lookup::Found(())) => return,
+            _ => {
+                self.tainted = true;
+                return;
+            }
+        }
+        let database_schema = self.base_for(old).map(|(_, schema)| schema.to_owned());
+        self.schemas.insert(old.to_owned(), false);
+        self.schemas.insert(new.to_owned(), true);
+        self.dropped_schemas.insert(old.to_owned());
+        self.renamed_schemas.remove(old);
+        if let Some(database_schema) = database_schema {
+            self.renamed_schemas.insert(new.to_owned(), database_schema);
+        }
+
+        self.relations.move_schema(old, new, |entry| {
+            entry.change(|relation| new.clone_into(&mut relation.schema));
+        });
+        self.types.move_schema(old, new, |entry| {
+            entry.change(|type_info| new.clone_into(&mut type_info.schema));
+        });
+        self.indexes.move_schema(old, new, |entry| {
+            entry.change(|index| new.clone_into(&mut index.schema));
+        });
+        self.functions.move_schema(old, new, |entry| {
+            entry.change(|overloads| {
+                for overload in overloads {
+                    new.clone_into(&mut overload.schema);
+                }
+            });
+        });
+        self.operators.move_schema(old, new, |entry| {
+            entry.change(|operators| {
+                for operator in operators {
+                    new.clone_into(&mut operator.schema);
+                }
+            });
+        });
+        self.children.move_schema(old, new);
+        self.children_with_own_columns.move_schema(old, new);
     }
 
     // ----- relations -----
@@ -142,9 +200,8 @@ impl Catalog {
             .values()
             .any(|children| children.contains(&key))
             || self
-                .base
-                .as_ref()
-                .is_some_and(|base| base.is_inheritance_child(&relation.schema, &relation.name))
+                .base_for(&relation.schema)
+                .is_some_and(|(base, schema)| base.is_inheritance_child(schema, &relation.name))
     }
 
     /// Whether partitions inherit the identity of their partitioned table's columns, and follow
@@ -221,9 +278,17 @@ impl Catalog {
     }
 
     fn is_database_relation(&self, relation: &RelationInfo) -> bool {
+        self.base_for(&relation.schema)
+            .is_some_and(|(base, schema)| base.relation(schema, &relation.name).is_some())
+    }
+
+    /// The partitions and inheritance children of the database, by their names in the file.
+    fn database_inheritance_children(&self) -> Vec<Key> {
         self.base
-            .as_ref()
-            .is_some_and(|base| base.relation(&relation.schema, &relation.name).is_some())
+            .iter()
+            .flat_map(|base| base.inheritance_children())
+            .filter_map(|(schema, name)| Some(key(self.file_schema(schema)?, name)))
+            .collect()
     }
 
     /// Moves a relation to a new schema or name.
@@ -306,11 +371,15 @@ impl Catalog {
                 _ => None,
             })
             .collect();
-        if let Some(base) = self.base_for(schema) {
+        if let Some((base, database_schema)) = self.base_for(schema) {
             indexes.extend(
-                base.table_indexes(schema, table)
-                    .filter(|index| !self.indexes.contains_key(&key(&index.schema, &index.name)))
-                    .cloned(),
+                base.table_indexes(database_schema, table)
+                    .filter(|index| !self.indexes.contains_key(&key(schema, &index.name)))
+                    .map(|index| {
+                        let mut index = index.clone();
+                        schema.clone_into(&mut index.schema);
+                        index
+                    }),
             );
         }
         indexes
@@ -391,12 +460,7 @@ impl Catalog {
             }
         }
         if recurse && self.is_database_relation(relation) {
-            let children: Vec<Key> = self
-                .base
-                .iter()
-                .flat_map(|base| base.inheritance_children().cloned())
-                .collect();
-            for (schema, table) in children {
+            for (schema, table) in self.database_inheritance_children() {
                 for index in self.table_indexes(&schema, &table) {
                     self.indexes
                         .insert(key(&index.schema, &index.name), Entry::Unknown);
@@ -452,11 +516,7 @@ impl Catalog {
             .values()
             .flatten()
             .cloned()
-            .chain(
-                self.base
-                    .iter()
-                    .flat_map(|base| base.inheritance_children().cloned()),
-            )
+            .chain(self.database_inheritance_children())
             .collect();
         for (schema, table) in children {
             for index in self.table_indexes(&schema, &table) {
@@ -649,6 +709,28 @@ impl Catalog {
         self.types.insert(old_key, Entry::Dropped);
         let new_key = key(&type_info.schema, &type_info.name);
         self.types.insert(new_key, Entry::defined(type_info));
+    }
+
+    // ----- operators -----
+
+    /// Adds an operator that the file creates. Postgres rejects an operator with the name and
+    /// argument types of one that exists, unless that one is a shell, which the snapshot doesn't
+    /// tell apart: the existing one stays.
+    pub(super) fn add_operator(&mut self, operator: OperatorInfo) {
+        let key = key(&operator.schema, &operator.name);
+        if self.operators_in(&key.0, &key.1).iter().any(|existing| {
+            existing.kind == operator.kind
+                && existing.left == operator.left
+                && existing.right == operator.right
+        }) {
+            return;
+        }
+        let mut operators = match self.operators.get(&key) {
+            Some(Entry::Defined(operators)) => Vec::clone(operators),
+            _ => Vec::new(),
+        };
+        operators.push(operator);
+        self.operators.insert(key, Entry::defined(operators));
     }
 
     // ----- functions -----

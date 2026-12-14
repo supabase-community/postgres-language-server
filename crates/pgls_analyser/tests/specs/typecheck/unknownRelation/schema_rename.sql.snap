@@ -1,0 +1,21 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- The objects of a schema follow its rename.
+create schema billing;
+create table billing.invoices (id int8);
+alter schema billing rename to accounting;
+select * from accounting.invoices;
+create schema billing;
+-- expect_lint/unknownRelation
+select * from billing.invoices;
+
+```
+
+# Diagnostics
+lint/unknownRelation ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Relation billing.invoices does not exist.

@@ -2,7 +2,7 @@
 source: crates/pgls_analyser/tests/postgres_regress.rs
 expression: total.report(&version)
 ---
-REL_15_19: 1309 objects of the databases after the files, 1210 as in the catalog, 79 the catalog can't tell about. 691 mismatches
+REL_15_19: 1309 objects of the databases after the files, 1210 as in the catalog, 79 the catalog can't tell about. 688 mismatches
 
 aggregates.sql: relation public.minmaxtest1 isn't in the database
 aggregates.sql: relation public.minmaxtest2 isn't in the database
@@ -351,9 +351,6 @@ multirangetypes.sql: function public.mydomainmultirange isn't in the database
 multirangetypes.sql: function public.mydomainrange isn't in the database
 multirangetypes.sql: type public.mydomainrange isn't in the database
 multirangetypes.sql: type public.two_ints_range isn't in the database
-namespace.sql: relation test_ns_schema_1.abc isn't in the database
-namespace.sql: relation test_ns_schema_1.abc_view isn't in the database
-namespace.sql: schema test_ns_schema_1 isn't in the database
 partition_info.sql: relation public.ptif_test0 isn't in the database
 partition_info.sql: relation public.ptif_test01 isn't in the database
 partition_info.sql: relation public.ptif_test1 isn't in the database

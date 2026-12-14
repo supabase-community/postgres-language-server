@@ -1,0 +1,21 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- An operator the file creates has the argument types it was created with.
+create function same_id(a int, b int) returns bool immutable language sql as 'select a = b';
+create operator <~~> (leftarg = int, rightarg = int, function = same_id);
+select 1 <~~> 2;
+-- expect_lint/operatorTypeMismatch
+select 1 <~~> true;
+
+```
+
+# Diagnostics
+lint/operatorTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Operator does not exist: integer <~~> boolean
+  
+  i No operator matches the given name and argument types. You might need to add explicit type casts.
