@@ -18,6 +18,8 @@
 //! variable that isn't read certainly isn't. Like plpgsql_check, the target of an assignment
 //! isn't read by it unless its value or subscripts name it, and the text of dynamic SQL, which
 //! can't see variables, reads none: only the expressions of `EXECUTE` and its `USING` do.
+//! A name followed by a `.`, like `r` of `r.f`, may read a field of the variable, see
+//! [`PlpgsqlUsage::field_reads`].
 //!
 //! [`make_callstmt_target`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2289
 //! [`resolve_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1083
@@ -41,6 +43,16 @@ const USAGE_STEPS_MAX: usize = 10_000_000;
 /// [`plpgsql_check_expr_as_rvalue_with_parser_setup_fatal`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L2476
 const PRAGMA_FUNCTION: &str = "plpgsql_check_pragma";
 
+/// A statement of a PL/pgSQL function whose expressions may read a field of a variable, like
+/// `r.f`, see [`PlpgsqlUsage::field_reads`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlpgsqlFieldRead {
+    /// The statement, by its index in [`PLpgSqlFunction::statements`].
+    pub statement: usize,
+    /// The variable, by its `dno`.
+    pub datum: usize,
+}
+
 /// Which variables of a PL/pgSQL function its body may read and which it assigns, see the module
 /// documentation. Indexed by `dno`, like [`PLpgSqlFunction::datums`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +63,9 @@ pub struct PlpgsqlUsage {
     assigned: Vec<bool>,
     /// Whether the datum is in an argument of `CALL`, which may go to an `OUT` parameter.
     call_arguments: Vec<bool>,
+    /// The variables whose fields the expressions of each statement may read, see
+    /// [`Self::field_reads`].
+    field_reads: Vec<PlpgsqlFieldRead>,
     /// Whether the body may read variables that can't be told: by a name that an `ALIAS FOR`
     /// gives to a variable, or in an expression that doesn't scan or whose names in scope aren't
     /// known.
@@ -75,10 +90,13 @@ impl PlpgsqlUsage {
             read: vec![false; function.datums.len()],
             assigned: vec![false; function.datums.len()],
             call_arguments: vec![false; function.datums.len()],
+            field_reads: Vec::new(),
             reads_unknown: false,
             complete: true,
         };
         let mut steps = 0usize;
+        // The variables whose fields an expression may read.
+        let mut fields = Vec::new();
         for (dno, datum) in function.datums.iter().enumerate() {
             steps += 1;
             let default = datum.default_value();
@@ -87,12 +105,15 @@ impl PlpgsqlUsage {
             }
             for expr in datum.expressions() {
                 let target = default.is_some_and(|default| std::ptr::eq(default, expr));
-                for dno in usage.expression_reads(expr, &scopes, target.then_some(dno)) {
+                let reads =
+                    usage.expression_reads(expr, &scopes, target.then_some(dno), &mut fields);
+                fields.clear();
+                for dno in reads {
                     usage.read(function, dno);
                 }
             }
         }
-        for stmt in function.statements() {
+        for (index, stmt) in function.statements().enumerate() {
             steps += 1;
             if steps > USAGE_STEPS_MAX {
                 tracing::warn!(
@@ -113,15 +134,32 @@ impl PlpgsqlUsage {
             };
             let is_call = matches!(stmt.node, Some(Stmt::StmtCall(_)));
             for expr in stmt.expressions() {
-                for dno in usage.expression_reads(expr, &scopes, target) {
+                for dno in usage.expression_reads(expr, &scopes, target, &mut fields) {
                     usage.read(function, dno);
                     if is_call {
                         Self::mark(&mut usage.call_arguments, function, dno);
                     }
                 }
             }
+            fields.sort_unstable();
+            fields.dedup();
+            usage
+                .field_reads
+                .extend(fields.drain(..).map(|datum| PlpgsqlFieldRead {
+                    statement: index,
+                    datum,
+                }));
         }
         usage
+    }
+
+    /// The statements whose expressions may read a field of a variable, like `r` of `r.f`: an
+    /// unqualified name of a variable followed by a `.`, in the order of the statements. A
+    /// superset of Postgres' reads, like [`Self::may_be_read`]: the name may also be the label of
+    /// an inner block, or `r.f` a table or function of the schema `r`. Not the defaults of the
+    /// variables, and not where the names in scope aren't known.
+    pub fn field_reads(&self) -> &[PlpgsqlFieldRead] {
+        &self.field_reads
     }
 
     /// Whether the body may read the datum `dno`.
@@ -177,11 +215,13 @@ impl PlpgsqlUsage {
 
     /// The datums that `expr` may read. `target` is the variable that `expr` assigns: the target
     /// of an assignment, whose name isn't a read of it, or the variable whose default it is.
+    /// Adds the variables whose fields it may read to `fields`, see [`Self::field_reads`].
     fn expression_reads(
         &mut self,
         expr: &PLpgSqlExpr,
         scopes: &FxHashMap<*const PLpgSqlExpr, &FunctionContext>,
         target: Option<usize>,
+        fields: &mut Vec<usize>,
     ) -> Vec<usize> {
         let Some(context) = scopes.get(&std::ptr::from_ref(expr)) else {
             self.reads_unknown = true;
@@ -209,7 +249,7 @@ impl PlpgsqlUsage {
                 return reads;
             };
             let mut qualified = false;
-            for token in &scanned.tokens {
+            for (at, token) in scanned.tokens.iter().enumerate() {
                 let after_dot = std::mem::replace(&mut qualified, token.token() == Token::Ascii46);
                 let Some(token_text) = token.text(text) else {
                     continue;
@@ -241,7 +281,15 @@ impl PlpgsqlUsage {
                 // The innermost variable of the name, or what an alias of the name names.
                 match scope.lookup(&name) {
                     Some(PlpgsqlName::Variable(index)) => {
-                        reads.extend(scope.variable(index).map(|variable| variable.dno));
+                        let dno = scope.variable(index).map(|variable| variable.dno);
+                        if scanned
+                            .tokens
+                            .get(at + 1)
+                            .is_some_and(|next| next.token() == Token::Ascii46)
+                        {
+                            fields.extend(dno);
+                        }
+                        reads.extend(dno);
                     }
                     Some(PlpgsqlName::Param(index)) => reads.push(index),
                     Some(PlpgsqlName::Alias) => self.reads_unknown = true,
@@ -316,6 +364,36 @@ mod tests {
         // The `RETURN` that PL/pgSQL adds at the end returns `c`.
         assert_eq!(read, ["a", "b", "c", "y", "i"]);
         assert_eq!(assigned, ["c", "x", "y", "z", "arr"]);
+    }
+
+    #[test]
+    fn field_reads_by_statement() {
+        let sql = "create function f() returns int language plpgsql as $$
+            declare
+              r record;
+              s record;
+              x int;
+            begin
+              x := r.a;
+              perform s;
+              if r.a > s.b then
+                x := 'r.a'::text::int;
+              end if;
+              r.a := x;
+              return x;
+            end $$";
+        let stmt = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let body = PlpgsqlBody::of(&stmt, sql).unwrap();
+        let function = body.function().unwrap();
+        let expressions = FunctionContext::plpgsql(&stmt, &body, &[]).unwrap();
+        let usage = PlpgsqlUsage::of(function, &expressions);
+        let reads: Vec<_> = usage
+            .field_reads()
+            .iter()
+            .map(|read| (read.statement, function.datums[read.datum].name().unwrap()))
+            .collect();
+        // Not the whole record `s`, the string `'r.a'`, nor the target of `r.a := x`.
+        assert_eq!(reads, [(0, "r"), (2, "r"), (2, "s")]);
     }
 
     #[test]

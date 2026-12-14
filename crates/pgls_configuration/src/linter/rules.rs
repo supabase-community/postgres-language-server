@@ -1251,7 +1251,7 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unassigned_out_parameters:
         Option<RuleConfiguration<pgls_analyser::options::NoUnassignedOutParameters>>,
-    #[doc = "A record variable of a PL/pgSQL function or DO block whose fields are used, but that is never assigned."]
+    #[doc = "A record variable of a PL/pgSQL function or DO block whose fields are used before it is assigned."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_unassigned_record: Option<RuleConfiguration<pgls_analyser::options::NoUnassignedRecord>>,
     #[doc = "A $n in the SQL of a PL/pgSQL EXECUTE that its USING clause passes no value for."]
