@@ -3287,10 +3287,12 @@ fn dropped_altered_and_moved_operators() {
         listed_operators(&catalog, "==="),
         (vec![operator("app", Some(23), Some(23))], true)
     );
-    // Postgres rejects a move to a schema with the operator, or one that doesn't exist.
+    // Postgres rejects a move to a schema with the operator, one that doesn't exist, and a
+    // temporary one.
     for sql in [
         "alter operator <~> (int, int) set schema app;",
         "alter operator <~> (int, int) set schema missing;",
+        "alter operator <~> (int, int) set schema pg_temp;",
     ] {
         let catalog = after(sql);
         assert_eq!(listed_operators(&catalog, "<~>").0.len(), 3, "{sql}");

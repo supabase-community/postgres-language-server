@@ -811,15 +811,22 @@ impl Catalog {
 
     /// `ALTER OPERATOR ... SET SCHEMA`, like [`AlterObjectNamespace_internal`]. Postgres rejects
     /// it if the schema doesn't exist or has an operator with the name and argument types, and
-    /// does nothing if that is the operator itself.
+    /// moves into or out of a temporary or the TOAST schema ([`CheckSetNamespace`]). It does
+    /// nothing if the operator is in the schema.
     ///
     /// [`AlterObjectNamespace_internal`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/alter.c#L692
+    /// [`CheckSetNamespace`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/namespace.c#L3462
     pub(super) fn move_operator(
         &mut self,
         object: &protobuf::ObjectWithArgs,
         new_schema: &str,
         search_path: &[String],
     ) {
+        let unmovable =
+            |schema: &str| schema.starts_with("pg_temp") || schema.starts_with("pg_toast");
+        if unmovable(new_schema) {
+            return;
+        }
         match self.schema(new_schema) {
             Lookup::Found(()) => {}
             Lookup::Missing => return,
@@ -831,6 +838,9 @@ impl Catalog {
         let Some(operator) = self.named_operator(object, search_path) else {
             return;
         };
+        if unmovable(&operator.schema) {
+            return;
+        }
         let moved = OperatorInfo {
             schema: new_schema.to_owned(),
             ..operator.clone()
