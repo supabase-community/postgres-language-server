@@ -259,6 +259,10 @@ pub struct PlpgsqlNames {
     pub variable_conflict: Option<VariableConflict>,
     /// Whether the function is a trigger function for `INSERT`, `UPDATE` and `DELETE`.
     pub dml_trigger: bool,
+    /// The names of the table of the triggers of a trigger function for `INSERT`, `UPDATE` and
+    /// `DELETE` that plpgsql_check's in-comment option `relid` gives, like `public.users` of
+    /// `-- @plpgsql_check_options: relid = public.users`, see [`PlpgsqlBody::plpgsql_check_relid`].
+    pub relid: Option<Vec<String>>,
 }
 
 /// A `name ALIAS FOR target` declaration ([`decl_aliasitem`]). PL/pgSQL adds the name to the
@@ -1095,6 +1099,7 @@ impl PlpgsqlScope {
                 type_copies: Vec::new(),
                 variable_conflict: None,
                 dml_trigger: false,
+                relid: None,
             }),
             block: 0,
             declared_before: 0,
@@ -1760,6 +1765,7 @@ impl FunctionContext {
             // Only completions read these names, and they don't depend on it.
             variable_conflict: None,
             dml_trigger: false,
+            relid: None,
         };
         Some(FunctionContext {
             function_name,
@@ -1886,6 +1892,7 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
         };
         let scopes = builder.walk(label);
         let declared = builder.alias_scopes(split);
+        let dml_trigger = function.fn_is_trigger() == PLpgSqlTrigtype::PlpgsqlDmlTrigger;
         let mut names = PlpgsqlNames {
             variables: std::mem::take(&mut builder.variables),
             parameters: body.parameter_names().to_vec(),
@@ -1894,7 +1901,8 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
             aliases: Some(Self::aliases(split, body.value())),
             targets: Vec::new(),
             type_copies: Vec::new(),
-            dml_trigger: function.fn_is_trigger() == PLpgSqlTrigtype::PlpgsqlDmlTrigger,
+            dml_trigger,
+            relid: dml_trigger.then(|| body.plpgsql_check_relid()).flatten(),
             variable_conflict: match function.resolve_option() {
                 PLpgSqlResolveOption::PlpgsqlResolveVariable => Some(VariableConflict::UseVariable),
                 PLpgSqlResolveOption::PlpgsqlResolveColumn => Some(VariableConflict::UseColumn),

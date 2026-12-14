@@ -1,4 +1,5 @@
 use pgls_analyse::PlpgsqlCheckSwitches;
+use pgls_query::PlpgsqlCheckOption;
 use pgls_query::protobuf::{PLpgSqlStmtBlock, p_lpg_sql_stmt::Node};
 use pgls_text_size::{TextRange, TextSize};
 
@@ -10,14 +11,20 @@ use crate::PlpgsqlFunctionContext;
 ///
 /// Like plpgsql_check ([`check_stmts`]), a pragma `PERFORM plpgsql_check_pragma('disable:…')`
 /// holds from its statement to the end of its list of statements, like the branch of an `IF`, or
-/// to the next pragma in the list; a pragma in the default of a variable, like
-/// `aux int := plpgsql_check_pragma('…')`, from the variable to the end of its block; and the
-/// in-comment options hold for the whole function, its header included. The scopes of a
-/// function nest, and a diagnostic takes the switches of the innermost scope that contains it.
+/// to the next pragma in the list, and so does a pragma in another statement whose only
+/// expression it is, like `SELECT plpgsql_check_pragma('…') INTO aux`; a pragma in a statement
+/// with other expressions or nested statements, like the bound of a `FOR` loop, holds over that
+/// statement, since plpgsql_check keeps the switches after a statement only if the last
+/// expression it checked is a pragma ([`plpgsql_check_stmt`]); a pragma in the default of a
+/// variable, like `aux int := plpgsql_check_pragma('…')`, from the variable to the end of its
+/// block; and the in-comment options hold for the whole function, its header included. The
+/// scopes of a function nest, and a diagnostic takes the switches of the innermost scope that
+/// contains it.
 /// Unlike plpgsql_check, which reports unused variables after its walk, a pragma also covers
 /// the declarations of the blocks after it.
 ///
 /// [`check_stmts`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1529
+/// [`plpgsql_check_stmt`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/stmtwalk.c#L1486
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlpgsqlCheckScope {
     /// The range in the file, or in the statement until the analyser moves it into the file.
@@ -26,13 +33,14 @@ pub struct PlpgsqlCheckScope {
 }
 
 /// Where a pragma holds until the next one: the list of statements whose first statement is
-/// at an index of [`PLpgSQLFunction::statements`], or the `DECLARE` section of a block, the
-/// function's (`None`) or a nested one at an index of the statements.
+/// at an index of [`PLpgSQLFunction::statements`], the statement at an index, or the `DECLARE`
+/// section of a block, the function's (`None`) or a nested one at an index of the statements.
 ///
 /// [`PLpgSQLFunction::statements`]: pgls_query::protobuf::PLpgSqlFunction::statements
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Group {
     List(usize),
+    Statement(usize),
     Declarations(Option<usize>),
 }
 
@@ -44,9 +52,6 @@ struct Pragma {
 }
 
 impl PlpgsqlCheckScope {
-    /// The tag of the in-comment options of plpgsql_check.
-    const OPTIONS_TAG: &str = "@plpgsql_check_options:";
-
     /// Whether the text of a statement may have pragmas or in-comment options, so that
     /// [`Self::of`] may find scopes in it. Most functions have none and need no further work.
     ///
@@ -55,23 +60,20 @@ impl PlpgsqlCheckScope {
         sql.as_bytes()
             .windows("pragma".len())
             .any(|word| word.eq_ignore_ascii_case(b"pragma"))
-            || sql.contains(Self::OPTIONS_TAG)
+            || sql.contains(PlpgsqlCheckOption::TAG)
     }
 
     /// The scopes of the function, with ranges in its statement, which is `len` long, in the
     /// order in which they start. Empty if it has no pragma and no in-comment option that turns a
     /// check off.
     ///
-    /// Cost: a scan of the comments of the body, a parse of each `PERFORM` and default that
-    /// mentions `pragma`, and, if there is a pragma, the locations of the statements, where they
-    /// end and the lists they are in (O(body)), and O(1) amortized per pragma.
+    /// Cost: a scan of the comments of the body, a parse of each expression that mentions
+    /// `pragma`, and, if there is a pragma, the locations of the statements, where they end and
+    /// the lists they are in (O(body)), and O(1) amortized per pragma.
     pub(crate) fn of(plpgsql: &PlpgsqlFunctionContext<'_>, len: TextSize) -> Vec<Self> {
         let body = plpgsql.body();
         let mut options = PlpgsqlCheckSwitches::default();
-        options.apply_options(
-            body.comments()
-                .filter(|comment| comment.contains(Self::OPTIONS_TAG)),
-        );
+        options.apply_options(body.plpgsql_check_options());
         let mut scopes = Vec::new();
         if options.any_off() {
             scopes.push(Self {
@@ -121,10 +123,15 @@ impl PlpgsqlCheckScope {
     /// hold to the end of its group. Pragmas whose group's end isn't known are left out.
     fn pragmas(plpgsql: &PlpgsqlFunctionContext<'_>) -> Vec<Pragma> {
         let function = plpgsql.function();
-        let found: Vec<(usize, Vec<String>)> = function
+        // Each statement with a pragma, and whether the pragma holds after it.
+        let found: Vec<(usize, bool, Vec<String>)> = function
             .statements()
             .enumerate()
-            .filter_map(|(index, stmt)| Some((index, stmt.plpgsql_check_pragmas()?)))
+            .filter_map(|(index, stmt)| {
+                let pragmas = stmt.plpgsql_check_pragmas()?;
+                let holds_after = !stmt.has_body() && stmt.expressions().len() == 1;
+                Some((index, holds_after, pragmas))
+            })
             .collect();
         let nested = function
             .statements()
@@ -187,12 +194,16 @@ impl PlpgsqlCheckScope {
         };
 
         let mut pragmas = Vec::new();
-        for (index, texts) in found {
-            let first = firsts.get(index).copied().unwrap_or(index);
-            let end = list_ends.get(first).copied().flatten();
+        for (index, holds_after, texts) in found {
+            let (group, end) = if holds_after {
+                let first = firsts.get(index).copied().unwrap_or(index);
+                (Group::List(first), list_ends.get(first).copied().flatten())
+            } else {
+                (Group::Statement(index), ends.get(index).copied().flatten())
+            };
             if let (Some(start), Some(end)) = (statement_start(index), end) {
                 pragmas.push(Pragma {
-                    group: Group::List(first),
+                    group,
                     range: TextRange::new(start, end.max(start)),
                     pragmas: texts,
                 });
@@ -402,6 +413,53 @@ mod tests {
                 ),
                 (
                     "b int := plpgsql_check_pragma('disable:other_warnings'); begin return b; end;",
+                    &["other_warnings", "extra_warnings"]
+                ),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_pragma_in_the_only_expression_of_a_statement_holds_to_the_end_of_its_list() {
+        // An assignment is no pragma: Postgres parses it as a `PLAssignStmt`.
+        assert_eq!(
+            scopes(
+                "create function f() returns int language plpgsql as $$
+                declare
+                  aux int;
+                begin
+                  aux := plpgsql_check_pragma('disable:check');
+                  select plpgsql_check_pragma('disable:extra_warnings') into aux;
+                  return aux;
+                end $$;"
+            ),
+            owned(&[(
+                "select plpgsql_check_pragma('disable:extra_warnings') into aux; return aux;",
+                &["extra_warnings"]
+            )])
+        );
+    }
+
+    #[test]
+    fn a_pragma_in_a_statement_with_a_body_ends_with_the_statement() {
+        assert_eq!(
+            scopes(
+                "create function f(a int) returns int language plpgsql as $$
+                begin
+                  perform plpgsql_check_pragma('disable:extra_warnings');
+                  for i in plpgsql_check_pragma('disable:other_warnings') .. 2 loop
+                    a := i;
+                  end loop;
+                  return a;
+                end $$;"
+            ),
+            owned(&[
+                (
+                    "perform plpgsql_check_pragma('disable:extra_warnings'); for i in plpgsql_check_pragma('disable:other_warnings') .. 2 loop a := i; end loop; return a;",
+                    &["extra_warnings"]
+                ),
+                (
+                    "for i in plpgsql_check_pragma('disable:other_warnings') .. 2 loop a := i; end loop;",
                     &["other_warnings", "extra_warnings"]
                 ),
             ])

@@ -3,6 +3,8 @@
 **Group** [`style`](../rules.md#style) · **Since** `Unreleased`  
 **Diagnostic** `lint/requireOperatorSchema`
 
+**Sources**: inspired by [`plpgsql_check/unqualified-operator`](https://github.com/okbob/plpgsql_check)
+
 ## Description
 Operators should be schema-qualified.
 

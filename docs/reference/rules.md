@@ -165,13 +165,13 @@ Schema design preferences. Not enabled by the recommended preset.
 | [preferJsonb](./rules/prefer-jsonb.md) 🔧 | Prefer JSONB over JSON types. | [eugene/E3](https://kaveland.no/eugene/hints/E3/index.html) |
 | [preferTextField](./rules/prefer-text-field.md) 🔧 | Prefer using TEXT over VARCHAR(n) types. | [squawk/prefer-text-field](https://squawkhq.com/docs/prefer-text-field) |
 | [preferTimestamptz](./rules/prefer-timestamptz.md) 🔧 | Prefer TIMESTAMPTZ over TIMESTAMP types. | [squawk/prefer-timestamptz](https://squawkhq.com/docs/prefer-timestamptz) |
-| [requireColumnQualifier](./rules/require-column-qualifier.md) | Columns in queries should be qualified with their table. |  |
+| [requireColumnQualifier](./rules/require-column-qualifier.md) | Columns in queries should be qualified with their table. | [plpgsql_check/unqualified-column](https://github.com/okbob/plpgsql_check) |
 | [requireEnumValueOrdering](./rules/require-enum-value-ordering.md) 🛠 | `ALTER TYPE ... ADD VALUE` without `BEFORE` or `AFTER` appends the value to the end of the enum. | [squawk/require-enum-value-ordering](https://squawkhq.com/docs/require-enum-value-ordering) |
-| [requireFunctionSchema](./rules/require-function-schema.md) | Function calls should be schema-qualified. |  |
-| [requireOperatorSchema](./rules/require-operator-schema.md) | Operators should be schema-qualified. |  |
-| [requireRelationSchema](./rules/require-relation-schema.md) | Relations in queries should be schema-qualified. |  |
+| [requireFunctionSchema](./rules/require-function-schema.md) | Function calls should be schema-qualified. | [plpgsql_check/unqualified-function](https://github.com/okbob/plpgsql_check) |
+| [requireOperatorSchema](./rules/require-operator-schema.md) | Operators should be schema-qualified. | [plpgsql_check/unqualified-operator](https://github.com/okbob/plpgsql_check) |
+| [requireRelationSchema](./rules/require-relation-schema.md) | Relations in queries should be schema-qualified. | [plpgsql_check/unqualified-table](https://github.com/okbob/plpgsql_check) |
 | [requireTableSchema](./rules/require-table-schema.md) | Table names in DDL should be schema-qualified. | [squawk/require-table-schema](https://squawkhq.com/docs/require-table-schema) |
-| [requireTypeSchema](./rules/require-type-schema.md) | Type names should be schema-qualified. |  |
+| [requireTypeSchema](./rules/require-type-schema.md) | Type names should be schema-qualified. | [plpgsql_check/unqualified-type](https://github.com/okbob/plpgsql_check) |
 
 ## Typecheck
 

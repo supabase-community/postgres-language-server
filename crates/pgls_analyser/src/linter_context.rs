@@ -1036,7 +1036,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
         self.trigger_row
             .get_or_init(|| {
                 file_context
-                    .trigger_row(self.dml_trigger_name()?)
+                    .trigger_row(self.dml_trigger_name()?, self.relid())
                     .map(Arc::new)
             })
             .as_ref()
@@ -1486,7 +1486,13 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     ///
     /// Cost: [`AnalysedFileContext::trigger_relation`].
     pub fn trigger_relation(&self, file_context: &AnalysedFileContext) -> Option<RelationInfo> {
-        file_context.trigger_relation(self.dml_trigger_name()?)
+        file_context.trigger_relation(self.dml_trigger_name()?, self.relid())
+    }
+
+    /// The table of the triggers that plpgsql_check's in-comment option `relid` gives, see
+    /// [`PlpgsqlNames::relid`].
+    fn relid(&self) -> Option<&[String]> {
+        self.names()?.relid.as_deref()
     }
 
     /// The name of this function if it is a trigger function for `INSERT`, `UPDATE` and

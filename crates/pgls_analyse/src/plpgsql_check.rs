@@ -5,13 +5,12 @@
 //! Code written for plpgsql_check turns its checks off with pragmas in the body, like
 //! `PERFORM plpgsql_check_pragma('disable:extra_warnings')` ([`pragma_apply`]), and with options
 //! in a comment of the body, like `-- @plpgsql_check_options: extra_warnings = false`
-//! ([`comment_options_parser`]). The analyser turns them into suppressions of the ported rules.
+//! ([`PlpgsqlCheckOption`]). The analyser turns them into suppressions of the ported rules.
 //!
 //! [`pragma_apply`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/pragma.c#L70
-//! [`comment_options_parser`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/parser.c#L1624
 
 use enumflags2::{BitFlags, bitflags};
-use pgls_query::Whitespace;
+use pgls_query::{PlpgsqlCheckOption, Whitespace};
 
 use crate::RuleSource;
 
@@ -182,60 +181,38 @@ impl PlpgsqlCheckSwitches {
         }
     }
 
-    /// Applies the in-comment options of a function, `@plpgsql_check_options: name [=] value, …`
-    /// up to the end of the line, in `comments`, the texts of the comments of its body, like
+    /// Applies the in-comment options of a function, see [`PlpgsqlCheckOption::in_comment`], like
     /// [`plpgsql_check_search_comment_options`]: `other_warnings`, `extra_warnings`,
     /// `performance_warnings`, `security_warnings` and `compatibility_warnings` set to `false`,
     /// `no`, `f` or `off` turn their class off, `extra_security_warnings_level = 0` turns those
     /// checks off, and `without_warnings` all classes, unless `all_warnings` turns them all on.
-    /// Options without a value are `true`. Other options and words that aren't options are
-    /// skipped; plpgsql_check would stop with an error on these.
-    ///
-    /// Cost: one scan of each comment.
+    /// Options without a value are `true`. Other options are skipped.
     ///
     /// [`plpgsql_check_search_comment_options`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/parser.c#L1858
-    pub fn apply_options<'c>(&mut self, comments: impl IntoIterator<Item = &'c str>) {
-        const TAG: &str = "@plpgsql_check_options:";
+    pub fn apply_options<'c>(&mut self, options: impl IntoIterator<Item = PlpgsqlCheckOption<'c>>) {
         let mut all_warnings = false;
         let mut without_warnings = false;
-        let lines = comments.into_iter().flat_map(|comment| {
-            comment.match_indices(TAG).map(|(start, _)| {
-                let line = comment.get(start + TAG.len()..).unwrap_or_default();
-                line.split('\n').next().unwrap_or_default()
-            })
-        });
-        for line in lines {
-            let mut words = OptionWords { rest: line };
-            while let Some(name) = words.next() {
-                let value = match words.peek() {
-                    Some("=") => {
-                        words.next();
-                        words.next()
-                    }
-                    Some(",") | None => None,
-                    Some(_) => words.next(),
-                };
-                words.skip_value();
-                let Some(on) = OptionWords::boolean(value) else {
-                    if name.eq_ignore_ascii_case("extra_security_warnings_level") {
-                        let level = value.and_then(|value| value.parse::<f64>().ok());
-                        self.set(
-                            PlpgsqlCheckSwitch::ExtraSecurityWarnings,
-                            level.is_none_or(|level| level.round() != 0.0),
-                        );
-                    }
-                    continue;
-                };
-                if name.eq_ignore_ascii_case("all_warnings") {
-                    all_warnings = on;
-                } else if name.eq_ignore_ascii_case("without_warnings") {
-                    without_warnings = on;
-                } else if let Some(switch) = PlpgsqlCheckSwitch::named(name)
-                    .filter(|switch| switch.name().ends_with("_warnings"))
-                    .filter(|switch| *switch != PlpgsqlCheckSwitch::ExtraSecurityWarnings)
-                {
-                    self.set(switch, on);
+        for option in options {
+            let name = option.name;
+            let Some(on) = option.boolean() else {
+                if name.eq_ignore_ascii_case("extra_security_warnings_level") {
+                    let level = option.value.and_then(|value| value.parse::<f64>().ok());
+                    self.set(
+                        PlpgsqlCheckSwitch::ExtraSecurityWarnings,
+                        level.is_none_or(|level| level.round() != 0.0),
+                    );
                 }
+                continue;
+            };
+            if name.eq_ignore_ascii_case("all_warnings") {
+                all_warnings = on;
+            } else if name.eq_ignore_ascii_case("without_warnings") {
+                without_warnings = on;
+            } else if let Some(switch) = PlpgsqlCheckSwitch::named(name)
+                .filter(|switch| switch.name().ends_with("_warnings"))
+                .filter(|switch| *switch != PlpgsqlCheckSwitch::ExtraSecurityWarnings)
+            {
+                self.set(switch, on);
             }
         }
         // Both together are an error of plpgsql_check, which then checks nothing.
@@ -255,79 +232,10 @@ impl PlpgsqlCheckSwitches {
     }
 }
 
-/// The words of a line of in-comment options: names, numbers, quoted names and strings, and
-/// single other characters, like `=` and `,`.
-struct OptionWords<'a> {
-    rest: &'a str,
-}
-
-impl<'a> OptionWords<'a> {
-    /// The value of a boolean option, `None` if it isn't one. An option without a value is
-    /// `true` ([`get_boolean_comment_option`]).
-    ///
-    /// [`get_boolean_comment_option`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/parser.c#L1344
-    fn boolean(value: Option<&str>) -> Option<bool> {
-        let Some(value) = value else {
-            return Some(true);
-        };
-        if ["true", "yes", "t", "on"]
-            .iter()
-            .any(|word| value.eq_ignore_ascii_case(word))
-        {
-            Some(true)
-        } else if ["false", "no", "f", "off"]
-            .iter()
-            .any(|word| value.eq_ignore_ascii_case(word))
-        {
-            Some(false)
-        } else {
-            None
-        }
-    }
-
-    fn peek(&self) -> Option<&'a str> {
-        Self { rest: self.rest }.next()
-    }
-
-    /// Skips the rest of an option's value and the `,` after it, like the type of
-    /// `anyelementtype = numeric(10, 2)`: up to the first `,` outside parentheses.
-    fn skip_value(&mut self) {
-        let mut depth = 0usize;
-        for word in self.by_ref() {
-            match word {
-                "(" => depth += 1,
-                ")" => depth = depth.saturating_sub(1),
-                "," if depth == 0 => return,
-                _ => {}
-            }
-        }
-    }
-}
-
-impl<'a> Iterator for OptionWords<'a> {
-    type Item = &'a str;
-
-    fn next(&mut self) -> Option<&'a str> {
-        let rest = self.rest.trim_start();
-        let mut chars = rest.char_indices();
-        let (_, first) = chars.next()?;
-        let len = match first {
-            '"' | '\'' => chars
-                .find(|(_, c)| *c == first)
-                .map_or(rest.len(), |(i, c)| i + c.len_utf8()),
-            c if c.is_alphanumeric() || c == '_' || c == '.' => chars
-                .find(|(_, c)| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '.')))
-                .map_or(rest.len(), |(i, _)| i),
-            c => c.len_utf8(),
-        };
-        let (word, rest) = rest.split_at(len);
-        self.rest = rest;
-        Some(word)
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use pgls_query::PlpgsqlCheckOption;
+
     use super::{PlpgsqlCheckSwitch, PlpgsqlCheckSwitches};
 
     fn after_pragmas(pragmas: &[&str]) -> PlpgsqlCheckSwitches {
@@ -340,7 +248,11 @@ mod tests {
 
     fn after_options(comments: &[&str]) -> PlpgsqlCheckSwitches {
         let mut switches = PlpgsqlCheckSwitches::default();
-        switches.apply_options(comments.iter().copied());
+        switches.apply_options(
+            comments
+                .iter()
+                .flat_map(|comment| PlpgsqlCheckOption::in_comment(comment)),
+        );
         switches
     }
 

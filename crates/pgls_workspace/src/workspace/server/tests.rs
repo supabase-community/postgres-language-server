@@ -719,6 +719,83 @@ end $$;
     );
 }
 
+/// plpgsql_check's `disable:extra_security_warnings` turns off its `unqualified-*` checks, so it
+/// suppresses the rules that require schemas and column qualifiers after it in a body.
+#[test]
+fn plpgsql_check_pragmas_suppress_the_qualification_rules() {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            disable_connection: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+
+    let path = PgLSPath::new("test.sql");
+    let content = r#"create function public.f() returns integer language plpgsql as $$
+begin
+  perform 'reported'::text, abs(1), c.relname = 'a', relid from pg_class c;
+  perform plpgsql_check_pragma('disable:extra_security_warnings');
+  perform 'suppressed'::text, abs(1), c.relname = 'a', relid from pg_class c;
+  return 1;
+end $$;
+"#;
+
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+
+    let diagnostics = workspace
+        .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+            project_key,
+            path: path.clone(),
+            categories: RuleCategories::all(),
+            max_diagnostics: 100,
+            only: [
+                "requireTypeSchema",
+                "requireFunctionSchema",
+                "requireOperatorSchema",
+                "requireColumnQualifier",
+                "requireRelationSchema",
+            ]
+            .map(|rule| rule.parse().unwrap())
+            .to_vec(),
+            skip: vec![],
+        })
+        .expect("Unable to pull diagnostics")
+        .diagnostics;
+
+    let suppressed = content.find("perform plpgsql_check_pragma").unwrap();
+    let mut reported: Vec<(&str, bool)> = diagnostics
+        .iter()
+        .map(|diagnostic| {
+            let span = diagnostic.location().span.expect("a span");
+            let category = diagnostic.category().expect("a category").name();
+            (category, usize::from(span.start()) > suppressed)
+        })
+        .collect();
+    reported.sort_unstable();
+    assert_eq!(
+        reported,
+        [
+            ("lint/requireColumnQualifier", false),
+            ("lint/requireFunctionSchema", false),
+            ("lint/requireOperatorSchema", false),
+            ("lint/requireRelationSchema", false),
+            ("lint/requireTypeSchema", false),
+        ],
+        "{diagnostics:#?}"
+    );
+}
+
 /// A database that refuses connections is backed off: the pulls during the backoff report the
 /// static diagnostics without connecting, and the first one after it connects again. The
 /// workspace's clock only moves when the test moves it, so the backoff ends exactly then.

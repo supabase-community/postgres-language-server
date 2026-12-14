@@ -27,12 +27,12 @@
 //! [`read_cursor_args`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3833
 
 use pgls_lexer::SyntaxKind;
-use pgls_query::NodeEnum;
 use pgls_query::protobuf::{
     CreateFunctionStmt, PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, PLpgSqlStmtBlock,
     PLpgSqlType, ScanToken, Token, p_lpg_sql_datum, p_lpg_sql_stmt::Node,
 };
 use pgls_query::{CASE_VARIABLE_PREFIX, Identifier, Whitespace};
+use pgls_query::{NodeEnum, PlpgsqlCheckOption};
 use pgls_statement_splitter::plpgsql::{
     PlpgsqlDeclarationKind, PlpgsqlKeyword, PlpgsqlPiece, PlpgsqlPieceKind, PlpgsqlSlot,
     PlpgsqlSplit, PlpgsqlStatementKind, PlpgsqlToken,
@@ -468,6 +468,26 @@ impl PlpgsqlBody {
             .iter()
             .filter(|token| token.is_comment())
             .map(|token| self.text(token.range))
+    }
+
+    /// The in-comment options of plpgsql_check in the comments of the body, in source order,
+    /// see [`PlpgsqlCheckOption::in_comment`].
+    ///
+    /// Cost: a scan of each comment.
+    pub fn plpgsql_check_options(&self) -> impl Iterator<Item = PlpgsqlCheckOption<'_>> {
+        self.comments().flat_map(PlpgsqlCheckOption::in_comment)
+    }
+
+    /// The names of the table that the last in-comment option `relid` of plpgsql_check names,
+    /// the table of the triggers of a trigger function, see [`PlpgsqlCheckOption::relid`]: the
+    /// last one wins, like in plpgsql_check. `None` if the body has none, or it isn't a name.
+    ///
+    /// Cost: [`Self::plpgsql_check_options`].
+    pub fn plpgsql_check_relid(&self) -> Option<Vec<String>> {
+        self.plpgsql_check_options()
+            .filter(|option| option.name.eq_ignore_ascii_case("relid"))
+            .last()?
+            .relid()
     }
 
     /// The range in the statement of line `lineno` of the body, counted like

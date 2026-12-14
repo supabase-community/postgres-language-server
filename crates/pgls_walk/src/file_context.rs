@@ -585,13 +585,24 @@ impl<'a> AnalysedFileContext<'a> {
     /// triggers are the `CREATE TRIGGER` statements of the file that run a function of this
     /// name, before or after the function, and those of the database, but not those that the
     /// file drops before it, see [`Self::triggers_of`]. The table is as the triggers see it, see
-    /// [`Self::trigger_table`]. `None` if no trigger runs the function, if one fires for each
-    /// statement or is on another table, or if a later statement of the file changes the table,
-    /// which may change the row the function gets when the trigger fires.
+    /// [`Self::trigger_table`]. `None` if one fires for each statement or is on another table,
+    /// or if a later statement of the file changes the table, which may change the row the
+    /// function gets when the trigger fires.
+    ///
+    /// If no trigger runs the function, the table is `relid`, the names that plpgsql_check's
+    /// in-comment option `relid` gives, see [`PlpgsqlNames::relid`], as the database's triggers
+    /// see their tables. The triggers win over it, since they are what runs the function. `None`
+    /// without it.
+    ///
+    /// [`PlpgsqlNames::relid`]: pgls_resolve::PlpgsqlNames::relid
     ///
     /// Cost: [`Self::triggers_of`], a pass over the triggers of the database, and
-    /// [`Self::trigger_table`] per trigger.
-    pub fn trigger_relation(&self, function: &str) -> Option<RelationInfo> {
+    /// [`Self::trigger_table`] per trigger, or for `relid`.
+    pub fn trigger_relation(
+        &self,
+        function: &str,
+        relid: Option<&[String]>,
+    ) -> Option<RelationInfo> {
         // The tables, by name and the index of their trigger in `stmts`, and whether every
         // trigger fires for each row.
         let mut tables: Vec<(QualifiedName<'_>, Option<usize>)> = Vec::new();
@@ -607,6 +618,20 @@ impl<'a> AnalysedFileContext<'a> {
         }
         if !every_row {
             return None;
+        }
+        if tables.is_empty() {
+            let (catalog, schema, name) = match relid? {
+                [name] => (None, None, name),
+                [schema, name] => (None, Some(schema.as_str()), name),
+                [catalog, schema, name] => (Some(catalog.as_str()), Some(schema.as_str()), name),
+                _ => return None,
+            };
+            let table = QualifiedName {
+                catalog,
+                schema,
+                name,
+            };
+            return self.trigger_table(table, None);
         }
         let mut relations = tables
             .into_iter()
@@ -626,8 +651,8 @@ impl<'a> AnalysedFileContext<'a> {
     /// it, and no type identity ([`RelationInfo::row_type`]).
     ///
     /// Cost: [`Self::trigger_relation`] and a type lookup.
-    pub fn trigger_row(&self, function: &str) -> Option<TypeInfo> {
-        let relation = self.trigger_relation(function)?;
+    pub fn trigger_row(&self, function: &str, relid: Option<&[String]>) -> Option<TypeInfo> {
+        let relation = self.trigger_relation(function, relid)?;
         match self.catalog().type_(
             Some(&relation.schema),
             &relation.name,
@@ -926,17 +951,18 @@ impl<'a> AnalysedFileContext<'a> {
     /// the first statement of the body.
     pub fn begin_body(&mut self, function: &FunctionContext) {
         if self.body.is_none() {
-            let dml_trigger = function
+            let names = function
                 .plpgsql
                 .as_ref()
-                .is_some_and(|scope| scope.names.dml_trigger);
+                .map(|scope| &scope.names)
+                .filter(|names| names.dml_trigger);
             self.body = Some(BodyFunction {
-                transition_tables: dml_trigger
-                    .then(|| self.transition_tables(&function.function_name))
-                    .flatten(),
-                trigger_row: dml_trigger
-                    .then(|| self.trigger_row(&function.function_name))
-                    .flatten()
+                transition_tables: names
+                    .and_then(|_| self.transition_tables(&function.function_name)),
+                trigger_row: names
+                    .and_then(|names| {
+                        self.trigger_row(&function.function_name, names.relid.as_deref())
+                    })
                     .map(Arc::new),
             });
         }
@@ -1255,7 +1281,7 @@ mod tests {
             "create function f() returns trigger language plpgsql as $$ begin return new; end $$";
         let row = |stmts: &[&str]| {
             at_function(&[], stmts, 0, |file_context| {
-                let row = file_context.trigger_row("f")?;
+                let row = file_context.trigger_row("f", None)?;
                 let columns = row.attributes?;
                 Some((
                     row.id.is_some(),
