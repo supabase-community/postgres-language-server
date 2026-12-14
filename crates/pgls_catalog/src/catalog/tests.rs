@@ -2420,11 +2420,31 @@ mod typing_overlay_tests {
             ),
             Lookup::Unknown
         ));
-        assert!(
-            !catalog
-                .operator_candidates(Some("public"), "##", crate::OperatorKind::Infix, &path)
-                .complete
+        // The operator gets the argument and result types of `int4pl`.
+        let operators = |catalog: &Catalog| {
+            catalog.operator_candidates(Some("public"), "##", crate::OperatorKind::Infix, &path)
+        };
+        let int4 = Some(type_id(&catalog, "int4", &path));
+        let described = operators(&catalog);
+        assert!(described.complete);
+        assert_eq!(
+            described
+                .items
+                .iter()
+                .map(|operator| (&operator.left, &operator.right, &operator.result))
+                .collect::<Vec<_>>(),
+            [(&int4, &int4, &int4)]
         );
+        // An operator we can't describe, and one whose commutator Postgres creates as a shell,
+        // leave the operators incomplete.
+        for sql in [
+            "create operator public.#! (leftarg = int, rightarg = int, function = no_such_function);",
+            "create operator public.#! (leftarg = int, rightarg = int, function = int4pl, commutator = !#);",
+        ] {
+            let mut catalog = catalog.clone();
+            apply(&mut catalog, sql, &path);
+            assert!(!operators(&catalog).complete, "{sql}");
+        }
         apply(&mut catalog, "do $$ begin null; end $$;", &path);
         assert!(catalog.is_tainted());
         assert!(!catalog.function_candidates(None, "abs", &path).complete);
