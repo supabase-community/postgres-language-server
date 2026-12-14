@@ -286,7 +286,8 @@ async fn diagnostics_are_debounced() -> Result<()> {
     // Long enough that the second change comes within the debounce of the first.
     let debounce = Duration::from_secs(1);
     let factory = ServerFactory::default().with_debounce(DebounceDurations {
-        diagnostics: debounce,
+        diagnostics_min: debounce,
+        diagnostics_max: debounce,
         ..DebounceDurations::default()
     });
     let mut fs = MemoryFileSystem::default();

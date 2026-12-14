@@ -1189,7 +1189,8 @@ impl Connection {
         let factory = ServerFactory::default()
             .with_workspace(std::sync::Arc::new(WorkspaceServer::with_backoff(BACKOFF)))
             .with_debounce(DebounceDurations {
-                diagnostics: DEBOUNCE,
+                diagnostics_min: DEBOUNCE,
+                diagnostics_max: DEBOUNCE,
                 configuration_reload: DEBOUNCE,
             });
         let mut configuration = PartialConfiguration::init();
