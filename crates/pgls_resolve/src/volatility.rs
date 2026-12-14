@@ -312,6 +312,7 @@ fn call_volatility(
     let args = call.args.len();
     let mut candidates: Vec<&FunctionInfo> = functions
         .iter()
+        .map(|function| &**function)
         .filter(|function| {
             function.min_args <= args && function.max_args.is_none_or(|max| args <= max)
         })

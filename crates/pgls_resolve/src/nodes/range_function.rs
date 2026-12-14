@@ -259,16 +259,16 @@ fn typed_return_columns(r: &mut Resolver, n: &RangeFunction) -> Option<Vec<Typed
             output.extend(column_definitions(r, definitions)?);
             continue;
         }
-        match selected.function.return_columns {
+        match &selected.function.return_columns {
             // A single output parameter of a composite type expands to its attributes.
             Some(columns) if columns.len() == 1 => {
-                let column = columns.into_iter().next()?;
+                let column = columns.first()?;
                 match row_columns(r, column.ty.as_ref()?)? {
                     Some(attributes) => output.extend(attributes),
-                    None => output.push(column.into()),
+                    None => output.push(column.clone().into()),
                 }
             }
-            Some(columns) => output.extend(columns.into_iter().map(TypedColumn::from)),
+            Some(columns) => output.extend(columns.iter().cloned().map(TypedColumn::from)),
             None => match row_columns(r, selected.result.as_ref()?)? {
                 Some(attributes) => output.extend(attributes),
                 // A scalar function yields one column, named by `chooseScalarFunctionAlias`.

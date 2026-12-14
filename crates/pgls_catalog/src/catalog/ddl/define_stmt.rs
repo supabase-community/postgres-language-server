@@ -128,7 +128,8 @@ fn operator_info(
         },
         result: function
             .signature
-            .and_then(|signature| signature.return_type),
+            .as_ref()
+            .and_then(|signature| signature.return_type.clone()),
         volatility: function.volatility,
         left,
         right: Some(right),

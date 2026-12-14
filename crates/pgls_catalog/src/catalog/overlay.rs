@@ -128,7 +128,7 @@ impl Catalog {
         self.functions.move_schema(old, new, |entry| {
             entry.change(|overloads| {
                 for overload in overloads {
-                    new.clone_into(&mut overload.schema);
+                    new.clone_into(&mut Arc::make_mut(overload).schema);
                 }
             });
         });
@@ -768,6 +768,7 @@ impl Catalog {
                         existing.as_ref() == Some(&types)
                     })
                 });
+                let function = Arc::new(function);
                 if let Some(slot) = replaced.and_then(|position| overloads.get_mut(position)) {
                     *slot = function;
                 } else {
@@ -775,7 +776,7 @@ impl Catalog {
                 }
                 Entry::defined(overloads)
             }
-            Lookup::Missing => Entry::defined(vec![function]),
+            Lookup::Missing => Entry::defined(vec![Arc::new(function)]),
             Lookup::Unknown => Entry::Unknown,
         };
         self.functions.insert(key, entry);
@@ -787,7 +788,7 @@ impl Catalog {
         &mut self,
         object: &protobuf::ObjectWithArgs,
         search_path: &[String],
-    ) -> Option<FunctionInfo> {
+    ) -> Option<Arc<FunctionInfo>> {
         let name = QualifiedName::of(&object.objname)?;
         let key = self.function_key(name.schema, name.name, search_path)?;
         let Lookup::Found(mut overloads) = self.functions_in(&key.0, &key.1) else {
@@ -871,7 +872,8 @@ impl Catalog {
     ) {
         let function = self.take_function(object, search_path);
         match function {
-            Some(mut function) => {
+            Some(function) => {
+                let mut function = Arc::unwrap_or_clone(function);
                 if let Some(schema) = new_schema {
                     function.schema = schema.to_owned();
                 }

@@ -469,7 +469,10 @@ impl Builder {
     /// altered, renamed or moved keeps its database definition, with the schema, name and
     /// volatility the file gave it. One that the file dropped or replaced is no longer in its
     /// function set and is removed.
-    fn update_database_functions(&mut self, functions: &FxHashMap<Key, Entry<Vec<FunctionInfo>>>) {
+    fn update_database_functions(
+        &mut self,
+        functions: &FxHashMap<Key, Entry<Vec<Arc<FunctionInfo>>>>,
+    ) {
         let mut database_functions: FxHashMap<i64, &FunctionInfo> = FxHashMap::default();
         let mut changed_sets: FxHashSet<(&str, &str)> = FxHashSet::default();
         for ((schema, name), entry) in functions {
@@ -478,7 +481,7 @@ impl Builder {
                     database_functions.extend(
                         overloads
                             .iter()
-                            .filter_map(|function| Some((function.id?, function))),
+                            .filter_map(|function| Some((function.id?, &**function))),
                     );
                     changed_sets.insert((schema, name));
                 }
