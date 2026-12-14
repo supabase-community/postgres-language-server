@@ -4,7 +4,8 @@ use pgls_treesitter::TreesitterContext;
 
 use crate::{
     CompletionItemKind, CompletionText,
-    builder::{CompletionBuilder, PossibleCompletionItem},
+    builder::{CompletionBuilder, Description, PossibleCompletionItem},
+    providers::ItemText,
     relevance::{CompletionRelevanceData, filtering::CompletionFilter, scoring::CompletionScore},
 };
 
@@ -26,12 +27,12 @@ pub(crate) fn complete_policies<'a>(
         let range = get_range_to_replace(ctx);
 
         let item = PossibleCompletionItem {
-            label: pol.name.clone(),
+            label: pol.name.clone().into(),
             score: CompletionScore::from(relevance.clone()),
             filter: CompletionFilter::from(relevance),
-            description: pol.table_name.to_string(),
+            description: Description::new(pol.table_name.to_string()),
             kind: CompletionItemKind::Policy,
-            completion_text: Some(CompletionText {
+            completion_text: ItemText::Ready(CompletionText {
                 text,
                 range,
                 is_snippet: false,
