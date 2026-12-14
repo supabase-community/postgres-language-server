@@ -1,7 +1,7 @@
 use crate::diagnostics::CliDiagnostic;
 use crate::reporter::{Report, ReportConfig, ReportWriter, TraversalData};
 use pgls_console::fmt::Formatter;
-use pgls_console::{Console, ConsoleExt, fmt, markup};
+use pgls_console::{Console, ConsoleExt, LogLevel, fmt, markup};
 use pgls_diagnostics::advice::ListAdvice;
 use pgls_diagnostics::{Diagnostic, Error, PrintDiagnostic};
 use pgls_fs::PgLSPath;
@@ -19,6 +19,9 @@ impl ReportWriter for TerminalReportWriter {
         config: &ReportConfig,
     ) -> Result<(), CliDiagnostic> {
         log_diagnostics(console, config, &report.diagnostics);
+        if !report.rendered.is_empty() {
+            console.write_bytes(LogLevel::Error, &report.rendered);
+        }
 
         if let Some(traversal) = &report.traversal {
             console.log(markup! {
@@ -48,6 +51,29 @@ fn log_diagnostics(console: &mut dyn Console, config: &ReportConfig, diagnostics
         } else {
             console.error(markup! {{PrintDiagnostic::simple(diagnostic)}});
         }
+    }
+}
+
+/// Renders `diagnostic` to `bytes` as [log_diagnostics] prints it, for a console whose
+/// [Console::byte_colors] is `colors`.
+pub(crate) fn render_diagnostic(bytes: &mut Vec<u8>, colors: bool, diagnostic: &Error) {
+    let rendered = if diagnostic.tags().is_verbose() {
+        pgls_console::render_line(
+            bytes,
+            colors,
+            markup! {{PrintDiagnostic::verbose(diagnostic)}},
+        )
+    } else {
+        pgls_console::render_line(
+            bytes,
+            colors,
+            markup! {{PrintDiagnostic::simple(diagnostic)}},
+        )
+    };
+    // Writing to a `Vec` only fails if a `Display` implementation of the diagnostic fails, which
+    // the console would have turned into a panic.
+    if let Err(error) = rendered {
+        tracing::error!("failed to render a diagnostic: {error}");
     }
 }
 

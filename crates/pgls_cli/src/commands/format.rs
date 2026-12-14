@@ -1,7 +1,7 @@
 use crate::cli_options::CliOptions;
 use crate::commands::{Targets, enforce_exit_codes, print_diagnostics, read_stdin_payload};
 use crate::execute::{run_files, run_stdin};
-use crate::reporter::Report;
+use crate::reporter::{Report, ReportConfig};
 use crate::{CliDiagnostic, CliSession, VcsIntegration};
 use crate::{ExecutionConfig, ExecutionMode};
 use pgls_configuration::PartialConfiguration;
@@ -33,7 +33,8 @@ pub(crate) fn format(
 
     let mode = ExecutionMode::Format { write: args.write };
     let execution = ExecutionConfig::new(mode, u32::MAX, &args.targets)
-        .with_skip_errors(cli_options.skip_errors);
+        .with_skip_errors(cli_options.skip_errors)
+        .with_report_config(ReportConfig::from_cli_options(cli_options));
 
     let paths = args.targets.resolve_paths(session.fs(), &configuration)?;
     let configuration_errors = session.apply_nested_configurations(
