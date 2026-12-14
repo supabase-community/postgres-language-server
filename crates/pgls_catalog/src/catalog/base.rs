@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::typing::{Type, TypeId};
+use crate::typing::{Polymorphic, Type, TypeId};
 use crate::{CastInfo, FunctionArgument, FunctionArgumentMode, FunctionSignature, OperatorInfo};
 use crate::{Extension, FunctionArg, Generated, Identity, ProcKind, Snapshot, TableKind};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -33,6 +33,10 @@ pub struct CatalogBase {
     /// The position in the snapshot's functions of each function, by its `pg_proc.oid`.
     function_positions: FxHashMap<i64, usize>,
     types_by_id: FxHashMap<i64, Arc<TypeInfo>>,
+    /// The identity of each type of [`Polymorphic::ALL`], in its order, if the snapshot has the
+    /// type: what a lookup of `pg_catalog.<name>` finds. Looked up once, since typing needs them
+    /// for every call and operator.
+    polymorphic_types: [Option<Option<TypeId>>; 12],
     /// `None` for a cast whose context or method we don't know.
     casts: FxHashMap<(i64, i64), Option<CastInfo>>,
     operators: FxHashMap<Key, Vec<OperatorInfo>>,
@@ -344,6 +348,11 @@ impl CatalogBase {
             .into_iter()
             .map(|(key, info)| (key, Arc::new(info)))
             .collect();
+        let polymorphic_types = Polymorphic::ALL.map(|polymorphic| {
+            types
+                .get(&("pg_catalog", polymorphic.name()) as &dyn KeyRef)
+                .map(|info| info.id.clone())
+        });
         let types_by_id = types
             .values()
             .filter_map(|info| match info.id.as_ref() {
@@ -401,6 +410,7 @@ impl CatalogBase {
             types,
             functions,
             function_positions,
+            polymorphic_types,
             types_by_id,
             casts,
             operators,
@@ -489,6 +499,12 @@ impl CatalogBase {
 
     pub(super) fn type_(&self, schema: &str, name: &str) -> Option<&Arc<TypeInfo>> {
         self.types.get(&(schema, name) as &dyn KeyRef)
+    }
+
+    /// What a lookup of each type of [`Polymorphic::ALL`] in `pg_catalog` finds, in its order:
+    /// its identity, if the snapshot has the type.
+    pub(super) fn polymorphic_types(&self) -> &[Option<Option<TypeId>>; 12] {
+        &self.polymorphic_types
     }
 
     pub(super) fn functions(&self, schema: &str, name: &str) -> Option<&[Arc<FunctionInfo>]> {

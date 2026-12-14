@@ -28,7 +28,7 @@ use crate::lookup::{
     ClassKind, ColumnInfo, FunctionInfo, FunctionKind, IndexInfo, Lookup, RelationInfo,
     RelationKind, TypeInfo, TypeKind,
 };
-use crate::typing::TypeId;
+use crate::typing::{Polymorphic, TypeId};
 use crate::{CastInfo, OperatorInfo, OperatorKind};
 
 pub use base::CatalogBase;
@@ -1022,6 +1022,36 @@ impl Catalog {
             .version
             .plpgsql_variable_conflict
             .as_deref()
+    }
+
+    /// What a lookup of each type of [`Polymorphic::ALL`] in `pg_catalog` finds, in its order,
+    /// like `type_(Some("pg_catalog"), name, &[])` with its identity. Uses the identities the
+    /// database snapshot looked up once, and looks up only the types the file changed.
+    pub(crate) fn polymorphic_types(&self) -> [Lookup<Option<TypeId>>; 12] {
+        let lookup = |name| self.type_in("pg_catalog", name).map(|info| info.id.clone());
+        // When the file renamed or dropped `pg_catalog`, or renamed another schema to it, its
+        // types aren't those of the snapshot's `pg_catalog`.
+        let Some(base) = self.base.as_deref().filter(|_| {
+            !self.renamed_schemas.contains_key("pg_catalog")
+                && !self.dropped_schemas.contains("pg_catalog")
+        }) else {
+            return Polymorphic::ALL.map(|polymorphic| lookup(polymorphic.name()));
+        };
+        let mut in_base = base.polymorphic_types().iter();
+        Polymorphic::ALL.map(|polymorphic| {
+            let in_base = in_base.next();
+            if !self.types.is_empty()
+                && self
+                    .types
+                    .contains_key(&("pg_catalog", polymorphic.name()) as &dyn KeyRef)
+            {
+                return lookup(polymorphic.name());
+            }
+            match in_base {
+                Some(Some(id)) => Lookup::Found(id.clone()),
+                _ => self.not_found(),
+            }
+        })
     }
 
     /// The identity of the builtin type `pg_catalog.<name>`, if it is known.

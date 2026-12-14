@@ -580,6 +580,63 @@ fn types_of_renamed_schemas_are_seen_in_their_new_schema() {
 }
 
 #[test]
+fn polymorphic_types_are_found_like_lookups_of_their_names() {
+    use crate::typing::Polymorphic;
+
+    let mut database = Snapshot::clone(base().snapshot());
+    // `anyrange` and the others are missing from this database.
+    for (id, name) in [(2283, "anyelement"), (2277, "anyarray"), (2276, "any")] {
+        database.types.push(crate::PostgresType {
+            id,
+            schema: "pg_catalog".into(),
+            name: name.into(),
+            ..Default::default()
+        });
+    }
+    let database = Arc::new(CatalogBase::new(Arc::new(database)));
+    let by_name = |catalog: &Catalog| {
+        Polymorphic::ALL.map(|polymorphic| {
+            catalog
+                .type_(Some("pg_catalog"), polymorphic.name(), &[])
+                .map(|info| info.id.clone())
+        })
+    };
+    let search_path = path(&["public"]);
+    for sql in [
+        "",
+        "create type pg_catalog.anyrange as enum ('a');",
+        "drop type pg_catalog.anyelement;",
+        "do $$ begin end $$;",
+        "alter schema pg_catalog rename to old_catalog;",
+        "alter schema app rename to pg_catalog;",
+        "alter schema pg_catalog rename to old_catalog; alter schema app rename to pg_catalog;",
+        "drop schema pg_catalog;",
+    ] {
+        let mut catalog = Catalog::from_base(Arc::clone(&database));
+        for stmt in pgls_query::parse(sql).expect("valid sql").stmts() {
+            catalog.apply(stmt, &search_path, None);
+        }
+        assert_eq!(catalog.polymorphic_types(), by_name(&catalog), "{sql}");
+        let catalog = catalog.best_effort();
+        assert_eq!(catalog.polymorphic_types(), by_name(&catalog), "{sql}");
+    }
+    let catalog = Catalog::without_database();
+    assert_eq!(catalog.polymorphic_types(), by_name(&catalog));
+
+    let catalog = Catalog::from_base(database);
+    let [any, anyelement, .., last] = catalog.polymorphic_types();
+    assert_eq!(
+        any,
+        Lookup::Found(Some(crate::typing::TypeId::Snapshot(2276)))
+    );
+    assert_eq!(
+        anyelement,
+        Lookup::Found(Some(crate::typing::TypeId::Snapshot(2283)))
+    );
+    assert_eq!(last, Lookup::Missing);
+}
+
+#[test]
 fn function_lookups_share_the_records_of_the_database() {
     let search_path = path(&["public"]);
     let catalog = Catalog::from_base(base());
