@@ -1013,6 +1013,24 @@ fn diagnostics_that_are_not_printed_still_fail_the_run() {
     assert!(!success, "{output}");
 }
 
+/// The summary says how many diagnostics `--max-diagnostics` kept from being printed.
+#[test]
+fn check_says_how_many_diagnostics_are_not_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.sql"), "selec 1;\n").unwrap();
+    std::fs::write(dir.path().join("b.sql"), "selec 2;\n").unwrap();
+    std::fs::write(dir.path().join("c.sql"), "selec 3;\n").unwrap();
+    let (success, output) = check_in(dir.path(), &[".", "--max-diagnostics", "1"], &[]);
+    assert!(!success, "{output}");
+    assert_eq!(output.matches("Invalid statement").count(), 1, "{output}");
+    assert!(output.contains("Found 3 errors."), "{output}");
+    assert!(output.contains("2 diagnostics not shown."), "{output}");
+
+    let (_, output) = check_in(dir.path(), &[".", "--max-diagnostics=none"], &[]);
+    assert_eq!(output.matches("Invalid statement").count(), 3, "{output}");
+    assert!(!output.contains("not shown"), "{output}");
+}
+
 /// Runs `check` in `cwd` without the connection settings of the environment but with `envs`.
 /// Returns whether it succeeded and its output.
 fn check_in(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> (bool, String) {
