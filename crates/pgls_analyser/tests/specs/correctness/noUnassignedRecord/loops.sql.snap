@@ -115,6 +115,38 @@ begin
 end
 $$;
 
+-- `RETURN NEXT` and a default of a block in a loop, before a later statement of the loop
+-- assigns the record.
+create function first_run_return_next(n int) returns setof record language plpgsql as $$
+declare
+  r record;
+begin
+  for i in 1..n loop
+    -- expect_lint/noUnassignedRecord
+    return next r;
+    select i as id into r;
+  end loop;
+end
+$$;
+
+create function first_run_default(n int) returns int language plpgsql as $$
+declare
+  r record;
+  total int := 0;
+begin
+  for i in 1..n loop
+    declare
+      -- expect_lint/noUnassignedRecord
+      x int := r.id;
+    begin
+      total := total + x;
+    end;
+    select i as id into r;
+  end loop;
+  return total;
+end
+$$;
+
 ```
 
 # Diagnostics
@@ -122,7 +154,7 @@ lint/noUnassignedRecord ━━━━━━━━━━━━━━━━━━�
 
   × The record r is not assigned yet where its field is used.
   
-  i A record has no fields until a row is assigned to it, and no statement before this one assigns it, so PL/pgSQL fails here.
+  i A record has no fields until a row is assigned to it, and no statement before this one assigns it a row, so PL/pgSQL fails here.
   
   i Assign a row to the record before using its fields.
   
@@ -132,7 +164,7 @@ lint/noUnassignedRecord ━━━━━━━━━━━━━━━━━━�
 
   × The record r is not assigned yet where its field is used.
   
-  i A record has no fields until a row is assigned to it, and no statement before this one assigns it, so PL/pgSQL fails here.
+  i A record has no fields until a row is assigned to it, and no statement before this one assigns it a row, so PL/pgSQL fails here.
   
   i Assign a row to the record before using its fields.
   
@@ -142,7 +174,7 @@ lint/noUnassignedRecord ━━━━━━━━━━━━━━━━━━�
 
   × The record r is not assigned yet where its field is used.
   
-  i A record has no fields until a row is assigned to it, and no statement before this one assigns it, so PL/pgSQL fails here.
+  i A record has no fields until a row is assigned to it, and no statement before this one assigns it a row, so PL/pgSQL fails here.
   
   i Assign a row to the record before using its fields.
   
@@ -152,7 +184,7 @@ lint/noUnassignedRecord ━━━━━━━━━━━━━━━━━━�
 
   × The record r is not assigned yet where its field is used.
   
-  i A record has no fields until a row is assigned to it, and no statement before this one assigns it, so PL/pgSQL fails here.
+  i A record has no fields until a row is assigned to it, and no statement before this one assigns it a row, so PL/pgSQL fails here.
   
   i Assign a row to the record before using its fields.
   
@@ -162,7 +194,7 @@ lint/noUnassignedRecord ━━━━━━━━━━━━━━━━━━�
 
   × The record r is not assigned yet where its field is used.
   
-  i A record has no fields until a row is assigned to it, and no statement before this one assigns it, so PL/pgSQL fails here.
+  i A record has no fields until a row is assigned to it, and no statement before this one assigns it a row, so PL/pgSQL fails here.
   
   i Assign a row to the record before using its fields.
   
@@ -172,7 +204,7 @@ lint/noUnassignedRecord ━━━━━━━━━━━━━━━━━━�
 
   × The record r is not assigned yet where its field is used.
   
-  i A record has no fields until a row is assigned to it, and no statement before this one assigns it, so PL/pgSQL fails here.
+  i A record has no fields until a row is assigned to it, and no statement before this one assigns it a row, so PL/pgSQL fails here.
   
   i Assign a row to the record before using its fields.
   
@@ -182,6 +214,26 @@ lint/noUnassignedRecord ━━━━━━━━━━━━━━━━━━�
 
   × The record s is not assigned yet where its field is used.
   
-  i A record has no fields until a row is assigned to it, and no statement before this one assigns it, so PL/pgSQL fails here.
+  i A record has no fields until a row is assigned to it, and no statement before this one assigns it a row, so PL/pgSQL fails here.
   
   i Assign a row to the record before using its fields.
+  
+
+
+lint/noUnassignedRecord ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The record r is not assigned yet where it is returned.
+  
+  i A record has no fields until a row is assigned to it, and no statement before this one assigns it a row, so PL/pgSQL fails at its RETURN NEXT.
+  
+  i Assign a row to the record before returning it.
+  
+
+
+lint/noUnassignedRecord ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The record r is not assigned yet where the default of x uses its field.
+  
+  i A record has no fields until a row is assigned to it, and none is assigned to it before its block starts and runs this default, so PL/pgSQL fails there.
+  
+  i Assign the variable in the body, after a row is assigned to the record.

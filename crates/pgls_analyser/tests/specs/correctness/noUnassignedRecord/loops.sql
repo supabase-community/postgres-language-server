@@ -108,3 +108,35 @@ begin
   return total;
 end
 $$;
+
+-- `RETURN NEXT` and a default of a block in a loop, before a later statement of the loop
+-- assigns the record.
+create function first_run_return_next(n int) returns setof record language plpgsql as $$
+declare
+  r record;
+begin
+  for i in 1..n loop
+    -- expect_lint/noUnassignedRecord
+    return next r;
+    select i as id into r;
+  end loop;
+end
+$$;
+
+create function first_run_default(n int) returns int language plpgsql as $$
+declare
+  r record;
+  total int := 0;
+begin
+  for i in 1..n loop
+    declare
+      -- expect_lint/noUnassignedRecord
+      x int := r.id;
+    begin
+      total := total + x;
+    end;
+    select i as id into r;
+  end loop;
+  return total;
+end
+$$;
