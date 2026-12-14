@@ -72,6 +72,7 @@ See the [Supabase database linter docs](<https://supabase.com/docs/guides/databa
 >         or p.polroles = array[0::oid]
 >     left join pg_catalog.pg_depend dep
 >         on c.oid = dep.objid
+>         and dep.classid = 'pg_catalog.pg_class'::regclass
 >         and dep.deptype = 'e',
 >     lateral (
 >         select x.cmd

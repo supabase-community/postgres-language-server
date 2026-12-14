@@ -63,6 +63,7 @@ See the [Supabase database linter docs](<https://supabase.com/docs/guides/databa
 >         on p.pronamespace = n.oid
 >     left join pg_catalog.pg_depend dep
 >         on p.oid = dep.objid
+>         and dep.classid = 'pg_catalog.pg_proc'::regclass
 >         and dep.deptype = 'e'
 > where
 >     n.nspname not in (

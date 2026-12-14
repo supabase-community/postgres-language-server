@@ -65,6 +65,7 @@ See the [Supabase database linter docs](<https://supabase.com/docs/guides/databa
 >         on psui.indexrelid = pi.indexrelid
 >     left join pg_catalog.pg_depend dep
 >         on psui.relid = dep.objid
+>         and dep.classid = 'pg_catalog.pg_class'::regclass
 >         and dep.deptype = 'e'
 > where
 >     psui.idx_scan = 0
