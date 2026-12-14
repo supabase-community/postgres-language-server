@@ -417,7 +417,7 @@ fn restore_named_parameters(
     original_ast: &pgls_query::NodeEnum,
     tagged: Option<&pgls_templating::Tagged>,
 ) -> Option<String> {
-    use pgls_lexer::{SyntaxKind, lex};
+    use pgls_lexer::{Lexer, SyntaxKind};
 
     let conversion = pgls_lexer::convert_to_positional_params_with_metadata(original);
 
@@ -445,7 +445,8 @@ fn restore_named_parameters(
         return None;
     }
 
-    let lexed = lex(formatted);
+    // A statement holds no COPY data, see [`Lexer::without_copy_data`].
+    let lexed = Lexer::new(formatted).without_copy_data().lex();
     let mut restored = String::with_capacity(formatted.len());
 
     for (idx, kind) in lexed.tokens().enumerate() {
@@ -489,7 +490,7 @@ fn restore_named_parameters(
         .map(String::as_str)
         .collect();
     let parameters = |text: &str| {
-        let lexed = lex(text);
+        let lexed = Lexer::new(text).without_copy_data().lex();
         let mut parameters: Vec<String> = lexed
             .tokens()
             .enumerate()

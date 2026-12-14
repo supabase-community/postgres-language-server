@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use pgls_text_size::TextRange;
 
-use crate::{Lexed, SyntaxKind, lex};
+use crate::{Lexed, Lexer, SyntaxKind};
 
 // Keywords that, when preceding a named parameter, indicate that the parameter should be treated
 // as an identifier rather than a positional parameter. `ON` does too, unless it introduces a
@@ -87,9 +87,10 @@ impl NamedParameterConversion {
 ///
 /// Replacements preserve the source byte length so parser diagnostics can be mapped directly
 /// back to the original query. A raw colon inside brackets is left untouched because it may be
-/// PostgreSQL array-slice syntax rather than a named parameter.
+/// PostgreSQL array-slice syntax rather than a named parameter. The query holds no COPY data, see
+/// [`Lexer::without_copy_data`].
 pub fn convert_to_positional_params_with_metadata(text: &str) -> NamedParameterConversion {
-    NamedParameterConversion::of(&lex(text))
+    NamedParameterConversion::of(&Lexer::new(text).without_copy_data().lex())
 }
 
 impl NamedParameterConversion {
@@ -811,6 +812,21 @@ mod tests {
             .map(|range| &input[*range])
             .collect();
         assert_eq!(variables, [":a", ":'b'", ":\"e\"", ":{?f}"]);
+    }
+
+    /// A statement holds no COPY data: whether data follows a `COPY … FROM STDIN` depends on
+    /// where psql's statement starts in the whole text. After a `select (` that isn't closed,
+    /// the `;` after `select 1` ends no statement for psql, so the COPY reads none.
+    #[test]
+    fn a_statement_holds_no_copy_data() {
+        let input = "create function f() returns void language sql begin atomic select 1; copy t from stdin;\nselect :x, '\n\\.\n'; end;";
+        let conversion = convert_to_positional_params_with_metadata(input);
+
+        assert_eq!(
+            conversion.value_replacements.get(&1),
+            Some(&":x".to_string())
+        );
+        assert!(pgls_query::parse(&conversion.sql).is_ok());
     }
 
     #[test]
