@@ -1049,7 +1049,7 @@ impl Workspace for WorkspaceServer {
             });
         };
 
-        Ok(code_actions::lint::fix_file(
+        let result = code_actions::lint::fix_file(
             &params.path,
             document,
             code,
@@ -1060,11 +1060,15 @@ impl Workspace for WorkspaceServer {
                     &settings,
                     &params.path,
                     doc,
-                    // `fix_file` analyses documents of its own, which nobody else changes.
+                    // Each pass works on a version of its own, the open document of the
+                    // snapshot or a copy, which a change doesn't make outdated.
                     &AnalysisRequest::all(&params.only, &params.skip, &|| false, now),
                 )
             },
-        ))
+        );
+        // The first pass analysed the open document.
+        self.charge_document_caches(&params.path, document);
+        Ok(result)
     }
 
     #[cfg(feature = "db")]

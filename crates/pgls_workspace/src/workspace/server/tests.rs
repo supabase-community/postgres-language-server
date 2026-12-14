@@ -5062,6 +5062,59 @@ fn test_fix_file_keeps_the_caches_of_the_open_document() {
     assert_eq!(workspace.document_cache_stats(&path).unwrap(), before);
 }
 
+/// The first pass of `fix_file` analyses the open document, so the diagnostics pulled after a
+/// fix that changed nothing, like those of `check --fix`, reuse its analysis.
+#[test]
+fn test_fix_file_that_fixes_nothing_keeps_its_analysis() {
+    let (workspace, project_key) =
+        get_test_workspace(None).expect("Unable to create test workspace");
+    // `banDropColumn` has no fix.
+    let content = "alter table t drop column a;\n";
+    let path = PgLSPath::new("test.sql");
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    let cached = || workspace.document(&path).unwrap().cache().cached_analysis();
+    assert!(cached().is_none());
+
+    let result = workspace
+        .fix_file(FixFileParams {
+            generation: None,
+            project_key,
+            path: path.clone(),
+            fix_file_mode: FixFileMode::SafeAndUnsafeFixes,
+            only: vec![],
+            skip: vec![],
+        })
+        .expect("Unable to fix file");
+    assert_eq!(result.code, content);
+    assert_eq!(result.fixes_applied, 0);
+    let analysis = cached().expect("the first pass analysed the open document");
+
+    let diagnostics = workspace
+        .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+            project_key,
+            path: path.clone(),
+            categories: RuleCategories::all(),
+            max_diagnostics: 100,
+            only: vec![],
+            skip: vec![],
+        })
+        .expect("Unable to pull diagnostics")
+        .diagnostics;
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic
+            .category()
+            .is_some_and(|category| category.name() == "lint/banDropColumn")
+    }));
+    assert!(Arc::ptr_eq(&analysis, &cached().unwrap()));
+}
+
 #[test]
 fn test_no_concurrently_fix_in_a_dbmate_section_with_several_statements() {
     // dbmate sends a section to Postgres as one query, which runs in a transaction block if it
