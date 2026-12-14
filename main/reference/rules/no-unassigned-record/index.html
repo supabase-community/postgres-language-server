@@ -1393,14 +1393,18 @@
 <strong>Diagnostic</strong> <code>lint/noUnassignedRecord</code> · <strong>Postgres error</strong> <code>55000</code></p>
 <p><strong>Sources</strong>: inspired by <a href="https://github.com/okbob/plpgsql_check"><code>plpgsql_check/record-not-assigned</code></a></p>
 <h2 id="description">Description<a class="headerlink" href="#description" title="Permanent link">&para;</a></h2>
-<p>A <code>record</code> variable of a PL/pgSQL function or <code>DO</code> block whose fields are used, but that is never assigned.</p>
+<p>A <code>record</code> variable of a PL/pgSQL function or <code>DO</code> block whose fields are used before it is assigned.</p>
 <p>A variable declared <code>record</code> has no fields until a row is assigned to it, by <code>:=</code>,
-<code>INTO</code>, <code>FETCH</code>, a <code>FOR</code> loop or a <code>CALL</code>. A record named in a <code>CALL</code> may be passed to an
-output parameter, and isn't reported. Reading or assigning one of its fields before
-fails with <code>55000 object_not_in_prerequisite_state</code>, <code>record "r" is not assigned yet</code>
+<code>INTO</code>, <code>FETCH</code>, a <code>FOR</code> loop or a <code>CALL</code>, and loses them when its block starts again
+(<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L1729"><code>exec_stmt_block</code></a>). A record named in a <code>CALL</code> may be passed to an output parameter,
+and isn't reported. Reading or assigning one of its fields before fails with
+<code>55000 object_not_in_prerequisite_state</code>, <code>record "r" is not assigned yet</code>
 (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L7810"><code>instantiate_empty_record_variable</code></a>). The rule reports records that nothing assigns,
-so that every use of their fields fails, at their declaration. A variable of a composite
-type isn't reported: its fields are <code>NULL</code> until it is assigned.</p>
+so that every use of their fields fails, at their declaration, and the statements that
+use a field of a record that no statement assigns on any path to them, see
+<a href="../pgls_query_ext::plpgsql_flow::PlpgsqlFlow::last_assignment"><code>PlpgsqlFlow::last_assignment</code></a>. A record assigned on only some of the paths, like in an
+<code>IF</code>, or later in a loop, may be assigned there, and isn't reported. A variable of a
+composite type isn't reported: its fields are <code>NULL</code> until it is assigned.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">create</span><span class="w"> </span><span class="k">function</span><span class="w"> </span><span class="n">last_name</span><span class="p">()</span><span class="w"> </span><span class="k">returns</span><span class="w"> </span><span class="nb">text</span><span class="w"> </span><span class="k">language</span><span class="w"> </span><span class="n">plpgsql</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="err">$$</span>
@@ -1425,6 +1429,31 @@ type isn't reported: its fields are <code>NULL</code> until it is assigned.</p>
 <span class="w">  </span>i<span class="w"> </span>A<span class="w"> </span>record<span class="w"> </span>has<span class="w"> </span>no<span class="w"> </span>fields<span class="w"> </span><span class="k">until</span><span class="w"> </span>a<span class="w"> </span>row<span class="w"> </span>is<span class="w"> </span>assigned<span class="w"> </span>to<span class="w"> </span>it,<span class="w"> </span>so<span class="w"> </span>PL/pgSQL<span class="w"> </span>fails<span class="w"> </span>where<span class="w"> </span>a<span class="w"> </span>field<span class="w"> </span>is<span class="w"> </span>used.
 
 <span class="w">  </span>i<span class="w"> </span>Assign<span class="w"> </span>a<span class="w"> </span>row<span class="w"> </span>to<span class="w"> </span>the<span class="w"> </span>record<span class="w"> </span>before<span class="w"> </span>using<span class="w"> </span>its<span class="w"> </span>fields,<span class="w"> </span>or<span class="w"> </span>remove<span class="w"> </span>it.
+</code></pre></div>
+<div class="highlight"><pre><span></span><code><span class="k">create</span><span class="w"> </span><span class="k">function</span><span class="w"> </span><span class="n">last_name</span><span class="p">()</span><span class="w"> </span><span class="k">returns</span><span class="w"> </span><span class="nb">text</span><span class="w"> </span><span class="k">language</span><span class="w"> </span><span class="n">plpgsql</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="err">$$</span>
+<span class="k">declare</span>
+<span class="w">  </span><span class="n">r</span><span class="w"> </span><span class="n">record</span><span class="p">;</span>
+<span class="k">begin</span>
+<span class="w">  </span><span class="n">raise</span><span class="w"> </span><span class="n">notice</span><span class="w"> </span><span class="s1">'%'</span><span class="p">,</span><span class="w"> </span><span class="n">r</span><span class="p">.</span><span class="n">name</span><span class="p">;</span>
+<span class="w">  </span><span class="k">select</span><span class="w"> </span><span class="s1">'x'</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="n">name</span><span class="w"> </span><span class="k">into</span><span class="w"> </span><span class="n">r</span><span class="p">;</span>
+<span class="w">  </span><span class="k">return</span><span class="w"> </span><span class="n">r</span><span class="p">.</span><span class="n">name</span><span class="p">;</span>
+<span class="k">end</span>
+<span class="err">$$</span><span class="p">;</span>
+</code></pre></div>
+<div class="highlight"><pre><span></span><code>code-block.sql:5:3<span class="w"> </span>lint/noUnassignedRecord<span class="w"> </span>━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+<span class="w">  </span>×<span class="w"> </span>The<span class="w"> </span>record<span class="w"> </span>r<span class="w"> </span>is<span class="w"> </span>not<span class="w"> </span>assigned<span class="w"> </span>yet<span class="w"> </span>where<span class="w"> </span>its<span class="w"> </span>field<span class="w"> </span>is<span class="w"> </span>used.
+
+<span class="w">    </span><span class="m">3</span><span class="w"> </span>│<span class="w">   </span>r<span class="w"> </span>record<span class="p">;</span>
+<span class="w">    </span><span class="m">4</span><span class="w"> </span>│<span class="w"> </span>begin
+<span class="w">  </span>&gt;<span class="w"> </span><span class="m">5</span><span class="w"> </span>│<span class="w">   </span>raise<span class="w"> </span>notice<span class="w"> </span><span class="s1">'%'</span>,<span class="w"> </span>r.name<span class="p">;</span>
+<span class="w">      </span>│<span class="w">   </span>^^^^^^^^^^^^^^^^^^^^^^^^^
+<span class="w">    </span><span class="m">6</span><span class="w"> </span>│<span class="w">   </span><span class="k">select</span><span class="w"> </span><span class="s1">'x'</span><span class="w"> </span>as<span class="w"> </span>name<span class="w"> </span>into<span class="w"> </span>r<span class="p">;</span>
+<span class="w">    </span><span class="m">7</span><span class="w"> </span>│<span class="w">   </span><span class="k">return</span><span class="w"> </span>r.name<span class="p">;</span>
+
+<span class="w">  </span>i<span class="w"> </span>A<span class="w"> </span>record<span class="w"> </span>has<span class="w"> </span>no<span class="w"> </span>fields<span class="w"> </span><span class="k">until</span><span class="w"> </span>a<span class="w"> </span>row<span class="w"> </span>is<span class="w"> </span>assigned<span class="w"> </span>to<span class="w"> </span>it,<span class="w"> </span>and<span class="w"> </span>no<span class="w"> </span>statement<span class="w"> </span>before<span class="w"> </span>this<span class="w"> </span>one<span class="w"> </span>assigns<span class="w"> </span>it,<span class="w"> </span>so<span class="w"> </span>PL/pgSQL<span class="w"> </span>fails<span class="w"> </span>here.
+
+<span class="w">  </span>i<span class="w"> </span>Assign<span class="w"> </span>a<span class="w"> </span>row<span class="w"> </span>to<span class="w"> </span>the<span class="w"> </span>record<span class="w"> </span>before<span class="w"> </span>using<span class="w"> </span>its<span class="w"> </span>fields.
 </code></pre></div>
 <h3 id="valid">Valid<a class="headerlink" href="#valid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">create</span><span class="w"> </span><span class="k">function</span><span class="w"> </span><span class="n">last_name</span><span class="p">()</span><span class="w"> </span><span class="k">returns</span><span class="w"> </span><span class="nb">text</span><span class="w"> </span><span class="k">language</span><span class="w"> </span><span class="n">plpgsql</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="err">$$</span>

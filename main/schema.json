@@ -1983,7 +1983,7 @@
           ]
         },
         "noUnassignedRecord": {
-          "description": "A record variable of a PL/pgSQL function or DO block whose fields are used, but that is never assigned.",
+          "description": "A record variable of a PL/pgSQL function or DO block whose fields are used before it is assigned.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
