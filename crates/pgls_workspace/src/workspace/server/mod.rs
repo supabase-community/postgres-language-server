@@ -185,6 +185,15 @@ impl Default for WorkspaceServer {
     }
 }
 
+/// Tests wait for the caches that the workspace dropped in the background, so that the test
+/// process doesn't exit while a thread frees them.
+#[cfg(all(feature = "testing", not(target_family = "wasm")))]
+impl Drop for WorkspaceServer {
+    fn drop(&mut self) {
+        document_cache::StaleEntries::join_drop_threads();
+    }
+}
+
 impl WorkspaceServer {
     /// Create a new [Workspace]. Its database queries run on a runtime of its own, which it
     /// creates on first use.
@@ -217,10 +226,9 @@ impl WorkspaceServer {
     /// waiting, at the times the test chooses.
     #[cfg(all(feature = "db", feature = "testing"))]
     pub fn with_clock(backoff: BackoffDurations, clock: Clock) -> Self {
-        Self {
-            clock: Some(clock),
-            ..Self::with_backoff(backoff)
-        }
+        let mut workspace = Self::with_backoff(backoff);
+        workspace.clock = Some(clock);
+        workspace
     }
 
     /// Create a new [Workspace] like [`Self::with_clock`], with the backoffs and the clock of
