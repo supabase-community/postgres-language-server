@@ -144,7 +144,8 @@ pub fn split(sql: &str) -> SplitResult {
             if holds_back {
                 // The recovery of the range asks the parser about the same pieces of it again and
                 // again.
-                let mut verdicts = ParseVerdicts::new(range, &Lexer::new(&sql[range]).lex());
+                let mut verdicts =
+                    ParseVerdicts::new(range, &Lexer::new(&sql[range]).without_copy_data().lex());
                 if !verdicts.parses(range, &sql[range])
                     && result.push_split_at_operand_keywords(sql, range, false, &mut verdicts)
                 {
@@ -165,7 +166,7 @@ pub fn split(sql: &str) -> SplitResult {
         // blank lines as statement boundaries. Its lexing errors are ignored;
         // the whole-source lex above already reported them.
         let offset = range.start();
-        let fragment = Lexer::new(&sql[range]).lex();
+        let fragment = Lexer::new(&sql[range]).without_copy_data().lex();
         let mut verdicts = ParseVerdicts::new(range, &fragment);
         let recovered = split_pass(
             &fragment,
@@ -372,7 +373,7 @@ impl SplitResult {
         for splits in 1..=OPERAND_KEYWORD_SPLITS_MAX {
             let rest = TextRange::new(from, range.end());
             let offset = rest.start();
-            let fragment = Lexer::new(&sql[rest]).lex();
+            let fragment = Lexer::new(&sql[rest]).without_copy_data().lex();
             let held = split_pass(
                 &fragment,
                 blank_line_is_boundary,
@@ -2437,6 +2438,22 @@ VALUES
         Tester::from("\\copy t from stdin\n1\n\\.\nselect 1;").expect_statements(vec!["select 1;"]);
     }
 
+    /// psql reads the rest of a COPY's line after its data, so the `x` starts its next statement,
+    /// and the second COPY, which the splitter starts at the data, is no `COPY … FROM STDIN` for
+    /// psql: no data follows its `;`. The `;` is in `BEGIN ATOMIC`, so the statement goes on to
+    /// the blank line and the string with a `\.` line in it, where the recovery cuts it. Lexed on
+    /// their own, its pieces mustn't read COPY data after the `;` either (fuzz round 112).
+    #[test]
+    fn no_copy_data_after_a_copy_that_is_no_statement_start_for_psql() {
+        Tester::from("copy t from stdin; x\n\\.\ncopy t from stdin\n\nbegin atomic;\n) '\n\\.\n'")
+            .expect_statements(vec![
+                "copy t from stdin;",
+                "x",
+                "copy t from stdin",
+                "begin atomic;\n) '\n\\.\n'",
+            ]);
+    }
+
     // --- Blank lines inside a statement (issue #784) --------------------------
 
     /// A blank line inside a FROM clause is not a statement boundary.
@@ -3672,6 +3689,8 @@ VALUES
             "select f(1,\n\n2);",
             "copy t from stdin;\n1\tx\n\\.\n",
             "\\set x 1\n",
+            // psql reads on after the data, so the second COPY is none, and the `\.` is in a string.
+            "copy t from stdin; select 1\n1\tx\n\\.\ncopy t from stdin begin atomic;\n\nselect f('\n\\.\n'); end;",
         ];
         const TYPED: &[&str] = &["(", ")", "\n\n", "select 2;", ";", "x", ""];
         let seed =
