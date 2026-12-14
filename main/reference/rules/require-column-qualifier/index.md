@@ -3,6 +3,8 @@
 **Group** [`style`](<https://pg-language-server.com/main/reference/rules/#style>) · **Since** `Unreleased`  
 **Diagnostic** `lint/requireColumnQualifier`
 
+**Sources**: inspired by [`plpgsql_check/unqualified-column`](<https://github.com/okbob/plpgsql_check>)
+
 ## Description
 
 Columns in queries should be qualified with their table.

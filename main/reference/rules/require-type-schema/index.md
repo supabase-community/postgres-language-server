@@ -3,6 +3,8 @@
 **Group** [`style`](<https://pg-language-server.com/main/reference/rules/#style>) · **Since** `Unreleased`  
 **Diagnostic** `lint/requireTypeSchema`
 
+**Sources**: inspired by [`plpgsql_check/unqualified-type`](<https://github.com/okbob/plpgsql_check>)
+
 ## Description
 
 Type names should be schema-qualified.

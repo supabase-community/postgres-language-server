@@ -3,6 +3,8 @@
 **Group** [`style`](<https://pg-language-server.com/main/reference/rules/#style>) · **Since** `Unreleased`  
 **Diagnostic** `lint/requireFunctionSchema`
 
+**Sources**: inspired by [`plpgsql_check/unqualified-function`](<https://github.com/okbob/plpgsql_check>)
+
 ## Description
 
 Function calls should be schema-qualified.

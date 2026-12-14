@@ -163,13 +163,13 @@ Schema design preferences. Not enabled by the recommended preset.
 | [preferJsonb](<https://pg-language-server.com/main/reference/rules/prefer-jsonb/index.md>) 🔧 | Prefer JSONB over JSON types. | [eugene/E3](<https://kaveland.no/eugene/hints/E3/index.html>) |
 | [preferTextField](<https://pg-language-server.com/main/reference/rules/prefer-text-field/index.md>) 🔧 | Prefer using TEXT over VARCHAR(n) types. | [squawk/prefer-text-field](<https://squawkhq.com/docs/prefer-text-field>) |
 | [preferTimestamptz](<https://pg-language-server.com/main/reference/rules/prefer-timestamptz/index.md>) 🔧 | Prefer TIMESTAMPTZ over TIMESTAMP types. | [squawk/prefer-timestamptz](<https://squawkhq.com/docs/prefer-timestamptz>) |
-| [requireColumnQualifier](<https://pg-language-server.com/main/reference/rules/require-column-qualifier/index.md>) | Columns in queries should be qualified with their table. |  |
+| [requireColumnQualifier](<https://pg-language-server.com/main/reference/rules/require-column-qualifier/index.md>) | Columns in queries should be qualified with their table. | [plpgsql\_check/unqualified-column](<https://github.com/okbob/plpgsql_check>) |
 | [requireEnumValueOrdering](<https://pg-language-server.com/main/reference/rules/require-enum-value-ordering/index.md>) 🛠 | `ALTER TYPE ... ADD VALUE` without `BEFORE` or `AFTER` appends the value to the end of the enum. | [squawk/require-enum-value-ordering](<https://squawkhq.com/docs/require-enum-value-ordering>) |
-| [requireFunctionSchema](<https://pg-language-server.com/main/reference/rules/require-function-schema/index.md>) | Function calls should be schema-qualified. |  |
-| [requireOperatorSchema](<https://pg-language-server.com/main/reference/rules/require-operator-schema/index.md>) | Operators should be schema-qualified. |  |
-| [requireRelationSchema](<https://pg-language-server.com/main/reference/rules/require-relation-schema/index.md>) | Relations in queries should be schema-qualified. |  |
+| [requireFunctionSchema](<https://pg-language-server.com/main/reference/rules/require-function-schema/index.md>) | Function calls should be schema-qualified. | [plpgsql\_check/unqualified-function](<https://github.com/okbob/plpgsql_check>) |
+| [requireOperatorSchema](<https://pg-language-server.com/main/reference/rules/require-operator-schema/index.md>) | Operators should be schema-qualified. | [plpgsql\_check/unqualified-operator](<https://github.com/okbob/plpgsql_check>) |
+| [requireRelationSchema](<https://pg-language-server.com/main/reference/rules/require-relation-schema/index.md>) | Relations in queries should be schema-qualified. | [plpgsql\_check/unqualified-table](<https://github.com/okbob/plpgsql_check>) |
 | [requireTableSchema](<https://pg-language-server.com/main/reference/rules/require-table-schema/index.md>) | Table names in DDL should be schema-qualified. | [squawk/require-table-schema](<https://squawkhq.com/docs/require-table-schema>) |
-| [requireTypeSchema](<https://pg-language-server.com/main/reference/rules/require-type-schema/index.md>) | Type names should be schema-qualified. |  |
+| [requireTypeSchema](<https://pg-language-server.com/main/reference/rules/require-type-schema/index.md>) | Type names should be schema-qualified. | [plpgsql\_check/unqualified-type](<https://github.com/okbob/plpgsql_check>) |
 
 ## Typecheck
 
