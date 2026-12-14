@@ -63,20 +63,15 @@ pub fn complete(params: CompletionParams) -> Vec<CompletionItem> {
 
     let mut builder = CompletionBuilder::new(&ctx);
     if plpgsql_slot == Some(PlpgsqlSlot::DataType) {
-        complete_types(&ctx, sanitized_params.schema, &mut builder);
+        complete_types(sanitized_params.schema, &mut builder);
         return builder.finish();
     }
 
     let derived_columns = DerivedColumns::new(&ctx, catalog, search_path, function);
 
-    complete_tables(&ctx, sanitized_params.schema, &mut builder);
-    complete_functions(&ctx, sanitized_params.schema, &mut builder);
-    complete_columns(
-        &ctx,
-        sanitized_params.schema,
-        &derived_columns,
-        &mut builder,
-    );
+    complete_tables(sanitized_params.schema, &mut builder);
+    complete_functions(sanitized_params.schema, &mut builder);
+    complete_columns(sanitized_params.schema, &derived_columns, &mut builder);
     complete_parameters(&ctx, function, &mut builder);
     complete_named_arguments(&ctx, sanitized_params.schema, &mut builder);
     complete_schemas(&ctx, sanitized_params.schema, &mut builder);
@@ -84,7 +79,7 @@ pub fn complete(params: CompletionParams) -> Vec<CompletionItem> {
     complete_roles(&ctx, sanitized_params.schema, &mut builder);
     complete_keywords(&ctx, &mut builder, uses_upper_case);
     if plpgsql_slot == Some(PlpgsqlSlot::Statement) {
-        complete_plpgsql_keywords(&ctx, &mut builder, uses_upper_case);
+        complete_plpgsql_keywords(&mut builder, uses_upper_case);
     }
 
     builder.finish()
