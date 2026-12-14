@@ -36,6 +36,7 @@ use pgls_configuration::{
 };
 use pgls_fs::{PgLSPath, normalize_path};
 use pgls_matcher::Matcher;
+use pgls_migrations::MigrationsDir;
 
 use crate::workspace::server::analyser::{LinterRuleSet, LinterRuleSets};
 #[cfg(feature = "db")]
@@ -1228,7 +1229,7 @@ pub struct FilesSettings {
 /// Migration settings
 #[derive(Debug, Clone)]
 pub struct MigrationSettings {
-    pub path: Option<PathBuf>,
+    pub path: Option<MigrationsDir>,
     pub after: Option<MigrationVersion>,
     pub tool: MigrationTool,
     pub lint_down: bool,
@@ -1249,7 +1250,9 @@ impl From<PartialMigrationsConfiguration> for MigrationSettings {
     fn from(value: PartialMigrationsConfiguration) -> Self {
         Self {
             tool: value.migration_tool(),
-            path: value.migrations_dir.map(PathBuf::from),
+            path: value
+                .migrations_dir
+                .map(|migrations_dir| MigrationsDir::new(PathBuf::from(migrations_dir))),
             after: value.after,
             lint_down: value.lint_down.unwrap_or(true),
         }
@@ -1287,8 +1290,9 @@ fn to_migration_settings(
     MigrationSettings {
         tool: conf.migration_tool(),
         // The migrations directory is relative to the working directory.
-        path: working_directory
-            .map(|working_directory| working_directory.join(conf.migrations_dir)),
+        path: working_directory.map(|working_directory| {
+            MigrationsDir::new(working_directory.join(conf.migrations_dir))
+        }),
         after: Some(conf.after),
         lint_down: conf.lint_down,
     }
