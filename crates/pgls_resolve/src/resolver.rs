@@ -736,7 +736,7 @@ impl<'a> Resolver<'a> {
         self.record(Reference::EnumLiteral {
             location: constant.location,
             span: self.literal_span(constant.location),
-            type_info,
+            type_info: TypeInfo::clone(&type_info),
         });
     }
 

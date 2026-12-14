@@ -8,7 +8,7 @@ use pgls_query::QualifiedName;
 use pgls_query::{Node, NodeEnum, protobuf};
 use rustc_hash::FxHashSet;
 
-use super::{Catalog, Entry, Key, explicit_schemas, key};
+use super::{Catalog, Entry, Key, KeyRef, explicit_schemas, key};
 use crate::lookup::{
     ColumnInfo, FunctionInfo, FunctionKind, IndexInfo, Lookup, Origin, RelationInfo, RelationKind,
     TypeInfo,
@@ -374,7 +374,11 @@ impl Catalog {
         if let Some((base, database_schema)) = self.base_for(schema) {
             indexes.extend(
                 base.table_indexes(database_schema, table)
-                    .filter(|index| !self.indexes.contains_key(&key(schema, &index.name)))
+                    .filter(|index| {
+                        !self
+                            .indexes
+                            .contains_key(&(schema, &index.name) as &dyn KeyRef)
+                    })
                     .map(|index| {
                         let mut index = index.clone();
                         schema.clone_into(&mut index.schema);
@@ -678,6 +682,7 @@ impl Catalog {
             .type_(name.schema, name.name, search_path)
             .found()
             .filter(|type_info| type_info.schema != "pg_catalog")
+            .map(Arc::unwrap_or_clone)
         else {
             return;
         };
@@ -695,7 +700,11 @@ impl Catalog {
         new_name: Option<&str>,
         search_path: &[String],
     ) {
-        let Some(mut type_info) = self.type_(name.schema, name.name, search_path).found() else {
+        let Some(mut type_info) = self
+            .type_(name.schema, name.name, search_path)
+            .found()
+            .map(Arc::unwrap_or_clone)
+        else {
             return;
         };
         let old_key = key(&type_info.schema, &type_info.name);
@@ -718,11 +727,15 @@ impl Catalog {
     /// tell apart: the existing one stays.
     pub(super) fn add_operator(&mut self, operator: OperatorInfo) {
         let key = key(&operator.schema, &operator.name);
-        if self.operators_in(&key.0, &key.1).iter().any(|existing| {
-            existing.kind == operator.kind
-                && existing.left == operator.left
-                && existing.right == operator.right
-        }) {
+        if self
+            .operators_in(&key.0, &key.1, None)
+            .iter()
+            .any(|existing| {
+                existing.kind == operator.kind
+                    && existing.left == operator.left
+                    && existing.right == operator.right
+            })
+        {
             return;
         }
         let mut operators = match self.operators.get(&key) {

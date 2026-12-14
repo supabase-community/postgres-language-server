@@ -5,7 +5,7 @@ use crate::{CastInfo, FunctionArgument, FunctionArgumentMode, FunctionSignature,
 use crate::{Extension, FunctionArg, Generated, Identity, ProcKind, Snapshot, TableKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{Key, key};
+use super::{Key, KeyRef, key};
 use crate::lookup::{
     ColumnInfo, FunctionInfo, FunctionKind, IndexInfo, Lookup, Origin, RelationInfo, RelationKind,
     TypeInfo,
@@ -26,11 +26,12 @@ pub struct CatalogBase {
     indexes: FxHashMap<Key, IndexInfo>,
     /// The indexes of each table, by the key of the table.
     table_indexes: FxHashMap<Key, Vec<Key>>,
-    types: FxHashMap<Key, TypeInfo>,
+    /// Shared with [`CatalogBase::types_by_id`], and with the lookups that return them.
+    types: FxHashMap<Key, Arc<TypeInfo>>,
     functions: FxHashMap<Key, Vec<FunctionInfo>>,
     /// The position in the snapshot's functions of each function, by its `pg_proc.oid`.
     function_positions: FxHashMap<i64, usize>,
-    types_by_id: FxHashMap<i64, TypeInfo>,
+    types_by_id: FxHashMap<i64, Arc<TypeInfo>>,
     /// `None` for a cast whose context or method we don't know.
     casts: FxHashMap<(i64, i64), Option<CastInfo>>,
     operators: FxHashMap<Key, Vec<OperatorInfo>>,
@@ -186,7 +187,7 @@ impl CatalogBase {
         }
         let sequence_columns = sequence_columns(|name| {
             types
-                .get(&key("pg_catalog", name))
+                .get(&("pg_catalog", name) as &dyn KeyRef)
                 .and_then(|type_: &TypeInfo| type_.id.clone())
         });
         for sequence in &snapshot.sequences {
@@ -338,10 +339,14 @@ impl CatalogBase {
             .map(|(position, function)| (function.id, position))
             .collect();
 
+        let types: FxHashMap<Key, Arc<TypeInfo>> = types
+            .into_iter()
+            .map(|(key, info)| (key, Arc::new(info)))
+            .collect();
         let types_by_id = types
             .values()
             .filter_map(|info| match info.id.as_ref() {
-                Some(TypeId::Snapshot(id)) => Some((*id, info.clone())),
+                Some(TypeId::Snapshot(id)) => Some((*id, Arc::clone(info))),
                 _ => None,
             })
             .collect();
@@ -436,11 +441,12 @@ impl CatalogBase {
     }
 
     pub(super) fn relation(&self, schema: &str, name: &str) -> Option<&RelationInfo> {
-        self.relations.get(&key(schema, name))
+        self.relations.get(&(schema, name) as &dyn KeyRef)
     }
 
     pub(super) fn is_inheritance_child(&self, schema: &str, name: &str) -> bool {
-        self.inheritance_children.contains(&key(schema, name))
+        self.inheritance_children
+            .contains(&(schema, name) as &dyn KeyRef)
     }
 
     /// The partitions and inheritance children of the snapshot.
@@ -449,11 +455,12 @@ impl CatalogBase {
     }
 
     pub(super) fn may_have_relation(&self, schema: &str, name: &str) -> bool {
-        self.possible_relations.contains(&key(schema, name))
+        self.possible_relations
+            .contains(&(schema, name) as &dyn KeyRef)
     }
 
     pub(super) fn index(&self, schema: &str, name: &str) -> Option<&IndexInfo> {
-        self.indexes.get(&key(schema, name))
+        self.indexes.get(&(schema, name) as &dyn KeyRef)
     }
 
     /// The indexes on a table.
@@ -463,7 +470,7 @@ impl CatalogBase {
         table: &str,
     ) -> impl Iterator<Item = &IndexInfo> {
         self.table_indexes
-            .get(&key(schema, table))
+            .get(&(schema, table) as &dyn KeyRef)
             .into_iter()
             .flatten()
             .filter_map(|index| self.indexes.get(index))
@@ -479,12 +486,14 @@ impl CatalogBase {
         }
     }
 
-    pub(super) fn type_(&self, schema: &str, name: &str) -> Option<&TypeInfo> {
-        self.types.get(&key(schema, name))
+    pub(super) fn type_(&self, schema: &str, name: &str) -> Option<&Arc<TypeInfo>> {
+        self.types.get(&(schema, name) as &dyn KeyRef)
     }
 
     pub(super) fn functions(&self, schema: &str, name: &str) -> Option<&[FunctionInfo]> {
-        self.functions.get(&key(schema, name)).map(Vec::as_slice)
+        self.functions
+            .get(&(schema, name) as &dyn KeyRef)
+            .map(Vec::as_slice)
     }
 
     /// The function of the snapshot whose `pg_proc.oid` is `id`.
@@ -493,7 +502,7 @@ impl CatalogBase {
         self.snapshot.functions.get(position)
     }
 
-    pub(super) fn type_by_id(&self, id: &TypeId) -> Option<&TypeInfo> {
+    pub(super) fn type_by_id(&self, id: &TypeId) -> Option<&Arc<TypeInfo>> {
         match id {
             TypeId::Snapshot(id) => self.types_by_id.get(id),
             TypeId::File(_) => None,
@@ -523,12 +532,15 @@ impl CatalogBase {
     }
 
     pub(super) fn operators(&self, schema: &str, name: &str) -> Option<&[OperatorInfo]> {
-        self.operators.get(&key(schema, name)).map(Vec::as_slice)
+        self.operators
+            .get(&(schema, name) as &dyn KeyRef)
+            .map(Vec::as_slice)
     }
 
     /// Whether an operator with this name has a kind we don't know, like a postfix operator.
     pub(super) fn has_operator_of_unknown_kind(&self, schema: &str, name: &str) -> bool {
-        self.operators_of_unknown_kind.contains(&key(schema, name))
+        self.operators_of_unknown_kind
+            .contains(&(schema, name) as &dyn KeyRef)
     }
 
     pub(super) fn has_installed_extension(&self, name: &str) -> bool {

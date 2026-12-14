@@ -125,7 +125,9 @@ impl DerivedColumns {
             let table_name = relation.get_name(ctx.text);
             columns.extend(output.into_iter().zip(1..).map(|(column, number)| {
                 let type_name = match &column.ty {
-                    Some(Type::Named(id)) => catalog.type_by_id(id).found().map(|info| info.name),
+                    Some(Type::Named(id)) => {
+                        catalog.type_by_id(id).found().map(|info| info.name.clone())
+                    }
                     _ => None,
                 };
                 Self::column(column.name, table_name.clone(), None, number, type_name)

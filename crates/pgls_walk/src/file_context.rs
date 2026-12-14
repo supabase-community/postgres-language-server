@@ -651,7 +651,7 @@ impl<'a> AnalysedFileContext<'a> {
     /// it, and no type identity ([`RelationInfo::row_type`]).
     ///
     /// Cost: [`Self::trigger_relation`] and a type lookup.
-    pub fn trigger_row(&self, function: &str, relid: Option<&[String]>) -> Option<TypeInfo> {
+    pub fn trigger_row(&self, function: &str, relid: Option<&[String]>) -> Option<Arc<TypeInfo>> {
         let relation = self.trigger_relation(function, relid)?;
         match self.catalog().type_(
             Some(&relation.schema),
@@ -659,7 +659,7 @@ impl<'a> AnalysedFileContext<'a> {
             self.session.search_path(),
         ) {
             Lookup::Found(info) => (info.kind == Some(TypeKind::Composite)).then_some(info),
-            Lookup::Missing => Some(relation.row_type()),
+            Lookup::Missing => Some(Arc::new(relation.row_type())),
             Lookup::Unknown => None,
         }
     }
@@ -959,11 +959,9 @@ impl<'a> AnalysedFileContext<'a> {
             self.body = Some(BodyFunction {
                 transition_tables: names
                     .and_then(|_| self.transition_tables(&function.function_name)),
-                trigger_row: names
-                    .and_then(|names| {
-                        self.trigger_row(&function.function_name, names.relid.as_deref())
-                    })
-                    .map(Arc::new),
+                trigger_row: names.and_then(|names| {
+                    self.trigger_row(&function.function_name, names.relid.as_deref())
+                }),
             });
         }
     }
@@ -1282,7 +1280,7 @@ mod tests {
         let row = |stmts: &[&str]| {
             at_function(&[], stmts, 0, |file_context| {
                 let row = file_context.trigger_row("f", None)?;
-                let columns = row.attributes?;
+                let columns = row.attributes.clone()?;
                 Some((
                     row.id.is_some(),
                     columns
