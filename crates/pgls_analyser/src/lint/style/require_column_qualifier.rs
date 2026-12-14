@@ -1,5 +1,5 @@
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext};
-use pgls_analyse::declare_lint_rule;
+use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
 use pgls_resolve::LookupKind;
@@ -59,6 +59,7 @@ declare_lint_rule! {
         name: "requireColumnQualifier",
         severity: Severity::Warning,
         recommended: false,
+        sources: &[RuleSource::PlpgsqlCheck("unqualified-column")],
     }
 }
 

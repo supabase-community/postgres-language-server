@@ -232,17 +232,22 @@ impl PLpgSqlExpr {
 
     /// The pragmas of plpgsql_check that the expression gives, if it is one, see
     /// [`SelectStmt::plpgsql_check_pragmas`](crate::protobuf::SelectStmt::plpgsql_check_pragmas):
-    /// the query of a `PERFORM` (`perform`), or a value like the default of
-    /// `aux int := plpgsql_check_pragma('disable:extra_warnings')`.
+    /// any expression or statement that Postgres parses as a `SELECT`, like the query of a
+    /// `PERFORM` (`perform`), `SELECT plpgsql_check_pragma('…') INTO aux`, or the default of
+    /// `aux int := plpgsql_check_pragma('disable:extra_warnings')` ([`ExprGetQuery`]). Not an
+    /// assignment, which Postgres parses as a `PLAssignStmt`.
     ///
     /// Cost: parsing the query of an expression that mentions `pragma`.
+    ///
+    /// [`ExprGetQuery`]: https://github.com/okbob/plpgsql_check/blob/e4ac8784f36d9a5730dc014d75e222130c3e2441/src/check_expr.c#L1331
     pub fn plpgsql_check_pragmas(&self, perform: bool) -> Option<Vec<String>> {
         // A pragma is a short call or string, so most queries are told apart without a parse.
-        if !self
-            .query
-            .as_bytes()
-            .windows("pragma".len())
-            .any(|word| word.eq_ignore_ascii_case(b"pragma"))
+        if RAW_PARSE_PLPGSQL_ASSIGN.contains(&self.parse_mode)
+            || !self
+                .query
+                .as_bytes()
+                .windows("pragma".len())
+                .any(|word| word.eq_ignore_ascii_case(b"pragma"))
         {
             return None;
         }
@@ -507,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn pragmas_in_performs_and_defaults() {
+    fn pragmas_in_expressions() {
         let result = parse_plpgsql(
             "create function f() returns void language plpgsql as $$
             declare
@@ -517,6 +522,8 @@ mod tests {
               perform plpgsql_check_pragma('enable:check');
               perform 'PRAGMA:disable:other_warnings';
               perform pragmatic();
+              aux := plpgsql_check_pragma('disable:check');
+              select plpgsql_check_pragma('disable:other_warnings') into aux;
             end $$",
         )
         .unwrap();
@@ -535,6 +542,9 @@ mod tests {
                 owned(&["enable:check"]),
                 owned(&["disable:other_warnings"]),
                 None,
+                // Postgres parses an assignment as a `PLAssignStmt`, which isn't a pragma.
+                None,
+                owned(&["disable:other_warnings"]),
             ]
         );
     }

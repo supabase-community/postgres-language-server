@@ -281,18 +281,24 @@ impl PLpgSqlStmt {
     ///
     /// Cost: parsing the query of a `PERFORM` that mentions `pragma`.
     pub fn is_plpgsql_check_pragma(&self) -> bool {
-        self.plpgsql_check_pragmas().is_some()
+        matches!(self.node, Some(Node::StmtPerform(_))) && self.plpgsql_check_pragmas().is_some()
     }
 
-    /// The pragmas of plpgsql_check that the statement gives, if it is a `PERFORM` of a pragma,
-    /// see [`PLpgSqlExpr::plpgsql_check_pragmas`].
+    /// The pragmas of plpgsql_check that the expressions of the statement give, not those of the
+    /// statements nested in it, in order, if one of them is a pragma, see
+    /// [`PLpgSqlExpr::plpgsql_check_pragmas`]: the query of a `PERFORM`, and any other
+    /// expression that Postgres parses as a `SELECT`, like the bound of a `FOR` loop.
     ///
-    /// Cost: parsing the query of a `PERFORM` that mentions `pragma`.
+    /// Cost: parsing each expression of the statement that mentions `pragma`.
     pub fn plpgsql_check_pragmas(&self) -> Option<Vec<String>> {
-        let Some(Node::StmtPerform(perform)) = &self.node else {
-            return None;
-        };
-        perform.expr.as_ref()?.plpgsql_check_pragmas(true)
+        let perform = matches!(self.node, Some(Node::StmtPerform(_)));
+        let mut pragmas: Option<Vec<String>> = None;
+        for expr in self.expressions() {
+            if let Some(found) = expr.plpgsql_check_pragmas(perform) {
+                pragmas.get_or_insert_default().extend(found);
+            }
+        }
+        pragmas
     }
 }
 
