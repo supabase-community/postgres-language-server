@@ -2334,10 +2334,12 @@ dependencies = [
  "pgls_statement_splitter",
  "pgls_templating",
  "pgls_text_size",
+ "rustc-hash",
  "schemars",
  "serde",
  "tempfile",
  "toml",
+ "tracing",
 ]
 
 [[package]]
