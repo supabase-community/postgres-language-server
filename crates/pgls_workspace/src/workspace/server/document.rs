@@ -820,6 +820,17 @@ impl Document {
     /// parse, or whose function can't be read, is left out. Constant dynamic SQL, which
     /// Postgres only parses when it runs, has its own.
     pub(crate) fn walk_input(&self, stmt: DocumentStatement) -> StatementWalkInput {
+        self.walk_input_of(stmt, true)
+    }
+
+    /// Like [`Self::walk_input`], for a statement that the walk doesn't visit, because it
+    /// resumes after it, see `WalkParams::from`: without what only the analysis of the
+    /// statement reads, its parameters and unknown values, which take a scan of its text.
+    pub(crate) fn unvisited_walk_input(&self, stmt: DocumentStatement) -> StatementWalkInput {
+        self.walk_input_of(stmt, false)
+    }
+
+    fn walk_input_of(&self, stmt: DocumentStatement, visited: bool) -> StatementWalkInput {
         let plpgsql = stmt.is_plpgsql();
         let dynamic = stmt.kind == Some(EmbeddedKind::PlpgsqlDynamicStatement);
         let DocumentStatement {
@@ -874,6 +885,15 @@ impl Document {
 
         StatementWalkInput {
             analysable: ast_option.map(|root| {
+                if !visited {
+                    return AnalysableStatement {
+                        offsets,
+                        kind,
+                        ..AnalysableStatement::new(root, range).with_sql(id.content())
+                    }
+                    .with_function(function.as_deref().cloned())
+                    .with_plpgsql(plpgsql_body);
+                }
                 let conversion =
                     pgls_lexer::convert_to_positional_params_with_metadata(id.content());
                 // A placeholder after a type name, like psql's `at :x` or Go's `at %s`, is what

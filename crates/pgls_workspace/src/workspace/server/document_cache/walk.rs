@@ -110,7 +110,7 @@ impl MigrationContext {
 
     /// The first offset from which the two contexts can differ: they have the same boundaries
     /// before it. `None` if they are the same.
-    fn first_difference(&self, other: &Self) -> Option<TextSize> {
+    pub(super) fn first_difference(&self, other: &Self) -> Option<TextSize> {
         let same = self
             .boundaries
             .iter()

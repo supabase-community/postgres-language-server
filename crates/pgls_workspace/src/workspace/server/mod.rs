@@ -150,6 +150,10 @@ pub struct WorkspaceServer {
     /// checkpoints.
     #[cfg(test)]
     walked_statements: std::sync::atomic::AtomicUsize,
+
+    /// The statements that the analyses visited, to test that they resume from checkpoints.
+    #[cfg(test)]
+    analysed_statements: std::sync::atomic::AtomicUsize,
 }
 
 /// The time of a [`WorkspaceServer::with_clock`], shared with the test that advances it.
@@ -218,6 +222,8 @@ impl WorkspaceServer {
             running_statements: RunningStatements::default(),
             #[cfg(test)]
             walked_statements: Default::default(),
+            #[cfg(test)]
+            analysed_statements: Default::default(),
         }
     }
 
@@ -250,6 +256,8 @@ impl WorkspaceServer {
             document_caches: CacheBudget::new(DOCUMENT_CACHE_ENTRIES_MAX),
             #[cfg(test)]
             walked_statements: Default::default(),
+            #[cfg(test)]
+            analysed_statements: Default::default(),
         }
     }
 

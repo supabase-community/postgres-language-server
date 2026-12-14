@@ -9112,6 +9112,133 @@ async fn walks_resume_from_checkpoints_before_the_edit(test_db: PgPool) {
     );
 }
 
+/// After an edit, the analysis resumes at the statement of the edit and keeps the diagnostics
+/// of the statements before it, unless one of them looks at the statements after it, like a
+/// `BEGIN` that is never committed. The diagnostics are those of a document opened on the text.
+#[test]
+fn analyses_after_an_edit_resume_at_its_statement() {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            disable_connection: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("resume.sql");
+    let summary = |diagnostics: Vec<pgls_diagnostics::serde::Diagnostic>| -> Vec<String> {
+        diagnostics
+            .iter()
+            // The same for both documents, whose paths differ.
+            .map(|diagnostic| format!("{diagnostic:?}").replace("resume.sql", "test.sql"))
+            .collect()
+    };
+    let pull = |path: &PgLSPath| {
+        workspace
+            .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+                project_key,
+                path: path.clone(),
+                categories: RuleCategories::all(),
+                max_diagnostics: 1000,
+                only: vec![],
+                skip: vec![],
+            })
+            .expect("Unable to pull diagnostics")
+            .diagnostics
+    };
+    // The diagnostics of a document opened on `content`.
+    let fresh = |content: &str| {
+        let path = PgLSPath::new("test.sql");
+        workspace
+            .open_file(OpenFileParams {
+                project_key,
+                path: path.clone(),
+                content: content.into(),
+                version: 1,
+            })
+            .expect("Unable to open test file");
+        let diagnostics = pull(&path);
+        workspace
+            .close_file(crate::workspace::CloseFileParams { project_key, path })
+            .expect("Unable to close test file");
+        diagnostics
+    };
+    let version = std::cell::Cell::new(1);
+    // How many statements the analysis after changing the content to `content` visited, and
+    // its diagnostics.
+    let analysed = |content: &str| {
+        version.set(version.get() + 1);
+        workspace
+            .change_file(crate::workspace::ChangeFileParams {
+                project_key,
+                path: path.clone(),
+                content: content.into(),
+                version: version.get(),
+            })
+            .expect("Unable to change the file");
+        let before = workspace
+            .analysed_statements
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let diagnostics = pull(&path);
+        let count = workspace
+            .analysed_statements
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - before;
+        let diagnostics = summary(diagnostics);
+        assert_eq!(diagnostics, summary(fresh(content)), "{content}");
+        (count, diagnostics)
+    };
+
+    let tables: String = (0..100)
+        .map(|i| format!("create table t{i} (id int);\nalter table t{i} drop column id;\n"))
+        .collect();
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: tables.clone(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    // The first edit analyses the whole file, and keeps where it is for the next one.
+    let typed = tables.replace(
+        "create table t90 (id int)",
+        "create table t90 (id int, a int)",
+    );
+    let (count, diagnostics) = analysed(&typed);
+    assert_eq!(count, 200);
+    assert_eq!(diagnostics.len(), 100, "{diagnostics:?}");
+    let typed = typed.replace("a int", "ab int");
+    assert_eq!(analysed(&typed).0, 20);
+    // An edit after the statement of the last one resumes there too.
+    let typed = typed.replace(
+        "drop column id;\ncreate table t95",
+        "drop column id;\ncreate table t95_",
+    );
+    assert_eq!(analysed(&typed).0, 20);
+
+    // A transaction that the file doesn't commit is reported on its `BEGIN`, which looks at the
+    // statements after it. The analysis resumes before it, once an analysis recorded a
+    // checkpoint there.
+    let uncommitted = format!("select 1;\nbegin;\n{typed}");
+    analysed(&uncommitted);
+    let uncommitted = uncommitted.replace("ab int", "abc int");
+    assert_eq!(analysed(&uncommitted).0, 202);
+    let uncommitted = uncommitted.replace("abc int", "abcd int");
+    assert_eq!(analysed(&uncommitted).0, 201);
+    let committed = format!("{uncommitted}commit;\n");
+    let (count, diagnostics) = analysed(&committed);
+    assert_eq!(count, 202);
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.contains("banUncommittedTransaction")),
+        "{diagnostics:?}"
+    );
+}
+
 /// After edits anywhere in the file, hover and inlay hints that resume from checkpoints give
 /// the same results as on a document that is walked from its start.
 #[pgls_test_utils::db_test]
