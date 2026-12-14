@@ -95,6 +95,8 @@ mod formatting;
 #[cfg(feature = "db")]
 mod pgpass;
 #[cfg(feature = "db")]
+mod relation_sizes;
+#[cfg(feature = "db")]
 mod runtime;
 #[cfg(all(feature = "db", feature = "testing"))]
 pub mod simulated;
@@ -145,6 +147,10 @@ pub struct WorkspaceServer {
     /// The statements that are being executed, to cancel them
     #[cfg(feature = "db")]
     running_statements: RunningStatements,
+
+    /// The sizes of tables and schemas that hover looked up recently
+    #[cfg(feature = "db")]
+    relation_sizes: relation_sizes::RelationSizeCache,
 
     /// The statements that the editor walks visited, to test that they resume from
     /// checkpoints.
@@ -216,6 +222,7 @@ impl WorkspaceServer {
             #[cfg(feature = "testing")]
             clock: None,
             running_statements: RunningStatements::default(),
+            relation_sizes: Default::default(),
             #[cfg(test)]
             walked_statements: Default::default(),
         }
@@ -1751,6 +1758,21 @@ impl Workspace for WorkspaceServer {
                 let search_path = settings
                     .map(|settings| settings.db.search_path.as_slice())
                     .unwrap_or_default();
+                // The sizes come from the database, if hover can reach it: one small query for
+                // each table or schema it shows that isn't cached, see `relation_sizes`.
+                #[cfg(feature = "db")]
+                let database_sizes = settings.map(|settings| relation_sizes::DatabaseSizes {
+                    workspace: self,
+                    settings: &settings.db,
+                    now: self.now(),
+                });
+                #[cfg(feature = "db")]
+                let sizes: &dyn pgls_hover::RelationSizes = match &database_sizes {
+                    Some(sizes) => sizes,
+                    None => &pgls_hover::NoRelationSizes,
+                };
+                #[cfg(not(feature = "db"))]
+                let sizes = &pgls_hover::NoRelationSizes;
 
                 let markdown_blocks = pgls_hover::on_hover(pgls_hover::OnHoverParams {
                     ts_tree: &ts_tree,
@@ -1761,6 +1783,7 @@ impl Workspace for WorkspaceServer {
                     function: function.as_ref(),
                     catalog: catalog.as_deref(),
                     search_path,
+                    sizes,
                 })
                 .unwrap_or_default();
 

@@ -16,7 +16,6 @@ pub struct Schema {
     pub table_count: i64,
     pub view_count: i64,
     pub function_count: i64,
-    pub total_size: String,
     pub comment: Option<String>,
 }
 
@@ -94,6 +93,5 @@ mod tests {
             (empty.table_count, empty.view_count, empty.function_count),
             (0, 0, 0)
         );
-        assert_eq!(empty.total_size, "0 bytes");
     }
 }

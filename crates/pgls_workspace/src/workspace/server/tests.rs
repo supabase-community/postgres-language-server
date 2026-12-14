@@ -2122,6 +2122,85 @@ async fn non_ascii_names_get_whole_spans(test_db: PgPool) {
     assert!(blocks[0].contains("public.café.größe"), "{blocks:?}");
 }
 
+/// The snapshot has no sizes: hover looks up the size of the table or schema it shows in the
+/// database. A table that only the file creates has none.
+#[pgls_test_utils::db_test]
+async fn hover_looks_up_sizes(test_db: PgPool) {
+    test_db
+        .execute(
+            "create schema sized; create table sized.t (id int primary key, v text); \
+             insert into sized.t select i, repeat('x', 100) from generate_series(1, 1000) i;",
+        )
+        .await
+        .expect("setup");
+    let schema_size: String = sqlx::query_scalar(
+        "select pg_size_pretty(sum(pg_total_relation_size(c.oid))) from pg_class c \
+         where c.relnamespace = 'sized'::regnamespace and c.relkind in ('r', 'i', 'm')",
+    )
+    .fetch_one(&test_db)
+    .await
+    .expect("schema size");
+
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("test.sql");
+    let content =
+        "create table sized.new (id int);\nselect * from sized.t;\nselect * from sized.new;\n";
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    let hover = |needle: &str| {
+        let position = content.find(needle).unwrap();
+        workspace
+            .on_hover(OnHoverParams {
+                generation: None,
+                project_key,
+                path: path.clone(),
+                position: u32::try_from(position).unwrap().into(),
+            })
+            .expect("Unable to hover")
+            .markdown_blocks
+    };
+
+    let table = hover("t;");
+    assert_eq!(table.len(), 1, "{table:?}");
+    // The size of the table with its index and TOAST, about 200 kB.
+    assert!(table[0].contains(" dead rows, "), "{table:?}");
+    assert!(table[0].ends_with(" kB  \n```"), "{table:?}");
+    // Again from the cache.
+    assert_eq!(hover("t;"), table);
+
+    let schema = hover("sized.t");
+    assert_eq!(schema.len(), 1, "{schema:?}");
+    assert!(
+        schema[0].contains(&format!("~{schema_size}, 1 tables")),
+        "{schema:?}"
+    );
+
+    let created = hover("new;\n");
+    assert_eq!(created.len(), 1, "{created:?}");
+    assert!(created[0].ends_with("dead rows  \n```"), "{created:?}");
+}
+
 /// GitHub issue #835: `RETURNS TABLE` columns are not parameters of the body, and `r.received_at`
 /// is a column of `r` even if an output column has the same name.
 #[pgls_test_utils::db_test]
