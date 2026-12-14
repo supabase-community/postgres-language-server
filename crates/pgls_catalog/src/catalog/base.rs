@@ -28,7 +28,8 @@ pub struct CatalogBase {
     table_indexes: FxHashMap<Key, Vec<Key>>,
     /// Shared with [`CatalogBase::types_by_id`], and with the lookups that return them.
     types: FxHashMap<Key, Arc<TypeInfo>>,
-    functions: FxHashMap<Key, Vec<FunctionInfo>>,
+    /// Shared with the lookups that return them.
+    functions: FxHashMap<Key, Vec<Arc<FunctionInfo>>>,
     /// The position in the snapshot's functions of each function, by its `pg_proc.oid`.
     function_positions: FxHashMap<i64, usize>,
     types_by_id: FxHashMap<i64, Arc<TypeInfo>>,
@@ -222,7 +223,7 @@ impl CatalogBase {
             );
         }
 
-        let mut functions: FxHashMap<Key, Vec<FunctionInfo>> = FxHashMap::default();
+        let mut functions: FxHashMap<Key, Vec<Arc<FunctionInfo>>> = FxHashMap::default();
         for function in &snapshot.functions {
             let args = &function.args.args;
             let kind = match function.kind {
@@ -282,7 +283,7 @@ impl CatalogBase {
             functions
                 .entry(key(&function.schema, &function.name))
                 .or_default()
-                .push(FunctionInfo {
+                .push(Arc::new(FunctionInfo {
                     schema: function.schema.clone(),
                     name: function.name.clone(),
                     // Only a procedure is ever treated differently, and the signature of a
@@ -329,7 +330,7 @@ impl CatalogBase {
                             .map(TypeId::Snapshot),
                         returns_set: function.is_set_returning_function,
                     }),
-                });
+                }));
         }
 
         let function_positions = snapshot
@@ -490,7 +491,7 @@ impl CatalogBase {
         self.types.get(&(schema, name) as &dyn KeyRef)
     }
 
-    pub(super) fn functions(&self, schema: &str, name: &str) -> Option<&[FunctionInfo]> {
+    pub(super) fn functions(&self, schema: &str, name: &str) -> Option<&[Arc<FunctionInfo>]> {
         self.functions
             .get(&(schema, name) as &dyn KeyRef)
             .map(Vec::as_slice)

@@ -337,7 +337,8 @@ pub enum Reference {
         location: i32,
         /// The span of the (possibly qualified) function name.
         span: Option<TextRange>,
-        function: pgls_catalog::FunctionInfo,
+        /// Shared with the catalog.
+        function: std::sync::Arc<pgls_catalog::FunctionInfo>,
         /// The parameter that each argument of the call is passed to, in the order of the call's
         /// arguments. Expanded variadic arguments all go to the variadic parameter.
         arguments: Vec<ResolvedCallArgument>,
