@@ -10512,6 +10512,121 @@ end $$;
     assert_eq!(file.definition(file.at("n;", 0)), [(1, "n")]);
 }
 
+/// In `'...'` and `E'...'` bodies, whose text isn't the source text, the variables and
+/// parameters are at their place in the file, also after escaped quotes: definition, references,
+/// hover and semantic tokens.
+#[pgls_test_utils::db_test]
+async fn plpgsql_names_in_bodies_with_escaped_quotes(test_db: PgPool) {
+    let file = NavigationFile::open(
+        &test_db,
+        "create function quoted_totals(customer int) returns text language plpgsql as '
+declare
+  label text := ''a''; total int := length(''a'');
+begin
+  total := length(''b'') + customer;
+  execute ''select '''''' || label || '''''''' into label;
+  return ''x'' || total || ''y'' || label;
+end';
+create function escaped_totals(customer int) returns text language plpgsql as E'
+declare
+  label text := \\'a\\'; total int := length(\\'a\\');
+begin
+  total := length(\\'b\\') + customer;
+  execute \\'select \\'\\'\\' || label || \\'\\'\\'\\' into label;
+  return \\'x\\' || total || \\'y\\' || label;
+end';
+",
+    );
+    let hover = |position: TextSize| {
+        let blocks = file
+            .workspace
+            .on_hover(OnHoverParams {
+                project_key: file.project_key,
+                path: file.path.clone(),
+                position,
+                generation: None,
+            })
+            .expect("Unable to hover")
+            .markdown_blocks;
+        assert_eq!(blocks.len(), 1, "{blocks:?}");
+        blocks.into_iter().next().unwrap()
+    };
+    for (n, line) in [(0, 0), (1, 8)] {
+        let total = file.at("total ||", n);
+        assert_eq!(file.definition(total), [(line + 2, "total")]);
+        assert_eq!(
+            file.definition(file.at("customer;", n)),
+            [(line, "customer")]
+        );
+        assert_eq!(
+            file.references(total, true),
+            [
+                (line + 2, "total"),
+                (line + 4, "total"),
+                (line + 6, "total")
+            ]
+        );
+        assert_eq!(
+            file.references(file.at("label ||", n), false),
+            [
+                (line + 5, "label"),
+                (line + 5, "label"),
+                (line + 6, "label")
+            ]
+        );
+        // A use, the declaration and the target of an assignment.
+        for position in [total, file.at("total int", n), file.at("total :=", n)] {
+            let block = hover(position);
+            assert!(block.contains("`total`"), "{block}");
+            assert!(block.contains("int - variable"), "{block}");
+        }
+        let block = hover(file.at("label;", n));
+        assert!(block.contains("text - variable"), "{block}");
+    }
+
+    let tokens = file
+        .workspace
+        .pull_semantic_tokens(PullSemanticTokensParams {
+            project_key: file.project_key,
+            path: file.path.clone(),
+            range: None,
+            generation: None,
+        })
+        .expect("Unable to pull semantic tokens")
+        .tokens;
+    for pair in tokens.windows(2) {
+        assert!(
+            pair[0].range.end() <= pair[1].range.start(),
+            "overlapping tokens: {pair:?}"
+        );
+    }
+    let names = file.texts(
+        tokens
+            .iter()
+            .filter(|token| {
+                matches!(
+                    token.kind,
+                    SemanticTokenKind::Variable | SemanticTokenKind::Parameter
+                )
+            })
+            .map(|token| token.range),
+    );
+    let expected = |line: usize| {
+        [
+            (line, "customer"),
+            (line + 2, "label"),
+            (line + 2, "total"),
+            (line + 4, "total"),
+            (line + 4, "customer"),
+            (line + 5, "label"),
+            (line + 5, "label"),
+            (line + 6, "total"),
+            (line + 6, "label"),
+        ]
+    };
+    assert_eq!(names, [expected(0), expected(8)].concat());
+}
+
 /// Without a connection, the catalog of `db.schemaFile` serves the type checks and hover, with
 /// the DDL of the file applied on top. A schema file that can't be read, or that was exported
 /// before 0.27, fails the configuration, which keeps the settings it had.
