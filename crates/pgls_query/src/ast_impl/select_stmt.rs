@@ -114,6 +114,22 @@ impl SelectStmt {
     /// `SELECT x > 0` that Postgres parses a PL/pgSQL expression as. `None` for any other
     /// `SELECT`.
     pub fn select_list_values(&self) -> Option<Vec<&Node>> {
+        self.select_list()?
+            .into_iter()
+            .map(|target| {
+                if target.name.is_empty() {
+                    target.val.as_deref()
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// The entries of a `SELECT` that has nothing but a select list, like the `SELECT 1 AS a, 2
+    /// AS b` that PL/pgSQL builds of the named arguments of a cursor. `None` for any other
+    /// `SELECT`.
+    pub fn select_list(&self) -> Option<Vec<&ResTarget>> {
         let only_a_select_list = self.op() == SetOperation::SetopNone
             && self.distinct_clause.is_empty()
             && self.into_clause.is_none()
@@ -134,7 +150,7 @@ impl SelectStmt {
         self.target_list
             .iter()
             .map(|target| match target.node.as_ref()? {
-                NodeEnum::ResTarget(target) if target.name.is_empty() => target.val.as_deref(),
+                NodeEnum::ResTarget(target) => Some(&**target),
                 _ => None,
             })
             .collect()
