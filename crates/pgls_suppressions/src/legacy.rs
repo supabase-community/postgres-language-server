@@ -27,7 +27,7 @@ impl LegacySuppression {
     pub fn find_all(sql: &str) -> Vec<Self> {
         let line_index = LineIndex::new(sql);
         let mut found = Vec::new();
-        let lexed = pgls_lexer::lex(sql);
+        let lexed = pgls_lexer::Lexer::file(sql).lex();
         for index in 0..lexed.len() {
             let range = lexed.range(index);
             match lexed.kind(index) {
@@ -54,7 +54,7 @@ impl LegacySuppression {
                     };
                     let body_start = range.start() + delimiter_size;
                     // A string holds no COPY data.
-                    let body_lexed = Lexer::new(body).without_copy_data().lex();
+                    let body_lexed = Lexer::without_copy_data(body).lex();
                     for body_index in 0..body_lexed.len() {
                         if body_lexed.kind(body_index) == SyntaxKind::COMMENT {
                             let comment = body_lexed.range(body_index) + body_start;

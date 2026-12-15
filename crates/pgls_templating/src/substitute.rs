@@ -89,7 +89,7 @@ impl Preprocessed {
             }
         }
         filled.push_str(&text[end..]);
-        let lexed = pgls_lexer::lex(&filled);
+        let lexed = pgls_lexer::Lexer::file(&filled).lex();
 
         // The identifiers with expansions, extended to whole expansions, and where each
         // expansion is.

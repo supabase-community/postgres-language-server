@@ -23,6 +23,7 @@ fn test_statement_splitter() {
         let contents = fs::read_to_string(&path).unwrap();
 
         let split = pgls_statement_splitter::split(&contents);
+        assert_eq!(split.lexer_difference(&contents), None, "{test_name}");
 
         assert_eq!(
             split.ranges.len(),

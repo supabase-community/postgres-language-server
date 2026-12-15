@@ -561,7 +561,8 @@ impl Document {
         let Some(gap) = content.get(usize::from(range.end())..gap_end) else {
             return Some(Terminator::Semicolon);
         };
-        let ends_at_meta_command = pgls_lexer::lex(gap)
+        let ends_at_meta_command = pgls_lexer::Lexer::without_copy_data(gap)
+            .lex()
             .tokens()
             .find(|kind| !kind.is_trivia())
             .is_some_and(|kind| kind == SyntaxKind::META_COMMAND);

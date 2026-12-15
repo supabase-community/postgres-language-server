@@ -20,7 +20,7 @@ impl PsqlSyntaxDiagnostic {
     /// The psql meta-commands and variables in `text`, a migration that `tool` runs without psql,
     /// in text order.
     pub(crate) fn all_in(text: &str, tool: &str) -> Vec<Self> {
-        let lexed = pgls_lexer::lex(text);
+        let lexed = pgls_lexer::Lexer::file(text).lex();
         // An unquoted `\` is never server SQL: it starts a psql meta-command, or is psql's `\;` or
         // `\:`.
         let meta_commands = (0..lexed.len())

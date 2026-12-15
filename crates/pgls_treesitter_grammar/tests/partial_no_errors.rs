@@ -7,7 +7,7 @@
 
 use std::sync::LazyLock;
 
-use pgls_lexer::{SyntaxKind, lex};
+use pgls_lexer::{Lexer, SyntaxKind};
 use pgls_test_utils::print_ts_tree;
 
 pub static SINGLE_TOKEN_RULES: &[&str] = &[
@@ -164,7 +164,7 @@ fn is_whitespace(kind: SyntaxKind) -> bool {
 /// - Immediately after `(` or `[` (with balanced close)
 /// - Before `,` when inside parens/brackets
 pub fn generate_typing_states(sql: &str) -> Vec<String> {
-    let lexed = lex(sql);
+    let lexed = Lexer::file(sql).lex();
     let mut states: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut paren_depth = 0;

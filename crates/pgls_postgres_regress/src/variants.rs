@@ -70,7 +70,7 @@ impl Variant {
         let keywords: Vec<String> = SplitResult::statement_keywords()
             .map(|kind| kind.description().trim_matches('"').to_ascii_lowercase())
             .collect();
-        let lexed = pgls_lexer::lex(sql);
+        let lexed = pgls_lexer::Lexer::without_copy_data(sql).lex();
         let mut names = Vec::new();
         let mut boundaries = Vec::new();
         // The names with their qualifiers, `s.t`: the range of each and the start of its last part.

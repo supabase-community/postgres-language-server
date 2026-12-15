@@ -1,7 +1,8 @@
 //! When the whole input parses, the splitter's statements parse one by one to the same statements
 //! as the whole (`SplitResult::parser_difference`): the splitter neither cuts a statement in pieces
 //! nor merges two. On any text, its ranges are ordered, not empty, in bounds and on char
-//! boundaries.
+//! boundaries, and each statement lexed on its own has the input's tokens in its range
+//! (`SplitResult::lexer_difference`).
 //!
 //! One kind of cut is by design: where a `;` is missing, the splitter starts a statement at a
 //! statement keyword, even where Postgres reads it as a bare column label (`select 1 select;`,
@@ -77,6 +78,14 @@ fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
             split.result.ranges
         );
         end = range.end();
+    }
+    // On any text, each statement lexed on its own has the input's tokens in its range.
+    if let Some(offset) = split.result.lexer_difference(sql) {
+        panic!(
+            "splitter_vs_parser: a statement lexed on its own differs from the input's tokens at \
+             {offset:?}\nstatements: {:?}\ninput: {sql:?}",
+            split.texts()
+        );
     }
     match split.result.parser_difference(sql, pgls_pretty_print::normalize_ast) {
         Ok(None) => PARSES.count(),

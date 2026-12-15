@@ -90,7 +90,7 @@ impl NamedParameterConversion {
 /// PostgreSQL array-slice syntax rather than a named parameter. The query holds no COPY data, see
 /// [`Lexer::without_copy_data`].
 pub fn convert_to_positional_params_with_metadata(text: &str) -> NamedParameterConversion {
-    NamedParameterConversion::of(&Lexer::new(text).without_copy_data().lex())
+    NamedParameterConversion::of(&Lexer::without_copy_data(text).lex())
 }
 
 impl NamedParameterConversion {
