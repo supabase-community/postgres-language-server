@@ -224,7 +224,32 @@ impl LrParser {
     /// Cost: about 1.5 s in debug, most of it parsing each sentence.
     pub fn nested_pair_sentences() -> Vec<RuleSentence> {
         let derivations = Derivations::new();
-        derivations.written(derivations.nested_pairs())
+        let pairs = derivations
+            .pairs()
+            .map(|(rule, at, inner)| (rule, vec![(at, inner)]));
+        derivations.written(derivations.nested(pairs))
+    }
+
+    /// One sentence per chain of three rules: a pair of [`LrParser::rule_pair_sentences`] whose
+    /// second rule is a unit rule `A: B`, with `B` derived by each of its other rules than the
+    /// shortest, at most [`VARIANTS_PER_SYMBOL_MAX`], in its shortest context and in the places of
+    /// [`LrParser::nested_pair_sentences`]: `TABLE a` as the SELECT in parentheses after
+    /// `EXPLAIN`, or after CTEs in a view, which no pair reaches, as their nonterminal in between
+    /// is derived to its shortest string, a `SELECT`. About 7,300 sentences.
+    ///
+    /// Cost: about 2 s in debug, most of it parsing each sentence.
+    pub fn rule_chain_sentences() -> Vec<RuleSentence> {
+        let derivations = Derivations::new();
+        let chains = derivations.chains().collect::<Vec<_>>();
+        let in_place = chains
+            .iter()
+            .map(|(rule, inner)| (*rule, inner.clone(), None))
+            .collect::<Vec<_>>();
+        derivations.written(
+            in_place
+                .into_iter()
+                .chain(derivations.nested(chains.into_iter())),
+        )
     }
 
     /// One sentence per pair of a rule of a left-recursive list and a rule of the list in its
@@ -550,14 +575,16 @@ impl Derivations {
         places.into_iter().map(|(_, edit)| edit).collect()
     }
 
-    /// The pairs of [`Derivations::pairs`] with each place of [`LrParser::nested_pair_sentences`]
-    /// as an [`Edit::Context`]: the other places of the statement the shortest context of the
-    /// pair's left side goes through, if it's at most [`STATEMENT_STEPS_MAX`] steps out.
-    fn nested_pairs(
-        &self,
-    ) -> impl Iterator<Item = (usize, Vec<(usize, usize)>, Option<Edit>)> + '_ {
+    /// The sentences of `rule`s with the positions and the rules put in of
+    /// [`Derivations::sentence`], with each place of [`LrParser::nested_pair_sentences`] as an
+    /// [`Edit::Context`]: the other places of the statement the shortest context of the rule's
+    /// left side goes through, if it's at most [`STATEMENT_STEPS_MAX`] steps out.
+    fn nested<'a>(
+        &'a self,
+        rules: impl Iterator<Item = (usize, Vec<(usize, usize)>)> + 'a,
+    ) -> impl Iterator<Item = (usize, Vec<(usize, usize)>, Option<Edit>)> + 'a {
         let stmt = Rules::symbol("stmt");
-        self.pairs().flat_map(move |(rule, at, inner)| {
+        rules.flat_map(move |(rule, inner)| {
             let mut places = self
                 .rules
                 .lhs
@@ -575,8 +602,29 @@ impl Derivations {
             }
             places
                 .into_iter()
-                .map(move |place| (rule, vec![(at, inner)], Some(place)))
+                .map(move |place| (rule, inner.clone(), Some(place)))
         })
+    }
+
+    /// Each pair of [`Derivations::pairs`] whose second rule is a unit rule, with the symbol of
+    /// its right side derived by each of its [`Derivations::variants`], those of
+    /// [`LrParser::rule_chain_sentences`], with the positions and the rules put in of
+    /// [`Derivations::sentence`].
+    fn chains(&self) -> impl Iterator<Item = (usize, Vec<(usize, usize)>)> + '_ {
+        self.pairs()
+            .filter_map(
+                |(rule, at, inner)| match self.rules.rhs.get(inner)?.as_slice() {
+                    &[symbol] => Some((rule, at, inner, symbol)),
+                    _ => None,
+                },
+            )
+            .flat_map(move |(rule, at, inner, symbol)| {
+                self.variants
+                    .get(symbol)
+                    .into_iter()
+                    .flatten()
+                    .map(move |&variant| (rule, vec![(at, inner), (at, variant)]))
+            })
     }
 
     /// The statement that the shortest context of `symbol` goes through, the symbol of a rule
@@ -1060,6 +1108,20 @@ mod tests {
             sentence.as_deref(),
             Some("CREATE VIEW a AS WITH \"MixedCase\" AS ( SELECT ) ( SELECT )")
         );
+    }
+
+    /// `TABLE a` as the SELECT in parentheses after `EXPLAIN`, which the splitter took for its
+    /// options (#1796): the pairs put only the shortest SELECT in the parentheses.
+    #[test]
+    fn a_chain_of_three_rules_in_another_statement() {
+        let rule = "simple_select: TABLE relation_expr at 1 of select_no_parens: simple_select at 1 \
+                    of select_with_parens: '(' select_no_parens ')' in ExplainableStmt: \
+                    SelectStmt at 0";
+        let sentence = LrParser::rule_chain_sentences()
+            .into_iter()
+            .find(|sentence| sentence.rule == rule)
+            .map(|sentence| sentence.sql);
+        assert_eq!(sentence.as_deref(), Some("EXPLAIN ( TABLE a )"));
     }
 
     /// Each kind of [`Edit`] on a sentence that an action of `gram.y` rejects as derived.

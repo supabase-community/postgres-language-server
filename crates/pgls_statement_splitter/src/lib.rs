@@ -1729,6 +1729,33 @@ SELECT 1",
             .expect_statements(vec!["insert into s.table select 1"]);
     }
 
+    /// `TABLE u` or `VALUES (...)` after CTEs is the query of a statement that takes one, so a
+    /// `SELECT` after it starts a statement. Found by `LrParser::rule_chain_sentences`.
+    #[test]
+    fn embedded_cte_query_without_query_keyword() {
+        for query in ["table u", "values (1)", "values (1) order by 1"] {
+            for statement in [
+                "create view v as",
+                "create table t as",
+                "create materialized view v as",
+                "prepare p as",
+                "declare c cursor for",
+                "create rule r as on insert to t do also",
+                "insert into t",
+                "insert into t (a)",
+                "insert into t overriding user value",
+            ] {
+                let statement = format!("{statement} with c as (select 1) {query}");
+                Tester::from(format!("{statement}\nselect a").as_str())
+                    .expect_statements(vec![statement.as_str(), "select a"]);
+            }
+        }
+        // A column `values` of `SEARCH` is no query.
+        let search = "create view v as with recursive c (values) as (select 1) \
+                      search depth first by values set s select 1";
+        Tester::from(search).expect_statements(vec![search]);
+    }
+
     #[test]
     fn insert_with_cte() {
         let insert = "INSERT INTO target (id)
