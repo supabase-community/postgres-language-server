@@ -338,6 +338,40 @@ mod tests {
         assert!(lexed.suffix(1.into()).is_none());
     }
 
+    /// A lex up to an offset has the tokens of the whole lex that start before it, whole, and
+    /// ends where the next one starts.
+    #[test]
+    fn up_to_is_a_prefix_of_the_lex() {
+        for sql in [
+            "select N'x', n'', n'a'\n'b', nn'x', U&'d\\0061t' UESCAPE '!', e'\\'', b'1', x'f'",
+            "select $$a$$, $q$ b $q$, $1, @@a, @a, :a, :'v', :\"w\", :{?x}, a::int, x := 1",
+            "select 1 -- c\n/* d /* e */ */ from t\n\n\nwhere a <> -1 and b !~~* 'x' || -2.5e-3",
+            "select 'a'\n  'b' from t; select 1e+5, 1.e, 1..2",
+            "select 1 \\gset\n\\echo 'a'\nselect 'unterminated\n\n\"also /* and $$ never",
+            "copy t from stdin;\n1\t2\n\\.\nselect 1;\n",
+        ] {
+            let lexed = Lexer::without_copy_data(sql).lex();
+            for end in 0..=sql.len() + 1 {
+                let prefix = Lexer::without_copy_data(sql).up_to(end).lex();
+                let tokens = prefix.len() - 1;
+                for idx in 0..tokens {
+                    assert_eq!(prefix.kind(idx), lexed.kind(idx), "{sql:?} up to {end}");
+                    assert_eq!(prefix.range(idx), lexed.range(idx), "{sql:?} up to {end}");
+                }
+                assert_eq!(prefix.kind(tokens), SyntaxKind::EOF);
+                assert_eq!(
+                    prefix.range(tokens).start(),
+                    lexed.range(tokens).start(),
+                    "{sql:?} up to {end}"
+                );
+                assert!(
+                    usize::from(lexed.range(tokens).start()) >= end.min(sql.len()),
+                    "{sql:?} up to {end}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn finds_lex_errors() {
         // Test with unterminated block comment
